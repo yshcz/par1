@@ -133,10 +133,10 @@ impl RowGroupState {
     }
 
     /// Drains page-level counters from every open column decoder into
-    /// `self.metrics.handoff.decode` without double counting.
+    /// `self.metrics.decode` without double counting.
     pub(super) fn drain_page_metrics(&mut self) {
         if let Some(open) = self.stage.as_open_mut() {
-            let decode = &mut self.metrics.handoff.decode;
+            let decode = &mut self.metrics.decode;
             for cursor in &mut open.columns {
                 if let Some(decoder) = &mut cursor.decoder {
                     let m = decoder.take_page_metrics();
@@ -194,15 +194,11 @@ impl RowGroupState {
         num_rows: u64,
     ) {
         self.chunk_bytes = self.chunk_bytes.saturating_add(bytes_added);
-        self.metrics.handoff.decode.compressed_bytes_consumed = self
+        self.metrics.decode.compressed_bytes_consumed = self
             .metrics
-            .handoff
             .decode
             .compressed_bytes_consumed
             .saturating_add(bytes_added);
-        self.estimated_memory_bytes = self
-            .estimated_memory_bytes
-            .saturating_add(usize::try_from(bytes_added).unwrap_or(usize::MAX));
         if !self.estimated_leaves.contains(&leaf) {
             self.estimated_leaves.push(leaf);
             let per_row = uncompressed_size / num_rows.max(1);
@@ -211,7 +207,6 @@ impl RowGroupState {
                 .saturating_mul(self.initial_batch_rows);
             self.estimated_decode_state_bytes =
                 self.estimated_decode_state_bytes.saturating_add(batch_est);
-            self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_add(batch_est);
         }
     }
 
@@ -658,7 +653,7 @@ impl RowGroupState {
         }
         let any_decoded = win.peeked || win.columns.iter().any(|c| !c.is_undecoded());
         if any_decoded {
-            self.metrics.handoff.decode.rows_decoded += cur_len as u64;
+            self.metrics.decode.rows_decoded += cur_len as u64;
         }
         self.orig_rg_cursor += cur_len;
         self.selected_ordinal += survivors;
@@ -669,18 +664,11 @@ impl RowGroupState {
 impl RowGroupStepper {
     /// Records omitted sparse pages directly in this row group's metrics.
     pub(crate) fn record_sparse_skipped_pages(&mut self, skipped: u64) {
-        self.state.metrics.handoff.decode.pages_skipped = self
+        self.state.metrics.decode.pages_skipped = self
             .state
             .metrics
-            .handoff
             .decode
             .pages_skipped
             .saturating_add(skipped);
-    }
-
-    /// Current RG-local cursor of the next unfinalized window.
-    #[inline]
-    pub(crate) fn orig_rg_cursor(&self) -> usize {
-        self.state.orig_rg_cursor
     }
 }

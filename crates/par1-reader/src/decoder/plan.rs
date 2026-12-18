@@ -359,7 +359,6 @@ pub(crate) struct BloomStage {
     pub(crate) row_group: usize,
     pub(crate) base_selection: RowSelection,
     pub(crate) filters: FilterRuntime,
-    pub(crate) for_batch: bool,
     pub(crate) loader: BloomFilterLoader,
 }
 
@@ -370,7 +369,6 @@ pub(crate) struct PageIndexStage {
     pub(crate) row_group: usize,
     pub(crate) base_selection: RowSelection,
     pub(crate) filters: Option<FilterRuntime>,
-    pub(crate) for_batch: bool,
     pub(crate) loader: PageIndexLoader,
     pub(crate) run_ci_pruning: bool,
 }
@@ -1075,17 +1073,15 @@ impl LeafFetchStore {
         true
     }
 
-    /// Flushes every required leaf slot covering the stepper's remaining row
-    /// span (`0..rg_rows` before stepping starts, otherwise
-    /// `stepper.orig_rg_cursor()..rg_rows`), minting a compile-time
-    /// [`Resident`] marker only once all required bytes are delivered.
+    /// Flushes every required leaf slot covering `0..rg_rows` into `stepper`,
+    /// minting a compile-time [`Resident`] marker only once all required bytes
+    /// are delivered.
     pub(crate) fn flush_all_resident(
         &mut self,
         rg_rows: usize,
         stepper: &mut RowGroupStepper,
     ) -> Option<Resident> {
-        let row_range = resident_row_range(stepper, rg_rows);
-        self.flush_range_into(row_range, ColumnUsage::ALL, stepper.state_mut())
+        self.flush_range_into(0..rg_rows, ColumnUsage::ALL, stepper.state_mut())
             .then(Resident::from_flushed_store)
     }
 
@@ -1117,19 +1113,6 @@ impl LeafFetchStore {
             })
             .sum()
     }
-}
-
-/// Computes the row-group-local span whose remaining required leaf bytes must
-/// be delivered before `stepper` may transition to resident decoding.
-#[inline]
-pub(crate) fn resident_row_range(stepper: &RowGroupStepper, rg_rows: usize) -> Range<usize> {
-    let start = if stepper.is_started() {
-        stepper.orig_rg_cursor().min(rg_rows)
-    } else {
-        debug_assert_eq!(stepper.orig_rg_cursor(), 0);
-        0
-    };
-    start..rg_rows
 }
 
 /// On-demand [`ResidencySource`] backed by a row group's [`LeafFetchStore`].
@@ -1191,24 +1174,13 @@ pub(crate) enum DecodePhase {
     LoadingDynamic,
     /// Demand-driven per-window fetching (`FetchStrategy::FilterFirst`) for a
     /// dynamically filtered row group governed by `FileDecoder::budget`.
-    OnDemand {
-        /// Whether a row-group hand-off has requested flushing the remaining
-        /// span (`resident_row_range`) before continuing.
-        handoff_requested: bool,
-        /// Whether `poll_batch` has begun driving this row group.
-        had_batch_poll: bool,
-    },
+    OnDemand,
     /// Every remaining required byte range has been flushed into `stepper`.
     Resident {
         resident: Resident,
         /// Isolated budget owned by a static row group; `None` for dynamic row
         /// groups, which are governed by `FileDecoder::budget`.
         static_budget: Option<RowBudget>,
-        /// Whether `poll_batch` has begun driving this row group.
-        had_batch_poll: bool,
-        /// Whether this row group transitioned into resident decoding from
-        /// [`DecodePhase::OnDemand`].
-        from_on_demand: bool,
     },
 }
 
@@ -1244,8 +1216,6 @@ impl ActiveRowGroupDecode {
             phase: DecodePhase::Resident {
                 resident,
                 static_budget,
-                had_batch_poll: false,
-                from_on_demand: false,
             },
             stepper,
             store: LeafFetchStore::empty(),
@@ -1261,7 +1231,7 @@ impl ActiveRowGroupDecode {
     pub(crate) fn has_live_stepper(&self) -> bool {
         matches!(
             self.phase,
-            DecodePhase::Resident { .. } | DecodePhase::OnDemand { .. }
+            DecodePhase::Resident { .. } | DecodePhase::OnDemand
         )
     }
 
@@ -1273,38 +1243,34 @@ impl ActiveRowGroupDecode {
     pub(crate) fn effective_budget(&self, file_budget: RowBudget) -> RowBudget {
         match &self.phase {
             DecodePhase::LoadingStatic { .. } => RowBudget::default(),
-            DecodePhase::LoadingDynamic | DecodePhase::OnDemand { .. } => file_budget,
+            DecodePhase::LoadingDynamic | DecodePhase::OnDemand => file_budget,
             DecodePhase::Resident { static_budget, .. } => static_budget.unwrap_or(file_budget),
         }
     }
 
-    /// Requeues any suspended window and flushes all remaining required leaf
-    /// bytes covering [`resident_row_range`], transitioning `self.phase` to
-    /// [`DecodePhase::Resident`] and recording omitted sparse pages once.
+    /// Flushes all required leaf bytes covering `0..rg_rows` into `stepper`,
+    /// transitioning `self.phase` to [`DecodePhase::Resident`] and recording
+    /// omitted sparse pages once.
     ///
     /// Returns the existing witness untouched when already resident.
     pub(crate) fn try_promote_resident(&mut self) -> Option<Resident> {
         if let DecodePhase::Resident { resident, .. } = &self.phase {
             return Some(*resident);
         }
-        self.stepper.requeue_active_window();
         let resident = self
             .store
             .flush_all_resident(self.rg_rows, &mut self.stepper)?;
         self.stepper
             .record_sparse_skipped_pages(self.store.total_omitted_pages());
-        let (static_budget, had_batch_poll, from_on_demand) = match &self.phase {
-            DecodePhase::LoadingStatic { .. } => (Some(RowBudget::default()), false, false),
-            DecodePhase::LoadingDynamic => (None, false, false),
-            DecodePhase::OnDemand { had_batch_poll, .. } => (None, *had_batch_poll, true),
-            DecodePhase::Resident { .. } => unreachable!(),
+        let static_budget = match &self.phase {
+            DecodePhase::LoadingStatic { .. } => Some(RowBudget::default()),
+            DecodePhase::LoadingDynamic => None,
+            DecodePhase::OnDemand | DecodePhase::Resident { .. } => unreachable!(),
         };
         debug_assert_eq!(static_budget.is_none(), self.stepper.is_dynamic());
         self.phase = DecodePhase::Resident {
             resident,
             static_budget,
-            had_batch_poll,
-            from_on_demand,
         };
         Some(resident)
     }
@@ -1357,13 +1323,8 @@ impl ActiveRowGroup {
 
 /// Resolves whether to use [`FetchStrategy::FilterFirst`] or
 /// [`FetchStrategy::RowGroup`] for a row group.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single fetch-strategy decision point incorporating optional partial-page mask"
-)]
 pub(crate) fn resolve_fetch_strategy(
     policy: FetchPolicy,
-    for_batch: bool,
     has_active_filters: bool,
     hints: IoHints,
     leaves: &[LeafFetchPlan],
@@ -1371,7 +1332,7 @@ pub(crate) fn resolve_fetch_strategy(
     partial_selection: Option<&RowSelection>,
     feedback: &AdaptiveFeedback,
 ) -> FetchStrategy {
-    if !for_batch || !has_active_filters {
+    if !has_active_filters {
         return FetchStrategy::RowGroup;
     }
     let has_output_only = leaves.iter().any(|l| l.usage.is_output_only());
@@ -1970,7 +1931,6 @@ mod tests {
             resolve_fetch_strategy(
                 FetchPolicy::Adaptive,
                 true,
-                true,
                 IoHints::REMOTE,
                 &leaves,
                 &full,
@@ -1985,7 +1945,6 @@ mod tests {
             resolve_fetch_strategy(
                 FetchPolicy::Adaptive,
                 true,
-                true,
                 IoHints::REMOTE,
                 &leaves,
                 &full,
@@ -1998,7 +1957,6 @@ mod tests {
         assert_eq!(
             resolve_fetch_strategy(
                 FetchPolicy::Adaptive,
-                true,
                 true,
                 IoHints::REMOTE,
                 &leaves,
@@ -2018,7 +1976,6 @@ mod tests {
             resolve_fetch_strategy(
                 FetchPolicy::Adaptive,
                 true,
-                true,
                 IoHints::REMOTE,
                 &leaves,
                 &full,
@@ -2036,7 +1993,6 @@ mod tests {
             resolve_fetch_strategy(
                 FetchPolicy::Adaptive,
                 true,
-                true,
                 IoHints::REMOTE,
                 &leaves,
                 &full,
@@ -2051,7 +2007,6 @@ mod tests {
         assert_eq!(
             resolve_fetch_strategy(
                 FetchPolicy::Adaptive,
-                true,
                 true,
                 IoHints::REMOTE,
                 &unindexed,
@@ -2074,7 +2029,6 @@ mod tests {
             resolve_fetch_strategy(
                 FetchPolicy::Adaptive,
                 true,
-                true,
                 IoHints::REMOTE,
                 &mixed,
                 &full,
@@ -2086,7 +2040,6 @@ mod tests {
         assert_eq!(
             resolve_fetch_strategy(
                 FetchPolicy::Adaptive,
-                true,
                 true,
                 IoHints::REMOTE,
                 &mixed,

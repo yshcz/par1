@@ -22,7 +22,7 @@
 //! [`ColumnTarget::FieldId`]). [`DynamicFilter`] adds single-column predicates
 //! that tighten monotonically during a read, such as top-K bounds or hash-join
 //! semi-join keys. All filter types are `Send + Sync` so one filter set can be
-//! shared across [`RowGroupDecoder`](crate::RowGroupDecoder)s.
+//! shared across concurrent [`FileDecoder`](crate::FileDecoder)s.
 
 pub(crate) mod compile;
 pub(crate) mod pattern;

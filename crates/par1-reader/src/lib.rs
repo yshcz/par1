@@ -27,8 +27,9 @@
 //! [`FileDecoder`] requests byte ranges through [`IoRequest`]. [`ParquetReader`]
 //! and [`AsyncParquetReader`] use [`IoScheduler`] to group these requests and
 //! issue reads through [`ReadAt`] or [`AsyncReadAt`]. To manage I/O yourself,
-//! drive [`FileDecoder`] directly. You can send each [`RowGroupDecoder`] to
-//! a worker thread.
+//! drive [`FileDecoder`] directly via [`FileDecoder::poll_batch`]. To decode
+//! row groups in parallel across worker threads, clone [`PreparedMetadata`] and run
+//! independent decoders with disjoint row-group plans.
 //!
 //! Statistics, Bloom filters, and page indexes can rule out entire row groups
 //! or pages. [`StatisticsTrustPolicy::SpecCompliant`] ignores unreliable
@@ -102,10 +103,7 @@ pub mod settings;
 mod stat_bounds;
 mod value;
 
-pub use decoder::{
-    DecodeMetrics, FileDecoder, FilterMetrics, MemoryUsage, PollDecode, RowGroupDecoder,
-    RowGroupReport, SkipReason,
-};
+pub use decoder::{DecodeMetrics, FileDecoder, MemoryUsage, PollDecode, SkipReason};
 pub use filter::{
     BatchFilter, ColFilter, ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter,
     FilterOrder, ScalarValue,
@@ -147,11 +145,6 @@ const _: () = {
     const fn send_sync_static<T: Send + Sync + 'static + ?Sized>() {}
     const fn send_static<T: Send + 'static>() {}
 
-    send_static::<RowGroupDecoder>();
-    clone::<RowGroupReport>();
-    send::<RowGroupReport>();
-    clone::<FilterMetrics>();
-    send::<FilterMetrics>();
     send::<FileDecoder>();
     clone::<PreparedMetadata>();
     send::<PreparedMetadata>();

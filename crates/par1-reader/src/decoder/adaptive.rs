@@ -252,7 +252,7 @@ fn cmp_filter_rank(
 }
 
 /// Runtime feedback aggregated by [`FileDecoder`](super::FileDecoder)
-/// across completed and reported row groups for adaptive fetching and ordering.
+/// across completed row groups for adaptive fetching and ordering.
 #[derive(Debug, Default, Clone)]
 pub(super) struct AdaptiveFeedback {
     /// EWMA of observed payload page (or row) survival ratios in `0.0..=1.0`.

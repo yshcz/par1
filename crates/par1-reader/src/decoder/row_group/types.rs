@@ -1,5 +1,5 @@
 //! Plan, column-binding, payload-tracking, and window-state types shared across
-//! [`RowGroupDecoder`](super::RowGroupDecoder) submodules.
+//! [`RowGroupStepper`](super::RowGroupStepper) submodules.
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -95,7 +95,7 @@ pub(crate) struct BoundLeaf {
 /// A logical column of a read (output or filter-only): the leaves it decodes,
 /// the native column type, and for a nested field how its leaves are assembled.
 /// Shared by [`FileDecoder`](crate::FileDecoder) and its
-/// [`RowGroupDecoder`](super::RowGroupDecoder)s.
+/// [`RowGroupStepper`](super::RowGroupStepper).
 #[derive(Debug)]
 pub(crate) struct BoundColumn {
     /// The leaves, in schema order: one for a flat column, those of `nested`
@@ -148,7 +148,7 @@ pub(crate) enum FilterBinding {
     },
 }
 
-/// Ordered chain of filters active on one [`RowGroupDecoder`](super::RowGroupDecoder).
+/// Ordered chain of filters active on one [`RowGroupStepper`](super::RowGroupStepper).
 #[derive(Debug, Clone)]
 pub(crate) struct FilterChain {
     pub(crate) plan: Arc<FilterPlan>,
@@ -188,14 +188,13 @@ impl FilterChain {
 /// execution can borrow the plan immutably while recording samples.
 #[derive(Debug)]
 pub(super) struct FilterStats {
-    /// Per-filter runtime counters since hand-off, indexed by registration
-    /// order (`0..num_filters`), reported in
-    /// [`RowGroupReport::filter_metrics`](super::super::RowGroupReport::filter_metrics).
+    /// Per-filter runtime counters for this row group, indexed by registration
+    /// order (`0..num_filters`).
     pub(super) metrics: Vec<FilterMetrics>,
     /// Per-filter scanned row counts aligned with `metrics`.
     pub(super) input_rows: Vec<u64>,
-    /// Intra-RG cumulative adaptive stats per filter (not reset on hand-off;
-    /// reset per filter when a `DynamicFilter` generation changes).
+    /// Intra-RG cumulative adaptive stats per filter (reset per filter when a
+    /// `DynamicFilter` generation changes).
     pub(super) rg_adaptive: Vec<FilterFeedback>,
 }
 
@@ -260,14 +259,6 @@ impl FilterRuntime {
         }
     }
 
-    /// Resets and returns the per-handoff filter counters.
-    pub(super) fn take_handoff(&mut self) -> (Vec<FilterMetrics>, Vec<u64>) {
-        let n = self.stats.metrics.len();
-        let metrics = std::mem::replace(&mut self.stats.metrics, vec![FilterMetrics::default(); n]);
-        let input_rows = std::mem::replace(&mut self.stats.input_rows, vec![0; n]);
-        (metrics, input_rows)
-    }
-
     /// Whether the active execution order holds at least one filter.
     #[inline]
     pub(super) fn has_filters(&self) -> bool {
@@ -283,67 +274,41 @@ pub(crate) struct RowBudget {
     pub(crate) limit: Option<usize>,
 }
 
-/// Per-handoff counters reset via [`std::mem::take`] when handing a row group
-/// decoder out mid-stream.
+/// Lifetime counters owned by one [`RowGroupStepper`](super::RowGroupStepper).
 #[derive(Debug, Default)]
-pub(super) struct HandoffCounters {
-    /// Rows yielded to the caller since hand-off.
-    pub(super) rows_emitted: usize,
-    /// Post-filter survivors consumed by global `offset` since hand-off.
-    pub(super) offset_consumed: usize,
-    /// Post-filter surviving rows seen since hand-off (fallback numerator for
-    /// `pages_survival_ratio` when no payload offset index is present).
-    pub(super) survivors: usize,
-    pub(super) decode: DecodeMetrics,
-}
-
-/// Lifetime and per-handoff counters owned by one
-/// [`RowGroupDecoder`](super::RowGroupDecoder).
-#[derive(Debug)]
 pub(super) struct RowGroupMetrics {
-    pub(super) handoff: HandoffCounters,
-    /// Total rows emitted across the lifetime of this row group (not reset by
-    /// `hand_off`, used by `FileDecoder` to distinguish 0-row filtered RGs).
+    /// Post-filter survivors consumed by global `offset` for this row group.
+    pub(super) offset_consumed: usize,
+    pub(super) decode: DecodeMetrics,
+    /// Total rows emitted across the lifetime of this row group (used by
+    /// `FileDecoder` to distinguish 0-row filtered RGs).
     pub(super) total_emitted_ever: usize,
     /// Total post-filter surviving rows seen across this row group (used to
-    /// distinguish `FilteredOut` from `OffsetSkipped`).
+    /// distinguish `FilteredOut` from `OffsetSkipped` and as fallback
+    /// numerator for `pages_survival_ratio`).
     pub(super) total_survivors: usize,
-    /// RG-local cursor just past the last batch yielded to the caller.
-    pub(super) emitted_rg_end: usize,
 }
 
 impl RowGroupMetrics {
-    pub(super) fn new(emitted_rg_end: usize) -> Self {
-        Self {
-            handoff: HandoffCounters::default(),
-            total_emitted_ever: 0,
-            total_survivors: 0,
-            emitted_rg_end,
-        }
-    }
-
-    pub(super) fn record_emitted(&mut self, rows: usize, rg_end: usize) {
-        self.handoff.rows_emitted += rows;
+    pub(super) fn record_emitted(&mut self, rows: usize) {
         self.total_emitted_ever += rows;
-        self.emitted_rg_end = self.emitted_rg_end.max(rg_end);
-        self.handoff.decode.rows_emitted += rows as u64;
+        self.decode.rows_emitted += rows as u64;
     }
 }
 
-/// Buffered ready output for one [`RowGroupDecoder`](super::RowGroupDecoder):
-/// queued batches paired with their ending RG-local cursor when columns are
-/// projected, or a single coalesced row count and cursor end for
-/// `Projection::None`.
+/// Buffered ready output for one [`RowGroupStepper`](super::RowGroupStepper):
+/// queued batches when columns are projected, or a single coalesced row count
+/// for `Projection::None`.
 #[derive(Debug)]
 pub(super) enum OutputBuffer {
-    Batches(VecDeque<(IrBatch, usize)>),
-    ProjectionNone { rows: usize, rg_end: usize },
+    Batches(VecDeque<IrBatch>),
+    ProjectionNone { rows: usize },
 }
 
 impl OutputBuffer {
     pub(super) fn new(output_columns: usize) -> Self {
         if output_columns == 0 {
-            Self::ProjectionNone { rows: 0, rg_end: 0 }
+            Self::ProjectionNone { rows: 0 }
         } else {
             Self::Batches(VecDeque::new())
         }
@@ -352,34 +317,26 @@ impl OutputBuffer {
     /// Pops the next queued batch when columns are projected. Always returns
     /// `None` for `Projection::None` so incremental filtering never emits a
     /// partial 0-column count mid-row-group.
-    pub(super) fn pop_batch(&mut self) -> Option<(IrBatch, usize)> {
+    pub(super) fn pop_batch(&mut self) -> Option<IrBatch> {
         match self {
             Self::Batches(batches) => batches.pop_front(),
             Self::ProjectionNone { .. } => None,
         }
     }
 
-    pub(super) fn push_batch(&mut self, batch: IrBatch, end: usize) {
+    pub(super) fn push_batch(&mut self, batch: IrBatch) {
         match self {
-            Self::Batches(batches) => batches.push_back((batch, end)),
-            Self::ProjectionNone { rows, rg_end } => {
+            Self::Batches(batches) => batches.push_back(batch),
+            Self::ProjectionNone { rows } => {
                 *rows += batch.num_rows();
-                *rg_end = (*rg_end).max(end);
             }
         }
     }
 
     pub(super) fn ready_rows(&self) -> usize {
         match self {
-            Self::Batches(batches) => batches.iter().map(|(b, _)| b.num_rows()).sum(),
-            Self::ProjectionNone { rows, .. } => *rows,
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        match self {
-            Self::Batches(batches) => batches.is_empty(),
-            Self::ProjectionNone { rows, .. } => *rows == 0,
+            Self::Batches(batches) => batches.iter().map(IrBatch::num_rows).sum(),
+            Self::ProjectionNone { rows } => *rows,
         }
     }
 
@@ -388,34 +345,30 @@ impl OutputBuffer {
             Self::Batches(batches) => {
                 let mut keep = max_rows;
                 let mut trimmed = VecDeque::new();
-                while let Some((batch, end_pos)) = batches.pop_front() {
+                while let Some(batch) = batches.pop_front() {
                     if keep == 0 {
                         break;
                     }
                     if batch.num_rows() <= keep {
                         keep -= batch.num_rows();
-                        trimmed.push_back((batch, end_pos));
+                        trimmed.push_back(batch);
                     } else {
-                        trimmed.push_back((
-                            batch.into_slice(0, keep).expect("trim fits batch"),
-                            end_pos,
-                        ));
+                        trimmed.push_back(batch.into_slice(0, keep).expect("trim fits batch"));
                         keep = 0;
                     }
                 }
                 *batches = trimmed;
             }
-            Self::ProjectionNone { rows, .. } => {
+            Self::ProjectionNone { rows } => {
                 *rows = (*rows).min(max_rows);
             }
         }
     }
 
-    pub(super) fn carry_projection_none(&mut self, add_rows: usize, end: usize) {
+    pub(super) fn carry_projection_none(&mut self, add_rows: usize) {
         match self {
-            Self::ProjectionNone { rows, rg_end } => {
+            Self::ProjectionNone { rows } => {
                 *rows += add_rows;
-                *rg_end = (*rg_end).max(end);
             }
             Self::Batches(_) => {
                 debug_assert_eq!(
@@ -426,47 +379,32 @@ impl OutputBuffer {
         }
     }
 
-    pub(super) fn take_projection_none_raw(&mut self, min_rg_end: usize) -> (usize, usize) {
+    pub(super) fn take_projection_none_raw(&mut self) -> usize {
         match self {
-            Self::ProjectionNone { rows, rg_end } => {
-                let taken_rows = std::mem::take(rows);
-                let taken_end = std::mem::take(rg_end).max(min_rg_end);
-                (taken_rows, taken_end)
-            }
-            Self::Batches(_) => (0, min_rg_end),
+            Self::ProjectionNone { rows } => std::mem::take(rows),
+            Self::Batches(_) => 0,
         }
     }
 
     pub(super) fn take_projection_none(
         &mut self,
         schema: &Arc<IrSchema>,
-        min_rg_end: usize,
-    ) -> Result<Option<(IrBatch, usize)>> {
-        let (rows, rg_end) = self.take_projection_none_raw(min_rg_end);
+    ) -> Result<Option<IrBatch>> {
+        let rows = self.take_projection_none_raw();
         if rows == 0 {
             return Ok(None);
         }
-        let batch = IrBatch::try_new(Arc::clone(schema), Vec::new(), rows)?;
-        Ok(Some((batch, rg_end)))
+        Ok(Some(IrBatch::try_new(
+            Arc::clone(schema),
+            Vec::new(),
+            rows,
+        )?))
     }
 }
 
-/// Counters transferred from a partly-decoded
-/// [`RowGroupDecoder`](super::RowGroupDecoder) back to
-/// [`FileDecoder`](crate::FileDecoder) on mid-row-group hand-off.
-pub(crate) struct HandoffStats {
-    pub(crate) metrics: DecodeMetrics,
-    pub(crate) filter_metrics: Vec<FilterMetrics>,
-    pub(crate) filter_input_rows: Vec<u64>,
-    pub(crate) pages_survival_ratio: Option<f64>,
-    pub(crate) payload_bytes_survival_ratio: Option<f64>,
-}
-
-/// Tracks distinct candidate and surviving payload pages (both counts for
-/// [`RowGroupReport::pages_survival_ratio`](crate::RowGroupReport::pages_survival_ratio)
-/// and compressed bytes for adaptive
-/// fetch policy decisions), recorded per window right after filter evaluation
-/// (before `OFFSET`/`LIMIT`) and reset on mid-RG hand-off.
+/// Tracks distinct candidate and surviving payload pages (both counts and
+/// compressed bytes for adaptive fetch policy decisions), recorded per window
+/// right after filter evaluation (before `OFFSET`/`LIMIT`).
 #[derive(Debug)]
 pub(super) struct PayloadPageTracker {
     oi: ValidatedOffsetIndex,
@@ -489,15 +427,6 @@ impl PayloadPageTracker {
             touched_pages: 0,
             touched_bytes: 0,
         }
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.highest_candidate = None;
-        self.candidate_pages = 0;
-        self.candidate_bytes = 0;
-        self.highest_touched = None;
-        self.touched_pages = 0;
-        self.touched_bytes = 0;
     }
 
     pub(super) fn record_candidates(&mut self, rg_start: usize, pre_filter_sel: &WindowSelection) {
@@ -659,8 +588,7 @@ pub(crate) struct LeafChunk {
 
 /// Compile-time witness that every remaining required byte range of a
 /// [`RowGroupStepper`](super::RowGroupStepper) has been flushed into its state,
-/// ensuring standalone [`RowGroupDecoder`](super::RowGroupDecoder) stepping
-/// cannot request additional leaves.
+/// ensuring resident stepping cannot request additional leaves.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Resident(());
 
@@ -683,7 +611,7 @@ impl Resident {
     /// Witnesses residency for unit tests built over already-open leaf decoders.
     #[cfg(test)]
     #[inline]
-    pub(super) const fn for_test() -> Self {
+    pub(crate) const fn for_test() -> Self {
         Self(())
     }
 }
@@ -720,13 +648,6 @@ pub(super) enum StepWindow {
 impl StepWindow {
     #[inline]
     pub(super) fn window(&self) -> &RowWindow {
-        match self {
-            Self::Filter(win) | Self::Payload(win) => win,
-        }
-    }
-
-    #[inline]
-    pub(super) fn into_window(self) -> RowWindow {
         match self {
             Self::Filter(win) | Self::Payload(win) => win,
         }
@@ -1025,11 +946,5 @@ mod tests {
         let page_ratio = tracker.touched_pages as f64 / tracker.candidate_pages as f64;
         let byte_ratio = tracker.touched_bytes as f64 / tracker.candidate_bytes as f64;
         assert!(page_ratio < 0.5 && byte_ratio > 0.5);
-
-        tracker.reset();
-        assert_eq!((tracker.candidate_pages, tracker.touched_pages), (0, 0));
-        assert_eq!((tracker.candidate_bytes, tracker.touched_bytes), (0, 0));
-        tracker.record_candidates(20, &WindowSelection::All(10));
-        assert_eq!((tracker.candidate_pages, tracker.candidate_bytes), (1, 100));
     }
 }

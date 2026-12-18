@@ -1,5 +1,7 @@
-//! Tests of [`RowGroupDecoder`] that the file-level tests cannot reach: batches
-//! cut short by a column whose 32-bit offsets would overflow.
+//! Tests of [`RowGroupStepper`] and [`FileDecoder`](super::FileDecoder)
+//! internals: batches cut short by a column whose 32-bit offsets would
+//! overflow, request tracking, adaptive filter ordering, and sparse window
+//! coalescing.
 
 use std::sync::Arc;
 
@@ -10,7 +12,7 @@ use par1_format::metadata::{MetadataOptions, decode_footer};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
 
-use super::{BoundColumn, RowGroupDecoder};
+use super::{BoundColumn, Resident, RowBudget, RowGroupStepper};
 use crate::leaf::FlatLeafDecoder;
 use crate::leaf::tests::{TestChunk, byte_limited_reader};
 use crate::value::{ChunkMeta, ChunkOptions};
@@ -137,7 +139,7 @@ fn a_batch_is_cut_to_its_shortest_column() {
                     ),
                 })
                 .collect();
-            let task = RowGroupDecoder::with_decoders(
+            let task = RowGroupStepper::from_open_decoders(
                 range.clone(),
                 Arc::new(par1_arrow::schema_from_arrow(&schema).unwrap()),
                 columns.into(),
@@ -166,11 +168,15 @@ fn a_batch_is_cut_to_its_shortest_column() {
     }
 }
 
-fn as_arrow_batches(rg: super::RowGroupDecoder) -> Vec<RecordBatch> {
+fn as_arrow_batches(mut rg: RowGroupStepper) -> Vec<RecordBatch> {
     let mut convert =
         par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(rg.schema())).unwrap();
-    rg.map(|batch| convert.convert(batch.unwrap()).unwrap())
-        .collect()
+    let mut budget = RowBudget::default();
+    let mut out = Vec::new();
+    while let Some(batch) = rg.step_resident(Resident::for_test(), &mut budget, None) {
+        out.push(convert.convert(batch.unwrap()).unwrap());
+    }
+    out
 }
 
 /// A 2-row-group, 3-column (`id`, `a`, `b`) Parquet file for `FileDecoder`
@@ -391,7 +397,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
         panic!("expected active filter-first stage");
     };
-    assert!(matches!(stage.phase, DecodePhase::OnDemand { .. }));
+    assert!(matches!(stage.phase, DecodePhase::OnDemand));
     assert_eq!(
         stage.stepper.filter_metrics()[0].rows_out,
         (ROWS / 8) as u64
@@ -493,8 +499,8 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     );
 
     // 1. Manual protocol: decline window-1 filter Prefetch, verify no immediate
-    //    re-issue, complete window-0 Required page, verify single fresh Required
-    //    upgrade on hand-off poll without duplicating before drain.
+    //    re-issue, complete window-0 Required pages and emit batch 0, then verify
+    //    single fresh Required upgrade on window-1 poll without duplicating before drain.
     let mut decoder =
         FileDecoder::try_new(meta.clone(), filter_first_prefetch_options(false)).unwrap();
     assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
@@ -522,23 +528,38 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     );
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, len0);
 
-    // Complete window-0 filter page.
+    // Complete window-0 filter page, then window-0 payload pages to emit batch 0.
     decoder
         .complete(reqs[0].id, slice_for(&file, &reqs[0].range))
         .unwrap();
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
     assert_eq!(decoder.memory_usage().buffered_compressed_bytes, len0);
 
-    // Polling upgrades declined `id` page 1 once to a fresh Required request; a
-    // second poll before draining must not enqueue a duplicate.
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut payload0 = Vec::new();
+    decoder.drain_requests(&mut payload0);
+    assert!(!payload0.is_empty());
+    assert!(
+        !payload0
+            .iter()
+            .any(|r| r.column == Some(0) && r.page == Some(1)),
+        "declined window-1 filter page must not be requested during window-0 payload fetch"
+    );
+    for r in &payload0 {
+        decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+    }
+    let PollDecode::Ready(batch0) = decoder.poll_batch().unwrap() else {
+        panic!("expected window-0 batch");
+    };
+    assert_eq!(
+        par1_arrow::convert::batch_to_arrow(batch0).unwrap(),
+        expected[0].slice(0, 10)
+    );
+
+    // Advancing to window 1 upgrades declined `id` page 1 once to a fresh
+    // Required request; a second poll before draining must not enqueue a duplicate.
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut upgraded = Vec::new();
     decoder.drain_requests(&mut upgraded);
     let id_p1: Vec<_> = upgraded
@@ -558,13 +579,22 @@ fn declined_prefetch_recovers_via_single_required_upgrade_and_sync_dispatcher() 
     for r in &upgraded {
         decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
     }
-    let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
-        panic!("expected Ready after upgraded Required request completed");
+    let batch1 = loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(b) => break b,
+            PollDecode::NeedIo => {
+                let mut more = Vec::new();
+                decoder.drain_requests(&mut more);
+                for r in &more {
+                    decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+                }
+            }
+            other => panic!("expected window-1 batch, got {other:?}"),
+        }
     };
-    let got = as_arrow_batches(rg);
     assert_eq!(
-        got,
-        vec![expected[0].slice(0, 10), expected[0].slice(10, 10)]
+        par1_arrow::convert::batch_to_arrow(batch1).unwrap(),
+        expected[0].slice(10, 10)
     );
 
     // 2. Real SyncDispatcher + IoScheduler with `max_buffered_bytes = 0`
@@ -635,10 +665,27 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     decoder
         .complete(reqs[0].id, slice_for(&file, &reqs[0].range))
         .unwrap();
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    // Finish window 0 (payload pages + batch 0).
+    let batch0 = loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(b) => break b,
+            PollDecode::NeedIo => {
+                let mut more = Vec::new();
+                decoder.drain_requests(&mut more);
+                for r in &more {
+                    decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+                }
+            }
+            other => panic!("expected window-0 batch, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        par1_arrow::convert::batch_to_arrow(batch0).unwrap(),
+        expected[0].slice(0, 10)
+    );
+
+    // Advancing to window 1 upgrades the failed prefetch to a fresh Required request.
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut upgraded = Vec::new();
     decoder.drain_requests(&mut upgraded);
     let id_p1: Vec<_> = upgraded
@@ -651,21 +698,27 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
     for r in &upgraded {
         decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
     }
-    let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
-        panic!("expected Ready after failed prefetch upgraded to Required");
+    let batch1 = loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(b) => break b,
+            PollDecode::NeedIo => {
+                let mut more = Vec::new();
+                decoder.drain_requests(&mut more);
+                for r in &more {
+                    decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+                }
+            }
+            other => panic!("expected window-1 batch, got {other:?}"),
+        }
     };
-    let got = as_arrow_batches(rg);
     assert_eq!(
-        got,
-        vec![expected[0].slice(0, 10), expected[0].slice(10, 10)]
+        par1_arrow::convert::batch_to_arrow(batch1).unwrap(),
+        expected[0].slice(10, 10)
     );
 
     // 2. Declined Required still fails the read immediately and on next poll.
     let mut dec_req = FileDecoder::try_new(meta.clone(), ReadOptions::default()).unwrap();
-    assert!(matches!(
-        dec_req.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    assert!(matches!(dec_req.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut reqs = Vec::new();
     dec_req.drain_requests(&mut reqs);
     assert!(matches!(
@@ -673,21 +726,18 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
         Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
     assert!(matches!(
-        (dec_req.poll_row_group()).as_ref().map_err(|e| e.kind()),
+        (dec_req.poll_batch()).as_ref().map_err(|e| e.kind()),
         Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
 
     // 3. Failed Required still fails the next poll with `ParquetError::Io`.
     let mut fail_req = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
-    assert!(matches!(
-        fail_req.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    assert!(matches!(fail_req.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut reqs = Vec::new();
     fail_req.drain_requests(&mut reqs);
     fail_req.fail(reqs[0].id, io::Error::other("disk read error"));
     assert!(matches!(
-        (fail_req.poll_row_group()).as_ref().map_err(|e| e.kind()),
+        (fail_req.poll_batch()).as_ref().map_err(|e| e.kind()),
         Err(par1_format::errors::ParquetErrorKind::Io(_))
     ));
 }
@@ -848,16 +898,35 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
         .unwrap();
     assert_eq!(decoder.memory_usage().buffered_compressed_bytes, 0);
 
-    // Decline prefetches (page 1), complete required (page 0), upgrade via hand-off.
+    // Decline prefetches (page 1), complete required (page 0), drain window 0,
+    // then upgrade declined page 1 to Required on window 1.
     decoder.decline(occ1_reqs[2].id).unwrap();
     decoder.decline(occ1_reqs[3].id).unwrap();
     for r in &occ1_reqs[..2] {
         decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
     }
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    let batch1_0 = loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(b) => break b,
+            PollDecode::NeedIo => {
+                let mut more = Vec::new();
+                decoder.drain_requests(&mut more);
+                assert!(
+                    more.iter()
+                        .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 1)
+                );
+                for r in &more {
+                    decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+                }
+            }
+            other => panic!("expected window-0 batch for plan_idx=1, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        par1_arrow::convert::batch_to_arrow(batch1_0).unwrap(),
+        expected[1].slice(0, 10)
+    );
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut up1 = Vec::new();
     decoder.drain_requests(&mut up1);
     assert!(
@@ -871,12 +940,26 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     for r in &up1 {
         decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
     }
-    let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
-        panic!("expected Ready for plan_idx=1");
+    let batch1_1 = loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(b) => break b,
+            PollDecode::NeedIo => {
+                let mut more = Vec::new();
+                decoder.drain_requests(&mut more);
+                assert!(
+                    more.iter()
+                        .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 1)
+                );
+                for r in &more {
+                    decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+                }
+            }
+            other => panic!("expected window-1 batch for plan_idx=1, got {other:?}"),
+        }
     };
     assert_eq!(
-        as_arrow_batches(rg),
-        vec![expected[1].slice(0, 10), expected[1].slice(10, 10)]
+        par1_arrow::convert::batch_to_arrow(batch1_1).unwrap(),
+        expected[1].slice(10, 10)
     );
 
     // Occurrence 2 (plan_idx = 2, row_group = 1): fail prefetch, upgrade and complete.
@@ -895,10 +978,28 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     for r in &occ2_reqs[..2] {
         decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
     }
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    let batch2_0 = loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(b) => break b,
+            PollDecode::NeedIo => {
+                let mut more = Vec::new();
+                decoder.drain_requests(&mut more);
+                assert!(
+                    more.iter()
+                        .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 2)
+                );
+                for r in &more {
+                    decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+                }
+            }
+            other => panic!("expected window-0 batch for plan_idx=2, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        par1_arrow::convert::batch_to_arrow(batch2_0).unwrap(),
+        expected[1].slice(0, 10)
+    );
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut up2 = Vec::new();
     decoder.drain_requests(&mut up2);
     assert!(
@@ -912,15 +1013,29 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
     for r in &up2 {
         decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
     }
-    let PollDecode::Ready(rg) = decoder.poll_row_group().unwrap() else {
-        panic!("expected Ready for plan_idx=2");
+    let batch2_1 = loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(b) => break b,
+            PollDecode::NeedIo => {
+                let mut more = Vec::new();
+                decoder.drain_requests(&mut more);
+                assert!(
+                    more.iter()
+                        .all(|r| decoder.ledger.get(r.id).unwrap().key.plan_idx() == 2)
+                );
+                for r in &more {
+                    decoder.complete(r.id, slice_for(&file, &r.range)).unwrap();
+                }
+            }
+            other => panic!("expected window-1 batch for plan_idx=2, got {other:?}"),
+        }
     };
     assert_eq!(
-        as_arrow_batches(rg),
-        vec![expected[1].slice(0, 10), expected[1].slice(10, 10)]
+        par1_arrow::convert::batch_to_arrow(batch2_1).unwrap(),
+        expected[1].slice(10, 10)
     );
     assert!(matches!(
-        decoder.poll_row_group().unwrap(),
+        decoder.poll_batch().unwrap(),
         PollDecode::Finished
     ));
     assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
@@ -1016,7 +1131,7 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
     let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
         panic!("expected active FilterFirst stage");
     };
-    assert!(matches!(stage.phase, DecodePhase::OnDemand { .. }));
+    assert!(matches!(stage.phase, DecodePhase::OnDemand));
     assert_eq!(stage.stepper.buffered_bytes_with(decoder.budget), id_len0);
 
     let mut payload_reqs = Vec::new();
@@ -1038,7 +1153,7 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
     let ActiveRowGroup::RowGroup(stage) = &decoder.active else {
         panic!("expected FilterFirst stage paused before window 1");
     };
-    assert!(matches!(stage.phase, DecodePhase::OnDemand { .. }));
+    assert!(matches!(stage.phase, DecodePhase::OnDemand));
     assert_eq!(stage.stepper.buffered_bytes_with(decoder.budget), 0);
     assert_eq!(
         stage.stepper.metrics().compressed_bytes_consumed,
@@ -1057,8 +1172,8 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use par1_ir::bitmap::BitBuilder;
     use par1_ir::{BitBuf, IrBatch};
 
-    use super::FilterMetrics;
     use super::adaptive::{AdaptiveFeedback, cold_filter_keys, rank_adaptive_filters};
+    use super::metrics::FilterMetrics;
     use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
         ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder, ScalarValue,
@@ -1893,4 +2008,106 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     }
     assert_eq!(rows_out, 3);
     assert_eq!(bloom_rounds, 1);
+}
+
+#[test]
+fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
+    use arrow_array::Int64Array;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+
+    use super::{FileDecoder, PollDecode, ReadOptions};
+    use crate::ParquetReader;
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::metadata::OpenOptions;
+    use crate::settings::{FetchPolicy, Projection, PruningOptions};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(16)
+            .with_max_row_group_rows(Some(32))
+            .with_statistics(StatisticsLevel::Page),
+    )
+    .unwrap();
+    for rg in 0..2i64 {
+        let base = rg * 100;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..32).map(|i| base + i))),
+                Arc::new(Int64Array::from_iter_values((0..32).map(|i| base + i * 10))),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
+
+    let mut decoder = FileDecoder::try_new(
+        meta,
+        ReadOptions::new()
+            .with_projection(Projection::names(["val"]))
+            .with_filter(Filter::Pred {
+                target: ColumnTarget::Name("id".into()),
+                pred: ColumnPred::Range {
+                    lower: Some((ScalarValue::Int64(0), true)),
+                    upper: None,
+                },
+                null_allowed: false,
+            })
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_batch_size(16),
+    )
+    .unwrap();
+
+    let mut reqs = Vec::new();
+    let mut poll_one_batch = |r: &mut FileDecoder| -> Option<par1_ir::IrBatch> {
+        loop {
+            match r.poll_batch().unwrap() {
+                PollDecode::Ready(b) => return Some(b),
+                PollDecode::NeedIo => {
+                    r.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        r.complete(req.id, slice_for(&file, &req.range)).unwrap();
+                    }
+                }
+                PollDecode::RowGroupSkipped { .. } => {}
+                PollDecode::Finished => return None,
+            }
+        }
+    };
+
+    // First batch (16 of 32 rows) -> mid-RG in OnDemand phase.
+    let b1 = poll_one_batch(&mut decoder).unwrap();
+    assert_eq!(b1.num_rows(), 16);
+    assert!(!decoder.is_at_row_group_boundary());
+
+    // Second batch exhausts RG 0 (32 of 32 rows) -> must report at boundary.
+    let b2 = poll_one_batch(&mut decoder).unwrap();
+    assert_eq!(b2.num_rows(), 16);
+    assert!(
+        decoder.is_at_row_group_boundary(),
+        "exhausted OnDemand row group must report at row-group boundary"
+    );
+
+    // Same when tighten_limit(0) drains a mid-RG OnDemand row group (RG 1).
+    let b3 = poll_one_batch(&mut decoder).unwrap();
+    assert_eq!(b3.num_rows(), 16);
+    assert!(!decoder.is_at_row_group_boundary());
+    decoder.tighten_limit(0);
+    assert!(
+        decoder.is_at_row_group_boundary(),
+        "limit-exhausted OnDemand row group must report at row-group boundary"
+    );
 }

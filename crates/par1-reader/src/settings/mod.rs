@@ -339,14 +339,6 @@ impl RowGroupSpec {
 /// filters. Fetching filter columns first ([`Self::FilterFirst`]) avoids
 /// reading excluded payload pages (when an `OffsetIndex` is available) at the
 /// cost of an extra round trip per row group.
-///
-/// [`Self::FilterFirst`] applies only to batch-streaming reads
-/// ([`FileDecoder::poll_batch`](crate::FileDecoder::poll_batch),
-/// [`ParquetReader`](crate::ParquetReader), and
-/// [`AsyncParquetReader`](crate::AsyncParquetReader)). Calling
-/// [`FileDecoder::poll_row_group`](crate::FileDecoder::poll_row_group) always
-/// materializes the row group's needed bytes upfront into a self-contained
-/// [`RowGroupDecoder`](crate::RowGroupDecoder).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FetchPolicy {
@@ -362,8 +354,7 @@ pub enum FetchPolicy {
     RowGroup,
     /// Fetches filter columns first, then requests only the payload pages
     /// containing surviving rows (requires an `OffsetIndex` to skip individual
-    /// payload pages). Applies only to batch-streaming reads, not
-    /// [`FileDecoder::poll_row_group`](crate::FileDecoder::poll_row_group).
+    /// payload pages).
     FilterFirst,
 }
 

@@ -33,8 +33,7 @@ macro_rules! check_module_paths {
         None::<reader::reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
 
     same_types!(reader, decoder;
-        DecodeMetrics, FileDecoder, FilterMetrics, MemoryUsage, RowGroupDecoder,
-        RowGroupReport, SkipReason,
+        DecodeMetrics, FileDecoder, MemoryUsage, SkipReason,
     );
     let _: Option<reader::PollDecode<()>> = None::<decoder::PollDecode<()>>;
 
@@ -81,12 +80,12 @@ fn native_reader_module_paths() {
 fn reader_root_paths() {
     same_types!(par1, reader;
         BloomFilterLoader, ColumnPred, ColumnTarget, DecodeMetrics, FetchId, FetchPolicy,
-        FieldMatching, FileDecoder, Filter, FilterMetrics, FilterOrder, IoBudget, IoFetch,
-        IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder,
-        OpenOptions, PageIndexLoader, PageIndexPolicy, ParquetError, ParquetPageIndex,
-        PreparedMetadata, Projection, PruningOptions, RangeKind, ReadOptions, RequestId,
-        RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
-        SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+        FieldMatching, FileDecoder, Filter, FilterOrder, IoBudget, IoFetch, IoHints, IoIntent,
+        IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions,
+        PageIndexLoader, PageIndexPolicy, ParquetError, ParquetPageIndex, PreparedMetadata,
+        Projection, PruningOptions, RangeKind, ReadOptions, RequestId, RowGroupSpec, RowSelection,
+        RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode,
+        VirtualColumn,
     );
     same_traits!(par1, reader;
         AsyncReadAt, BatchFilter, ColumnFilter, DynamicFilter, PageIndexProvider, ReadAt,
@@ -108,7 +107,6 @@ fn reader_native_signatures() {
     type DecodeBatch = par1::Result<par1::PollDecode<IrBatch>>;
     type NextBatch = Option<par1::Result<IrBatch>>;
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
-    let _: fn(&mut par1::RowGroupDecoder) -> NextBatch = par1::RowGroupDecoder::next_batch;
     let _: fn(&mut par1::FileDecoder) -> DecodeBatch = par1::FileDecoder::poll_batch;
     let _: fn(&par1::PreparedMetadata, &IrSchema) -> par1::Result<par1::PreparedMetadata> =
         par1::PreparedMetadata::with_requested_schema;

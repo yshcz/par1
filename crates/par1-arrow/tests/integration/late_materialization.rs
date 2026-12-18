@@ -985,7 +985,7 @@ fn payload_lookahead_reduces_total_rounds_without_delaying_first_batch() {
 }
 
 #[test]
-fn prefetched_nested_pages_are_reused_when_handing_off_a_row_group() {
+fn prefetched_nested_pages_are_reused_across_batches() {
     const PAGE_ROWS: usize = 32;
     const ROWS: usize = 5 * PAGE_ROWS;
     let selected = [1, 2 * PAGE_ROWS + 1, 4 * PAGE_ROWS + 1];
@@ -1036,90 +1036,88 @@ fn prefetched_nested_pages_are_reused_when_handing_off_a_row_group() {
         pred: ColumnPred::Eq(ScalarValue::Bool(true)),
         null_allowed: false,
     };
-    for handoff_after_batch in [false, true] {
-        let mut decoder = FileDecoder::try_new(
-            metadata.clone(),
-            ReadOptions::new()
-                .with_io_hints(IoHints::REMOTE)
-                .with_projection(Projection::names(["items"]))
-                .with_batch_size(ROWS)
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_fetch_policy(FetchPolicy::FilterFirst)
-                .with_filter(filter.clone()),
-        )
-        .unwrap();
-        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
-        answer_all(&mut decoder, &bytes);
-        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
-        let mut requests = Vec::new();
-        decoder.drain_requests(&mut requests);
-        let speculative: Vec<_> = requests
-            .iter()
-            .filter(|r| r.intent == IoIntent::Prefetch && r.column == Some(1))
-            .map(|r| r.page.unwrap())
-            .collect();
-        assert_eq!(speculative, ordinals[1..]);
-        let mut outstanding_tail = None;
-        for req in &requests {
-            if req.intent == IoIntent::Prefetch
-                && req.column == Some(1)
-                && req.page == Some(ordinals[2])
-            {
-                outstanding_tail = Some(req);
-            } else {
-                decoder
-                    .complete(req.id, bytes.read_at(req.range.clone()).unwrap())
-                    .unwrap();
-            }
+    let mut decoder = FileDecoder::try_new(
+        metadata,
+        ReadOptions::new()
+            .with_io_hints(IoHints::REMOTE)
+            .with_projection(Projection::names(["items"]))
+            .with_batch_size(ROWS)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_filter(filter),
+    )
+    .unwrap();
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    answer_all(&mut decoder, &bytes);
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut requests = Vec::new();
+    decoder.drain_requests(&mut requests);
+    let speculative: Vec<_> = requests
+        .iter()
+        .filter(|r| r.intent == IoIntent::Prefetch && r.column == Some(1))
+        .map(|r| r.page.unwrap())
+        .collect();
+    assert_eq!(speculative, ordinals[1..]);
+    let mut outstanding_tail = None;
+    for req in &requests {
+        if req.intent == IoIntent::Prefetch
+            && req.column == Some(1)
+            && req.page == Some(ordinals[2])
+        {
+            outstanding_tail = Some(req);
+        } else {
+            decoder
+                .complete(req.id, bytes.read_at(req.range.clone()).unwrap())
+                .unwrap();
         }
-        assert!(outstanding_tail.is_some());
-
-        let mut batches = Vec::new();
-        if handoff_after_batch {
-            let PollDecode::Ready(batch) = decoder.poll_batch().unwrap() else {
-                panic!("expected a batch before handoff");
-            };
-            batches.push(batch);
-        }
-        loop {
-            match decoder.poll_row_group().unwrap() {
-                PollDecode::NeedIo => {
-                    for req in answer_all(&mut decoder, &bytes) {
-                        assert!(!requests.iter().any(|previous| previous.range == req.range));
-                    }
-                    if let Some(req) = outstanding_tail.take() {
-                        decoder
-                            .complete(req.id, bytes.read_at(req.range.clone()).unwrap())
-                            .unwrap();
-                    }
-                }
-                PollDecode::Ready(rg) => batches.extend(rg.map(Result::unwrap)),
-                PollDecode::Finished => break,
-                other @ PollDecode::RowGroupSkipped { .. } => {
-                    panic!("unexpected poll during handoff: {other:?}")
-                }
-            }
-        }
-        let rows: Vec<_> = batches
-            .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_any()
-                    .downcast_ref::<ListArray>()
-                    .unwrap()
-                    .iter()
-            })
-            .map(|row| {
-                let row = row.unwrap();
-                row.as_any()
-                    .downcast_ref::<Int32Array>()
-                    .unwrap()
-                    .values()
-                    .to_vec()
-            })
-            .collect();
-        assert_eq!(rows, selected.map(|r| vec![r as i32, -(r as i32)]));
     }
+    assert!(outstanding_tail.is_some());
+
+    let mut batches = Vec::new();
+    loop {
+        match decoder.poll_batch().unwrap() {
+            PollDecode::NeedIo => {
+                let mut more = Vec::new();
+                decoder.drain_requests(&mut more);
+                for req in &more {
+                    assert!(!requests.iter().any(|previous| previous.range == req.range));
+                    decoder
+                        .complete(req.id, bytes.read_at(req.range.clone()).unwrap())
+                        .unwrap();
+                }
+                if let Some(req) = outstanding_tail.take() {
+                    decoder
+                        .complete(req.id, bytes.read_at(req.range.clone()).unwrap())
+                        .unwrap();
+                }
+            }
+            PollDecode::Ready(batch) => batches.push(batch),
+            PollDecode::Finished => break,
+            other @ PollDecode::RowGroupSkipped { .. } => {
+                panic!("unexpected poll while reusing prefetched nested pages: {other:?}")
+            }
+        }
+    }
+    assert!(outstanding_tail.is_none());
+    let rows: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap()
+                .iter()
+        })
+        .map(|row| {
+            let row = row.unwrap();
+            row.as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(rows, selected.map(|r| vec![r as i32, -(r as i32)]));
 }
 
 #[test]
@@ -2116,7 +2114,7 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
 }
 
 #[test]
-fn mixed_handoff_dynamic_filter_projection_none_adaptive_and_budgets() {
+fn dynamic_filter_projection_none_adaptive_and_budgets() {
     let n = 200usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
@@ -2144,66 +2142,7 @@ fn mixed_handoff_dynamic_filter_projection_none_adaptive_and_budgets() {
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
     let meta = ParquetReader::open_metadata(&file, open).unwrap();
 
-    // A) Mixed poll_batch() -> poll_row_group() mid-RG under FilterFirst!
-    let filter_even = Filter::Column {
-        target: ColumnTarget::Name("k".into()),
-        filter: Arc::new(ModArrayEval(2)),
-    };
-    let expected_mixed = evaluate_file(
-        &file,
-        &meta,
-        &ReferenceQuery {
-            filters: vec![filter_even.clone()],
-            offset: 5,
-            limit: Some(120),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut dec_mixed = FileDecoder::try_new(
-        meta.clone(),
-        ReadOptions::new()
-            .with_filter(filter_even)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_batch_size(30)
-            .with_offset(5)
-            .with_limit(120),
-    )
-    .unwrap();
-    let mut got_mixed = Vec::new();
-    loop {
-        match dec_mixed.poll_batch().unwrap() {
-            PollDecode::Ready(b) => {
-                got_mixed.push(b);
-                break;
-            }
-            PollDecode::NeedIo => {
-                answer_all(&mut dec_mixed, &file);
-            }
-            other => panic!("unexpected before first batch: {other:?}"),
-        }
-    }
-    assert!(!dec_mixed.is_at_row_group_boundary());
-    loop {
-        match dec_mixed.poll_row_group().unwrap() {
-            PollDecode::Ready(rg) => {
-                let mut rg_batches: Vec<RecordBatch> = rg.map(Result::unwrap).collect();
-                got_mixed.append(&mut rg_batches);
-            }
-            PollDecode::RowGroupSkipped { .. } => {}
-            PollDecode::NeedIo => {
-                answer_all(&mut dec_mixed, &file);
-            }
-            PollDecode::Finished => break,
-        }
-    }
-    assert_batches_eq_exact(
-        &got_mixed,
-        &expected_mixed.batches,
-        "mixed poll_batch -> poll_row_group FilterFirst",
-    );
-
-    // B) DynamicFilter tightening mid-RG (None -> k < 10) under FilterFirst.
+    // DynamicFilter tightening mid-RG (None -> k < 10) under FilterFirst.
     let dyn_filter = DynamicSwitch::new(None);
     let mut dec_dyn = FileDecoder::try_new(
         meta.clone(),
@@ -2496,7 +2435,7 @@ fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
 }
 
 #[test]
-fn filter_first_projection_none_handoff_tighten_cancel_and_prefetch_gaps() {
+fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
     let n = 200usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
@@ -2534,58 +2473,7 @@ fn filter_first_projection_none_handoff_tighten_cancel_and_prefetch_gaps() {
         );
     };
 
-    // A) Projection::None + FilterFirst mid-RG handoff to poll_row_group()
-    //    when window 0 matched rows (k < 30) and later windows match 0 rows:
-    //    carried proj_none_rows must be emitted (never dropped or OffsetSkipped).
-    let filter_first_30 = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Range {
-            lower: None,
-            upper: Some((ScalarValue::Int32(30), false)),
-        },
-        null_allowed: false,
-    };
-    let mut dec_handoff = FileDecoder::try_new(
-        meta.clone(),
-        ReadOptions::new()
-            .with_projection(Projection::None)
-            .with_filter(filter_first_30)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_window_bytes(64)
-            .with_prefetch_bytes(0)
-            .with_offset(5)
-            .with_limit(100),
-    )
-    .unwrap();
-    step_until_mid_rg(&mut dec_handoff, 1);
-
-    let mut handoff_rows = 0usize;
-    let mut handoff_skips = Vec::new();
-    loop {
-        match dec_handoff.poll_row_group().unwrap() {
-            PollDecode::Ready(mut rg) => {
-                for b in &mut rg {
-                    handoff_rows += b.unwrap().num_rows();
-                }
-                dec_handoff.report_row_group(rg.into_report());
-            }
-            PollDecode::RowGroupSkipped { row_group, reason } => {
-                handoff_skips.push((row_group, reason));
-            }
-            PollDecode::NeedIo => {
-                answer_all(&mut dec_handoff, &file);
-            }
-            PollDecode::Finished => break,
-        }
-    }
-    assert_eq!(
-        handoff_rows, 25,
-        "carried Projection::None rows (30 - offset 5 = 25) must survive mid-RG handoff"
-    );
-    assert_eq!(handoff_skips, vec![(1, SkipReason::FilteredOut)]);
-
-    // B) Projection::None + FilterFirst mid-RG tighten_limit:
+    // Projection::None + FilterFirst mid-RG tighten_limit:
     //    (i) tighten below accumulated proj_none_rows -> exact tightened count,
     //    (ii) tighten above accumulated proj_none_rows -> total capped at tighten arg,
     //    (iii) tighten to 0 -> 0 rows and LimitReached.

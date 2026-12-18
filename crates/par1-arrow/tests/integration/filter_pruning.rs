@@ -1,8 +1,7 @@
 //! End-to-end differential tests for row filters, external `RowSelection`,
 //! row-group statistics pruning, `Projection::None` with filter-only columns,
 //! `set_row_group_filter_enabled`, and static/dynamic global `OFFSET`/`LIMIT`
-//! across `ParquetReader`, `FileDecoder::poll_batch`,
-//! `FileDecoder::poll_row_group`, and mixed hand-off.
+//! across `ParquetReader` and `FileDecoder::poll_batch`.
 
 use crate::common;
 
@@ -134,31 +133,9 @@ fn run_poll_batch(
     (batches, skips, decoder.metrics())
 }
 
-fn run_poll_row_group(
-    mut decoder: FileDecoder,
-    source: &dyn ReadAt,
-) -> (Vec<RecordBatch>, Vec<(usize, SkipReason)>, DecodeMetrics) {
-    let mut batches = Vec::new();
-    let mut skips = Vec::new();
-    loop {
-        match decoder.poll_row_group().unwrap() {
-            PollDecode::Ready(mut rg) => {
-                for batch in rg.by_ref() {
-                    batches.push(batch.unwrap());
-                }
-                decoder.report_row_group(rg.into_report());
-            }
-            PollDecode::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
-            PollDecode::NeedIo => answer_io(&mut decoder, source),
-            PollDecode::Finished => break,
-        }
-    }
-    (batches, skips, decoder.metrics())
-}
-
-/// Runs `query` via `ParquetReader`, `FileDecoder::poll_batch`, and
-/// `FileDecoder::poll_row_group` across `batch_sizes` and asserts bit-exact
-/// equivalence against `common::reference_eval::evaluate_file`.
+/// Runs `query` via `ParquetReader` and `FileDecoder::poll_batch` across
+/// `batch_sizes` and asserts bit-exact equivalence against
+/// `common::reference_eval::evaluate_file`.
 fn assert_matches_reference(
     source: &Bytes,
     meta: &PreparedMetadata,
@@ -204,17 +181,6 @@ fn assert_matches_reference(
             &pb_batches,
             &expected.batches,
             &format!("{label} [poll_batch bs={batch_size}]"),
-        );
-
-        // 3) FileDecoder::poll_row_group
-        let (prg_batches, _, _) = run_poll_row_group(
-            FileDecoder::try_new(meta.clone(), options()).unwrap(),
-            source,
-        );
-        assert_batches_eq_exact(
-            &prg_batches,
-            &expected.batches,
-            &format!("{label} [poll_row_group bs={batch_size}]"),
         );
     }
 }
@@ -430,85 +396,6 @@ fn duplicate_reordered_plan_selections_offset_limit_and_mutations() {
 }
 
 #[test]
-fn mid_rg_poll_batch_to_poll_row_group_handoff_discontinuous_and_filtered() {
-    let bytes = three_rg_int_file();
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
-
-    // Case A: Discontinuous selection without filters.
-    let specs_a = vec![
-        RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(4, [0..1, 2..4])),
-        RowGroupSpec::all(2).with_selection(RowSelection::from_ranges(4, std::iter::once(1..3))),
-    ];
-    let query_a = ReferenceQuery::new().with_row_group_specs(specs_a.clone());
-    let expected_a = evaluate_file(&bytes, &meta, &query_a).unwrap();
-
-    let mut dec_a = FileDecoder::try_new(
-        meta.clone(),
-        ReadOptions::new()
-            .with_row_group_specs(specs_a)
-            .with_batch_size(1),
-    )
-    .unwrap();
-    let mut out_a = Vec::new();
-    // Pull 1 batch from RG 0 via poll_batch.
-    loop {
-        match dec_a.poll_batch().unwrap() {
-            PollDecode::Ready(b) => {
-                out_a.push(b);
-                break;
-            }
-            PollDecode::NeedIo => answer_io(&mut dec_a, &bytes),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    assert!(!dec_a.is_at_row_group_boundary());
-    // Switch to poll_row_group mid-RG and finish reading.
-    let (rest_a, _, _) = run_poll_row_group(dec_a, &bytes);
-    out_a.extend(rest_a);
-    assert_batches_eq_exact(&out_a, &expected_a.batches, "handoff discontinuous");
-
-    // Case B: Active filter + OFFSET + LIMIT + mid-RG poll_batch -> poll_row_group.
-    let filter = Filter::Pred {
-        target: ColumnTarget::Name("id".into()),
-        pred: ColumnPred::NotEq(ScalarValue::Int32(1)),
-        null_allowed: false,
-    };
-    let query_b = ReferenceQuery::new()
-        .with_filter(filter.clone())
-        .with_offset(1)
-        .with_limit(5);
-    let expected_b = evaluate_file(&bytes, &meta, &query_b).unwrap();
-
-    let mut dec_b = FileDecoder::try_new(
-        meta.clone(),
-        ReadOptions::new()
-            .with_filter(filter)
-            .with_offset(1)
-            .with_limit(5)
-            .with_batch_size(1),
-    )
-    .unwrap();
-    let mut out_b = Vec::new();
-    loop {
-        match dec_b.poll_batch().unwrap() {
-            PollDecode::Ready(b) => {
-                out_b.push(b);
-                break;
-            }
-            PollDecode::NeedIo => answer_io(&mut dec_b, &bytes),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    let (rest_b, _, _) = run_poll_row_group(dec_b, &bytes);
-    out_b.extend(rest_b);
-    assert_batches_eq_exact(
-        &out_b,
-        &expected_b.batches,
-        "handoff filtered with offset+limit",
-    );
-}
-
-#[test]
 fn rg_fully_consumed_by_offset_advances_exact_remainder_to_fully_matched_next_rg() {
     let bytes = three_rg_int_file();
     let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
@@ -533,24 +420,6 @@ fn rg_fully_consumed_by_offset_advances_exact_remainder_to_fully_matched_next_rg
 
     // Verify exact SkipReason::OffsetSkipped on RG 0 and LimitReached on RG 2.
     let dec = FileDecoder::try_new(
-        meta.clone(),
-        ReadOptions::new()
-            .with_filter(filter.clone())
-            .with_offset(3)
-            .with_limit(2)
-            .with_batch_size(2),
-    )
-    .unwrap();
-    let (_, skips_pb, _) = run_poll_batch(dec, &bytes);
-    assert_eq!(
-        skips_pb,
-        vec![
-            (0, SkipReason::OffsetSkipped),
-            (2, SkipReason::LimitReached),
-        ]
-    );
-
-    let dec2 = FileDecoder::try_new(
         meta,
         ReadOptions::new()
             .with_filter(filter)
@@ -559,9 +428,9 @@ fn rg_fully_consumed_by_offset_advances_exact_remainder_to_fully_matched_next_rg
             .with_batch_size(2),
     )
     .unwrap();
-    let (_, skips_prg, _) = run_poll_row_group(dec2, &bytes);
+    let (_, skips_pb, _) = run_poll_batch(dec, &bytes);
     assert_eq!(
-        skips_prg,
+        skips_pb,
         vec![
             (0, SkipReason::OffsetSkipped),
             (2, SkipReason::LimitReached),
@@ -1573,8 +1442,8 @@ fn tighten_limit_trims_dynamic_ready_batches_and_preserves_discontinuous_row_ran
     }
 
     // Discontinuous static selection `[0..2, 7..12]` (12 rows):
-    // emit 2 rows (`0..2`), then `tighten_limit(3)` and switch to `poll_row_group()`.
-    // `row_range().end` must NOT shrink to `2 + 3 = 5` (remaining rows live at `7..10`).
+    // emit 2 rows (`0..2`), then `tighten_limit(3)` and drain via `poll_batch()`.
+    // The tightened static budget must yield the 3 remaining rows at `7..10`.
     let specs =
         vec![RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(12, [0..2, 7..12]))];
     let mut static_dec = FileDecoder::try_new(
@@ -1593,18 +1462,10 @@ fn tighten_limit_trims_dynamic_ready_batches_and_preserves_discontinuous_row_ran
     };
     assert_eq!(b0.num_rows(), 2);
     static_dec.tighten_limit(3);
-    let PollDecode::Ready(mut rest_rg) = static_dec.poll_row_group().unwrap() else {
-        panic!("expected remaining RowGroupDecoder");
-    };
-    assert!(
-        rest_rg.row_range().end >= 10,
-        "discontinuous row_range end {:?} must cover remaining rows at 7..10",
-        rest_rg.row_range()
-    );
-    let rest_vals: Vec<i32> = rest_rg
-        .by_ref()
-        .flat_map(|r| {
-            let b = r.unwrap();
+    let (rest_batches, _, _) = run_poll_batch(static_dec, &bytes);
+    let rest_vals: Vec<i32> = rest_batches
+        .iter()
+        .flat_map(|b| {
             let a = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
             (0..a.len()).map(|i| a.value(i)).collect::<Vec<_>>()
         })
@@ -1761,28 +1622,6 @@ fn adaptive_filter_order_differential_matches_reference_eval() {
                     &expected.batches,
                     &format!("{label} [poll_batch policy={policy:?} bs={batch_size}]"),
                 );
-
-                // Also verify poll_row_group() with report_row_group() matches bit-for-bit.
-                let mut rg_options = ReadOptions::new()
-                    .with_projection(projection.clone())
-                    .with_row_group_specs(specs.clone())
-                    .with_offset(offset)
-                    .with_batch_size(batch_size)
-                    .with_filters(filters.clone())
-                    .with_filter_order(FilterOrder::Adaptive)
-                    .with_fetch_policy(policy);
-                if let Some(lim) = limit {
-                    rg_options = rg_options.with_limit(lim);
-                }
-                let (got_rg, _, _) = run_poll_row_group(
-                    FileDecoder::try_new(meta.clone(), rg_options).unwrap(),
-                    &bytes,
-                );
-                assert_batches_eq_exact(
-                    &got_rg,
-                    &expected.batches,
-                    &format!("{label} [poll_row_group policy={policy:?} bs={batch_size}]"),
-                );
             }
         }
     }
@@ -1881,7 +1720,7 @@ fn adaptive_cold_start_runs_is_null_and_column_before_batch_while_fixed_preserve
 }
 
 #[test]
-fn adaptive_reorders_within_rg_and_across_rgs_via_report_row_group() {
+fn adaptive_reorders_within_rg_and_across_rgs() {
     let schema = schema_of(vec![
         Field::new("a", DataType::Int32, false),
         Field::new("b", DataType::Int32, false),
@@ -1946,44 +1785,20 @@ fn adaptive_reorders_within_rg_and_across_rgs_via_report_row_group() {
     // Window 0 runs ["unselective", "selective"], then Window 1..3 flip to
     // ["selective", "unselective"]!
     let intra_trace = Arc::new(Mutex::new(Vec::new()));
-    let mut dec_rg = FileDecoder::try_new(
+    let dec_rg = FileDecoder::try_new(
         meta.clone(),
         ReadOptions::new()
             .with_row_groups([0])
             .with_batch_size(128)
             .with_filters(make_eval_filters(Arc::clone(&intra_trace)))
-            .with_filter_order(FilterOrder::Adaptive),
+            .with_filter_order(FilterOrder::Adaptive)
+            .with_fetch_policy(FetchPolicy::RowGroup),
     )
     .unwrap();
-    let rg0 = loop {
-        match dec_rg.poll_row_group().unwrap() {
-            PollDecode::Ready(rg) => break rg,
-            PollDecode::NeedIo => answer_io(&mut dec_rg, &bytes),
-            other => panic!("unexpected {other:?}"),
-        }
-    };
-    let mut rg0 = rg0;
-    let rg0_rows: usize = rg0.by_ref().map(|b| b.unwrap().num_rows()).sum();
+    let (rg0_batches, _, rg0_metrics) = run_poll_batch(dec_rg, &bytes);
+    let rg0_rows: usize = rg0_batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(rg0_rows, 26); // 0, 20, 40, ..., 500 -> 26 rows
-    let report0 = rg0.into_report();
-    assert_eq!(report0.row_group, 0);
-    assert_eq!(report0.rows_emitted, 26);
-    assert_eq!(report0.filter_metrics.len(), 2);
-    // Filter 0 dropped 0 rows; Filter 1 dropped 512 - 26 = 486 rows.
-    assert_eq!(report0.filter_metrics[0].rows_dropped(), 0);
-    assert_eq!(report0.filter_metrics[1].rows_dropped(), 486);
-    assert!(
-        report0.filter_metrics[0].rows_in < 512,
-        "after flipping selective ahead of unselective, unselective sees fewer than all 512 rows (saw {})",
-        report0.filter_metrics[0].rows_in
-    );
-    let survival = report0
-        .pages_survival_ratio
-        .expect("filtered RG must report pages_survival_ratio");
-    assert!(
-        (0.0..=1.0).contains(&survival),
-        "pages_survival_ratio must be in [0, 1], got {survival}"
-    );
+    assert_eq!(rg0_metrics.rows_emitted, 26);
     {
         let log = intra_trace.lock().unwrap();
         // Window 0 cold-start order: unselective then selective.
@@ -1995,51 +1810,7 @@ fn adaptive_reorders_within_rg_and_across_rgs_via_report_row_group() {
         );
     }
 
-    // 2. Cross-RG propagation via FileDecoder::report_row_group():
-    // Run RG 0, feed report_row_group(report0), then verify RG 1 starts its
-    // VERY FIRST window with "selective" first!
-    let cross_trace = Arc::new(Mutex::new(Vec::new()));
-    let mut dec_cross = FileDecoder::try_new(
-        meta.clone(),
-        ReadOptions::new()
-            .with_row_groups([0, 1])
-            .with_batch_size(512) // 1 window per RG so RG 0 only runs 1 window!
-            .with_filters(make_eval_filters(Arc::clone(&cross_trace)))
-            .with_filter_order(FilterOrder::Adaptive),
-    )
-    .unwrap();
-    let mut got_reports = Vec::new();
-    loop {
-        match dec_cross.poll_row_group().unwrap() {
-            PollDecode::Ready(mut rg) => {
-                for b in rg.by_ref() {
-                    let _ = b.unwrap();
-                }
-                let rep = rg.into_report();
-                got_reports.push(rep.clone());
-                dec_cross.report_row_group(rep);
-            }
-            PollDecode::NeedIo => answer_io(&mut dec_cross, &bytes),
-            PollDecode::RowGroupSkipped { .. } => {}
-            PollDecode::Finished => break,
-        }
-    }
-    assert_eq!(got_reports.len(), 2);
-    {
-        let log = cross_trace.lock().unwrap();
-        assert_eq!(
-            *log,
-            vec!["unselective", "selective", "selective", "unselective"],
-            "RG 0 runs cold-start order; RG 1 starts immediately with learned order from report_row_group"
-        );
-    }
-    // On RG 1, unselective ran SECOND so it only saw the 26 surviving rows!
-    assert_eq!(got_reports[1].filter_metrics[1].rows_in, 512);
-    assert_eq!(got_reports[1].filter_metrics[1].rows_out, 26);
-    assert_eq!(got_reports[1].filter_metrics[0].rows_in, 26);
-    assert_eq!(got_reports[1].filter_metrics[0].rows_out, 26);
-
-    // 3. Cross-RG propagation in poll_batch() (no manual report_row_group needed):
+    // 2. Cross-RG propagation in poll_batch():
     let batch_trace = Arc::new(Mutex::new(Vec::new()));
     let dec_batch = FileDecoder::try_new(
         meta.clone(),
@@ -2058,7 +1829,7 @@ fn adaptive_reorders_within_rg_and_across_rgs_via_report_row_group() {
         "poll_batch must propagate filter feedback from RG 0 to RG 1"
     );
 
-    // 4. FilterOrder::Fixed never reorders even across windows or RGs:
+    // 3. FilterOrder::Fixed never reorders even across windows or RGs:
     let fixed_trace = Arc::new(Mutex::new(Vec::new()));
     let dec_fixed = FileDecoder::try_new(
         meta,
@@ -2078,263 +1849,7 @@ fn adaptive_reorders_within_rg_and_across_rgs_via_report_row_group() {
 }
 
 #[test]
-fn dropped_duplicated_and_reordered_reports_never_corrupt_offset_limit_or_adaptive_state() {
-    let schema = schema_of(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("k", DataType::Int32, false),
-    ]);
-    let make_rg = |rg: i32| -> RecordBatch {
-        let base = rg * 100;
-        let ids: Int32Array = (0..100).map(|i| base + i).collect();
-        let ks: Int32Array = (0..100).map(|i| i % 5).collect();
-        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(ks)]).unwrap()
-    };
-    let bytes = write_parquet_rgs(&[make_rg(0), make_rg(1), make_rg(2), make_rg(3)]);
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
-
-    let filters = vec![
-        Filter::Pred {
-            target: ColumnTarget::Name("k".into()),
-            pred: ColumnPred::Range {
-                lower: Some((ScalarValue::Int32(0), true)),
-                upper: Some((ScalarValue::Int32(10), true)),
-            },
-            null_allowed: false,
-        },
-        Filter::Pred {
-            target: ColumnTarget::Name("k".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int32(2)),
-            null_allowed: false,
-        },
-    ];
-    let query = ReferenceQuery {
-        projection: Projection::All,
-        row_groups: None,
-        offset: 13,
-        limit: Some(37),
-        filters: filters.clone(),
-    };
-    let expected = evaluate_file(&bytes, &meta, &query).unwrap();
-
-    let mut dec = FileDecoder::try_new(
-        meta,
-        ReadOptions::new()
-            .with_offset(13)
-            .with_limit(37)
-            .with_batch_size(16)
-            .with_filters(filters)
-            .with_filter_order(FilterOrder::Adaptive),
-    )
-    .unwrap();
-
-    let mut batches = Vec::new();
-    let mut deferred_reports = Vec::new();
-    let mut rg_seen = 0usize;
-    loop {
-        match dec.poll_row_group().unwrap() {
-            PollDecode::Ready(mut rg) => {
-                for b in rg.by_ref() {
-                    batches.push(b.unwrap());
-                }
-                let rep = rg.into_report();
-                match rg_seen {
-                    0 => {
-                        // Drop RG 0's report completely.
-                    }
-                    1 => {
-                        // Duplicate RG 1's report 5 times.
-                        for _ in 0..5 {
-                            dec.report_row_group(rep.clone());
-                        }
-                    }
-                    _ => {
-                        // Hold later reports to deliver out of order.
-                        deferred_reports.push(rep);
-                    }
-                }
-                rg_seen += 1;
-            }
-            PollDecode::RowGroupSkipped { .. } => {}
-            PollDecode::NeedIo => answer_io(&mut dec, &bytes),
-            PollDecode::Finished => break,
-        }
-    }
-    // Deliver remaining reports in reverse order after completion.
-    for rep in deferred_reports.into_iter().rev() {
-        dec.report_row_group(rep);
-    }
-
-    assert_batches_eq_exact(
-        &batches,
-        &expected.batches,
-        "missing/duplicated/reordered report_row_group must not affect OFFSET/LIMIT",
-    );
-}
-
-#[test]
-fn pages_survival_ratio_ignores_offset_limit_and_resets_on_mid_rg_handoff() {
-    let schema = schema_of(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("payload", DataType::Utf8, false),
-    ]);
-    let make_rg = |n: i32| -> RecordBatch {
-        let ids: Int32Array = (0..n).collect();
-        let payload: StringArray = (0..n)
-            .map(|i| Some(format!("row-{i:05}-payload")))
-            .collect();
-        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(payload)]).unwrap()
-    };
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(512))
-        .set_data_page_row_count_limit(64)
-        .set_write_batch_size(64)
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .build();
-    let bytes = write_parquet_rgs_with_props(&[make_rg(512), make_rg(512)], props);
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
-
-    // A) 100%-passing ColumnEval filter with OFFSET consuming all of RG 0 and
-    // LIMIT stopping RG 1 after 1 page (64 rows of 512): both RGs must report
-    // pages_survival_ratio == 1.0 (never 0.0 from OFFSET or 1/8 from LIMIT!).
-    let pass_all = Filter::Column {
-        target: ColumnTarget::Name("id".into()),
-        filter: Arc::new(TracingArrayFilter {
-            tag: "pass_all",
-            trace: Arc::new(Mutex::new(Vec::new())),
-            null_matches: false,
-            predicate: |arr| BooleanArray::from(vec![true; arr.len()]),
-        }),
-    };
-    let mut dec_off_lim = FileDecoder::try_new(
-        meta.clone(),
-        ReadOptions::new()
-            .with_projection(Projection::names(["payload"]))
-            .with_offset(512)
-            .with_limit(64)
-            .with_batch_size(64)
-            .with_filter(pass_all),
-    )
-    .unwrap();
-    let mut skipped_rg0 = false;
-    let mut rg1_report = None;
-    loop {
-        match dec_off_lim.poll_row_group().unwrap() {
-            PollDecode::RowGroupSkipped {
-                row_group: 0,
-                reason: SkipReason::OffsetSkipped,
-            } => skipped_rg0 = true,
-            PollDecode::Ready(mut rg) => {
-                let rows: usize = rg.by_ref().map(|b| b.unwrap().num_rows()).sum();
-                assert_eq!(rows, 64);
-                rg1_report = Some(rg.into_report());
-            }
-            PollDecode::NeedIo => answer_io(&mut dec_off_lim, &bytes),
-            PollDecode::Finished => break,
-            other @ PollDecode::RowGroupSkipped { .. } => panic!("unexpected {other:?}"),
-        }
-    }
-    assert!(skipped_rg0);
-    let rep1 = rg1_report.expect("RG 1 report");
-    assert_eq!(
-        rep1.pages_survival_ratio,
-        Some(1.0),
-        "LIMIT after 1 page of a 100%-passing filter must report 1.0 over evaluated pages"
-    );
-
-    // Also verify OFFSET consuming 100% of a handed-out RG (without global
-    // resolve-and-skip): use OFFSET = 500 on 1 RG so 12 rows remain and all 8
-    // pages are evaluated with 100% filter pass -> ratio must be 1.0.
-    let pass_all2 = Filter::Column {
-        target: ColumnTarget::Name("id".into()),
-        filter: Arc::new(TracingArrayFilter {
-            tag: "pass_all2",
-            trace: Arc::new(Mutex::new(Vec::new())),
-            null_matches: false,
-            predicate: |arr| BooleanArray::from(vec![true; arr.len()]),
-        }),
-    };
-    let mut dec_off = FileDecoder::try_new(
-        meta.clone(),
-        ReadOptions::new()
-            .with_row_groups([0])
-            .with_projection(Projection::names(["payload"]))
-            .with_offset(500)
-            .with_batch_size(64)
-            .with_filter(pass_all2),
-    )
-    .unwrap();
-    let rg_off = loop {
-        match dec_off.poll_row_group().unwrap() {
-            PollDecode::Ready(rg) => break rg,
-            PollDecode::NeedIo => answer_io(&mut dec_off, &bytes),
-            other => panic!("unexpected {other:?}"),
-        }
-    };
-    let mut rg_off = rg_off;
-    let emitted: usize = rg_off.by_ref().map(|b| b.unwrap().num_rows()).sum();
-    assert_eq!(emitted, 12);
-    let rep_off = rg_off.into_report();
-    assert_eq!(
-        rep_off.pages_survival_ratio,
-        Some(1.0),
-        "OFFSET-consumed pages must still count as surviving filter pages"
-    );
-
-    // B) Mid-RG hand-off (`poll_batch()` -> `poll_row_group()`):
-    // First half (rows 0..256, 4 pages) passes 100%; second half (rows 256..512,
-    // 4 pages) passes 0%. After `poll_batch()` consumes the first half and hands
-    // off the second half, the handed-out decoder's `into_report()` MUST report
-    // `pages_survival_ratio == Some(0.0)` (no leakage from pre-handoff pages!).
-    let first_half_only = Filter::Column {
-        target: ColumnTarget::Name("id".into()),
-        filter: Arc::new(TracingArrayFilter {
-            tag: "first_half",
-            trace: Arc::new(Mutex::new(Vec::new())),
-            null_matches: false,
-            predicate: |arr| {
-                let ids = arr.as_any().downcast_ref::<Int32Array>().unwrap();
-                (0..ids.len()).map(|i| Some(ids.value(i) < 256)).collect()
-            },
-        }),
-    };
-    let mut dec_handoff = FileDecoder::try_new(
-        meta,
-        ReadOptions::new()
-            .with_row_groups([0])
-            .with_projection(Projection::names(["payload"]))
-            .with_batch_size(128)
-            .with_fetch_policy(FetchPolicy::RowGroup)
-            .with_filter(first_half_only),
-    )
-    .unwrap();
-    let mut pre_rows = 0usize;
-    while pre_rows < 256 {
-        match dec_handoff.poll_batch().unwrap() {
-            PollDecode::Ready(b) => pre_rows += b.num_rows(),
-            PollDecode::NeedIo => answer_io(&mut dec_handoff, &bytes),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    assert_eq!(pre_rows, 256);
-    let mut handed = loop {
-        match dec_handoff.poll_row_group().unwrap() {
-            PollDecode::Ready(rg) => break rg,
-            PollDecode::NeedIo => answer_io(&mut dec_handoff, &bytes),
-            other => panic!("unexpected {other:?}"),
-        }
-    };
-    let post_rows: usize = handed.by_ref().map(|b| b.unwrap().num_rows()).sum();
-    assert_eq!(post_rows, 0);
-    let rep_post = handed.into_report();
-    assert_eq!(
-        rep_post.pages_survival_ratio,
-        Some(0.0),
-        "mid-RG hand_off must reset payload page trackers so pre-handoff survivors do not leak"
-    );
-}
-
-#[test]
-fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior() {
+fn mid_load_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior() {
     let schema = schema_of(vec![
         Field::new("a", DataType::Int32, false),
         Field::new("b", DataType::Int32, false),
@@ -2357,7 +1872,7 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
 
     // Filter 0: ColumnEval on `b` (0 drops on RG 0 -> Bucket 2 in prior_feedback).
     // Filter 1: DynamicColumn on `a` (starts `a >= 0`, 0 drops on RG 0 -> Bucket 2
-    // in prior_feedback; bumped to `a == -999` after RG 1 hand-off).
+    // in prior_feedback; bumped to `a == -999` while RG 1 is awaiting I/O).
     let dyn_filter = MutableDynamicFilter::new(Some(ColumnPred::Range {
         lower: Some((ScalarValue::Int32(0), true)),
         upper: None,
@@ -2383,34 +1898,29 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
             .with_batch_size(32)
             .with_filters(filters)
             .with_filter_order(FilterOrder::Adaptive)
+            .with_fetch_policy(FetchPolicy::RowGroup)
             .with_pruning(no_stats),
     )
     .unwrap();
 
-    // 1. Poll and complete RG 0; report its metrics back to FileDecoder.
-    let mut rg0 = loop {
-        match dec.poll_row_group().unwrap() {
-            PollDecode::Ready(rg) => break rg,
+    // 1. Complete RG 0 via poll_batch().
+    let mut rg0_rows = 0usize;
+    while rg0_rows < 256 {
+        match dec.poll_batch().unwrap() {
+            PollDecode::Ready(b) => rg0_rows += b.num_rows(),
             PollDecode::NeedIo => answer_io(&mut dec, &bytes),
             other => panic!("unexpected {other:?}"),
         }
-    };
-    let rg0_rows: usize = rg0.by_ref().map(|b| b.unwrap().num_rows()).sum();
+    }
     assert_eq!(rg0_rows, 256);
     assert!(eval_calls.load(Ordering::SeqCst) > 0);
-    dec.report_row_group(rg0.into_report());
 
-    // 2. Poll RG 1 (FilterChain::new captures prior_feedback + initial
-    //    dynamic generation 0 while RG 1 is prepared).
-    let mut rg1 = loop {
-        match dec.poll_row_group().unwrap() {
-            PollDecode::Ready(rg) => break rg,
-            PollDecode::NeedIo => answer_io(&mut dec, &bytes),
-            other => panic!("unexpected {other:?}"),
-        }
-    };
+    // 2. Poll once more: finalizes RG 0 (recording prior_feedback) and enters
+    //    RG 1 loading (`FilterRuntime::new` captures prior_feedback + gen 0).
+    assert!(matches!(dec.poll_batch().unwrap(), PollDecode::NeedIo));
 
-    // 3. Tighten DynamicFilter AFTER hand-off and BEFORE RG 1 window 0.
+    // 3. Tighten DynamicFilter AFTER RG 1 FilterRuntime was built and BEFORE
+    //    RG 1 window 0 runs.
     eval_calls.store(0, Ordering::SeqCst);
     dyn_filter.set(Some(ColumnPred::Eq(ScalarValue::Int32(-999))));
 
@@ -2419,17 +1929,16 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
     // DynamicColumn (promoting it to Bucket 1 ahead of Bucket 2 ColumnEval), run
     // DynamicColumn first, drop every row, and short-circuit ColumnEval so it
     // runs 0 times across all windows of RG 1.
-    let rg1_rows: usize = rg1.by_ref().map(|b| b.unwrap().num_rows()).sum();
+    answer_io(&mut dec, &bytes);
+    let (rg1_batches, rg1_skips, _) = run_poll_batch(dec, &bytes);
+    let rg1_rows: usize = rg1_batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(rg1_rows, 0);
+    assert_eq!(rg1_skips, vec![(1, SkipReason::FilteredOut)]);
     assert_eq!(
         eval_calls.load(Ordering::SeqCst),
         0,
-        "post-handoff dynamic generation bump must invalidate stale prior before window 0"
+        "mid-load dynamic generation bump must invalidate stale prior before window 0"
     );
-    let rep1 = rg1.into_report();
-    assert_eq!(rep1.filter_metrics[1].rows_in, 256);
-    assert_eq!(rep1.filter_metrics[1].rows_out, 0);
-    assert_eq!(rep1.filter_metrics[0].rows_in, 0);
 }
 
 fn write_par1_rgs_with_props(
@@ -3420,13 +2929,6 @@ fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
                 }),
         )
         .unwrap();
-        let mut rg = loop {
-            match dec.poll_row_group().unwrap() {
-                PollDecode::Ready(rg) => break rg,
-                PollDecode::NeedIo => answer_io(&mut dec, &bytes),
-                other => panic!("unexpected {other:?}"),
-            }
-        };
         let payloads = |batch: &RecordBatch| {
             batch
                 .column(0)
@@ -3436,13 +2938,21 @@ fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
                 .values()
                 .to_vec()
         };
-        let first = payloads(&rg.next().unwrap().unwrap());
+        let first_batch = loop {
+            match dec.poll_batch().unwrap() {
+                PollDecode::Ready(b) => break b,
+                PollDecode::NeedIo => answer_io(&mut dec, &bytes),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let first = payloads(&first_batch);
         assert_eq!(first, (0..128).collect::<Vec<_>>());
         // With dictionary evaluation, this first window used to prime the old
         // mask. Tighten on the next window's second generation read (after
         // the pre-window adaptive check, just before reading the predicate).
         source.reads_until_tightening.store(2, Ordering::SeqCst);
-        let remaining: Vec<_> = rg.flat_map(|batch| payloads(&batch.unwrap())).collect();
+        let (rem_batches, _, _) = run_poll_batch(dec, &bytes);
+        let remaining: Vec<_> = rem_batches.iter().flat_map(payloads).collect();
         assert_eq!(source.generation.load(Ordering::SeqCst), 1);
         remaining
     };
@@ -3480,6 +2990,7 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
             .with_projection(Projection::All)
             .with_batch_size(32)
             .with_window_bytes(512)
+            .with_fetch_policy(FetchPolicy::RowGroup)
             .with_pruning(PruningOptions::DECODE_ONLY)
             .with_filter(Filter::Dynamic {
                 target: ColumnTarget::Name("k".into()),
@@ -3487,28 +2998,31 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
             }),
     )
     .unwrap();
-    let mut rg = loop {
-        match dec.poll_row_group().unwrap() {
-            PollDecode::Ready(rg) => break rg,
-            PollDecode::NeedIo => answer_io(&mut dec, &bytes),
-            other => panic!("unexpected {other:?}"),
+    let poll_one = |d: &mut FileDecoder| -> RecordBatch {
+        loop {
+            match d.poll_batch().unwrap() {
+                PollDecode::Ready(b) => return b,
+                PollDecode::NeedIo => answer_io(d, &bytes),
+                other => panic!("unexpected {other:?}"),
+            }
         }
     };
-    let b0 = rg.next().unwrap().unwrap();
+    let b0 = poll_one(&mut dec);
     let k0 = b0.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
     assert!(!k0.is_empty());
     assert!(k0.values().iter().all(|&v| v == 1));
 
     // Bump generation 0 -> 1 to `k == 2`: the next window uses the new input.
     dyn_src.set(Some(ColumnPred::Eq(ScalarValue::Int32(2))));
-    let b1 = rg.next().unwrap().unwrap();
+    let b1 = poll_one(&mut dec);
     let k1 = b1.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
     assert!(!k1.is_empty());
     assert!(k1.values().iter().all(|&v| v == 2));
 
     // Bump generation 1 -> 2 to `k == 999` (0 matches): remaining pages yield 0 rows.
     dyn_src.set(Some(ColumnPred::Eq(ScalarValue::Int32(999))));
-    let rem_rows: usize = rg.map(|b| b.unwrap().num_rows()).sum();
+    let (rem_batches, _, _) = run_poll_batch(dec, &bytes);
+    let rem_rows: usize = rem_batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(rem_rows, 0);
 
     // B) DictionaryMemoryBudget fail-open when prefetch_bytes == 0: falls back

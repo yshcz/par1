@@ -1154,18 +1154,19 @@ fn answer_all(decoder: &mut FileDecoder, file: &Bytes, rng: &mut StdRng) -> Vec<
     requests
 }
 
-/// Drives `decoder` with `poll_row_group`, and returns its tasks and skips in
-/// plan order.
-fn all_tasks(
+/// Drives `decoder` with `poll_batch`, returning its batches, skips, and
+/// distinct row groups fetched in plan order.
+fn all_batches(
     decoder: &mut FileDecoder,
     file: &Bytes,
     rng: &mut StdRng,
-) -> (Vec<RowGroupDecoder>, Vec<(usize, SkipReason)>) {
-    let mut tasks = Vec::new();
+) -> (Vec<RecordBatch>, Vec<(usize, SkipReason)>, Vec<usize>) {
+    let mut batches = Vec::new();
     let mut skips = Vec::new();
+    let mut requested_rgs = Vec::new();
     loop {
-        match decoder.poll_row_group().unwrap() {
-            PollDecode::Ready(task) => tasks.push(task),
+        match decoder.poll_batch().unwrap() {
+            PollDecode::Ready(batch) => batches.push(batch),
             PollDecode::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
             PollDecode::NeedIo => {
                 let requests = answer_all(decoder, file, rng);
@@ -1173,19 +1174,25 @@ fn all_tasks(
                 for r in &requests {
                     assert_eq!(r.intent, IoIntent::Required);
                     assert_eq!(r.kind, RangeKind::ColumnChunk);
-                    assert!(r.row_group.is_some() && r.column.is_some());
+                    let rg = r
+                        .row_group
+                        .expect("column chunk request must carry row_group");
+                    assert!(r.column.is_some());
                     assert!(r.range.end <= file.len() as u64);
+                    if requested_rgs.last().copied() != Some(rg as usize) {
+                        requested_rgs.push(rg as usize);
+                    }
                 }
                 // Priorities in read order.
                 assert!(requests.windows(2).all(|w| w[0].priority < w[1].priority));
             }
-            PollDecode::Finished => return (tasks, skips),
+            PollDecode::Finished => return (batches, skips, requested_rgs),
         }
     }
 }
 
 #[test]
-fn tasks_run_anywhere_give_the_same_rows() {
+fn independent_readers_run_in_parallel_give_the_same_rows() {
     let mut rng = StdRng::seed_from_u64(0x5eed_0004);
     for case in 0..25 {
         let (file, settings) = random_file(&mut rng);
@@ -1196,100 +1203,357 @@ fn tasks_run_anywhere_give_the_same_rows() {
             metadata.parquet_metadata().row_groups().len(),
             metadata.parquet_metadata().file_metadata().num_rows() as usize,
         );
-        let mut decoder = FileDecoder::try_new(metadata, read.options()).unwrap();
-        let (tasks, _) = all_tasks(&mut decoder, &file, &mut rng);
-        assert!(decoder.is_at_row_group_boundary());
-        assert_eq!(decoder.next_row_group(), None);
-        let schema = Arc::clone(decoder.schema());
+        let plan_rgs: Vec<usize> = read
+            .row_groups
+            .clone()
+            .unwrap_or_else(|| (0..metadata.parquet_metadata().row_groups().len()).collect());
+        let mut rem_off = read.offset.unwrap_or(0);
+        let mut rem_lim = read.limit;
+        let mut worker_specs = Vec::new();
+        for &rg in &plan_rgs {
+            let rg_rows = metadata.parquet_metadata().row_group(rg).num_rows() as usize;
+            if rem_off >= rg_rows {
+                rem_off -= rg_rows;
+                continue;
+            }
+            let avail = rg_rows - rem_off;
+            let take = match rem_lim {
+                Some(0) => continue,
+                Some(l) => avail.min(l),
+                None => avail,
+            };
+            let local_off = rem_off;
+            rem_off = 0;
+            if let Some(l) = &mut rem_lim {
+                *l -= take;
+            }
+            worker_specs.push((rg, local_off, take));
+        }
 
-        // Each task on its own thread, started in reverse order.
-        let handles: Vec<_> = tasks
+        let schema = Arc::clone(
+            FileDecoder::try_new(metadata.clone(), read.options())
+                .unwrap()
+                .schema(),
+        );
+        let seeds: Vec<u64> = (0..worker_specs.len()).map(|_| rng.random()).collect();
+
+        // Each row-group partition runs an independent FileDecoder on its own
+        // thread sharing one ParquetFile, started in reverse order.
+        let handles: Vec<_> = worker_specs
             .into_iter()
+            .zip(seeds)
             .rev()
-            .map(|task| {
+            .map(|((rg, local_off, take), seed)| {
+                let metadata = metadata.clone();
+                let file = file.clone();
+                let roots = read.roots.clone();
+                let batch_size = read.batch_size;
                 std::thread::spawn(move || {
-                    let mut task = task;
-                    let batches: Vec<RecordBatch> = task.by_ref().map(Result::unwrap).collect();
-                    (batches, task.into_report())
+                    let mut opts = ReadOptions::new()
+                        .with_batch_size(batch_size)
+                        .with_row_groups([rg])
+                        .with_offset(local_off)
+                        .with_limit(take);
+                    if let Some(roots) = roots {
+                        opts = opts.with_projection(Projection::roots(roots));
+                    }
+                    let mut decoder = FileDecoder::try_new(metadata, opts).unwrap();
+                    let mut worker_rng = StdRng::seed_from_u64(seed);
+                    let (batches, _, _) = all_batches(&mut decoder, &file, &mut worker_rng);
+                    assert!(decoder.is_at_row_group_boundary());
+                    assert_eq!(decoder.next_row_group(), None);
+                    let emitted: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                    assert_eq!(decoder.metrics().rows_emitted, emitted as u64);
+                    batches
                 })
             })
             .collect();
         let mut results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         results.reverse();
-        let mut batches = Vec::new();
-        for (task_batches, report) in results {
-            assert_eq!(
-                report.rows_emitted,
-                task_batches
-                    .iter()
-                    .map(RecordBatch::num_rows)
-                    .sum::<usize>()
-            );
-            decoder.report_row_group(report);
-            batches.extend(task_batches);
-        }
+        let batches: Vec<RecordBatch> = results.into_iter().flatten().collect();
         assert_batch_shapes(&batches, &schema, &read);
         let (_, expected) = theirs(&file, &read);
         assert_same_rows(&batches, &expected, &(case, &settings, &read));
-        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(decoder.metrics().rows_emitted, rows as u64);
     }
 }
 
-/// `poll_batch` and `poll_row_group` mixed: a row group decoder taken mid row
-/// group holds the rest of it.
+/// Independent `FileDecoder`s and `ParquetReader`s sharing one `PreparedMetadata`
+/// across threads match single-reader results for unordered aggregation,
+/// ordered merge of repeated row groups (`[2, 0, 2]`), and filtered
+/// `OFFSET`/`LIMIT` merge, while early termination or I/O failure in one
+/// decoder never affects sibling decoders or shared `PreparedMetadata`.
 #[test]
-fn poll_row_group_hands_out_the_rest_of_a_row_group() {
-    let file = simple_file(100, 40);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut rng = StdRng::seed_from_u64(5);
-    let mut decoder = FileDecoder::try_new(meta, ReadOptions::new().with_batch_size(15)).unwrap();
-    let mut batches = Vec::new();
-    let first = loop {
-        match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(batch) => break batch,
-            PollDecode::NeedIo => {
-                answer_all(&mut decoder, &file, &mut rng);
-            }
-            other => panic!("{other:?}"),
+fn multi_reader_parallel_execution_and_fault_isolation() {
+    use std::sync::Barrier;
+
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("group", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_max_row_group_rows(Some(50))
+            .with_data_page_rows(25)
+            .with_statistics(StatisticsLevel::Page),
+    )
+    .unwrap();
+    for rg in 0..4i64 {
+        let base = rg * 100;
+        let ids: Int64Array = (0..50).map(|i| base + i).collect();
+        let groups: Int64Array = (0..50).map(|i| i % 5).collect();
+        let payloads: StringArray = (0..50).map(|i| Some(format!("rg{rg}-row{i:02}"))).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(ids), Arc::new(groups), Arc::new(payloads)],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let bytes = Bytes::from(out);
+    let file = ParquetReader::open_metadata(
+        &bytes,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Optional),
+    )
+    .unwrap();
+
+    let sum_ids = |batches: &[RecordBatch]| -> (usize, i64) {
+        let mut count = 0usize;
+        let mut sum = 0i64;
+        for b in batches {
+            let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            count += ids.len();
+            sum += ids.values().iter().copied().sum::<i64>();
         }
+        (count, sum)
     };
-    assert_eq!(first.num_rows(), 15);
-    assert!(!decoder.is_at_row_group_boundary());
-    assert_eq!(decoder.next_row_group(), Some(1));
-    batches.push(first);
-    let PollDecode::Ready(rest) = decoder.poll_row_group().unwrap() else {
-        panic!()
+
+    // (a)(i) Unordered aggregation across 4 threads sharing one ParquetFile.
+    let single_all: Vec<RecordBatch> = ParquetReader::from_metadata(
+        bytes.clone(),
+        file.clone(),
+        ReadOptions::new().with_batch_size(17),
+    )
+    .unwrap()
+    .map(Result::unwrap)
+    .collect();
+    let expected_agg = sum_ids(&single_all);
+    let agg_handles: Vec<_> = (0..4usize)
+        .map(|rg| {
+            let file = file.clone();
+            let bytes = bytes.clone();
+            std::thread::spawn(move || {
+                let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
+                    bytes,
+                    file,
+                    ReadOptions::new().with_row_groups([rg]).with_batch_size(17),
+                )
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+                sum_ids(&batches)
+            })
+        })
+        .collect();
+    let (par_count, par_sum) = agg_handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .fold((0usize, 0i64), |(c, s), (dc, ds)| (c + dc, s + ds));
+    assert_eq!((par_count, par_sum), expected_agg);
+
+    // (a)(ii) Ordered merge across repeated plan `[2, 0, 2]`.
+    let plan = [2usize, 0, 2];
+    let single_repeated: Vec<RecordBatch> = ParquetReader::from_metadata(
+        bytes.clone(),
+        file.clone(),
+        ReadOptions::new().with_row_groups(plan).with_batch_size(13),
+    )
+    .unwrap()
+    .map(Result::unwrap)
+    .collect();
+    let rep_handles: Vec<_> = plan
+        .iter()
+        .copied()
+        .enumerate()
+        .rev()
+        .map(|(slot, rg)| {
+            let file = file.clone();
+            let bytes = bytes.clone();
+            std::thread::spawn(move || {
+                let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
+                    bytes,
+                    file,
+                    ReadOptions::new().with_row_groups([rg]).with_batch_size(13),
+                )
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+                (slot, batches)
+            })
+        })
+        .collect();
+    let mut rep_parts: Vec<_> = rep_handles.into_iter().map(|h| h.join().unwrap()).collect();
+    rep_parts.sort_by_key(|(slot, _)| *slot);
+    let parallel_repeated: Vec<RecordBatch> =
+        rep_parts.into_iter().flat_map(|(_, bs)| bs).collect();
+    assert_same_rows(&parallel_repeated, &single_repeated, &"repeated [2, 0, 2]");
+
+    // (a)(iii) Filtered OFFSET/LIMIT merge at the consumer in plan order.
+    let filter = Filter::Pred {
+        target: ColumnTarget::Name("group".into()),
+        pred: ColumnPred::In(Arc::from([ScalarValue::Int64(1), ScalarValue::Int64(4)])),
+        null_allowed: false,
     };
-    // The task holds the rest only, and reports the rows it yields.
-    assert_eq!((rest.row_group(), rest.row_range()), (0, 15..40));
-    assert!(decoder.is_at_row_group_boundary());
-    let mut rest = rest;
-    batches.extend(rest.by_ref().map(Result::unwrap));
-    let report = rest.into_report();
-    assert_eq!((report.row_group, report.rows_emitted), (0, 25));
-    assert_eq!(report.metrics.rows_emitted, 25);
-    // The decoder kept the counters of the first batch.
-    assert_eq!(decoder.metrics().rows_emitted, 15);
-    decoder.report_row_group(report);
-    assert_eq!(decoder.metrics().rows_emitted, 40);
-    assert_eq!(decoder.metrics().row_groups_read, 1);
-    loop {
-        match decoder.poll_batch().unwrap() {
-            PollDecode::Ready(batch) => batches.push(batch),
-            PollDecode::NeedIo => {
-                answer_all(&mut decoder, &file, &mut rng);
+    let offset = 7usize;
+    let limit = 19usize;
+    let single_filtered: Vec<RecordBatch> = ParquetReader::from_metadata(
+        bytes.clone(),
+        file.clone(),
+        ReadOptions::new()
+            .with_filter(filter.clone())
+            .with_offset(offset)
+            .with_limit(limit)
+            .with_batch_size(11),
+    )
+    .unwrap()
+    .map(Result::unwrap)
+    .collect();
+    let filt_handles: Vec<_> = (0..4usize)
+        .map(|rg| {
+            let file = file.clone();
+            let bytes = bytes.clone();
+            let filter = filter.clone();
+            std::thread::spawn(move || {
+                ParquetReader::from_metadata(
+                    bytes,
+                    file,
+                    ReadOptions::new()
+                        .with_row_groups([rg])
+                        .with_filter(filter)
+                        .with_batch_size(11),
+                )
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<RecordBatch>>()
+            })
+        })
+        .collect();
+    let mut rem_off = offset;
+    let mut rem_lim = limit;
+    let mut merged_filtered = Vec::new();
+    for handle in filt_handles {
+        for batch in handle.join().unwrap() {
+            if rem_lim == 0 {
+                break;
             }
-            PollDecode::Finished => break,
-            other @ PollDecode::RowGroupSkipped { .. } => panic!("{other:?}"),
+            let len = batch.num_rows();
+            if rem_off >= len {
+                rem_off -= len;
+                continue;
+            }
+            let start = rem_off;
+            rem_off = 0;
+            let take = (len - start).min(rem_lim);
+            rem_lim -= take;
+            merged_filtered.push(batch.slice(start, take));
         }
     }
-    let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
-    assert_eq!(sizes, [15, 15, 10, 15, 15, 10, 15, 5]);
-    let (_, expected) = theirs(&file, &Read::all(100));
-    assert_same_rows(&batches, &expected, &"mixed");
-    assert_eq!(decoder.metrics().rows_emitted, 100);
-    assert_eq!(decoder.metrics().row_groups_read, 3);
+    assert_same_rows(
+        &merged_filtered,
+        &single_filtered,
+        &"parallel filtered offset/limit merge",
+    );
+
+    // (b) Early termination and I/O failure in sibling decoders never affect
+    //     other concurrent FileDecoders or shared ParquetFile metadata.
+    let barrier = Arc::new(Barrier::new(3));
+
+    let early_drop_thread = {
+        let file = file.clone();
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let mut decoder =
+                FileDecoder::try_new(file, ReadOptions::new().with_row_groups([0, 1])).unwrap();
+            assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+            let mut reqs = Vec::new();
+            decoder.drain_requests(&mut reqs);
+            assert!(!reqs.is_empty());
+            barrier.wait();
+            // Drop mid-read with unanswered requests still in flight.
+            drop(decoder);
+        })
+    };
+
+    let failing_thread = {
+        let file = file.clone();
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let mut decoder =
+                FileDecoder::try_new(file, ReadOptions::new().with_row_groups([2, 3])).unwrap();
+            assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+            let mut reqs = Vec::new();
+            decoder.drain_requests(&mut reqs);
+            assert!(!reqs.is_empty());
+            barrier.wait();
+            decoder.fail(reqs[0].id, std::io::Error::other("sibling disk error"));
+            let err = decoder.poll_batch().unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                par1_arrow::reader::ParquetErrorKind::Io(io_err)
+                    if io_err.to_string() == "sibling disk error"
+            ));
+            assert!(decoder.poll_batch().is_err());
+        })
+    };
+
+    let healthy_thread = {
+        let file = file.clone();
+        let bytes = bytes.clone();
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let mut decoder =
+                FileDecoder::try_new(file, ReadOptions::new().with_batch_size(20)).unwrap();
+            let mut rng = StdRng::seed_from_u64(0x7777);
+            let mut synced = false;
+            let mut batches = Vec::new();
+            loop {
+                match decoder.poll_batch().unwrap() {
+                    PollDecode::Ready(b) => batches.push(b),
+                    PollDecode::RowGroupSkipped { .. } => {}
+                    PollDecode::NeedIo => {
+                        if !synced {
+                            synced = true;
+                            barrier.wait();
+                        }
+                        answer_all(&mut decoder, &bytes, &mut rng);
+                    }
+                    PollDecode::Finished => break,
+                }
+            }
+            batches
+        })
+    };
+
+    early_drop_thread.join().unwrap();
+    failing_thread.join().unwrap();
+    let healthy_batches = healthy_thread.join().unwrap();
+    assert_same_rows(&healthy_batches, &single_all, &"healthy sibling reader");
+
+    // Subsequent reads from the shared ParquetFile stay completely unaffected.
+    let after_batches: Vec<RecordBatch> =
+        ParquetReader::from_metadata(bytes, file, ReadOptions::default())
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+    assert_same_rows(&after_batches, &single_all, &"post-fault ParquetFile read");
 }
 
 /// The offset and the limit from the footer alone: row groups outside them
@@ -1305,12 +1569,19 @@ fn offset_and_limit_skip_row_groups_without_io() {
         ReadOptions::new().with_offset(15).with_limit(12),
     )
     .unwrap();
-    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
-    let ranges: Vec<_> = tasks
-        .iter()
-        .map(|t| (t.row_group(), t.row_range()))
-        .collect();
-    assert_eq!(ranges, [(1, 5..10), (2, 0..7)]);
+    let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
+    assert_eq!(fetched_rgs, [1, 2]);
+    let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(sizes, [5, 7]);
+    let (_, expected) = theirs(
+        &file,
+        &Read {
+            offset: Some(15),
+            limit: Some(12),
+            ..Read::all(8192)
+        },
+    );
+    assert_same_rows(&batches, &expected, &"offset 15 limit 12");
     assert_eq!(
         skips,
         [
@@ -1323,13 +1594,13 @@ fn offset_and_limit_skip_row_groups_without_io() {
 
     // A limit of 0 reads nothing.
     let mut decoder = FileDecoder::try_new(meta.clone(), ReadOptions::new().with_limit(0)).unwrap();
-    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
-    assert!(tasks.is_empty() && skips.len() == 5);
+    let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
+    assert!(batches.is_empty() && fetched_rgs.is_empty() && skips.len() == 5);
 
     // An offset past the end.
     let mut decoder = FileDecoder::try_new(meta, ReadOptions::new().with_offset(500)).unwrap();
-    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
-    assert!(tasks.is_empty());
+    let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
+    assert!(batches.is_empty() && fetched_rgs.is_empty());
     assert!(skips.iter().all(|s| s.1 == SkipReason::OffsetSkipped));
 }
 
@@ -1349,10 +1620,7 @@ fn skip_row_group_and_tighten_limit() {
     )
     .unwrap();
     assert_eq!(decoder.next_row_group(), Some(3));
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
     assert_eq!(requests.len(), 2);
@@ -1368,18 +1636,25 @@ fn skip_row_group_and_tighten_limit() {
     }
     assert_eq!(decoder.memory_usage(), MemoryUsage::default());
     assert!(matches!(
-        decoder.poll_row_group().unwrap(),
+        decoder.poll_batch().unwrap(),
         PollDecode::RowGroupSkipped {
             row_group: 3,
             reason: SkipReason::CallerSkipped
         }
     ));
-    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
-    let ranges: Vec<_> = tasks
-        .iter()
-        .map(|t| (t.row_group(), t.row_range()))
-        .collect();
-    assert_eq!(ranges, [(1, 0..10), (4, 0..5)]);
+    let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
+    assert_eq!(fetched_rgs, [1, 4]);
+    let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(sizes, [10, 5]);
+    let (_, expected) = theirs(
+        &file,
+        &Read {
+            row_groups: Some(vec![1, 4]),
+            limit: Some(15),
+            ..Read::all(8192)
+        },
+    );
+    assert_same_rows(&batches, &expected, &"skip rg 3 and 0");
     assert_eq!(skips, [(0, SkipReason::CallerSkipped)]);
 
     // Tightening the limit mid row group, in place.
@@ -1417,17 +1692,23 @@ fn skip_row_group_and_tighten_limit() {
     assert_eq!((metrics.rows_emitted, metrics.row_groups_read), (17, 2));
     assert!(metrics.compressed_bytes_consumed > 0);
 
-    // Tightening to 0 while a row group is fetched.
+    // Tightening to 0 while a row group is fetched forgets its unanswered
+    // requests once the read finishes, so late answers fail as unknown ids.
     let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
+    let mut unanswered = Vec::new();
+    decoder.drain_requests(&mut unanswered);
+    assert!(!unanswered.is_empty());
     decoder.tighten_limit(0);
-    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
-    assert!(tasks.is_empty());
+    let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
+    assert!(batches.is_empty() && fetched_rgs.is_empty());
     assert_eq!(skips.len(), 5);
     assert!(!decoder.set_row_group_filter_enabled(1, false));
+    assert_eq!(decoder.memory_usage(), MemoryUsage::default());
+    let r = &unanswered[0];
+    let data = file.slice(r.range.start as usize..r.range.end as usize);
+    assert!(decoder.complete(r.id, data).is_err());
+    decoder.fail(r.id, std::io::Error::other("late"));
 }
 
 /// A plan that names a row group several times reads it each time, and a
@@ -1440,11 +1721,9 @@ fn duplicate_row_groups_in_a_plan() {
     let plan = [1, 1, 2, 1, 0];
     let mut decoder =
         FileDecoder::try_new(meta.clone(), ReadOptions::new().with_row_groups(plan)).unwrap();
-    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
+    let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
     assert!(skips.is_empty());
-    let groups: Vec<usize> = tasks.iter().map(RowGroupDecoder::row_group).collect();
-    assert_eq!(groups, plan);
-    let batches: Vec<RecordBatch> = tasks.into_iter().flatten().map(Result::unwrap).collect();
+    assert_eq!(fetched_rgs, [1, 2, 1, 0]);
     let (_, expected) = theirs(&file, &Read::all(8192));
     let expected: Vec<RecordBatch> = plan
         .iter()
@@ -1459,18 +1738,13 @@ fn duplicate_row_groups_in_a_plan() {
         ReadOptions::new().with_row_groups(plan).with_limit(15),
     )
     .unwrap();
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     assert!(decoder.skip_row_group(1));
     assert!(!decoder.skip_row_group(1));
-    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
-    let ranges: Vec<_> = tasks
-        .iter()
-        .map(|t| (t.row_group(), t.row_range()))
-        .collect();
-    assert_eq!(ranges, [(2, 0..10), (0, 0..5)]);
+    let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
+    assert_eq!(fetched_rgs, [2, 0]);
+    let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(sizes, [10, 5]);
     assert_eq!(
         skips,
         [
@@ -1517,67 +1791,6 @@ fn skipping_every_row_group_of_a_long_plan() {
     assert_eq!(skipped, count);
 }
 
-/// Tasks handed out by `poll_row_group` keep their rows whatever happens to the
-/// plan after: a skip of their row group, a tighter limit.
-#[test]
-fn plan_changes_leave_tasks_handed_out_alone() {
-    let file = simple_file(50, 10);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut rng = StdRng::seed_from_u64(10);
-    let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
-    let mut out = Vec::new();
-    while out.len() < 2 {
-        match decoder.poll_row_group().unwrap() {
-            PollDecode::Ready(task) => out.push(task),
-            PollDecode::NeedIo => {
-                answer_all(&mut decoder, &file, &mut rng);
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-    // Row groups 0 and 1 are out: they are no longer to come.
-    assert!(!decoder.skip_row_group(0));
-    assert!(!decoder.skip_row_group(1));
-    // Row group 2 is being fetched: skipping it drops its requests.
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
-    let mut unanswered = Vec::new();
-    decoder.drain_requests(&mut unanswered);
-    assert!(decoder.skip_row_group(2));
-    // Rows count from the next row group on: 13 of 3 and 4.
-    decoder.tighten_limit(13);
-    let (tasks, skips) = all_tasks(&mut decoder, &file, &mut rng);
-    let ranges: Vec<_> = tasks
-        .iter()
-        .map(|t| (t.row_group(), t.row_range()))
-        .collect();
-    assert_eq!(ranges, [(3, 0..10), (4, 0..3)]);
-    assert_eq!(skips, [(2, SkipReason::CallerSkipped)]);
-    for task in out.into_iter().chain(tasks) {
-        let mut task = task;
-        let rows: usize = task.by_ref().map(|b| b.unwrap().num_rows()).sum();
-        assert_eq!(rows, task.row_range().len());
-        let report = task.into_report();
-        assert_eq!(report.rows_emitted, rows);
-        decoder.report_row_group(report);
-    }
-    assert_eq!(decoder.metrics().rows_emitted, 33);
-
-    // The requests of row group 2 were never answered: the finished read
-    // forgets them, and an answer to one is then unknown.
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::Finished
-    ));
-    assert_eq!(decoder.memory_usage(), MemoryUsage::default());
-    let r = &unanswered[0];
-    let data = file.slice(r.range.start as usize..r.range.end as usize);
-    assert!(decoder.complete(r.id, data).is_err());
-    decoder.fail(r.id, std::io::Error::other("late"));
-}
-
 #[test]
 fn failed_and_declined_requests_end_the_read() {
     let file = simple_file(50, 10);
@@ -1605,15 +1818,11 @@ fn failed_and_declined_requests_end_the_read() {
             ),
         }
         assert!(decoder.poll_batch().is_err());
-        assert!(decoder.poll_row_group().is_err());
     }
 
     // Answers that do not fit.
     let mut decoder = FileDecoder::try_new(meta, ReadOptions::default()).unwrap();
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
     let r = &requests[0];
@@ -1937,7 +2146,7 @@ fn overlapping_chunk_claims_are_rejected() {
         p.set_row_groups(groups.into());
     });
     let mut decoder = FileDecoder::try_new(overlapping.clone(), ReadOptions::default()).unwrap();
-    let e = decoder.poll_row_group().unwrap_err();
+    let e = decoder.poll_batch().unwrap_err();
     assert!(e.to_string().contains("claim more bytes"), "{e}");
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
@@ -1951,10 +2160,7 @@ fn overlapping_chunk_claims_are_rejected() {
         ReadOptions::new().with_projection(Projection::roots([3])),
     )
     .unwrap();
-    assert!(matches!(
-        decoder.poll_row_group().unwrap(),
-        PollDecode::NeedIo
-    ));
+    assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
     decoder.drain_requests(&mut requests);
     assert_eq!(requests.len(), 1);
     assert!(requests[0].range.end <= file.len() as u64);
@@ -1969,7 +2175,7 @@ fn overlapping_chunk_claims_are_rejected() {
         p.set_row_groups(groups.into());
     });
     let mut decoder = FileDecoder::try_new(huge, ReadOptions::default()).unwrap();
-    assert!(decoder.poll_row_group().is_err());
+    assert!(decoder.poll_batch().is_err());
 }
 
 /// An old parquet-mr writer's chunks are padded, within the file.
@@ -1989,10 +2195,7 @@ fn old_parquet_mr_chunks_are_padded() {
     .unwrap();
     let ranges = |metadata: PreparedMetadata| {
         let mut decoder = FileDecoder::try_new(metadata, ReadOptions::default()).unwrap();
-        assert!(matches!(
-            decoder.poll_row_group().unwrap(),
-            PollDecode::NeedIo
-        ));
+        assert!(matches!(decoder.poll_batch().unwrap(), PollDecode::NeedIo));
         let mut requests = Vec::new();
         decoder.drain_requests(&mut requests);
         requests.into_iter().map(|r| r.range).collect::<Vec<_>>()
@@ -2025,7 +2228,7 @@ fn old_parquet_mr_chunks_are_padded() {
     )
     .unwrap();
     let mut decoder = FileDecoder::try_new(empty, ReadOptions::default()).unwrap();
-    let e = decoder.poll_row_group().unwrap_err();
+    let e = decoder.poll_batch().unwrap_err();
     assert!(e.to_string().contains("no bytes"), "{e}");
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
@@ -2033,7 +2236,7 @@ fn old_parquet_mr_chunks_are_padded() {
 }
 
 /// `DecodeMetrics::{pages_decompressed, pages_skipped}` accurately distinguish
-/// compressed vs uncompressed pages, whole-page skips, and mid-row-group hand-off.
+/// compressed vs uncompressed pages and whole-page skips.
 #[cfg(feature = "snap")]
 #[test]
 fn decode_metrics_count_decompressed_and_skipped_pages() {
@@ -2105,8 +2308,7 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
     );
 
     // 2. Snappy-compressed V1 and V2 files: full read counts decompressed pages
-    //    (> 0, 0 skipped), offset skip counts skipped pages and decompresses fewer,
-    //    and `poll_batch` -> `poll_row_group` hand-off matches without double counting.
+    //    (> 0, 0 skipped) and offset skip counts skipped pages and decompresses fewer.
     for version in [WVer::V1, WVer::V2] {
         let compressed = write_file(WCompression::SNAPPY, version);
         let meta = ParquetReader::open_metadata(&compressed, OpenOptions::default()).unwrap();
@@ -2130,8 +2332,8 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
         // Offset skip over multiple whole pages (on flat column only for V1, and
         // both flat + nested V2 pages on V2)
         let mut off_reader = ParquetReader::from_metadata(
-            compressed.clone(),
-            meta.clone(),
+            compressed,
+            meta,
             ReadOptions::new().with_offset(300).with_batch_size(50),
         )
         .unwrap();
@@ -2147,50 +2349,6 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
             "{version:?}: expected fewer decompressed pages ({}) than full ({})",
             off_m.pages_decompressed,
             full_m.pages_decompressed
-        );
-
-        // Mid-row-group hand-off: take one batch via `poll_batch`, hand off the
-        // rest via `poll_row_group`, report it back, and verify identical totals.
-        let mut rng = StdRng::seed_from_u64(42);
-        let mut decoder =
-            FileDecoder::try_new(meta, ReadOptions::new().with_batch_size(50)).unwrap();
-        let mut handed_off = false;
-        let mut handoff_rows = 0usize;
-        loop {
-            if !handed_off {
-                match decoder.poll_batch().unwrap() {
-                    PollDecode::Ready(b) => {
-                        handoff_rows += b.num_rows();
-                        handed_off = true;
-                    }
-                    PollDecode::NeedIo => {
-                        answer_all(&mut decoder, &compressed, &mut rng);
-                    }
-                    PollDecode::RowGroupSkipped { .. } => {}
-                    PollDecode::Finished => break,
-                }
-            } else {
-                match decoder.poll_row_group().unwrap() {
-                    PollDecode::Ready(mut rg) => {
-                        for b in &mut rg {
-                            handoff_rows += b.unwrap().num_rows();
-                        }
-                        decoder.report_row_group(rg.into_report());
-                    }
-                    PollDecode::NeedIo => {
-                        answer_all(&mut decoder, &compressed, &mut rng);
-                    }
-                    PollDecode::RowGroupSkipped { .. } => {}
-                    PollDecode::Finished => break,
-                }
-            }
-        }
-        assert_eq!(handoff_rows, n);
-        let handoff_m = decoder.metrics();
-        assert_eq!(
-            (handoff_m.pages_decompressed, handoff_m.pages_skipped),
-            (full_m.pages_decompressed, full_m.pages_skipped),
-            "{version:?}: hand-off metrics must match without double counting"
         );
     }
 }

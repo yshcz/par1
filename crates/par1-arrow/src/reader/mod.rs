@@ -10,8 +10,10 @@
 //!   Arrow `RecordBatch`es via [`AsyncParquetReader::next_batch`] over any
 //!   [`AsyncReadAt`] source.
 //! - Pull-driven decoding: [`FileDecoder`] and [`IoScheduler`] let callers
-//!   schedule physical reads externally and hand owned row-group bytes to
-//!   `Send + 'static` [`RowGroupDecoder`] tasks.
+//!   schedule physical reads externally and decode batches in place via
+//!   [`FileDecoder::poll_batch`]. To decode row groups in parallel across
+//!   threads or tasks, clone [`PreparedMetadata`] and drive independent
+//!   [`FileDecoder`] instances with disjoint row-group plans.
 //! - Pruning helpers: [`pruning`] exposes Arrow-typed statistics and Bloom
 //!   filter checks ([`StatisticsConverter`], [`check_bloom_filter`]).
 //!
@@ -97,7 +99,7 @@ mod filter_adapter;
 pub mod pruning;
 mod settings_impl;
 
-pub use decode::{AsyncParquetReader, FileDecoder, ParquetReader, ReadOptions, RowGroupDecoder};
+pub use decode::{AsyncParquetReader, FileDecoder, ParquetReader, ReadOptions};
 pub use fields::{LeafMapping, MetadataDecoder, OpenOptions, PreparedMetadata, SchemaOptions};
 
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
@@ -106,9 +108,7 @@ pub use settings_impl::{
 };
 
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
-pub use par1_reader::decoder::{
-    DecodeMetrics, FilterMetrics, MemoryUsage, PollDecode, RowGroupReport, SkipReason,
-};
+pub use par1_reader::decoder::{DecodeMetrics, MemoryUsage, PollDecode, SkipReason};
 pub use par1_reader::filter::{ColumnPred, ColumnTarget, DynamicFilter, FilterOrder, ScalarValue};
 pub use par1_reader::io;
 pub use par1_reader::io::{
@@ -128,12 +128,9 @@ pub mod reader {
     pub use super::{AsyncParquetReader, ParquetReader, ReadOptions};
 }
 
-/// File and row group decoder state machines.
+/// File decoder state machine and counters.
 pub mod decoder {
-    pub use super::{
-        DecodeMetrics, FileDecoder, FilterMetrics, MemoryUsage, PollDecode, RowGroupDecoder,
-        RowGroupReport, SkipReason,
-    };
+    pub use super::{DecodeMetrics, FileDecoder, MemoryUsage, PollDecode, SkipReason};
 }
 
 /// File metadata and pull-driven metadata loaders.
@@ -170,7 +167,6 @@ const _: () = {
     const fn clone<T: Clone>() {}
 
     send_static::<FileDecoder>();
-    send_static::<RowGroupDecoder>();
     send_static::<ParquetReader<std::fs::File>>();
     send_static::<AsyncParquetReader<Box<dyn AsyncReadAt>>>();
     send_sync_static::<PreparedMetadata>();
@@ -180,14 +176,10 @@ const _: () = {
     send_sync_static::<Filter>();
     send_sync_static::<dyn ArrayFilter>();
     send_sync_static::<dyn BatchFilter>();
-    send_sync_static::<RowGroupReport>();
-    send_sync_static::<FilterMetrics>();
     clone::<PreparedMetadata>();
     clone::<OpenOptions>();
     clone::<SchemaOptions>();
     clone::<ReadOptions>();
-    clone::<RowGroupReport>();
-    clone::<FilterMetrics>();
 };
 
 #[cfg(all(test, feature = "writer", feature = "ipc"))]

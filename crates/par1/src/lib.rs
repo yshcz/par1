@@ -23,9 +23,8 @@
 //! Async drivers use [`AsyncReadAt`] and [`AsyncWriteSink`] and work with
 //! any executor. For `object_store` backends, use [`par1-object-store`].
 //!
-//! To schedule reads yourself, drive [`FileDecoder`] or [`RowGroupDecoder`]
-//! directly. [`IoScheduler`] can group requests according to [`IoHints`]
-//! and [`IoBudget`].
+//! To schedule reads yourself, drive [`FileDecoder`] directly. [`IoScheduler`]
+//! can group requests according to [`IoHints`] and [`IoBudget`].
 //!
 //! # Quick start
 //!
@@ -219,12 +218,12 @@ pub use writer::{
 pub use reader::{
     AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred, ColumnTarget,
     DecodeMetrics, DynamicFilter, FetchId, FetchPolicy, FieldMatching, FileDecoder, Filter,
-    FilterMetrics, FilterOrder, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping,
-    MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
+    FilterOrder, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
+    MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
     ParquetPageIndex, ParquetReader, PollDecode, PreparedMetadata, Projection, PruningOptions,
-    RangeKind, ReadOptions, RequestId, RowGroupDecoder, RowGroupReport, RowGroupSpec, RowSelection,
-    RowSelector, ScalarValue, SchemaOptions, SkipReason, StatisticsConverter,
-    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
+    RangeKind, ReadOptions, RequestId, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
+    SchemaOptions, SkipReason, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+    check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -394,15 +393,12 @@ mod reader_tests {
         let _: fn(usize) -> RowSelection = RowSelection::all;
         let _: fn(Vec<RowSelector>) -> RowSelection = RowSelection::from_selectors;
 
-        // `FileDecoder` and `RowGroupDecoder`
+        // `FileDecoder`
         type D = FileDecoder;
         let _: fn(&mut D, &mut Vec<IoRequest>) = D::drain_requests;
         let _: fn(&mut D, RequestId, _) -> Result<()> = D::complete;
-        let _: fn(&mut D) -> Result<PollDecode<RowGroupDecoder>> = D::poll_row_group;
-        let _: fn(&mut D, RowGroupReport) = D::report_row_group;
+        let _: fn(&mut D) -> Result<PollDecode<ir::IrBatch>> = D::poll_batch;
         let _: fn(&D) -> MemoryUsage = D::memory_usage;
-        let _: fn(RowGroupDecoder) -> RowGroupReport = RowGroupDecoder::into_report;
-        let _: fn(&FilterMetrics) -> u64 = FilterMetrics::rows_dropped;
         let _: fn() -> RequestId = RequestId::fresh;
         let _ = (
             IoIntent::Required,
