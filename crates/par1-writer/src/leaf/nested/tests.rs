@@ -394,7 +394,7 @@ fn hidden_values_do_not_reach_dictionary_statistics_or_bloom() {
 
 #[test]
 fn packed_fills_match_scalar_levels() {
-    use super::{REACHED, fill_aligned, fill_dense_reached, spread_bits};
+    use super::{REACHED, fill_aligned, spread_bits};
     use par1_ir::BitSlice;
 
     let bytes = [
@@ -429,7 +429,7 @@ fn packed_fills_match_scalar_levels() {
                     dense.push(REACHED);
                     reference.push(level(i));
                 }
-                fill_dense_reached(&mut dense, bits, levels);
+                par1_kernel::levels::fill_reached_levels(&mut dense, REACHED, None, bits, levels);
                 assert_eq!(dense, reference);
             }
         }

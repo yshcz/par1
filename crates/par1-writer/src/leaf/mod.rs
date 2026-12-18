@@ -2,7 +2,6 @@
 
 mod nested;
 pub(crate) mod payload;
-mod validity;
 
 use std::sync::Arc;
 
@@ -56,7 +55,7 @@ pub(super) fn required_null_message(field: &IrField) -> String {
 }
 
 /// Destination sink distinguishing strict shredding from per-leaf required-null
-/// deferral (used exclusively by `par1-arrow::LeafColumn`).
+/// deferral (used exclusively by `par1_arrow::LeafColumn`).
 pub(super) enum LeafSink<'a> {
     Strict(&'a mut Vec<WriteLeaf>),
     Deferred(&'a mut Vec<std::result::Result<WriteLeaf, String>>),
@@ -568,7 +567,27 @@ pub(super) fn build_validity(
     Ok(bits.finish_validity())
 }
 
-use validity::validity_window;
+#[inline]
+fn validity_window<C: ColumnInput>(input: C, start: usize, len: usize) -> Result<Option<Validity>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let Some((buf, bit_offset)) = input.validity_buf() else {
+        return Ok(None);
+    };
+    let Some(mask) = input.validity() else {
+        return Err(invalid("validity mask matching validity_buf"));
+    };
+    let windowed = mask.window(start, len)?.verify();
+    if windowed.null_count() == 0 {
+        return Ok(None);
+    }
+    let shifted = bit_offset
+        .checked_add(start)
+        .ok_or_else(|| invalid("validity bit offset overflow"))?;
+    let raw = input.to_raw_buf(buf);
+    Ok(Validity::try_from_raw_matching(raw, shifted, windowed)?)
+}
 
 fn flat_values<C: ColumnInput>(input: C, offset: usize, len: usize) -> Result<FlatLeafValues> {
     let end = offset

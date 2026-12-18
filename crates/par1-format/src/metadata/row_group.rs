@@ -548,8 +548,8 @@ impl RowGroupPools {
 ///
 /// - Fixed-size fields (offsets, sizes, counts, codec, encodings) in one
 ///   contiguous `Copy` array.
-/// - Statistics in a dense optional column that drops in O(1) when every
-///   value fits inline.
+/// - Statistics in a dense optional column that tracks heap-spilled values so
+///   heap-size accounting stays O(1) when every value fits inline.
 /// - [`PageEncodingStats`] and level histograms concatenated into flat
 ///   row-group buffers.
 /// - External `file_path` overrides in a sparse `(column_index, String)` list.

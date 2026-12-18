@@ -2,7 +2,7 @@
 //! `DELTA_LENGTH_BYTE_ARRAY` pages, planned like PLAIN pages and encoded
 //! when complete, and `DELTA_BYTE_ARRAY` pages, encoded as their rows are
 //! taken and cut on their running size estimate. Both take runs of valid
-//! values of the Arrow arrays: offsets windows, gathered ranges with nulls,
+//! values of the input columns: offsets windows, gathered ranges with nulls,
 //! or the values of views.
 
 use par1_format::errors::{ParquetError, Result};

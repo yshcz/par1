@@ -12,7 +12,7 @@
 //!
 //! The generic [`Decoder::skip`] walks arbitrary nested Thrift through a
 //! 14-way type switch on every field header. This module replaces it with two
-//! safe fast paths (`#![forbid(unsafe_code)]`, zero platform intrinsics) while
+//! safe fast paths (pure safe Rust, zero platform intrinsics) while
 //! preserving identical byte boundaries and error semantics (including
 //! [`MAX_SKIP_DEPTH`] and 10-byte varint overflow checks):
 //!
@@ -37,8 +37,6 @@
 //!   chunks.
 //! - `Template` / `Recorder`: exact byte-level syntax mask builder and
 //!   unrolled 16-byte matcher.
-
-#![forbid(unsafe_code)]
 
 use std::fmt;
 
@@ -200,7 +198,7 @@ fn or16(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
 }
 
 /// Evaluates `(buf[..padded_len] & mask[..padded_len]) == pat[..padded_len]`
-/// using balanced trees of 16-byte lanes (`#![forbid(unsafe_code)]`).
+/// using balanced trees of 16-byte lanes in safe Rust.
 ///
 /// Using `first_chunk::<N>()` + `as_chunks::<16>()` avoids panic landing pads
 /// and emits NEON (`and.16b`/`eor.16b`/`orr.16b`) on `aarch64` and SSE2
@@ -757,7 +755,7 @@ enum Mode {
 }
 
 /// Skips Thrift `ColumnChunk` and `RowGroup` structs in wide Parquet footers
-/// using pure safe Rust (`#![forbid(unsafe_code)]`, zero platform intrinsics,
+/// using pure safe Rust (zero platform intrinsics,
 /// zero heap allocation).
 ///
 /// # Three-tier skip hierarchy
