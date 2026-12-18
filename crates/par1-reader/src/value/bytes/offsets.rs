@@ -15,8 +15,8 @@ use par1_kernel::utf8::validate_run;
 use super::select::{select_delta_values, select_plain_bytes_values};
 use super::utf8_run::{invalid_utf8, replaced_len, utf8_replace_overflow, write_replaced};
 use super::{
-    COPY_SLACK, MAX_BUILT_BYTES, MAX_GUESS_BYTES, Utf8Check, Utf8Policy, ValueSnapshot, each_value,
-    fit, page_supply, rows_taken, skip_values, takes_one,
+    COPY_SLACK, MAX_BUILT_BYTES, MAX_GUESS_BYTES, Utf8Check, Utf8Policy, each_value, fit,
+    page_supply, rows_taken, skip_values, takes_one, try_with_checkpoint,
 };
 use crate::page::PageBuffer;
 use crate::selection::MaskSlice;
@@ -579,13 +579,13 @@ impl<O: ByteOffset> ValueDecoder for Offsets<O> {
         let vals = &mask.vals;
         let (saved_offsets, saved_values) = (self.offsets.len(), self.values.len());
         let taken = if self.utf8.is_replace() && !matches!(values, Values::Encoded(_)) {
-            let snap = ValueSnapshot::capture(values);
-            match self.decode_masked_strict(values, vals, ctl.scratch_keys) {
+            match try_with_checkpoint(values, |values| {
+                self.decode_masked_strict(values, vals, ctl.scratch_keys)
+            }) {
                 Ok(taken) => taken,
                 Err(_) => {
                     self.offsets.truncate(saved_offsets);
                     self.values.truncate(saved_values);
-                    snap.restore(values);
                     self.replace_masked(values, vals)?
                 }
             }

@@ -31,18 +31,20 @@ use par1_ir::schema::IrType;
 use par1_ir::{BitBuilder, BitSlice, Validity};
 use par1_kernel::bitops::scatter_bits_by_mask;
 use par1_kernel::bitpack::low_bits;
-use par1_kernel::byte_stream_split::ByteStreamSplitDecoder;
+use par1_kernel::byte_stream_split::BoundByteStreamSplit;
 use par1_kernel::compact::{CompactPrimitive, compact_by_mask};
-use par1_kernel::delta::DeltaByteArrayDecoder;
+use par1_kernel::delta::BoundDeltaByteArray;
 use par1_kernel::dict::gather::{
     decode_dict, decode_dict_fixed, decode_dict_spaced, gather as gather_dict_values,
     select_dict_dense_mask,
 };
+use par1_kernel::levels::BoundLevel;
+#[cfg(test)]
 use par1_kernel::levels::LevelDecoder;
 use par1_kernel::plain::PlainValue;
 use par1_kernel::plain::decode::{self as plain, DecimalNative, Int96Unit, MAX_DECIMAL_LEN};
 use par1_kernel::plain::decode_bytes;
-use par1_kernel::rle::{HybridDecoder, RleBoolDecoder, RleBoolState};
+use par1_kernel::rle::{BoundHybrid, BoundRleBool, RleBoolState};
 use par1_kernel::spread::{spread_bytes_in_place, spread_in_place};
 #[cfg(target_endian = "little")]
 use par1_kernel::validity::compact_copy_into;
@@ -53,12 +55,11 @@ use crate::selection::MaskSlice;
 
 use super::dict_filter::{DictSelectCtl, filter_select_dict_rows};
 use super::{
-    Batch, BindOp, BoundValues, BufMode, ByteValues, ByteValuesState, DecodeCtl, DecoderState,
-    DictCtl, DictEmit, FlbaValues, FlbaValuesState, Indices, IndicesState, IntValues,
-    IntValuesState, Lossy, MaskedStep, Never, PageCtl, SelectCtl, Slots, SparseDictCursor,
-    ValueDecoder, ValueMask, Values, check_nulls_len, default_dictionary_column,
-    enter_dict_dense_mask, finish_masked_slots, indices, reserve, rest, select_dict_values,
-    select_page_via_decode_masked, skip_empty_masked,
+    Batch, BoundValues, BufMode, ByteValues, ByteValuesState, DecodeCtl, DecoderState, DictCtl,
+    DictEmit, FlbaValues, FlbaValuesState, Indices, IndicesState, IntValues, IntValuesState, Lossy,
+    MaskedStep, Never, PageCtl, SelectCtl, Slots, SparseDictCursor, ValueDecoder, ValueMask,
+    Values, check_nulls_len, default_dictionary_column, enter_dict_dense_mask, finish_masked_slots,
+    indices, reserve, rest, select_dict_values, select_page_via_decode_masked, skip_empty_masked,
 };
 
 fn eof(n: usize, width: usize, len: usize) -> ParquetError {
@@ -128,22 +129,13 @@ impl DecoderState for FixedOtherState {
     type Bound<'a> = FixedOther<'a>;
 
     #[inline(always)]
-    fn with_bound<O: BindOp<Self>>(&mut self, section: &[u8], op: O) -> O::Output {
-        let bound = match self {
+    fn bind<'a>(&'a mut self, section: &'a [u8]) -> FixedOther<'a> {
+        match self {
             Self::Int32(s) => FixedOther::Int32(s.bind(section)),
             Self::Int64(s) => FixedOther::Int64(s.bind(section)),
             Self::Flba(s) => FixedOther::Flba(s.bind(section)),
             Self::Bytes(s) => FixedOther::Bytes(s.bind(section)),
-        };
-        let (bound, res) = op.call(bound);
-        match (self, bound) {
-            (Self::Int32(s), FixedOther::Int32(d)) => s.commit(d),
-            (Self::Int64(s), FixedOther::Int64(d)) => s.commit(d),
-            (Self::Flba(s), FixedOther::Flba(d)) => s.commit(d),
-            (Self::Bytes(s), FixedOther::Bytes(d)) => s.commit(d),
-            _ => unreachable!("FixedOther variant matches FixedOtherState"),
         }
-        res
     }
 }
 
@@ -401,7 +393,7 @@ const THROUGH_PLAIN_VALUES: usize = 1024;
 /// `scratch`.
 #[inline]
 fn through_plain<T>(
-    d: &mut DeltaByteArrayDecoder<'_>,
+    d: &mut BoundDeltaByteArray<'_>,
     n: usize,
     width: usize,
     scratch: &mut Vec<u8>,
@@ -1203,7 +1195,7 @@ impl<U: IntervalParts> Plain<U::T> for NarrowInterval<U> {
                 })
             }
             FlbaValues::Split(d) => {
-                let saved = d.clone();
+                let saved = d.fork();
                 let (start, mut dropped) = (out.len(), 0);
                 d.decode_fixed_map::<12, U::T>(n, out, |b| {
                     dropped |= U::dropped(b);
@@ -1619,7 +1611,7 @@ impl<T: Scalar> FixedBatch<T> {
 #[inline(never)]
 fn select_dict_lossy<T: Copy>(
     vals: &MaskSlice<'_>,
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict_values: &[T],
     lossy: &Lossy,
     scratch_keys: &mut Vec<u32>,
@@ -2113,7 +2105,7 @@ impl<T: Scalar + Default> Fixed<T> {
         &self,
         data: &[u8],
         pos: &mut usize,
-        levels: &mut LevelDecoder<'_>,
+        levels: &mut BoundLevel<'_>,
         rows: usize,
     ) -> Result<()> {
         if rows != 0 {
@@ -2209,7 +2201,7 @@ impl<T: Scalar + Default> Fixed<T> {
 /// Decodes selected native `BYTE_STREAM_SPLIT` values directly via sparse
 /// per-plane byte gather (`<= 12.5%`) or L1-hot SIMD transpose + compaction.
 fn select_bss_native<T: PlainValue + CompactPrimitive + Default>(
-    split: &mut ByteStreamSplitDecoder<'_>,
+    split: &mut BoundByteStreamSplit<'_>,
     vals: &MaskSlice<'_>,
     out: &mut Vec<T>,
 ) -> Result<()> {
@@ -2374,7 +2366,7 @@ impl Bool {
 
 /// Appends `n` booleans of `values` to `out`.
 fn decode_bools(
-    values: &mut Values<'_, RleBoolDecoder<'_>, Never>,
+    values: &mut Values<'_, BoundRleBool<'_>, Never>,
     n: usize,
     out: &mut BitBuilder,
 ) -> Result<()> {
@@ -2423,7 +2415,7 @@ impl ValueDecoder for Bool {
 
     fn dense<'a>(
         &mut self,
-        values: &mut Values<'a, RleBoolDecoder<'a>, Never>,
+        values: &mut Values<'a, BoundRleBool<'a>, Never>,
         _page: &PageCtl<'_>,
         n: usize,
     ) -> Result<usize> {
@@ -2433,7 +2425,7 @@ impl ValueDecoder for Bool {
 
     fn spaced<'a>(
         &mut self,
-        values: &mut Values<'a, RleBoolDecoder<'a>, Never>,
+        values: &mut Values<'a, BoundRleBool<'a>, Never>,
         _page: &PageCtl<'_>,
         slots: &Slots<'_>,
     ) -> Result<usize> {
@@ -2450,7 +2442,7 @@ impl ValueDecoder for Bool {
 
     fn skip<'a>(
         &mut self,
-        values: &mut Values<'a, RleBoolDecoder<'a>, Never>,
+        values: &mut Values<'a, BoundRleBool<'a>, Never>,
         n: usize,
     ) -> Result<()> {
         match values {
@@ -2808,7 +2800,7 @@ mod tests {
                         &mut values,
                         &mut SelectCtl {
                             nullable,
-                            levels: &mut levels,
+                            levels: &mut levels.as_bound(),
                             page: &PageCtl::new(&body, 1, start as u64, PAGE_ROWS, BufMode::Auto),
                             sel: &mask.subslice(start, PAGE_ROWS),
                             scratch: &mut scratch,
@@ -2829,9 +2821,10 @@ mod tests {
                     let sel = mask.subslice(start, PAGE_ROWS);
                     let kind = fixed.kind.as_ref();
                     let data = body.as_slice();
+                    let mut bound_levels = levels.as_bound();
                     let mut scalar_ctl = SelectCtl {
                         nullable: true,
-                        levels: &mut levels,
+                        levels: &mut bound_levels,
                         page: &PageCtl::new(&body, 1, start as u64, PAGE_ROWS, BufMode::Auto),
                         sel: &sel,
                         scratch: &mut scratch,
@@ -2901,7 +2894,7 @@ mod tests {
                         &mut truncated,
                         &mut SelectCtl {
                             nullable,
-                            levels: &mut levels,
+                            levels: &mut levels.as_bound(),
                             page: &PageCtl::new(&body, 1, start as u64, PAGE_ROWS, BufMode::Auto),
                             sel: &mask.subslice(start, PAGE_ROWS),
                             scratch: &mut scratch,
@@ -3162,7 +3155,7 @@ mod tests {
                 &mut vals,
                 &mut SelectCtl {
                     nullable: false,
-                    levels: &mut levels,
+                    levels: &mut levels.as_bound(),
                     page: &ctx,
                     sel: &mask,
                     scratch: &mut scratch,
@@ -3259,7 +3252,7 @@ mod tests {
                             vals,
                             &mut SelectCtl {
                                 nullable,
-                                levels: &mut d_levels,
+                                levels: &mut d_levels.as_bound(),
                                 page: &PageCtl::new(&d_buf, 0, 10, ROWS - off, BufMode::Auto),
                                 sel: &sub,
                                 scratch: &mut scratch,
@@ -3325,7 +3318,7 @@ mod tests {
                             vals,
                             &mut SelectCtl {
                                 nullable,
-                                levels: &mut b_levels,
+                                levels: &mut b_levels.as_bound(),
                                 page: &PageCtl::new(&b_buf, 0, 11, ROWS - off, BufMode::Auto),
                                 sel: &sub,
                                 scratch: &mut scratch,

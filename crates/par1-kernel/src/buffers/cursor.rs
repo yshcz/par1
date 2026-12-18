@@ -208,6 +208,40 @@ impl<'a, T> InitCursor<'a, T> {
         self.len = end;
     }
 
+    /// Appends `count` pairs of fixed-size arrays (`2 * N` slots per step)
+    /// produced by `f(0..count)` with a single entry bounds check and a
+    /// pointer-advancing destination register.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[inline(always)]
+    #[expect(
+        unsafe_code,
+        reason = "unaligned paired-array stores inside entry-checked capacity"
+    )]
+    pub(crate) fn write_array_pairs_with<const N: usize>(
+        &mut self,
+        count: usize,
+        mut f: impl FnMut(usize) -> ([T; N], [T; N]),
+    ) where
+        T: Copy,
+    {
+        let end = checked_window(
+            self.len,
+            count,
+            N.checked_mul(2).expect("InitCursor overflow"),
+        );
+        let mut dst = self.buf[self.len..end].as_mut_ptr().cast::<[T; N]>();
+        for i in 0..count {
+            let (lo, hi) = f(i);
+            // SAFETY: [local] `self.buf[self.len..end]` holds `2 * count` writable `[T; N]` slots.
+            unsafe {
+                dst.write_unaligned(lo);
+                dst.add(1).write_unaligned(hi);
+                dst = dst.add(2);
+            }
+        }
+        self.len = end;
+    }
+
     /// Copies all elements of `src` into the cursor.
     #[inline(always)]
     #[expect(

@@ -84,6 +84,11 @@ impl<'a, const K: usize> StridedChunks16<'a, K> {
     }
 
     #[inline(always)]
+    pub(super) fn len(&self) -> usize {
+        self.groups
+    }
+
+    #[inline(always)]
     #[expect(
         unsafe_code,
         reason = "unchecked 16-byte chunk references within validated StridedChunks16 bounds"

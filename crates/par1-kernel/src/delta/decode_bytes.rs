@@ -65,8 +65,8 @@ use std::mem::MaybeUninit;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
 
-use super::decode::DeltaBitPackDecoder;
-use super::state::DeltaBitPackState;
+use super::decode::DeltaBitPackState;
+use super::decode::{BoundDeltaBitPack, DeltaBitPackDecoder, DeltaCursor};
 use crate::buffers::{append_prefixed, append_two, offset_room, reserve};
 #[cfg(doc)]
 use crate::plain::decode::MAX_DECIMAL_LEN;
@@ -215,25 +215,44 @@ const fn length_buf() -> LengthBuf {
     [MaybeUninit::uninit(); LENGTHS]
 }
 
-/// A stream of lengths, decoded up to [`LENGTHS`] at a time into a
+/// Live borrowed stream of lengths, decoded up to [`LENGTHS`] at a time into a
 /// [`LengthBuf`] of the call that reads them.
-#[derive(Debug, Clone)]
-struct Lengths<'a> {
-    decoder: DeltaBitPackDecoder<'a, i32>,
+#[derive(Debug)]
+struct BoundLengths<'a> {
+    decoder: BoundDeltaBitPack<'a, i32>,
     /// What the lengths are of, for errors.
     what: &'static str,
 }
 
-impl<'a> Lengths<'a> {
-    fn new(data: &'a [u8], what: &'static str) -> Result<Self> {
-        Ok(Self {
-            decoder: DeltaBitPackDecoder::try_new_followed(data)?,
-            what,
-        })
-    }
-
+impl<'a> BoundLengths<'a> {
+    #[inline(always)]
     fn len(&self) -> usize {
         self.decoder.len()
+    }
+
+    #[inline(always)]
+    fn fork(&self) -> Lengths<'a> {
+        Lengths {
+            decoder: self.decoder.fork(),
+            what: self.what,
+        }
+    }
+
+    #[inline(always)]
+    fn checkpoint_owned<R>(&mut self, f: impl FnOnce(BoundLengths<'_>) -> Result<R>) -> Result<R> {
+        let what = self.what;
+        self.decoder
+            .checkpoint_owned(|decoder| f(BoundLengths { decoder, what }))
+    }
+
+    #[inline(always)]
+    fn cursor_copy(&self) -> DeltaCursor<u32> {
+        self.decoder.cursor_copy()
+    }
+
+    #[inline(always)]
+    fn restore_cursor(&mut self, saved: DeltaCursor<u32>) {
+        self.decoder.restore_cursor(saved);
     }
 
     /// Decodes the next lengths into `buf`, `want` of them or fewer
@@ -253,12 +272,41 @@ impl<'a> Lengths<'a> {
         Ok(lens)
     }
 
-    /// Gives back the lengths decoded since `saved`, the stream as it was,
-    /// but the first `used` of them.
+    /// Gives back the lengths decoded since `saved`, the stream cursor as it
+    /// was, except for the first `used` of them.
     #[cold]
-    fn give_back(&mut self, saved: Self, used: usize) -> Result<()> {
-        *self = saved;
+    fn give_back(&mut self, saved: DeltaCursor<u32>, used: usize) -> Result<()> {
+        self.decoder.restore_cursor(saved);
         self.decoder.skip(used)
+    }
+}
+
+/// Owned stream of lengths, decoded up to [`LENGTHS`] at a time.
+#[derive(Debug, Clone)]
+struct Lengths<'a> {
+    decoder: DeltaBitPackDecoder<'a, i32>,
+    what: &'static str,
+}
+
+impl<'a> Lengths<'a> {
+    fn new(data: &'a [u8], what: &'static str) -> Result<Self> {
+        Ok(Self {
+            decoder: DeltaBitPackDecoder::try_new_followed(data)?,
+            what,
+        })
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.decoder.len()
+    }
+
+    #[inline(always)]
+    fn as_bound(&mut self) -> BoundLengths<'_> {
+        BoundLengths {
+            decoder: self.decoder.as_bound(),
+            what: self.what,
+        }
     }
 }
 
@@ -317,7 +365,7 @@ fn append_bytes_inline(dst: &mut Vec<u8>, src: &[u8]) -> Result<()> {
 /// from that one on back to the streams. Returns the number of entries `f`
 /// took; an error if the streams run out first.
 fn take_lengths<const K: usize>(
-    mut streams: [&mut Lengths<'_>; K],
+    mut streams: [&mut BoundLengths<'_>; K],
     n: usize,
     mut f: impl FnMut([usize; K]) -> Result<bool>,
 ) -> Result<usize> {
@@ -326,7 +374,7 @@ fn take_lengths<const K: usize>(
     let mut bufs = [length_buf(); K];
     let mut taken = 0;
     while taken < n {
-        let saved: [Lengths<'_>; K] = std::array::from_fn(|i| streams[i].clone());
+        let saved: [DeltaCursor<u32>; K] = std::array::from_fn(|i| streams[i].cursor_copy());
         let mut lens: [&[u32]; K] = [&[]; K];
         for ((l, s), b) in lens.iter_mut().zip(streams.iter_mut()).zip(bufs.iter_mut()) {
             *l = s.next(b, n - taken)?;
@@ -368,45 +416,109 @@ fn decimal<T: DecimalNative>(v: &[u8]) -> Result<T> {
     decimal_from_be(v).ok_or_else(|| decimal_error::<T>(v.len()))
 }
 
+/// Mutable byte-offset cursor inside a `DELTA_LENGTH_BYTE_ARRAY` payload.
+#[derive(Debug, Clone, Copy)]
+struct DeltaLengthCursor {
+    /// Position of the next value inside `section[start..]`.
+    pos: usize,
+}
+
+/// Live decoder holding a working copy of a [`DeltaLengthState`]'s cursor
+/// inline alongside a direct mutable borrow written back once in [`Drop`].
+#[derive(Debug)]
+pub struct BoundDeltaLength<'a> {
+    lengths: BoundLengths<'a>,
+    /// The full values section passed to `try_new` / `bind`.
+    section: &'a [u8],
+    /// Pre-sliced payload bytes `&section[start..]`.
+    data: &'a [u8],
+    /// Where the concatenated value bytes start inside `section`.
+    start: usize,
+    pos: usize,
+    out: &'a mut DeltaLengthCursor,
+}
+
+impl Drop for BoundDeltaLength<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.out.pos = self.pos;
+    }
+}
+
 /// Decoder of a page of `DELTA_LENGTH_BYTE_ARRAY` values, a batch at a time:
 /// see the [module documentation](self).
 #[derive(Debug, Clone)]
 pub struct DeltaLengthDecoder<'a> {
     lengths: Lengths<'a>,
-    /// The values back to back: the bytes of the input after the lengths.
-    data: &'a [u8],
-    /// Where `data` starts in the input.
+    /// The full values section passed to `try_new`.
+    section: &'a [u8],
+    /// Where the concatenated value bytes start inside `section`.
     start: usize,
-    /// The position of the next value in `data`.
-    pos: usize,
+    cursor: DeltaLengthCursor,
 }
 
-impl<'a> DeltaLengthDecoder<'a> {
-    /// A decoder of the values section `data` of a page, after checking the
-    /// header and the blocks of its lengths. An empty section has no values.
-    pub fn try_new(data: &'a [u8]) -> Result<Self> {
-        Self::with_lengths(data, "value")
+impl<'a> BoundDeltaLength<'a> {
+    /// Backing values section slice bound to this decoder.
+    #[inline(always)]
+    pub fn section(&self) -> &'a [u8] {
+        self.section
     }
 
-    fn with_lengths(data: &'a [u8], what: &'static str) -> Result<Self> {
-        let lengths = Lengths::new(data, what)?;
-        let start = lengths.decoder.end();
-        Ok(Self {
-            lengths,
-            data: data.get(start..).unwrap_or_default(),
-            start,
-            pos: 0,
-        })
+    #[inline(always)]
+    fn data(&self) -> &'a [u8] {
+        self.data
     }
 
     /// The number of values left.
+    #[inline(always)]
     pub fn len(&self) -> usize {
         self.lengths.len()
     }
 
     /// Whether no value is left.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Clones the current stream view and cursor into an independent owned
+    /// [`DeltaLengthDecoder`] for read-only lookahead.
+    #[inline(always)]
+    pub fn fork(&self) -> DeltaLengthDecoder<'a> {
+        DeltaLengthDecoder {
+            lengths: self.lengths.fork(),
+            section: self.section,
+            start: self.start,
+            cursor: DeltaLengthCursor { pos: self.pos },
+        }
+    }
+
+    /// Runs `f` with a scoped checkpoint handle of `self`, rolling back the
+    /// cursor to its saved position if `f` returns `Err`.
+    #[inline(always)]
+    pub fn checkpoint<R>(
+        &mut self,
+        f: impl FnOnce(BoundDeltaLength<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let section = self.section;
+        let data = self.data;
+        let start = self.start;
+        let mut cp = DeltaLengthCursor { pos: self.pos };
+        let res = self.lengths.checkpoint_owned(|lengths| {
+            let scoped = BoundDeltaLength {
+                lengths,
+                section,
+                data,
+                start,
+                pos: cp.pos,
+                out: &mut cp,
+            };
+            f(scoped)
+        });
+        if res.is_ok() {
+            self.pos = cp.pos;
+        }
+        res
     }
 
     fn check_count(&self, n: usize) -> Result<()> {
@@ -427,7 +539,7 @@ impl<'a> DeltaLengthDecoder<'a> {
         room: usize,
         mut f: impl FnMut(usize, &[u8]) -> Result<bool>,
     ) -> Result<(usize, usize)> {
-        let data = self.data;
+        let data = self.data();
         let start = self.pos;
         let avail = data.len() - start;
         let mut bytes = 0;
@@ -451,10 +563,7 @@ impl<'a> DeltaLengthDecoder<'a> {
     }
 
     /// Takes the next of `n` values a block of lengths at a time, as long as
-    /// all the values of a block fit `room` bytes and the data: appends the
-    /// offsets of their ends, from `base`, to `offsets`, without a check per
-    /// value. Returns the values and the bytes taken; the block that does
-    /// not fit, and the rest, are left to [`Self::walk`], as is an error.
+    /// all the values of a block fit `room` bytes and the data.
     #[inline(always)]
     fn offset_blocks<O: Offset>(
         &mut self,
@@ -463,13 +572,13 @@ impl<'a> DeltaLengthDecoder<'a> {
         base: usize,
         offsets: &mut Vec<O>,
     ) -> (usize, usize) {
-        let avail = self.data.len() - self.pos;
+        let avail = self.data().len() - self.pos;
         let mut buf = length_buf();
         let (mut taken, mut bytes) = (0, 0);
         while taken < n {
-            let saved = self.lengths.clone();
+            let saved = self.lengths.cursor_copy();
             let Ok(lens) = self.lengths.next(&mut buf, n - taken) else {
-                self.lengths = saved;
+                self.lengths.restore_cursor(saved);
                 break;
             };
             // At most 256 lengths of at most `i32::MAX`
@@ -477,7 +586,7 @@ impl<'a> DeltaLengthDecoder<'a> {
             let sum = usize::try_from(sum).unwrap_or(usize::MAX);
             let left = (room - bytes).min(avail - bytes);
             if lens.is_empty() || sum > left || reserve(offsets, lens.len()).is_err() {
-                self.lengths = saved;
+                self.lengths.restore_cursor(saved);
                 break;
             }
             let mut end = base + bytes;
@@ -493,25 +602,8 @@ impl<'a> DeltaLengthDecoder<'a> {
         (taken, bytes)
     }
 
-    /// Runs `f`, a call that changes nothing on an error but the decoder,
-    /// and puts the decoder back where it was if it fails.
-    #[inline(always)]
-    fn restoring<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
-        let saved = self.clone();
-        let r = f(self);
-        if r.is_err() {
-            *self = saved;
-        }
-        r
-    }
-
     /// Appends up to `n` values to offsets and a values buffer, capped
-    /// by `max_bytes` and the largest offset `O` can hold. Returns the
-    /// count taken (fewer than `n` if the next value does not fit).
-    /// Errors if values run out first or `utf8` rejects a value.
-    ///
-    /// `offsets` ends with `values.len()`, or is empty, and then gets that
-    /// offset first. An error leaves the decoder as it was.
+    /// by `max_bytes` and the largest offset `O` can hold.
     pub fn decode_offsets<O: Offset>(
         &mut self,
         n: usize,
@@ -520,7 +612,7 @@ impl<'a> DeltaLengthDecoder<'a> {
         offsets: &mut Vec<O>,
         values: &mut Vec<u8>,
     ) -> Result<usize> {
-        self.restoring(|d| d.offsets(n, utf8, max_bytes, offsets, values))
+        self.checkpoint(|mut d| d.offsets(n, utf8, max_bytes, offsets, values))
     }
 
     fn offsets<O: Offset>(
@@ -551,7 +643,7 @@ impl<'a> DeltaLengthDecoder<'a> {
             }
         };
 
-        let src = &self.data[run..run + bytes];
+        let src = &self.data()[run..run + bytes];
         let starts = &offsets[first - 1..first - 1 + taken];
         if utf8 && !utf8_values(src, base, starts) {
             offsets.truncate(had);
@@ -567,11 +659,6 @@ impl<'a> DeltaLengthDecoder<'a> {
 
     /// Appends byte views of the next `n` values. With `utf8`, errors
     /// unless every value is valid UTF-8.
-    ///
-    /// The input given to [`Self::try_new`] is the bytes from offset `base`
-    /// of the data buffer `buffer` of the array: values of more than 12 bytes
-    /// point there, and shorter ones are inlined. Returns an error if such a
-    /// value starts past `u32::MAX`. An error leaves the decoder as it was.
     pub fn decode_views(
         &mut self,
         n: usize,
@@ -580,7 +667,7 @@ impl<'a> DeltaLengthDecoder<'a> {
         base: usize,
         views: &mut Vec<u128>,
     ) -> Result<()> {
-        self.restoring(|d| d.views(n, utf8, buffer, base, views))
+        self.checkpoint(|mut d| d.views(n, utf8, buffer, base, views))
     }
 
     fn views(
@@ -594,7 +681,7 @@ impl<'a> DeltaLengthDecoder<'a> {
         self.check_count(n)?;
         reserve(views, n)?;
         let had = views.len();
-        let (data, run) = (self.data, self.pos);
+        let (data, run) = (self.data(), self.pos);
         let origin = base.checked_add(self.start);
         let mut bad = false;
         let r = self.walk(n, usize::MAX, |at, v| {
@@ -632,8 +719,7 @@ impl<'a> DeltaLengthDecoder<'a> {
     }
 
     /// Appends the next `n` values, decimals in big-endian two's complement of
-    /// any length, to `out` as `T`, as
-    /// [`crate::plain::decode_bytes::decode_decimals`] does.
+    /// any length, to `out` as `T`.
     pub fn decode_decimals<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
         self.check_count(n)?;
         reserve(out, n)?;
@@ -649,10 +735,8 @@ impl<'a> DeltaLengthDecoder<'a> {
     }
 
     /// Calls `f` with each of the next values, `n` of them or fewer, and its
-    /// offset in the section given to [`Self::try_new`], until `f` returns
-    /// `false`: the values from that one on are left for the next call.
-    /// Returns the number of values `f` took; an error if the values run out
-    /// first.
+    /// offset in the section given to [`DeltaLengthDecoder::try_new`], until
+    /// `f` returns `false`.
     #[inline]
     pub fn each(
         &mut self,
@@ -663,9 +747,7 @@ impl<'a> DeltaLengthDecoder<'a> {
     }
 
     /// Calls `f` with the section offset and bytes of each selected entry among
-    /// the next `n` values (whose bit starting at `bit_offset` in `mask_words`
-    /// is set) until `f` returns `Ok(false)`. Returns the total entries
-    /// consumed, leaving the stopping entry unread.
+    /// the next `n` values until `f` returns `Ok(false)`.
     #[inline]
     pub fn each_selected(
         &mut self,
@@ -703,21 +785,125 @@ impl<'a> DeltaLengthDecoder<'a> {
     }
 }
 
+impl<'a> DeltaLengthDecoder<'a> {
+    /// A decoder of the values section `data` of a page, after checking the
+    /// header and the blocks of its lengths. An empty section has no values.
+    pub fn try_new(data: &'a [u8]) -> Result<Self> {
+        Self::with_lengths(data, "value")
+    }
+
+    fn with_lengths(data: &'a [u8], what: &'static str) -> Result<Self> {
+        let lengths = Lengths::new(data, what)?;
+        let start = lengths.decoder.end();
+        Ok(Self {
+            lengths,
+            section: data,
+            start,
+            cursor: DeltaLengthCursor { pos: 0 },
+        })
+    }
+
+    /// Backing values section slice bound to this decoder.
+    #[inline(always)]
+    pub fn section(&self) -> &'a [u8] {
+        self.section
+    }
+
+    /// The number of values left.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.lengths.len()
+    }
+
+    /// Whether no value is left.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrows this decoder as a [`BoundDeltaLength`].
+    #[inline(always)]
+    pub fn as_bound(&mut self) -> BoundDeltaLength<'_> {
+        let pos = self.cursor.pos;
+        BoundDeltaLength {
+            lengths: self.lengths.as_bound(),
+            section: self.section,
+            data: &self.section[self.start..],
+            start: self.start,
+            pos,
+            out: &mut self.cursor,
+        }
+    }
+
+    /// Appends up to `n` values to offsets and a values buffer.
+    #[inline(always)]
+    pub fn decode_offsets<O: Offset>(
+        &mut self,
+        n: usize,
+        utf8: bool,
+        max_bytes: usize,
+        offsets: &mut Vec<O>,
+        values: &mut Vec<u8>,
+    ) -> Result<usize> {
+        self.as_bound()
+            .decode_offsets(n, utf8, max_bytes, offsets, values)
+    }
+
+    /// Appends byte views of the next `n` values.
+    #[inline(always)]
+    pub fn decode_views(
+        &mut self,
+        n: usize,
+        utf8: bool,
+        buffer: u32,
+        base: usize,
+        views: &mut Vec<u128>,
+    ) -> Result<()> {
+        self.as_bound().decode_views(n, utf8, buffer, base, views)
+    }
+
+    /// Appends the next `n` decimal values to `out`.
+    #[inline(always)]
+    pub fn decode_decimals<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
+        self.as_bound().decode_decimals(n, out)
+    }
+
+    /// Calls `f` with each of the next values until `f` returns `false`.
+    #[inline(always)]
+    pub fn each(&mut self, n: usize, f: impl FnMut(usize, &[u8]) -> Result<bool>) -> Result<usize> {
+        self.as_bound().each(n, f)
+    }
+
+    /// Calls `f` with the section offset and bytes of each selected entry.
+    #[inline(always)]
+    pub fn each_selected(
+        &mut self,
+        mask_words: &[u64],
+        bit_offset: usize,
+        n: usize,
+        f: impl FnMut(usize, &[u8]) -> Result<bool>,
+    ) -> Result<usize> {
+        self.as_bound().each_selected(mask_words, bit_offset, n, f)
+    }
+
+    /// Skips the next `n` values.
+    #[inline(always)]
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        self.as_bound().skip(n)
+    }
+}
+
 /// Takes the next `DELTA_BYTE_ARRAY` values of `prefixes` and `suffixes`,
-/// `n` or fewer, calling `f` with the prefix length and the suffix of each,
-/// after checking that the prefix is no longer than the value before it, of
-/// `prev_len` bytes for the first. `f` returns whether it took the value;
-/// the walk stops at the first it does not take. Returns the number of
-/// values taken; an error if the values run out first.
+/// `n` or fewer, calling `f` with the prefix length and the suffix of each.
 #[inline(always)]
 fn walk<'a>(
-    prefixes: &mut Lengths<'a>,
-    suffixes: &mut DeltaLengthDecoder<'a>,
+    prefixes: &mut BoundLengths<'a>,
+    suffixes: &mut BoundDeltaLength<'a>,
     mut prev_len: usize,
     n: usize,
     mut f: impl FnMut(usize, &[u8]) -> Result<bool>,
 ) -> Result<usize> {
-    let data = suffixes.data;
+    let data = suffixes.data();
     let mut pos = suffixes.pos;
     let taken = take_lengths([prefixes, &mut suffixes.lengths], n, |[p, s]| {
         if p > prev_len {
@@ -741,6 +927,46 @@ fn walk<'a>(
     Ok(taken)
 }
 
+/// Live decoder holding working copies of a [`DeltaByteArrayState`]'s cursors
+/// and last-value buffer inline, restored automatically in [`Drop`].
+#[derive(Debug)]
+pub struct BoundDeltaByteArray<'a> {
+    prefixes: BoundLengths<'a>,
+    suffixes: BoundDeltaLength<'a>,
+    prev: Vec<u8>,
+    out_prev: &'a mut Vec<u8>,
+}
+
+impl Drop for BoundDeltaByteArray<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        *self.out_prev = std::mem::take(&mut self.prev);
+    }
+}
+
+/// Stack-local `Vec<u8>` guard restoring `prev` back into a borrowed slot on
+/// normal exit, early `?`, or unwind so inner loops keep `prev`'s header in
+/// registers without aliasing `self`.
+struct LocalPrev<'a> {
+    prev: Vec<u8>,
+    slot: &'a mut Vec<u8>,
+}
+
+impl<'a> LocalPrev<'a> {
+    #[inline(always)]
+    fn take(slot: &'a mut Vec<u8>) -> Self {
+        let prev = std::mem::take(slot);
+        Self { prev, slot }
+    }
+}
+
+impl Drop for LocalPrev<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        *self.slot = std::mem::take(&mut self.prev);
+    }
+}
+
 /// Decoder of a page of `DELTA_BYTE_ARRAY` values, a batch at a time: see the
 /// [module documentation](self).
 #[derive(Debug, Clone)]
@@ -752,36 +978,71 @@ pub struct DeltaByteArrayDecoder<'a> {
     prev: Vec<u8>,
 }
 
-impl<'a> DeltaByteArrayDecoder<'a> {
-    /// A decoder of the values section `data` of a page, after checking the
-    /// headers and blocks of its prefix and suffix lengths. An empty section
-    /// has no values.
-    pub fn try_new(data: &'a [u8]) -> Result<Self> {
-        let prefixes = Lengths::new(data, "prefix")?;
-        let rest = data.get(prefixes.decoder.end()..).unwrap_or_default();
-        let suffixes = DeltaLengthDecoder::with_lengths(rest, "suffix")?;
-        if prefixes.len() != suffixes.len() {
-            return Err(ParquetError::general_fmt(format_args!(
-                "DELTA_BYTE_ARRAY page of {} prefixes and {} suffixes",
-                prefixes.len(),
-                suffixes.len()
-            )));
-        }
-        Ok(Self {
-            prefixes,
-            suffixes,
-            prev: Vec::new(),
-        })
-    }
-
+impl<'a> BoundDeltaByteArray<'a> {
     /// The number of values left.
+    #[inline(always)]
     pub fn len(&self) -> usize {
         self.prefixes.len()
     }
 
     /// Whether no value is left.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Clones the current stream view, cursors, and prefix buffer into an
+    /// independent owned [`DeltaByteArrayDecoder`] for read-only lookahead.
+    #[inline(always)]
+    pub fn fork(&self) -> DeltaByteArrayDecoder<'a> {
+        DeltaByteArrayDecoder {
+            prefixes: self.prefixes.fork(),
+            suffixes: self.suffixes.fork(),
+            prev: self.prev.clone(),
+        }
+    }
+
+    /// Runs `f` with a scoped checkpoint handle of `self`, rolling back all
+    /// cursors and the last-value prefix buffer if `f` returns `Err`.
+    #[inline]
+    pub fn checkpoint<R>(
+        &mut self,
+        f: impl FnOnce(BoundDeltaByteArray<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let mut cp_prev = self.prev.clone();
+        let res = self.prefixes.checkpoint_owned(|prefixes| {
+            self.suffixes.checkpoint(|suffixes| {
+                let prev = std::mem::take(&mut cp_prev);
+                let scoped = BoundDeltaByteArray {
+                    prefixes,
+                    suffixes,
+                    prev,
+                    out_prev: &mut cp_prev,
+                };
+                f(scoped)
+            })
+        });
+        if res.is_ok() {
+            self.prev = cp_prev;
+        }
+        res
+    }
+
+    /// Runs `f`, a call that changes nothing on an error but the length and
+    /// suffix cursors (the kept value changes only once it succeeds), and
+    /// restores those cursors on failure without cloning `self.prev`.
+    #[inline(always)]
+    fn restoring_cursors<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let saved_prefixes = self.prefixes.cursor_copy();
+        let saved_suffix_lens = self.suffixes.lengths.cursor_copy();
+        let saved_suffix_pos = self.suffixes.pos;
+        let r = f(self);
+        if r.is_err() {
+            self.prefixes.restore_cursor(saved_prefixes);
+            self.suffixes.lengths.restore_cursor(saved_suffix_lens);
+            self.suffixes.pos = saved_suffix_pos;
+        }
+        r
     }
 
     fn check_count(&self, n: usize) -> Result<()> {
@@ -800,7 +1061,8 @@ impl<'a> DeltaByteArrayDecoder<'a> {
 
     #[inline(never)]
     fn built_dyn(&mut self, n: usize, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let prev = &mut self.prev;
+        let mut guard = LocalPrev::take(&mut self.prev);
+        let prev = &mut guard.prev;
         let prev_len = prev.len();
         walk(
             &mut self.prefixes,
@@ -828,22 +1090,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         Ok(())
     }
 
-    /// Runs `f`, a call that changes nothing on an error but the streams of
-    /// lengths and suffixes (the value kept changes only once it succeeds),
-    /// and puts them back where they were if it fails.
-    #[inline(always)]
-    fn restoring<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
-        let saved = (self.prefixes.clone(), self.suffixes.clone());
-        let r = f(self);
-        if r.is_err() {
-            (self.prefixes, self.suffixes) = saved;
-        }
-        r
-    }
-
-    /// Appends up to `n` values to offsets and a values buffer, as
-    /// [`DeltaLengthDecoder::decode_offsets`] does. An error leaves the
-    /// decoder as it was.
+    /// Appends up to `n` values to offsets and a values buffer.
     pub fn decode_offsets<O: Offset>(
         &mut self,
         n: usize,
@@ -852,7 +1099,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         offsets: &mut Vec<O>,
         values: &mut Vec<u8>,
     ) -> Result<usize> {
-        self.restoring(|d| d.offsets(n, utf8, max_bytes, offsets, values))
+        self.restoring_cursors(|d| d.offsets(n, utf8, max_bytes, offsets, values))
     }
 
     fn offsets<O: Offset>(
@@ -866,10 +1113,8 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         let (had, base) = start_offsets(offsets, values, n.min(self.len()))?;
         let first = offsets.len();
         let room = offset_room::<O>(base, max_bytes);
-        let prev = &self.prev;
-        // Where the last value taken starts in `values`, once one is
+        let prev = &*self.prev;
         let mut last: Option<usize> = None;
-        // Offsets up to `base + room` fit `O`
         let r = walk(
             &mut self.prefixes,
             &mut self.suffixes,
@@ -878,12 +1123,9 @@ impl<'a> DeltaByteArrayDecoder<'a> {
             |p, s| {
                 let start = values.len();
                 let len = p + s.len();
-                // `start - base` is at most `room`
                 if len > room - (start - base) {
                     return Ok(false);
                 }
-                // `p` is at most the length of the value before, which
-                // `walk` checked
                 match last {
                     Some(at) => append_prefixed(values, at, p, s)?,
                     None => append_two(values, prev.get(..p).unwrap_or_default(), s)?,
@@ -919,17 +1161,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     }
 
     /// Appends up to `n` byte views, with at most `max_bytes` bytes
-    /// appended to `data`. Returns the count taken (fewer than `n` if
-    /// the next value does not fit); an error if the values
-    /// run out first. With `utf8`, returns an error unless every value taken
-    /// is valid UTF-8.
-    ///
-    /// Values of more than 12 bytes point into `data`, which is the data
-    /// buffer `buffer` of the array; shorter ones are inlined. A value is
-    /// appended to `data`, but for one that is a prefix of the value before
-    /// it (its suffix is empty), which points at the bytes of that value
-    /// when the call took that value too. Returns an error if a value would
-    /// start past `u32::MAX`. An error leaves the decoder as it was.
+    /// appended to `data`.
     pub fn decode_views(
         &mut self,
         n: usize,
@@ -939,7 +1171,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         data: &mut Vec<u8>,
         views: &mut Vec<u128>,
     ) -> Result<usize> {
-        self.restoring(|d| d.views(n, utf8, max_bytes, buffer, data, views))
+        self.restoring_cursors(|d| d.views(n, utf8, max_bytes, buffer, data, views))
     }
 
     fn views(
@@ -953,9 +1185,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     ) -> Result<usize> {
         reserve(views, n.min(self.len()))?;
         let (had, base) = (views.len(), data.len());
-        let prev = &self.prev;
-        // The view of the last value taken, once one is: a value of more
-        // than 12 bytes is in `data`, where this call put it
+        let prev = &*self.prev;
         let mut last: Option<u128> = None;
         let r = walk(
             &mut self.prefixes,
@@ -979,8 +1209,6 @@ impl<'a> DeltaByteArrayDecoder<'a> {
                             Some(v) => view_value(v, data, &inline),
                             None => prev,
                         };
-                        // `p` is at most the length of the value before,
-                        // which `walk` checked
                         block[..p].copy_from_slice(&before[..p]);
                         block[p..len].copy_from_slice(s);
                         if utf8 && !is_utf8(&block[..len]) {
@@ -989,7 +1217,6 @@ impl<'a> DeltaByteArrayDecoder<'a> {
                         inline_view(&block, len)
                     }
                     _ => {
-                        // `data.len() - base` is at most `max_bytes`
                         if len > max_bytes - (data.len() - base) {
                             return Ok(false);
                         }
@@ -1037,12 +1264,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     }
 
     /// Appends the next `n` values, `FIXED_LEN_BYTE_ARRAY` values of `width`
-    /// bytes, to `out`, the values buffer of a `FixedSizeBinary` array.
-    /// Returns an error if a value has another length.
-    ///
-    /// Into `out` as a scratch buffer, this is also the input of the PLAIN
-    /// kernels of [`crate::plain::decode`] that convert such values, as
-    /// `decode_decimal` or `decode_fixed_map`.
+    /// bytes, to `out`.
     pub fn decode_fixed(&mut self, n: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
         self.check_count(n)?;
         let bytes = n.checked_mul(width).ok_or_else(|| {
@@ -1066,13 +1288,7 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         r
     }
 
-    /// Appends the next `n` values, decimals in big-endian two's complement of
-    /// any length, to `out` as `T`, as
-    /// [`crate::plain::decode_bytes::decode_decimals`] does.
-    ///
-    /// A value longer than [`MAX_DECIMAL_LEN`] bytes is an error, so that
-    /// a value costs at most that many bytes to convert, whatever the
-    /// prefix it repeats.
+    /// Appends the next `n` decimal values to `out`.
     pub fn decode_decimals<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
         self.check_count(n)?;
         reserve(out, n)?;
@@ -1088,23 +1304,13 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     }
 
     /// Calls `f` with each of the next values, `n` of them or fewer, until
-    /// it returns `false`: the values from that one on are left for the next
-    /// call. Returns the number of values `f` took; an error if the values
-    /// run out first, and the decoder is then at an unspecified position.
-    ///
-    /// Each value is built whole for `f`, which costs a copy of its prefix
-    /// as well as its suffix.
+    /// it returns `false`.
     #[inline]
     pub fn each(&mut self, n: usize, mut f: impl FnMut(&[u8]) -> Result<bool>) -> Result<usize> {
         self.each_dyn(n, &mut f)
     }
 
-    /// Calls `f` only for selected entries among the next `n` values (whose bit
-    /// starting at `bit_offset` in `mask_words` is set), updating the running
-    /// prefix buffer in place without copying prefixes or invoking `f` on
-    /// unselected entries. Stops before the first selected entry for which `f`
-    /// returns `Ok(false)`, leaving that entry ready for the next call, and
-    /// returns the total entries consumed.
+    /// Calls `f` only for selected entries among the next `n` values.
     #[inline]
     pub fn each_selected(
         &mut self,
@@ -1114,7 +1320,8 @@ impl<'a> DeltaByteArrayDecoder<'a> {
         mut f: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<usize> {
         let mut cursor = MaskWordCursor::new(mask_words, bit_offset, n);
-        let prev = &mut self.prev;
+        let mut guard = LocalPrev::take(&mut self.prev);
+        let prev = &mut guard.prev;
         let mut value = Vec::new();
         walk(
             &mut self.prefixes,
@@ -1141,7 +1348,8 @@ impl<'a> DeltaByteArrayDecoder<'a> {
 
     #[inline(never)]
     fn each_dyn(&mut self, n: usize, f: &mut dyn FnMut(&[u8]) -> Result<bool>) -> Result<usize> {
-        let prev = &mut self.prev;
+        let mut guard = LocalPrev::take(&mut self.prev);
+        let prev = &mut guard.prev;
         let mut value = Vec::new();
         walk(
             &mut self.prefixes,
@@ -1151,8 +1359,6 @@ impl<'a> DeltaByteArrayDecoder<'a> {
             |p, s| {
                 value.clear();
                 reserve(&mut value, p + s.len())?;
-                // `p` is at most the length of the value before, which
-                // `walk` checked
                 value.extend_from_slice(&prev[..p]);
                 value.extend_from_slice(s);
                 if !f(&value)? {
@@ -1168,6 +1374,118 @@ impl<'a> DeltaByteArrayDecoder<'a> {
     pub fn skip(&mut self, n: usize) -> Result<()> {
         self.check_count(n)?;
         self.built(n, |_| Ok(()))
+    }
+}
+
+impl<'a> DeltaByteArrayDecoder<'a> {
+    /// A decoder of the values section `data` of a page, after checking the
+    /// headers and blocks of its prefix and suffix lengths. An empty section
+    /// has no values.
+    pub fn try_new(data: &'a [u8]) -> Result<Self> {
+        let prefixes = Lengths::new(data, "prefix")?;
+        let rest = data.get(prefixes.decoder.end()..).unwrap_or_default();
+        let suffixes = DeltaLengthDecoder::with_lengths(rest, "suffix")?;
+        if prefixes.len() != suffixes.len() {
+            return Err(ParquetError::general_fmt(format_args!(
+                "DELTA_BYTE_ARRAY page of {} prefixes and {} suffixes",
+                prefixes.len(),
+                suffixes.len()
+            )));
+        }
+        Ok(Self {
+            prefixes,
+            suffixes,
+            prev: Vec::new(),
+        })
+    }
+
+    /// The number of values left.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.prefixes.len()
+    }
+
+    /// Whether no value is left.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrows this decoder as a [`BoundDeltaByteArray`].
+    #[inline(always)]
+    pub fn as_bound(&mut self) -> BoundDeltaByteArray<'_> {
+        let prev = std::mem::take(&mut self.prev);
+        BoundDeltaByteArray {
+            prefixes: self.prefixes.as_bound(),
+            suffixes: self.suffixes.as_bound(),
+            prev,
+            out_prev: &mut self.prev,
+        }
+    }
+
+    /// Appends up to `n` values to offsets and a values buffer.
+    #[inline(always)]
+    pub fn decode_offsets<O: Offset>(
+        &mut self,
+        n: usize,
+        utf8: bool,
+        max_bytes: usize,
+        offsets: &mut Vec<O>,
+        values: &mut Vec<u8>,
+    ) -> Result<usize> {
+        self.as_bound()
+            .decode_offsets(n, utf8, max_bytes, offsets, values)
+    }
+
+    /// Appends up to `n` byte views.
+    #[inline(always)]
+    pub fn decode_views(
+        &mut self,
+        n: usize,
+        utf8: bool,
+        max_bytes: usize,
+        buffer: u32,
+        data: &mut Vec<u8>,
+        views: &mut Vec<u128>,
+    ) -> Result<usize> {
+        self.as_bound()
+            .decode_views(n, utf8, max_bytes, buffer, data, views)
+    }
+
+    /// Appends the next `n` fixed-length values to `out`.
+    #[inline(always)]
+    pub fn decode_fixed(&mut self, n: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
+        self.as_bound().decode_fixed(n, width, out)
+    }
+
+    /// Appends the next `n` decimal values to `out`.
+    #[inline(always)]
+    pub fn decode_decimals<T: DecimalNative>(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
+        self.as_bound().decode_decimals(n, out)
+    }
+
+    /// Calls `f` with each of the next values until `f` returns `false`.
+    #[inline(always)]
+    pub fn each(&mut self, n: usize, f: impl FnMut(&[u8]) -> Result<bool>) -> Result<usize> {
+        self.as_bound().each(n, f)
+    }
+
+    /// Calls `f` only for selected entries among the next `n` values.
+    #[inline(always)]
+    pub fn each_selected(
+        &mut self,
+        mask_words: &[u64],
+        bit_offset: usize,
+        n: usize,
+        f: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<usize> {
+        self.as_bound().each_selected(mask_words, bit_offset, n, f)
+    }
+
+    /// Skips the next `n` values.
+    #[inline(always)]
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        self.as_bound().skip(n)
     }
 }
 
@@ -1191,16 +1509,11 @@ impl LengthsState {
     }
 
     #[inline(always)]
-    fn bind<'a>(&self, data: &'a [u8]) -> Lengths<'a> {
-        Lengths {
+    fn bind<'a>(&'a mut self, data: &'a [u8]) -> BoundLengths<'a> {
+        BoundLengths {
             decoder: self.decoder.bind(data),
             what: self.what,
         }
-    }
-
-    #[inline(always)]
-    fn commit(&mut self, lengths: Lengths<'_>) {
-        self.decoder.commit(lengths.decoder);
     }
 }
 
@@ -1209,7 +1522,7 @@ impl LengthsState {
 pub struct DeltaLengthState {
     lengths: LengthsState,
     start: usize,
-    pos: usize,
+    cursor: DeltaLengthCursor,
 }
 
 impl DeltaLengthState {
@@ -1224,7 +1537,7 @@ impl DeltaLengthState {
         Ok(Self {
             lengths,
             start,
-            pos: 0,
+            cursor: DeltaLengthCursor { pos: 0 },
         })
     }
 
@@ -1241,36 +1554,25 @@ impl DeltaLengthState {
     }
 
     /// Binds this state to its backing values section `data`, returning a live
-    /// [`DeltaLengthDecoder`].
+    /// [`BoundDeltaLength`].
     #[inline(always)]
-    pub fn bind<'a>(&self, data: &'a [u8]) -> DeltaLengthDecoder<'a> {
-        DeltaLengthDecoder {
+    pub fn bind<'a>(&'a mut self, data: &'a [u8]) -> BoundDeltaLength<'a> {
+        assert!(
+            data.len() >= self.start.saturating_add(self.cursor.pos),
+            "DELTA_LENGTH_BYTE_ARRAY backing slice ({}) shorter than cursor offset ({} + {})",
+            data.len(),
+            self.start,
+            self.cursor.pos,
+        );
+        let pos = self.cursor.pos;
+        BoundDeltaLength {
             lengths: self.lengths.bind(data),
-            data: data.get(self.start..).unwrap_or_default(),
+            section: data,
+            data: &data[self.start..],
             start: self.start,
-            pos: self.pos,
+            pos,
+            out: &mut self.cursor,
         }
-    }
-
-    /// Commits `dec`'s updated cursor position back into `self`.
-    #[inline(always)]
-    pub fn commit(&mut self, dec: DeltaLengthDecoder<'_>) {
-        self.lengths.commit(dec.lengths);
-        self.pos = dec.pos;
-    }
-
-    /// Binds a live [`DeltaLengthDecoder`] over `data`, runs `f`, and commits
-    /// the updated cursor back into `self`.
-    #[inline(always)]
-    pub fn with_decoder<'a, R>(
-        &mut self,
-        data: &'a [u8],
-        f: impl FnOnce(&mut DeltaLengthDecoder<'a>) -> R,
-    ) -> R {
-        let mut dec = self.bind(data);
-        let res = f(&mut dec);
-        self.commit(dec);
-        res
     }
 }
 
@@ -1318,37 +1620,23 @@ impl DeltaByteArrayState {
     }
 
     /// Binds this state to its backing values section `data`, moving `prev`
-    /// into the returned [`DeltaByteArrayDecoder`] without reallocating.
+    /// into the bound handle and restoring it automatically in [`Drop`].
     #[inline(always)]
-    pub fn bind<'a>(&mut self, data: &'a [u8]) -> DeltaByteArrayDecoder<'a> {
-        let rest = data.get(self.suffixes_start..).unwrap_or_default();
-        DeltaByteArrayDecoder {
+    pub fn bind<'a>(&'a mut self, data: &'a [u8]) -> BoundDeltaByteArray<'a> {
+        assert!(
+            data.len() >= self.suffixes_start,
+            "DELTA_BYTE_ARRAY backing slice ({}) shorter than suffixes offset ({})",
+            data.len(),
+            self.suffixes_start,
+        );
+        let rest = &data[self.suffixes_start..];
+        let prev = std::mem::take(&mut self.prev);
+        BoundDeltaByteArray {
             prefixes: self.prefixes.bind(data),
             suffixes: self.suffixes.bind(rest),
-            prev: std::mem::take(&mut self.prev),
+            prev,
+            out_prev: &mut self.prev,
         }
-    }
-
-    /// Commits `dec`'s updated cursor and `prev` buffer back into `self`.
-    #[inline(always)]
-    pub fn commit(&mut self, dec: DeltaByteArrayDecoder<'_>) {
-        self.prefixes.commit(dec.prefixes);
-        self.suffixes.commit(dec.suffixes);
-        self.prev = dec.prev;
-    }
-
-    /// Binds a live [`DeltaByteArrayDecoder`] over `data`, runs `f`, and
-    /// commits the updated cursor back into `self`.
-    #[inline(always)]
-    pub fn with_decoder<'a, R>(
-        &mut self,
-        data: &'a [u8],
-        f: impl FnOnce(&mut DeltaByteArrayDecoder<'a>) -> R,
-    ) -> R {
-        let mut dec = self.bind(data);
-        let res = f(&mut dec);
-        self.commit(dec);
-        res
     }
 }
 
@@ -2139,7 +2427,7 @@ mod tests {
                 Kind::Length => DeltaLengthDecoder::try_new(&page).unwrap().start,
                 Kind::Bytes => {
                     let d = DeltaByteArrayDecoder::try_new(&page).unwrap();
-                    page.len() - d.suffixes.data.len()
+                    page.len() - d.suffixes.section[d.suffixes.start..].len()
                 }
             };
             for cut in lengths(0..page.len()) {
@@ -2791,19 +3079,17 @@ mod tests {
         for step in [1, 7, 13, 32, 67] {
             let k = step.min(values.len() - pos);
             len_state
-                .with_decoder(&len_page, |d| {
-                    d.each(k, |_, v| {
-                        len_got.push(v.to_vec());
-                        Ok(true)
-                    })
+                .bind(&len_page)
+                .each(k, |_, v| {
+                    len_got.push(v.to_vec());
+                    Ok(true)
                 })
                 .unwrap();
             ba_state
-                .with_decoder(&ba_page, |d| {
-                    d.each(k, |v| {
-                        ba_got.push(v.to_vec());
-                        Ok(true)
-                    })
+                .bind(&ba_page)
+                .each(k, |v| {
+                    ba_got.push(v.to_vec());
+                    Ok(true)
                 })
                 .unwrap();
             pos += k;
@@ -2812,5 +3098,175 @@ mod tests {
         assert_eq!(ba_got, values);
         assert!(len_state.is_empty());
         assert!(ba_state.is_empty());
+    }
+
+    #[test]
+    fn delta_length_and_byte_array_bound_adversarial() {
+        let layout = DeltaLayout::default_for::<i32>();
+        let vals_a: Vec<Vec<u8>> = (0..40)
+            .map(|i| format!("alpha_shared_prefix_{i:04}").into_bytes())
+            .collect();
+        let vals_b: Vec<Vec<u8>> = (0..60)
+            .map(|i| format!("beta_longer_shared_prefix_item_{i:04}_tail").into_bytes())
+            .collect();
+        let len_a = page_of(Kind::Length, &vals_a, layout);
+        let len_b = page_of(Kind::Length, &vals_b, layout);
+        let ba_a = page_of(Kind::Bytes, &vals_a, layout);
+        let ba_b = page_of(Kind::Bytes, &vals_b, layout);
+
+        // 1. DeltaLengthState: swap, section identity, checkpoint, and short-slice assertion.
+        let mut dl_a = DeltaLengthState::try_new(&len_a).unwrap();
+        let mut dl_b = DeltaLengthState::try_new(&len_b).unwrap();
+        {
+            let mut ba = dl_a.bind(&len_a);
+            let mut bb = dl_b.bind(&len_b);
+            assert!(std::ptr::eq(ba.section(), len_a.as_slice()));
+            assert!(std::ptr::eq(bb.section(), len_b.as_slice()));
+
+            std::mem::swap(&mut ba, &mut bb);
+            let mut got_b = Vec::new();
+            ba.each(10, |_, v| {
+                got_b.push(v.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(got_b, vals_b[..10]);
+            let mut got_a = Vec::new();
+            bb.each(7, |_, v| {
+                got_a.push(v.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(got_a, vals_a[..7]);
+        }
+        // Checkpoint restores on error and preserves cursor when inner values fail.
+        {
+            let mut ba = dl_a.bind(&len_a);
+            assert!(
+                ba.checkpoint(|mut scoped| {
+                    scoped.skip(5)?;
+                    Err::<(), _>(ParquetError::general("rollback"))
+                })
+                .is_err()
+            );
+            let mut rem_a = Vec::new();
+            ba.each(vals_a.len() - 7, |_, v| {
+                rem_a.push(v.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(rem_a, vals_a[7..]);
+        }
+        // Short slice strictly past `start` yet shorter than `start + pos` must panic cleanly.
+        assert!(dl_a.cursor.pos > 0);
+        let short_after_start = &len_a[..dl_a.start + dl_a.cursor.pos - 1];
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = dl_a.bind(short_after_start);
+            }))
+            .is_err()
+        );
+
+        // 2. DeltaByteArrayState: prev survives drop / error / panic unwind, swap, checkpoint, short slice.
+        let mut dba_a = DeltaByteArrayState::try_new(&ba_a).unwrap();
+        let mut dba_b = DeltaByteArrayState::try_new(&ba_b).unwrap();
+        {
+            let mut ba = dba_a.bind(&ba_a);
+            let mut bb = dba_b.bind(&ba_b);
+            std::mem::swap(&mut ba, &mut bb);
+            let mut got_b = Vec::new();
+            ba.each(12, |v| {
+                got_b.push(v.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(got_b, vals_b[..12]);
+            let mut got_a = Vec::new();
+            bb.each(8, |v| {
+                got_a.push(v.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(got_a, vals_a[..8]);
+            // Dropping `ba` and `bb` without any commit must preserve `prev` in both states.
+        }
+
+        // Panic while bound must NOT lose `prev`.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ba = dba_a.bind(&ba_a);
+            let mut one = Vec::new();
+            ba.each(1, |v| {
+                one.push(v.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(one, vals_a[8..9]);
+            panic!("simulated unwind while bound");
+        }));
+
+        // Checkpoint restores both cursors AND `prev` on error.
+        {
+            let mut ba = dba_a.bind(&ba_a);
+            assert!(
+                ba.checkpoint(|mut scoped| {
+                    scoped.each(5, |_| Ok(true))?;
+                    Err::<(), _>(ParquetError::general("rollback"))
+                })
+                .is_err()
+            );
+            let mut rem_a = Vec::new();
+            ba.each(vals_a.len() - 9, |v| {
+                rem_a.push(v.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(rem_a, vals_a[9..]);
+        }
+        let mut rem_b = Vec::new();
+        dba_b
+            .bind(&ba_b)
+            .each(vals_b.len() - 12, |v| {
+                rem_b.push(v.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(rem_b, vals_b[12..]);
+
+        // Forgetting a bound `DeltaByteArray` leaves cursors at valid pre-bind offsets and
+        // an empty `prev` (which cleanly errors on nonzero prefix rather than panicking/UB).
+        let mut dba_forget = DeltaByteArrayState::try_new(&ba_a).unwrap();
+        {
+            let mut b = dba_forget.bind(&ba_a);
+            b.each(3, |_| Ok(true)).unwrap();
+        }
+        {
+            let mut b = dba_forget.bind(&ba_a);
+            b.each(2, |_| Ok(true)).unwrap();
+            // Free `prev` before forgetting `b` so Miri's leak detector still
+            // checks the forgotten-handle invariant without flagging the
+            // intentionally forgotten heap buffer.
+            drop(std::mem::take(&mut b.prev));
+            std::mem::forget(b);
+        }
+        let mut after_forget = Vec::new();
+        let _ = dba_forget.bind(&ba_a).each(4, |v| {
+            after_forget.push(v.to_vec());
+            Ok(true)
+        });
+
+        // Short slices on DeltaByteArrayState panic cleanly (both before suffixes_start and before suffix cursor).
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = dba_a.bind(&ba_a[..dba_a.suffixes_start.saturating_sub(1)]);
+            }))
+            .is_err()
+        );
+        let suffix_end = dba_a.suffixes_start + dba_a.suffixes.start + dba_a.suffixes.cursor.pos;
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = dba_a.bind(&ba_a[..suffix_end - 1]);
+            }))
+            .is_err()
+        );
     }
 }

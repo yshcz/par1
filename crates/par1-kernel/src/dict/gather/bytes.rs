@@ -6,7 +6,7 @@ use par1_ir::buffer::IrBuf;
 
 use crate::bitpack::{unpack_stream, unpack_stream_max};
 use crate::buffers::{ByteOut, offset_room, reserve};
-use crate::rle::{HybridDecoder, Run};
+use crate::rle::{BoundHybrid, Checkpoint, Run};
 
 use super::{BLOCK, ViewDictionary, check_indices, check_max, decode_dict_fixed, eof};
 
@@ -181,7 +181,7 @@ pub fn gather_bytes<D: Offset, O: Offset>(
 /// it gathers as arrays) and offsets a multiple of `width` apart. `None`
 /// when it does not apply, and nothing changed.
 fn decode_equal_width<D: Offset, O: Offset>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &OffsetDictionary<D>,
     width: usize,
     n: usize,
@@ -216,7 +216,7 @@ fn decode_equal_width<D: Offset, O: Offset>(
 /// [`gather_bytes`] does, and returns their number. The indices not taken are
 /// left in `indices`.
 pub fn decode_dict_bytes<D: Offset, O: Offset>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &OffsetDictionary<D>,
     n: usize,
     max_bytes: usize,
@@ -244,7 +244,7 @@ pub fn decode_dict_bytes<D: Offset, O: Offset>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(super) fn gather_dict_bytes_avx2<D: Offset, O: Offset>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: Parts<'_, D>,
     n: usize,
     max_bytes: usize,
@@ -257,7 +257,7 @@ pub(super) fn gather_dict_bytes_avx2<D: Offset, O: Offset>(
 /// [`decode_dict_bytes`] a value at a time, for any dictionary.
 #[inline(always)]
 pub(super) fn gather_dict_bytes<D: Offset, O: Offset>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: Parts<'_, D>,
     n: usize,
     max_bytes: usize,
@@ -270,44 +270,51 @@ pub(super) fn gather_dict_bytes<D: Offset, O: Offset>(
     let mut block = [0u32; BLOCK];
     let mut taken = 0;
     while taken < n {
-        let before = indices.clone();
-        let Some(run) = indices.next_run(n - taken)? else {
-            return Err(eof(n));
-        };
+        let stopped = indices.checkpoint(|indices| {
+            let Some(run) = indices.next_run(n - taken)? else {
+                return Err(eof(n));
+            };
 
-        let mut done = 0;
-        match run {
-            Run::Rle { value, len } => {
-                let (src, l) = dict.value(value)?;
-                while done < len && out.push(src, l)? {
-                    done += 1;
-                }
-            }
-            Run::BitPacked { data, offset, len } => {
-                'blocks: while done < len {
-                    let block = &mut block[..(len - done).min(BLOCK)];
-                    if guaranteed_in_bounds {
-                        unpack_stream(bit_width, data, offset + done, block);
-                    } else {
-                        let max = unpack_stream_max(bit_width, data, offset + done, block);
-                        check_max(max, dict.len())?;
-                    }
-                    for &i in &*block {
-                        let (src, l) = dict.value_at(i);
-                        if !out.push(src, l)? {
-                            break 'blocks;
-                        }
+            let mut done = 0;
+            match run {
+                Run::Rle { value, len } => {
+                    let (src, l) = dict.value(value)?;
+                    while done < len && out.push(src, l)? {
                         done += 1;
                     }
                 }
+                Run::BitPacked { data, offset, len } => {
+                    'blocks: while done < len {
+                        let block = &mut block[..(len - done).min(BLOCK)];
+                        if guaranteed_in_bounds {
+                            unpack_stream(bit_width, data, offset + done, block);
+                        } else {
+                            let max = unpack_stream_max(bit_width, data, offset + done, block);
+                            check_max(max, dict.len())?;
+                        }
+                        for &i in &*block {
+                            let (src, l) = dict.value_at(i);
+                            if !out.push(src, l)? {
+                                break 'blocks;
+                            }
+                            done += 1;
+                        }
+                    }
+                }
             }
-        }
 
-        taken += done;
-        if done < run.len() {
-            // Put back the indices of the run not taken
-            *indices = before;
-            indices.skip(done)?;
+            taken += done;
+            if done < run.len() {
+                // Put back the indices of the run not taken
+                Ok(Checkpoint::Rewind {
+                    advance: done,
+                    value: true,
+                })
+            } else {
+                Ok(Checkpoint::Keep(false))
+            }
+        })?;
+        if stopped {
             break;
         }
     }

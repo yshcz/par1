@@ -13,8 +13,8 @@ use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, IrColumn};
 use par1_kernel::bitpack::{low_bits, unpack_max_in_stream};
 use par1_kernel::dict::{DictKeyPred, match_bitpacked_keys, match_dict_runs_all};
-use par1_kernel::levels::LevelDecoder;
-use par1_kernel::rle::{HybridDecoder, Run};
+use par1_kernel::levels::BoundLevel;
+use par1_kernel::rle::{BoundHybrid, Run};
 
 use crate::page::PageBuffer;
 use crate::selection::for_each_nullable_filter_chunk;
@@ -257,7 +257,7 @@ impl<T: Copy + Default> DictLookup for [T] {
 /// for single-pass dictionary predicate evaluation + surviving-value gather.
 pub(crate) struct DictSelectCtl<'a, 'l> {
     pub(crate) nullable: bool,
-    pub(crate) levels: &'a mut LevelDecoder<'l>,
+    pub(crate) levels: &'a mut BoundLevel<'l>,
     pub(crate) rows: usize,
     pub(crate) cache: &'a DictMaskCache,
     pub(crate) scratch_validity: &'a mut BitBuilder,
@@ -387,7 +387,7 @@ impl<D: DictLookup + ?Sized> DictSelectSink for TypedDictSelectSink<'_, D> {
     reason = "internal helper reusing caller scratch buffers"
 )]
 fn select_matching_dict_dense(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict_len: usize,
     count: usize,
     cache: &DictMaskCache,
@@ -500,7 +500,7 @@ fn select_matching_dict_dense(
 
 #[inline(never)]
 fn filter_select_dict_rows_erased(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict_len: usize,
     sink: &mut dyn DictSelectSink,
     ctl: &mut DictSelectCtl<'_, '_>,
@@ -639,7 +639,7 @@ fn filter_select_dict_rows_erased(
 /// predicate bitmap to `ctl.out_mask` and gathering ONLY the surviving values
 /// into `out` and `ctl.batch`.
 pub(super) fn filter_select_dict_rows<D: DictLookup + ?Sized>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict: &D,
     out: &mut Vec<D::Out>,
     ctl: &mut DictSelectCtl<'_, '_>,

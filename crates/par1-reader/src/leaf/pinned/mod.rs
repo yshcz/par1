@@ -7,8 +7,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
 use par1_ir::BitSlice;
 use par1_ir::bitmap::BitBuilder;
-use par1_kernel::levels::nested::{RepDecoder, RepState, RowSkip};
-use par1_kernel::levels::{LevelDecoder, LevelState};
+use par1_kernel::levels::nested::{BoundRep, RepState, RowSkip};
+use par1_kernel::levels::{BoundLevel, LevelState};
 use par1_kernel::rle::HybridState;
 
 use crate::leaf::sparse_dict::push_dict_key_slots;
@@ -133,32 +133,31 @@ impl DataPage {
 
     #[inline(always)]
     pub(crate) fn skip_levels(&mut self, n: usize) -> Result<()> {
-        self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.skip(n))
+        self.levels.bind(self.buffer.as_slice()).skip(n)
     }
 
     #[inline(always)]
     pub(crate) fn count_max_levels(&mut self, n: usize) -> Result<usize> {
-        self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.count_max(n))
+        self.levels.bind(self.buffer.as_slice()).count_max(n)
     }
 
     #[inline(always)]
     pub(crate) fn decode_levels(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
-        self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.decode(n, out))
+        self.levels.bind(self.buffer.as_slice()).decode(n, out)
     }
 
     #[inline(always)]
     pub(crate) fn decode_validity(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
         self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.decode_validity(n, out))
+            .bind(self.buffer.as_slice())
+            .decode_validity(n, out)
     }
 
     #[inline(always)]
     pub(crate) fn skip_max_level_runs(&mut self, limit: usize) -> Result<usize> {
         self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.skip_max_runs(limit))
+            .bind(self.buffer.as_slice())
+            .skip_max_runs(limit)
     }
 
     #[inline]
@@ -218,9 +217,9 @@ impl DataPage {
         self.rep
             .as_deref_mut()
             .expect("repeated page")
-            .with_decoder(buf, |dec| dec.decode(count, rep_out))?;
-        self.levels
-            .with_decoder(buf, |dec| dec.decode(count, def_out))
+            .bind(buf)
+            .decode(count, rep_out)?;
+        self.levels.bind(buf).decode(count, def_out)
     }
 
     #[inline]
@@ -231,13 +230,9 @@ impl DataPage {
         check_first: bool,
     ) -> Result<(RowSkip, usize)> {
         let buf = self.buffer.as_slice();
-        let rep = self.rep.as_deref_mut().expect("repeated page");
-        let levels = &mut self.levels;
-        rep.with_decoder(buf, |rep_dec| {
-            levels.with_decoder(buf, |def_dec| {
-                skip_rep_def_rows(rep_dec, def_dec, rows, levels_left, check_first)
-            })
-        })
+        let mut rep_dec = self.rep.as_deref_mut().expect("repeated page").bind(buf);
+        let mut def_dec = self.levels.bind(buf);
+        skip_rep_def_rows(&mut rep_dec, &mut def_dec, rows, levels_left, check_first)
     }
 
     /// Reads up to `want` contiguous rows directly from this materialized page,
@@ -322,9 +317,7 @@ impl DataPage {
     ) -> Result<(usize, usize)> {
         let buf = self.buffer.as_slice();
         let saved = self.levels.clone();
-        let m = self
-            .levels
-            .with_decoder(buf, |dec| dec.skip_max_runs(want))?;
+        let m = self.levels.bind(buf).skip_max_runs(want)?;
         if m == 0 {
             return Ok((0, 0));
         }
@@ -338,7 +331,7 @@ impl DataPage {
         let t = decoder.dense(&mut self.values, &ctl, m)?;
         if t < m {
             self.levels = saved;
-            self.levels.with_decoder(buf, |dec| dec.skip(t))?;
+            self.levels.bind(buf).skip(t)?;
         }
         Ok((m, t))
     }
@@ -364,9 +357,7 @@ impl DataPage {
         );
         let saved = self.levels.clone();
         scratch.truncate(0);
-        let nulls = self
-            .levels
-            .with_decoder(buf, |dec| dec.decode_validity(tail, scratch))?;
+        let nulls = self.levels.bind(buf).decode_validity(tail, scratch)?;
         let valid = tail - nulls;
         let rows = if nulls == 0 {
             decoder.dense(&mut self.values, &ctl, tail)?
@@ -379,7 +370,7 @@ impl DataPage {
         };
         if rows < tail {
             self.levels = saved;
-            self.levels.with_decoder(buf, |dec| dec.skip(rows))?;
+            self.levels.bind(buf).skip(rows)?;
         }
         Ok((rows, nulls))
     }
@@ -407,11 +398,7 @@ impl DataPage {
             None
         } else {
             let saved = self.levels.clone();
-            if self
-                .levels
-                .with_decoder(buf, |dec| dec.skip_max_runs(span))?
-                == span
-            {
+            if self.levels.bind(buf).skip_max_runs(span)? == span {
                 Some(saved)
             } else {
                 self.levels = saved;
@@ -456,7 +443,7 @@ impl DataPage {
         }
         if short_read && let Some(mut saved) = saved_levels {
             if pos > 0 {
-                saved.with_decoder(buf, |dec| dec.skip(pos))?;
+                saved.bind(buf).skip(pos)?;
             }
             self.levels = saved;
         }
@@ -559,18 +546,17 @@ impl DataPage {
             buf_mode,
         );
         let values = &mut self.values;
-        self.levels.with_decoder(self.buffer.as_slice(), |levels| {
-            let mut select_ctx = SelectCtl {
-                nullable,
-                levels,
-                page: &page_ctx,
-                sel,
-                scratch,
-                scratch_keys,
-                batch,
-            };
-            decoder.select_page(values, &mut select_ctx)
-        })
+        let mut levels = self.levels.bind(self.buffer.as_slice());
+        let mut select_ctx = SelectCtl {
+            nullable,
+            levels: &mut levels,
+            page: &page_ctx,
+            sel,
+            scratch,
+            scratch_keys,
+            batch,
+        };
+        decoder.select_page(values, &mut select_ctx)
     }
 
     /// Emits `slots` values (`valid > 0`) from this materialized page via
@@ -694,19 +680,18 @@ impl DataPage {
         let buf = self.buffer.as_slice();
         let section = rest(buf, self.values_start);
         let page_values = &mut self.values;
-        self.levels.with_decoder(buf, |levels| {
-            let mut ctx = DictSelectCtl {
-                nullable,
-                levels,
-                rows,
-                cache,
-                scratch_validity,
-                scratch_keys,
-                out_mask,
-                batch,
-            };
-            values.select_matching_dict_page(page_values, section, &mut ctx)
-        })
+        let mut levels = self.levels.bind(buf);
+        let mut ctx = DictSelectCtl {
+            nullable,
+            levels: &mut levels,
+            rows,
+            cache,
+            scratch_validity,
+            scratch_keys,
+            out_mask,
+            batch,
+        };
+        values.select_matching_dict_page(page_values, section, &mut ctx)
     }
 
     /// Evaluates a dictionary filter extent against this materialized page,
@@ -726,9 +711,9 @@ impl DataPage {
         let buf = self.buffer.as_slice();
         let section = rest(buf, self.values_start);
         let page_values = &mut self.values;
-        let matched = self.levels.with_decoder(buf, |levels| {
-            decoder.match_dict_page(page_values, section, levels, demand, peek, ctl)
-        })?;
+        let mut levels = self.levels.bind(buf);
+        let matched =
+            decoder.match_dict_page(page_values, section, &mut levels, demand, peek, ctl)?;
         Ok(matched.is_some())
     }
 }
@@ -757,7 +742,7 @@ impl LevelsPage {
         let (_, _, end) = v2_levels(data, rep_levels_len, def_levels_len)?;
         let mut levels = LevelState::rle_range(data, rep_levels_len..end, max_def)?;
         if rows_consumed > 0 && max_def > 0 {
-            levels.with_decoder(data, |dec| dec.skip(rows_consumed))?;
+            levels.bind(data).skip(rows_consumed)?;
         }
         Ok(Self {
             header,
@@ -768,32 +753,31 @@ impl LevelsPage {
 
     #[inline(always)]
     pub(crate) fn skip_levels(&mut self, n: usize) -> Result<()> {
-        self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.skip(n))
+        self.levels.bind(self.buffer.as_slice()).skip(n)
     }
 
     #[inline(always)]
     pub(crate) fn count_max_levels(&mut self, n: usize) -> Result<usize> {
-        self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.count_max(n))
+        self.levels.bind(self.buffer.as_slice()).count_max(n)
     }
 
     #[inline(always)]
     pub(crate) fn decode_levels(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
-        self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.decode(n, out))
+        self.levels.bind(self.buffer.as_slice()).decode(n, out)
     }
 
     #[inline(always)]
     pub(crate) fn decode_validity(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
         self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.decode_validity(n, out))
+            .bind(self.buffer.as_slice())
+            .decode_validity(n, out)
     }
 
     #[inline(always)]
     pub(crate) fn skip_max_level_runs(&mut self, limit: usize) -> Result<usize> {
         self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.skip_max_runs(limit))
+            .bind(self.buffer.as_slice())
+            .skip_max_runs(limit)
     }
 
     #[cfg(test)]
@@ -842,12 +826,12 @@ impl DictKeysPage {
         let mut indices = HybridState::dictionary_indices(section)?;
         let values_consumed = if rows_consumed > 0 {
             let dense = if max_def > 0 {
-                levels.with_decoder(data, |dec| dec.count_max(rows_consumed))?
+                levels.bind(data).count_max(rows_consumed)?
             } else {
                 rows_consumed
             };
             if dense > 0 {
-                indices.with_decoder(section, |dec| dec.skip(dense))?;
+                indices.bind(section).skip(dense)?;
             }
             dense
         } else {
@@ -908,33 +892,33 @@ impl DictKeysPage {
     #[inline(always)]
     pub(crate) fn skip_values(&mut self, count: usize) -> Result<()> {
         let section = rest(self.buffer.as_slice(), self.values_start);
-        self.indices.with_decoder(section, |dec| dec.skip(count))?;
+        self.indices.bind(section).skip(count)?;
         self.values_consumed += count;
         Ok(())
     }
 
     #[inline(always)]
     pub(crate) fn count_max_levels(&mut self, n: usize) -> Result<usize> {
-        self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.count_max(n))
+        self.levels.bind(self.buffer.as_slice()).count_max(n)
     }
 
     #[inline(always)]
     pub(crate) fn decode_levels(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
-        self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.decode(n, out))
+        self.levels.bind(self.buffer.as_slice()).decode(n, out)
     }
 
     #[inline(always)]
     pub(crate) fn decode_validity(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
         self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.decode_validity(n, out))
+            .bind(self.buffer.as_slice())
+            .decode_validity(n, out)
     }
 
     #[inline(always)]
     pub(crate) fn skip_max_level_runs(&mut self, limit: usize) -> Result<usize> {
         self.levels
-            .with_decoder(self.buffer.as_slice(), |dec| dec.skip_max_runs(limit))
+            .bind(self.buffer.as_slice())
+            .skip_max_runs(limit)
     }
 
     /// Skips `gap` rows across definition levels and dictionary indices.
@@ -962,9 +946,9 @@ impl DictKeysPage {
         self.rep
             .as_deref_mut()
             .expect("repeated page")
-            .with_decoder(buf, |dec| dec.decode(count, rep_out))?;
-        self.levels
-            .with_decoder(buf, |dec| dec.decode(count, def_out))
+            .bind(buf)
+            .decode(count, rep_out)?;
+        self.levels.bind(buf).decode(count, def_out)
     }
 
     #[inline]
@@ -975,13 +959,9 @@ impl DictKeysPage {
         check_first: bool,
     ) -> Result<(RowSkip, usize)> {
         let buf = self.buffer.as_slice();
-        let rep = self.rep.as_deref_mut().expect("repeated page");
-        let levels = &mut self.levels;
-        rep.with_decoder(buf, |rep_dec| {
-            levels.with_decoder(buf, |def_dec| {
-                skip_rep_def_rows(rep_dec, def_dec, rows, levels_left, check_first)
-            })
-        })
+        let mut rep_dec = self.rep.as_deref_mut().expect("repeated page").bind(buf);
+        let mut def_dec = self.levels.bind(buf);
+        skip_rep_def_rows(&mut rep_dec, &mut def_dec, rows, levels_left, check_first)
     }
 
     /// Decodes `valid` checked dictionary indices for `slots` output slots into
@@ -996,9 +976,9 @@ impl DictKeysPage {
     ) -> Result<()> {
         let section = rest(self.buffer.as_slice(), self.values_start);
         let dict_len = self.dict_len;
-        let consumed = self.indices.with_decoder(section, |indices| {
-            push_dict_key_slots(indices, dict_len, slots, valid, validity_mask, pending)
-        })?;
+        let mut indices = self.indices.bind(section);
+        let consumed =
+            push_dict_key_slots(&mut indices, dict_len, slots, valid, validity_mask, pending)?;
         self.values_consumed += consumed;
         Ok(())
     }
@@ -1013,9 +993,8 @@ impl DictKeysPage {
         pending: &mut PendingSparseDict,
     ) -> Result<()> {
         let section = rest(self.buffer.as_slice(), self.values_start);
-        let consumed = self.indices.with_decoder(section, |indices| {
-            push_dict_key_slots(indices, bound, run_len, run_len, None, pending)
-        })?;
+        let mut indices = self.indices.bind(section);
+        let consumed = push_dict_key_slots(&mut indices, bound, run_len, run_len, None, pending)?;
         self.values_consumed += consumed;
         Ok(())
     }
@@ -1032,36 +1011,30 @@ impl DictKeysPage {
     ) -> Result<()> {
         let buf = self.buffer.as_slice();
         let section = rest(buf, self.values_start);
-        let (k, rem, nulls) = self.levels.with_decoder(buf, |levels| -> Result<_> {
-            let k = levels.skip_max_runs(run_len)?;
-            let rem = run_len - k;
-            let nulls = if rem > 0 {
-                scratch.truncate(0);
-                levels.decode_validity(rem, scratch)?
-            } else {
-                0
-            };
-            Ok((k, rem, nulls))
-        })?;
-        let consumed = self
-            .indices
-            .with_decoder(section, |indices| -> Result<usize> {
-                let mut total = 0usize;
-                if k > 0 {
-                    total += push_dict_key_slots(indices, bound, k, k, None, pending)?;
-                }
-                if rem > 0 {
-                    total += push_dict_key_slots(
-                        indices,
-                        bound,
-                        rem,
-                        rem - nulls,
-                        (nulls > 0 && nulls < rem).then(|| scratch.as_mask()),
-                        pending,
-                    )?;
-                }
-                Ok(total)
-            })?;
+        let mut levels = self.levels.bind(buf);
+        let k = levels.skip_max_runs(run_len)?;
+        let rem = run_len - k;
+        let nulls = if rem > 0 {
+            scratch.truncate(0);
+            levels.decode_validity(rem, scratch)?
+        } else {
+            0
+        };
+        let mut indices = self.indices.bind(section);
+        let mut consumed = 0usize;
+        if k > 0 {
+            consumed += push_dict_key_slots(&mut indices, bound, k, k, None, pending)?;
+        }
+        if rem > 0 {
+            consumed += push_dict_key_slots(
+                &mut indices,
+                bound,
+                rem,
+                rem - nulls,
+                (nulls > 0 && nulls < rem).then(|| scratch.as_mask()),
+                pending,
+            )?;
+        }
         self.values_consumed += consumed;
         Ok(())
     }
@@ -1087,27 +1060,24 @@ impl DictKeysPage {
         let dict_len = self.dict_len;
         let section = rest(self.buffer.as_slice(), self.values_start);
         let values_consumed = &mut self.values_consumed;
-        self.indices
-            .with_decoder(section, |indices| -> Result<()> {
-                let mut pos = 0usize;
-                for run in mask.vals.runs_in(0, total_vals) {
-                    if run.start > pos {
-                        let gap = run.start - pos;
-                        indices.skip(gap)?;
-                        *values_consumed += gap;
-                    }
-                    let run_len = run.end - run.start;
-                    indices.decode_checked(run_len, dict_len, &mut pending.keys)?;
-                    *values_consumed += run_len;
-                    pos = run.end;
-                }
-                if pos < total_vals {
-                    let trail = total_vals - pos;
-                    indices.skip(trail)?;
-                    *values_consumed += trail;
-                }
-                Ok(())
-            })?;
+        let mut indices = self.indices.bind(section);
+        let mut pos = 0usize;
+        for run in mask.vals.runs_in(0, total_vals) {
+            if run.start > pos {
+                let gap = run.start - pos;
+                indices.skip(gap)?;
+                *values_consumed += gap;
+            }
+            let run_len = run.end - run.start;
+            indices.decode_checked(run_len, dict_len, &mut pending.keys)?;
+            *values_consumed += run_len;
+            pos = run.end;
+        }
+        if pos < total_vals {
+            let trail = total_vals - pos;
+            indices.skip(trail)?;
+            *values_consumed += trail;
+        }
         match &mask.slots {
             None => pending.push_valid(total_slots),
             Some(slots) => pending.push_mask(slots.mask()),
@@ -1126,13 +1096,9 @@ impl DictKeysPage {
     ) -> Result<()> {
         let buf = self.buffer.as_slice();
         let section = rest(buf, self.values_start);
-        let levels = &mut self.levels;
-        let indices = &mut self.indices;
-        let consumed = levels.with_decoder(buf, |level_dec| {
-            indices.with_decoder(section, |index_dec| {
-                match_dict_extent(level_dec, index_dec, demand, peek, ctl)
-            })
-        })?;
+        let mut level_dec = self.levels.bind(buf);
+        let mut index_dec = self.indices.bind(section);
+        let consumed = match_dict_extent(&mut level_dec, &mut index_dec, demand, peek, ctl)?;
         self.values_consumed += consumed;
         Ok(())
     }
@@ -1192,8 +1158,7 @@ impl OwnedLevels {
 
     #[inline(always)]
     pub(crate) fn count_max(&mut self, n: usize) -> Result<usize> {
-        self.levels
-            .with_decoder(&self.bytes, |dec| dec.count_max(n))
+        self.levels.bind(&self.bytes).count_max(n)
     }
 
     #[inline(always)]
@@ -1206,20 +1171,17 @@ impl OwnedLevels {
 
     #[inline(always)]
     pub(crate) fn decode(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
-        self.levels
-            .with_decoder(&self.bytes, |dec| dec.decode(n, out))
+        self.levels.bind(&self.bytes).decode(n, out)
     }
 
     #[inline(always)]
     pub(crate) fn decode_validity(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
-        self.levels
-            .with_decoder(&self.bytes, |dec| dec.decode_validity(n, out))
+        self.levels.bind(&self.bytes).decode_validity(n, out)
     }
 
     #[inline(always)]
     pub(crate) fn skip_max_runs(&mut self, limit: usize) -> Result<usize> {
-        self.levels
-            .with_decoder(&self.bytes, |dec| dec.skip_max_runs(limit))
+        self.levels.bind(&self.bytes).skip_max_runs(limit)
     }
 
     /// Runs `DirectPack` selective decoding against `source` using these
@@ -1240,25 +1202,31 @@ impl OwnedLevels {
         views: &mut Views,
         est: usize,
     ) -> Result<usize> {
-        self.levels.with_decoder(&self.bytes, |levels| {
-            views.select_plain_direct_pack_from(
-                nullable, levels, source, pos, sel, scratch, batch, est,
-            )
-        })
+        let mut levels = self.levels.bind(&self.bytes);
+        views.select_plain_direct_pack_from(
+            nullable,
+            &mut levels,
+            source,
+            pos,
+            sel,
+            scratch,
+            batch,
+            est,
+        )
     }
 }
 
 #[inline]
 fn skip_rep_def_rows(
-    rep_dec: &mut RepDecoder<'_>,
-    def_dec: &mut LevelDecoder<'_>,
+    rep_dec: &mut BoundRep<'_>,
+    def_dec: &mut BoundLevel<'_>,
     rows: usize,
     levels_left: usize,
     check_first: bool,
 ) -> Result<(RowSkip, usize)> {
     if check_first {
         let mut first = Vec::new();
-        rep_dec.clone().decode(1, &mut first)?;
+        rep_dec.fork().decode(1, &mut first)?;
         if let Some(&r) = first.first().filter(|&&r| r != 0) {
             return Err(not_a_row_start(r));
         }
@@ -1291,7 +1259,7 @@ fn decode_rep_def_levels(
         0 => Ok(Encoding::RLE),
         _ => known(code),
     };
-    let (rep, def, start) = match kind {
+    let (mut rep, def, start) = match kind {
         DataKind::V1 {
             num_values,
             def_level_encoding,
@@ -1327,7 +1295,7 @@ fn decode_rep_def_levels(
     // before corrupting list offsets.
     if check_row_start && rows > 0 {
         let mut first = Vec::with_capacity(1);
-        rep.bind(data).decode(1, &mut first)?;
+        rep.bind(data).fork().decode(1, &mut first)?;
         if let Some(&r) = first.first().filter(|&&r| r != 0) {
             return Err(not_a_row_start(r));
         }

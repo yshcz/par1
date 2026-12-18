@@ -16,7 +16,7 @@ use par1_format::errors::Result;
 use par1_format::thrift::{encode_varint, varint_len};
 
 use crate::bitpack::low_bits;
-use crate::rle::{HybridDecoder, HybridState, MAX_RUN, split_length_prefixed};
+use crate::rle::{BoundHybrid, HybridDecoder, HybridState, MAX_RUN, split_length_prefixed};
 
 /// Maximum number of 8-value groups in a single bit-packed run.
 const MAX_GROUPS: usize = 63;
@@ -251,6 +251,37 @@ impl RleBoolEncoder {
     }
 }
 
+/// Live decoder borrowing an [`RleBoolState`]'s cursor directly alongside its
+/// backing slice.
+#[derive(Debug)]
+pub struct BoundRleBool<'a> {
+    decoder: BoundHybrid<'a>,
+}
+
+impl<'a> BoundRleBool<'a> {
+    /// Clones the current stream view and cursor into an independent owned
+    /// [`RleBoolDecoder`] for read-only lookahead.
+    #[inline(always)]
+    pub fn fork(&self) -> RleBoolDecoder<'a> {
+        RleBoolDecoder {
+            decoder: self.decoder.fork(),
+        }
+    }
+
+    /// Appends the next `n` values to `out` and returns how many are true; fails
+    /// if the page holds fewer values.
+    #[inline(always)]
+    pub fn decode(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
+        self.decoder.decode_bits(n, out)
+    }
+
+    /// Skips the next `n` values.
+    #[inline(always)]
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        self.decoder.skip(n)
+    }
+}
+
 /// Decoder of the `RLE` encoded `BOOLEAN` values of a data page, under the
 /// [decoding contract](crate#decoding-contract).
 #[derive(Debug, Clone)]
@@ -269,15 +300,25 @@ impl<'a> RleBoolDecoder<'a> {
         })
     }
 
+    /// Borrows this decoder as a [`BoundRleBool`].
+    #[inline(always)]
+    pub fn as_bound(&mut self) -> BoundRleBool<'_> {
+        BoundRleBool {
+            decoder: self.decoder.as_bound(),
+        }
+    }
+
     /// Appends the next `n` values to `out` and returns how many are true; fails
     /// if the page holds fewer values.
+    #[inline(always)]
     pub fn decode(&mut self, n: usize, out: &mut BitBuilder) -> Result<usize> {
-        self.decoder.decode_bits(n, out)
+        self.as_bound().decode(n, out)
     }
 
     /// Skips the next `n` values.
+    #[inline(always)]
     pub fn skip(&mut self, n: usize) -> Result<()> {
-        self.decoder.skip(n)
+        self.as_bound().skip(n)
     }
 }
 
@@ -305,32 +346,12 @@ impl RleBoolState {
         }
     }
 
-    /// Binds this state to `data`, returning a live [`RleBoolDecoder`].
+    /// Binds this state to `data`, returning a live [`BoundRleBool`].
     #[inline(always)]
-    pub fn bind<'a>(&self, data: &'a [u8]) -> RleBoolDecoder<'a> {
-        RleBoolDecoder {
+    pub fn bind<'a>(&'a mut self, data: &'a [u8]) -> BoundRleBool<'a> {
+        BoundRleBool {
             decoder: self.decoder.bind(data),
         }
-    }
-
-    /// Commits `dec`'s updated cursor position back into `self`.
-    #[inline(always)]
-    pub fn commit(&mut self, dec: RleBoolDecoder<'_>) {
-        self.decoder.commit(dec.decoder);
-    }
-
-    /// Binds a live [`RleBoolDecoder`] over `data`, runs `f`, and commits the
-    /// updated cursor back into `self`.
-    #[inline(always)]
-    pub fn with_decoder<'a, R>(
-        &mut self,
-        data: &'a [u8],
-        f: impl FnOnce(&mut RleBoolDecoder<'a>) -> R,
-    ) -> R {
-        let mut dec = self.bind(data);
-        let res = f(&mut dec);
-        self.commit(dec);
-        res
     }
 }
 
@@ -498,5 +519,53 @@ mod tests {
         assert_eq!(enc.estimated_len(out.len()), 12);
         enc.finish(&mut out);
         assert_eq!(out, [8, 0, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F, 1, 0x0A, 1]);
+    }
+
+    #[test]
+    fn rle_bool_state_swap_fork_and_short_slice() {
+        let bits1 = vec![
+            true, false, true, true, false, false, true, false, true, true,
+        ];
+        let bits2 = vec![false; 20];
+        let p1 = encode_page(&bits1);
+        let p2 = encode_page(&bits2);
+        let s1_slice = p1.as_slice();
+        let s2_slice = p2.as_slice();
+
+        let mut st1 = RleBoolState::new(s1_slice).unwrap();
+        let mut st2 = RleBoolState::new(s2_slice).unwrap();
+        {
+            let mut b1 = st1.bind(s1_slice);
+            let mut b2 = st2.bind(s2_slice);
+            let mut peek = BitBuilder::new(0);
+            b1.fork().decode(4, &mut peek).unwrap();
+            assert_eq!(peek.iter().collect::<Vec<_>>(), bits1[..4]);
+
+            std::mem::swap(&mut b1, &mut b2);
+            let mut out2 = BitBuilder::new(0);
+            b1.decode(5, &mut out2).unwrap();
+            assert_eq!(out2.iter().collect::<Vec<_>>(), bits2[..5]);
+            let mut out1 = BitBuilder::new(0);
+            b2.decode(4, &mut out1).unwrap();
+            assert_eq!(out1.iter().collect::<Vec<_>>(), bits1[..4]);
+        }
+        let mut rem1 = BitBuilder::new(0);
+        st1.bind(s1_slice)
+            .decode(bits1.len() - 4, &mut rem1)
+            .unwrap();
+        assert_eq!(rem1.iter().collect::<Vec<_>>(), bits1[4..]);
+        let mut rem2 = BitBuilder::new(0);
+        st2.bind(s2_slice)
+            .decode(bits2.len() - 5, &mut rem2)
+            .unwrap();
+        assert_eq!(rem2.iter().collect::<Vec<_>>(), bits2[5..]);
+
+        let mut short_st = RleBoolState::new(s1_slice).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = short_st.bind(&s1_slice[..s1_slice.len() - 1]);
+            }))
+            .is_err()
+        );
     }
 }

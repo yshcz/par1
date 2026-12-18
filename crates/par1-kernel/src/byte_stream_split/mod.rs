@@ -4,16 +4,16 @@
 //! A page of `n` values of `width` bytes is stored transposed into `width`
 //! contiguous byte planes: stream `k` holds byte `k` of every value at offset
 //! `k * n`. Because every plane has fixed stride `1`, [`ByteStreamSplitDecoder`]
-//! supports both dense SIMD interleaving (AVX2 / SSE2 / NEON for 4- and 8-byte
-//! values) and O(1) direct plane gathering for sparse row selections without
-//! decoding skipped rows.
+//! supports both dense interleaving (AVX2 on `x86_64` and auto-vectorized
+//! portable paths for 4- and 8-byte values) and O(1) direct plane gathering for
+//! sparse row selections without decoding skipped rows.
 
 pub mod decode;
 
 use crate::plain::PlainValue;
 use par1_format::errors::{ParquetError, Result};
 
-pub use decode::{ByteStreamSplitDecoder, ByteStreamSplitState};
+pub use decode::{BoundByteStreamSplit, ByteStreamSplitDecoder, ByteStreamSplitState};
 
 /// Values converted per call of the kernel by [`ByteStreamSplitEncoder::put_map`].
 const CHUNK: usize = 256;

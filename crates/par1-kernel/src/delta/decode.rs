@@ -67,7 +67,7 @@ use super::binary_packed::DeltaInt;
 #[cfg(target_arch = "x86_64")]
 use crate::bitpack::avx2;
 use crate::bitpack::unpack_groups_u32;
-use crate::buffers::{InitCursor, as_uninit, overwrite_slice, reserve};
+use crate::buffers::{InitCursor, overwrite_slice, try_extend_with};
 
 /// Deltas unpacked per call of the unpack kernel: 4 groups of 32.
 const CHUNK: usize = 128;
@@ -76,11 +76,11 @@ const CHUNK: usize = 128;
 const MAX_WIDTH: u8 = 64;
 
 mod sealed {
-    use std::mem::MaybeUninit;
-
     use par1_format::errors::Result;
 
-    use super::{DeltaBitPackDecoder, DeltaValue};
+    use crate::buffers::InitCursor;
+
+    use super::{BoundDeltaBitPack, DeltaValue};
 
     pub trait Sealed: Sized {
         /// The unsigned integer of the width of the type, in which the arithmetic
@@ -102,17 +102,18 @@ mod sealed {
         /// the end of `src` read as zeros.
         fn unpack(width: u8, src: &[u8], out: &mut [Self::Lane]);
 
-        /// Decodes `dst.len()` identity-mapped values directly into `dst`.
-        #[inline(always)]
+        /// Decodes `n` identity-mapped values directly into `out`.
+        #[expect(
+            private_interfaces,
+            reason = "Sealed is crate-private; InitCursor stays pub(crate)"
+        )]
         fn fill_native(
-            dec: &mut DeltaBitPackDecoder<'_, Self>,
-            dst: &mut [MaybeUninit<Self>],
+            dec: &mut BoundDeltaBitPack<'_, Self>,
+            out: &mut InitCursor<'_, Self>,
+            n: usize,
         ) -> Result<()>
         where
-            Self: DeltaValue,
-        {
-            dec.fill(dst, &mut |v| v)
-        }
+            Self: DeltaValue;
     }
 }
 
@@ -132,12 +133,11 @@ fn padded(src: &[u8], start: usize) -> [u8; 256] {
 }
 
 /// Unpacks 32 values of `w` (`33..=63`) bits each from the first `4 * w` bytes
-/// of `input`, LSB first, directly from unaligned loads without a stack copy.
-#[expect(unsafe_code)]
-fn unpack32_wide_dyn(w: usize, input: &[u8], dst: &mut [MaybeUninit<u64>; 32]) {
+/// of `input`, LSB first.
+fn unpack32_wide_dyn(w: usize, input: &[u8], dst: &mut [u64; 32]) {
     debug_assert!((33..=63).contains(&w));
     let total = 4 * w;
-    let ptr = input[..total].as_ptr();
+    let input = &input[..total];
     let mask = u64::MAX >> (64 - w);
     let mut bit = 0usize;
     if w <= 57 {
@@ -146,30 +146,22 @@ fn unpack32_wide_dyn(w: usize, input: &[u8], dst: &mut [MaybeUninit<u64>; 32]) {
         for slot in &mut dst[..31] {
             let byte = bit >> 3;
             let s = (bit & 7) as u32;
-            // SAFETY: [local] for `i <= 30` and `w >= 33`, `bit <= 32 * w - 66`, so
-            // `byte <= 4 * w - 9` and `byte + 8 < total`.
-            let lo = u64::from_le(unsafe { ptr.add(byte).cast::<u64>().read_unaligned() });
-            slot.write((lo >> s) & mask);
+            let lo = u64::from_le_bytes(input[byte..byte + 8].try_into().unwrap());
+            *slot = (lo >> s) & mask;
             bit += w;
         }
     } else {
         for slot in &mut dst[..31] {
             let byte = bit >> 3;
             let s = (bit & 7) as u32;
-            // SAFETY: [local] for `i <= 30` and `w >= 58`, `byte <= 4 * w - 15`, so
-            // `byte + 8 < total`. When `s == 0`, `(hi << 1) << 63 == 0`.
-            let (lo, hi) = unsafe {
-                (
-                    u64::from_le(ptr.add(byte).cast::<u64>().read_unaligned()),
-                    u64::from(*ptr.add(byte + 8)),
-                )
-            };
-            slot.write(((lo >> s) | ((hi << 1) << (63 - s))) & mask);
+            let lo = u64::from_le_bytes(input[byte..byte + 8].try_into().unwrap());
+            let hi = u64::from(input[byte + 8]);
+            *slot = ((lo >> s) | ((hi << 1) << (63 - s))) & mask;
             bit += w;
         }
     }
     let last = u64::from_le_bytes(input[total - 8..total].try_into().unwrap());
-    dst[31].write(last >> (64 - w));
+    dst[31] = last >> (64 - w);
 }
 
 /// Unpacks `groups` 32-value groups of `width` (`1..=32`) bits into `out`,
@@ -202,13 +194,14 @@ fn unpack_narrow_u32(width: u8, src: &[u8], out: &mut [u32]) {
     });
 }
 
-/// Unpacks `dst.len()` groups of `width` (`33..=64`) bits into `dst`,
+/// Unpacks `out.len() / 32` groups of `width` (`33..=64`) bits into `out`,
 /// zero-padding any trailing group whose bytes extend past `src`.
-fn unpack_wide_u64_uninit(width: u8, src: &[u8], dst: &mut [[MaybeUninit<u64>; 32]]) {
+fn unpack_wide_u64(width: u8, src: &[u8], out: &mut [u64]) {
     let w = usize::from(width);
     let stride = 4 * w;
+    let (chunks, _) = out.as_chunks_mut::<32>();
     if w == 64 {
-        for (g, slot) in dst.iter_mut().enumerate() {
+        for (g, slot) in chunks.iter_mut().enumerate() {
             let start = g * 256;
             let bytes = src.get(start..start + 256);
             let pad;
@@ -220,34 +213,18 @@ fn unpack_wide_u64_uninit(width: u8, src: &[u8], dst: &mut [[MaybeUninit<u64>; 3
                 }
             };
             for (d, c) in slot.iter_mut().zip(block.as_chunks::<8>().0) {
-                d.write(u64::from_le_bytes(*c));
+                *d = u64::from_le_bytes(*c);
             }
         }
         return;
     }
-    for (g, slot) in dst.iter_mut().enumerate() {
+    for (g, slot) in chunks.iter_mut().enumerate() {
         let start = g * stride;
         match src.get(start..start + stride) {
             Some(bytes) => unpack32_wide_dyn(w, bytes, slot),
             None => unpack32_wide_dyn(w, &padded(src, start), slot),
         }
     }
-}
-
-/// Unpacks `out.len() / 32` groups of `width` (`33..=64`) bits into `out`,
-/// zero-padding any trailing group whose bytes extend past `src`.
-#[expect(unsafe_code)]
-fn unpack_wide_u64(width: u8, src: &[u8], out: &mut [u64]) {
-    let (chunks, _) = out.as_chunks_mut::<32>();
-    // SAFETY: [local] `MaybeUninit<u64>` matches `u64` layout and `unpack_wide_u64_uninit`
-    // writes initialized values into every slot.
-    let dst = unsafe {
-        std::slice::from_raw_parts_mut(
-            chunks.as_mut_ptr().cast::<[MaybeUninit<u64>; 32]>(),
-            chunks.len(),
-        )
-    };
-    unpack_wide_u64_uninit(width, src, dst);
 }
 
 /// Portable fallback for `i32::unpack` across `width` in `0..=64`.
@@ -328,7 +305,7 @@ impl sealed::Sealed for i32 {
                 if safe32 > 0 {
                     let avx_n = 32 * safe32;
                     // SAFETY: [cpu-feature] `safe_groups32_dyn` verified AVX2 support.
-                    #[expect(unsafe_code)]
+                    #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
                     unsafe {
                         avx2::unpack_u32(w, src, &mut out[..avx_n]);
                     }
@@ -354,23 +331,28 @@ impl sealed::Sealed for i32 {
     }
 
     #[inline(never)]
+    #[expect(
+        private_interfaces,
+        reason = "Sealed is crate-private; InitCursor stays pub(crate)"
+    )]
     fn fill_native(
-        dec: &mut DeltaBitPackDecoder<'_, Self>,
-        dst: &mut [MaybeUninit<Self>],
+        dec: &mut BoundDeltaBitPack<'_, Self>,
+        out: &mut InitCursor<'_, Self>,
+        n: usize,
     ) -> Result<()> {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if dst.len() >= 32 && crate::dispatch::has_avx2_popcnt() {
+        if n >= 32 && crate::dispatch::has_avx2_popcnt() {
             // SAFETY: [cpu-feature] AVX2 availability verified immediately above.
-            #[expect(unsafe_code)]
-            return unsafe { fill_i32_avx2(dec, dst) };
+            #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+            return unsafe { fill_i32_avx2(dec, out, n) };
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-        if dst.len() >= 32 {
+        if n >= 32 {
             // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
-            #[expect(unsafe_code)]
-            return unsafe { fill_i32_neon(dec, dst) };
+            #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
+            return unsafe { fill_i32_neon(dec, out, n) };
         }
-        dec.fill_scalar(dst)
+        dec.fill_scalar(out, n)
     }
 }
 
@@ -409,7 +391,7 @@ impl sealed::Sealed for i64 {
                 if safe32 > 0 {
                     let avx_n = 32 * safe32;
                     // SAFETY: [cpu-feature] `safe_groups32_dyn` verified AVX2 support.
-                    #[expect(unsafe_code)]
+                    #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
                     unsafe {
                         avx2::unpack_u64(w, src, &mut out[..avx_n]);
                     }
@@ -422,7 +404,7 @@ impl sealed::Sealed for i64 {
                 if safe32 > 0 {
                     let avx_n = 32 * safe32;
                     // SAFETY: [cpu-feature] `safe_groups32_u64_dyn` verified AVX2 support.
-                    #[expect(unsafe_code)]
+                    #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
                     unsafe {
                         avx2::unpack_u64_wide(w, src, &mut out[..avx_n]);
                     }
@@ -448,64 +430,79 @@ impl sealed::Sealed for i64 {
     }
 
     #[inline(never)]
+    #[expect(
+        private_interfaces,
+        reason = "Sealed is crate-private; InitCursor stays pub(crate)"
+    )]
     fn fill_native(
-        dec: &mut DeltaBitPackDecoder<'_, Self>,
-        dst: &mut [MaybeUninit<Self>],
+        dec: &mut BoundDeltaBitPack<'_, Self>,
+        out: &mut InitCursor<'_, Self>,
+        n: usize,
     ) -> Result<()> {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if dst.len() >= 32 && crate::dispatch::has_avx2_popcnt() {
+        if n >= 32 && crate::dispatch::has_avx2_popcnt() {
             // SAFETY: [cpu-feature] AVX2 availability verified immediately above.
-            #[expect(unsafe_code)]
-            return unsafe { fill_i64_avx2(dec, dst) };
+            #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+            return unsafe { fill_i64_avx2(dec, out, n) };
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-        if dst.len() >= 32 {
+        if n >= 32 {
             // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
-            #[expect(unsafe_code)]
-            return unsafe { fill_i64_neon(dec, dst) };
+            #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
+            return unsafe { fill_i64_neon(dec, out, n) };
         }
-        dec.fill_scalar(dst)
+        dec.fill_scalar(out, n)
     }
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 #[target_feature(enable = "avx2")]
-#[expect(unsafe_code)]
-fn store_i32x8_avx2(dst: &mut [MaybeUninit<i32>; 8], v: std::arch::x86_64::__m256i) {
-    // SAFETY: [local] `dst` is 8 contiguous `MaybeUninit<i32>` slots (32 writable bytes).
-    unsafe { std::arch::x86_64::_mm256_storeu_si256(dst.as_mut_ptr().cast(), v) };
+fn m256i_to_i32x8(v: std::arch::x86_64::__m256i) -> [i32; 8] {
+    use std::arch::x86_64::_mm256_extract_epi32;
+    [
+        _mm256_extract_epi32::<0>(v),
+        _mm256_extract_epi32::<1>(v),
+        _mm256_extract_epi32::<2>(v),
+        _mm256_extract_epi32::<3>(v),
+        _mm256_extract_epi32::<4>(v),
+        _mm256_extract_epi32::<5>(v),
+        _mm256_extract_epi32::<6>(v),
+        _mm256_extract_epi32::<7>(v),
+    ]
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 #[target_feature(enable = "avx2")]
-#[expect(unsafe_code)]
-fn store_i64x4_avx2(dst: &mut [MaybeUninit<i64>; 4], v: std::arch::x86_64::__m256i) {
-    // SAFETY: [local] `dst` is 4 contiguous `MaybeUninit<i64>` slots (32 writable bytes).
-    unsafe { std::arch::x86_64::_mm256_storeu_si256(dst.as_mut_ptr().cast(), v) };
+fn m256i_to_i64x4(v: std::arch::x86_64::__m256i) -> [i64; 4] {
+    use std::arch::x86_64::_mm256_extract_epi64;
+    [
+        _mm256_extract_epi64::<0>(v),
+        _mm256_extract_epi64::<1>(v),
+        _mm256_extract_epi64::<2>(v),
+        _mm256_extract_epi64::<3>(v),
+    ]
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn fused_unpack_prefix_i32_avx2(
-    width: usize,
-    src: &[u8],
+    g: crate::bitpack::Avx2Groups8<'_>,
     min: u32,
     last: u32,
-    dst: &mut [MaybeUninit<i32>],
+    out: &mut InitCursor<'_, i32>,
 ) -> u32 {
     use std::arch::x86_64::{
         _mm_cvtsi128_si32, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_permute2x128_si256,
         _mm256_permutevar8x32_epi32, _mm256_set1_epi32, _mm256_shuffle_epi32, _mm256_slli_si256,
     };
-    assert!(dst.len().is_multiple_of(8));
-    let (chunks, _) = dst.as_chunks_mut::<8>();
     let min_v = _mm256_set1_epi32(min as i32);
     let mut carry = _mm256_set1_epi32(last as i32);
     let sevens = _mm256_set1_epi32(7);
-    avx2::for_each8(width, src, chunks.len(), |k, raw| {
+    out.write_arrays_with(g.len(), |k| {
+        let raw = g.load(k);
         let d = _mm256_add_epi32(raw, min_v);
         let s1 = _mm256_add_epi32(d, _mm256_slli_si256::<4>(d));
         let s2 = _mm256_add_epi32(s1, _mm256_slli_si256::<8>(s1));
@@ -513,9 +510,9 @@ fn fused_unpack_prefix_i32_avx2(
         let cross = _mm256_permute2x128_si256::<0x08>(lo_sum, lo_sum);
         let prefix = _mm256_add_epi32(s2, cross);
         let vals = _mm256_add_epi32(prefix, carry);
-        store_i32x8_avx2(&mut chunks[k], vals);
         let total = _mm256_permutevar8x32_epi32(prefix, sevens);
         carry = _mm256_add_epi32(carry, total);
+        m256i_to_i32x8(vals)
     });
     _mm_cvtsi128_si32(_mm256_castsi256_si128(carry)) as u32
 }
@@ -523,51 +520,62 @@ fn fused_unpack_prefix_i32_avx2(
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2")]
 fn fill_i32_avx2(
-    dec: &mut DeltaBitPackDecoder<'_, i32>,
-    mut dst: &mut [MaybeUninit<i32>],
+    dec: &mut BoundDeltaBitPack<'_, i32>,
+    out: &mut InitCursor<'_, i32>,
+    mut rem: usize,
 ) -> Result<()> {
-    if dec.first
-        && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
-    {
-        d.write(dec.last as i32);
-        dec.first = false;
-        dec.left -= 1;
-        dst = rest;
+    if dec.cursor.first && rem > 0 {
+        out.push(dec.cursor.last as i32);
+        dec.cursor.first = false;
+        dec.cursor.left -= 1;
+        rem -= 1;
     }
 
     let mut buf = [0u32; CHUNK];
-    while !dst.is_empty() {
-        if dec.index == dec.miniblock_len {
+    while rem > 0 {
+        if dec.cursor.index == dec.layout.miniblock_len {
             dec.next_miniblock()?;
         }
-        let k = dst.len().min(dec.miniblock_len - dec.index);
-        if dec.width == 0 {
-            let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
-            dec.run(head);
-            dec.index += k;
-            dec.left -= k;
-            dst = rest;
+        let k = rem.min(dec.layout.miniblock_len - dec.cursor.index);
+        if dec.cursor.width == 0 {
+            dec.run(out, k);
+            dec.cursor.index += k;
+            dec.cursor.left -= k;
+            rem -= k;
             continue;
         }
-        let w = usize::from(dec.width);
-        if dec.index == 0 && k >= 32 && w <= avx2::MAX_WIDTH {
+        let w = usize::from(dec.cursor.width);
+        if dec.cursor.index.is_multiple_of(32) && k >= 32 && w <= avx2::MAX_WIDTH {
             let full32 = (k / 32) * 32;
             let groups8 = full32 / 8;
-            if avx2::safe_groups8_unchecked_dyn(w, dec.data.len(), dec.at, groups8) == groups8 {
-                let (head, rest) = std::mem::take(&mut dst).split_at_mut(full32);
-                dec.last =
-                    fused_unpack_prefix_i32_avx2(w, &dec.data[dec.at..], dec.min, dec.last, head);
-                dec.index += full32;
-                dec.left -= full32;
-                dst = rest;
+            let at = if dec.cursor.index == 0 {
+                dec.cursor.at
+            } else {
+                dec.cursor.at + (dec.cursor.index / 32) * 4 * w
+            };
+            if let Some(g) = avx2::try_groups8(w, dec.data, at, groups8) {
+                dec.cursor.last =
+                    fused_unpack_prefix_i32_avx2(g, dec.cursor.min, dec.cursor.last, out);
+                dec.cursor.index += full32;
+                dec.cursor.left -= full32;
+                rem -= full32;
                 continue;
             }
         }
-        let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
-        dec.packed(head, &mut buf);
-        dec.index += k;
-        dec.left -= k;
-        dst = rest;
+        let step = if w <= avx2::MAX_WIDTH {
+            let rem32 = dec.cursor.index % 32;
+            if rem32 != 0 && k >= (32 - rem32) + 32 {
+                32 - rem32
+            } else {
+                k
+            }
+        } else {
+            k
+        };
+        dec.packed(out, step, &mut buf);
+        dec.cursor.index += step;
+        dec.cursor.left -= step;
+        rem -= step;
     }
     Ok(())
 }
@@ -599,28 +607,24 @@ fn prefix_step_u64x4_avx2(
 #[inline]
 #[target_feature(enable = "avx2")]
 fn fused_unpack_prefix_i64_narrow_avx2(
-    width: usize,
-    src: &[u8],
+    g: crate::bitpack::Avx2Groups8<'_>,
     min: u64,
     last: u64,
-    dst: &mut [MaybeUninit<i64>],
+    out: &mut InitCursor<'_, i64>,
 ) -> u64 {
     use std::arch::x86_64::{
         _mm_cvtsi128_si64, _mm256_castsi256_si128, _mm256_cvtepu32_epi64, _mm256_extracti128_si256,
         _mm256_set1_epi64x,
     };
-    assert!(dst.len().is_multiple_of(8));
-    let (chunks, _) = dst.as_chunks_mut::<8>();
     let min_v = _mm256_set1_epi64x(min as i64);
     let mut carry = _mm256_set1_epi64x(last as i64);
-    avx2::for_each8(width, src, chunks.len(), |k, v| {
+    out.write_array_pairs_with(g.len(), |k| {
+        let v = g.load(k);
         let lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v));
         let hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(v));
         let out_lo = prefix_step_u64x4_avx2(lo, min_v, &mut carry);
         let out_hi = prefix_step_u64x4_avx2(hi, min_v, &mut carry);
-        let (halves, _) = chunks[k].as_chunks_mut::<4>();
-        store_i64x4_avx2(&mut halves[0], out_lo);
-        store_i64x4_avx2(&mut halves[1], out_hi);
+        (m256i_to_i64x4(out_lo), m256i_to_i64x4(out_hi))
     });
     _mm_cvtsi128_si64(_mm256_castsi256_si128(carry)) as u64
 }
@@ -629,101 +633,94 @@ fn fused_unpack_prefix_i64_narrow_avx2(
 #[inline]
 #[target_feature(enable = "avx2")]
 fn fused_unpack_prefix_i64_wide_avx2(
-    width: usize,
-    src: &[u8],
+    g: crate::bitpack::Avx2Groups8U64<'_>,
     min: u64,
     last: u64,
-    dst: &mut [MaybeUninit<i64>],
+    out: &mut InitCursor<'_, i64>,
 ) -> u64 {
     use std::arch::x86_64::{_mm_cvtsi128_si64, _mm256_castsi256_si128, _mm256_set1_epi64x};
-    assert!(dst.len().is_multiple_of(8));
-    let (chunks, _) = dst.as_chunks_mut::<8>();
     let min_v = _mm256_set1_epi64x(min as i64);
     let mut carry = _mm256_set1_epi64x(last as i64);
-    let groups = avx2::groups8_u64(width, src, chunks.len());
-    for (k, chunk) in chunks.iter_mut().enumerate() {
-        let (lo, hi) = groups.load(k);
+    out.write_array_pairs_with(g.len(), |k| {
+        let (lo, hi) = g.load(k);
         let out_lo = prefix_step_u64x4_avx2(lo, min_v, &mut carry);
         let out_hi = prefix_step_u64x4_avx2(hi, min_v, &mut carry);
-        let (halves, _) = chunk.as_chunks_mut::<4>();
-        store_i64x4_avx2(&mut halves[0], out_lo);
-        store_i64x4_avx2(&mut halves[1], out_hi);
-    }
+        (m256i_to_i64x4(out_lo), m256i_to_i64x4(out_hi))
+    });
     _mm_cvtsi128_si64(_mm256_castsi256_si128(carry)) as u64
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2")]
 fn fill_i64_avx2(
-    dec: &mut DeltaBitPackDecoder<'_, i64>,
-    mut dst: &mut [MaybeUninit<i64>],
+    dec: &mut BoundDeltaBitPack<'_, i64>,
+    out: &mut InitCursor<'_, i64>,
+    mut rem: usize,
 ) -> Result<()> {
-    if dec.first
-        && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
-    {
-        d.write(dec.last as i64);
-        dec.first = false;
-        dec.left -= 1;
-        dst = rest;
+    if dec.cursor.first && rem > 0 {
+        out.push(dec.cursor.last as i64);
+        dec.cursor.first = false;
+        dec.cursor.left -= 1;
+        rem -= 1;
     }
 
     let mut buf = [0u64; CHUNK];
-    while !dst.is_empty() {
-        if dec.index == dec.miniblock_len {
+    while rem > 0 {
+        if dec.cursor.index == dec.layout.miniblock_len {
             dec.next_miniblock()?;
         }
-        let k = dst.len().min(dec.miniblock_len - dec.index);
-        if dec.width == 0 {
-            let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
-            dec.run(head);
-            dec.index += k;
-            dec.left -= k;
-            dst = rest;
+        let k = rem.min(dec.layout.miniblock_len - dec.cursor.index);
+        if dec.cursor.width == 0 {
+            dec.run(out, k);
+            dec.cursor.index += k;
+            dec.cursor.left -= k;
+            rem -= k;
             continue;
         }
-        let w = usize::from(dec.width);
-        if dec.index == 0 && k >= 32 && w <= avx2::MAX_WIDTH_U64 {
+        let w = usize::from(dec.cursor.width);
+        if dec.cursor.index.is_multiple_of(32) && k >= 32 && w <= avx2::MAX_WIDTH_U64 {
             let full32 = (k / 32) * 32;
             let groups8 = full32 / 8;
+            let at = if dec.cursor.index == 0 {
+                dec.cursor.at
+            } else {
+                dec.cursor.at + (dec.cursor.index / 32) * 4 * w
+            };
             if w <= avx2::MAX_WIDTH
-                && avx2::safe_groups8_unchecked_dyn(w, dec.data.len(), dec.at, groups8) == groups8
+                && let Some(g) = avx2::try_groups8(w, dec.data, at, groups8)
             {
-                let (head, rest) = std::mem::take(&mut dst).split_at_mut(full32);
-                dec.last = fused_unpack_prefix_i64_narrow_avx2(
-                    w,
-                    &dec.data[dec.at..],
-                    dec.min,
-                    dec.last,
-                    head,
-                );
-                dec.index += full32;
-                dec.left -= full32;
-                dst = rest;
+                dec.cursor.last =
+                    fused_unpack_prefix_i64_narrow_avx2(g, dec.cursor.min, dec.cursor.last, out);
+                dec.cursor.index += full32;
+                dec.cursor.left -= full32;
+                rem -= full32;
                 continue;
             }
             if w > avx2::MAX_WIDTH
-                && avx2::safe_groups8_u64_unchecked_dyn(w, dec.data.len(), dec.at, groups8)
-                    == groups8
+                && let Some(g) = avx2::try_groups8_u64(w, dec.data, at, groups8)
             {
-                let (head, rest) = std::mem::take(&mut dst).split_at_mut(full32);
-                dec.last = fused_unpack_prefix_i64_wide_avx2(
-                    w,
-                    &dec.data[dec.at..],
-                    dec.min,
-                    dec.last,
-                    head,
-                );
-                dec.index += full32;
-                dec.left -= full32;
-                dst = rest;
+                dec.cursor.last =
+                    fused_unpack_prefix_i64_wide_avx2(g, dec.cursor.min, dec.cursor.last, out);
+                dec.cursor.index += full32;
+                dec.cursor.left -= full32;
+                rem -= full32;
                 continue;
             }
         }
-        let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
-        dec.packed(head, &mut buf);
-        dec.index += k;
-        dec.left -= k;
-        dst = rest;
+        let step = if w <= avx2::MAX_WIDTH_U64 {
+            let rem32 = dec.cursor.index % 32;
+            if rem32 != 0 && k >= (32 - rem32) + 32 {
+                32 - rem32
+            } else {
+                k
+            }
+        } else {
+            k
+        };
+        dec.packed(out, step, &mut buf);
+        dec.cursor.index += step;
+        dec.cursor.left -= step;
+        rem -= step;
     }
     Ok(())
 }
@@ -756,207 +753,203 @@ fn load_u64x2_neon(src: &[u64; 2]) -> std::arch::aarch64::uint64x2_t {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
 #[target_feature(enable = "neon")]
-#[expect(unsafe_code)]
-fn store_i32x4_neon(dst: &mut [MaybeUninit<i32>; 4], v: std::arch::aarch64::uint32x4_t) {
-    // SAFETY: [local] `dst` is 4 contiguous `MaybeUninit<i32>` slots (16 writable bytes).
-    unsafe { std::arch::aarch64::vst1q_u32(dst.as_mut_ptr().cast(), v) };
+fn neon_to_i32x4(v: std::arch::aarch64::uint32x4_t) -> [i32; 4] {
+    use std::arch::aarch64::vgetq_lane_u32;
+    [
+        vgetq_lane_u32::<0>(v) as i32,
+        vgetq_lane_u32::<1>(v) as i32,
+        vgetq_lane_u32::<2>(v) as i32,
+        vgetq_lane_u32::<3>(v) as i32,
+    ]
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
 #[target_feature(enable = "neon")]
-#[expect(unsafe_code)]
-fn store_i64x2_neon(dst: &mut [MaybeUninit<i64>; 2], v: std::arch::aarch64::uint64x2_t) {
-    // SAFETY: [local] `dst` is 2 contiguous `MaybeUninit<i64>` slots (16 writable bytes).
-    unsafe { std::arch::aarch64::vst1q_u64(dst.as_mut_ptr().cast(), v) };
+fn neon_to_i64x2(v: std::arch::aarch64::uint64x2_t) -> [i64; 2] {
+    use std::arch::aarch64::vgetq_lane_u64;
+    [vgetq_lane_u64::<0>(v) as i64, vgetq_lane_u64::<1>(v) as i64]
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[target_feature(enable = "neon")]
 fn fill_i32_neon(
-    dec: &mut DeltaBitPackDecoder<'_, i32>,
-    mut dst: &mut [MaybeUninit<i32>],
+    dec: &mut BoundDeltaBitPack<'_, i32>,
+    out: &mut InitCursor<'_, i32>,
+    mut rem: usize,
 ) -> Result<()> {
     use std::arch::aarch64::{vaddq_u32, vdupq_laneq_u32, vdupq_n_u32, vextq_u32, vgetq_lane_u32};
-    if dec.first
-        && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
-    {
-        d.write(dec.last as i32);
-        dec.first = false;
-        dec.left -= 1;
-        dst = rest;
+    if dec.cursor.first && rem > 0 {
+        out.push(dec.cursor.last as i32);
+        dec.cursor.first = false;
+        dec.cursor.left -= 1;
+        rem -= 1;
     }
 
     let mut buf = [const { MaybeUninit::<u32>::uninit() }; CHUNK];
-    while !dst.is_empty() {
-        if dec.index == dec.miniblock_len {
+    while rem > 0 {
+        if dec.cursor.index == dec.layout.miniblock_len {
             dec.next_miniblock()?;
         }
-        let k = dst.len().min(dec.miniblock_len - dec.index);
-        let (mut head, rest) = std::mem::take(&mut dst).split_at_mut(k);
-        if dec.width == 0 {
-            dec.run(head);
+        let k = rem.min(dec.layout.miniblock_len - dec.cursor.index);
+        if dec.cursor.width == 0 {
+            dec.run(out, k);
         } else {
-            let bytes = dec.data.get(dec.at..).unwrap_or_default();
-            let width = dec.width;
-            let (min, mut last, mut index) = (dec.min, dec.last, dec.index);
+            let bytes = dec.data.get(dec.cursor.at..).unwrap_or_default();
+            let width = dec.cursor.width;
+            let (min, mut last, mut index) = (dec.cursor.min, dec.cursor.last, dec.cursor.index);
             let zero = vdupq_n_u32(0);
             let min_v = vdupq_n_u32(min);
-            while !head.is_empty() {
+            let mut head_rem = k;
+            while head_rem > 0 {
                 let skip = index % 32;
-                let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
+                let groups = (skip + head_rem).div_ceil(32).min(CHUNK / 32);
                 let src = bytes
                     .get(index / 32 * 4 * width as usize..)
                     .unwrap_or_default();
                 let mut wide_buf;
+                let mut narrow_cursor;
                 let deltas: &[u32] = if width <= 32 {
-                    let mut cursor = InitCursor::new(&mut buf[..32 * groups]);
-                    unpack_narrow_u32_cursor(width, src, &mut cursor, groups);
-                    cursor.into_init_exact()
+                    narrow_cursor = InitCursor::new(&mut buf[..32 * groups]);
+                    unpack_narrow_u32_cursor(width, src, &mut narrow_cursor, groups);
+                    narrow_cursor.as_slice()
                 } else {
                     wide_buf = [0u32; CHUNK];
                     let slot = &mut wide_buf[..32 * groups];
                     <i32 as sealed::Sealed>::unpack(width, src, slot);
                     slot
                 };
-                let take = (32 * groups - skip).min(head.len());
-                let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
+                let take = (32 * groups - skip).min(head_rem);
                 let slice = &deltas[skip..skip + take];
                 let (src_vecs, src_rem) = slice.as_chunks::<4>();
-                let (dst_vecs, dst_rem) = part.as_chunks_mut::<4>();
                 let mut carry = vdupq_n_u32(last);
-                for (s, d_slot) in src_vecs.iter().zip(dst_vecs) {
+                out.write_map_arrays(src_vecs, |s| {
                     let d = vaddq_u32(load_u32x4_neon(s), min_v);
                     let s1 = vaddq_u32(d, vextq_u32::<3>(zero, d));
                     let s2 = vaddq_u32(s1, vextq_u32::<2>(zero, s1));
-                    store_i32x4_neon(d_slot, vaddq_u32(s2, carry));
+                    let vals = vaddq_u32(s2, carry);
                     carry = vaddq_u32(carry, vdupq_laneq_u32::<3>(s2));
-                }
+                    neon_to_i32x4(vals)
+                });
                 last = vgetq_lane_u32::<0>(carry);
-                for (d, &r) in dst_rem.iter_mut().zip(src_rem) {
+                out.write_map(src_rem, |r| {
                     last = last.wrapping_add(min.wrapping_add(r));
-                    d.write(last as i32);
-                }
+                    last as i32
+                });
                 index += take;
-                head = tail;
+                head_rem -= take;
             }
-            dec.last = last;
+            dec.cursor.last = last;
         }
-        dec.index += k;
-        dec.left -= k;
-        dst = rest;
+        dec.cursor.index += k;
+        dec.cursor.left -= k;
+        rem -= k;
     }
     Ok(())
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[target_feature(enable = "neon")]
-#[expect(unsafe_code)]
 fn fill_i64_neon(
-    dec: &mut DeltaBitPackDecoder<'_, i64>,
-    mut dst: &mut [MaybeUninit<i64>],
+    dec: &mut BoundDeltaBitPack<'_, i64>,
+    out: &mut InitCursor<'_, i64>,
+    mut rem: usize,
 ) -> Result<()> {
     use std::arch::aarch64::{
         vaddq_u64, vdupq_laneq_u64, vdupq_n_u64, vextq_u64, vgetq_lane_u64, vmovl_u32,
     };
-    if dec.first
-        && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
-    {
-        d.write(dec.last as i64);
-        dec.first = false;
-        dec.left -= 1;
-        dst = rest;
+    if dec.cursor.first && rem > 0 {
+        out.push(dec.cursor.last as i64);
+        dec.cursor.first = false;
+        dec.cursor.left -= 1;
+        rem -= 1;
     }
 
     let mut buf32 = [const { MaybeUninit::<u32>::uninit() }; CHUNK];
-    let mut buf64 = [const { MaybeUninit::<u64>::uninit() }; CHUNK];
-    while !dst.is_empty() {
-        if dec.index == dec.miniblock_len {
+    while rem > 0 {
+        if dec.cursor.index == dec.layout.miniblock_len {
             dec.next_miniblock()?;
         }
-        let k = dst.len().min(dec.miniblock_len - dec.index);
-        let (mut head, rest) = std::mem::take(&mut dst).split_at_mut(k);
-        if dec.width == 0 {
-            dec.run(head);
-        } else if dec.width <= 32 {
-            let bytes = dec.data.get(dec.at..).unwrap_or_default();
-            let width = dec.width;
-            let (min, mut last, mut index) = (dec.min, dec.last, dec.index);
+        let k = rem.min(dec.layout.miniblock_len - dec.cursor.index);
+        if dec.cursor.width == 0 {
+            dec.run(out, k);
+        } else if dec.cursor.width <= 32 {
+            let bytes = dec.data.get(dec.cursor.at..).unwrap_or_default();
+            let width = dec.cursor.width;
+            let (min, mut last, mut index) = (dec.cursor.min, dec.cursor.last, dec.cursor.index);
             let zero = vdupq_n_u64(0);
             let min_v = vdupq_n_u64(min);
-            while !head.is_empty() {
+            let mut head_rem = k;
+            while head_rem > 0 {
                 let skip = index % 32;
-                let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
+                let groups = (skip + head_rem).div_ceil(32).min(CHUNK / 32);
                 let src = bytes
                     .get(index / 32 * 4 * width as usize..)
                     .unwrap_or_default();
                 let mut cursor = InitCursor::new(&mut buf32[..32 * groups]);
                 unpack_narrow_u32_cursor(width, src, &mut cursor, groups);
                 let deltas = cursor.as_slice();
-                let take = (32 * groups - skip).min(head.len());
-                let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
+                let take = (32 * groups - skip).min(head_rem);
                 let slice = &deltas[skip..skip + take];
                 let (src_vecs, src_rem) = slice.as_chunks::<2>();
-                let (dst_vecs, dst_rem) = part.as_chunks_mut::<2>();
                 let mut carry = vdupq_n_u64(last);
-                for (s, d_slot) in src_vecs.iter().zip(dst_vecs) {
+                out.write_map_arrays(src_vecs, |s| {
                     let raw = vmovl_u32(load_u32x2_neon(s));
                     let d = vaddq_u64(raw, min_v);
                     let s1 = vaddq_u64(d, vextq_u64::<1>(zero, d));
-                    store_i64x2_neon(d_slot, vaddq_u64(s1, carry));
+                    let vals = vaddq_u64(s1, carry);
                     carry = vaddq_u64(carry, vdupq_laneq_u64::<1>(s1));
-                }
+                    neon_to_i64x2(vals)
+                });
                 last = vgetq_lane_u64::<0>(carry);
-                for (d, &r) in dst_rem.iter_mut().zip(src_rem) {
+                out.write_map(src_rem, |r| {
                     last = last.wrapping_add(min.wrapping_add(u64::from(r)));
-                    d.write(last as i64);
-                }
+                    last as i64
+                });
                 index += take;
-                head = tail;
+                head_rem -= take;
             }
-            dec.last = last;
+            dec.cursor.last = last;
         } else {
-            let bytes = dec.data.get(dec.at..).unwrap_or_default();
-            let width = dec.width;
-            let (min, mut last, mut index) = (dec.min, dec.last, dec.index);
+            let bytes = dec.data.get(dec.cursor.at..).unwrap_or_default();
+            let width = dec.cursor.width;
+            let (min, mut last, mut index) = (dec.cursor.min, dec.cursor.last, dec.cursor.index);
             let zero = vdupq_n_u64(0);
             let min_v = vdupq_n_u64(min);
-            while !head.is_empty() {
+            let mut buf64 = [0u64; CHUNK];
+            let mut head_rem = k;
+            while head_rem > 0 {
                 let skip = index % 32;
-                let groups = (skip + head.len()).div_ceil(32).min(CHUNK / 32);
+                let groups = (skip + head_rem).div_ceil(32).min(CHUNK / 32);
                 let src = bytes
                     .get(index / 32 * 4 * width as usize..)
                     .unwrap_or_default();
-                unpack_wide_u64_uninit(width, src, &mut buf64.as_chunks_mut::<32>().0[..groups]);
-                // SAFETY: [local] `unpack_wide_u64_uninit` initialized `32 * groups` elements of `buf64`.
-                let deltas = unsafe {
-                    std::slice::from_raw_parts(buf64.as_ptr().cast::<u64>(), 32 * groups)
-                };
-                let take = (32 * groups - skip).min(head.len());
-                let (part, tail) = std::mem::take(&mut head).split_at_mut(take);
+                let deltas = &mut buf64[..32 * groups];
+                unpack_wide_u64(width, src, deltas);
+                let take = (32 * groups - skip).min(head_rem);
                 let slice = &deltas[skip..skip + take];
                 let (src_vecs, src_rem) = slice.as_chunks::<2>();
-                let (dst_vecs, dst_rem) = part.as_chunks_mut::<2>();
                 let mut carry = vdupq_n_u64(last);
-                for (s, d_slot) in src_vecs.iter().zip(dst_vecs) {
+                out.write_map_arrays(src_vecs, |s| {
                     let d = vaddq_u64(load_u64x2_neon(s), min_v);
                     let s1 = vaddq_u64(d, vextq_u64::<1>(zero, d));
-                    store_i64x2_neon(d_slot, vaddq_u64(s1, carry));
+                    let vals = vaddq_u64(s1, carry);
                     carry = vaddq_u64(carry, vdupq_laneq_u64::<1>(s1));
-                }
+                    neon_to_i64x2(vals)
+                });
                 last = vgetq_lane_u64::<0>(carry);
-                for (d, &r) in dst_rem.iter_mut().zip(src_rem) {
+                out.write_map(src_rem, |r| {
                     last = last.wrapping_add(min.wrapping_add(r));
-                    d.write(last as i64);
-                }
+                    last as i64
+                });
                 index += take;
-                head = tail;
+                head_rem -= take;
             }
-            dec.last = last;
+            dec.cursor.last = last;
         }
-        dec.index += k;
-        dec.left -= k;
-        dst = rest;
+        dec.cursor.index += k;
+        dec.cursor.left -= k;
+        rem -= k;
     }
     Ok(())
 }
@@ -1102,46 +1095,473 @@ fn scan(
     Ok(pos)
 }
 
+/// Immutable stream layout validated once when opening a `DELTA_BINARY_PACKED`
+/// stream.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DeltaStreamLayout {
+    pub(super) end: usize,
+    pub(super) miniblocks: usize,
+    pub(super) miniblock_len: usize,
+}
+
+/// Mutable cursor position inside a `DELTA_BINARY_PACKED` stream.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DeltaCursor<L> {
+    /// Values left, the first value included until it is taken.
+    pub(super) left: usize,
+    /// Whether the first value, `last`, is still to be taken.
+    pub(super) first: bool,
+    /// The last value taken, or the first value.
+    pub(super) last: L,
+    /// The min delta of the current block.
+    pub(super) min: L,
+    /// Where the bit widths of the current block start, and the index of the
+    /// current miniblock in it.
+    pub(super) widths: usize,
+    pub(super) miniblock: usize,
+    pub(super) width: u8,
+    /// Where the bytes of the current miniblock start, and the index of its
+    /// next value (`miniblock_len` when it has no more).
+    pub(super) at: usize,
+    pub(super) index: usize,
+}
+
+/// Live decoder holding a working copy of a [`DeltaBitPackState`]'s cursor
+/// inline alongside a direct mutable borrow written back once in [`Drop`].
+#[derive(Debug)]
+pub struct BoundDeltaBitPack<'a, T: DeltaValue> {
+    data: &'a [u8],
+    layout: DeltaStreamLayout,
+    cursor: DeltaCursor<T::Lane>,
+    out: &'a mut DeltaCursor<T::Lane>,
+}
+
+impl<T: DeltaValue> Drop for BoundDeltaBitPack<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        *self.out = self.cursor;
+    }
+}
+
+/// Lifetime-free cursor state for [`DeltaBitPackDecoder`], storing byte offsets
+/// into an external page buffer rather than borrowing `&'a [u8]`.
+#[derive(Debug, Clone)]
+pub struct DeltaBitPackState<T: DeltaValue> {
+    layout: DeltaStreamLayout,
+    cursor: DeltaCursor<T::Lane>,
+}
+
+impl<T: DeltaValue> DeltaBitPackState<T> {
+    /// Creates a state for the `DELTA_BINARY_PACKED` stream at the front of
+    /// `data` (trailing stream of a values section).
+    pub fn try_new(data: &[u8]) -> Result<Self> {
+        let (layout, cursor) = DeltaBitPackDecoder::<T>::try_new(data)?.into_parts();
+        Ok(Self { layout, cursor })
+    }
+
+    /// Creates a state for a `DELTA_BINARY_PACKED` stream followed by other
+    /// bytes in `data` (lengths of `DELTA_LENGTH_BYTE_ARRAY` or
+    /// `DELTA_BYTE_ARRAY`).
+    pub fn try_new_followed(data: &[u8]) -> Result<Self> {
+        let (layout, cursor) = DeltaBitPackDecoder::<T>::try_new_followed(data)?.into_parts();
+        Ok(Self { layout, cursor })
+    }
+
+    /// Number of values left in the stream.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.cursor.left
+    }
+
+    /// Whether no values remain in the stream.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.cursor.left == 0
+    }
+
+    /// Byte length of the stream within its backing slice.
+    #[inline(always)]
+    pub fn end(&self) -> usize {
+        self.layout.end
+    }
+
+    /// Binds this state to its backing `data`, returning a live
+    /// [`BoundDeltaBitPack`].
+    #[inline(always)]
+    pub fn bind<'a>(&'a mut self, data: &'a [u8]) -> BoundDeltaBitPack<'a, T> {
+        BoundDeltaBitPack::from_parts(data, self.layout, &mut self.cursor)
+    }
+}
+
 /// Decoder of a page of `DELTA_BINARY_PACKED` values of `T`, a batch at a
 /// time: see the [module documentation](self) for what it accepts.
 #[derive(Debug, Clone)]
 pub struct DeltaBitPackDecoder<'a, T: DeltaValue> {
     data: &'a [u8],
-    end: usize,
-    miniblocks: usize,
-    miniblock_len: usize,
-    /// Values left, the first value included until it is taken.
-    left: usize,
-    /// Whether the first value, `last`, is still to be taken.
-    first: bool,
-    /// The last value taken, or the first value.
-    last: T::Lane,
-    /// The min delta of the current block.
-    min: T::Lane,
-    /// Where the bit widths of the current block start, and the index of the
-    /// current miniblock in it.
-    widths: usize,
-    miniblock: usize,
-    width: u8,
-    /// Where the bytes of the current miniblock start, and the index of its
-    /// next value (`miniblock_len` when it has no more).
-    at: usize,
-    index: usize,
+    layout: DeltaStreamLayout,
+    cursor: DeltaCursor<T::Lane>,
+}
+
+impl<'a, T: DeltaValue> BoundDeltaBitPack<'a, T> {
+    #[inline(always)]
+    pub(super) fn from_parts(
+        data: &'a [u8],
+        layout: DeltaStreamLayout,
+        out: &'a mut DeltaCursor<T::Lane>,
+    ) -> Self {
+        assert!(
+            data.len() >= layout.end,
+            "DELTA_BINARY_PACKED backing slice ({}) shorter than stream end ({})",
+            data.len(),
+            layout.end
+        );
+        let cursor = *out;
+        Self {
+            data,
+            layout,
+            cursor,
+            out,
+        }
+    }
+
+    /// The number of values left.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.cursor.left
+    }
+
+    /// Whether no value is left.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.cursor.left == 0
+    }
+
+    /// The number of bytes of the input that the stream takes: what follows
+    /// it in a page starts there.
+    #[inline(always)]
+    pub fn end(&self) -> usize {
+        self.layout.end
+    }
+
+    /// Clones the current stream view and cursor into an independent owned
+    /// [`DeltaBitPackDecoder`] for read-only lookahead.
+    #[inline(always)]
+    pub fn fork(&self) -> DeltaBitPackDecoder<'a, T> {
+        DeltaBitPackDecoder {
+            data: self.data,
+            layout: self.layout,
+            cursor: self.cursor,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn checkpoint_owned<R>(
+        &mut self,
+        f: impl FnOnce(BoundDeltaBitPack<'_, T>) -> Result<R>,
+    ) -> Result<R> {
+        let mut cp = self.cursor;
+        let res = {
+            let scoped = BoundDeltaBitPack {
+                data: self.data,
+                layout: self.layout,
+                cursor: self.cursor,
+                out: &mut cp,
+            };
+            f(scoped)
+        };
+        if res.is_ok() {
+            self.cursor = cp;
+        }
+        res
+    }
+
+    #[inline(always)]
+    pub(super) fn cursor_copy(&self) -> DeltaCursor<T::Lane> {
+        self.cursor
+    }
+
+    #[inline(always)]
+    pub(super) fn restore_cursor(&mut self, saved: DeltaCursor<T::Lane>) {
+        self.cursor = saved;
+    }
+
+    fn check_count(&self, n: usize) -> Result<()> {
+        if n > self.cursor.left {
+            return Err(ParquetError::eof_fmt(format_args!(
+                "{n} DELTA_BINARY_PACKED values requested of the {} left",
+                self.cursor.left
+            )));
+        }
+        Ok(())
+    }
+
+    /// Appends the next `n` values to `out`.
+    #[inline]
+    pub fn decode(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
+        self.check_count(n)?;
+        try_extend_with(out, n, |cursor| T::fill_native(self, cursor, n))
+    }
+
+    /// Appends `f(v)` for each of the next `n` values `v` to `out`.
+    #[inline]
+    pub fn decode_map<U: Copy>(
+        &mut self,
+        n: usize,
+        out: &mut Vec<U>,
+        mut f: impl FnMut(T) -> U,
+    ) -> Result<()> {
+        self.check_count(n)?;
+        try_extend_with(out, n, |cursor| self.fill(cursor, n, &mut f))
+    }
+
+    /// Decodes the next `out.len()` values directly into `out` without heap
+    /// allocation.
+    #[inline]
+    pub fn decode_into_slice(&mut self, out: &mut [T]) -> Result<()> {
+        let n = out.len();
+        self.check_count(n)?;
+        overwrite_slice(out, |cursor| T::fill_native(self, cursor, n))
+    }
+
+    /// Decodes `f(v)` for each of the next `out.len()` values `v` directly
+    /// into `out` without heap allocation.
+    #[inline]
+    pub fn decode_map_into_slice<U: Copy>(
+        &mut self,
+        out: &mut [U],
+        mut f: impl FnMut(T) -> U,
+    ) -> Result<()> {
+        let n = out.len();
+        self.check_count(n)?;
+        overwrite_slice(out, |cursor| self.fill(cursor, n, &mut f))
+    }
+
+    /// Writes `f(v)` for each of the next `dst.len()` values `v` to `dst`, a
+    /// buffer of the caller that is not a `Vec`, every element of it when it
+    /// returns `Ok`; on an error `dst` is partly written.
+    #[inline]
+    pub(crate) fn decode_uninit<'b, U: Copy>(
+        &mut self,
+        dst: &'b mut [MaybeUninit<U>],
+        mut f: impl FnMut(T) -> U,
+    ) -> Result<&'b mut [U]> {
+        let n = dst.len();
+        self.check_count(n)?;
+        let mut cursor = InitCursor::new(dst);
+        self.fill(&mut cursor, n, &mut f)?;
+        Ok(cursor.into_init_exact())
+    }
+
+    /// Skips the next `n` values.
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        self.check_count(n)?;
+        let mut n = n;
+        if self.cursor.first && n > 0 {
+            self.cursor.first = false;
+            self.cursor.left -= 1;
+            n -= 1;
+        }
+
+        let mut buf = [T::Lane::default(); CHUNK];
+        while n > 0 {
+            if self.cursor.index == self.layout.miniblock_len {
+                self.next_miniblock()?;
+            }
+            let k = n.min(self.layout.miniblock_len - self.cursor.index);
+            let mut step = T::mul(self.cursor.min, k);
+            if self.cursor.width > 0 {
+                step = T::add(step, self.residual_sum(k, &mut buf));
+            }
+            self.cursor.last = T::add(self.cursor.last, step);
+            self.cursor.index += k;
+            self.cursor.left -= k;
+            n -= k;
+        }
+        Ok(())
+    }
+
+    /// Parses the next block's zigzag min delta and bit-width table offset.
+    #[inline]
+    fn advance_block(&mut self, pos: usize) -> Result<()> {
+        let (min, p) = uleb(self.data, pos)?;
+        self.cursor.min = T::lane(unzigzag(min));
+        self.cursor.widths = p;
+        self.cursor.miniblock = 0;
+        self.cursor.at = p
+            .checked_add(self.layout.miniblocks)
+            .ok_or_else(|| eof("a block"))?;
+        Ok(())
+    }
+
+    /// Moves to the next miniblock, reading the header of the next block
+    /// after the last miniblock of a block.
+    #[inline(always)]
+    fn next_miniblock(&mut self) -> Result<()> {
+        let len = (self.layout.miniblock_len / 8) * self.cursor.width as usize;
+        let pos = self
+            .cursor
+            .at
+            .checked_add(len)
+            .ok_or_else(|| eof("a miniblock"))?;
+        if self.cursor.miniblock + 1 < self.layout.miniblocks {
+            self.cursor.miniblock += 1;
+            self.cursor.at = pos;
+        } else {
+            self.advance_block(pos)?;
+        }
+
+        let width = self
+            .cursor
+            .widths
+            .checked_add(self.cursor.miniblock)
+            .and_then(|i| self.data.get(i))
+            .copied()
+            .ok_or_else(|| eof("a bit width"))?;
+        if width > MAX_WIDTH {
+            return Err(invalid(format!("bit width {width}")));
+        }
+        self.cursor.width = width;
+        self.cursor.index = 0;
+        Ok(())
+    }
+
+    /// Writes `f(v)` for each of the next `rem` values to `out` by
+    /// decoding native SIMD-accelerated chunks and mapping in L1.
+    fn fill<U: Copy>(
+        &mut self,
+        out: &mut InitCursor<'_, U>,
+        mut rem: usize,
+        f: &mut impl FnMut(T) -> U,
+    ) -> Result<()> {
+        let mut tmp = [const { MaybeUninit::<T>::uninit() }; CHUNK];
+        while rem > 0 {
+            let n = rem.min(CHUNK);
+            let mut cursor = InitCursor::new(&mut tmp[..n]);
+            T::fill_native(self, &mut cursor, n)?;
+            out.write_map(cursor.as_slice(), &mut *f);
+            rem -= n;
+        }
+        Ok(())
+    }
+
+    /// Writes the next `rem` native values to `out` using the scalar loop.
+    #[inline(never)]
+    fn fill_scalar(&mut self, out: &mut InitCursor<'_, T>, mut rem: usize) -> Result<()> {
+        if self.cursor.first && rem > 0 {
+            out.push(T::value(self.cursor.last));
+            self.cursor.first = false;
+            self.cursor.left -= 1;
+            rem -= 1;
+        }
+
+        // The unpacked deltas, once per call rather than once per miniblock
+        let mut buf = [T::Lane::default(); CHUNK];
+        while rem > 0 {
+            if self.cursor.index == self.layout.miniblock_len {
+                self.next_miniblock()?;
+            }
+            let k = rem.min(self.layout.miniblock_len - self.cursor.index);
+            match self.cursor.width {
+                0 => self.run(out, k),
+                _ => self.packed(out, k, &mut buf),
+            }
+            self.cursor.index += k;
+            self.cursor.left -= k;
+            rem -= k;
+        }
+        Ok(())
+    }
+
+    /// The values of a miniblock of bit width 0: every delta is the min
+    /// delta, so value `j` is `last + (j + 1) * min`, without a dependency
+    /// from one value to the next.
+    fn run(&mut self, out: &mut InitCursor<'_, T>, k: usize) {
+        let (min, last) = (self.cursor.min, self.cursor.last);
+        if min == T::Lane::default() {
+            out.write_fill(k, T::value(last));
+            return;
+        }
+        out.write_with(k, |j| T::value(T::add(last, T::mul(min, j + 1))));
+        self.cursor.last = T::add(last, T::mul(min, k));
+    }
+
+    /// The values from `index` of a packed miniblock, at most to its end:
+    /// unpacked a chunk at a time, then summed up in a separate loop.
+    fn packed(&mut self, out: &mut InitCursor<'_, T>, mut rem: usize, buf: &mut [T::Lane; CHUNK]) {
+        let bytes = self.data.get(self.cursor.at..).unwrap_or_default();
+        let width = self.cursor.width;
+        let (min, mut last, mut index) = (self.cursor.min, self.cursor.last, self.cursor.index);
+
+        while rem > 0 {
+            let skip = index % 32;
+            let groups = (skip + rem).div_ceil(32).min(CHUNK / 32);
+            // Within the bytes of the miniblock, whose length fits `usize`
+            let src = bytes.get(index / 32 * 4 * width as usize..);
+            let deltas = &mut buf[..32 * groups];
+            T::unpack(width, src.unwrap_or_default(), deltas);
+
+            let k = (32 * groups - skip).min(rem);
+            let deltas = deltas.get(skip..skip + k).unwrap_or_default();
+            let (quads, quad_rest) = deltas.as_chunks::<4>();
+            out.write_map_arrays(quads, |r| {
+                let a0 = T::add(min, r[0]);
+                let a1 = T::add(a0, T::add(min, r[1]));
+                let a2 = T::add(a1, T::add(min, r[2]));
+                let a3 = T::add(a2, T::add(min, r[3]));
+                let v = [
+                    T::value(T::add(last, a0)),
+                    T::value(T::add(last, a1)),
+                    T::value(T::add(last, a2)),
+                    T::value(T::add(last, a3)),
+                ];
+                last = T::add(last, a3);
+                v
+            });
+            out.write_map(quad_rest, |r| {
+                last = T::add(last, T::add(min, r));
+                T::value(last)
+            });
+            index += k;
+            rem -= k;
+        }
+        self.cursor.last = last;
+    }
+
+    /// The sum of the next `k` packed deltas of the current miniblock, minus
+    /// the min delta, which are within it.
+    fn residual_sum(&self, k: usize, buf: &mut [T::Lane; CHUNK]) -> T::Lane {
+        let bytes = self.data.get(self.cursor.at..).unwrap_or_default();
+        let (mut index, mut left) = (self.cursor.index, k);
+        let mut sum = T::Lane::default();
+
+        while left > 0 {
+            let skip = index % 32;
+            let groups = (skip + left).div_ceil(32).min(CHUNK / 32);
+            let src = bytes.get(index / 32 * 4 * self.cursor.width as usize..);
+            let deltas = &mut buf[..32 * groups];
+            T::unpack(self.cursor.width, src.unwrap_or_default(), deltas);
+
+            let take = (32 * groups - skip).min(left);
+            sum = deltas[skip..skip + take]
+                .iter()
+                .fold(sum, |s, &r| T::add(s, r));
+            index += take;
+            left -= take;
+        }
+        sum
+    }
 }
 
 impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
     /// A decoder of the stream at the front of `data`, the last thing in its
     /// section (the values of a `DELTA_BINARY_PACKED` page), after checking
-    /// its header and that the bytes of all its blocks are present. Its last
-    /// miniblock may lack its padding: see the [module documentation](self).
+    /// its header and that the bytes of all its blocks are present.
     pub fn try_new(data: &'a [u8]) -> Result<Self> {
         Self::open(data, false)
     }
 
     /// [`Self::try_new`] for a stream that other bytes of its section follow
-    /// (the lengths of `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY`):
-    /// its last miniblock is always padded, and an error if `data` ends
-    /// before the padding does.
+    /// (the lengths of `DELTA_LENGTH_BYTE_ARRAY` and `DELTA_BYTE_ARRAY`).
     pub fn try_new_followed(data: &'a [u8]) -> Result<Self> {
         Self::open(data, true)
     }
@@ -1171,396 +1591,102 @@ impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
         (miniblocks, miniblock_len): (usize, usize),
         first: u64,
     ) -> Self {
-        // As if a miniblock of bit width 0 that ends a block ended at `pos`,
-        // so that the next miniblock is the first of the first block there
         Self {
             data,
-            end,
-            miniblocks,
-            miniblock_len,
-            left: total,
-            first: total > 0,
-            last: T::lane(unzigzag(first)),
-            min: T::Lane::default(),
-            widths: pos,
-            miniblock: miniblocks - 1,
-            width: 0,
-            at: pos,
-            index: miniblock_len,
+            layout: DeltaStreamLayout {
+                end,
+                miniblocks,
+                miniblock_len,
+            },
+            cursor: DeltaCursor {
+                left: total,
+                first: total > 0,
+                last: T::lane(unzigzag(first)),
+                min: T::Lane::default(),
+                widths: pos,
+                miniblock: miniblocks - 1,
+                width: 0,
+                at: pos,
+                index: miniblock_len,
+            },
         }
     }
 
+    #[inline(always)]
+    pub(super) fn into_parts(self) -> (DeltaStreamLayout, DeltaCursor<T::Lane>) {
+        (self.layout, self.cursor)
+    }
+
     /// The number of values left.
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.left
+        self.cursor.left
     }
 
     /// Whether no value is left.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.left == 0
+        self.cursor.left == 0
     }
 
     /// The number of bytes of the input that the stream takes: what follows
     /// it in a page starts there.
+    #[inline(always)]
     pub fn end(&self) -> usize {
-        self.end
+        self.layout.end
     }
 
-    fn check_count(&self, n: usize) -> Result<()> {
-        if n > self.left {
-            return Err(ParquetError::eof_fmt(format_args!(
-                "{n} DELTA_BINARY_PACKED values requested of the {} left",
-                self.left
-            )));
+    /// Borrows this decoder as a [`BoundDeltaBitPack`].
+    #[inline(always)]
+    pub fn as_bound(&mut self) -> BoundDeltaBitPack<'_, T> {
+        let cursor = self.cursor;
+        BoundDeltaBitPack {
+            data: self.data,
+            layout: self.layout,
+            cursor,
+            out: &mut self.cursor,
         }
-        Ok(())
     }
 
     /// Appends the next `n` values to `out`.
-    #[inline]
-    #[expect(unsafe_code)]
+    #[inline(always)]
     pub fn decode(&mut self, n: usize, out: &mut Vec<T>) -> Result<()> {
-        self.check_count(n)?;
-        reserve(out, n)?;
-        T::fill_native(self, &mut out.spare_capacity_mut()[..n])?;
-        // SAFETY: [local] `fill_native` returned `Ok`, so it initialized the `n` values
-        // after the length, which the reserve made room for.
-        unsafe { out.set_len(out.len() + n) };
-        Ok(())
+        self.as_bound().decode(n, out)
     }
 
-    /// Appends `f(v)` for each of the next `n` values `v` to `out`, for the
-    /// casts of the values to the Arrow types, as `|v: i32| v as i64` (see
-    /// [`crate::plain::decode`]).
-    ///
-    /// `f` is called once per value in order, but for a run of equal values,
-    /// for which it may be called once: a closure that folds a check over
-    /// the values it sees (a range, for a narrowing) sees every distinct one.
-    #[inline]
-    #[expect(unsafe_code)]
+    /// Appends `f(v)` for each of the next `n` values `v` to `out`.
+    #[inline(always)]
     pub fn decode_map<U: Copy>(
         &mut self,
         n: usize,
         out: &mut Vec<U>,
-        mut f: impl FnMut(T) -> U,
+        f: impl FnMut(T) -> U,
     ) -> Result<()> {
-        self.check_count(n)?;
-        reserve(out, n)?;
-        self.fill(&mut out.spare_capacity_mut()[..n], &mut f)?;
-        // SAFETY: [local] `fill` returned `Ok`, so it initialized the `n` values
-        // after the length, which the reserve made room for.
-        unsafe { out.set_len(out.len() + n) };
-        Ok(())
+        self.as_bound().decode_map(n, out, f)
     }
 
     /// Decodes the next `out.len()` values directly into `out` without heap
     /// allocation.
-    #[inline]
-    #[expect(unsafe_code)]
+    #[inline(always)]
     pub fn decode_into_slice(&mut self, out: &mut [T]) -> Result<()> {
-        self.check_count(out.len())?;
-        // SAFETY: [local] `fill_native` writes initialized values to `dst` and never
-        // writes uninitialized bytes back into `out`.
-        let dst = unsafe { as_uninit(out) };
-        T::fill_native(self, dst)
+        self.as_bound().decode_into_slice(out)
     }
 
     /// Decodes `f(v)` for each of the next `out.len()` values `v` directly
     /// into `out` without heap allocation.
-    #[inline]
-    #[expect(unsafe_code)]
+    #[inline(always)]
     pub fn decode_map_into_slice<U: Copy>(
         &mut self,
         out: &mut [U],
-        mut f: impl FnMut(T) -> U,
+        f: impl FnMut(T) -> U,
     ) -> Result<()> {
-        self.check_count(out.len())?;
-        // SAFETY: [local] `fill` writes initialized values to `dst` and never writes
-        // uninitialized bytes back into `out`.
-        let dst = unsafe { as_uninit(out) };
-        self.fill(dst, &mut f)
-    }
-
-    /// Writes `f(v)` for each of the next `dst.len()` values `v` to `dst`, a
-    /// buffer of the caller that is not a `Vec`, every element of it when it
-    /// returns `Ok`; on an error `dst` is partly written.
-    #[inline]
-    #[expect(unsafe_code)]
-    pub(crate) fn decode_uninit<'b, U: Copy>(
-        &mut self,
-        dst: &'b mut [MaybeUninit<U>],
-        mut f: impl FnMut(T) -> U,
-    ) -> Result<&'b mut [U]> {
-        self.check_count(dst.len())?;
-        self.fill(dst, &mut f)?;
-        // SAFETY: [invariant] `self.fill` succeeded and initialized every element of `dst`.
-        Ok(unsafe { &mut *(std::ptr::from_mut::<[MaybeUninit<U>]>(dst) as *mut [U]) })
+        self.as_bound().decode_map_into_slice(out, f)
     }
 
     /// Skips the next `n` values.
+    #[inline(always)]
     pub fn skip(&mut self, n: usize) -> Result<()> {
-        self.check_count(n)?;
-        let mut n = n;
-        if self.first && n > 0 {
-            self.first = false;
-            self.left -= 1;
-            n -= 1;
-        }
-
-        let mut buf = [T::Lane::default(); CHUNK];
-        while n > 0 {
-            if self.index == self.miniblock_len {
-                self.next_miniblock()?;
-            }
-            let k = n.min(self.miniblock_len - self.index);
-            let mut step = T::mul(self.min, k);
-            if self.width > 0 {
-                step = T::add(step, self.residual_sum(k, &mut buf));
-            }
-            self.last = T::add(self.last, step);
-            self.index += k;
-            self.left -= k;
-            n -= k;
-        }
-        Ok(())
-    }
-
-    /// Parses the next block's zigzag min delta and bit-width table offset.
-    #[inline]
-    fn advance_block(&mut self, pos: usize) -> Result<()> {
-        let (min, p) = uleb(self.data, pos)?;
-        self.min = T::lane(unzigzag(min));
-        self.widths = p;
-        self.miniblock = 0;
-        self.at = p
-            .checked_add(self.miniblocks)
-            .ok_or_else(|| eof("a block"))?;
-        Ok(())
-    }
-
-    /// Moves to the next miniblock, reading the header of the next block
-    /// after the last miniblock of a block.
-    #[inline(always)]
-    fn next_miniblock(&mut self) -> Result<()> {
-        let len = (self.miniblock_len / 8) * self.width as usize;
-        let pos = self.at.checked_add(len).ok_or_else(|| eof("a miniblock"))?;
-        if self.miniblock + 1 < self.miniblocks {
-            self.miniblock += 1;
-            self.at = pos;
-        } else {
-            self.advance_block(pos)?;
-        }
-
-        let width = self
-            .widths
-            .checked_add(self.miniblock)
-            .and_then(|i| self.data.get(i))
-            .copied()
-            .ok_or_else(|| eof("a bit width"))?;
-        if width > MAX_WIDTH {
-            return Err(invalid(format!("bit width {width}")));
-        }
-        self.width = width;
-        self.index = 0;
-        Ok(())
-    }
-
-    /// Writes `f(v)` for each of the next `dst.len()` values to `dst` by
-    /// decoding native SIMD-accelerated chunks and mapping in L1.
-    #[expect(unsafe_code)]
-    fn fill<U: Copy>(
-        &mut self,
-        dst: &mut [MaybeUninit<U>],
-        f: &mut impl FnMut(T) -> U,
-    ) -> Result<()> {
-        let mut tmp = [const { MaybeUninit::<T>::uninit() }; CHUNK];
-        for part in dst.chunks_mut(CHUNK) {
-            let slot = &mut tmp[..part.len()];
-            T::fill_native(self, slot)?;
-            // SAFETY: [local] `fill_native` initialized every element of `slot`.
-            let vals = unsafe { std::slice::from_raw_parts(slot.as_ptr().cast::<T>(), part.len()) };
-            for (d, &v) in part.iter_mut().zip(vals) {
-                d.write(f(v));
-            }
-        }
-        Ok(())
-    }
-
-    /// Writes the next `dst.len()` native values to `dst` using the scalar loop.
-    #[inline(never)]
-    fn fill_scalar(&mut self, mut dst: &mut [MaybeUninit<T>]) -> Result<()> {
-        if self.first
-            && let Some((d, rest)) = std::mem::take(&mut dst).split_first_mut()
-        {
-            d.write(T::value(self.last));
-            self.first = false;
-            self.left -= 1;
-            dst = rest;
-        }
-
-        // The unpacked deltas, once per call rather than once per miniblock
-        let mut buf = [T::Lane::default(); CHUNK];
-        while !dst.is_empty() {
-            if self.index == self.miniblock_len {
-                self.next_miniblock()?;
-            }
-            let k = dst.len().min(self.miniblock_len - self.index);
-            let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
-            match self.width {
-                0 => self.run(head),
-                _ => self.packed(head, &mut buf),
-            }
-            self.index += k;
-            self.left -= k;
-            dst = rest;
-        }
-        Ok(())
-    }
-
-    /// The values of a miniblock of bit width 0: every delta is the min
-    /// delta, so value `j` is `last + (j + 1) * min`, without a dependency
-    /// from one value to the next.
-    fn run(&mut self, dst: &mut [MaybeUninit<T>]) {
-        let (min, last) = (self.min, self.last);
-        if min == T::Lane::default() {
-            dst.fill(MaybeUninit::new(T::value(last)));
-            return;
-        }
-        for (j, d) in dst.iter_mut().enumerate() {
-            d.write(T::value(T::add(last, T::mul(min, j + 1))));
-        }
-        self.last = T::add(last, T::mul(min, dst.len()));
-    }
-
-    /// The values from `index` of a packed miniblock, at most to its end:
-    /// unpacked a chunk at a time, then summed up in a separate loop.
-    fn packed(&mut self, mut dst: &mut [MaybeUninit<T>], buf: &mut [T::Lane; CHUNK]) {
-        let bytes = self.data.get(self.at..).unwrap_or_default();
-        let width = self.width;
-        let (min, mut last, mut index) = (self.min, self.last, self.index);
-
-        while !dst.is_empty() {
-            let skip = index % 32;
-            let groups = (skip + dst.len()).div_ceil(32).min(CHUNK / 32);
-            // Within the bytes of the miniblock, whose length fits `usize`
-            let src = bytes.get(index / 32 * 4 * width as usize..);
-            let deltas = &mut buf[..32 * groups];
-            T::unpack(width, src.unwrap_or_default(), deltas);
-
-            let k = (32 * groups - skip).min(dst.len());
-            let (head, rest) = std::mem::take(&mut dst).split_at_mut(k);
-            let deltas = deltas.get(skip..skip + k).unwrap_or_default();
-            // Four values at a time: their sums from `last` are independent
-            // of it but for one addition each, so that `last` advances by
-            // one addition per four values (the additions wrap, so the
-            // order does not change the sums)
-            let (heads, head_rest) = head.as_chunks_mut::<4>();
-            let (quads, quad_rest) = deltas.as_chunks::<4>();
-            for (d, r) in heads.iter_mut().zip(quads) {
-                let a0 = T::add(min, r[0]);
-                let a1 = T::add(a0, T::add(min, r[1]));
-                let a2 = T::add(a1, T::add(min, r[2]));
-                let a3 = T::add(a2, T::add(min, r[3]));
-                d[0].write(T::value(T::add(last, a0)));
-                d[1].write(T::value(T::add(last, a1)));
-                d[2].write(T::value(T::add(last, a2)));
-                d[3].write(T::value(T::add(last, a3)));
-                last = T::add(last, a3);
-            }
-            for (d, &r) in head_rest.iter_mut().zip(quad_rest) {
-                last = T::add(last, T::add(min, r));
-                d.write(T::value(last));
-            }
-            index += k;
-            dst = rest;
-        }
-        self.last = last;
-    }
-
-    /// The sum of the next `k` packed deltas of the current miniblock, minus
-    /// the min delta, which are within it.
-    fn residual_sum(&self, k: usize, buf: &mut [T::Lane; CHUNK]) -> T::Lane {
-        let bytes = self.data.get(self.at..).unwrap_or_default();
-        let (mut index, mut left) = (self.index, k);
-        let mut sum = T::Lane::default();
-
-        while left > 0 {
-            let skip = index % 32;
-            let groups = (skip + left).div_ceil(32).min(CHUNK / 32);
-            let src = bytes.get(index / 32 * 4 * self.width as usize..);
-            let deltas = &mut buf[..32 * groups];
-            T::unpack(self.width, src.unwrap_or_default(), deltas);
-
-            let take = (32 * groups - skip).min(left);
-            sum = deltas[skip..skip + take]
-                .iter()
-                .fold(sum, |s, &r| T::add(s, r));
-            index += take;
-            left -= take;
-        }
-        sum
-    }
-}
-
-/// Non-borrowed cursor fields of [`DeltaBitPackDecoder`] exchanged with
-/// [`super::state::DeltaBitPackState`].
-pub(super) struct DeltaCursor<L> {
-    pub(super) end: usize,
-    pub(super) miniblocks: usize,
-    pub(super) miniblock_len: usize,
-    pub(super) left: usize,
-    pub(super) first: bool,
-    pub(super) last: L,
-    pub(super) min: L,
-    pub(super) widths: usize,
-    pub(super) miniblock: usize,
-    pub(super) width: u8,
-    pub(super) at: usize,
-    pub(super) index: usize,
-}
-
-impl<'a, T: DeltaValue> DeltaBitPackDecoder<'a, T> {
-    #[inline(always)]
-    pub(super) fn into_cursor(self) -> DeltaCursor<T::Lane> {
-        DeltaCursor {
-            end: self.end,
-            miniblocks: self.miniblocks,
-            miniblock_len: self.miniblock_len,
-            left: self.left,
-            first: self.first,
-            last: self.last,
-            min: self.min,
-            widths: self.widths,
-            miniblock: self.miniblock,
-            width: self.width,
-            at: self.at,
-            index: self.index,
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn from_cursor(data: &'a [u8], c: DeltaCursor<T::Lane>) -> Self {
-        assert!(
-            data.len() >= c.end,
-            "DELTA_BINARY_PACKED backing slice ({}) shorter than stream end ({})",
-            data.len(),
-            c.end
-        );
-        Self {
-            data,
-            end: c.end,
-            miniblocks: c.miniblocks,
-            miniblock_len: c.miniblock_len,
-            left: c.left,
-            first: c.first,
-            last: c.last,
-            min: c.min,
-            widths: c.widths,
-            miniblock: c.miniblock,
-            width: c.width,
-            at: c.at,
-            index: c.index,
-        }
+        self.as_bound().skip(n)
     }
 }
 
@@ -2259,5 +2385,55 @@ pub(crate) mod tests {
                 assert_eq!(got, exp, "i64 map shift={shift} chunk={chunk}");
             }
         }
+    }
+
+    #[test]
+    fn delta_bitpack_bound_swap_fork_and_short_slice() {
+        use crate::delta::DeltaBitPackState;
+
+        let v1: Vec<i32> = (0..200).map(|i| i * 3 - 50).collect();
+        let v2: Vec<i32> = (0..500).map(|i| (i * i) % 1000).collect();
+        let p1 = encode(&v1, DeltaLayout::try_new(128, 4).unwrap());
+        let p2 = encode(&v2, DeltaLayout::try_new(256, 8).unwrap());
+
+        let mut st1 = DeltaBitPackState::<i32>::try_new(&p1).unwrap();
+        let mut st2 = DeltaBitPackState::<i32>::try_new(&p2).unwrap();
+        {
+            let mut b1 = st1.bind(&p1);
+            let mut b2 = st2.bind(&p2);
+            let mut peek = Vec::new();
+            b1.fork().decode(10, &mut peek).unwrap();
+            assert_eq!(peek, v1[..10]);
+
+            std::mem::swap(&mut b1, &mut b2);
+            let mut o2 = Vec::new();
+            b1.decode(75, &mut o2).unwrap();
+            assert_eq!(o2, v2[..75]);
+            let mut o1 = Vec::new();
+            b2.decode(40, &mut o1).unwrap();
+            assert_eq!(o1, v1[..40]);
+        }
+        let mut rem1 = Vec::new();
+        st1.bind(&p1).decode(v1.len() - 40, &mut rem1).unwrap();
+        assert_eq!(rem1, v1[40..]);
+        let mut rem2 = Vec::new();
+        st2.bind(&p2).decode(v2.len() - 75, &mut rem2).unwrap();
+        assert_eq!(rem2, v2[75..]);
+
+        // Binding a shorter slice panics cleanly on bounds assertion.
+        let mut short_st = DeltaBitPackState::<i32>::try_new(&p2).unwrap();
+        let short = &p2[..short_st.end() - 1];
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = short_st.bind(short);
+            }))
+            .is_err()
+        );
+
+        // Binding wrong bytes of sufficient length never panics or triggers UB.
+        let mut wrong_st = DeltaBitPackState::<i32>::try_new(&p2).unwrap();
+        let wrong = vec![0xFFu8; p2.len()];
+        let mut out = Vec::new();
+        let _ = wrong_st.bind(&wrong).decode(v2.len(), &mut out);
     }
 }

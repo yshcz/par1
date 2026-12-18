@@ -18,7 +18,7 @@ use par1_ir::bit::{BitChunks, BitWordWriter, WordMask, low_bits, read_bits64_at,
 use par1_ir::bitmap::BitBuilder;
 
 use crate::bitpack::{BitPackedSlice, Whole32, packed_len, with_bit_width};
-use crate::rle::{HybridDecoder, NarrowRun};
+use crate::rle::{BoundHybrid, NarrowRun};
 
 mod simd;
 
@@ -1068,7 +1068,7 @@ fn word_mask_any_in(sel: WordMask<'_>, start: usize, len: usize) -> bool {
 
 #[inline(never)]
 fn match_dict_runs_all_width<const W: usize, const COUNT_HITS: bool>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     count: usize,
     dict_len: usize,
     pred: DictKeyPred<'_>,
@@ -1169,7 +1169,7 @@ fn match_dict_runs_all_width<const W: usize, const COUNT_HITS: bool>(
 
 #[inline(never)]
 fn match_dict_runs_selected_width<const W: usize>(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     sel: WordMask<'_>,
     dict_len: usize,
     pred: DictKeyPred<'_>,
@@ -1277,7 +1277,7 @@ fn match_dict_runs_selected_width<const W: usize>(
 /// Returns an error if `indices.bit_width()` is outside `1..=8`, the hybrid
 /// stream is malformed, or any decoded key is `>= dict_len`.
 pub fn match_dict_runs_all(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     count: usize,
     dict_len: usize,
     pred: DictKeyPred<'_>,
@@ -1322,7 +1322,7 @@ pub fn match_dict_runs_all(
 /// Returns an error if `indices.bit_width()` is outside `1..=8`, the hybrid
 /// stream is malformed, or any selected key is `>= dict_len`.
 pub fn match_dict_runs_selected(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     sel: WordMask<'_>,
     dict_len: usize,
     pred: DictKeyPred<'_>,
@@ -1442,6 +1442,7 @@ pub fn match_bitpacked_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rle::HybridDecoder;
     use crate::test_sizes::StdRng;
     use rand::RngExt;
     use rand::SeedableRng;
@@ -2028,10 +2029,16 @@ mod tests {
                         let mut hits = 0;
                         while pos < keys.len() {
                             let take = chunk.min(keys.len() - pos);
-                            hits +=
-                                match_dict_runs_all(&mut dec, take, dict_len, pred, true, &mut out)
-                                    .unwrap()
-                                    .unwrap();
+                            hits += match_dict_runs_all(
+                                &mut dec.as_bound(),
+                                take,
+                                dict_len,
+                                pred,
+                                true,
+                                &mut out,
+                            )
+                            .unwrap()
+                            .unwrap();
                             pos += take;
                         }
                         let got: Vec<bool> = out.iter().skip(3).collect();
@@ -2051,7 +2058,14 @@ mod tests {
                     let mut out = BitBuilder::new(keys.len() + 5);
                     out.append_word(0b11001, 5);
                     assert!(
-                        match_dict_runs_selected(&mut dec, sel, dict_len, pred, &mut out).unwrap()
+                        match_dict_runs_selected(
+                            &mut dec.as_bound(),
+                            sel,
+                            dict_len,
+                            pred,
+                            &mut out
+                        )
+                        .unwrap()
                     );
                     let got_sel: Vec<bool> = out.iter().skip(5).collect();
                     assert_eq!(got_sel, want_sel, "sel bw={bw} dict={dict_len}");
@@ -2068,7 +2082,7 @@ mod tests {
                     let mut out = BitBuilder::new(8);
                     assert!(
                         match_dict_runs_selected(
-                            &mut dec,
+                            &mut dec.as_bound(),
                             keep_low,
                             dict_len,
                             DictKeyPred::Single(0),
@@ -2080,7 +2094,7 @@ mod tests {
                     let mut out2 = BitBuilder::new(8);
                     assert!(
                         match_dict_runs_selected(
-                            &mut dec2,
+                            &mut dec2.as_bound(),
                             keep_bad,
                             dict_len,
                             DictKeyPred::Single(0),
@@ -2098,7 +2112,7 @@ mod tests {
             let mut dec = HybridDecoder::new(&zstream, bw).unwrap();
             assert!(
                 match_dict_runs_all(
-                    &mut dec,
+                    &mut dec.as_bound(),
                     8,
                     0,
                     DictKeyPred::None,
@@ -2111,7 +2125,7 @@ mod tests {
             let empty_sel = WordMask::try_new(&[0u64], 0, 8).unwrap();
             assert!(
                 match_dict_runs_selected(
-                    &mut dec_s,
+                    &mut dec_s.as_bound(),
                     empty_sel,
                     0,
                     DictKeyPred::None,

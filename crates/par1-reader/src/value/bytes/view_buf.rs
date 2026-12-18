@@ -16,12 +16,12 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::WordMask;
 use par1_ir::buffer::{ColumnPool, IrBuf};
 use par1_ir::{BinaryViews, BitSlice, IrColumn, Utf8Views, Validity};
-use par1_kernel::delta::{DeltaByteArrayDecoder, DeltaLengthDecoder};
+use par1_kernel::delta::{BoundDeltaByteArray, BoundDeltaLength};
 use par1_kernel::dict::gather::{
     ViewDictionary, decode_dict_views, decode_dict_views_spaced, select_dict_views_dense_mask,
 };
 use par1_kernel::plain::decode_bytes::{decode_views_long, long_view};
-use par1_kernel::rle::HybridDecoder;
+use par1_kernel::rle::BoundHybrid;
 use par1_kernel::spread::spread_in_place;
 use par1_kernel::utf8::{validate_masked_u32, validate_run};
 
@@ -766,7 +766,7 @@ impl ViewBuf {
     pub(super) fn decode_delta_length_page(
         &mut self,
         page: &PageCtl<'_>,
-        d: &mut DeltaLengthDecoder<'_>,
+        d: &mut BoundDeltaLength<'_>,
         n: usize,
     ) -> Result<()> {
         self.with_page_views(page, |views, utf8, index| {
@@ -777,7 +777,7 @@ impl ViewBuf {
 
     pub(super) fn decode_delta_bytes(
         &mut self,
-        d: &mut DeltaByteArrayDecoder<'_>,
+        d: &mut BoundDeltaByteArray<'_>,
         n: usize,
         max_built: usize,
     ) -> Result<usize> {
@@ -818,7 +818,7 @@ impl ViewBuf {
     pub(super) fn decode_dict_dense(
         &mut self,
         dict: &ViewDictionary,
-        indices: &mut HybridDecoder<'_>,
+        indices: &mut BoundHybrid<'_>,
         n: usize,
         keep: bool,
     ) -> Result<()> {
@@ -830,7 +830,7 @@ impl ViewBuf {
     pub(super) fn decode_dict_spaced(
         &mut self,
         dict: &ViewDictionary,
-        indices: &mut HybridDecoder<'_>,
+        indices: &mut BoundHybrid<'_>,
         validity: &BitSlice<'_>,
         keep: bool,
     ) -> Result<()> {
@@ -842,7 +842,7 @@ impl ViewBuf {
     pub(super) fn select_dict_dense_mask(
         &mut self,
         dict: &ViewDictionary,
-        indices: &mut HybridDecoder<'_>,
+        indices: &mut BoundHybrid<'_>,
         mask: WordMask<'_>,
         keep: bool,
     ) -> Result<usize> {
@@ -886,7 +886,7 @@ impl ViewBuf {
     pub(super) fn filter_select_dict(
         &mut self,
         dict: &ViewDictionary,
-        indices: &mut HybridDecoder<'_>,
+        indices: &mut BoundHybrid<'_>,
         ctx: &mut DictSelectCtl<'_, '_>,
     ) -> Result<()> {
         struct ShiftedViews<'a>(&'a [u128], u128);

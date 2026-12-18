@@ -21,7 +21,7 @@ use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::{ColumnPool, IrBuf};
 use par1_ir::{BitSlice, IrColumn, Validity};
 use par1_kernel::dict::gather::ViewDictionary;
-use par1_kernel::levels::LevelDecoder;
+use par1_kernel::levels::BoundLevel;
 use par1_kernel::plain::decode_bytes::{Taken, each, view_of};
 
 use super::plain_source::PlainSource;
@@ -35,8 +35,8 @@ use super::utf8_run::{
 };
 use super::view_buf::{DirectPackWriter, PageViewWriter, Utf8StagedSink, ViewBuf};
 use super::{
-    MAX_BUILT_BYTES, Utf8Policy, ValueSnapshot, each_value, page_supply, rows_taken, skip_values,
-    takes_one,
+    MAX_BUILT_BYTES, Utf8Policy, each_value, page_supply, rows_taken, skip_values, takes_one,
+    try_with_checkpoint,
 };
 use crate::page::{PageBuffer, PagePool};
 use crate::selection::MaskSlice;
@@ -159,7 +159,7 @@ impl Views {
     pub(crate) fn select_plain_direct_pack_from<S: PlainSource>(
         &mut self,
         nullable: bool,
-        levels: &mut LevelDecoder<'_>,
+        levels: &mut BoundLevel<'_>,
         source: &mut S,
         pos: &mut usize,
         sel: &MaskSlice<'_>,
@@ -536,23 +536,19 @@ impl ValueDecoder for Views {
         let page = ctl.page;
         let strict_page = self.strict_page_ctl(page);
         let vals = &mask.vals;
+        let max_built = self.max_built;
+        let pool = self.pool.as_ref();
         let taken = if self.utf8.is_replace() && !matches!(values, Values::Encoded(_)) {
-            let snap = ValueSnapshot::capture(values);
-            let max_built = self.max_built;
-            let pool = self.pool.as_ref();
-            let attempt = self.buf.try_transaction(|buf| {
-                decode_masked_strict_buf(buf, pool, max_built, values, &strict_page, vals)
+            let attempt = try_with_checkpoint(values, |values| {
+                self.buf.try_transaction(|buf| {
+                    decode_masked_strict_buf(buf, pool, max_built, values, &strict_page, vals)
+                })
             });
             match attempt {
                 Ok(taken) => taken,
-                Err(_) => {
-                    snap.restore(values);
-                    self.replace_masked(values, page, vals)?
-                }
+                Err(_) => self.replace_masked(values, page, vals)?,
             }
         } else {
-            let max_built = self.max_built;
-            let pool = self.pool.as_ref();
             match decode_masked_strict_buf(
                 &mut self.buf,
                 pool,

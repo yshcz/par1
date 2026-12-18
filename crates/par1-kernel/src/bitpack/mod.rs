@@ -2,6 +2,8 @@
 //! bit-packed runs.
 
 mod raw;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use avx2::{Avx2Groups8, Avx2Groups8U64};
 
 use par1_format::errors::{ParquetError, Result};
 
@@ -1165,6 +1167,11 @@ pub(crate) mod avx2 {
     }
 
     impl Avx2Groups8<'_> {
+        #[inline(always)]
+        pub(crate) fn len(&self) -> usize {
+            self.chunks.len()
+        }
+
         #[inline]
         #[target_feature(enable = "avx2")]
         pub(crate) fn load(&self, k: usize) -> __m256i {
@@ -1188,6 +1195,11 @@ pub(crate) mod avx2 {
     }
 
     impl Avx2Groups8U64<'_> {
+        #[inline(always)]
+        pub(crate) fn len(&self) -> usize {
+            self.chunks.len()
+        }
+
         #[inline]
         #[target_feature(enable = "avx2")]
         pub(crate) fn load(&self, k: usize) -> (__m256i, __m256i) {

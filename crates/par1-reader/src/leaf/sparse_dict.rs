@@ -3,7 +3,7 @@
 
 use par1_format::errors::Result;
 use par1_ir::BitSlice;
-use par1_kernel::rle::HybridDecoder;
+use par1_kernel::rle::BoundHybrid;
 
 use super::header::PageHeaderStream;
 use crate::page::DataHeader;
@@ -77,7 +77,7 @@ pub(crate) fn flush_pending_dict(
 /// the count of dictionary indices consumed.
 #[inline]
 pub(crate) fn push_dict_key_slots(
-    indices: &mut HybridDecoder<'_>,
+    indices: &mut BoundHybrid<'_>,
     dict_len: u32,
     slots: usize,
     valid: usize,
