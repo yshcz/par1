@@ -12,7 +12,9 @@ use crate::stats::{
 mod spans;
 mod writer;
 
-use spans::SpanSource;
+#[cfg(test)]
+pub(crate) use spans::SealedSpan;
+pub(crate) use spans::SpanSource;
 pub use spans::{
     PLAIN_SLACK, Pairs, Spans, Window, check_array_offsets, check_offsets, check_pairs,
 };

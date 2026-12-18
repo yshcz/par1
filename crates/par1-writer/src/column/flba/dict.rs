@@ -13,9 +13,9 @@ use par1_format::errors::{ParquetError, Result};
 
 use super::super::dictionary::Interner;
 use super::input::by_width;
-use par1_kernel::dict::{Bits, FixedDictionary, FixedValue, WideTable};
+use par1_kernel::dict::{Bits, FixedDictionary, FixedValue, WideDictionary};
 
-/// Probe length, in buckets of [`FixedDictionary`] or slots of [`WideTable`],
+/// Probe length, in buckets of [`FixedDictionary`] or slots of [`WideDictionary`],
 /// that signals colliding input, abandoning the dictionary.
 pub(crate) fn max_probe_len(width: usize) -> usize {
     if width <= 16 { 32 } else { 128 }
@@ -151,7 +151,7 @@ enum Kernel {
     U32(Keyed<u32>),
     U64(Keyed<u64>),
     U128(BigEndian),
-    Wide(WideTable),
+    Wide(WideDictionary),
 }
 
 /// Table of distinct `FIXED_LEN_BYTE_ARRAY` values with keys in
@@ -185,7 +185,7 @@ impl FlbaDictionary {
                 scratch: Vec::new(),
             })
         } else {
-            Kernel::Wide(WideTable::new())
+            Kernel::Wide(WideDictionary::new())
         };
 
         Self {

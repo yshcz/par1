@@ -1,44 +1,24 @@
 //! Cache-line-aligned byte-dictionary hash buckets and mid-length equality check.
 
+use crate::dict::Aligned16;
 use crate::dispatch::CpuToken;
 
 pub(super) const LANES: usize = 4;
 
 pub(super) const MIN_BITS: u32 = 6;
 
+#[inline(always)]
+pub(super) fn match_mid_word(word: u64, len: usize, plen: usize) -> Option<(usize, usize)> {
+    let (start, stored_len) = (word as u32 as usize, (word >> 32) as usize);
+    if stored_len != len {
+        return None;
+    }
+    let end = start.checked_add(len)?;
+    (end <= plen).then_some((start, end))
+}
+
 /// Bucket positions come from the 28 hash bits of the tag.
 pub(super) const MAX_BITS: u32 = 26;
-
-/// Validated power-of-two bucket slice indexed by the top `bits` of a 32-bit tag.
-#[derive(Clone, Copy)]
-pub(super) struct TableView<'a> {
-    buckets: &'a [Bucket],
-    shift: u32,
-}
-
-impl<'a> TableView<'a> {
-    /// Creates a view after verifying `buckets.len() == 1 << bits` for a valid shift.
-    #[inline(always)]
-    pub(super) fn new(buckets: &'a [Bucket], bits: u32) -> Self {
-        assert!((MIN_BITS..=MAX_BITS).contains(&bits) && buckets.len() == 1usize << bits);
-        Self {
-            buckets,
-            shift: 32 - bits,
-        }
-    }
-
-    /// Bucket addressed by the top bits of `tag`.
-    #[inline(always)]
-    pub(super) fn get(self, tag: u32) -> &'a Bucket {
-        let idx = (tag >> self.shift) as usize;
-        // SAFETY: [invariant] `Self::new` verified `buckets.len() == 1 << (32 - shift)`
-        // with `shift <= 32 - MIN_BITS`, so `tag >> shift < buckets.len()`.
-        #[expect(unsafe_code)]
-        unsafe {
-            self.buckets.get_unchecked(idx)
-        }
-    }
-}
 
 #[cfg(target_arch = "x86_64")]
 const TZ4: [u8; 16] = [0, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0];
@@ -56,9 +36,9 @@ const BW4: [u8; 16] = [0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C, align(64))]
 pub(super) struct Bucket {
-    pub(super) tags: [u32; LANES],
-    pub(super) keys: [u32; LANES],
-    pub(super) words: [u64; LANES],
+    pub(super) tags: Aligned16<[u32; LANES]>,
+    pub(super) keys: Aligned16<[u32; LANES]>,
+    pub(super) words: Aligned16<[u64; LANES]>,
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -78,10 +58,16 @@ fn load_u32x4_neon(s: &[u32; 4]) -> std::arch::aarch64::uint32x4_t {
 fn find_inline_neon(bucket: &Bucket, tag: u32, word: u64) -> Option<u32> {
     use std::arch::aarch64::*;
 
-    let t = load_u32x4_neon(&bucket.tags);
-    let k = load_u32x4_neon(&bucket.keys);
-    let w0 = vcombine_u64(vcreate_u64(bucket.words[0]), vcreate_u64(bucket.words[1]));
-    let w1 = vcombine_u64(vcreate_u64(bucket.words[2]), vcreate_u64(bucket.words[3]));
+    let t = load_u32x4_neon(&bucket.tags.0);
+    let k = load_u32x4_neon(&bucket.keys.0);
+    let w0 = vcombine_u64(
+        vcreate_u64(bucket.words.0[0]),
+        vcreate_u64(bucket.words.0[1]),
+    );
+    let w1 = vcombine_u64(
+        vcreate_u64(bucket.words.0[2]),
+        vcreate_u64(bucket.words.0[3]),
+    );
     let mt = vceqq_u32(t, vdupq_n_u32(tag));
     let wd = vdupq_n_u64(word);
     let mw = vuzp1q_u32(
@@ -116,21 +102,9 @@ fn load_u8x16_sse2(s: &[u8; 16]) -> std::arch::x86_64::__m128i {
 fn find_inline_sse2(bucket: &Bucket, tag: u32, word: u64) -> usize {
     use std::arch::x86_64::*;
 
-    const {
-        assert!(align_of::<Bucket>() >= 16);
-        assert!(std::mem::offset_of!(Bucket, tags) == 0);
-        assert!(std::mem::offset_of!(Bucket, words) == 32);
-    }
-    // SAFETY: [invariant] `Bucket` is `repr(C, align(64))` with `tags` at offset 0
-    // and `words` at offset 32, so all three 16-byte loads are 16-byte aligned.
-    #[expect(unsafe_code)]
-    let (t, w0, w1) = unsafe {
-        (
-            _mm_load_si128(bucket.tags.as_ptr().cast()),
-            _mm_load_si128(bucket.words.as_ptr().cast()),
-            _mm_load_si128(bucket.words[2..].as_ptr().cast()),
-        )
-    };
+    let t = bucket.tags.load_m128i::<0>();
+    let w0 = bucket.words.load_m128i::<0>();
+    let w1 = bucket.words.load_m128i::<1>();
     let (w0, w1) = (_mm_castsi128_ps(w0), _mm_castsi128_ps(w1));
     // The low and the high halves of the words, lane by lane: a word is equal
     // if both of its halves are
@@ -152,13 +126,7 @@ fn find_inline_sse2(bucket: &Bucket, tag: u32, word: u64) -> usize {
 fn find_tag_sse2(bucket: &Bucket, tag: u32) -> u32 {
     use std::arch::x86_64::*;
 
-    const {
-        assert!(align_of::<Bucket>() >= 16);
-        assert!(std::mem::offset_of!(Bucket, tags) == 0);
-    }
-    // SAFETY: [invariant] `Bucket` is `repr(C, align(64))` with `tags` at offset 0.
-    #[expect(unsafe_code)]
-    let t = unsafe { _mm_load_si128(bucket.tags.as_ptr().cast()) };
+    let t = bucket.tags.load_m128i::<0>();
     let m = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
         t,
         _mm_set1_epi32(tag as i32),
@@ -180,7 +148,7 @@ impl Bucket {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             // SAFETY: [cpu-feature] NEON is part of the aarch64 baseline.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "baseline NEON target_feature dispatch")]
             unsafe {
                 find_inline_neon(self, tag, word)
             }
@@ -193,11 +161,11 @@ impl Bucket {
             }
 
             // SAFETY: [cpu-feature] SSE2 is part of the x86_64 baseline.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
             let m = unsafe { find_inline_sse2(self, tag, word) };
             (m != 0).then(|| {
                 let lane = usize::from(TZ4[m]) & (LANES - 1);
-                self.keys[lane] - 1
+                self.keys.0[lane] - 1
             })
         }
 
@@ -213,8 +181,8 @@ impl Bucket {
     #[inline(always)]
     fn find_inline_lanes(&self, tag: u32, word: u64) -> Option<u32> {
         let k = (0..LANES).fold(0, |a, l| {
-            let hit = (self.tags[l] == tag) & (self.words[l] == word);
-            if hit { self.keys[l] } else { a }
+            let hit = (self.tags.0[l] == tag) & (self.words.0[l] == word);
+            if hit { self.keys.0[l] } else { a }
         });
         k.checked_sub(1)
     }
@@ -225,16 +193,16 @@ impl Bucket {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             // SAFETY: [cpu-feature] NEON is part of the aarch64 baseline.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "baseline NEON target_feature dispatch")]
             unsafe {
-                find_tag_neon(&self.tags, tag)
+                find_tag_neon(&self.tags.0, tag)
             }
         }
 
         #[cfg(target_arch = "x86_64")]
         {
             // SAFETY: [cpu-feature] SSE2 is part of the x86_64 baseline.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
             unsafe {
                 find_tag_sse2(self, tag)
             }
@@ -245,24 +213,30 @@ impl Bucket {
             target_arch = "x86_64"
         )))]
         {
-            (0..LANES).fold(0, |a, l| if self.tags[l] == tag { l as u32 + 1 } else { a })
+            (0..LANES).fold(0, |a, l| {
+                if self.tags.0[l] == tag {
+                    l as u32 + 1
+                } else {
+                    a
+                }
+            })
         }
     }
 
     #[inline(always)]
     pub(super) fn tag_mask(&self, tag: u32) -> u32 {
-        (0..LANES).fold(0, |m, l| m | (u32::from(self.tags[l] == tag) << l))
+        (0..LANES).fold(0, |m, l| m | (u32::from(self.tags.0[l] == tag) << l))
     }
 
     #[inline(always)]
     pub(super) fn is_full(&self) -> bool {
-        self.tags[LANES - 1] != 0
+        self.tags.0[LANES - 1] != 0
     }
 
     #[inline(always)]
     pub(super) fn first_free(&self) -> usize {
         // Lanes fill in order, so the occupied ones are a prefix
-        self.tags.iter().map(|&t| usize::from(t != 0)).sum()
+        self.tags.0.iter().map(|&t| usize::from(t != 0)).sum()
     }
 }
 
@@ -289,7 +263,7 @@ fn eq_mid_bytes_sse2<C: CpuToken>(
     let d = _mm_or_si128(dh, dt);
     if C::HAS_AVX2 {
         // SAFETY: [cpu-feature] `C::HAS_AVX2` is sealed to tokens that verified AVX2.
-        #[expect(unsafe_code)]
+        #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
         unsafe {
             is_zero_128_avx2(d)
         }
@@ -310,7 +284,7 @@ pub(super) fn eq_mid_chunks<C: CpuToken>(
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: [cpu-feature] SSE2 is part of the x86_64 baseline.
-        #[expect(unsafe_code)]
+        #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
         unsafe {
             eq_mid_bytes_sse2::<C>(ah, at, bh, bt)
         }

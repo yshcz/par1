@@ -702,4 +702,17 @@ mod tests {
         assert_eq!(offset_room::<i64>(max, 7), 7);
         assert_eq!(offset_room::<i64>(0, usize::MAX), i64::MAX as usize);
     }
+
+    #[test]
+    fn write_while_and_tail_mut_commit_exact_prefix() {
+        let mut out = vec![7u32];
+        extend_with(&mut out, 8, |cursor| {
+            let n = cursor.write_while(8, |i| (i < 5).then_some((i as u32) * 10));
+            assert_eq!(n, 5);
+            for slot in cursor.tail_mut(3) {
+                *slot += 1;
+            }
+        });
+        assert_eq!(out, [7, 0, 10, 21, 31, 41]);
+    }
 }
