@@ -14,7 +14,7 @@ mod decode;
 pub use boolean::{BoundRleBool, RleBoolDecoder, RleBoolEncoder, RleBoolState};
 #[cfg(test)]
 pub(crate) use decode::tests::{foreign_stream, hostile_bit_stream};
-pub(crate) use decode::{BitRuns, NarrowRun, split_length_prefixed};
+pub(crate) use decode::{BitRuns, NarrowRun, NarrowSink, split_length_prefixed};
 pub use decode::{BoundHybrid, Checkpoint, HybridDecoder, HybridState, Run};
 
 use crate::bitpack;

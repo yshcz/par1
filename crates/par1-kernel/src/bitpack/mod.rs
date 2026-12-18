@@ -4,6 +4,7 @@
 mod raw;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use avx2::{Avx2Groups8, Avx2Groups8U64};
+pub(crate) use raw::NarrowGroups8;
 
 use par1_format::errors::{ParquetError, Result};
 
@@ -130,6 +131,58 @@ impl<'a> BitPackedSlice<'a> {
                     });
                 f(i, value)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Bounds-checked loader for aligned 8-value narrow (`W = 1..=8`) groups
+    /// starting at `pos` within `len` values, returning `None` if no full group fits.
+    #[inline(always)]
+    pub(crate) fn narrow_groups8<const W: usize>(
+        self,
+        pos: usize,
+        len: usize,
+    ) -> Option<raw::NarrowGroups8<'a, W>> {
+        raw::NarrowGroups8::try_new(self.data(), self.backing, pos, len)
+    }
+
+    /// Invokes `f(value)` for `len` consecutive `w`-bit (`1..=8`) values starting at `pos`.
+    #[inline(always)]
+    pub(crate) fn for_each_narrow_tail<E>(
+        self,
+        w: usize,
+        pos: usize,
+        len: usize,
+        mut f: impl FnMut(u32) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        assert!((1..=8).contains(&w));
+        if len == 0 {
+            return Ok(());
+        }
+        let data = self.data();
+        let fast_load = pos
+            .checked_add(len - 1)
+            .and_then(|last| last.checked_mul(w))
+            .is_some_and(|last_bit| {
+                last_bit
+                    .checked_add(w)
+                    .is_some_and(|end_bit| end_bit.div_ceil(8) <= data.len())
+                    && (last_bit >> 3)
+                        .checked_add(8)
+                        .is_some_and(|end_byte| end_byte <= self.backing.len())
+            });
+        if fast_load {
+            return raw::for_each_narrow_tail_fast(w, self.backing, pos, len, f);
+        }
+        let mask = (1u64 << w) - 1;
+        for i in 0..len {
+            let value = pos
+                .checked_add(i)
+                .and_then(|idx| idx.checked_mul(w))
+                .map_or(0, |bit| {
+                    ((read_u64_le(data, bit >> 3) >> (bit & 7)) & mask) as u32
+                });
+            f(value)?;
         }
         Ok(())
     }

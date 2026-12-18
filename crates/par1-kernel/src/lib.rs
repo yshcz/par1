@@ -68,6 +68,7 @@ pub(crate) mod cpu;
 pub mod delta;
 pub mod dict;
 pub mod dispatch;
+mod gather_table;
 pub mod levels;
 pub mod plain;
 mod prefetch;

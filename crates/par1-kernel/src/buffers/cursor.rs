@@ -32,6 +32,31 @@ fn try_run_sub<U, R, E>(
     Ok((sub.len(), out))
 }
 
+/// Writes `count >= K` copies of `value` to `dst` in `K`-element unaligned
+/// chunks with an overlapping final store.
+///
+/// # Safety
+///
+/// `dst` must be valid for writes of `count` unaligned `T` values, with
+/// `count >= K`.
+#[inline(always)]
+#[expect(
+    unsafe_code,
+    reason = "chunked unaligned fill writes within caller-verified buffer"
+)]
+unsafe fn fill_chunks<T: Copy, const K: usize>(dst: *mut T, count: usize, value: T) {
+    let chunk = [value; K];
+    let mut i = 0;
+    // SAFETY: [caller] `dst` is writable for `count >= K` unaligned `T` values.
+    unsafe {
+        while i + K < count {
+            dst.add(i).cast::<[T; K]>().write_unaligned(chunk);
+            i += K;
+        }
+        dst.add(count - K).cast::<[T; K]>().write_unaligned(chunk);
+    }
+}
+
 impl<'a, T> InitCursor<'a, T> {
     /// Creates an empty cursor backed by `buf`.
     #[inline(always)]
@@ -124,6 +149,21 @@ impl<'a, T> InitCursor<'a, T> {
         self.len = end;
     }
 
+    /// Zips `a` and `b`, transforms each pair with `f`, and appends to the cursor.
+    #[inline(always)]
+    pub(crate) fn write_map_zip<A: Copy, B: Copy>(
+        &mut self,
+        a: &[A],
+        b: &[B],
+        mut f: impl FnMut(A, B) -> T,
+    ) {
+        let end = self.len + a.len().min(b.len());
+        for (slot, (&x, &y)) in self.buf[self.len..end].iter_mut().zip(a.iter().zip(b)) {
+            slot.write(f(x, y));
+        }
+        self.len = end;
+    }
+
     /// Appends up to `max_count` elements produced by `f(i)` while `f(i)` returns `Some(v)`.
     #[inline(always)]
     #[expect(
@@ -162,6 +202,47 @@ impl<'a, T> InitCursor<'a, T> {
         let start = self.len - count;
         // SAFETY: [invariant] slots `start..self.len` were initialized through this cursor.
         unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().add(start).cast(), count) }
+    }
+
+    /// Appends `count` copies of `value` with chunked stores and overlapping
+    /// tail writes for 2-, 4-, 8-, and 16-byte elements so short RLE runs avoid
+    /// per-element bounds checks, scalar tail loops, or `memset` overhead.
+    #[inline(always)]
+    #[expect(
+        unsafe_code,
+        reason = "chunked unaligned fill stores inside verified spare capacity"
+    )]
+    pub(crate) fn write_fill_fast(&mut self, count: usize, value: T)
+    where
+        T: Copy,
+    {
+        assert!(count <= self.buf.len() - self.len);
+        if count == 0 {
+            return;
+        }
+        // SAFETY: [local] `count` writable slots remain starting at `self.len`.
+        let dst = unsafe { self.buf.as_mut_ptr().add(self.len).cast::<T>() };
+        // SAFETY: [local] `dst` is writable for `count >= 1` unaligned `T` values.
+        unsafe {
+            match size_of::<T>() {
+                2 if count >= 16 => fill_chunks::<T, 16>(dst, count, value),
+                2 if count >= 8 => fill_chunks::<T, 8>(dst, count, value),
+                4 if count >= 8 => fill_chunks::<T, 8>(dst, count, value),
+                2 | 4 | 8 if count >= 4 => fill_chunks::<T, 4>(dst, count, value),
+                16 if count >= 2 => fill_chunks::<T, 2>(dst, count, value),
+                2 | 4 | 8 if count >= 2 => {
+                    dst.write_unaligned(value);
+                    dst.add(1).write_unaligned(value);
+                    dst.add(count - 1).write_unaligned(value);
+                }
+                2 | 4 | 8 | 16 => dst.write_unaligned(value),
+                _ => {
+                    self.write_fill(count, value);
+                    return;
+                }
+            }
+        }
+        self.len += count;
     }
 
     /// Reserves an exact `count`-slot local sub-cursor, runs `f(&mut sub)`,
@@ -208,10 +289,87 @@ impl<'a, T> InitCursor<'a, T> {
         self.len = end;
     }
 
+    /// Prepares each of `groups` 8-element blocks via `prep(g)` and writes its
+    /// 8 elements into the cursor via `elem(&state, 0..8)` (8-wide for
+    /// `<= 8`-byte elements, and in 2-element pairs for wider types). Leaves
+    /// `self` unchanged if `prep` returns `Err`.
+    #[inline(always)]
+    #[expect(
+        unsafe_code,
+        reason = "unaligned 8-element group stores inside entry-checked capacity"
+    )]
+    pub(crate) fn try_write_groups8<S, E>(
+        &mut self,
+        groups: usize,
+        mut prep: impl FnMut(usize) -> std::result::Result<S, E>,
+        mut elem: impl FnMut(&S, usize) -> T,
+    ) -> std::result::Result<(), E>
+    where
+        T: Copy,
+    {
+        let end = checked_window(self.len, groups, 8);
+        let mut dst = self.buf[self.len..end].as_mut_ptr().cast::<T>();
+        for g in 0..groups {
+            let state = prep(g)?;
+            // SAFETY: [local] `self.buf[self.len..end]` holds `groups * 8` writable `T` slots.
+            // Issue 8-wide loads before stores for `<= 8`-byte elements (2+2+2+2 for wider types)
+            // so hardware memory-level parallelism overlaps gather loads without 128B stack spills.
+            unsafe {
+                if size_of::<T>() <= 8 {
+                    let vals: [T; 8] = std::array::from_fn(|j| elem(&state, j));
+                    dst.cast::<[T; 8]>().write_unaligned(vals);
+                } else {
+                    for p in 0..4 {
+                        let a = elem(&state, p * 2);
+                        let b = elem(&state, p * 2 + 1);
+                        dst.add(p * 2).cast::<[T; 2]>().write_unaligned([a, b]);
+                    }
+                }
+                dst = dst.add(8);
+            }
+        }
+        self.len = end;
+        Ok(())
+    }
+
+    /// Writes `groups * 8` elements by selecting `v0` (0-bit) or `v1` (1-bit)
+    /// for each bit of the `u8` returned by `load_byte(g)` in LSB-first order,
+    /// storing each element directly to avoid register pressure or spurious
+    /// bit-test vectorization.
+    #[inline(always)]
+    #[expect(
+        unsafe_code,
+        reason = "unaligned bit-selected stores inside entry-checked capacity"
+    )]
+    pub(crate) fn write_bit_select8(
+        &mut self,
+        groups: usize,
+        v0: T,
+        v1: T,
+        mut load_byte: impl FnMut(usize) -> u8,
+    ) where
+        T: Copy,
+    {
+        let end = checked_window(self.len, groups, 8);
+        let mut dst = self.buf[self.len..end].as_mut_ptr().cast::<T>();
+        for g in 0..groups {
+            let b = load_byte(g);
+            // SAFETY: [local] `self.buf[self.len..end]` holds `groups * 8` writable `T` slots.
+            unsafe {
+                for j in 0..8 {
+                    dst.add(j)
+                        .write_unaligned(if (b & (1u8 << j)) != 0 { v1 } else { v0 });
+                }
+                dst = dst.add(8);
+            }
+        }
+        self.len = end;
+    }
+
     /// Appends `count` pairs of fixed-size arrays (`2 * N` slots per step)
     /// produced by `f(0..count)` with a single entry bounds check and a
     /// pointer-advancing destination register.
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(any(all(target_arch = "x86_64", not(miri)), test))]
     #[inline(always)]
     #[expect(
         unsafe_code,
@@ -353,7 +511,6 @@ impl<'a, T> InitCursor<'a, T> {
     /// Exposes the remaining uninitialized capacity as a cursor of an
     /// identically sized, compatibly aligned `Pod` type `U`, advancing `self`
     /// by the elements written into `sub`.
-    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     #[expect(
         unsafe_code,

@@ -9,11 +9,11 @@
 //! Tables and CPU feature checks are prepared once per decode call in
 //! [`PreparedLut`] so block-level gathers never rebuild LUTs per 256 rows.
 
-use std::mem::MaybeUninit;
+use crate::buffers::InitCursor;
 
 /// Stack-resident pre-deinterleaved LUT tables built once per dictionary
 /// decode/select call.
-pub(super) struct PreparedLut {
+pub(crate) struct PreparedLut {
     kind: PreparedKind,
 }
 
@@ -63,7 +63,7 @@ enum PreparedKind {
 impl PreparedLut {
     /// Returns an inactive LUT.
     #[inline(always)]
-    pub(super) const fn none() -> Self {
+    pub(crate) const fn none() -> Self {
         Self {
             kind: PreparedKind::None,
         }
@@ -72,7 +72,7 @@ impl PreparedLut {
     /// Prepares LUT tables once for initialized, padding-free dictionary bytes
     /// of `dlen` elements of `width` bytes each.
     #[inline]
-    pub(super) fn prepare_bytes(bytes: &[u8], width: usize, dlen: usize) -> Self {
+    pub(crate) fn prepare_bytes(bytes: &[u8], width: usize, dlen: usize) -> Self {
         if dlen == 0 {
             return Self::none();
         }
@@ -111,7 +111,7 @@ impl PreparedLut {
 
     /// Whether an in-register SIMD LUT was built for the dictionary.
     #[inline(always)]
-    pub(super) fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         !matches!(self.kind, PreparedKind::None)
     }
 
@@ -230,20 +230,20 @@ fn prepare_neon(dict: &[u8], width: usize, dlen: usize) -> PreparedKind {
     }
 }
 
-/// Gathers a SIMD-aligned prefix of `indices` into raw byte slots `dst` using
+/// Gathers a SIMD-aligned prefix of `indices` into byte cursor `dst` using
 /// the pre-built `prepared` register LUT, returning the number of elements
 /// initialized (`0` when `prepared` is inactive or `indices` is shorter than
 /// the SIMD threshold).
 ///
-/// Callers must ensure `dst.len() >= indices.len() * width` and that `width`
-/// matches the element byte width used to build `prepared`; out-of-range
+/// Callers must ensure `dst.remaining_len() >= indices.len() * width` and that
+/// `width` matches the element byte width used to build `prepared`; out-of-range
 /// indices yield unspecified initialized bytes without reading out of bounds.
 #[inline(always)]
-pub(super) fn gather_prepared_bytes(
+pub(crate) fn gather_prepared_bytes(
     prepared: &PreparedLut,
     width: usize,
     indices: &[u32],
-    dst: &mut [MaybeUninit<u8>],
+    dst: &mut InitCursor<'_, u8>,
 ) -> usize {
     if !matches!(width, 1 | 2 | 4 | 8) || indices.len() < prepared.min_indices() {
         return 0;
@@ -252,7 +252,7 @@ pub(super) fn gather_prepared_bytes(
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         // SAFETY: [cpu-feature] non-empty `PreparedKind` is only constructed after AVX2 detection.
-        #[expect(unsafe_code)]
+        #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
         unsafe {
             avx2::gather_prepared(&prepared.kind, indices, dst)
         }
@@ -261,7 +261,7 @@ pub(super) fn gather_prepared_bytes(
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
-        #[expect(unsafe_code)]
+        #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
         unsafe {
             neon::gather_prepared(&prepared.kind, indices, dst)
         }
@@ -284,37 +284,19 @@ mod avx2 {
         _mm256_broadcastsi128_si256, _mm256_castps_si256, _mm256_castsi256_ps,
         _mm256_cvtepu32_epi64, _mm256_or_si256, _mm256_packus_epi16, _mm256_packus_epi32,
         _mm256_permute4x64_epi64, _mm256_permutevar8x32_epi32, _mm256_setr_epi32,
-        _mm256_setr_epi64x, _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_slli_epi16,
-        _mm256_slli_epi32, _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+        _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_slli_epi16, _mm256_slli_epi32,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
     };
 
-    use std::mem::MaybeUninit;
+    use crate::buffers::InitCursor;
+    use crate::simd::x86::{load_m128i, load_m256i, m256i_to_u8x32, store_m256i};
 
     use super::PreparedKind;
 
     #[inline]
     #[target_feature(enable = "avx2")]
     fn load_bcast(lut: &[u8; 16]) -> __m256i {
-        let (w, _) = lut.as_chunks::<4>();
-        let v = _mm_setr_epi32(
-            i32::from_le_bytes(w[0]),
-            i32::from_le_bytes(w[1]),
-            i32::from_le_bytes(w[2]),
-            i32::from_le_bytes(w[3]),
-        );
-        _mm256_broadcastsi128_si256(v)
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn load_256(lut: &[u8; 32]) -> __m256i {
-        let (q, _) = lut.as_chunks::<8>();
-        _mm256_setr_epi64x(
-            i64::from_le_bytes(q[0]),
-            i64::from_le_bytes(q[1]),
-            i64::from_le_bytes(q[2]),
-            i64::from_le_bytes(q[3]),
-        )
+        _mm256_broadcastsi128_si256(load_m128i(lut))
     }
 
     #[inline]
@@ -336,14 +318,6 @@ mod avx2 {
             src[6] as i32,
             src[7] as i32,
         )
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    #[expect(unsafe_code)]
-    fn store_256(dst: &mut [MaybeUninit<u8>; 32], v: __m256i) {
-        // SAFETY: [local] `dst` is 32 contiguous `MaybeUninit<u8>` slots.
-        unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), v) };
     }
 
     #[derive(Clone, Copy)]
@@ -405,18 +379,15 @@ mod avx2 {
     fn gather_u8<const WIDE: bool>(
         table: ByteTbl<WIDE>,
         indices: &[u32],
-        dst: &mut [MaybeUninit<u8>],
+        dst: &mut InitCursor<'_, u8>,
     ) -> usize {
         let (idx_chunks, _) = indices.as_chunks::<32>();
-        let (dst_chunks, _) = dst.as_chunks_mut::<32>();
-        assert!(dst_chunks.len() >= idx_chunks.len());
-        for (idx_blk, dst_blk) in idx_chunks.iter().zip(dst_chunks) {
+        dst.write_map_arrays(idx_chunks, |idx_blk| {
             let raw = pack_32_u32_to_u8_interleaved(idx_blk);
             let idx32 = _mm256_permute4x64_epi64::<0xD8>(raw);
             let sel = _mm256_slli_epi16::<3>(idx32);
-            let out = table.lookup(idx32, sel);
-            store_256(dst_blk, out);
-        }
+            m256i_to_u8x32(table.lookup(idx32, sel))
+        });
         idx_chunks.len() * 32
     }
 
@@ -426,22 +397,22 @@ mod avx2 {
         t_lo: ByteTbl<WIDE>,
         t_hi: ByteTbl<WIDE>,
         indices: &[u32],
-        dst: &mut [MaybeUninit<u8>],
+        dst: &mut InitCursor<'_, u8>,
     ) -> usize {
         let (idx_chunks, _) = indices.as_chunks::<32>();
-        let (dst_chunks, _) = dst.as_chunks_mut::<64>();
-        assert!(dst_chunks.len() >= idx_chunks.len());
-        for (idx_blk, dst_blk) in idx_chunks.iter().zip(dst_chunks) {
+        dst.write_map_arrays(idx_chunks, |idx_blk| {
             let idx_raw = pack_32_u32_to_u8_interleaved(idx_blk);
             let sel = _mm256_slli_epi16::<3>(idx_raw);
             let b_lo = t_lo.lookup(idx_raw, sel);
             let b_hi = t_hi.lookup(idx_raw, sel);
             let out0 = _mm256_unpacklo_epi8(b_lo, b_hi);
             let out1 = _mm256_unpackhi_epi8(b_lo, b_hi);
-            let (halves, _) = dst_blk.as_chunks_mut::<32>();
-            store_256(&mut halves[0], out0);
-            store_256(&mut halves[1], out1);
-        }
+            let mut buf = [0u8; 64];
+            let (halves, _) = buf.as_chunks_mut::<32>();
+            store_m256i(&mut halves[0], out0);
+            store_m256i(&mut halves[1], out1);
+            buf
+        });
         idx_chunks.len() * 32
     }
 
@@ -450,17 +421,14 @@ mod avx2 {
     fn gather_u32<const WIDE: bool>(
         table: DwordTbl<WIDE>,
         indices: &[u32],
-        dst: &mut [MaybeUninit<u8>],
+        dst: &mut InitCursor<'_, u8>,
     ) -> usize {
         let (idx_chunks, _) = indices.as_chunks::<8>();
-        let (dst_chunks, _) = dst.as_chunks_mut::<32>();
-        assert!(dst_chunks.len() >= idx_chunks.len());
-        for (idx_blk, dst_blk) in idx_chunks.iter().zip(dst_chunks) {
+        dst.write_map_arrays(idx_chunks, |idx_blk| {
             let idx = load_u32x8(idx_blk);
             let sel = _mm256_slli_epi32::<28>(idx);
-            let out = table.lookup(idx, sel);
-            store_256(dst_blk, out);
-        }
+            m256i_to_u8x32(table.lookup(idx, sel))
+        });
         idx_chunks.len() * 8
     }
 
@@ -469,21 +437,18 @@ mod avx2 {
     fn gather_u64<const WIDE: bool>(
         table: DwordTbl<WIDE>,
         indices: &[u32],
-        dst: &mut [MaybeUninit<u8>],
+        dst: &mut InitCursor<'_, u8>,
     ) -> usize {
         let (idx_chunks, _) = indices.as_chunks::<4>();
-        let (dst_chunks, _) = dst.as_chunks_mut::<32>();
-        assert!(dst_chunks.len() >= idx_chunks.len());
         let hi_one = _mm256_setr_epi32(0, 1, 0, 1, 0, 1, 0, 1);
-        for (idx_blk, dst_blk) in idx_chunks.iter().zip(dst_chunks) {
+        dst.write_map_arrays(idx_chunks, |idx_blk| {
             let idx4 = load_u32x4(idx_blk);
             let wide = _mm256_cvtepu32_epi64(idx4);
             let dup = _mm256_shuffle_epi32::<0xA0>(wide);
             let perm = _mm256_or_si256(_mm256_slli_epi32::<1>(dup), hi_one);
             let sel = _mm256_slli_epi32::<29>(dup);
-            let out = table.lookup(perm, sel);
-            store_256(dst_blk, out);
-        }
+            m256i_to_u8x32(table.lookup(perm, sel))
+        });
         idx_chunks.len() * 4
     }
 
@@ -503,14 +468,14 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     fn dword8(lut: &[u8; 32]) -> DwordTbl<false> {
-        let v = load_256(lut);
+        let v = load_m256i(lut);
         DwordTbl(v, v)
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
     fn dword16(l0: &[u8; 32], l1: &[u8; 32]) -> DwordTbl<true> {
-        DwordTbl(load_256(l0), load_256(l1))
+        DwordTbl(load_m256i(l0), load_m256i(l1))
     }
 
     #[inline(never)]
@@ -518,7 +483,7 @@ mod avx2 {
     pub(super) fn gather_prepared(
         kind: &PreparedKind,
         indices: &[u32],
-        dst: &mut [MaybeUninit<u8>],
+        dst: &mut InitCursor<'_, u8>,
     ) -> usize {
         match kind {
             PreparedKind::None => 0,
@@ -537,28 +502,20 @@ mod avx2 {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-pub(in crate::dict) use neon::pack_16_u32_to_u8;
+pub(crate) use neon::pack_16_u32_to_u8;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon {
     use std::arch::aarch64::{
         uint8x16_t, uint8x16x2_t, uint8x16x4_t, uint32x4_t, vcombine_u64, vcreate_u64,
         vmovn_high_u16, vmovn_high_u32, vmovn_u16, vmovn_u32, vorrq_u8, vqtbl1q_u8, vqtbl2q_u8,
-        vqtbl4q_u8, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u32_u64, vshlq_n_u32,
-        vst1q_u8, vzip1q_u8, vzip2q_u8,
+        vqtbl4q_u8, vreinterpretq_u8_u32, vreinterpretq_u32_u64, vshlq_n_u32, vzip1q_u8, vzip2q_u8,
     };
 
-    use super::{MaybeUninit, PreparedKind};
+    use crate::buffers::InitCursor;
+    use crate::simd::neon::{load_u8x16, u8x16_to_array};
 
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn load_u8x16(src: &[u8; 16]) -> uint8x16_t {
-        let (q, _) = src.as_chunks::<8>();
-        vreinterpretq_u8_u64(vcombine_u64(
-            vcreate_u64(u64::from_ne_bytes(q[0])),
-            vcreate_u64(u64::from_ne_bytes(q[1])),
-        ))
-    }
+    use super::PreparedKind;
 
     #[inline]
     #[target_feature(enable = "neon")]
@@ -566,14 +523,6 @@ mod neon {
         let lo = u64::from(src[0]) | (u64::from(src[1]) << 32);
         let hi = u64::from(src[2]) | (u64::from(src[3]) << 32);
         vreinterpretq_u32_u64(vcombine_u64(vcreate_u64(lo), vcreate_u64(hi)))
-    }
-
-    #[inline]
-    #[target_feature(enable = "neon")]
-    #[expect(unsafe_code)]
-    fn store_u8x16(dst: &mut [MaybeUninit<u8>; 16], v: uint8x16_t) {
-        // SAFETY: [local] `dst` is 16 contiguous `MaybeUninit<u8>` slots.
-        unsafe { vst1q_u8(dst.as_mut_ptr().cast(), v) };
     }
 
     #[derive(Clone, Copy)]
@@ -623,7 +572,7 @@ mod neon {
     /// Loads and narrows 16 `u32` indices into `uint8x16_t` via `xtn` / `xtn2`.
     #[inline]
     #[target_feature(enable = "neon")]
-    pub(in crate::dict) fn pack_16_u32_to_u8(src: &[u32; 16]) -> uint8x16_t {
+    pub(crate) fn pack_16_u32_to_u8(src: &[u32; 16]) -> uint8x16_t {
         let (q, _) = src.as_chunks::<4>();
         let v0 = load_u32x4(&q[0]);
         let v1 = load_u32x4(&q[1]);
@@ -636,14 +585,11 @@ mod neon {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn gather_u8(t: NeonTbl, indices: &[u32], dst: &mut [MaybeUninit<u8>]) -> usize {
+    fn gather_u8(t: NeonTbl, indices: &[u32], dst: &mut InitCursor<'_, u8>) -> usize {
         let (idx_chunks, _) = indices.as_chunks::<16>();
-        let (dst_chunks, _) = dst.as_chunks_mut::<16>();
-        assert!(dst_chunks.len() >= idx_chunks.len());
-        for (idx_blk, dst_blk) in idx_chunks.iter().zip(dst_chunks) {
-            let idx = pack_16_u32_to_u8(idx_blk);
-            store_u8x16(dst_blk, t.lookup(idx));
-        }
+        dst.write_map_arrays(idx_chunks, |idx_blk| {
+            u8x16_to_array(t.lookup(pack_16_u32_to_u8(idx_blk)))
+        });
         idx_chunks.len() * 16
     }
 
@@ -653,37 +599,36 @@ mod neon {
         t_lo: NeonTbl,
         t_hi: NeonTbl,
         indices: &[u32],
-        dst: &mut [MaybeUninit<u8>],
+        dst: &mut InitCursor<'_, u8>,
     ) -> usize {
         let (idx_chunks, _) = indices.as_chunks::<16>();
-        let (dst_chunks, _) = dst.as_chunks_mut::<32>();
-        assert!(dst_chunks.len() >= idx_chunks.len());
-        for (idx_blk, dst_blk) in idx_chunks.iter().zip(dst_chunks) {
+        dst.write_map_arrays(idx_chunks, |idx_blk| {
             let idx = pack_16_u32_to_u8(idx_blk);
             let b_lo = t_lo.lookup(idx);
             let b_hi = t_hi.lookup(idx);
-            let (halves, _) = dst_blk.as_chunks_mut::<16>();
-            store_u8x16(&mut halves[0], vzip1q_u8(b_lo, b_hi));
-            store_u8x16(&mut halves[1], vzip2q_u8(b_lo, b_hi));
-        }
+            let lo = u8x16_to_array(vzip1q_u8(b_lo, b_hi));
+            let hi = u8x16_to_array(vzip2q_u8(b_lo, b_hi));
+            let mut out = [0u8; 32];
+            out[..16].copy_from_slice(&lo);
+            out[16..].copy_from_slice(&hi);
+            out
+        });
         idx_chunks.len() * 16
     }
 
     #[inline]
     #[target_feature(enable = "neon")]
-    fn gather_u32(t: NeonTbl, indices: &[u32], dst: &mut [MaybeUninit<u8>]) -> usize {
+    fn gather_u32(t: NeonTbl, indices: &[u32], dst: &mut InitCursor<'_, u8>) -> usize {
         const BCAST4: [u8; 16] = [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12];
         const OFF4: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
         let (idx_chunks, _) = indices.as_chunks::<4>();
-        let (dst_chunks, _) = dst.as_chunks_mut::<16>();
-        assert!(dst_chunks.len() >= idx_chunks.len());
         let bcast = load_u8x16(&BCAST4);
         let off = load_u8x16(&OFF4);
-        for (idx_blk, dst_blk) in idx_chunks.iter().zip(dst_chunks) {
+        dst.write_map_arrays(idx_chunks, |idx_blk| {
             let shl = vreinterpretq_u8_u32(vshlq_n_u32::<2>(load_u32x4(idx_blk)));
             let b_idx = vorrq_u8(vqtbl1q_u8(shl, bcast), off);
-            store_u8x16(dst_blk, t.lookup(b_idx));
-        }
+            u8x16_to_array(t.lookup(b_idx))
+        });
         idx_chunks.len() * 4
     }
 
@@ -692,7 +637,7 @@ mod neon {
     pub(super) fn gather_prepared(
         kind: &PreparedKind,
         indices: &[u32],
-        dst: &mut [MaybeUninit<u8>],
+        dst: &mut InitCursor<'_, u8>,
     ) -> usize {
         match kind {
             PreparedKind::None => 0,
