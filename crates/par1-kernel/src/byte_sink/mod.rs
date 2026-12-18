@@ -18,6 +18,9 @@ mod errors;
 mod offsets;
 mod plain_frame;
 mod staged_utf8;
+#[cfg(test)]
+mod tests;
+mod views;
 
 pub use dict::{OffsetDictionary, ViewDictionary};
 pub use errors::{
@@ -31,8 +34,12 @@ pub use plain_frame::{
     PlainSliceRun, Utf8PlainChunk, frame_plain_slice_run, plain_eof_error, try_read_frame,
 };
 pub use staged_utf8::StagedUtf8;
+pub use views::{
+    ArenaPool, ArenaRelease, DictViewSink, SlabDrop, SlabOps, ViewBatch, ViewSink, compact_views,
+    seal_packed_with_pool, with_pool_slabs,
+};
 
-pub(crate) use errors::starts_at_boundaries;
+pub(crate) use errors::{built_view_overflow, starts_at_boundaries};
 pub(crate) use offsets::{
     ByteOut, DictByteOut, DictOutOp, FixedWidthDictSink, PlainOutOp, append_inline,
     append_prefixed, append_two,

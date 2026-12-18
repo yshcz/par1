@@ -34,6 +34,9 @@
 //!   columns from decoded levels ([`levels::nested`]).
 //! - [`utf8`]: SIMD UTF-8 validation (with 4-byte masked `u32` spans) and
 //!   two-byte anchor-pair / substring search helpers.
+//! - [`byte_sink`]: invariant-preserving byte-array ([`byte_sink::OffsetSink`])
+//!   and byte-view ([`byte_sink::ViewSink`]) accumulators, validated
+//!   dictionaries, and `PLAIN` chunk framing.
 //!
 //! # Decoding contract
 //!

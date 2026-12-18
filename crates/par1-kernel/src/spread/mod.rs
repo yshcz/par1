@@ -938,6 +938,27 @@ fn spread_in_place_u128_sse2(
     debug_assert_eq!(spread.read_end(), 64 * w);
 }
 
+/// Spreads dense `u128` values back-to-front across `validity`, filling null
+/// slots with `0u128` using baseline SSE2 masked stores on `x86_64`.
+#[inline]
+pub(crate) fn spread_in_place_u128_zero(
+    spread: &mut InPlaceSpread<'_, u128>,
+    validity: &BitSlice<'_>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    spread.as_pod_bytes(|bytes| {
+        bytes.with_unaligned_pod::<[u8; 16], _>(|slots| {
+            // SAFETY: [cpu-feature] SSE2 is baseline on `x86_64`.
+            #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
+            unsafe {
+                spread_in_place_u128_sse2(slots, validity, [0u8; 16]);
+            }
+        });
+    });
+    #[cfg(not(target_arch = "x86_64"))]
+    spread_in_place_unit(spread, validity, 0u128);
+}
+
 #[inline(never)]
 fn spread_in_place_width(
     width: usize,

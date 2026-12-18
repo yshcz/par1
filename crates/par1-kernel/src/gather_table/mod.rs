@@ -2,9 +2,7 @@
 //! and `byte_sink`.
 
 use par1_format::errors::{ParquetError, Result};
-#[cfg(target_arch = "x86_64")]
-use par1_ir::BitSlice;
-use par1_ir::Pod;
+use par1_ir::{BitSlice, Pod};
 
 use crate::bitpack::BitPackedSlice;
 use crate::buffers::InitCursor;
@@ -173,6 +171,43 @@ pub(crate) fn max_index(indices: &[u32]) -> u32 {
         return unsafe { max_index_avx2(indices) };
     }
     indices.iter().fold(0, |m, &i| m.max(i))
+}
+
+/// Validates `keys` and scatters `u128` dictionary entries with a zero default
+/// across `validity` into `out`.
+#[inline(always)]
+pub(crate) fn gather_spaced_u128_zero(
+    dict: &[u128],
+    keys: &[u32],
+    validity: &BitSlice<'_>,
+    out: &mut InitCursor<'_, u128>,
+) -> Result<()> {
+    let t = table::GatherTable::new(dict);
+    #[cfg(target_arch = "x86_64")]
+    {
+        t.gather_spaced_u128_zero(keys, validity, out)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        t.gather_spaced(keys, validity, 0u128, out)
+    }
+}
+
+/// Validates and gathers `keys` from `dict` into `out` (with optional prefetching).
+#[inline(always)]
+pub(crate) fn gather_dict_keys(
+    dict: &[u128],
+    keys: &[u32],
+    prefetch: bool,
+    out: &mut InitCursor<'_, u128>,
+) -> Result<()> {
+    let t = table::GatherTable::new(dict);
+    if prefetch {
+        let none = lut::PreparedLut::none();
+        t.gather_lut_or_scalar(keys, &none, true, out)
+    } else {
+        t.gather_checked(keys, out)
+    }
 }
 
 /// Maximum of the 8 `W`-bit keys packed in `x`.
