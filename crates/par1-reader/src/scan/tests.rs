@@ -2086,3 +2086,350 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
         "limit-exhausted OnDemand row group must report at row-group boundary"
     );
 }
+
+#[test]
+fn limit_and_offset_preserve_pre_budget_rows_decoded_and_survival_ratio() {
+    use arrow_array::Int64Array;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+
+    use super::{ParquetScan, ScanOptions, ScanPhase, ScanPoll, SkipReason};
+    use crate::driver::ParquetReader;
+    use crate::filter::{ColumnTarget, Filter};
+    use crate::metadata::OpenOptions;
+    use crate::settings::PruningOptions;
+
+    const ROWS: usize = 1000;
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(0..ROWS as i64))],
+    )
+    .unwrap();
+
+    // Case 1: No OffsetIndex -> pages_survival_ratio falls back to row survival
+    // ratio (334 / 1000), which must reflect pre-LIMIT filter counts.
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_statistics(StatisticsLevel::None)
+            .with_offset_index(false),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
+
+    let every_third = Arc::new(|col: &par1_ir::IrColumn, _ty: &par1_ir::schema::IrType| {
+        let vals = col.as_scalar_slice::<i64>().unwrap();
+        let mut bits = par1_ir::bitmap::BitBuilder::new(vals.len());
+        for &v in vals {
+            bits.append(v % 3 == 0);
+        }
+        Ok(bits.finish_bit_buf())
+    });
+
+    let mut scan = ParquetScan::try_new(
+        meta,
+        ScanOptions::new()
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("id".into()),
+                filter: every_third,
+            })
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(ROWS)
+            .with_limit(1),
+    )
+    .unwrap();
+
+    let mut reqs = Vec::new();
+    let mut emitted = 0usize;
+    let mut observed_ratio = None;
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                emitted += b.num_rows();
+                if let ScanPhase::Reading(stage) = &scan.active {
+                    observed_ratio = stage.decoder.pages_survival_ratio();
+                }
+            }
+            ScanPoll::NeedIo => {
+                scan.drain_requests(&mut reqs);
+                for req in std::mem::take(&mut reqs) {
+                    scan.complete(req.id, slice_for(&file, &req.range)).unwrap();
+                }
+            }
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(emitted, 1);
+    assert_eq!(scan.metrics().rows_decoded, ROWS as u64);
+    let ratio = observed_ratio.expect("expected pages_survival_ratio sample");
+    let expected_ratio = 334.0 / ROWS as f64;
+    assert!(
+        (ratio - expected_ratio).abs() < 1e-6,
+        "expected row survival ratio ~{expected_ratio}, got {ratio}"
+    );
+
+    // Case 2: Multi-page OffsetIndex (10 pages of 100 rows, 3 pages match) ->
+    // pages_survival_ratio reflects pre-LIMIT page ratio (3/10 = 0.3), not 1.0.
+    let mut out_paged = Vec::new();
+    let mut writer_paged = ParquetWriter::try_new_with(
+        &mut out_paged,
+        schema,
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(100)
+            .with_statistics(StatisticsLevel::Page),
+    )
+    .unwrap();
+    writer_paged.write(&batch).unwrap();
+    writer_paged.finish().unwrap();
+    let file_paged = Bytes::from(out_paged);
+    let meta_paged = ParquetReader::open_metadata(&file_paged, OpenOptions::new()).unwrap();
+
+    let first_three_pages = Arc::new(|col: &par1_ir::IrColumn, _ty: &par1_ir::schema::IrType| {
+        let vals = col.as_scalar_slice::<i64>().unwrap();
+        let mut bits = par1_ir::bitmap::BitBuilder::new(vals.len());
+        for &v in vals {
+            bits.append(v < 300);
+        }
+        Ok(bits.finish_bit_buf())
+    });
+
+    let mut scan_paged = ParquetScan::try_new(
+        meta_paged.clone(),
+        ScanOptions::new()
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("id".into()),
+                filter: first_three_pages,
+            })
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(ROWS)
+            .with_limit(1),
+    )
+    .unwrap();
+    let mut emitted_paged = 0usize;
+    let mut observed_paged_ratio = None;
+    loop {
+        match scan_paged.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                emitted_paged += b.num_rows();
+                if let ScanPhase::Reading(stage) = &scan_paged.active {
+                    observed_paged_ratio = stage.decoder.pages_survival_ratio();
+                }
+            }
+            ScanPoll::NeedIo => {
+                scan_paged.drain_requests(&mut reqs);
+                for req in std::mem::take(&mut reqs) {
+                    scan_paged
+                        .complete(req.id, slice_for(&file_paged, &req.range))
+                        .unwrap();
+                }
+            }
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(emitted_paged, 1);
+    assert_eq!(scan_paged.metrics().rows_decoded, ROWS as u64);
+    let paged_ratio = observed_paged_ratio.expect("expected paged survival ratio sample");
+    assert!(
+        (paged_ratio - 0.3).abs() < 1e-6,
+        "expected page survival ratio 0.3, got {paged_ratio}"
+    );
+
+    // Case 3: Multi-page OffsetIndex with 100%-passing filter + OFFSET ->
+    // pages_survival_ratio and adaptive survival feedback stay 1.0 even when
+    // OFFSET skips most or all surviving rows.
+    let pass_all: Arc<dyn crate::filter::ColumnFilter> =
+        Arc::new(|col: &par1_ir::IrColumn, _ty: &par1_ir::schema::IrType| {
+            let vals = col.as_scalar_slice::<i64>().unwrap();
+            let mut bits = par1_ir::bitmap::BitBuilder::new(vals.len());
+            for &v in vals {
+                bits.append(v >= 0);
+            }
+            Ok(bits.finish_bit_buf())
+        });
+
+    // 3a: OFFSET consumes every surviving row -> SkipReason::OffsetSkipped, survival_ratio = 1.0.
+    let mut scan_off_all = ParquetScan::try_new(
+        meta_paged.clone(),
+        ScanOptions::new()
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("id".into()),
+                filter: Arc::clone(&pass_all),
+            })
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(ROWS)
+            .with_offset(ROWS),
+    )
+    .unwrap();
+    let mut off_all_skips = Vec::new();
+    let mut off_all_emitted = 0usize;
+    loop {
+        match scan_off_all.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => off_all_emitted += b.num_rows(),
+            ScanPoll::RowGroupSkipped { row_group, reason } => {
+                off_all_skips.push((row_group, reason));
+            }
+            ScanPoll::NeedIo => {
+                scan_off_all.drain_requests(&mut reqs);
+                for req in std::mem::take(&mut reqs) {
+                    scan_off_all
+                        .complete(req.id, slice_for(&file_paged, &req.range))
+                        .unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(off_all_emitted, 0);
+    assert_eq!(off_all_skips, vec![(0, SkipReason::OffsetSkipped)]);
+    assert_eq!(scan_off_all.metrics().rows_decoded, ROWS as u64);
+    let adaptive_all = scan_off_all
+        .adaptive
+        .survival_ratio()
+        .expect("OFFSET-skipped row group must still record survival ratio");
+    assert!(
+        (adaptive_all - 1.0).abs() < 1e-6,
+        "expected adaptive survival ratio 1.0 after full OFFSET skip, got {adaptive_all}"
+    );
+
+    // 3b: OFFSET leaves only the final 10 rows (on page 9) -> ratio stays 1.0, not 0.1.
+    let mut scan_off_part = ParquetScan::try_new(
+        meta_paged,
+        ScanOptions::new()
+            .with_filter(Filter::Column {
+                target: ColumnTarget::Name("id".into()),
+                filter: pass_all,
+            })
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_batch_size(ROWS)
+            .with_offset(ROWS - 10),
+    )
+    .unwrap();
+    let mut off_part_emitted = 0usize;
+    let mut observed_off_part = None;
+    loop {
+        match scan_off_part.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                off_part_emitted += b.num_rows();
+                if let ScanPhase::Reading(stage) = &scan_off_part.active {
+                    observed_off_part = stage.decoder.pages_survival_ratio();
+                }
+            }
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::NeedIo => {
+                scan_off_part.drain_requests(&mut reqs);
+                for req in std::mem::take(&mut reqs) {
+                    scan_off_part
+                        .complete(req.id, slice_for(&file_paged, &req.range))
+                        .unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(off_part_emitted, 10);
+    assert_eq!(scan_off_part.metrics().rows_decoded, ROWS as u64);
+    let off_part_ratio = observed_off_part.expect("expected partial OFFSET survival ratio");
+    assert!(
+        (off_part_ratio - 1.0).abs() < 1e-6,
+        "expected pre-OFFSET page survival ratio 1.0, got {off_part_ratio}"
+    );
+    let adaptive_part = scan_off_part
+        .adaptive
+        .survival_ratio()
+        .expect("expected adaptive survival ratio after partial OFFSET");
+    assert!(
+        (adaptive_part - 1.0).abs() < 1e-6,
+        "expected adaptive survival ratio 1.0, got {adaptive_part}"
+    );
+}
+
+#[test]
+fn batch_releases_row_selection_cursor_storage_after_drain() {
+    use arrow_array::Int64Array;
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
+
+    use super::{MemoryUsage, ParquetScan, ScanOptions, ScanPhase, ScanPoll};
+    use crate::driver::ParquetReader;
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::metadata::OpenOptions;
+    use crate::selection::{RowSelection, RowSelector};
+    use crate::settings::{PruningOptions, RowGroupSpec};
+
+    const ROWS: usize = 20_000;
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(0..ROWS as i64))],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer =
+        ParquetWriter::try_new_with(&mut out, schema, WriteOptions::new().with_dictionary(false))
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
+
+    // Alternating even-row selection: 20,000 individual RowSelectors.
+    let selectors: Vec<RowSelector> = (0..ROWS)
+        .map(|i| RowSelector {
+            count: 1,
+            skip: i % 2 != 0,
+        })
+        .collect();
+    let selection = RowSelection::from_selectors(selectors);
+
+    let mut scan = ParquetScan::try_new(
+        meta,
+        ScanOptions::new()
+            .with_row_group_specs(vec![RowGroupSpec::all(0).with_selection(selection)])
+            .with_filter(Filter::Pred {
+                target: ColumnTarget::Name("id".into()),
+                pred: ColumnPred::Range {
+                    lower: Some((ScalarValue::Int64(0), true)),
+                    upper: None,
+                },
+                null_allowed: false,
+            })
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_limit(4),
+    )
+    .unwrap();
+
+    let mut reqs = Vec::new();
+    let batch = loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => break b,
+            ScanPoll::NeedIo => {
+                scan.drain_requests(&mut reqs);
+                for req in std::mem::take(&mut reqs) {
+                    scan.complete(req.id, slice_for(&file, &req.range)).unwrap();
+                }
+            }
+            other => panic!("expected batch, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap(),
+        &[0, 2, 4, 6],
+    );
+    if let ScanPhase::Reading(stage) = &scan.active {
+        assert_eq!(
+            stage.decoder.cursor_selector_capacity(),
+            0,
+            "limit-exhausted decoder must release RowSelection backing allocation"
+        );
+    }
+    assert!(matches!(scan.poll_batch().unwrap(), ScanPoll::Finished));
+    assert_eq!(scan.memory_usage(), MemoryUsage::default());
+}

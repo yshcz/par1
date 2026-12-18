@@ -660,9 +660,11 @@ impl DecodeState {
                 }
             }
         }
-        let any_decoded = win.peeked || win.columns.iter().any(|c| !c.is_undecoded());
-        if any_decoded {
-            self.metrics.decode.rows_decoded += cur_len as u64;
+        if !win.filter_accounted {
+            let any_decoded = win.peeked || win.columns.iter().any(|c| !c.is_undecoded());
+            if any_decoded {
+                self.metrics.decode.rows_decoded += cur_len as u64;
+            }
         }
         self.orig_rg_cursor += cur_len;
         self.selected_ordinal += survivors;
@@ -686,7 +688,7 @@ impl DecodeState {
     /// through the same accounting as an eliminated window.
     pub(super) fn trim_window_leading(&mut self, win: &mut RowWindow, lead: usize) {
         debug_assert!(lead > 0 && lead < win.sel.len());
-        if win.peeked || win.columns.iter().any(|c| !c.is_undecoded()) {
+        if !win.filter_accounted && (win.peeked || win.columns.iter().any(|c| !c.is_undecoded())) {
             self.metrics.decode.rows_decoded += lead as u64;
         }
         if let Some(open) = self.stage.as_open_mut() {
@@ -722,18 +724,22 @@ impl DecodeState {
         }
     }
 
-    /// Bounds a filtered window to the last survivor needed for OFFSET and
-    /// LIMIT, before any payload fetch or decode. Keep the tail queued so a
-    /// payload short read can split the retained prefix in the normal order.
-    pub(super) fn truncate_terminal_payload_window(
+    /// Bounds a payload window to at most `room` emitted rows (and any active
+    /// `budget.limit`) after `budget.offset`, before any payload fetch or
+    /// decode. Keeping the tail on `pending_windows` ensures `orig_rg_cursor`
+    /// advances strictly to the split point without decoding past the needed
+    /// rows.
+    pub(super) fn truncate_payload_window(
         &mut self,
         win: &mut RowWindow,
         budget: RowBudget,
+        room: usize,
     ) {
-        let Some(limit) = budget.limit.filter(|&limit| limit != 0) else {
+        let take_cap = budget.limit.map_or(room, |limit| room.min(limit));
+        if take_cap == 0 {
             return;
-        };
-        let needed = budget.offset.saturating_add(limit);
+        }
+        let needed = budget.offset.saturating_add(take_cap);
         if needed >= win.sel.selected_count() {
             return;
         }
@@ -807,6 +813,7 @@ impl DecodeState {
                 .collect(),
             filter_progress,
             peeked: false,
+            filter_accounted: false,
             shared_view_columns: Vec::new(),
         }
     }

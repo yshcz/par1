@@ -117,7 +117,8 @@ impl DecodeState {
             self.skip_undecoded_and_advance(&win, cur_len, 0);
             return Ok(WindowOutcome::Empty);
         }
-        let (skip_off, take_n) = self.commit_window_survivors(survivors, budget);
+        let (skip_off, take_n) =
+            self.commit_window_survivors(survivors, win.filter_accounted, budget);
         self.skip_undecoded_and_advance(&win, cur_len, survivors);
         if take_n == 0 {
             return Ok(WindowOutcome::Skipped);
@@ -340,6 +341,14 @@ impl RowGroupDecoder {
             pending_windows: VecDeque::new(),
         });
         decoder
+    }
+
+    /// Capacity of the underlying selection cursor's selector vector (for tests
+    /// verifying storage release after `Drained`).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn cursor_selector_capacity(&self) -> usize {
+        self.state.cursor.selector_capacity()
     }
 
     /// Mutable access to underlying column and staging state for leaf delivery.
@@ -663,7 +672,7 @@ impl RowGroupDecoder {
     }
 
     /// Wraps [`Self::step_raw`] with page-metric draining, shared-page cache
-    /// cleanup, and terminal failure transition.
+    /// cleanup, cursor selector release, and terminal failure transition.
     fn run_step<S: ResidencySource>(
         &mut self,
         source: &mut S,
@@ -673,17 +682,33 @@ impl RowGroupDecoder {
         let result = self.step_raw(source, budget, pool);
         self.state.drain_page_metrics();
         match result {
+            Ok(RawStep::Batch(batch)) => {
+                if self.state.cursor.is_finished()
+                    || matches!(self.state.stage, DecodeStage::Drained)
+                    || budget.limit == Some(0)
+                {
+                    self.state.cursor.release_selectors();
+                }
+                Ok(RawStep::Batch(batch))
+            }
             Ok(RawStep::Done) => {
+                if self.state.cursor.is_finished()
+                    || matches!(self.state.stage, DecodeStage::Drained)
+                    || budget.limit == Some(0)
+                {
+                    self.state.cursor.release_selectors();
+                }
                 self.state.clear_shared_pages();
                 Ok(RawStep::Done)
             }
             Err(err) => {
                 self.state.stage = DecodeStage::Failed;
+                self.state.cursor.release_selectors();
                 self.active_window = None;
                 self.state.clear_shared_pages();
                 Err(err)
             }
-            other => other,
+            Ok(RawStep::NeedLeaves(missing)) => Ok(RawStep::NeedLeaves(missing)),
         }
     }
 
@@ -804,13 +829,18 @@ impl RowGroupDecoder {
                         continue;
                     }
                     if budget.offset >= survivors {
-                        self.state.commit_window_survivors(survivors, budget);
+                        self.state
+                            .commit_window_survivors(survivors, win.filter_accounted, budget);
                         self.state
                             .skip_undecoded_and_advance(&win, cur_len, survivors);
                         continue;
                     }
                     if self.state.is_zero_column() {
-                        let (_, take_n) = self.state.commit_window_survivors(survivors, budget);
+                        let (_, take_n) = self.state.commit_window_survivors(
+                            survivors,
+                            win.filter_accounted,
+                            budget,
+                        );
                         self.state
                             .skip_undecoded_and_advance(&win, cur_len, survivors);
                         self.state.output.carry_projection_none(take_n);
@@ -828,26 +858,19 @@ impl RowGroupDecoder {
                             pool.as_deref_mut(),
                         )?;
                     }
-                    if self.has_residual_filters() {
-                        self.state
-                            .truncate_terminal_payload_window(&mut win, *budget);
-                        if source.is_on_demand() {
-                            self.state.narrow_on_demand_payload_window(&mut win, source);
-                        }
-                    }
                     win
                 }
-                SuspendedWindow::Payload(mut win) => {
-                    if self.has_residual_filters() {
-                        self.state
-                            .truncate_terminal_payload_window(&mut win, *budget);
-                        if source.is_on_demand() {
-                            self.state.narrow_on_demand_payload_window(&mut win, source);
-                        }
-                    }
-                    win
-                }
+                SuspendedWindow::Payload(win) => win,
             };
+
+            let room = self.state.batch_size - accum_rows;
+            self.state.truncate_payload_window(&mut win, *budget, room);
+            if self.has_residual_filters()
+                && source.is_on_demand()
+                && self.state.output_columns() > 0
+            {
+                self.state.narrow_on_demand_payload_window(&mut win, source);
+            }
 
             if self.state.output_columns() > 0 {
                 if let Err(missing) =
@@ -873,19 +896,16 @@ impl RowGroupDecoder {
                 WindowOutcome::Batch(batch) => batch,
             };
 
+            debug_assert!(batch.num_rows() <= room);
+
             // Fast path: on-demand window, full-size, near-full (> half
             // batch_size), or single-shot unfiltered batch -> return
-            // immediately without split+concat copying.
+            // immediately without concat copying.
             if accum.is_empty()
                 && (source.is_on_demand()
                     || batch.num_rows() > self.state.batch_size / 2
                     || !self.has_residual_filters())
             {
-                if batch.num_rows() > self.state.batch_size {
-                    let (head, tail) = batch.split_at(self.state.batch_size)?;
-                    self.state.output.push_batch(tail);
-                    return Ok(RawStep::Batch(head));
-                }
                 return Ok(RawStep::Batch(batch));
             }
 
@@ -899,21 +919,13 @@ impl RowGroupDecoder {
                 self.state.output.push_batch(batch);
                 break None;
             }
-            if accum_rows + batch.num_rows() <= self.state.batch_size {
-                accum_rows += batch.num_rows();
-                accum_bytes = accum_bytes.saturating_add(batch_mem);
-                match &mut coalesce_budget {
-                    Some(cb) => cb.add(&batch)?,
-                    None => coalesce_budget = Some(IrCoalesceBudget::new(&batch)?),
-                }
-                accum.push(batch);
-            } else {
-                let need = self.state.batch_size - accum_rows;
-                let (head, tail) = batch.split_at(need)?;
-                accum.push(head);
-                self.state.output.push_batch(tail);
-                break None;
+            accum_rows += batch.num_rows();
+            accum_bytes = accum_bytes.saturating_add(batch_mem);
+            match &mut coalesce_budget {
+                Some(cb) => cb.add(&batch)?,
+                None => coalesce_budget = Some(IrCoalesceBudget::new(&batch)?),
             }
+            accum.push(batch);
         };
 
         if !accum.is_empty() {

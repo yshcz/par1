@@ -44,12 +44,17 @@ impl OutputPlan {
 }
 
 /// Buffered ready output for one [`RowGroupDecoder`](super::RowGroupDecoder):
-/// queued batches when columns are projected, or a single coalesced row count
-/// for zero-column (`Projection::None`) reads.
+/// queued batches (with O(1) cached row count) when columns are projected, or
+/// a single coalesced row count for zero-column (`Projection::None`) reads.
 #[derive(Debug)]
 pub(super) enum OutputBuffer {
-    Batches(VecDeque<IrBatch>),
-    ProjectionNone { rows: usize },
+    Batches {
+        batches: VecDeque<IrBatch>,
+        rows: usize,
+    },
+    ProjectionNone {
+        rows: usize,
+    },
 }
 
 impl OutputBuffer {
@@ -57,7 +62,10 @@ impl OutputBuffer {
         if is_zero_column {
             Self::ProjectionNone { rows: 0 }
         } else {
-            Self::Batches(VecDeque::new())
+            Self::Batches {
+                batches: VecDeque::new(),
+                rows: 0,
+            }
         }
     }
 
@@ -66,31 +74,42 @@ impl OutputBuffer {
     /// partial 0-column count mid-row-group.
     pub(super) fn pop_batch(&mut self) -> Option<IrBatch> {
         match self {
-            Self::Batches(batches) => batches.pop_front(),
+            Self::Batches { batches, rows } => {
+                let batch = batches.pop_front()?;
+                *rows -= batch.num_rows();
+                Some(batch)
+            }
             Self::ProjectionNone { .. } => None,
         }
     }
 
     pub(super) fn push_batch(&mut self, batch: IrBatch) {
+        let num_rows = batch.num_rows();
         match self {
-            Self::Batches(batches) => batches.push_back(batch),
+            Self::Batches { batches, rows } => {
+                *rows += num_rows;
+                batches.push_back(batch);
+            }
             Self::ProjectionNone { rows } => {
-                *rows += batch.num_rows();
+                *rows += num_rows;
             }
         }
     }
 
+    #[inline]
     pub(super) fn ready_rows(&self) -> usize {
         match self {
-            Self::Batches(batches) => batches.iter().map(IrBatch::num_rows).sum(),
-            Self::ProjectionNone { rows } => *rows,
+            Self::Batches { rows, .. } | Self::ProjectionNone { rows } => *rows,
         }
     }
 
     pub(super) fn trim(&mut self, max_rows: usize) {
         match self {
-            Self::Batches(batches) => {
-                let _ = trim_batch_queue(batches, max_rows);
+            Self::Batches { batches, rows } => {
+                if max_rows >= *rows {
+                    return;
+                }
+                *rows = trim_batch_queue(batches, max_rows);
             }
             Self::ProjectionNone { rows } => {
                 *rows = (*rows).min(max_rows);

@@ -61,13 +61,32 @@ impl SelectionCursor {
     }
 
     /// Marks the entire remaining selection as consumed in O(1) without
-    /// allocating a bitmask.
+    /// allocating a bitmask and releases the backing selector storage.
     #[inline]
     pub(crate) fn finish(&mut self) {
-        self.run_idx = self.selectors.len();
+        self.selectors = Vec::new();
+        self.run_idx = 0;
         self.taken = 0;
         self.orig_row_cursor = self.total_rows;
         self.selected_ordinal = self.total_selected;
+    }
+
+    /// Releases the backing `selectors` allocation once this cursor will no
+    /// longer be stepped (for example when transitioning to `Drained` or
+    /// `Failed`), while preserving `is_finished()` and remaining-row counters.
+    #[inline]
+    pub(crate) fn release_selectors(&mut self) {
+        self.selectors = Vec::new();
+        self.run_idx = 0;
+        self.taken = 0;
+    }
+
+    /// Number of retained selector entries (for unit tests verifying storage
+    /// release).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn selector_capacity(&self) -> usize {
+        self.selectors.capacity()
     }
 
     /// Consumes up to `max_len` row-group-local rows and returns them as a

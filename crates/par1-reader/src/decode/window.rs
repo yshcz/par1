@@ -130,6 +130,9 @@ pub(crate) struct RowWindow {
     pub(super) filter_progress: FilterProgress,
     /// Whether any non-consuming dictionary peek evaluated this window.
     pub(super) peeked: bool,
+    /// Whether pre-`OFFSET`/pre-`LIMIT` decoded-row and survivor counters have
+    /// already been recorded for this window upon filter completion.
+    pub(super) filter_accounted: bool,
     /// Columns whose own filter peeked their dictionary keys instead of
     /// decoding every row of the window. Their selective read keeps view
     /// buffers shared, as the dense read it replaces would have.
@@ -278,6 +281,7 @@ pub(super) fn split_window(
         columns: tail_cols,
         filter_progress: win.filter_progress,
         peeked: win.peeked,
+        filter_accounted: win.filter_accounted,
         shared_view_columns: win.shared_view_columns.clone(),
     });
 }

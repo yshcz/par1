@@ -509,6 +509,7 @@ pub(super) fn run_active_filters_on_window(
     }
     if win.filters_done() {
         state.record_payload_pages_for_window(win);
+        state.record_filtered_window_metrics(win);
     }
     Ok(())
 }
