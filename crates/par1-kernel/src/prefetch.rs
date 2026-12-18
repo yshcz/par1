@@ -2,7 +2,7 @@
 
 /// Hints that `*p` will be read soon.
 #[inline(always)]
-pub(super) fn prefetch<T>(p: &T) {
+pub(crate) fn prefetch<T>(p: &T) {
     let p = std::ptr::from_ref(p);
     // Not under Miri, which cannot interpret inline assembly; the hint changes nothing
     // it could observe

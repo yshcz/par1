@@ -254,21 +254,21 @@ pub(crate) mod x86 {
     macro_rules! x86_int_block {
         (sse2_8, $blk:expr, $x:ident, $op:expr) => {{
             let (chunks, _) = $blk.as_chunks::<16>();
-            let $x = $crate::simd_cmp::x86::load_m128i(&chunks[0]);
+            let $x = $crate::simd::x86::load_m128i(&chunks[0]);
             let m0 = std::arch::x86_64::_mm_movemask_epi8($op) as u32 as u64;
-            let $x = $crate::simd_cmp::x86::load_m128i(&chunks[1]);
+            let $x = $crate::simd::x86::load_m128i(&chunks[1]);
             let m1 = std::arch::x86_64::_mm_movemask_epi8($op) as u32 as u64;
-            let $x = $crate::simd_cmp::x86::load_m128i(&chunks[2]);
+            let $x = $crate::simd::x86::load_m128i(&chunks[2]);
             let m2 = std::arch::x86_64::_mm_movemask_epi8($op) as u32 as u64;
-            let $x = $crate::simd_cmp::x86::load_m128i(&chunks[3]);
+            let $x = $crate::simd::x86::load_m128i(&chunks[3]);
             let m3 = std::arch::x86_64::_mm_movemask_epi8($op) as u32 as u64;
             m0 | (m1 << 16) | (m2 << 32) | (m3 << 48)
         }};
         (avx2_8, $blk:expr, $x:ident, $op:expr) => {{
             let (chunks, _) = $blk.as_chunks::<32>();
-            let $x = $crate::simd_cmp::x86::load_m256i(&chunks[0]);
+            let $x = $crate::simd::x86::load_m256i(&chunks[0]);
             let m0 = std::arch::x86_64::_mm256_movemask_epi8($op) as u32 as u64;
-            let $x = $crate::simd_cmp::x86::load_m256i(&chunks[1]);
+            let $x = $crate::simd::x86::load_m256i(&chunks[1]);
             let m1 = std::arch::x86_64::_mm256_movemask_epi8($op) as u32 as u64;
             m0 | (m1 << 32)
         }};
@@ -276,9 +276,9 @@ pub(crate) mod x86 {
             let (chunks, _) = par1_ir::Pod::as_pod_bytes($blk).as_chunks::<16>();
             let mut word = 0u64;
             for j in 0..4 {
-                let $x = $crate::simd_cmp::x86::load_m128i(&chunks[2 * j]);
+                let $x = $crate::simd::x86::load_m128i(&chunks[2 * j]);
                 let a = $op;
-                let $x = $crate::simd_cmp::x86::load_m128i(&chunks[2 * j + 1]);
+                let $x = $crate::simd::x86::load_m128i(&chunks[2 * j + 1]);
                 let b = $op;
                 let packed = std::arch::x86_64::_mm_packs_epi16(a, b);
                 word |= (std::arch::x86_64::_mm_movemask_epi8(packed) as u32 as u64) << (j * 16);
@@ -287,17 +287,17 @@ pub(crate) mod x86 {
         }};
         (avx2_16, $blk:expr, $x:ident, $op:expr) => {{
             let (chunks, _) = par1_ir::Pod::as_pod_bytes($blk).as_chunks::<32>();
-            let $x = $crate::simd_cmp::x86::load_m256i(&chunks[0]);
+            let $x = $crate::simd::x86::load_m256i(&chunks[0]);
             let a0 = $op;
-            let $x = $crate::simd_cmp::x86::load_m256i(&chunks[1]);
+            let $x = $crate::simd::x86::load_m256i(&chunks[1]);
             let a1 = $op;
             let p0 = std::arch::x86_64::_mm256_permute4x64_epi64::<0xD8>(
                 std::arch::x86_64::_mm256_packs_epi16(a0, a1),
             );
             let m0 = std::arch::x86_64::_mm256_movemask_epi8(p0) as u32 as u64;
-            let $x = $crate::simd_cmp::x86::load_m256i(&chunks[2]);
+            let $x = $crate::simd::x86::load_m256i(&chunks[2]);
             let b0 = $op;
-            let $x = $crate::simd_cmp::x86::load_m256i(&chunks[3]);
+            let $x = $crate::simd::x86::load_m256i(&chunks[3]);
             let b1 = $op;
             let p1 = std::arch::x86_64::_mm256_permute4x64_epi64::<0xD8>(
                 std::arch::x86_64::_mm256_packs_epi16(b0, b1),
@@ -309,7 +309,7 @@ pub(crate) mod x86 {
             let (chunks, _) = par1_ir::Pod::as_pod_bytes($blk).as_chunks::<16>();
             let mut word = 0u64;
             for (j, chunk) in chunks.iter().enumerate() {
-                let $x = $crate::simd_cmp::x86::load_m128i(chunk);
+                let $x = $crate::simd::x86::load_m128i(chunk);
                 let bits =
                     std::arch::x86_64::_mm_movemask_ps(std::arch::x86_64::_mm_castsi128_ps($op))
                         as u32 as u64;
@@ -321,7 +321,7 @@ pub(crate) mod x86 {
             let (chunks, _) = par1_ir::Pod::as_pod_bytes($blk).as_chunks::<32>();
             let mut word = 0u64;
             for (j, chunk) in chunks.iter().enumerate() {
-                let $x = $crate::simd_cmp::x86::load_m256i(chunk);
+                let $x = $crate::simd::x86::load_m256i(chunk);
                 let bits = std::arch::x86_64::_mm256_movemask_ps(
                     std::arch::x86_64::_mm256_castsi256_ps($op),
                 ) as u32 as u64;
@@ -333,7 +333,7 @@ pub(crate) mod x86 {
             let (chunks, _) = par1_ir::Pod::as_pod_bytes($blk).as_chunks::<16>();
             let mut word = 0u64;
             for (j, chunk) in chunks.iter().enumerate() {
-                let $x = $crate::simd_cmp::x86::load_m128i(chunk);
+                let $x = $crate::simd::x86::load_m128i(chunk);
                 let bits =
                     std::arch::x86_64::_mm_movemask_pd(std::arch::x86_64::_mm_castsi128_pd($op))
                         as u32 as u64;
@@ -345,7 +345,7 @@ pub(crate) mod x86 {
             let (chunks, _) = par1_ir::Pod::as_pod_bytes($blk).as_chunks::<32>();
             let mut word = 0u64;
             for (j, chunk) in chunks.iter().enumerate() {
-                let $x = $crate::simd_cmp::x86::load_m256i(chunk);
+                let $x = $crate::simd::x86::load_m256i(chunk);
                 let bits = std::arch::x86_64::_mm256_movemask_pd(
                     std::arch::x86_64::_mm256_castsi256_pd($op),
                 ) as u32 as u64;
@@ -359,11 +359,14 @@ pub(crate) mod x86 {
     pub(crate) use x86_int_block;
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon {
     use std::arch::aarch64::{
-        uint8x16_t, uint64x2_t, vandq_u8, vceqq_u8, vcgeq_u8, vcombine_u64, vcreate_u64,
-        vdupq_n_u8, vdupq_n_u64, vgetq_lane_u64, vpaddq_u8, vreinterpretq_u8_u64,
+        uint8x16_t, uint64x2_t, vcombine_u64, vcreate_u64, vreinterpretq_u8_u64,
+    };
+    #[cfg(not(miri))]
+    use std::arch::aarch64::{
+        vandq_u8, vceqq_u8, vcgeq_u8, vdupq_n_u8, vdupq_n_u64, vgetq_lane_u64, vpaddq_u8,
         vreinterpretq_u64_u8,
     };
 
@@ -388,6 +391,7 @@ pub(crate) mod neon {
 
     /// Packs four NEON byte-mask vectors (`0x00`/`0xFF` per lane, 64 lanes
     /// total) into a little-endian `u64` bitmask.
+    #[cfg(not(miri))]
     #[inline]
     #[target_feature(enable = "neon")]
     pub(crate) fn pack4_u8_to_u64(
@@ -411,7 +415,7 @@ pub(crate) mod neon {
         vgetq_lane_u64::<0>(vreinterpretq_u64_u8(packed))
     }
 
-    #[cfg(target_endian = "little")]
+    #[cfg(all(target_endian = "little", not(miri)))]
     #[inline]
     #[target_feature(enable = "neon")]
     fn eq_u8_64_inner(data: &[u8; 64], v: u8) -> u64 {
@@ -425,7 +429,7 @@ pub(crate) mod neon {
         )
     }
 
-    #[cfg(target_endian = "little")]
+    #[cfg(all(target_endian = "little", not(miri)))]
     #[inline]
     #[target_feature(enable = "neon")]
     fn ge_u8_64_inner(data: &[u8; 64], v: u8) -> u64 {
@@ -439,7 +443,7 @@ pub(crate) mod neon {
         )
     }
 
-    #[cfg(target_endian = "little")]
+    #[cfg(all(target_endian = "little", not(miri)))]
     #[inline(always)]
     #[expect(unsafe_code)]
     pub(super) fn eq_u8_64(data: &[u8; 64], v: u8) -> u64 {
@@ -447,7 +451,7 @@ pub(crate) mod neon {
         unsafe { eq_u8_64_inner(data, v) }
     }
 
-    #[cfg(target_endian = "little")]
+    #[cfg(all(target_endian = "little", not(miri)))]
     #[inline(always)]
     #[expect(unsafe_code)]
     pub(super) fn ge_u8_64(data: &[u8; 64], v: u8) -> u64 {

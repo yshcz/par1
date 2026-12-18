@@ -7,9 +7,9 @@
 //! stay on the non-BMI2 path. On non-`x86_64` targets only [`Baseline`] is
 //! compiled and executed.
 
-use crate::bitops::{BitOps, PortableBitOps};
 #[cfg(target_arch = "x86_64")]
-use crate::bitops::{Bmi2BitOps, pdep_u64_bmi2, pext_u64_bmi2};
+use crate::bitops::Bmi2BitOps;
+use crate::bitops::{BitOps, PortableBitOps};
 
 pub use crate::dispatch_tiers;
 
@@ -197,15 +197,15 @@ impl CpuToken for Avx2Popcnt {
 }
 
 /// `x86_64` capability witness certifying hardware `avx2`, `popcnt`, and fast
-/// (non-microcoded) `bmi2` checked through [`crate::cpu::has_fast_bmi2`].
+/// (non-microcoded) `bmi2` checked through `crate::cpu::has_fast_bmi2`.
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone, Copy)]
 pub struct Avx2FastBmi2(Bmi2BitOps);
 
 #[cfg(target_arch = "x86_64")]
 impl Avx2FastBmi2 {
-    /// Returns a witness when `avx2`, `popcnt`, and
-    /// [`crate::cpu::has_fast_bmi2`] all report support.
+    /// Returns a witness when `avx2`, `popcnt`, and `crate::cpu::has_fast_bmi2`
+    /// all report support.
     #[inline]
     #[must_use]
     pub fn detect() -> Option<Self> {
@@ -247,24 +247,6 @@ impl CpuToken for Avx2FastBmi2 {
     #[inline(always)]
     fn bitops(self) -> Self::BitOps {
         self.0
-    }
-
-    #[inline(always)]
-    fn pext_u64(self, src: u64, mask: u64) -> u64 {
-        #[expect(unsafe_code, reason = "BMI2 witness pext dispatch")]
-        // SAFETY: [cpu-feature] `Avx2FastBmi2` is only built after `has_fast_bmi2()`.
-        unsafe {
-            pext_u64_bmi2(src, mask)
-        }
-    }
-
-    #[inline(always)]
-    fn pdep_u64(self, src: u64, mask: u64) -> u64 {
-        #[expect(unsafe_code, reason = "BMI2 witness pdep dispatch")]
-        // SAFETY: [cpu-feature] `Avx2FastBmi2` is only built after `has_fast_bmi2()`.
-        unsafe {
-            pdep_u64_bmi2(src, mask)
-        }
     }
 }
 
@@ -320,7 +302,7 @@ macro_rules! dispatch_tiers {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[must_use]
-pub(crate) fn has_avx2() -> bool {
+pub(crate) fn has_avx2_popcnt() -> bool {
     Avx2Popcnt::detect().is_some()
 }
 

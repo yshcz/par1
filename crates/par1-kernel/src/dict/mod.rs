@@ -19,7 +19,6 @@ pub mod filter;
 pub mod fixed;
 pub mod gather;
 pub mod hash;
-mod hints;
 pub mod keys;
 pub mod wide;
 

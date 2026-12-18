@@ -231,7 +231,7 @@ pub fn decode_dict_bytes<D: Offset, O: Offset>(
     }
     let dict = dict.parts();
     #[cfg(target_arch = "x86_64")]
-    if crate::dispatch::has_avx2() {
+    if crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
         // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
         return unsafe { gather_dict_bytes_avx2(indices, dict, n, max_bytes, offsets, values) };

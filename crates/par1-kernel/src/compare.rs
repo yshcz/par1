@@ -531,7 +531,7 @@ mod x86 {
         NormFloat, NormIntU, PrimPred, SMALL_IN_MAX, cast_slice_bits, fill_const_words,
         match_words_scalar, norm_f32, norm_f64, tail_float, tail_u8, tail_u16, tail_u32, tail_u64,
     };
-    use crate::simd_cmp::x86::{sse2_cmpeq_epi64, sse2_cmpgt_epi64, x86_int_block};
+    use crate::simd::x86::{sse2_cmpeq_epi64, sse2_cmpgt_epi64, x86_int_block};
 
     #[inline(always)]
     fn inv_mask(inv: bool) -> u64 {
@@ -743,10 +743,13 @@ mod x86 {
     }
 
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "AVX2 runtime and baseline SSE2 target_feature dispatch"
+    )]
     fn run_x86(len: usize, job: X86Job<'_, '_>) {
-        if len >= 64 && crate::dispatch::has_avx2() {
-            // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
+        if len >= 64 && crate::dispatch::has_avx2_popcnt() {
+            // SAFETY: [cpu-feature] `has_avx2_popcnt()` confirmed AVX2 support.
             unsafe {
                 match job {
                     X86Job::U8(v, n, o) => avx2_u8(v, n, o),
@@ -1031,7 +1034,7 @@ mod neon {
         NormFloat, NormIntU, PrimPred, SMALL_IN_MAX, cast_slice_bits, fill_const_words,
         match_words_scalar, norm_f32, norm_f64, tail_float, tail_u8, tail_u16, tail_u32, tail_u64,
     };
-    use crate::simd_cmp::neon::{load_u8x16, load_u64x2, pack4_u8_to_u64};
+    use crate::simd::neon::{load_u8x16, load_u64x2, pack4_u8_to_u64};
 
     #[inline(always)]
     fn inv_mask(inv: bool) -> u64 {
@@ -1321,7 +1324,7 @@ mod neon {
     }
 
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline NEON target_feature dispatch")]
     fn run_neon(job: NeonJob<'_, '_>) {
         // SAFETY: [cpu-feature] baseline NEON is enabled by cfg.
         unsafe {

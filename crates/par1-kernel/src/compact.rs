@@ -174,7 +174,7 @@ pub(crate) fn compact_u32_word(w: u64, src: &[u32; 64], dst: &mut [u32]) -> usiz
     // SAFETY: [local] `MaybeUninit<u32>` matches `u32` layout and every write stores an initialized `u32`.
     let out = unsafe { &mut *std::ptr::from_mut(dst).cast::<[MaybeUninit<u32>; 64]>() };
     #[cfg(target_arch = "x86_64")]
-    if allow_simd() && crate::dispatch::has_avx2() {
+    if allow_simd() && crate::dispatch::has_avx2_popcnt() {
         // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 + POPCNT support.
         return unsafe { avx2::compact_word(w, src, out) };
     }
@@ -519,7 +519,7 @@ fn compact_inner<T: Copy, O: Copy, const COPY: bool>(
         && size_of::<T>() == size_of::<O>()
         && matches!(size_of::<T>(), 4 | 8)
         && allow_simd()
-        && crate::dispatch::has_avx2()
+        && crate::dispatch::has_avx2_popcnt()
     {
         // SAFETY: [local] `COPY` is only set by `compact_copy` where `T == O: Pod` with size 4 or 8;
         // [cpu-feature] `has_avx2()` confirmed AVX2 + POPCNT support.

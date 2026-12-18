@@ -6,10 +6,10 @@ use super::hash::{
     SHORT_LEN, Seed, hash_bytes, hash_head_tail, hash_long, hash_short, short_words,
     short_words_window, view_inline_words,
 };
-use super::hints::prefetch;
 use crate::buffers::try_extend_with;
 use crate::dispatch::{CpuToken, KernelRunner};
 use crate::plain::bytes::{Pairs, Spans, ViewSlices, Window, check_offsets, check_pairs};
+use crate::prefetch::prefetch;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::Offset;
 use probe::{Bucket, LANES, MAX_BITS, MIN_BITS, TableView, eq_mid_bytes, eq_mid_chunks};

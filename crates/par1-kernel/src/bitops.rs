@@ -2,7 +2,7 @@
 //! once-per-call runtime BMI2 dispatch on `x86_64`.
 
 use par1_ir::bit::{BitChunks, BitWordSink, BitWordWriter, low_bits, read_bits64_at};
-use par1_ir::bitmap::BitBuilder;
+use par1_ir::bitmap::{BitAppendOp, BitBuilder};
 
 mod sealed {
     pub trait Sealed {}
@@ -243,46 +243,77 @@ struct ScatterBits<'a> {
     out: &'a mut BitBuilder,
 }
 
+struct ScatterBitsOp<'a, B> {
+    dense: &'a [u8],
+    dense_offset: usize,
+    mask: BitChunks<'a>,
+    unset_fill: bool,
+    ops: B,
+}
+
+impl<B: BitOps> BitAppendOp for ScatterBitsOp<'_, B> {
+    type Output = ();
+    type Error = par1_ir::IrError;
+
+    #[inline(always)]
+    fn run(self, mut dst: &mut [u8], lead: usize) -> par1_ir::Result<()> {
+        let mut dense_pos = self.dense_offset;
+        let mut carry = 0u64;
+        for (word, width) in self.mask.iter_sized() {
+            let ones = word.count_ones() as usize;
+            let width_mask = low_bits(width as u32);
+            let mut deposited = if ones == width {
+                read_bits64_at(self.dense, dense_pos, width)
+            } else if ones == 0 {
+                if self.unset_fill { width_mask } else { 0 }
+            } else {
+                let src = read_bits64_at(self.dense, dense_pos, ones);
+                self.ops.pdep_u64(src, word)
+            };
+            if self.unset_fill && ones != width && ones != 0 {
+                deposited |= (!word) & width_mask;
+            }
+            let packed = (deposited << lead) | carry;
+            let bytes = packed.to_le_bytes();
+            let take = dst.len();
+            if take >= 8 {
+                let (head, rest) = dst.split_at_mut(8);
+                head.copy_from_slice(&bytes);
+                dst = rest;
+            } else {
+                dst.copy_from_slice(&bytes[..take]);
+                dst = &mut [];
+            }
+            carry = if lead == 0 {
+                0
+            } else {
+                deposited >> (64 - lead)
+            };
+            dense_pos += ones;
+        }
+        if let Some(last) = dst.first_mut() {
+            *last = carry as u8;
+        }
+        Ok(())
+    }
+}
+
 impl BitOpsRunner for ScatterBits<'_> {
     type Output = par1_ir::Result<()>;
 
     #[inline(always)]
     fn run<B: BitOps>(self, ops: B) -> Self::Output {
         let total_len = self.mask.chunk_len() * 64 + self.mask.remainder_len();
-        self.out.try_append_with(total_len, |mut dst, lead| {
-            let mut dense_pos = self.dense_offset;
-            let mut carry = 0u64;
-            for (word, width) in self.mask.iter_sized() {
-                let ones = word.count_ones() as usize;
-                let width_mask = low_bits(width as u32);
-                let mut deposited = if ones == width {
-                    read_bits64_at(self.dense, dense_pos, width)
-                } else if ones == 0 {
-                    if self.unset_fill { width_mask } else { 0 }
-                } else {
-                    let src = read_bits64_at(self.dense, dense_pos, ones);
-                    ops.pdep_u64(src, word)
-                };
-                if self.unset_fill && ones != width && ones != 0 {
-                    deposited |= (!word) & width_mask;
-                }
-                let take = dst.len().min(8);
-                let (bytes, rest) = dst.split_at_mut(take);
-                let packed = (deposited << lead) | carry;
-                bytes.copy_from_slice(&packed.to_le_bytes()[..take]);
-                dst = rest;
-                carry = if lead == 0 {
-                    0
-                } else {
-                    deposited >> (64 - lead)
-                };
-                dense_pos += ones;
-            }
-            if let Some(last) = dst.first_mut() {
-                *last = carry as u8;
-            }
-            Ok(())
-        })
+        self.out.try_append_with_op(
+            total_len,
+            ScatterBitsOp {
+                dense: self.dense,
+                dense_offset: self.dense_offset,
+                mask: self.mask,
+                unset_fill: self.unset_fill,
+                ops,
+            },
+        )
     }
 }
 
@@ -389,7 +420,7 @@ pub fn pack_flags64(flags: &[u8; 64]) -> u64 {
         // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
         let zero = unsafe { _mm_setzero_si128() };
         // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
-        crate::simd_cmp::x86::sse2_movemask_u8_64(flags, |v| unsafe { _mm_cmpgt_epi8(v, zero) })
+        crate::simd::x86::sse2_movemask_u8_64(flags, |v| unsafe { _mm_cmpgt_epi8(v, zero) })
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

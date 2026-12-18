@@ -310,26 +310,9 @@ impl<'a> Extremes<'a> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-#[expect(unsafe_code)]
-fn load_256(bytes: &[u8; 32]) -> std::arch::x86_64::__m256i {
-    // SAFETY: [local] `bytes` provides 32 contiguous readable bytes.
-    unsafe { std::arch::x86_64::_mm256_loadu_si256(bytes.as_ptr().cast()) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-#[expect(unsafe_code)]
-fn load_128(bytes: &[u8; 16]) -> std::arch::x86_64::__m128i {
-    // SAFETY: [local] `bytes` provides 16 contiguous readable bytes.
-    unsafe { std::arch::x86_64::_mm_loadu_si128(bytes.as_ptr().cast()) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
 fn eq_32_avx2(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let x = std::arch::x86_64::_mm256_xor_si256(load_256(a), load_256(b));
+    use crate::simd::x86::load_m256i;
+    let x = std::arch::x86_64::_mm256_xor_si256(load_m256i(a), load_m256i(b));
     std::arch::x86_64::_mm256_testz_si256(x, x) != 0
 }
 
@@ -337,8 +320,9 @@ fn eq_32_avx2(a: &[u8; 32], b: &[u8; 32]) -> bool {
 #[target_feature(enable = "avx2")]
 #[inline]
 fn eq_32x2_avx2(a0: &[u8; 32], b0: &[u8; 32], a1: &[u8; 32], b1: &[u8; 32]) -> bool {
-    let x0 = std::arch::x86_64::_mm256_xor_si256(load_256(a0), load_256(b0));
-    let x1 = std::arch::x86_64::_mm256_xor_si256(load_256(a1), load_256(b1));
+    use crate::simd::x86::load_m256i;
+    let x0 = std::arch::x86_64::_mm256_xor_si256(load_m256i(a0), load_m256i(b0));
+    let x1 = std::arch::x86_64::_mm256_xor_si256(load_m256i(a1), load_m256i(b1));
     let combined = std::arch::x86_64::_mm256_or_si256(x0, x1);
     std::arch::x86_64::_mm256_testz_si256(combined, combined) != 0
 }
@@ -347,7 +331,8 @@ fn eq_32x2_avx2(a0: &[u8; 32], b0: &[u8; 32], a1: &[u8; 32], b1: &[u8; 32]) -> b
 #[target_feature(enable = "avx2")]
 #[inline]
 fn eq_16_avx2(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    let x = std::arch::x86_64::_mm_xor_si128(load_128(a), load_128(b));
+    use crate::simd::x86::load_m128i;
+    let x = std::arch::x86_64::_mm_xor_si128(load_m128i(a), load_m128i(b));
     std::arch::x86_64::_mm_testz_si128(x, x) != 0
 }
 
@@ -355,8 +340,9 @@ fn eq_16_avx2(a: &[u8; 16], b: &[u8; 16]) -> bool {
 #[target_feature(enable = "avx2")]
 #[inline]
 fn eq_16x2_avx2(a0: &[u8; 16], b0: &[u8; 16], a1: &[u8; 16], b1: &[u8; 16]) -> bool {
-    let x0 = std::arch::x86_64::_mm_xor_si128(load_128(a0), load_128(b0));
-    let x1 = std::arch::x86_64::_mm_xor_si128(load_128(a1), load_128(b1));
+    use crate::simd::x86::load_m128i;
+    let x0 = std::arch::x86_64::_mm_xor_si128(load_m128i(a0), load_m128i(b0));
+    let x1 = std::arch::x86_64::_mm_xor_si128(load_m128i(a1), load_m128i(b1));
     let combined = std::arch::x86_64::_mm_or_si128(x0, x1);
     std::arch::x86_64::_mm_testz_si128(combined, combined) != 0
 }
@@ -365,9 +351,10 @@ fn eq_16x2_avx2(a0: &[u8; 16], b0: &[u8; 16], a1: &[u8; 16], b1: &[u8; 16]) -> b
 #[target_feature(enable = "avx2")]
 #[inline]
 fn eq_mask_32_avx2(a: &[u8; 32], b: &[u8; 32]) -> u32 {
+    use crate::simd::x86::load_m256i;
     std::arch::x86_64::_mm256_movemask_epi8(std::arch::x86_64::_mm256_cmpeq_epi8(
-        load_256(a),
-        load_256(b),
+        load_m256i(a),
+        load_m256i(b),
     )) as u32
 }
 
@@ -375,9 +362,10 @@ fn eq_mask_32_avx2(a: &[u8; 32], b: &[u8; 32]) -> u32 {
 #[target_feature(enable = "avx2")]
 #[inline]
 fn eq_mask_16_avx2(a: &[u8; 16], b: &[u8; 16]) -> u32 {
+    use crate::simd::x86::load_m128i;
     std::arch::x86_64::_mm_movemask_epi8(std::arch::x86_64::_mm_cmpeq_epi8(
-        load_128(a),
-        load_128(b),
+        load_m128i(a),
+        load_m128i(b),
     )) as u32
 }
 
@@ -410,53 +398,63 @@ pub(crate) fn same_prefix_tier<C: CpuToken>(a: &[u8], b: &[u8], len: usize, _tok
         return true;
     }
     assert!(len.is_multiple_of(8) && a.len() >= len && b.len() >= len);
+    let (a, b) = (&a[..len], &b[..len]);
     #[cfg(target_arch = "x86_64")]
     if C::HAS_AVX2 {
-        let (pa, pb) = (a.as_ptr(), b.as_ptr());
-        // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2; [local] entry assert guarantees `len`
-        // readable bytes in both `a` and `b`, and `len` is a nonzero multiple of 8.
-        #[expect(unsafe_code)]
-        unsafe {
-            if len >= 32 {
-                let (a0, b0) = (&*pa.cast::<[u8; 32]>(), &*pb.cast::<[u8; 32]>());
-                if len == 32 {
-                    return eq_32_avx2(a0, b0);
-                }
-                let tail = len - 32;
-                let (at, bt) = (
-                    &*pa.add(tail).cast::<[u8; 32]>(),
-                    &*pb.add(tail).cast::<[u8; 32]>(),
-                );
-                if len <= 64 {
-                    return eq_32x2_avx2(a0, b0, at, bt);
-                }
-                let mut at_off = 0;
-                while at_off + 32 < len {
-                    if !eq_32_avx2(
-                        &*pa.add(at_off).cast::<[u8; 32]>(),
-                        &*pb.add(at_off).cast::<[u8; 32]>(),
-                    ) {
-                        return false;
-                    }
-                    at_off += 32;
-                }
-                return eq_32_avx2(at, bt);
+        if len >= 32 {
+            let (a0, b0) = (
+                a.first_chunk::<32>().unwrap(),
+                b.first_chunk::<32>().unwrap(),
+            );
+            if len == 32 {
+                // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+                #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+                return unsafe { eq_32_avx2(a0, b0) };
             }
-            if len == 16 {
-                return eq_16_avx2(&*pa.cast::<[u8; 16]>(), &*pb.cast::<[u8; 16]>());
+            let (at, bt) = (a.last_chunk::<32>().unwrap(), b.last_chunk::<32>().unwrap());
+            if len <= 64 {
+                // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+                #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+                return unsafe { eq_32x2_avx2(a0, b0, at, bt) };
             }
-            if len == 24 {
-                return eq_16x2_avx2(
-                    &*pa.cast::<[u8; 16]>(),
-                    &*pb.cast::<[u8; 16]>(),
-                    &*pa.add(8).cast::<[u8; 16]>(),
-                    &*pb.add(8).cast::<[u8; 16]>(),
-                );
+            let (ac, rem) = a.as_chunks::<32>();
+            let (bc, _) = b.as_chunks::<32>();
+            for (x, y) in ac.iter().zip(bc) {
+                // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+                #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+                if !unsafe { eq_32_avx2(x, y) } {
+                    return false;
+                }
             }
-            return pa.cast::<u64>().read_unaligned() == pb.cast::<u64>().read_unaligned();
+            // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+            #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+            return rem.is_empty() || unsafe { eq_32_avx2(at, bt) };
         }
+        if len == 16 {
+            // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+            #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+            return unsafe {
+                eq_16_avx2(
+                    a.first_chunk::<16>().unwrap(),
+                    b.first_chunk::<16>().unwrap(),
+                )
+            };
+        }
+        if len == 24 {
+            // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+            #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+            return unsafe {
+                eq_16x2_avx2(
+                    a.first_chunk::<16>().unwrap(),
+                    b.first_chunk::<16>().unwrap(),
+                    a.last_chunk::<16>().unwrap(),
+                    b.last_chunk::<16>().unwrap(),
+                )
+            };
+        }
+        return u64::from_ne_bytes(*a.first_chunk::<8>().unwrap())
+            == u64::from_ne_bytes(*b.first_chunk::<8>().unwrap());
     }
-    let (a, b) = (&a[..len], &b[..len]);
     if len >= 16 {
         return same_prefix_16(a, b);
     }
@@ -506,57 +504,61 @@ pub(crate) fn greater_from_tier<C: CpuToken, const OR_EQUAL: bool>(
     let (ca, cb) = (&ta[..common], &tb[..common]);
     #[cfg(target_arch = "x86_64")]
     if C::HAS_AVX2 {
-        // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support for the tiny vector helpers below.
-        #[expect(unsafe_code)]
-        unsafe {
-            if common >= 32 {
-                let (ac, _) = ca.as_chunks::<32>();
-                let (bc, _) = cb.as_chunks::<32>();
-                for i in 0..ac.len().min(bc.len()) {
-                    let mask = eq_mask_32_avx2(&ac[i], &bc[i]);
-                    if mask != u32::MAX {
-                        let diff = (!mask).trailing_zeros() as usize & 31;
-                        return ac[i][diff] > bc[i][diff];
-                    }
+        if common >= 32 {
+            let (ac, rem) = ca.as_chunks::<32>();
+            let (bc, _) = cb.as_chunks::<32>();
+            for (x, y) in ac.iter().zip(bc) {
+                // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+                #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+                let mask = unsafe { eq_mask_32_avx2(x, y) };
+                if mask != u32::MAX {
+                    let diff = (!mask).trailing_zeros() as usize & 31;
+                    return x[diff] > y[diff];
                 }
-                if !common.is_multiple_of(32) {
-                    let (at, bt) = (
-                        ca.last_chunk::<32>().unwrap(),
-                        cb.last_chunk::<32>().unwrap(),
-                    );
-                    let mask = eq_mask_32_avx2(at, bt);
-                    if mask != u32::MAX {
-                        let diff = (!mask).trailing_zeros() as usize & 31;
-                        return at[diff] > bt[diff];
-                    }
-                }
-                return if OR_EQUAL { la >= lb } else { la > lb };
             }
-            if common >= 16 {
-                let (a0, b0) = (
-                    ca.first_chunk::<16>().unwrap(),
-                    cb.first_chunk::<16>().unwrap(),
+            if !rem.is_empty() {
+                let (at, bt) = (
+                    ca.last_chunk::<32>().unwrap(),
+                    cb.last_chunk::<32>().unwrap(),
                 );
-                let mask = eq_mask_16_avx2(a0, b0);
+                // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+                #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+                let mask = unsafe { eq_mask_32_avx2(at, bt) };
+                if mask != u32::MAX {
+                    let diff = (!mask).trailing_zeros() as usize & 31;
+                    return at[diff] > bt[diff];
+                }
+            }
+            return if OR_EQUAL { la >= lb } else { la > lb };
+        }
+        if common >= 16 {
+            let (a0, b0) = (
+                ca.first_chunk::<16>().unwrap(),
+                cb.first_chunk::<16>().unwrap(),
+            );
+            // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+            #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+            let mask = unsafe { eq_mask_16_avx2(a0, b0) };
+            if mask != 0xffff {
+                let diff = (!mask).trailing_zeros() as usize & 15;
+                return a0[diff] > b0[diff];
+            }
+            if common > 16 {
+                let (at, bt) = (
+                    ca.last_chunk::<16>().unwrap(),
+                    cb.last_chunk::<16>().unwrap(),
+                );
+                // SAFETY: [cpu-feature] `C::HAS_AVX2` certifies AVX2 support.
+                #[expect(unsafe_code, reason = "AVX2 witness target_feature dispatch")]
+                let mask = unsafe { eq_mask_16_avx2(at, bt) };
                 if mask != 0xffff {
                     let diff = (!mask).trailing_zeros() as usize & 15;
-                    return a0[diff] > b0[diff];
+                    return at[diff] > bt[diff];
                 }
-                if common > 16 {
-                    let (at, bt) = (
-                        ca.last_chunk::<16>().unwrap(),
-                        cb.last_chunk::<16>().unwrap(),
-                    );
-                    let mask = eq_mask_16_avx2(at, bt);
-                    if mask != 0xffff {
-                        let diff = (!mask).trailing_zeros() as usize & 15;
-                        return at[diff] > bt[diff];
-                    }
-                }
-                return if OR_EQUAL { la >= lb } else { la > lb };
             }
-            return greater_short::<OR_EQUAL>(ca, cb, la, lb);
+            return if OR_EQUAL { la >= lb } else { la > lb };
         }
+        return greater_short::<OR_EQUAL>(ca, cb, la, lb);
     }
     if common >= 16 {
         let (ac, _) = ca.as_chunks::<16>();

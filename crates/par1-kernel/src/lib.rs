@@ -3,7 +3,7 @@
 //!
 //! Pure Rust and SIMD kernels with no compression codec or C dependencies:
 //!
-//! - [`validity`]: validity bitmap run iteration and compaction re-exports.
+//! - [`validity`]: validity bitmap run iteration and compatibility re-exports.
 //! - [`compare`]: SIMD compare-to-bitmask and small-`IN` matching kernels.
 //! - [`compact`]: branchless and SIMD compress-store compaction kernels.
 //! - [`dispatch`]: zero-sized CPU capability witness tokens and
@@ -28,7 +28,6 @@
 //!   [`delta::DeltaByteArrayDecoder`]).
 //! - [`byte_stream_split`]: `BYTE_STREAM_SPLIT` encoder and decoder
 //!   ([`byte_stream_split::ByteStreamSplitDecoder`]).
-//! - [`cpu`]: run-time facts about the CPU that pick code paths.
 //! - [`levels`]: definition and repetition level encoding and row planning,
 //!   level decoding to levels, validity and counts
 //!   ([`levels::LevelDecoder`]), and the kernels that assemble nested
@@ -65,14 +64,15 @@ mod buffers;
 pub mod byte_stream_split;
 pub mod compact;
 pub mod compare;
-pub mod cpu;
+pub(crate) mod cpu;
 pub mod delta;
 pub mod dict;
 pub mod dispatch;
 pub mod levels;
 pub mod plain;
+mod prefetch;
 pub mod rle;
-mod simd_cmp;
+mod simd;
 pub mod spread;
 pub mod stats;
 #[cfg(test)]

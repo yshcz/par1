@@ -1,6 +1,9 @@
-//! x86-64 backends for boolean UTF-8 validation.
+//! x86-64 backends for UTF-8 validation, anchor-pair scanning, and substring
+//! search.
 
 use core::arch::x86_64::*;
+
+use crate::simd::x86::{load_m128i, load_m256i};
 
 use super::lookup::{CURR_HIGH, PREV_HIGH, PREV_LOW, TWO_CONTS};
 
@@ -13,9 +16,9 @@ pub(super) fn validate(data: &[u8]) -> bool {
 }
 
 #[inline(never)]
-#[expect(unsafe_code)]
+#[expect(unsafe_code, reason = "AVX2 and SSE4.2 runtime feature dispatch")]
 pub(super) fn validate_large(data: &[u8]) -> bool {
-    if crate::dispatch::has_avx2() {
+    if crate::dispatch::has_avx2_popcnt() {
         // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
         return unsafe { validate_avx2(data) };
     }
@@ -29,9 +32,9 @@ pub(super) fn validate_large(data: &[u8]) -> bool {
 // The caller already checked this block for ASCII. Skip that test in the
 // selected SIMD backend but check that the final scalar is complete.
 #[inline(never)]
-#[expect(unsafe_code)]
+#[expect(unsafe_code, reason = "AVX2 and SSE4.2 runtime feature dispatch")]
 pub(super) fn validate_64_non_ascii(data: &[u8; 64]) -> bool {
-    if crate::dispatch::has_avx2() {
+    if crate::dispatch::has_avx2_popcnt() {
         // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
         return unsafe { validate_64_avx2(data) };
     }
@@ -40,6 +43,83 @@ pub(super) fn validate_64_non_ascii(data: &[u8; 64]) -> bool {
         return unsafe { validate_64_sse42(data) };
     }
     std::str::from_utf8(data).is_ok()
+}
+
+/// Validates masked UTF-8 via AVX2 when supported, returning `None` otherwise.
+#[inline]
+#[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+pub(super) fn try_validate_masked_u32(data: &[u8], masked: &[usize]) -> Option<bool> {
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
+        return Some(unsafe { validate_masked_u32_avx2(data, masked) });
+    }
+    None
+}
+
+/// Dispatches anchor-pair scanning to AVX2 (for `limit >= 64`) or baseline SSE2.
+#[inline]
+#[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+pub(super) fn find_pair(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &mut Vec<usize>) {
+    let limit = data.len() - delta;
+    if limit >= 64 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
+        unsafe { find_pair_avx2(data, c0, c1, delta, hits) };
+        return;
+    }
+    find_pair_sse2(data, c0, c1, delta, hits);
+}
+
+/// Runs fused masked UTF-8 validation and anchor-pair scanning via AVX2 when
+/// supported, returning `None` otherwise.
+#[inline]
+#[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+pub(super) fn try_validate_masked_u32_and_find_pair(
+    data: &[u8],
+    masked: &[usize],
+    c0: u8,
+    c1: u8,
+    delta: usize,
+    hits: &mut Vec<usize>,
+) -> Option<bool> {
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: [cpu-feature] the feature check confirms AVX2 support.
+        return Some(unsafe {
+            validate_masked_u32_and_find_pair_avx2(data, masked, c0, c1, delta, hits)
+        });
+    }
+    None
+}
+
+/// Cached AVX2 availability witness for [`super::SubsliceMatcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SubsliceDispatch {
+    use_avx2: bool,
+}
+
+impl SubsliceDispatch {
+    #[inline]
+    pub(super) fn detect() -> Self {
+        Self {
+            use_avx2: std::arch::is_x86_feature_detected!("avx2"),
+        }
+    }
+
+    #[inline]
+    #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
+    pub(super) fn find(
+        self,
+        haystack: &[u8],
+        needle: &[u8],
+        offset: usize,
+        delta: usize,
+        count: usize,
+    ) -> Option<usize> {
+        if count >= 32 && self.use_avx2 {
+            // SAFETY: [cpu-feature] `self.use_avx2` confirmed AVX2 support at construction.
+            return unsafe { find_subslice_pair_avx2(haystack, needle, offset, delta) };
+        }
+        find_subslice_pair_sse2(haystack, needle, offset, delta)
+    }
 }
 
 // Share chunk traversal and tail handling across the two register widths.
@@ -156,26 +236,11 @@ const fn duplicate_lanes(table: [u8; 16]) -> [u8; 32] {
     bytes
 }
 
-#[expect(unsafe_code)]
-const fn vector128(bytes: [u8; 16]) -> __m128i {
-    // SAFETY: [local] the types have the same size and accept all bit patterns.
-    unsafe { core::mem::transmute(bytes) }
-}
-
-#[expect(unsafe_code)]
-const fn vector256(bytes: [u8; 32]) -> __m256i {
-    // SAFETY: [local] the types have the same size and accept all bit patterns.
-    unsafe { core::mem::transmute(bytes) }
-}
-
-const PENDING_256: __m256i = vector256(pending_thresholds::<32>());
-const PENDING_128: __m128i = vector128(pending_thresholds::<16>());
-const PREVIOUS_HIGH_256: __m256i = vector256(duplicate_lanes(PREV_HIGH));
-const PREVIOUS_LOW_256: __m256i = vector256(duplicate_lanes(PREV_LOW));
-const CURRENT_HIGH_256: __m256i = vector256(duplicate_lanes(CURR_HIGH));
-const PREVIOUS_HIGH_128: __m128i = vector128(PREV_HIGH);
-const PREVIOUS_LOW_128: __m128i = vector128(PREV_LOW);
-const CURRENT_HIGH_128: __m128i = vector128(CURR_HIGH);
+const PENDING_256_BYTES: [u8; 32] = pending_thresholds::<32>();
+const PENDING_128_BYTES: [u8; 16] = pending_thresholds::<16>();
+const PREVIOUS_HIGH_256_BYTES: [u8; 32] = duplicate_lanes(PREV_HIGH);
+const PREVIOUS_LOW_256_BYTES: [u8; 32] = duplicate_lanes(PREV_LOW);
+const CURRENT_HIGH_256_BYTES: [u8; 32] = duplicate_lanes(CURR_HIGH);
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
@@ -259,19 +324,10 @@ fn mask_u32_avx2(
     base: usize,
 ) -> [__m256i; 2] {
     let end = base + 64;
-    #[inline(always)]
-    #[expect(unsafe_code)]
+    #[inline]
+    #[target_feature(enable = "avx2")]
     fn keep(at: usize) -> [__m256i; 2] {
-        debug_assert!(at + 64 <= super::U32_KEEP_MASK.len());
-        // SAFETY: [caller] `at` is clamped to `0..=68` and `U32_KEEP_MASK` has 132 bytes,
-        // so both unaligned 32-byte loads stay in bounds.
-        unsafe {
-            let p = super::U32_KEEP_MASK.as_ptr().add(at);
-            [
-                _mm256_loadu_si256(p.cast()),
-                _mm256_loadu_si256(p.add(32).cast()),
-            ]
-        }
+        load_avx2(super::U32_KEEP_MASK[at..].first_chunk::<64>().unwrap())
     }
     // From `end.saturating_sub(offset)`: 0 for a span at or beyond `end`
     // (reading `U32_KEEP_MASK[0..64]`, all `0xff`), 1 to 64 for one starting in
@@ -279,28 +335,15 @@ fn mask_u32_avx2(
     // (`U32_KEEP_MASK[68..132]`, all `0xff`) for an earlier span. Past the last
     // offset, `usize::MAX` yields 0 and keeps the block whole without wraparound.
     let at = |offset: usize| end.saturating_sub(offset).min(68);
-    let len = masked.len();
     let i = *next;
-    let mut last = if i < len {
-        // SAFETY: [local] `i < masked.len()`.
-        #[expect(unsafe_code)]
-        unsafe {
-            *masked.get_unchecked(i)
-        }
-    } else {
-        usize::MAX
-    };
+    let mut last = masked.get(i).copied().unwrap_or(usize::MAX);
     let [lo, hi] = keep(at(last));
     a = _mm256_and_si256(a, lo);
     b = _mm256_and_si256(b, hi);
     let mut j = i + usize::from(last < end);
-    while j < len {
-        // SAFETY: [local] `j < masked.len()`.
-        #[expect(unsafe_code)]
-        let offset = unsafe { *masked.get_unchecked(j) };
-        if offset >= end {
-            break;
-        }
+    while let Some(&offset) = masked.get(j)
+        && offset < end
+    {
         let [lo, hi] = keep(at(offset));
         a = _mm256_and_si256(a, lo);
         b = _mm256_and_si256(b, hi);
@@ -342,14 +385,12 @@ fn push_pair_hits_avx2(base: usize, m0: u32, m1: u32, hits: &mut Vec<usize>) {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-#[expect(unsafe_code)]
 fn scan_pair_block_avx2<const DELTA_ZERO: bool>(
     raw: [__m256i; 2],
-    data: &[u8],
+    shifted: &[u8; 64],
     base: usize,
     vc0: __m256i,
     vc1: __m256i,
-    delta: usize,
     hits: &mut Vec<usize>,
 ) {
     let [eq_a, eq_b] = if DELTA_ZERO {
@@ -358,14 +399,7 @@ fn scan_pair_block_avx2<const DELTA_ZERO: bool>(
             _mm256_cmpeq_epi8(raw[1], vc0),
         ]
     } else {
-        // SAFETY: [caller] caller ensures `base + delta + 64 <= data.len()`.
-        let [s_a, s_b] = unsafe {
-            let p = data.as_ptr().add(base + delta);
-            [
-                _mm256_loadu_si256(p.cast()),
-                _mm256_loadu_si256(p.add(32).cast()),
-            ]
-        };
+        let [s_a, s_b] = load_avx2(shifted);
         [
             _mm256_and_si256(_mm256_cmpeq_epi8(raw[0], vc0), _mm256_cmpeq_epi8(s_a, vc1)),
             _mm256_and_si256(_mm256_cmpeq_epi8(raw[1], vc0), _mm256_cmpeq_epi8(s_b, vc1)),
@@ -379,44 +413,45 @@ fn scan_pair_block_avx2<const DELTA_ZERO: bool>(
     }
 }
 
-/// SSE2 baseline (16 bytes/iter) anchor-pair scan for x86-64.
-#[expect(unsafe_code)]
-pub(super) fn find_pair_sse2(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &mut Vec<usize>) {
-    if delta >= data.len() || (delta == 0 && c0 != c1) {
-        return;
-    }
+#[inline]
+#[target_feature(enable = "sse2")]
+fn find_pair_sse2_inner(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &mut Vec<usize>) {
     let limit = data.len() - delta;
-    // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
-    let (vc0, vc1) = unsafe { (_mm_set1_epi8(c0 as i8), _mm_set1_epi8(c1 as i8)) };
-    let mut base = 0usize;
-    while base + 16 <= limit {
-        // SAFETY: [local] SSE2 is baseline on x86_64 and `base + delta + 16 <= data.len()`.
-        let mut mask = unsafe {
-            let p0 = data.as_ptr().add(base);
-            let a = _mm_loadu_si128(p0.cast());
-            let m0 = _mm_cmpeq_epi8(a, vc0);
-            let eq = if delta == 0 {
-                m0
-            } else {
-                let b = _mm_loadu_si128(p0.add(delta).cast());
-                _mm_and_si128(m0, _mm_cmpeq_epi8(b, vc1))
-            };
-            _mm_movemask_epi8(eq) as u32
+    let vc0 = _mm_set1_epi8(c0 as i8);
+    let vc1 = _mm_set1_epi8(c1 as i8);
+    let (raw_blocks, _) = data[..limit].as_chunks::<16>();
+    let (shifted_blocks, _) = data[delta..].as_chunks::<16>();
+    for (i, (raw, shifted)) in raw_blocks.iter().zip(shifted_blocks).enumerate() {
+        let m0 = _mm_cmpeq_epi8(load_m128i(raw), vc0);
+        let eq = if delta == 0 {
+            m0
+        } else {
+            _mm_and_si128(m0, _mm_cmpeq_epi8(load_m128i(shifted), vc1))
         };
+        let mut mask = _mm_movemask_epi8(eq) as u32;
+        let base = i * 16;
         while mask != 0 {
             let tz = mask.trailing_zeros() as usize;
             hits.push(base + tz);
             mask &= mask - 1;
         }
-        base += 16;
     }
-    super::find_pair_scalar(data, base, c0, c1, delta, hits);
+    super::find_pair_scalar(data, raw_blocks.len() * 16, c0, c1, delta, hits);
+}
+
+/// SSE2 baseline (16 bytes/iter) anchor-pair scan for x86-64.
+#[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
+pub(super) fn find_pair_sse2(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &mut Vec<usize>) {
+    if delta >= data.len() || (delta == 0 && c0 != c1) {
+        return;
+    }
+    // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
+    unsafe { find_pair_sse2_inner(data, c0, c1, delta, hits) };
 }
 
 /// AVX2 (64 bytes/iter) anchor-pair scan.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-#[expect(unsafe_code)]
 pub(super) fn find_pair_avx2(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &mut Vec<usize>) {
     if delta >= data.len() || (delta == 0 && c0 != c1) {
         return;
@@ -424,24 +459,18 @@ pub(super) fn find_pair_avx2(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &m
     let limit = data.len() - delta;
     let vc0 = _mm256_set1_epi8(c0 as i8);
     let vc1 = _mm256_set1_epi8(c1 as i8);
-    let mut base = 0usize;
-    while base + 64 <= limit {
-        // SAFETY: [local] `base + 64 <= limit <= data.len()`.
-        let raw = unsafe {
-            let p = data.as_ptr().add(base);
-            [
-                _mm256_loadu_si256(p.cast()),
-                _mm256_loadu_si256(p.add(32).cast()),
-            ]
-        };
-        if delta == 0 {
-            scan_pair_block_avx2::<true>(raw, data, base, vc0, vc1, delta, hits);
-        } else {
-            scan_pair_block_avx2::<false>(raw, data, base, vc0, vc1, delta, hits);
+    let (raw_blocks, _) = data[..limit].as_chunks::<64>();
+    let (shifted_blocks, _) = data[delta..].as_chunks::<64>();
+    if delta == 0 {
+        for (i, block) in raw_blocks.iter().enumerate() {
+            scan_pair_block_avx2::<true>(load_avx2(block), block, i * 64, vc0, vc1, hits);
         }
-        base += 64;
+    } else {
+        for (i, (block, shifted)) in raw_blocks.iter().zip(shifted_blocks).enumerate() {
+            scan_pair_block_avx2::<false>(load_avx2(block), shifted, i * 64, vc0, vc1, hits);
+        }
     }
-    super::find_pair_scalar(data, base, c0, c1, delta, hits);
+    super::find_pair_scalar(data, raw_blocks.len() * 64, c0, c1, delta, hits);
 }
 
 #[inline]
@@ -452,13 +481,12 @@ pub(super) fn find_pair_avx2(data: &[u8], c0: u8, c1: u8, delta: usize, hits: &m
 )]
 fn validate_chunk_512_avx2<const MASKED: bool, const FIND_PAIR: bool, const DELTA_ZERO: bool>(
     chunk: &[[u8; 64]; 8],
-    data: &[u8],
+    shifted_chunk: &[[u8; 64]; 8],
     base: usize,
     masked: &[usize],
     next: &mut usize,
     vc0: __m256i,
     vc1: __m256i,
-    delta: usize,
     hits: &mut Vec<usize>,
     prev: &mut __m256i,
     errors: &mut __m256i,
@@ -472,7 +500,14 @@ fn validate_chunk_512_avx2<const MASKED: bool, const FIND_PAIR: bool, const DELT
             let block_base = base + i * 64;
             let raw = load_avx2(&chunk[i]);
             if FIND_PAIR {
-                scan_pair_block_avx2::<DELTA_ZERO>(raw, data, block_base, vc0, vc1, delta, hits);
+                scan_pair_block_avx2::<DELTA_ZERO>(
+                    raw,
+                    &shifted_chunk[i],
+                    block_base,
+                    vc0,
+                    vc1,
+                    hits,
+                );
             }
             let [a, b] = if MASKED {
                 mask_u32_avx2(raw, masked, next, block_base)
@@ -492,7 +527,14 @@ fn validate_chunk_512_avx2<const MASKED: bool, const FIND_PAIR: bool, const DELT
             let block_base = base + i * 64;
             let raw = load_avx2(&chunk[i]);
             if FIND_PAIR {
-                scan_pair_block_avx2::<DELTA_ZERO>(raw, data, block_base, vc0, vc1, delta, hits);
+                scan_pair_block_avx2::<DELTA_ZERO>(
+                    raw,
+                    &shifted_chunk[i],
+                    block_base,
+                    vc0,
+                    vc1,
+                    hits,
+                );
             }
             let [a, b] = if MASKED {
                 mask_u32_avx2(raw, masked, next, block_base)
@@ -513,7 +555,7 @@ fn validate_chunk_512_avx2<const MASKED: bool, const FIND_PAIR: bool, const DELT
         let block_base = base + i * 64;
         let raw = load_avx2(&chunk[i]);
         if FIND_PAIR {
-            scan_pair_block_avx2::<DELTA_ZERO>(raw, data, block_base, vc0, vc1, delta, hits);
+            scan_pair_block_avx2::<DELTA_ZERO>(raw, &shifted_chunk[i], block_base, vc0, vc1, hits);
         }
         let [a, b] = if MASKED {
             mask_u32_avx2(raw, masked, next, block_base)
@@ -547,41 +589,59 @@ fn validate_blocks_range_avx2<
     const DELTA_ZERO: bool,
 >(
     blocks: &[[u8; 64]],
-    data: &[u8],
+    shifted: &[[u8; 64]],
     base: &mut usize,
     masked: &[usize],
     next: &mut usize,
     vc0: __m256i,
     vc1: __m256i,
-    delta: usize,
     hits: &mut Vec<usize>,
     prev: &mut __m256i,
     errors: &mut __m256i,
     utf8_mode: &mut bool,
 ) {
     let (chunks, rem) = blocks.as_chunks::<8>();
-    for chunk in chunks {
+    let (shifted_chunks, shifted_rem) = shifted.as_chunks::<8>();
+    for (chunk, shifted_chunk) in chunks.iter().zip(shifted_chunks) {
         let chunk_base = *base;
         // `masked` is sorted and `*next` trails no span ending at or before
         // `chunk_base`, so a chunk strictly before `masked[*next]` needs no mask loads.
         if HAS_MASKS && masked.get(*next).is_some_and(|&off| off < chunk_base + 512) {
             validate_chunk_512_avx2::<true, FIND_PAIR, DELTA_ZERO>(
-                chunk, data, chunk_base, masked, next, vc0, vc1, delta, hits, prev, errors,
+                chunk,
+                shifted_chunk,
+                chunk_base,
+                masked,
+                next,
+                vc0,
+                vc1,
+                hits,
+                prev,
+                errors,
                 utf8_mode,
             );
         } else {
             validate_chunk_512_avx2::<false, FIND_PAIR, DELTA_ZERO>(
-                chunk, data, chunk_base, masked, next, vc0, vc1, delta, hits, prev, errors,
+                chunk,
+                shifted_chunk,
+                chunk_base,
+                masked,
+                next,
+                vc0,
+                vc1,
+                hits,
+                prev,
+                errors,
                 utf8_mode,
             );
         }
         *base = chunk_base + 512;
     }
-    for block in rem {
+    for (block, shifted_block) in rem.iter().zip(shifted_rem) {
         let block_base = *base;
         let raw = load_avx2(block);
         if FIND_PAIR {
-            scan_pair_block_avx2::<DELTA_ZERO>(raw, data, block_base, vc0, vc1, delta, hits);
+            scan_pair_block_avx2::<DELTA_ZERO>(raw, shifted_block, block_base, vc0, vc1, hits);
         }
         let [a, b] = if HAS_MASKS {
             mask_u32_avx2(raw, masked, next, block_base)
@@ -629,15 +689,19 @@ fn validate_masked_u32_avx2_inner<
     let mut base = 0usize;
     let mut utf8_mode = false;
     if FIND_PAIR && !pair_slice.is_empty() {
+        let shifted_pair = if DELTA_ZERO {
+            pair_slice
+        } else {
+            &data[delta..].as_chunks::<64>().0[..pair_blocks]
+        };
         validate_blocks_range_avx2::<HAS_MASKS, true, DELTA_ZERO>(
             pair_slice,
-            data,
+            shifted_pair,
             &mut base,
             masked,
             &mut next,
             vc0,
             vc1,
-            delta,
             hits,
             &mut prev,
             &mut errors,
@@ -648,13 +712,12 @@ fn validate_masked_u32_avx2_inner<
     if !rest_slice.is_empty() {
         validate_blocks_range_avx2::<HAS_MASKS, false, false>(
             rest_slice,
-            data,
+            rest_slice,
             &mut base,
             masked,
             &mut next,
             vc0,
             vc1,
-            delta,
             hits,
             &mut prev,
             &mut errors,
@@ -685,9 +748,30 @@ fn validate_masked_u32_avx2_inner<
     true
 }
 
-/// SSE2 baseline (16 bytes/iter) zero-allocation substring pair search.
-#[expect(unsafe_code)]
-pub(super) fn find_subslice_pair_sse2(
+#[inline]
+#[target_feature(enable = "sse2")]
+fn check_subslice_16_sse2(
+    haystack: &[u8],
+    needle: &[u8],
+    base: usize,
+    b0: &[u8; 16],
+    b1: &[u8; 16],
+    vc0: __m128i,
+    vc1: __m128i,
+) -> Option<usize> {
+    let m0 = _mm_cmpeq_epi8(load_m128i(b0), vc0);
+    let eq = if needle.len() == 1 {
+        m0
+    } else {
+        _mm_and_si128(m0, _mm_cmpeq_epi8(load_m128i(b1), vc1))
+    };
+    let mask = _mm_movemask_epi8(eq) as u32;
+    super::verify_subslice_mask(haystack, needle, base, mask)
+}
+
+#[inline]
+#[target_feature(enable = "sse2")]
+fn find_subslice_pair_sse2_inner(
     haystack: &[u8],
     needle: &[u8],
     offset: usize,
@@ -701,64 +785,55 @@ pub(super) fn find_subslice_pair_sse2(
     assert!(count >= 16);
     let c0 = needle[offset];
     let c1 = needle[offset + delta];
-    // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
-    let (vc0, vc1) = unsafe { (_mm_set1_epi8(c0 as i8), _mm_set1_epi8(c1 as i8)) };
-    let check_16 = |base: usize| -> Option<usize> {
-        // SAFETY: [local] SSE2 is baseline on x86_64 and
-        // `base + offset + delta + 16 <= count + (nlen - 1) == haystack.len()`.
-        let mask = unsafe {
-            let p0 = haystack.as_ptr().add(base + offset);
-            let m0 = _mm_cmpeq_epi8(_mm_loadu_si128(p0.cast()), vc0);
-            let eq = if nlen == 1 {
-                m0
-            } else {
-                let m1 = _mm_cmpeq_epi8(_mm_loadu_si128(p0.add(delta).cast()), vc1);
-                _mm_and_si128(m0, m1)
-            };
-            _mm_movemask_epi8(eq) as u32
-        };
-        super::verify_subslice_mask(haystack, needle, base, mask)
-    };
-
-    let mut base = 0usize;
-    while base + 16 <= count {
-        if let Some(found) = check_16(base) {
+    let vc0 = _mm_set1_epi8(c0 as i8);
+    let vc1 = _mm_set1_epi8(c1 as i8);
+    let s0 = &haystack[offset..offset + count];
+    let s1 = &haystack[offset + delta..offset + delta + count];
+    let (c0_blocks, _) = s0.as_chunks::<16>();
+    let (c1_blocks, _) = s1.as_chunks::<16>();
+    for (i, (b0, b1)) in c0_blocks.iter().zip(c1_blocks).enumerate() {
+        if let Some(found) = check_subslice_16_sse2(haystack, needle, i * 16, b0, b1, vc0, vc1) {
             return Some(found);
         }
-        base += 16;
     }
-    if base < count {
-        return check_16(count - 16);
+    if !count.is_multiple_of(16) {
+        let b0 = s0.last_chunk::<16>().unwrap();
+        let b1 = s1.last_chunk::<16>().unwrap();
+        return check_subslice_16_sse2(haystack, needle, count - 16, b0, b1, vc0, vc1);
     }
     None
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-#[expect(unsafe_code)]
-fn check_subslice_32_avx2(
+/// SSE2 baseline (16 bytes/iter) zero-allocation substring pair search.
+#[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
+pub(super) fn find_subslice_pair_sse2(
     haystack: &[u8],
     needle: &[u8],
     offset: usize,
     delta: usize,
+) -> Option<usize> {
+    // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
+    unsafe { find_subslice_pair_sse2_inner(haystack, needle, offset, delta) }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn check_subslice_32_avx2(
+    haystack: &[u8],
+    needle: &[u8],
     base: usize,
+    b0: &[u8; 32],
+    b1: &[u8; 32],
     vc0: __m256i,
     vc1: __m256i,
 ) -> Option<usize> {
-    let nlen = needle.len();
-    // SAFETY: [caller] AVX2 is active and
-    // `base + offset + delta + 32 <= count + (nlen - 1) == haystack.len()`.
-    let mask = unsafe {
-        let p0 = haystack.as_ptr().add(base + offset);
-        let m0 = _mm256_cmpeq_epi8(_mm256_loadu_si256(p0.cast()), vc0);
-        let eq = if nlen == 1 {
-            m0
-        } else {
-            let m1 = _mm256_cmpeq_epi8(_mm256_loadu_si256(p0.add(delta).cast()), vc1);
-            _mm256_and_si256(m0, m1)
-        };
-        _mm256_movemask_epi8(eq) as u32
+    let m0 = _mm256_cmpeq_epi8(load_m256i(b0), vc0);
+    let eq = if needle.len() == 1 {
+        m0
+    } else {
+        _mm256_and_si256(m0, _mm256_cmpeq_epi8(load_m256i(b1), vc1))
     };
+    let mask = _mm256_movemask_epi8(eq) as u32;
     super::verify_subslice_mask(haystack, needle, base, mask)
 }
 
@@ -781,17 +856,19 @@ pub(super) fn find_subslice_pair_avx2(
     let c1 = needle[offset + delta];
     let vc0 = _mm256_set1_epi8(c0 as i8);
     let vc1 = _mm256_set1_epi8(c1 as i8);
-
-    let mut base = 0usize;
-    while base + 32 <= count {
-        if let Some(found) = check_subslice_32_avx2(haystack, needle, offset, delta, base, vc0, vc1)
-        {
+    let s0 = &haystack[offset..offset + count];
+    let s1 = &haystack[offset + delta..offset + delta + count];
+    let (c0_blocks, _) = s0.as_chunks::<32>();
+    let (c1_blocks, _) = s1.as_chunks::<32>();
+    for (i, (b0, b1)) in c0_blocks.iter().zip(c1_blocks).enumerate() {
+        if let Some(found) = check_subslice_32_avx2(haystack, needle, i * 32, b0, b1, vc0, vc1) {
             return Some(found);
         }
-        base += 32;
     }
-    if base < count {
-        return check_subslice_32_avx2(haystack, needle, offset, delta, count - 32, vc0, vc1);
+    if !count.is_multiple_of(32) {
+        let b0 = s0.last_chunk::<32>().unwrap();
+        let b1 = s1.last_chunk::<32>().unwrap();
+        return check_subslice_32_avx2(haystack, needle, count - 32, b0, b1, vc0, vc1);
     }
     None
 }
@@ -829,18 +906,12 @@ pub(super) fn validate_masked_u32_and_find_pair_avx2(
 
 #[inline]
 #[target_feature(enable = "avx2")]
-#[expect(unsafe_code)]
 fn ascii_128_avx2(block: &[u8; 128]) -> bool {
-    let p = block.as_ptr();
-    // SAFETY: [local] all four unaligned loads fit in the initialized block.
-    let [a, b, c, d] = unsafe {
-        [
-            _mm256_loadu_si256(p.cast()),
-            _mm256_loadu_si256(p.add(32).cast()),
-            _mm256_loadu_si256(p.add(64).cast()),
-            _mm256_loadu_si256(p.add(96).cast()),
-        ]
-    };
+    let (chunks, _) = block.as_chunks::<32>();
+    let a = load_m256i(&chunks[0]);
+    let b = load_m256i(&chunks[1]);
+    let c = load_m256i(&chunks[2]);
+    let d = load_m256i(&chunks[3]);
     let bits = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
     _mm256_movemask_epi8(bits) == 0
 }
@@ -860,16 +931,9 @@ fn check_exact_avx2([a, b]: [__m256i; 2]) -> bool {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-#[expect(unsafe_code)]
 fn load_avx2(block: &[u8; 64]) -> [__m256i; 2] {
-    let p = block.as_ptr();
-    // SAFETY: [local] both 32-byte loads fit in the block and accept unaligned pointers.
-    unsafe {
-        [
-            _mm256_loadu_si256(p.cast()),
-            _mm256_loadu_si256(p.add(32).cast()),
-        ]
-    }
+    let (chunks, _) = block.as_chunks::<32>();
+    [load_m256i(&chunks[0]), load_m256i(&chunks[1])]
 }
 
 #[inline]
@@ -887,7 +951,7 @@ fn ascii_avx2([a, b]: [__m256i; 2]) -> bool {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pending_avx2(prev: __m256i) -> __m256i {
-    _mm256_subs_epu8(prev, PENDING_256)
+    _mm256_subs_epu8(prev, load_m256i(&PENDING_256_BYTES))
 }
 
 #[inline]
@@ -906,10 +970,10 @@ fn check_avx2(bytes: __m256i, prev: __m256i) -> __m256i {
     let curr_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble);
     let pair = _mm256_and_si256(
         _mm256_and_si256(
-            _mm256_shuffle_epi8(PREVIOUS_HIGH_256, prev_hi),
-            _mm256_shuffle_epi8(PREVIOUS_LOW_256, prev_lo),
+            _mm256_shuffle_epi8(load_m256i(&PREVIOUS_HIGH_256_BYTES), prev_hi),
+            _mm256_shuffle_epi8(load_m256i(&PREVIOUS_LOW_256_BYTES), prev_lo),
         ),
-        _mm256_shuffle_epi8(CURRENT_HIGH_256, curr_hi),
+        _mm256_shuffle_epi8(load_m256i(&CURRENT_HIGH_256_BYTES), curr_hi),
     );
 
     // Bit 7 of pair marks adjacent continuations. Clear it exactly when a
@@ -949,18 +1013,14 @@ fn check_exact_sse42([a, b, c, d]: [__m128i; 4]) -> bool {
 
 #[inline]
 #[target_feature(enable = "sse4.2")]
-#[expect(unsafe_code)]
 fn load_sse42(block: &[u8; 64]) -> [__m128i; 4] {
-    let p = block.as_ptr();
-    // SAFETY: [local] all four 16-byte loads fit in the block and accept unaligned pointers.
-    unsafe {
-        [
-            _mm_loadu_si128(p.cast()),
-            _mm_loadu_si128(p.add(16).cast()),
-            _mm_loadu_si128(p.add(32).cast()),
-            _mm_loadu_si128(p.add(48).cast()),
-        ]
-    }
+    let (chunks, _) = block.as_chunks::<16>();
+    [
+        load_m128i(&chunks[0]),
+        load_m128i(&chunks[1]),
+        load_m128i(&chunks[2]),
+        load_m128i(&chunks[3]),
+    ]
 }
 
 #[inline]
@@ -978,7 +1038,7 @@ fn ascii_sse42([a, b, c, d]: [__m128i; 4]) -> bool {
 #[inline]
 #[target_feature(enable = "sse4.2")]
 fn pending_sse42(prev: __m128i) -> __m128i {
-    _mm_subs_epu8(prev, PENDING_128)
+    _mm_subs_epu8(prev, load_m128i(&PENDING_128_BYTES))
 }
 
 #[inline]
@@ -994,10 +1054,10 @@ fn check_sse42(bytes: __m128i, prev: __m128i) -> __m128i {
     let curr_hi = _mm_and_si128(_mm_srli_epi16::<4>(bytes), nibble);
     let pair = _mm_and_si128(
         _mm_and_si128(
-            _mm_shuffle_epi8(PREVIOUS_HIGH_128, prev_hi),
-            _mm_shuffle_epi8(PREVIOUS_LOW_128, prev_lo),
+            _mm_shuffle_epi8(load_m128i(&PREV_HIGH), prev_hi),
+            _mm_shuffle_epi8(load_m128i(&PREV_LOW), prev_lo),
         ),
-        _mm_shuffle_epi8(CURRENT_HIGH_128, curr_hi),
+        _mm_shuffle_epi8(load_m128i(&CURR_HIGH), curr_hi),
     );
     let required = _mm_or_si128(
         _mm_subs_epu8(prev2, _mm_set1_epi8(0x60)),
@@ -1010,7 +1070,10 @@ fn check_sse42(bytes: __m128i, prev: __m128i) -> __m128i {
 }
 
 #[cfg(test)]
-#[expect(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "tests invoke AVX2 target_feature entry points directly"
+)]
 mod tests {
     use super::{validate_avx2, validate_masked_u32_and_find_pair_avx2, validate_masked_u32_avx2};
     use crate::test_sizes::{lengths, or_miri};
