@@ -119,8 +119,8 @@ fn encode_mapped_selected<T: Copy, O: Pod>(
 ///
 /// # Panics
 ///
-/// Panics if the selection is outside the bitmap, its valid count is
-/// incorrect, or the output does not fit in a buffer.
+/// Panics if `selection.len() != values.len()` or the output does not fit in a
+/// buffer.
 #[inline(always)]
 pub fn encode<T: PlainValue>(values: &[T], selection: Option<BitSlice<'_>>, out: &mut Vec<u8>) {
     match selection {
@@ -171,8 +171,8 @@ pub fn encode_with_valid<T: PlainValue>(
 ///
 /// # Panics
 ///
-/// Panics if the selection is outside the bitmap, its valid count is
-/// incorrect, or the output does not fit in a buffer.
+/// Panics if `selection.len() != values.len()` or the output does not fit in a
+/// buffer.
 #[inline(always)]
 pub fn encode_mapped<T: Copy, O: Pod>(
     values: &[T],

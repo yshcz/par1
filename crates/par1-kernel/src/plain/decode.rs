@@ -42,10 +42,10 @@ use par1_ir::bitmap::BitBuilder;
 use super::PlainValue;
 #[cfg(target_endian = "little")]
 use crate::buffers::try_extend_pod_bytes;
-use crate::buffers::{InitCursor, reserve, try_extend_with};
+use crate::buffers::{InitCursor, reserve, try_extend_spare, try_extend_with};
 use crate::compact::{
-    CompactPrimitive, CompactWriter, compact_append_le_bytes, compact_append_mapped,
-    count_set_bits, extend_compacted,
+    CompactPrimitive, compact_append_le_bytes, compact_append_mapped, compact_word_cursor,
+    count_set_bits,
 };
 use crate::dispatch::{CpuToken, KernelRunner};
 #[cfg(target_endian = "little")]
@@ -163,7 +163,7 @@ fn narrow_i32_slice<T: Copy>(
     #[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
     if n >= min_avx2 && crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
-        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
+        // SAFETY: [cpu-feature] `has_avx2_popcnt()` confirmed AVX2 support.
         unsafe {
             narrow_i32_slice_avx2(src, dst, f)
         };
@@ -194,7 +194,7 @@ fn narrow_i32_cursor<T: Copy>(
     #[cfg(all(target_arch = "x86_64", target_endian = "little", not(miri)))]
     if src.len() >= min_avx2 && crate::dispatch::has_avx2_popcnt() {
         #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
-        // SAFETY: [cpu-feature] `has_avx2()` confirmed AVX2 support.
+        // SAFETY: [cpu-feature] `has_avx2_popcnt()` confirmed AVX2 support.
         unsafe {
             narrow_i32_cursor_avx2(src, cursor, f)
         };
@@ -280,7 +280,7 @@ fn decode_compacted_i32_narrow<T: CompactPrimitive + Default, F: Fn([u8; 4]) -> 
     struct Runner<'a, 'b, 'c, T, F> {
         mask: BitChunks<'a>,
         blocks: &'a [[u8; 4]],
-        writer: &'b mut CompactWriter<'c, T>,
+        writer: &'b mut InitCursor<'c, T>,
         map: F,
     }
     impl<T: CompactPrimitive + Default, F: Fn([u8; 4]) -> T + Copy> KernelRunner
@@ -306,13 +306,13 @@ fn decode_compacted_i32_narrow<T: CompactPrimitive + Default, F: Fn([u8; 4]) -> 
                     }
                 } else {
                     narrow_i32_slice_loop(block_src, &mut tmp, self.map);
-                    self.writer.compact_word(&tmp, w, token);
+                    compact_word_cursor(&tmp, w, self.writer, token);
                 }
             }
         }
     }
 
-    extend_compacted(out, selected + 8, |writer| {
+    try_extend_spare(out, selected + 8, |writer| {
         crate::dispatch_tiers!(
             Runner {
                 mask: *mask,
@@ -330,6 +330,7 @@ fn decode_compacted_i32_narrow<T: CompactPrimitive + Default, F: Fn([u8; 4]) -> 
             writer.push(map(tail[b]));
         }
         debug_assert_eq!(writer.len(), selected);
+        Ok::<(), ParquetError>(())
     })?;
     Ok(bytes)
 }

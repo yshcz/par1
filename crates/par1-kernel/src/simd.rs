@@ -1,5 +1,6 @@
-//! Shared 64-lane SIMD compare-to-`u64` bitmask tile helpers reused across
-//! [`crate::compare`], [`crate::levels::mask`], and [`crate::bitops`].
+//! Shared safe SIMD vector load/store helpers and 64-lane compare-to-`u64`
+//! bitmask tiles reused across [`crate::compare`], [`crate::levels::mask`],
+//! [`crate::bitops`], and vectorized kernels.
 
 /// Returns a 64-bit mask with bit `i` set where `data[i] == v`.
 #[inline(always)]
@@ -80,10 +81,38 @@ fn fold_u8_64(data: &[u8; 64], f: impl Fn(u8) -> bool) -> u64 {
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86 {
     use std::arch::x86_64::{
-        __m128i, __m256i, _mm_cmpeq_epi8, _mm_max_epu8, _mm_movemask_epi8, _mm_set1_epi8,
-        _mm_setr_epi32, _mm256_cmpeq_epi8, _mm256_extract_epi64, _mm256_max_epu8,
-        _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_setr_epi64x,
+        __m128i, __m256i, _mm_cmpeq_epi8, _mm_cvtsi64_si128, _mm_cvtsi128_si64, _mm_max_epu8,
+        _mm_movemask_epi8, _mm_set1_epi8, _mm_setr_epi32, _mm_unpackhi_epi64, _mm256_cmpeq_epi8,
+        _mm256_extract_epi32, _mm256_extract_epi64, _mm256_max_epu8, _mm256_movemask_epi8,
+        _mm256_set1_epi8, _mm256_setr_epi64x,
     };
+
+    /// Loads 8 bytes into the low half of an SSE2 register without raw pointer casts.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(crate) fn load_m128i_u64(bytes: &[u8; 8]) -> __m128i {
+        _mm_cvtsi64_si128(i64::from_ne_bytes(*bytes))
+    }
+
+    /// Extracts the low 8 bytes of an SSE2 register without raw pointer casts.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(crate) fn m128i_to_u8x8(value: __m128i) -> [u8; 8] {
+        _mm_cvtsi128_si64(value).to_ne_bytes()
+    }
+
+    /// Extracts all 16 bytes of an SSE2 register in ascending memory order
+    /// without raw pointer casts; LLVM lowers stores of the array to `movdqu`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(crate) fn m128i_to_u8x16(value: __m128i) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let lo = _mm_cvtsi128_si64(value).to_ne_bytes();
+        let hi = _mm_cvtsi128_si64(_mm_unpackhi_epi64(value, value)).to_ne_bytes();
+        out[..8].copy_from_slice(&lo);
+        out[8..].copy_from_slice(&hi);
+        out
+    }
 
     /// Loads 16 bytes in ascending memory order into an SSE2 register without
     /// raw pointer casts; LLVM lowers this to a single unaligned `movdqu`.
@@ -124,6 +153,55 @@ pub(crate) mod x86 {
         lanes[1] = _mm256_extract_epi64::<1>(value).to_ne_bytes();
         lanes[2] = _mm256_extract_epi64::<2>(value).to_ne_bytes();
         lanes[3] = _mm256_extract_epi64::<3>(value).to_ne_bytes();
+    }
+
+    /// Extracts the low 8 bytes of an SSE2 register as eight 1-byte arrays
+    /// without invoking `core::array::map` inside `#[target_feature]` code.
+    #[cfg(not(miri))]
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(crate) fn m128i_to_u8x1_8(value: __m128i) -> [[u8; 1]; 8] {
+        let b = m128i_to_u8x8(value);
+        [
+            [b[0]],
+            [b[1]],
+            [b[2]],
+            [b[3]],
+            [b[4]],
+            [b[5]],
+            [b[6]],
+            [b[7]],
+        ]
+    }
+
+    /// Extracts an AVX2 register as eight 4-byte native-endian arrays without
+    /// invoking `core::array::map` inside `#[target_feature]` code.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn m256i_to_u8x4_8(value: __m256i) -> [[u8; 4]; 8] {
+        [
+            _mm256_extract_epi32::<0>(value).to_ne_bytes(),
+            _mm256_extract_epi32::<1>(value).to_ne_bytes(),
+            _mm256_extract_epi32::<2>(value).to_ne_bytes(),
+            _mm256_extract_epi32::<3>(value).to_ne_bytes(),
+            _mm256_extract_epi32::<4>(value).to_ne_bytes(),
+            _mm256_extract_epi32::<5>(value).to_ne_bytes(),
+            _mm256_extract_epi32::<6>(value).to_ne_bytes(),
+            _mm256_extract_epi32::<7>(value).to_ne_bytes(),
+        ]
+    }
+
+    /// Extracts an AVX2 register as four 8-byte native-endian arrays without
+    /// invoking `core::array::map` inside `#[target_feature]` code.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn m256i_to_u8x8_4(value: __m256i) -> [[u8; 8]; 4] {
+        [
+            _mm256_extract_epi64::<0>(value).to_ne_bytes(),
+            _mm256_extract_epi64::<1>(value).to_ne_bytes(),
+            _mm256_extract_epi64::<2>(value).to_ne_bytes(),
+            _mm256_extract_epi64::<3>(value).to_ne_bytes(),
+        ]
     }
 
     /// Baseline SSE2 64-bit integer lane equality comparison.
@@ -168,7 +246,7 @@ pub(crate) mod x86 {
     /// Evaluates `f` across four unaligned 16-byte SSE2 loads from `data` and
     /// packs each byte lane's sign bit into a `u64`.
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
     pub(crate) fn sse2_movemask_u8_64(data: &[u8; 64], f: impl Fn(__m128i) -> __m128i) -> u64 {
         // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
         unsafe { sse2_movemask_u8_64_inner(data, f) }
@@ -191,7 +269,7 @@ pub(crate) mod x86 {
     }
 
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
     pub(super) fn sse2_eq_u8_64(data: &[u8; 64], v: u8) -> u64 {
         // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
         unsafe { sse2_eq_u8_64_inner(data, v) }
@@ -217,7 +295,7 @@ pub(crate) mod x86 {
     }
 
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "baseline SSE2 target_feature dispatch")]
     pub(super) fn sse2_ge_u8_64(data: &[u8; 64], v: u8) -> u64 {
         // SAFETY: [cpu-feature] SSE2 is baseline on x86_64.
         unsafe { sse2_ge_u8_64_inner(data, v) }
@@ -361,14 +439,43 @@ pub(crate) mod x86 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon {
-    use std::arch::aarch64::{
-        uint8x16_t, uint64x2_t, vcombine_u64, vcreate_u64, vreinterpretq_u8_u64,
-    };
     #[cfg(not(miri))]
     use std::arch::aarch64::{
-        vandq_u8, vceqq_u8, vcgeq_u8, vdupq_n_u8, vdupq_n_u64, vgetq_lane_u64, vpaddq_u8,
+        uint8x8_t, vandq_u8, vceqq_u8, vcgeq_u8, vdupq_n_u8, vdupq_n_u64, vget_lane_u64, vpaddq_u8,
+        vreinterpret_u8_u64, vreinterpret_u64_u8,
+    };
+    use std::arch::aarch64::{
+        uint8x16_t, uint64x2_t, vcombine_u64, vcreate_u64, vgetq_lane_u64, vreinterpretq_u8_u64,
         vreinterpretq_u64_u8,
     };
+
+    /// Loads 8 bytes into a NEON `uint8x8_t` register without raw pointer loads.
+    #[cfg(not(miri))]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(crate) fn load_u8x8(bytes: &[u8; 8]) -> uint8x8_t {
+        vreinterpret_u8_u64(vcreate_u64(u64::from_ne_bytes(*bytes)))
+    }
+
+    /// Extracts 8 bytes from a NEON `uint8x8_t` register without raw pointer stores.
+    #[cfg(not(miri))]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(crate) fn u8x8_to_array(value: uint8x8_t) -> [u8; 8] {
+        vget_lane_u64::<0>(vreinterpret_u64_u8(value)).to_ne_bytes()
+    }
+
+    /// Extracts 16 bytes from a NEON `uint8x16_t` register in ascending memory
+    /// order without raw pointer stores.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(crate) fn u8x16_to_array(value: uint8x16_t) -> [u8; 16] {
+        let q = vreinterpretq_u64_u8(value);
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&vgetq_lane_u64::<0>(q).to_ne_bytes());
+        out[8..].copy_from_slice(&vgetq_lane_u64::<1>(q).to_ne_bytes());
+        out
+    }
 
     /// Loads 16 bytes in native lane order into a 128-bit NEON integer register
     /// without raw pointer loads.
@@ -387,6 +494,25 @@ pub(crate) mod neon {
     #[target_feature(enable = "neon")]
     pub(crate) fn load_u8x16(bytes: &[u8; 16]) -> uint8x16_t {
         vreinterpretq_u8_u64(load_u64x2(bytes))
+    }
+
+    /// Extracts 8 bytes from a NEON `uint8x8_t` register as eight 1-byte arrays
+    /// without invoking `core::array::map` inside `#[target_feature]` code.
+    #[cfg(not(miri))]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(crate) fn u8x8_to_u8x1_8(value: uint8x8_t) -> [[u8; 1]; 8] {
+        let b = u8x8_to_array(value);
+        [
+            [b[0]],
+            [b[1]],
+            [b[2]],
+            [b[3]],
+            [b[4]],
+            [b[5]],
+            [b[6]],
+            [b[7]],
+        ]
     }
 
     /// Packs four NEON byte-mask vectors (`0x00`/`0xFF` per lane, 64 lanes
@@ -445,7 +571,7 @@ pub(crate) mod neon {
 
     #[cfg(all(target_endian = "little", not(miri)))]
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
     pub(super) fn eq_u8_64(data: &[u8; 64], v: u8) -> u64 {
         // SAFETY: [cpu-feature] NEON is enabled by cfg.
         unsafe { eq_u8_64_inner(data, v) }
@@ -453,7 +579,7 @@ pub(crate) mod neon {
 
     #[cfg(all(target_endian = "little", not(miri)))]
     #[inline(always)]
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
     pub(super) fn ge_u8_64(data: &[u8; 64], v: u8) -> u64 {
         // SAFETY: [cpu-feature] NEON is enabled by cfg.
         unsafe { ge_u8_64_inner(data, v) }

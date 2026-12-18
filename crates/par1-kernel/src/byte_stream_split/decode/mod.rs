@@ -32,11 +32,11 @@ use std::mem::MaybeUninit;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::WordMask;
 
-#[cfg(target_endian = "little")]
-use crate::buffers::try_extend_pod_bytes;
 use crate::buffers::{InitCursor, reserve, try_extend_with};
 #[cfg(target_endian = "little")]
-use crate::compact::{CompactPrimitive, CompactWriter, extend_compacted};
+use crate::buffers::{try_extend_pod_bytes, try_extend_spare};
+#[cfg(target_endian = "little")]
+use crate::compact::{CompactPrimitive, compact_word_cursor};
 #[cfg(target_endian = "little")]
 use crate::dispatch::{CpuToken, KernelRunner};
 use crate::plain::PlainValue;
@@ -333,7 +333,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
         struct DenseRunner<'a, 'b, 'c, 'm, T> {
             decoder: &'b mut ByteStreamSplitDecoder<'a>,
             mask: WordMask<'m>,
-            writer: &'b mut CompactWriter<'c, T>,
+            writer: &'b mut InitCursor<'c, T>,
         }
         impl<T: PlainValue + CompactPrimitive + Default> KernelRunner for DenseRunner<'_, '_, '_, '_, T> {
             type Output = ();
@@ -370,7 +370,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
                         }
                         let start_i = wi * 64;
                         let end_i = (start_i + 64).min(k);
-                        self.writer.compact_word(&buf[start_i..end_i], w, token);
+                        compact_word_cursor(&buf[start_i..end_i], w, self.writer, token);
                     }
                     done += k;
                 }
@@ -378,7 +378,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
         }
         // Reserve 8 extra slack slots for dense SIMD compaction so wide
         // compress-store writes stay within spare capacity on every block.
-        extend_compacted(out, selected.saturating_add(8), |writer| {
+        try_extend_spare(out, selected.saturating_add(8), |writer| {
             crate::dispatch_tiers!(
                 DenseRunner {
                     decoder: self,
@@ -389,6 +389,7 @@ impl<'a> ByteStreamSplitDecoder<'a> {
                 Baseline
             );
             debug_assert_eq!(writer.len(), selected);
+            Ok::<(), ParquetError>(())
         })
     }
 
