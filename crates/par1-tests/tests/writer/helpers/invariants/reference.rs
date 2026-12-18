@@ -7,31 +7,31 @@ use std::sync::Arc;
 use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
+use par1_arrow::writer::{ParquetWriter, WriteOptions};
 use parquet::arrow::arrow_reader::{
     ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::PageIndexPolicy;
-use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
 use crate::helpers as common;
 
-/// `batches` written by the new writer, or its error.
+/// `batches` written by `par1`'s writer, or its error.
 pub fn try_write_new(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: WriterProperties,
+    options: WriteOptions,
 ) -> Result<Bytes, String> {
     let mut out = Vec::new();
-    let mut w = par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(schema), Some(props))
+    let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(schema), options)
         .map_err(|e| e.to_string())?;
 
     for b in batches {
         w.write(b).map_err(|e| e.to_string())?;
     }
 
-    w.close().map_err(|e| e.to_string())?;
+    w.finish().map_err(|e| e.to_string())?;
     Ok(Bytes::from(out))
 }
 
@@ -57,7 +57,7 @@ pub fn read_with_selection(file: &Bytes, select: &RowSelection) -> RecordBatch {
 pub fn compare_with_reference(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Vec<String> {
     let mut errs = vec![];
     let new = match try_write_new(schema, batches, props.clone()) {
@@ -67,7 +67,7 @@ pub fn compare_with_reference(
 
     let expected = common::concat(schema, batches);
     let (data, meta) = common::read(&new);
-    let old = common::write_old(schema, batches, Some(props.clone()));
+    let old = common::write_old(schema, batches, Some(props));
     let (old_data, old_meta) = common::read(&old);
     let lossy_alike = old_data.columns() == data.columns();
 
@@ -190,7 +190,7 @@ pub fn bloom_filters(file: &Bytes) -> Vec<Vec<Option<Sbbf>>> {
 /// chunks, a chunk that one writer wrote in pages of the fallback encoding
 /// and the other with its dictionary only has a filter in one file: an
 /// `INFO`.
-pub fn compare_bloom_filters(old: &Bytes, new: &Bytes, props: &WriterProperties) -> Vec<String> {
+pub fn compare_bloom_filters(old: &Bytes, new: &Bytes, props: &WriteOptions) -> Vec<String> {
     let (fo, fnew) = (bloom_filters(old), bloom_filters(new));
     let rows = |f: &Bytes| {
         let m = super::read_metadata(f);
@@ -216,7 +216,7 @@ pub fn compare_bloom_filters(old: &Bytes, new: &Bytes, props: &WriterProperties)
                 (Some(_), Some(_)) | (None, None) => {}
                 _ => errs.push(format!(
                     "{}rg {rg} col {c}: bloom filter in old {} new {}",
-                    if props.bloom_filter_for_dictionary_encoded_chunks() {
+                    if props.bloom_filter_for_dictionary() {
                         ""
                     } else {
                         "INFO "

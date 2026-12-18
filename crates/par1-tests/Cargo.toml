@@ -14,62 +14,42 @@ bench = false
 default = ["codecs", "ipc"]
 ipc = ["par1-arrow/ipc"]
 codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
-snap = [
-    "par1-compress/snap",
-    "par1-writer/snap",
-    "par1-arrow/snap",
-    "par1-compat/snap",
-]
-brotli = [
-    "par1-compress/brotli",
-    "par1-writer/brotli",
-    "par1-arrow/brotli",
-    "par1-compat/brotli",
-]
-lz4 = [
-    "par1-compress/lz4",
-    "par1-writer/lz4",
-    "par1-arrow/lz4",
-    "par1-compat/lz4",
-]
-zstd = [
-    "par1-compress/zstd",
-    "par1-writer/zstd",
-    "par1-arrow/zstd",
-    "par1-compat/zstd",
-]
+snap = ["par1-compress/snap", "par1-writer/snap", "par1-arrow/snap"]
+brotli = ["par1-compress/brotli", "par1-writer/brotli", "par1-arrow/brotli"]
+lz4 = ["par1-compress/lz4", "par1-writer/lz4", "par1-arrow/lz4"]
+zstd = ["par1-compress/zstd", "par1-writer/zstd", "par1-arrow/zstd"]
 flate2-rust_backend = [
     "par1-compress/flate2-rust_backend",
     "par1-writer/flate2-rust_backend",
     "par1-arrow/flate2-rust_backend",
-    "par1-compat/flate2-rust_backend",
 ]
 flate2-zlib-rs = [
     "par1-compress/flate2-zlib-rs",
     "par1-writer/flate2-zlib-rs",
     "par1-arrow/flate2-zlib-rs",
-    "par1-compat/flate2-zlib-rs",
 ]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+bytes = { workspace = true }
+par1-arrow = { workspace = true, features = ["writer"] }
+par1-format = { workspace = true }
+par1-writer = { workspace = true }
+parquet = { workspace = true, features = ["arrow"] }
 
 [dev-dependencies]
 arrow = { workspace = true, features = ["test_utils"] }
-arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-data = { workspace = true }
 arrow-ipc = { workspace = true }
-arrow-schema = { workspace = true }
 brotli = { version = "9.0", default-features = false, features = ["std"] }
-bytes = { workspace = true }
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 flatbuffers = { version = "25.2.10", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
-par1-arrow = { workspace = true, features = ["writer"] }
-par1-compat = { workspace = true }
 par1-compress = { workspace = true, features = ["test-utils"] }
-par1-format = { workspace = true }
 par1-ir = { workspace = true }
 par1-kernel = { workspace = true }
-par1-writer = { workspace = true }
 parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "crc"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 snap = { version = "1.0", default-features = false }
@@ -89,7 +69,7 @@ required-features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 
 [[test]]
 name = "writer"
-required-features = ["ipc"]
+required-features = ["ipc", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
 
 [[test]]
 name = "writer_framing"

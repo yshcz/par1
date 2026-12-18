@@ -1,146 +1,172 @@
-//! A standalone [Apache Parquet] implementation in Rust using native columnar
-//! batches, with zero Arrow or async-runtime dependencies (and zero proc-macro
-//! dependencies unless the `derive` feature, included in `full`, is enabled).
+//! Read and write [Apache Parquet] files in Rust.
 //!
-//! `par1` provides a Parquet writer ([`ParquetWriter`], [`AsyncParquetWriter`],
-//! [`ColumnEncoder`]) and a runtime-agnostic Parquet reader ([`ParquetReader`],
-//! [`AsyncParquetReader`], [`FileDecoder`], [`RowGroupDecoder`]), built on its
-//! own Thrift wire format, encoding kernels, and page compression layer.
+//! # Choosing an API
 //!
-//! Ecosystem integrations live in separate, independently versioned crates so
-//! external breaking releases do not force core `par1` upgrades:
+//! - **Rust structs.** Derive [`ParquetRow`] for owned records or
+//!   [`ParquetRead`] for a view that borrows from a batch. Start with
+//!   [`write_file`] and [`read_file`], or use [`for_each_row`] to process
+//!   borrowed rows. [`RowWriter`], [`RowReader`], [`AsyncRowWriter`], and
+//!   [`AsyncRowReader`] support streaming.
+//! - **Arrow record batches.** Use [`par1-arrow`] for `RecordBatch` readers,
+//!   writers, and schema conversion. The separate adapter lets you update
+//!   Arrow without changing the native Parquet API.
+//! - **Native columnar batches.** [`ParquetWriter`] and [`ParquetReader`]
+//!   work directly with [`ir::IrBatch`]. Use [`AsyncParquetWriter`] and
+//!   [`AsyncParquetReader`] for asynchronous I/O. Reuse [`PreparedMetadata`]
+//!   across scans and configure each scan with [`ReadOptions`]. For parallel
+//!   encoding, assign a [`ColumnEncoder`] to each leaf column.
 //!
-//! - `par1-arrow`: Arrow `RecordBatch` reader/writer adapters and schema mapping.
-//! - `par1-compat`: conversions and writer wrappers using `arrow-rs` `parquet`
-//!   types.
-//! - `par1-object-store`: `AsyncReadAt` and `AsyncWriteSink` adapters for
-//!   `object_store`.
+//! # I/O
 //!
-//! # Writing native batches
+//! Synchronous readers accept [`ReadAt`] sources such as `std::fs::File`
+//! and `bytes::Bytes`. Synchronous writers accept `std::io::Write` sinks.
+//! Async drivers use [`AsyncReadAt`] and [`AsyncWriteSink`] and work with
+//! any executor. For `object_store` backends, use [`par1-object-store`].
 //!
-//! With `writer` and `snap`, write [`ir::IrBatch`] values directly:
+//! To schedule reads yourself, drive [`FileDecoder`] or [`RowGroupDecoder`]
+//! directly. [`IoScheduler`] can group requests according to [`IoHints`]
+//! and [`IoBudget`].
+//!
+//! # Quick start
+//!
+//! ## Typed rows
+//!
+//! Enable `reader`, `writer`, and `derive`, or use `full`. The two filters
+//! below select the third event. Copy the city name to keep it after the
+//! callback returns.
 //!
 //! ```
-//! # #[cfg(all(feature = "writer", feature = "snap"))]
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # #[cfg(all(feature = "reader", feature = "writer", feature = "derive"))]
+//! # fn main() -> par1::Result<()> {
+//! use par1::{OpenOptions, ParquetRead, ParquetRow, ReadOptions};
+//!
+//! #[derive(ParquetRow)]
+//! struct Event {
+//!     id: i64,
+//!     city: String,
+//!     score: Option<f64>,
+//! }
+//!
+//! #[derive(ParquetRead)]
+//! struct EventView<'a> {
+//!     id: i64,
+//!     city: &'a str,
+//! }
+//!
+//! let events = vec![
+//!     Event { id: 1, city: "Seoul".into(), score: Some(9.5) },
+//!     Event { id: 2, city: "Tokyo".into(), score: None },
+//!     Event { id: 3, city: "Seoul".into(), score: Some(8.0) },
+//! ];
+//!
+//! let bytes = par1::write_to_bytes(&events)?;
+//! let c = EventView::cols();
+//! let options = ReadOptions::new()
+//!     .with_filter(c.id.gt(1))
+//!     .with_filter(c.city.eq("Seoul"));
+//!
+//! let mut matched = Vec::new();
+//! par1::for_each_row::<EventView<'_>, _, _>(
+//!     bytes,
+//!     OpenOptions::default(),
+//!     options,
+//!     |row| {
+//!         matched.push((row.id, row.city.to_owned()));
+//!         Ok(())
+//!     },
+//! )?;
+//! assert_eq!(matched, vec![(3, "Seoul".to_string())]);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "reader", feature = "writer", feature = "derive")))]
+//! # fn main() {}
+//! ```
+//!
+//! ## `ParquetWriter` and `ParquetReader`
+//!
+//! Enable `writer` and `reader` and add `bytes = "1"` to your dependencies.
+//! This example writes a single column to memory and counts the rows on read.
+//!
+//! ```
+//! # #[cfg(all(feature = "reader", feature = "writer"))]
+//! # fn main() -> par1::Result<()> {
 //! use std::sync::Arc;
 //! use par1::ir::{IrBatch, IrBuf, IrColumn, IrField, IrSchema, IrType};
-//! use par1::writer::{Compression, ParquetWriter, WriteOptions};
+//! use par1::{ParquetReader, ParquetWriter};
 //!
 //! let schema = Arc::new(IrSchema::new(vec![IrField::new("id", IrType::Int64, false)]));
 //! let column = IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64, 2, 3]), 0, 3, None)?;
 //! let batch = IrBatch::try_new(Arc::clone(&schema), vec![column], 3)?;
-//! let options = WriteOptions::new().with_compression(Compression::SNAPPY);
-//! let mut file = Vec::new();
-//! let mut writer = ParquetWriter::try_new_with(&mut file, schema, options)?;
+//!
+//! let mut buf = Vec::new();
+//! let mut writer = ParquetWriter::try_new(&mut buf, schema)?;
 //! writer.write(&batch)?;
 //! assert_eq!(writer.finish()?.file_metadata().num_rows(), 3);
-//! # Ok(())
-//! # }
-//! # #[cfg(not(all(feature = "writer", feature = "snap")))]
-//! # fn main() {}
-//! ```
 //!
-//! For parallel column encoding across threads, obtain per-leaf
-//! [`ColumnEncoder`]s via [`ParquetWriter::column_encoders`] (or
-//! [`AsyncParquetWriter::column_encoders`]), encode [`WriteLeaf`] values in
-//! parallel, assemble each row group with [`ParquetWriter::write_row_group`]
-//! or [`ParquetWriter::begin_row_group`], and reuse buffers via
-//! [`ColumnEncoder::recycle`].
-//!
-//! # Reading native batches
-//!
-//! [`ParquetReader`] (with `reader`) drives a [`ReadAt`] source as an
-//! iterator of [`ir::IrBatch`] values; [`AsyncParquetReader`] drives any
-//! [`AsyncReadAt`] source asynchronously:
-//!
-//! ```no_run
-//! # #[cfg(feature = "reader")]
-//! # fn main() -> par1::Result<()> {
-//! for batch in par1::reader::ParquetReader::open(std::fs::File::open("data.parquet")?)? {
-//!     println!("{} rows", batch?.num_rows());
+//! let mut rows = 0;
+//! for batch in ParquetReader::open(bytes::Bytes::from(buf))? {
+//!     rows += batch?.num_rows();
 //! }
+//! assert_eq!(rows, 3);
 //! # Ok(())
 //! # }
-//! # #[cfg(not(feature = "reader"))]
+//! # #[cfg(not(all(feature = "reader", feature = "writer")))]
 //! # fn main() {}
 //! ```
 //!
-//! Opening a file ([`PreparedMetadata`]) is separate from configuring a read
-//! ([`ReadOptions`]: columns, row groups, offset and limit, batch size), so
-//! that metadata read once serves many reads. [`FileDecoder`], which
-//! [`ParquetReader`] and [`AsyncParquetReader`] drive, decouples I/O
-//! scheduling from decoding so callers with their own I/O loop can drive it
-//! directly and decode each [`RowGroupDecoder`] on demand.
-//!
-//! The reader supports filter pushdown and row-group and page pruning.
-//! Virtual columns return [`ParquetErrorKind::NYI`] when configured; unsupported
-//! encodings such as `ALP` return it when decoded.
-//!
-//! # Unsupported input
-//!
-//! A column type or a writer option that is not implemented yet makes
-//! [`ParquetWriter::try_new`] / [`AsyncParquetWriter::try_new`] and
-//! [`ColumnEncoder::try_new`] return [`ParquetErrorKind::NYI`].
+//! For `arrow-rs` `RecordBatch` examples (including column-parallel encoding),
+//! see [`par1-arrow`].
 //!
 //! # Modules
 //!
-//! - [`writer`]: sync and async Parquet writer supporting both sequential
-//!   batch encoding and parallel chunk assembly ([`ParquetWriter`],
-//!   [`AsyncParquetWriter`], [`RowGroupWriter`], [`AsyncRowGroupWriter`],
-//!   [`ColumnEncoder`]).
-//! - [`reader`]: runtime-agnostic Parquet decoder with sync and async readers
-//!   ([`ParquetReader`], [`AsyncParquetReader`], [`FileDecoder`],
-//!   [`RowGroupDecoder`]).
-//! - [`row`]: typed row mapping, column codecs ([`row::column`]), and
-//!   compile-time predicate handles re-exported from `par1-row`, including
-//!   typed row reader/writer drivers when paired with `reader` / `writer`
-//!   (`derive` enables `#[derive(ParquetRow)]`, `#[derive(ParquetRead)]`,
-//!   `#[derive(ParquetWrite)]`, and `#[derive(ParquetSchema)]`).
-//! - [`io`]: runtime-agnostic [`ReadAt`], [`AsyncReadAt`], and
-//!   [`AsyncWriteSink`] storage traits re-exported from `par1-io`.
-//! - [`ir`]: native columnar batch, column, schema, and bitmap types.
-//! - [`kernel`]: encoding, decoding, compaction, dictionary, and byte
-//!   statistics kernels (`PLAIN`, `RLE`, bit packing, `DELTA_*`,
-//!   `BYTE_STREAM_SPLIT`).
+//! - [`row`]: typed row mapping, column codecs ([`row::column`]), compile-time
+//!   predicates, and row readers/writers.
+//! - [`reader`]: sync, async, and pull-driven Parquet decoding, pruning, and
+//!   filter pushdown.
+//! - [`writer`]: sequential and column-parallel Parquet encoding and file
+//!   framing.
+//! - [`io`]: [`ReadAt`], [`AsyncReadAt`], [`AsyncWriteSink`], and [`IoHints`].
+//! - [`ir`]: validated, immutable columnar batches, columns, schemas, and
+//!   bitmaps.
+//! - [`kernel`]: encoding, decoding, compaction, dictionary, and statistics
+//!   kernels (`kernel` feature).
 //! - [`compress`]: page compression, decompression, and reusable segment
-//!   buffers.
-//! - [`format`](mod@format): Parquet wire types, Thrift Compact Protocol
-//!   encoding/decoding, page headers, metadata, and bloom filters.
+//!   buffers (`compress` feature).
+//! - [`format`](mod@format): Parquet wire types, Thrift Compact Protocol,
+//!   metadata, and Bloom filters.
 //!
 //! # Feature flags
 //!
-//! No features are enabled by default. Only [`format`](mod@format), [`io`],
-//! and [`ir`] are always available; `reader`, `writer`, `row`, `kernel`, and
-//! `compress` are opt-in. Every feature works without pulling in external
-//! columnar frameworks or an async runtime. For all runtime capabilities
-//! without proc-macro dependencies, enable `["reader", "writer", "codecs"]`
-//! (plus `"row"` if needed) instead of `full`.
+//! The default build includes [`format`](mod@format), [`io`], and [`ir`].
+//! Enable `full` for typed rows, readers, writers, and the bundled codecs.
 //!
 //! | Feature | Enables |
 //! |---|---|
 //! | `full` | `reader`, `writer`, `row`, `codecs`, and `derive` |
-//! | `reader` | Native file, metadata, and row-group reader APIs (plus row readers when `row` is enabled) |
-//! | `writer` | Native sequential and column-parallel writer APIs (plus row writers when `row` is enabled) |
+//! | `reader` | Sync, async, and pull-driven reader APIs (plus row readers when `row` is enabled) |
+//! | `writer` | Sequential and column-parallel writer APIs (plus row writers when `row` is enabled) |
 //! | `row` | Typed row mapping, codecs, and predicates (`par1-row`) |
+//! | `derive` | `row` and the `ParquetRow`, `ParquetRead`, `ParquetWrite`, and `ParquetSchema` derive macros |
+//! | `uuid` | `row` plus `uuid::Uuid` mapping (`IrType::Uuid`, opt-in, excluded from `full`) |
+//! | `jiff` | `row` plus `jiff` civil and UTC timestamp mapping (opt-in, excluded from `full`) |
+//! | `chrono` | `row` plus `chrono` naive and UTC datetime mapping (opt-in, excluded from `full`) |
 //! | `kernel` | Direct re-export of `par1-kernel` |
 //! | `compress` | Direct re-export of `par1-compress` |
-//! | `derive` | `row` plus `#[derive(ParquetRow, ParquetRead, ParquetWrite, ParquetSchema)]` |
-//! | `uuid` | `row` plus `uuid::Uuid` mapping (`IrType::Uuid`) — opt-in, excluded from `full` |
-//! | `jiff` | `row` plus `jiff` civil and UTC timestamp mapping — opt-in, excluded from `full` |
-//! | `chrono` | `row` plus `chrono` naive and UTC datetime mapping — opt-in, excluded from `full` |
 //! | `codecs` | `snap`, `brotli`, `lz4`, `zstd`, and `flate2-zlib-rs` |
 //! | `snap` | `SNAPPY` |
 //! | `zstd` | `ZSTD` |
 //! | `lz4` | `LZ4_RAW` and `LZ4` |
 //! | `brotli` | `BROTLI` |
 //! | `flate2-zlib-rs` | `GZIP` with the `zlib-rs` backend |
-//! | `flate2-rust_backend` | `GZIP` with the Rust backend |
+//! | `flate2-rust_backend` | `GZIP` with the pure-Rust backend |
 //!
-//! Writing or reading with a codec whose feature is disabled returns an
-//! error. Encryption is not implemented yet.
+//! Enable the codecs your files use. Decoding or encoding a page with a
+//! disabled codec returns an error. Parquet Modular Encryption, `ALP`,
+//! virtual columns, and content-defined chunking are currently unsupported.
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
+//! [`par1-arrow`]: https://docs.rs/par1-arrow
+//! [`par1-object-store`]: https://docs.rs/par1-object-store
 
 #![forbid(unsafe_code)]
 // Without optional modules enabled, intra-doc links to their items have no target.
@@ -149,6 +175,7 @@
         feature = "writer",
         feature = "reader",
         feature = "row",
+        feature = "derive",
         feature = "compress",
         feature = "kernel"
     )),

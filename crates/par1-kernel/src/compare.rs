@@ -506,9 +506,6 @@ fn fill_const_words(len: usize, val: bool, out: &mut [u64]) {
     };
 }
 
-// ---------------------------------------------------------------------------
-// x86_64: baseline SSE2 + runtime-dispatched AVX2
-// ---------------------------------------------------------------------------
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod x86 {
     use std::arch::x86_64::{
@@ -817,8 +814,6 @@ mod x86 {
         }
     }
 
-    // --- f32 / f64 ---
-
     macro_rules! x86_fcmp {
         (sse2_f32, eq, $a:expr, $b:expr) => {
             _mm_cmpeq_ps($a, $b)
@@ -1015,9 +1010,6 @@ mod x86 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// aarch64: baseline NEON compare-to-bitmask + small-IN broadcast
-// ---------------------------------------------------------------------------
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon {
     use std::arch::aarch64::{

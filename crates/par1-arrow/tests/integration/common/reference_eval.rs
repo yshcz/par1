@@ -24,9 +24,6 @@ use par1_format::errors::{ParquetError, Result};
 
 type F16 = <Float16Type as ArrowPrimitiveType>::Native;
 
-// ---------------------------------------------------------------------------
-// Query and result types
-
 /// A declarative read specification evaluated by the reference evaluator.
 #[derive(Debug, Clone, Default)]
 pub struct ReferenceQuery {
@@ -102,9 +99,6 @@ impl ReferenceResult {
         self.batches.iter().map(RecordBatch::num_rows).sum()
     }
 }
-
-// ---------------------------------------------------------------------------
-// Entry points
 
 /// Evaluates `query` against a Parquet file `source` using unfiltered
 /// full-projection reads of each referenced row group as the baseline.
@@ -271,9 +265,6 @@ fn evaluate_rg_map(
         batches: out_batches,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Filter evaluation
 
 fn eval_filter(
     metadata: &PreparedMetadata,
@@ -499,9 +490,6 @@ fn apply_ancestor_nulls(array: &ArrayRef, ancestor_nulls: Option<&NullBuffer>) -
         .expect("applying ancestor nulls produces valid ArrayData");
     make_array(data)
 }
-
-// ---------------------------------------------------------------------------
-// ColumnPred evaluation (exact par1 SQL semantics, NO arrow_ord::cmp)
 
 /// Evaluates `predicate` (with `null_allowed`) on `array` with optional
 /// enclosing Struct `ancestor_nulls`.
@@ -1499,9 +1487,6 @@ fn scalar_as_bytes(s: &ScalarValue) -> Result<&[u8]> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Projection, gathering, and concatenation (buffer-preserving)
-
 fn resolve_projected_schema(
     metadata: &PreparedMetadata,
     projection: &Projection,
@@ -1810,9 +1795,6 @@ fn concat_dict<K: ArrowDictionaryKeyType>(arrays: &[ArrayRef]) -> ArrayRef {
         DictionaryArray::<K>::try_new(key_array, combined_values).expect("concat DictionaryArray"),
     )
 }
-
-// ---------------------------------------------------------------------------
-// Exact comparison helper (verifies float sign bits & Struct child preservation)
 
 /// Asserts that `actual` and `expected` yield identical rows across arbitrary
 /// batch boundaries, including bit-exact float sign bits (`-0.0` vs `+0.0`).

@@ -15,12 +15,10 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use parquet::arrow::ArrowWriter;
-use parquet::basic::Encoding;
+use par1_arrow::writer::{DataPageVersion, Encoding, ParquetWriter, StatisticsLevel, WriteOptions};
+use par1_tests::reference::write_reference_file;
+use parquet::basic::Encoding as PqEncoding;
 use parquet::file::metadata::ParquetMetaDataReader;
-use parquet::file::properties::{
-    EnabledStatistics, WriterProperties, WriterPropertiesBuilder, WriterVersion,
-};
 
 /// Named datasets of `$n` integers of type `$t` (random, sorted, extremes,
 /// wrapping, bursty, ...). Defined before the submodules, which use it.
@@ -121,47 +119,45 @@ impl Rng {
     }
 }
 
-fn base_props(version: WriterVersion) -> WriterPropertiesBuilder {
-    WriterProperties::builder()
-        .set_writer_version(version)
-        .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::None)
-        .set_data_page_size_limit(usize::MAX)
-        .set_data_page_row_count_limit(usize::MAX)
-        .set_write_batch_size(usize::MAX)
-        .set_max_row_group_row_count(None)
+fn base_options(version: DataPageVersion) -> WriteOptions {
+    WriteOptions::new()
+        .with_data_page_version(version)
+        .with_dictionary(false)
+        .with_statistics(StatisticsLevel::None)
+        .with_data_page_bytes(usize::MAX)
+        .with_data_page_rows(usize::MAX)
+        .with_max_row_group_rows(None)
 }
 
-fn props(encoding: Encoding, version: WriterVersion) -> WriterProperties {
-    base_props(version).set_encoding(encoding).build()
+fn options(encoding: Encoding, version: DataPageVersion) -> WriteOptions {
+    base_options(version).with_encoding(encoding)
 }
 
-fn write_reference(array: &ArrayRef, nullable: bool, props: WriterProperties) -> Bytes {
+fn write_reference(array: &ArrayRef, nullable: bool, options: &WriteOptions) -> Bytes {
+    let field = Field::new("v", array.data_type().clone(), nullable);
+    let schema = Arc::new(Schema::new(vec![field]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(array)]).unwrap();
+    write_reference_file(&schema, &[batch], Some(options)).unwrap()
+}
+
+fn write_par1(array: &ArrayRef, nullable: bool, options: &WriteOptions) -> Bytes {
     let field = Field::new("v", array.data_type().clone(), nullable);
     let schema = Arc::new(Schema::new(vec![field]));
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(array)]).unwrap();
     let mut file = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut file, schema, Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut file, schema, options.clone()).unwrap();
     writer.write(&batch).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(file)
 }
 
-/// The encoding and the values of the one data page `ArrowWriter` writes for
-/// `array` with `props`, without its levels.
-fn reference_values(
-    array: &ArrayRef,
-    nullable: bool,
-    props: WriterProperties,
-) -> (Encoding, Vec<u8>) {
-    let file = write_reference(array, nullable, props);
-    let metadata = ParquetMetaDataReader::new()
-        .parse_and_finish(&file)
-        .unwrap();
+/// The encoding and values of the single data page in `file`, without its levels.
+fn page_values(file: &Bytes, data_type: &DataType, nullable: bool) -> (Encoding, Vec<u8>) {
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(file).unwrap();
 
     assert_eq!(metadata.num_row_groups(), 1);
     let column = metadata.row_group(0).column(0);
-    let pages = raw::chunk_pages(&file, column).unwrap();
+    let pages = raw::chunk_pages(file, column).unwrap();
     let data: Vec<_> = pages
         .iter()
         .filter(|p| p.page_type == raw::DATA_PAGE || p.page_type == raw::DATA_PAGE_V2)
@@ -179,13 +175,34 @@ fn reference_values(
         None => body,
     };
 
-    let encodings: Vec<Encoding> = column.encodings().collect();
+    let encodings: Vec<PqEncoding> = column.encodings().collect();
     let encoding = *encodings
         .iter()
-        .find(|e| **e != Encoding::RLE || array.data_type() == &DataType::Boolean)
+        .find(|e| **e != PqEncoding::RLE || data_type == &DataType::Boolean)
         .unwrap();
 
-    (encoding, values.to_vec())
+    (
+        Encoding::try_from(encoding as i32).unwrap(),
+        values.to_vec(),
+    )
+}
+
+/// The encoding and the values of the one data page `par1`'s writer writes for
+/// `array` with `options`, without its levels.
+fn par1_values(array: &ArrayRef, nullable: bool, options: &WriteOptions) -> (Encoding, Vec<u8>) {
+    let file = write_par1(array, nullable, options);
+    page_values(&file, array.data_type(), nullable)
+}
+
+/// The encoding and the values of the one data page `ArrowWriter` writes for
+/// `array` with `options`, without its levels.
+fn reference_values(
+    array: &ArrayRef,
+    nullable: bool,
+    options: &WriteOptions,
+) -> (Encoding, Vec<u8>) {
+    let file = write_reference(array, nullable, options);
+    page_values(&file, array.data_type(), nullable)
 }
 
 #[derive(Debug, Clone, Copy)]

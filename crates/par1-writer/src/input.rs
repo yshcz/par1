@@ -204,10 +204,6 @@ pub trait ColumnInput: Copy {
     fn to_raw_buf(&self, buf: Self::Buf) -> RawBuf;
 }
 
-// ---------------------------------------------------------------------------
-// `IrColumn` adapter (zero-copy)
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy)]
 enum SchemaNode<'a> {
     Type(&'a IrType),

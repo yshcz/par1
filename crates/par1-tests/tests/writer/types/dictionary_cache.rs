@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow::array::*;
 use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::*;
-use parquet::file::properties::WriterProperties;
+use par1_arrow::writer::{ParquetWriter, WriteOptions};
 
 fn dictionary(entries: ArrayRef) -> ArrayRef {
     Arc::new(
@@ -23,16 +23,14 @@ fn views(views: ScalarBuffer<u128>, data: Buffer) -> ArrayRef {
     Arc::new(unsafe { BinaryViewArray::new_unchecked(views, vec![data].into(), None) })
 }
 
-fn write(batches: &[ArrayRef]) -> std::thread::Result<parquet::errors::Result<()>> {
+fn write(batches: &[ArrayRef]) -> std::thread::Result<par1_arrow::writer::Result<()>> {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "c",
         batches[0].data_type().clone(),
         true,
     )]));
 
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .build();
+    let options = WriteOptions::new().with_dictionary(false);
 
     let batches: Vec<RecordBatch> = batches
         .iter()
@@ -41,13 +39,13 @@ fn write(batches: &[ArrayRef]) -> std::thread::Result<parquet::errors::Result<()
 
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let mut out = Vec::new();
-        let mut w = par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props))?;
+        let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options)?;
 
         for b in &batches {
             w.write(b)?;
         }
 
-        w.close().map(|_| ())
+        w.finish().map(|_| ())
     }))
 }
 

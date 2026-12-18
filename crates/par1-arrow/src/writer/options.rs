@@ -267,8 +267,6 @@ impl WriteOptions {
         self
     }
 
-    // ---- Getters ----
-
     /// Default data page format version.
     pub fn data_page_version(&self) -> DataPageVersion {
         self.native.data_page_version()

@@ -30,9 +30,6 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
 type F16 = <Float16Type as ArrowPrimitiveType>::Native;
 
-// ---------------------------------------------------------------------------
-// Helpers: counting ReadAt, Parquet writers, footer patcher, and drivers
-
 struct CountingSource {
     bytes: Bytes,
     bytes_read: AtomicU64,
@@ -326,10 +323,6 @@ fn three_rg_int_file() -> Bytes {
     write_parquet_rgs(&[rg0, rg1, rg2])
 }
 
-// ---------------------------------------------------------------------------
-// 1. Duplicate/reordered RG plan [1, 1, 2, 1, 0], selections, offset/limit,
-//    skip_row_group, tighten_limit, set_row_group_filter_enabled
-
 #[test]
 fn duplicate_reordered_plan_selections_offset_limit_and_mutations() {
     let bytes = three_rg_int_file();
@@ -436,9 +429,6 @@ fn duplicate_reordered_plan_selections_offset_limit_and_mutations() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 2. Mid-RG poll_batch -> poll_row_group hand-off (discontinuous & filtered)
-
 #[test]
 fn mid_rg_poll_batch_to_poll_row_group_handoff_discontinuous_and_filtered() {
     let bytes = three_rg_int_file();
@@ -518,9 +508,6 @@ fn mid_rg_poll_batch_to_poll_row_group_handoff_discontinuous_and_filtered() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 3. RG whose survivors are 100% consumed by OFFSET (0 emitted rows)
-
 #[test]
 fn rg_fully_consumed_by_offset_advances_exact_remainder_to_fully_matched_next_rg() {
     let bytes = three_rg_int_file();
@@ -581,9 +568,6 @@ fn rg_fully_consumed_by_offset_advances_exact_remainder_to_fully_matched_next_rg
         ]
     );
 }
-
-// ---------------------------------------------------------------------------
-// 4. DynamicFilter None -> x < 10 mid-RG + DynamicFilterPruned
 
 #[test]
 fn dynamic_filter_tightens_mid_rg_and_prunes_later_rg() {
@@ -654,9 +638,6 @@ fn dynamic_filter_tightens_mid_rg_and_prunes_later_rg() {
         &Int32Array::from(vec![2, 7])
     );
 }
-
-// ---------------------------------------------------------------------------
-// 5. FilterOrder::Fixed with Filter::Batch before Filter::Column (trace)
 
 #[test]
 fn filter_order_fixed_runs_batch_before_column_eval() {
@@ -757,9 +738,6 @@ fn filter_order_fixed_runs_batch_before_column_eval() {
     assert_eq!(*trace_adapt.lock().unwrap(), vec!["col_eval", "batch"]);
 }
 
-// ---------------------------------------------------------------------------
-// 6. UInt8 Eq(-1) + null_allowed=true and IsNull AND Eq(7, null_allowed=true)
-
 #[test]
 fn uint8_out_of_domain_null_allowed_and_is_null_conjunction() {
     let schema = schema_of(vec![Field::new("u", DataType::UInt8, true)]);
@@ -805,9 +783,6 @@ fn uint8_out_of_domain_null_allowed_and_is_null_conjunction() {
     ]);
     assert_matches_reference(&bytes, &meta, &q2, &[1, 3, 8], "is_null AND eq(7, true)");
 }
-
-// ---------------------------------------------------------------------------
-// 7. Float ±0.0 (preserving sign bits) and NaN counterexamples
 
 #[test]
 fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
@@ -904,9 +879,6 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 8. Utf8Mode::Replace on [F0 90 80 80, F1, F2 80 80 80] + x < U+10000
-
 #[test]
 fn utf8_replace_mode_does_not_prune_invalid_utf8_order_predicate() {
     let schema = schema_of(vec![Field::new("s", DataType::Binary, false)]);
@@ -942,10 +914,6 @@ fn utf8_replace_mode_does_not_prune_invalid_utf8_order_predicate() {
     });
     assert_matches_reference(&bytes, &meta, &q, &[1, 4], "utf8 replace s < U+10000");
 }
-
-// ---------------------------------------------------------------------------
-// 9. Legacy PARQUET-686 2B decimal, PARQUET-251 CDH vs 1.5.0, empty decimal,
-//    FLOAT16 non-representable, INT32->UInt8 wrapping
 
 #[test]
 fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
@@ -1195,9 +1163,6 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 10. optional struct s { required int x; } with s = NULL (child slot 0)
-
 #[test]
 fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
     let x_field = Arc::new(Field::new("x", DataType::Int32, false));
@@ -1281,10 +1246,6 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
     // Required child array remains non-nullable (zero child nulls).
     assert_eq!(s_out.column(0).null_count(), 0);
 }
-
-// ---------------------------------------------------------------------------
-// 11. Projection::None + FilterOnly, Filter::Batch on List/Map, ColumnEval,
-//     RG stats skip (0 bytes read), and fully_matched FilterOnly bypass
 
 #[test]
 fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypass() {
@@ -1425,9 +1386,6 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
     );
 }
 
-// ---------------------------------------------------------------------------
-// 12. Sparse coalescing across Utf8View, BinaryView, Dictionary, and FilteredOut
-
 #[test]
 fn sparse_coalescing_view_dictionary_and_filtered_out_skip_reason() {
     let n = 40;
@@ -1528,9 +1486,6 @@ fn sparse_coalescing_view_dictionary_and_filtered_out_skip_reason() {
     assert_eq!(metrics.row_groups_read, 1);
     assert_eq!(metrics.row_groups_pruned, 0);
 }
-
-// ---------------------------------------------------------------------------
-// 13. tighten_limit with buffered ready_batches & discontinuous static row_range
 
 #[test]
 fn tighten_limit_trims_dynamic_ready_batches_and_preserves_discontinuous_row_range() {
@@ -1656,10 +1611,6 @@ fn tighten_limit_trims_dynamic_ready_batches_and_preserves_discontinuous_row_ran
         .collect();
     assert_eq!(rest_vals, vec![60, 70, 80]);
 }
-
-// ---------------------------------------------------------------------------
-// 11. FilterOrder::Adaptive: differential parity, cold-start, intra-RG and
-//     cross-RG reordering, RowGroupReport metrics, and report fault tolerance
 
 #[test]
 fn adaptive_filter_order_differential_matches_reference_eval() {
@@ -2480,9 +2431,6 @@ fn post_handoff_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior(
     assert_eq!(rep1.filter_metrics[1].rows_out, 0);
     assert_eq!(rep1.filter_metrics[0].rows_in, 0);
 }
-
-// ---------------------------------------------------------------------------
-// Dictionary filter pre-evaluation, whole-page skip, and nulls-only tests
 
 fn write_par1_rgs_with_props(
     batches: &[RecordBatch],

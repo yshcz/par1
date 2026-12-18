@@ -72,9 +72,6 @@ fn collect_i32(batches: &[RecordBatch], col: usize) -> Vec<Option<i32>> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// 1. Float ±0.0, NaN, and Float16 precision
-
 #[test]
 fn float_sql_semantics_zero_nan_and_f16() {
     // Float64: [-0.0, +0.0, NaN, 5.0, NULL]
@@ -275,9 +272,6 @@ fn float_sql_semantics_zero_nan_and_f16() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 2. UInt8 Eq(-1) + null_allowed = true & IsNull AND Eq(..., true)
-
 #[test]
 fn uint8_out_of_domain_with_null_allowed() {
     let schema = schema_of(vec![
@@ -340,9 +334,6 @@ fn uint8_out_of_domain_with_null_allowed() {
     .unwrap();
     assert_eq!(collect_i32(&res_conj.batches, 0), vec![Some(1), Some(3)]);
 }
-
-// ---------------------------------------------------------------------------
-// 3. Struct ancestor NULL synthesis (optional struct { required int x })
 
 #[test]
 fn struct_ancestor_null_synthesis_preserves_buffers() {
@@ -537,9 +528,6 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 4. Decimal32/64/128/256 with Int128 & big-endian Bytes (incl. empty = 0)
-
 #[test]
 fn decimals_and_empty_be_bytes_zero() {
     let d32 = Decimal32Array::from(vec![
@@ -655,9 +643,6 @@ fn decimals_and_empty_be_bytes_zero() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 5. StartsWith / EndsWith across Utf8 / View / Binary / FixedSizeBinary / Dictionary
-
 #[test]
 fn bytes_views_and_dictionary_predicates() {
     let vals = vec![
@@ -759,10 +744,6 @@ fn bytes_views_and_dictionary_predicates() {
         vec![true, false, true, true, true]
     );
 }
-
-// ---------------------------------------------------------------------------
-// 6. Filter::ColumnEval, DynamicColumn, Batch, Projection::None,
-//    discontinuous RowSelection + duplicate/reordered RG plan + offset/limit
 
 struct EvenEval {
     allow_null: bool,
@@ -979,9 +960,6 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     // Plan entry 0 emitted 0 rows (fully consumed by offset), so only 2 batches emitted.
     assert_eq!(res_plan.batches.len(), 2);
 }
-
-// ---------------------------------------------------------------------------
-// 7. Broad Arrow type matrix & exact batch comparison
 
 #[test]
 fn broad_arrow_type_matrix_and_exact_comparison() {

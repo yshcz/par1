@@ -32,9 +32,6 @@ use par1_format::page_header::{
 use par1_format::schema::ColumnPath;
 use par1_format::types::{BoundaryOrder, CompressionCodec, Encoding};
 
-// ---------------------------------------------------------------------------
-// Recording ReadAt source and helper drivers
-
 struct RecordingSource {
     bytes: Bytes,
     hints: IoHints,
@@ -1125,9 +1122,6 @@ fn prefetched_nested_pages_are_reused_when_handing_off_a_row_group() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Misaligned OffsetIndex boundaries, 0 boundary re-decompressions, 0 payload I/O
-
 #[test]
 fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io() {
     let n = 360usize;
@@ -1306,9 +1300,6 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     assert!(decoder_single.metrics().pages_skipped > 0);
 }
 
-// ---------------------------------------------------------------------------
-// 2. Skipped page with intentionally corrupted CRC bytes succeeds
-
 #[test]
 fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
     let n = 300usize;
@@ -1462,9 +1453,6 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 3. Partial corrupt OffsetIndex graceful degradation
-
 #[test]
 fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
     let n = 200usize;
@@ -1540,9 +1528,6 @@ fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Nested RowGroup payload decoding after filtering.
 
 #[test]
 fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
@@ -1755,9 +1740,6 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4. Repeated List V1 & V2 sparse page skipping + synthetic rep[0] != 0 error
-
 #[test]
 fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
     let n = 240usize;
@@ -1951,9 +1933,6 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 5. Whole-SBBF Bloom pruning end-to-end (1-RTT & 2-RTT, -0.0, IN, PLAIN)
-
 #[test]
 fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallback() {
     let schema = Arc::new(Schema::new(vec![
@@ -2135,10 +2114,6 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
         assert_eq!(skips_plain, vec![(1, SkipReason::BloomPruned)], "{label}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// 6. Mixed poll_batch -> poll_row_group under FilterFirst, DynamicFilter,
-//    Projection::None, FetchPolicy::Adaptive, and batch_bytes / window_bytes
 
 #[test]
 fn mixed_handoff_dynamic_filter_projection_none_adaptive_and_budgets() {
@@ -2453,9 +2428,6 @@ fn mixed_handoff_dynamic_filter_projection_none_adaptive_and_budgets() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 7. Lazy PageIndexLoader pruning (OpenOptions::default() without preloaded index)
-
 #[test]
 fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
     let n = 200usize;
@@ -2522,10 +2494,6 @@ fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
     assert_batches_eq_exact(&got2, &expected.batches, "lazy PageIndex single page");
     assert!(dec2.metrics().pages_skipped >= 6);
 }
-
-// ---------------------------------------------------------------------------
-// 8. FilterFirst Projection::None handoff, tighten_limit, cancel restoration,
-//    and Page-Index-aware next-window filter prefetching
 
 #[test]
 fn filter_first_projection_none_handoff_tighten_cancel_and_prefetch_gaps() {

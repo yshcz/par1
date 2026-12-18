@@ -12,14 +12,13 @@ use arrow::array::*;
 use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::*;
 use helpers::exact;
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
-fn write(schema: &SchemaRef, batch: &RecordBatch, props: WriterProperties) -> Vec<u8> {
+fn write(schema: &SchemaRef, batch: &RecordBatch, props: WriteOptions) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut w =
-        par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(schema), Some(props)).unwrap();
+    let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(schema), props).unwrap();
     w.write(batch).unwrap();
-    w.close().unwrap();
+    w.finish().unwrap();
     out
 }
 
@@ -67,15 +66,13 @@ fn buffers_ending_at_last_value() {
             .unwrap();
 
             for props in [
-                WriterProperties::default(),
-                WriterProperties::builder()
-                    .set_dictionary_enabled(false)
-                    .set_write_page_header_statistics(true)
-                    .build(),
-                WriterProperties::builder()
-                    .set_statistics_enabled(EnabledStatistics::Chunk)
-                    .set_data_page_row_count_limit(2)
-                    .build(),
+                WriteOptions::default(),
+                WriteOptions::new()
+                    .with_dictionary(false)
+                    .with_page_header_statistics(true),
+                WriteOptions::new()
+                    .with_statistics(StatisticsLevel::Chunk)
+                    .with_data_page_rows(2),
             ] {
                 let file = write(&schema, &batch, props);
                 let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReader::try_new(
@@ -94,7 +91,7 @@ fn buffers_ending_at_last_value() {
                 .enumerate()
             {
                 let sb = batch.slice(slice.0, slice.1);
-                let file = write(&schema, &sb, WriterProperties::default());
+                let file = write(&schema, &sb, WriteOptions::default());
                 let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReader::try_new(
                     bytes::Bytes::from(file),
                     1024,
@@ -134,7 +131,7 @@ fn fixed_width_exact_buffers() {
 
         for s in [(0, n), (n / 3, n - n / 3), (n - 1, 1)] {
             let sb = batch.slice(s.0, s.1);
-            let file = write(&schema, &sb, WriterProperties::default());
+            let file = write(&schema, &sb, WriteOptions::default());
             let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReader::try_new(
                 bytes::Bytes::from(file),
                 1024,

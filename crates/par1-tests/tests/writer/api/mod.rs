@@ -3,7 +3,7 @@
 mod chunks;
 mod error_contract;
 mod invalid_input;
-mod native_api;
+mod lifecycle;
+mod metadata;
 mod page_checksums;
 mod sink_errors;
-mod writer_api;

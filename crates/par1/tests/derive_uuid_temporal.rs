@@ -23,9 +23,6 @@ use par1::row::{ParquetRead, ScalarValue};
 use par1::{ParquetRead as DeriveRead, ParquetRow, RowReader, read_from_bytes, write_to_bytes};
 use uuid::Uuid;
 
-// ---------------------------------------------------------------------------
-// UUID
-
 #[derive(Debug, PartialEq, ParquetRow)]
 struct UuidRecord {
     #[parquet(bloom)]
@@ -146,9 +143,6 @@ fn uuid_roundtrip_footer_logical_types_strictness_and_filters() {
         .unwrap();
     assert_eq!(subset, vec![ReadUuidOnly { id: u1 }]);
 }
-
-// ---------------------------------------------------------------------------
-// jiff & chrono symmetry, interop, defaults, unit overrides, floor rounding
 
 #[derive(Debug, PartialEq, ParquetRow)]
 struct JiffDefaults {
@@ -424,9 +418,6 @@ fn unit_overrides_cross_unit_reads_and_error_cases() {
     let reader = JiffDateOnly::bind_batch(&batch).unwrap();
     assert!(par1::row::RowBatchReader::read_row(&reader, 0).is_err());
 }
-
-// ---------------------------------------------------------------------------
-// Exact temporal filter tightening
 
 #[derive(Debug, PartialEq, ParquetRow)]
 struct TimedRow {

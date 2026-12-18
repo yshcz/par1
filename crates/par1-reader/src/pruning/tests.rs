@@ -114,9 +114,6 @@ use crate::filter::{ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder
 use crate::metadata::{PageIndexProvider, PreparedMetadata, SchemaOptions, Utf8Mode};
 use crate::settings::Projection;
 
-// ---------------------------------------------------------------------------
-// Test metadata fixtures
-
 #[derive(Debug, Default)]
 struct TestPageIndex {
     col: HashMap<(usize, usize), Arc<ColumnIndex>>,
@@ -271,9 +268,6 @@ fn eval_single_predicate(
     };
     prune_stats_pred(compiled, &resolved)
 }
-
-// ---------------------------------------------------------------------------
-// 1. PARQUET-686, PARQUET-251/297, PARQUET-1026, and footer column_orders
 
 #[test]
 fn parquet_686_legacy_decimal_flba_distrusted() {
@@ -641,9 +635,6 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 2. FLBA length validation, min > max discard, empty BYTE_ARRAY decimal
-
 #[test]
 fn invalid_flba_length_and_inverted_min_max_are_discarded() {
     let schema = schema_with_fields(vec![
@@ -730,9 +721,6 @@ fn empty_byte_array_decimal_decodes_as_zero_without_panic() {
         PruningResult::AllExcluded
     );
 }
-
-// ---------------------------------------------------------------------------
-// 3. Float NaN & ±0.0 rules (TYPE_DEFINED_ORDER and IEEE_754_TOTAL_ORDER)
 
 #[test]
 fn float_nan_not_eq_and_not_in_require_known_zero_nan_count() {
@@ -1061,9 +1049,6 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
         PruningResult::AllMatched
     );
 }
-
-// ---------------------------------------------------------------------------
-// 4. Open range, Utf8Mode::Replace, UInt8 Eq(-1), FLOAT16, INT32->UInt8, StartsWith
 
 #[test]
 fn open_range_bound_is_partial_not_all_matched() {
@@ -1446,9 +1431,6 @@ fn starts_with_pruning_and_all_ff_prefix() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 5. StatisticsConverter API (dictionary unwrap, Date64, exactness, page index)
-
 #[test]
 fn statistics_converter_rg_and_page_arrays() {
     let schema = schema_with_fields(vec![
@@ -1630,9 +1612,6 @@ fn statistics_converter_rg_and_page_arrays() {
     assert!(p1.min.is_none());
 }
 
-// ---------------------------------------------------------------------------
-// 6. Row-group conjunction (`eval_row_group_stats`) & `AllMatched` gating
-
 #[test]
 fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     let schema = schema_with_fields(vec![
@@ -1805,9 +1784,6 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     );
     assert_eq!(eval_contradictory.outcome, RowGroupStatsOutcome::Excluded);
 }
-
-// ---------------------------------------------------------------------------
-// 7. Linear Page Index pruning (`pruning/page_index.rs`)
 
 fn chunk_with_range(
     num_values: i64,
@@ -2205,9 +2181,6 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
         }
     );
 }
-
-// ---------------------------------------------------------------------------
-// 8. Whole-SBBF Bloom filter probing (`check_bloom_filter` & `eval_bloom_filters`)
 
 #[test]
 fn check_bloom_filter_plain_types_signed_zero_dual_probe_nan_and_errors() {
@@ -2819,9 +2792,6 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         super::bloom::BloomPruningResult::Excluded
     );
 }
-
-// ---------------------------------------------------------------------------
-// Single-leaf page-index helpers and edge-case tests
 
 struct PageSpec {
     null_page: bool,

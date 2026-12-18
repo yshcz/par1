@@ -51,9 +51,6 @@ pub(crate) struct RowGroupStatsPrune {
     pub(crate) matched_filters: Vec<bool>,
 }
 
-// ---------------------------------------------------------------------------
-// Unified 3-value statistics pruning
-
 /// Checks one compiled predicate against validated row-group or page
 /// statistics using 3-value semantics:
 /// - 0 passable values -> [`PruningResult::AllExcluded`]

@@ -18,9 +18,9 @@ use bytes::Bytes;
 use helpers::{array_of, rng};
 use invariants::failures;
 use invariants::reference::compare_levels;
-use par1_compat::ArrowWriterOptions;
+use par1_arrow::writer::{DataPageVersion, ParquetWriter, WriteOptions};
+use par1_tests::reference::write_reference_file;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
-use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::RngExt;
 use rand::rngs::StdRng;
 
@@ -138,47 +138,29 @@ fn embeds_schema(base: &DataType) -> bool {
 fn write_new(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    props: &WriteOptions,
     embed: bool,
 ) -> Bytes {
-    let options = ArrowWriterOptions::new()
-        .with_properties(props.clone())
-        .with_skip_arrow_metadata(!embed);
-
+    let options = props.clone().with_embed_arrow_schema(embed);
     let mut out = Vec::new();
-    let mut w =
-        par1_compat::ArrowWriter::try_new_with_options(&mut out, Arc::clone(schema), options)
-            .unwrap();
+    let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(schema), options).unwrap();
 
     for b in batches {
         w.write(b).unwrap();
     }
 
-    w.close().unwrap();
+    w.finish().unwrap();
     Bytes::from(out)
 }
 
 fn write_old(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    props: &WriteOptions,
     embed: bool,
 ) -> Bytes {
-    let options = parquet::arrow::arrow_writer::ArrowWriterOptions::new()
-        .with_properties(props.clone())
-        .with_skip_arrow_metadata(!embed);
-
-    let mut out = Vec::new();
-    let mut w =
-        parquet::arrow::ArrowWriter::try_new_with_options(&mut out, Arc::clone(schema), options)
-            .unwrap();
-
-    for b in batches {
-        w.write(b).unwrap();
-    }
-
-    w.close().unwrap();
-    Bytes::from(out)
+    let options = props.clone().with_embed_arrow_schema(embed);
+    write_reference_file(schema, batches, Some(&options)).unwrap()
 }
 
 /// The one column of `file`, as values of `data_type`.
@@ -208,7 +190,7 @@ fn check(
     ctx: &str,
     array: ArrayRef,
     expected: ArrayRef,
-    props: &WriterProperties,
+    props: &WriteOptions,
     lens: &[usize],
 ) -> Vec<String> {
     let embed = embeds_schema(expected.data_type());
@@ -258,16 +240,11 @@ fn layers_of_dictionaries_and_runs_match_the_reference() {
         DataType::Null,
     ];
     let settings = [
-        WriterProperties::builder()
-            .set_data_page_row_count_limit(500)
-            .build(),
-        WriterProperties::builder()
-            .set_dictionary_page_size_limit(64)
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .build(),
-        WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .build(),
+        WriteOptions::new().with_data_page_rows(500),
+        WriteOptions::new()
+            .with_dictionary_page_bytes(64)
+            .with_data_page_version(DataPageVersion::V2),
+        WriteOptions::new().with_dictionary(false),
     ];
 
     for data_type in &types {

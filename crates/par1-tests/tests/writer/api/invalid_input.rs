@@ -21,7 +21,8 @@ use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
 use arrow::datatypes::*;
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use bytes::Bytes;
-use parquet::file::properties::WriterProperties;
+use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, WriteOptions};
+use par1_tests::reference::write_reference_file;
 use rand::RngExt;
 use rand::rngs::StdRng;
 
@@ -68,11 +69,10 @@ fn ree_unchecked(ends: Vec<i32>, len: usize, values: ArrayRef) -> ArrayRef {
     make_array(unsafe { data.build_unchecked() })
 }
 
-fn props() -> WriterProperties {
-    WriterProperties::builder()
-        .set_bloom_filter_enabled(true)
-        .set_write_row_group_number_distinct_values(true)
-        .build()
+fn options() -> WriteOptions {
+    WriteOptions::new()
+        .with_bloom_filter(Some(BloomFilterOptions::new()))
+        .with_row_group_distinct_counts(true)
 }
 
 fn write_new(a: &ArrayRef) -> std::thread::Result<Result<Vec<u8>, String>> {
@@ -92,10 +92,10 @@ fn write_new(a: &ArrayRef) -> std::thread::Result<Result<Vec<u8>, String>> {
         )
         .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        let mut w = par1_compat::ArrowWriter::try_new(&mut out, schema, Some(props()))
-            .map_err(|e| e.to_string())?;
+        let mut w =
+            ParquetWriter::try_new_with(&mut out, schema, options()).map_err(|e| e.to_string())?;
         w.write(&b).map_err(|e| e.to_string())?;
-        w.close().map_err(|e| e.to_string())?;
+        w.finish().map_err(|e| e.to_string())?;
 
         Ok(out)
     }))
@@ -112,12 +112,10 @@ fn write_old(a: &ArrayRef) -> Option<Vec<u8>> {
         )]));
 
         let b = RecordBatch::try_new(Arc::clone(&schema), vec![a]).ok()?;
-        let mut out = Vec::new();
-        let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, schema, Some(props())).ok()?;
-        w.write(&b).ok()?;
-        w.close().ok()?;
-
-        Some(out)
+        let opts = options();
+        write_reference_file(&schema, &[b], Some(&opts))
+            .ok()
+            .map(|bytes| bytes.to_vec())
     }))
     .ok()
     .flatten()
@@ -272,7 +270,7 @@ fn run_ends_short_of_len() {
 
     let b = RecordBatch::try_new(Arc::clone(&schema), vec![ree]).unwrap();
     let mut out = Vec::new();
-    let mut w = par1_compat::ArrowWriter::try_new(&mut out, schema, None).unwrap();
+    let mut w = ParquetWriter::try_new(&mut out, schema).unwrap();
     let r = w.write(&b);
     assert!(r.is_err(), "{r:?}");
 }

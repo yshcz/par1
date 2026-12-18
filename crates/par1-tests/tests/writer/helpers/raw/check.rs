@@ -13,45 +13,38 @@ use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
 use common::{concat, pick, read, summarize};
-use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::file::metadata::{KeyValue, SortingColumn};
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use parquet::schema::types::ColumnPath;
+use par1_arrow::schema::arrow_to_parquet_schema;
+use par1_arrow::writer::{
+    ColumnOptions, ColumnPath, Compression, DataPageVersion, Encoding, KeyValue, ParquetWriter,
+    SortingColumn, StatisticsLevel, WriteOptions, ZstdLevel,
+};
+use par1_tests::reference::write_reference_file;
 use rand::RngExt;
 use rand::rngs::StdRng;
 
 pub fn try_new(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    p: &WriterProperties,
+    p: &WriteOptions,
 ) -> Result<Bytes, String> {
     let mut out = Vec::new();
-    let mut w = par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(schema), Some(p.clone()))
+    let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(schema), p.clone())
         .map_err(|e| e.to_string())?;
 
     for b in batches {
         w.write(b).map_err(|e| e.to_string())?;
     }
 
-    w.close().map_err(|e| e.to_string())?;
+    w.finish().map_err(|e| e.to_string())?;
     Ok(Bytes::from(out))
 }
 
 pub fn try_old(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    p: &WriterProperties,
+    p: &WriteOptions,
 ) -> Result<Bytes, String> {
-    let mut out = Vec::new();
-    let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(schema), Some(p.clone()))
-        .map_err(|e| e.to_string())?;
-
-    for b in batches {
-        w.write(b).map_err(|e| e.to_string())?;
-    }
-
-    w.close().map_err(|e| e.to_string())?;
-    Ok(Bytes::from(out))
+    write_reference_file(schema, batches, Some(p)).map_err(|e| e.to_string())
 }
 
 fn codec(rng: &mut StdRng) -> Compression {
@@ -67,87 +60,79 @@ fn codec(rng: &mut StdRng) -> Compression {
 }
 
 /// Random properties; per-column ones address the real leaf `paths`.
-pub fn props(rng: &mut StdRng, paths: &[ColumnPath]) -> WriterProperties {
-    let mut b = WriterProperties::builder();
+pub fn props(rng: &mut StdRng, paths: &[ColumnPath]) -> WriteOptions {
+    let mut b = WriteOptions::new();
 
     if rng.random_bool(0.3) {
-        b = b.set_dictionary_enabled(false);
+        b = b.with_dictionary(false);
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_data_page_size_limit(pick(rng, &[1, 50, 1000, 4096]));
+        b = b.with_data_page_bytes(pick(rng, &[1, 50, 1000, 4096]));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_data_page_row_count_limit(pick(rng, &[1, 2, 7, 64, 333]));
+        b = b.with_data_page_rows(pick(rng, &[1, 2, 7, 64, 333]));
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_dictionary_page_size_limit(pick(rng, &[0, 1, 16, 100, 1000]));
+        b = b.with_dictionary_page_bytes(pick(rng, &[0, 1, 16, 100, 1000]));
     }
 
     let stats = [
-        EnabledStatistics::Page,
-        EnabledStatistics::Page,
-        EnabledStatistics::Chunk,
-        EnabledStatistics::None,
+        StatisticsLevel::Page,
+        StatisticsLevel::Page,
+        StatisticsLevel::Chunk,
+        StatisticsLevel::None,
     ];
-    b = b.set_statistics_enabled(pick(rng, &stats));
+    b = b.with_statistics(pick(rng, &stats));
 
     if rng.random_bool(0.5) {
-        b = b.set_write_page_header_statistics(true);
+        b = b.with_page_header_statistics(true);
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_statistics_truncate_length(pick(rng, &[None, Some(1), Some(2), Some(5)]));
+        b = b.with_statistics_truncate_length(pick(rng, &[None, Some(1), Some(2), Some(5)]));
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_column_index_truncate_length(pick(rng, &[None, Some(1), Some(3)]));
+        b = b.with_column_index_truncate_length(pick(rng, &[None, Some(1), Some(3)]));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_max_row_group_row_count(pick(rng, &[Some(1), Some(3), Some(17), Some(100)]));
+        b = b.with_max_row_group_rows(pick(rng, &[Some(1), Some(3), Some(17), Some(100)]));
     }
 
     if rng.random_bool(0.1) {
-        b = b.set_max_row_group_bytes(Some(pick(rng, &[1, 1000, 64 << 10])));
+        b = b.with_max_row_group_bytes(Some(pick(rng, &[1, 1000, 64 << 10])));
     }
 
     if rng.random_bool(0.2) {
-        b = b.set_offset_index_disabled(true);
+        b = b.with_offset_index(false);
     }
 
     if rng.random_bool(0.2) {
-        b = b.set_coerce_types(true);
-    }
-
-    if rng.random_bool(0.3) {
-        b = b.set_write_batch_size(pick(rng, &[1, 7, 64]));
+        b = b.with_coerce_types(true);
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+        b = b.with_data_page_version(DataPageVersion::V2);
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_compression(codec(rng));
+        b = b.with_compression(codec(rng));
     }
 
     if rng.random_bool(0.1) {
         b = b
-            .set_created_by("raw".to_string())
-            .set_key_value_metadata(Some(vec![KeyValue::new("k".into(), "v".to_string())]))
-            .set_write_path_in_schema(false);
+            .with_created_by("raw")
+            .with_key_value_metadata([KeyValue::new("k".into(), Some("v".to_string()))])
+            .with_write_path_in_schema(false);
     }
 
     if rng.random_bool(0.1) && !paths.is_empty() {
         let column = rng.random_range(0..paths.len()) as i32;
-        b = b.set_sorting_columns(Some(vec![SortingColumn {
-            column_idx: column,
-            descending: true,
-            nulls_first: false,
-        }]));
+        b = b.with_sorting_columns(vec![SortingColumn::new(column, true, false)]);
     }
 
     for path in paths {
@@ -155,25 +140,22 @@ pub fn props(rng: &mut StdRng, paths: &[ColumnPath]) -> WriterProperties {
             continue;
         }
 
-        let path = || path.clone();
-
-        b = match rng.random_range(0..9) {
-            7 => b.set_column_compression(path(), codec(rng)),
-            8 => b.set_column_data_page_v2_compression_ratio_threshold(
-                path(),
-                pick(rng, &[0.01, 1.0, 2.0]),
-            ),
-            0 => b.set_column_dictionary_enabled(path(), rng.random_bool(0.5)),
-            1 => b.set_column_dictionary_page_size_limit(path(), pick(rng, &[1, 100, 4096])),
-            2 => b.set_column_data_page_size_limit(path(), pick(rng, &[1, 100, 4096])),
-            3 => b.set_column_data_page_row_count_limit(path(), pick(rng, &[1, 5, 1000])),
-            4 => b.set_column_statistics_enabled(path(), pick(rng, &stats)),
-            5 => b.set_column_write_page_header_statistics(path(), rng.random_bool(0.5)),
-            _ => b.set_column_encoding(path(), Encoding::PLAIN),
+        let col = match rng.random_range(0..9) {
+            7 => ColumnOptions::new().with_compression(codec(rng)),
+            8 => ColumnOptions::new()
+                .with_page_v2_compression_ratio_threshold(pick(rng, &[0.01, 1.0, 2.0])),
+            0 => ColumnOptions::new().with_dictionary(rng.random_bool(0.5)),
+            1 => ColumnOptions::new().with_dictionary_page_bytes(pick(rng, &[1, 100, 4096])),
+            2 => ColumnOptions::new().with_data_page_bytes(pick(rng, &[1, 100, 4096])),
+            3 => ColumnOptions::new().with_data_page_rows(pick(rng, &[1, 5, 1000])),
+            4 => ColumnOptions::new().with_statistics(pick(rng, &stats)),
+            5 => ColumnOptions::new().with_page_header_statistics(rng.random_bool(0.5)),
+            _ => ColumnOptions::new().with_encoding(Encoding::PLAIN),
         };
+        b = b.with_column(path.clone(), col);
     }
 
-    b.build()
+    b
 }
 
 fn split(rng: &mut StdRng, batch: &RecordBatch) -> Vec<RecordBatch> {
@@ -197,14 +179,11 @@ fn split(rng: &mut StdRng, batch: &RecordBatch) -> Vec<RecordBatch> {
 }
 
 pub fn leaf_paths(schema: &SchemaRef, coerce: bool) -> Vec<ColumnPath> {
-    let descr = parquet::arrow::ArrowSchemaConverter::new()
-        .with_coerce_types(coerce)
-        .convert(schema)
-        .unwrap();
+    let descr = arrow_to_parquet_schema(schema, coerce, None).unwrap();
     descr.columns().iter().map(|c| c.path().clone()).collect()
 }
 
-pub fn case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriterProperties) {
+pub fn case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriteOptions) {
     let mut p = Params::default();
     let mut rng0: StdRng = rand::SeedableRng::seed_from_u64(seed.wrapping_mul(0x9e37_79b9));
     p.depth = pick(&mut rng0, &[1, 2, 3, 3, 4]);
@@ -251,13 +230,7 @@ pub fn case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriterPrope
     let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
     let coerce = g.rng.random_bool(0.2);
     let paths = leaf_paths(&schema, coerce);
-    let mut wp = props(&mut g.rng, &paths);
-
-    if coerce {
-        wp = wp.into_builder().set_coerce_types(true).build();
-    } else if wp.coerce_types() {
-        wp = wp.into_builder().set_coerce_types(false).build();
-    }
+    let wp = props(&mut g.rng, &paths).with_coerce_types(coerce);
 
     let batches = split(&mut g.rng, &batch);
     (schema, batch, batches, wp)
@@ -267,7 +240,7 @@ pub fn check_case(
     seed: u64,
     schema: SchemaRef,
     batches: Vec<RecordBatch>,
-    p: WriterProperties,
+    p: WriteOptions,
 ) -> Vec<String> {
     let types = || {
         let t: Vec<_> = schema.fields().iter().map(|f| f.to_string()).collect();

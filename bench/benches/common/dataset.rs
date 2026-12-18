@@ -442,10 +442,6 @@ fn column_index(schema: &SchemaDescriptor, name: &str) -> usize {
         .unwrap_or_else(|| panic!("column not found in schema: {name}"))
 }
 
-// ---------------------------------------------------------------------------
-// Core execution & verification (old: ParquetPushDecoder vs new: ParquetReader)
-// ---------------------------------------------------------------------------
-
 struct PreparedQuery<'a> {
     query: &'a Query,
     pq_projection: ProjectionMask,
@@ -661,10 +657,6 @@ fn hash_column(column: &dyn Array, hasher: &mut DefaultHasher) {
     }
     panic!("unsupported column type: {:?}", column.data_type());
 }
-
-// ---------------------------------------------------------------------------
-// Drivers (PAR1_BEST alternating best-of-N and default Criterion)
-// ---------------------------------------------------------------------------
 
 fn selected_queries(spec: &DatasetBench) -> Vec<&'static Query> {
     let raw_suites = std::env::var("PAR1_BENCH_SUITES").unwrap_or_default();

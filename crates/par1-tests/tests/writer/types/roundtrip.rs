@@ -1,4 +1,4 @@
-//! Files written by `parquet_writer` read back with `parquet`'s reader.
+//! Files written by `par1_arrow::writer` read back with `parquet`'s reader.
 
 use crate::helpers;
 
@@ -9,21 +9,19 @@ use arrow::buffer::NullBuffer;
 use arrow::datatypes::*;
 use bytes::Bytes;
 use helpers::*;
-use par1_compat::{ArrowWriter, ColumnEncoder, LeafColumn};
-use parquet::arrow::ArrowSchemaConverter;
+use par1_arrow::writer::{
+    Compression, Encoding, LeafColumn, ParquetError, ParquetWriter, StatisticsLevel, WriteOptions,
+};
+use par1_format::errors::ParquetErrorKind;
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
-use parquet::basic::{Compression, Encoding, PageType};
-use parquet::errors::ParquetError;
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::basic::{Encoding as PqEncoding, PageType};
 use parquet::file::statistics::Statistics;
-use parquet::file::writer::SerializedFileWriter;
 use rand::RngExt;
 
-fn small_pages() -> WriterProperties {
-    WriterProperties::builder()
-        .set_data_page_row_count_limit(700)
-        .set_max_row_group_row_count(Some(4000))
-        .build()
+fn small_pages() -> WriteOptions {
+    WriteOptions::new()
+        .with_data_page_rows(700)
+        .with_max_row_group_rows(Some(4000))
 }
 
 #[test]
@@ -165,10 +163,9 @@ fn pages_and_row_groups() {
         })
         .collect();
 
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(1000)
-        .set_max_row_group_row_count(Some(12_345))
-        .build();
+    let props = WriteOptions::new()
+        .with_data_page_rows(1000)
+        .with_max_row_group_rows(Some(12_345));
 
     let file = check_roundtrip(&schema, &batches, Some(props));
     let (_, metadata) = read(&file);
@@ -189,10 +186,9 @@ fn pages_and_row_groups() {
     assert_eq!(pages, 13);
 
     // The byte limit caps pages too: 4000 bytes hold 1000 INT32 values.
-    let props = WriterProperties::builder()
-        .set_data_page_size_limit(4000)
-        .set_max_row_group_bytes(Some(100_000))
-        .build();
+    let props = WriteOptions::new()
+        .with_data_page_bytes(4000)
+        .with_max_row_group_bytes(Some(100_000));
 
     let file = check_roundtrip(&schema, &batches, Some(props));
     let (_, metadata) = read(&file);
@@ -263,34 +259,33 @@ fn statistics_settings() {
     )];
 
     for level in [
-        EnabledStatistics::None,
-        EnabledStatistics::Chunk,
-        EnabledStatistics::Page,
+        StatisticsLevel::None,
+        StatisticsLevel::Chunk,
+        StatisticsLevel::Page,
     ] {
-        for offset_index_disabled in [false, true] {
-            let props = WriterProperties::builder()
-                .set_statistics_enabled(level)
-                .set_offset_index_disabled(offset_index_disabled)
-                .set_write_page_header_statistics(true)
-                .build();
+        for offset_index in [true, false] {
+            let props = WriteOptions::new()
+                .with_statistics(level)
+                .with_offset_index(offset_index)
+                .with_page_header_statistics(true);
 
             let file = check_roundtrip(&schema, &batches, Some(props));
             let (_, metadata) = read(&file);
             let column = metadata.row_group(0).column(0);
             assert_eq!(
                 column.statistics().is_some(),
-                level != EnabledStatistics::None
+                level != StatisticsLevel::None
             );
             assert_eq!(
                 column.definition_level_histogram().is_some(),
-                level != EnabledStatistics::None
+                level != StatisticsLevel::None
             );
             let page_index = metadata.page_index_for_row_group(0);
             assert_eq!(
                 page_index.column_index(0).is_some(),
-                level == EnabledStatistics::Page
+                level == StatisticsLevel::Page
             );
-            let has_offsets = !offset_index_disabled || level == EnabledStatistics::Page;
+            let has_offsets = offset_index || level == StatisticsLevel::Page;
             assert_eq!(page_index.offset_index(0).is_some(), has_offsets);
         }
     }
@@ -339,7 +334,7 @@ fn coerced_date64() {
         Some(86_400_000 * 20_000),
     ]);
 
-    let props = WriterProperties::builder().set_coerce_types(true).build();
+    let props = WriteOptions::new().with_coerce_types(true);
     let file = check_roundtrip(
         &schema,
         &[batch(&schema, Arc::new(days))],
@@ -349,13 +344,13 @@ fn coerced_date64() {
     let (_, metadata) = read(&file);
     let descr = metadata.file_metadata().schema_descr().column(0);
     assert_eq!(descr.physical_type(), parquet::basic::Type::INT32);
-    let old = write_old(&schema, &[read(&file).0], Some(props));
+    let old = write_old(&schema, &[read(&file).0], Some(&props));
     assert_eq!(summarize(&read(&old).1), summarize(&metadata));
 }
 
-fn nyi(result: Result<ArrowWriter<Vec<u8>>, ParquetError>) {
+fn nyi(result: Result<ParquetWriter<Vec<u8>>, ParquetError>) {
     match result {
-        Err(ParquetError::NYI(_)) => {}
+        Err(e) if matches!(e.kind(), ParquetErrorKind::NYI(_)) => {}
         other => panic!("expected NYI, got {other:?}"),
     }
 }
@@ -366,44 +361,38 @@ fn unsupported_returns_nyi() {
         DataType::Interval(IntervalUnit::MonthDayNano),
         DataType::FixedSizeBinary(0),
     ] {
-        nyi(ArrowWriter::try_new(
+        nyi(ParquetWriter::try_new(
             Vec::new(),
             schema_of(&data_type, true),
-            None,
         ));
     }
 
     let schema = schema_of(&DataType::Int32, true);
-    let props = [WriterProperties::builder()
-        .set_compression(Compression::LZO)
-        .build()];
+    let props = [WriteOptions::new().with_compression(Compression::LZO)];
 
     for props in props {
-        nyi(ArrowWriter::try_new(
+        nyi(ParquetWriter::try_new_with(
             Vec::new(),
             Arc::clone(&schema),
-            Some(props),
+            props,
         ));
     }
 
-    let alp = WriterProperties::builder()
-        .set_encoding(Encoding::ALP)
-        .build();
+    let alp = WriteOptions::new().with_encoding(Encoding::ALP);
 
     let doubles = schema_of(&DataType::Float64, true);
-    nyi(ArrowWriter::try_new(Vec::new(), doubles, Some(alp)));
-    let plain = WriterProperties::builder()
-        .set_encoding(Encoding::PLAIN)
-        .set_dictionary_enabled(false)
-        .build();
+    nyi(ParquetWriter::try_new_with(Vec::new(), doubles, alp));
+    let plain = WriteOptions::new()
+        .with_encoding(Encoding::PLAIN)
+        .with_dictionary(false);
 
-    ArrowWriter::try_new(Vec::new(), schema, Some(plain)).unwrap();
+    ParquetWriter::try_new_with(Vec::new(), schema, plain).unwrap();
 }
 
 #[test]
 fn invalid_input_is_an_error() {
     let schema = schema_of(&DataType::Int32, false);
-    let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None).unwrap();
+    let mut writer = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
     let nulls = RecordBatch::try_new(
         schema_of(&DataType::Int32, true),
         vec![Arc::new(Int32Array::from(vec![Some(1), None]))],
@@ -421,9 +410,9 @@ fn invalid_input_is_an_error() {
     let ok = batch(&schema, Arc::new(Int32Array::from(vec![7])));
     writer.write(&ok).unwrap();
     let mut out = Vec::new();
-    let mut writer2 = ArrowWriter::try_new(&mut out, Arc::clone(&schema), None).unwrap();
+    let mut writer2 = ParquetWriter::try_new(&mut out, Arc::clone(&schema)).unwrap();
     writer2.write(&ok).unwrap();
-    writer2.close().unwrap();
+    writer2.finish().unwrap();
     let (data, _) = read(&Bytes::from(out));
     assert_eq!(data, ok);
 }
@@ -461,13 +450,9 @@ fn parallel_column_encoders() {
         })
         .collect();
 
-    let mut props = WriterProperties::default();
-    let parquet = ArrowSchemaConverter::new().convert(&schema).unwrap();
-    let mut encoders = ColumnEncoder::try_new_for_schema(&schema, &parquet, &props).unwrap();
-    parquet::arrow::add_encoded_arrow_schema_to_metadata(&schema, &mut props);
     let mut out = Vec::new();
-    let mut writer =
-        SerializedFileWriter::new(&mut out, parquet.root_schema_ptr(), Arc::new(props)).unwrap();
+    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema)).unwrap();
+    let mut encoders = writer.column_encoders().unwrap();
 
     for batches in &row_groups {
         let chunks = std::thread::scope(|s| {
@@ -494,17 +479,17 @@ fn parallel_column_encoders() {
                 .collect::<Vec<_>>()
         });
 
-        let mut row_group = writer.next_row_group().unwrap();
+        let mut row_group = writer.begin_row_group().unwrap();
         for (encoder, mut chunk) in encoders.iter_mut().zip(chunks) {
-            chunk.append_to_row_group(&mut row_group).unwrap();
-            assert!(chunk.append_to_row_group(&mut row_group).is_err());
+            row_group.append(&mut chunk).unwrap();
+            assert!(row_group.append(&mut chunk).is_err());
             encoder.recycle(chunk);
         }
 
-        row_group.close().unwrap();
+        row_group.finish().unwrap();
     }
 
-    writer.close().unwrap();
+    writer.finish().unwrap();
 
     let all: Vec<RecordBatch> = row_groups.into_iter().flatten().collect();
     let (actual, metadata) = read(&Bytes::from(out));
@@ -512,10 +497,8 @@ fn parallel_column_encoders() {
     assert_eq!(metadata.num_row_groups(), 3);
     check_page_index(&metadata);
 
-    // The same rows through `ArrowWriter` give the same file.
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(12_000))
-        .build();
+    // The same rows through `ParquetWriter::write` give the same file.
+    let props = WriteOptions::new().with_max_row_group_rows(Some(12_000));
 
     let via_writer = write_new(&schema, &all, Some(props));
     assert_eq!(summarize(&read(&via_writer).1), summarize(&metadata));
@@ -558,14 +541,7 @@ fn empty_strings_empty_input_and_all_null() {
         let schema = schema_of(&data_type, true);
         let empty: Vec<Option<Vec<u8>>> = vec![Some(vec![]), None, Some(vec![]), Some(vec![])];
 
-        for props in [
-            None,
-            Some(
-                WriterProperties::builder()
-                    .set_dictionary_enabled(false)
-                    .build(),
-            ),
-        ] {
+        for props in [None, Some(WriteOptions::new().with_dictionary(false))] {
             let file = check_roundtrip(
                 &schema,
                 &[batch(&schema, byte_array(&data_type, &empty))],
@@ -613,11 +589,10 @@ fn values_longer_than_a_page() {
     let batches = vec![batch(&schema, strings(values))];
 
     for dictionary in [false, true] {
-        let props = WriterProperties::builder()
-            .set_dictionary_enabled(dictionary)
-            .set_data_page_size_limit(1000)
-            .set_dictionary_page_size_limit(5000)
-            .build();
+        let props = WriteOptions::new()
+            .with_dictionary(dictionary)
+            .with_data_page_bytes(1000)
+            .with_dictionary_page_bytes(5000);
 
         let file = check_roundtrip(&schema, &batches, Some(props));
         let (_, metadata) = read(&file);
@@ -643,12 +618,15 @@ fn chunk_keeps_its_dictionary() {
     let file = check_roundtrip(&schema, &batches, None);
     assert_eq!(has_dictionary(&file), vec![true]);
     let (encodings, pages) = shapes(&file).remove(0);
-    assert_eq!(encodings, vec![Encoding::PLAIN, Encoding::RLE_DICTIONARY]);
+    assert_eq!(
+        encodings,
+        vec![PqEncoding::PLAIN, PqEncoding::RLE_DICTIONARY]
+    );
     assert_eq!(
         pages,
         vec![
-            (PageType::DICTIONARY_PAGE, Encoding::PLAIN),
-            (PageType::DATA_PAGE, Encoding::RLE_DICTIONARY)
+            (PageType::DICTIONARY_PAGE, PqEncoding::PLAIN),
+            (PageType::DATA_PAGE, PqEncoding::RLE_DICTIONARY)
         ]
     );
     let old = write_old(&schema, &batches, None);
@@ -675,14 +653,14 @@ fn chunk_abandons_dictionary_before_any_page() {
         let file = check_roundtrip(&schema, &batches, None);
         assert_eq!(has_dictionary(&file), vec![false]);
         let (encodings, pages) = shapes(&file).remove(0);
-        let mut expected = vec![Encoding::PLAIN];
+        let mut expected = vec![PqEncoding::PLAIN];
 
         if nullable {
-            expected.push(Encoding::RLE);
+            expected.push(PqEncoding::RLE);
         }
 
         assert_eq!(encodings, expected);
-        assert_eq!(pages, vec![(PageType::DATA_PAGE, Encoding::PLAIN)]);
+        assert_eq!(pages, vec![(PageType::DATA_PAGE, PqEncoding::PLAIN)]);
     }
 }
 
@@ -692,27 +670,30 @@ fn dictionary_page_limit_falls_back_to_plain() {
     // dictionary outgrows 10 kB within the first check interval
     let schema = schema_of(&DataType::Utf8, true);
     let values = repeated(5000, 4);
-    let props = WriterProperties::builder()
-        .set_dictionary_page_size_limit(10_000)
-        .set_data_page_row_count_limit(1000)
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary_page_bytes(10_000)
+        .with_data_page_rows(1000);
 
     let batches = vec![batch(&schema, strings(values))];
     let file = check_roundtrip(&schema, &batches, Some(props.clone()));
     let (encodings, pages) = shapes(&file).remove(0);
     assert_eq!(
         encodings,
-        vec![Encoding::PLAIN, Encoding::RLE, Encoding::RLE_DICTIONARY]
+        vec![
+            PqEncoding::PLAIN,
+            PqEncoding::RLE,
+            PqEncoding::RLE_DICTIONARY
+        ]
     );
     assert_eq!(
         pages,
         vec![
-            (PageType::DICTIONARY_PAGE, Encoding::PLAIN),
-            (PageType::DATA_PAGE, Encoding::RLE_DICTIONARY),
-            (PageType::DATA_PAGE, Encoding::PLAIN),
+            (PageType::DICTIONARY_PAGE, PqEncoding::PLAIN),
+            (PageType::DATA_PAGE, PqEncoding::RLE_DICTIONARY),
+            (PageType::DATA_PAGE, PqEncoding::PLAIN),
         ]
     );
-    let old = write_old(&schema, &batches, Some(props));
+    let old = write_old(&schema, &batches, Some(&props));
     assert_eq!(shapes(&old), shapes(&file));
     let metadata = read_full_metadata(&file);
     let stats = metadata
@@ -736,9 +717,7 @@ fn dictionary_decision_is_stateless_per_row_group() {
         .collect();
 
     values.extend(repeated(100, 9 * rows / 100));
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(rows))
-        .build();
+    let props = WriteOptions::new().with_max_row_group_rows(Some(rows));
 
     let batches = vec![batch(&schema, strings(values))];
     let file = check_roundtrip(&schema, &batches, Some(props));
@@ -755,9 +734,7 @@ fn dictionary_disabled() {
         .collect();
 
     let batches = vec![batch(&schema, byte_array(&DataType::Binary, &values))];
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .build();
+    let props = WriteOptions::new().with_dictionary(false);
 
     let file = check_roundtrip(&schema, &batches, Some(props));
     assert_eq!(has_dictionary(&file), vec![false]);
@@ -818,34 +795,33 @@ fn byte_statistics_settings() {
 
     for dictionary in [false, true] {
         for level in [
-            EnabledStatistics::None,
-            EnabledStatistics::Chunk,
-            EnabledStatistics::Page,
+            StatisticsLevel::None,
+            StatisticsLevel::Chunk,
+            StatisticsLevel::Page,
         ] {
-            let props = WriterProperties::builder()
-                .set_dictionary_enabled(dictionary)
-                .set_statistics_enabled(level)
-                .set_write_page_header_statistics(true)
-                .set_data_page_row_count_limit(4000)
-                .build();
+            let props = WriteOptions::new()
+                .with_dictionary(dictionary)
+                .with_statistics(level)
+                .with_page_header_statistics(true)
+                .with_data_page_rows(4000);
 
             let file = check_roundtrip(&schema, &batches, Some(props.clone()));
             let (_, metadata) = read(&file);
             let column = metadata.row_group(0).column(0);
             assert_eq!(
                 column.statistics().is_some(),
-                level != EnabledStatistics::None
+                level != StatisticsLevel::None
             );
             assert_eq!(
                 column.unencoded_byte_array_data_bytes().is_some(),
-                level != EnabledStatistics::None
+                level != StatisticsLevel::None
             );
             let page_index = metadata.page_index_for_row_group(0);
             assert_eq!(
                 page_index.column_index(0).is_some(),
-                level == EnabledStatistics::Page
+                level == StatisticsLevel::Page
             );
-            let old = write_old(&schema, &batches, Some(props));
+            let old = write_old(&schema, &batches, Some(&props));
             assert_eq!(summarize(&read(&old).1), summarize(&metadata));
         }
     }
@@ -860,11 +836,10 @@ fn column_index_matches_old_writer_on_single_pages() {
         let schema = schema_of(&data_type, true);
 
         for truncate in [None, Some(1), Some(5), Some(64)] {
-            let props = WriterProperties::builder()
-                .set_column_index_truncate_length(truncate)
-                .set_statistics_truncate_length(truncate)
-                .set_max_row_group_row_count(Some(300))
-                .build();
+            let props = WriteOptions::new()
+                .with_column_index_truncate_length(truncate)
+                .with_statistics_truncate_length(truncate)
+                .with_max_row_group_rows(Some(300));
 
             let batches: Vec<_> = (0..4)
                 .map(|_| {
@@ -898,14 +873,13 @@ fn byte_row_groups_by_size() {
         })
         .collect();
 
-    let props = WriterProperties::builder()
-        .set_max_row_group_bytes(Some(100_000))
-        .set_data_page_size_limit(10_000)
-        .build();
+    let props = WriteOptions::new()
+        .with_max_row_group_bytes(Some(100_000))
+        .with_data_page_bytes(10_000);
 
     let file = check_roundtrip(&schema, &batches, Some(props.clone()));
     let (_, metadata) = read(&file);
-    let old = write_old(&schema, &batches, Some(props));
+    let old = write_old(&schema, &batches, Some(&props));
     let (_, old) = read(&old);
     let sizes = |m: &parquet::file::metadata::ParquetMetaData| {
         m.row_groups()

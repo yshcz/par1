@@ -57,7 +57,6 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 
 mod column;
-pub mod compat;
 pub mod file;
 pub mod input;
 pub mod io;

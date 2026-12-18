@@ -1,16 +1,12 @@
-//! Seeded random files: every supported type, adversarial values and value
-//! ranges, slices, null patterns, writer properties (codecs and writer
-//! versions among them, value encodings, see [`with_encodings`], and bloom
-//! filters, see [`with_bloom_filters`]) and batch splits; and the same with nested columns of random shapes (see
-//! `helpers::nested`). Each file is checked against its
-//! stored levels and values (see `invariants`) and against the same rows
-//! written by `parquet::arrow::ArrowWriter`, down to the levels and values
-//! of each leaf column.
+//! Generate flat and nested batches from reproducible seeds. Cases vary
+//! data types, values, null patterns, slices, batch boundaries, page versions,
+//! codecs, encodings, and Bloom filters. Check each file's invariants and
+//! compare leaf levels and values with `parquet::arrow::ArrowWriter`.
 //!
-//! `PAR1_SEED` (default 0) and `PAR1_CASES` set the seeds run, for long
-//! sessions: `PAR1_SEED=1000 PAR1_CASES=5000 cargo test --release -p
-//! par1-writer --test fuzz`. `PAR1_VERBOSE` prints each case's types and
-//! properties.
+//! `PAR1_SEED` sets the first seed (default 0). `PAR1_CASES` sets the number
+//! of random cases per test. Set `PAR1_VERBOSE` to print types and options.
+//!
+//! `PAR1_SEED=1000 PAR1_CASES=5000 cargo test --release -p par1-tests --test writer verification::fuzz::`
 
 use crate::helpers;
 use crate::helpers::invariants;
@@ -25,14 +21,15 @@ use helpers::{concat, env, numeric_array, pick, summarize, supported_types};
 use invariants::reference::{
     compare_bloom_filters, compare_levels, run_seeds, try_write_new as write_new,
 };
-use parquet::arrow::ArrowSchemaConverter;
-use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
-use parquet::file::metadata::{KeyValue, SortingColumn};
-use parquet::file::properties::{
-    BloomFilterPosition, BloomFilterProperties, DeltaBinaryPackedEncoderOptions, EnabledStatistics,
-    WriterProperties, WriterVersion,
+use par1_arrow::schema::arrow_to_parquet_schema;
+use par1_arrow::writer::{
+    BloomFilterOptions, BloomFilterPosition, BrotliLevel, ColumnOptions, ColumnPath, Compression,
+    DataPageVersion, DeltaBinaryPackedOptions, Encoding, GzipLevel, KeyValue, ParquetError,
+    ParquetWriter, SortingColumn, StatisticsLevel, WriteOptions, ZstdLevel,
 };
-use parquet::schema::types::ColumnPath;
+use par1_format::errors::ParquetErrorKind;
+use par1_format::types::PhysicalType;
+use par1_tests::reference::arrow_writer_options_to_parquet;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -673,108 +670,106 @@ fn column(rng: &mut StdRng, dt: &DataType, n: usize) -> ArrayRef {
     full.slice(pre, n)
 }
 
-/// Random writer properties, among those the writer supports, some of them
+/// Random writer options, among those the writer supports, some of them
 /// for single columns.
-fn props(rng: &mut StdRng, columns: &[String]) -> WriterProperties {
-    let mut b = WriterProperties::builder();
+fn props(rng: &mut StdRng, columns: &[String]) -> WriteOptions {
+    let mut b = WriteOptions::new();
 
     if rng.random_bool(0.3) {
-        b = b.set_dictionary_enabled(false);
+        b = b.with_dictionary(false);
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_data_page_size_limit(pick(rng, &[1, 7, 64, 1000, 4096, 100_000]));
+        b = b.with_data_page_bytes(pick(rng, &[1, 7, 64, 1000, 4096, 100_000]));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_data_page_row_count_limit(pick(rng, &[1, 2, 7, 64, 333, 4096, 20_000]));
+        b = b.with_data_page_rows(pick(rng, &[1, 2, 7, 64, 333, 4096, 20_000]));
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_dictionary_page_size_limit(pick(rng, &[0, 1, 16, 100, 1000, 20_000, 300_000]));
+        b = b.with_dictionary_page_bytes(pick(rng, &[0, 1, 16, 100, 1000, 20_000, 300_000]));
     }
 
     let stats = [
-        EnabledStatistics::Page,
-        EnabledStatistics::Page,
-        EnabledStatistics::Chunk,
-        EnabledStatistics::None,
+        StatisticsLevel::Page,
+        StatisticsLevel::Page,
+        StatisticsLevel::Chunk,
+        StatisticsLevel::None,
     ];
-    b = b.set_statistics_enabled(pick(rng, &stats));
+    b = b.with_statistics(pick(rng, &stats));
 
     if rng.random_bool(0.5) {
-        b = b.set_write_page_header_statistics(true);
+        b = b.with_page_header_statistics(true);
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_statistics_truncate_length(pick(
+        b = b.with_statistics_truncate_length(pick(
             rng,
             &[None, Some(1), Some(2), Some(3), Some(5), Some(64)],
         ));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_column_index_truncate_length(pick(
+        b = b.with_column_index_truncate_length(pick(
             rng,
             &[None, Some(1), Some(2), Some(3), Some(5)],
         ));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_max_row_group_row_count(pick(
+        b = b.with_max_row_group_rows(pick(
             rng,
             &[None, Some(1), Some(3), Some(100), Some(1000), Some(5000)],
         ));
     }
 
     if rng.random_bool(0.1) {
-        b = b.set_max_row_group_bytes(Some(pick(rng, &[1, 1000, 64 << 10, 1 << 20])));
+        b = b.with_max_row_group_bytes(Some(pick(rng, &[1, 1000, 64 << 10, 1 << 20])));
     }
 
     if rng.random_bool(0.2) {
-        b = b.set_offset_index_disabled(true);
+        b = b.with_offset_index(false);
     }
 
     if rng.random_bool(0.2) {
-        b = b.set_coerce_types(true);
+        b = b.with_coerce_types(true);
     }
 
+    // Keep the RNG sequence aligned with historical seeds (such as 31002817)
+    // that previously drew `write_batch_size` here.
     if rng.random_bool(0.3) {
-        b = b.set_write_batch_size(pick(rng, &[1, 7, 64, 1024]));
+        let _ = pick(rng, &[1usize, 7, 64, 1024]);
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+        b = b.with_data_page_version(DataPageVersion::V2);
     }
 
     if rng.random_bool(0.6) {
-        b = b.set_compression(codec(rng));
+        b = b.with_compression(codec(rng));
     }
 
     if rng.random_bool(0.2) {
         let threshold = pick(rng, &[0.01, 0.5, 0.9, 1.0, 1.5, 100.0]);
-        b = b.set_data_page_v2_compression_ratio_threshold(threshold);
+        b = b.with_page_v2_compression_ratio_threshold(threshold);
     }
 
     // Settings that must not change the encoding
     if rng.random_bool(0.2) {
-        b = b.set_encoding(Encoding::PLAIN);
+        b = b.with_encoding(Encoding::PLAIN);
     }
 
     if rng.random_bool(0.1) {
         b = b
-            .set_created_by("fuzz".to_string())
-            .set_key_value_metadata(Some(vec![KeyValue::new("k".into(), "v".to_string())]))
-            .set_write_path_in_schema(false);
+            .with_created_by("fuzz")
+            .with_key_value_metadata([KeyValue::new("k".into(), Some("v".to_string()))])
+            .with_write_path_in_schema(false);
     }
 
     if rng.random_bool(0.1) {
         let column = rng.random_range(0..columns.len()) as i32;
-        b = b.set_sorting_columns(Some(vec![SortingColumn {
-            column_idx: column,
-            descending: true,
-            nulls_first: false,
-        }]));
+        b = b.with_sorting_columns(vec![SortingColumn::new(column, true, false)]);
     }
 
     for name in columns {
@@ -782,25 +777,23 @@ fn props(rng: &mut StdRng, columns: &[String]) -> WriterProperties {
             continue;
         }
 
-        let path = || ColumnPath::from(name.as_str());
-
-        b = match rng.random_range(0..9) {
-            7 => b.set_column_compression(path(), codec(rng)),
-            8 => b.set_column_data_page_v2_compression_ratio_threshold(
-                path(),
-                pick(rng, &[0.01, 1.0, 2.0]),
-            ),
-            0 => b.set_column_dictionary_enabled(path(), rng.random_bool(0.5)),
-            1 => b.set_column_dictionary_page_size_limit(path(), pick(rng, &[1, 100, 4096])),
-            2 => b.set_column_data_page_size_limit(path(), pick(rng, &[1, 100, 4096])),
-            3 => b.set_column_data_page_row_count_limit(path(), pick(rng, &[1, 5, 1000])),
-            4 => b.set_column_statistics_enabled(path(), pick(rng, &stats)),
-            5 => b.set_column_write_page_header_statistics(path(), rng.random_bool(0.5)),
-            _ => b.set_column_encoding(path(), Encoding::PLAIN),
+        let path = ColumnPath::from(name.as_str());
+        let col = match rng.random_range(0..9) {
+            7 => ColumnOptions::new().with_compression(codec(rng)),
+            8 => ColumnOptions::new()
+                .with_page_v2_compression_ratio_threshold(pick(rng, &[0.01, 1.0, 2.0])),
+            0 => ColumnOptions::new().with_dictionary(rng.random_bool(0.5)),
+            1 => ColumnOptions::new().with_dictionary_page_bytes(pick(rng, &[1, 100, 4096])),
+            2 => ColumnOptions::new().with_data_page_bytes(pick(rng, &[1, 100, 4096])),
+            3 => ColumnOptions::new().with_data_page_rows(pick(rng, &[1, 5, 1000])),
+            4 => ColumnOptions::new().with_statistics(pick(rng, &stats)),
+            5 => ColumnOptions::new().with_page_header_statistics(rng.random_bool(0.5)),
+            _ => ColumnOptions::new().with_encoding(Encoding::PLAIN),
         };
+        b = b.with_column(path, col);
     }
 
-    b.build()
+    b
 }
 
 /// A codec at a random level, among the cheaper ones for brotli, of those
@@ -861,8 +854,8 @@ fn split(rng: &mut StdRng, batch: &RecordBatch) -> Vec<RecordBatch> {
 }
 
 /// The input of one case: the schema, the rows, how they are split into
-/// batches, and the writer properties.
-fn case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriterProperties) {
+/// batches, and the writer options.
+fn case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriteOptions) {
     let mut rng = StdRng::seed_from_u64(seed);
     let ncols = rng.random_range(1..5);
     let n = match rng.random_range(0..6) {
@@ -879,9 +872,9 @@ fn case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriterPropertie
     // Tiny limits make a page or row group of every few rows, which costs
     // more per row to write and check
     let paths = || names.iter().map(|n| ColumnPath::from(n.as_str()));
-    let tiny = paths().any(|c| {
-        p.column_data_page_row_count_limit(&c) < 8 || p.column_data_page_size_limit(&c) < 100
-    }) || p.max_row_group_row_count().is_some_and(|m| m < 10)
+    let tiny = paths()
+        .any(|c| p.column_data_page_rows(&c) < 8 || p.column_data_page_bytes(&c) < 100)
+        || p.max_row_group_rows().is_some_and(|m| m < 10)
         || p.max_row_group_bytes().is_some_and(|m| m < 10_000);
 
     let n = if tiny { n.min(3000) } else { n };
@@ -916,7 +909,7 @@ fn without_nulls(array: ArrayRef) -> ArrayRef {
 
 /// The input of one case with nested columns, as [`case`] makes them for
 /// flat ones.
-fn nested_case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriterProperties) {
+fn nested_case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriteOptions) {
     let mut rng = StdRng::seed_from_u64(seed ^ NESTED_SALT);
     let ncols = rng.random_range(1..4);
     let n = match rng.random_range(0..6) {
@@ -930,9 +923,9 @@ fn nested_case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriterPr
     let names: Vec<String> = (0..ncols).map(|i| format!("c{i}")).collect();
     let p = props(&mut rng, &names);
     let paths = || names.iter().map(|n| ColumnPath::from(n.as_str()));
-    let tiny = paths().any(|c| {
-        p.column_data_page_row_count_limit(&c) < 8 || p.column_data_page_size_limit(&c) < 100
-    }) || p.max_row_group_row_count().is_some_and(|m| m < 10)
+    let tiny = paths()
+        .any(|c| p.column_data_page_rows(&c) < 8 || p.column_data_page_bytes(&c) < 100)
+        || p.max_row_group_rows().is_some_and(|m| m < 10)
         || p.max_row_group_bytes().is_some_and(|m| m < 10_000);
 
     let n = if tiny { n.min(1500) } else { n };
@@ -991,38 +984,64 @@ fn nested_case(seed: u64) -> (SchemaRef, RecordBatch, Vec<RecordBatch>, WriterPr
 /// Mixed into the seeds of the encodings of a case.
 const ENCODING_SALT: u64 = 0x656e_636f_6469_6e67;
 
+fn value_encodings(physical: PhysicalType) -> &'static [Encoding] {
+    match physical {
+        PhysicalType::BOOLEAN => &[Encoding::PLAIN, Encoding::RLE],
+        PhysicalType::INT32 | PhysicalType::INT64 => &[
+            Encoding::PLAIN,
+            Encoding::DELTA_BINARY_PACKED,
+            Encoding::BYTE_STREAM_SPLIT,
+        ],
+        PhysicalType::FLOAT | PhysicalType::DOUBLE => {
+            &[Encoding::PLAIN, Encoding::BYTE_STREAM_SPLIT]
+        }
+        PhysicalType::INT96 => &[Encoding::PLAIN],
+        PhysicalType::BYTE_ARRAY => &[
+            Encoding::PLAIN,
+            Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            Encoding::DELTA_BYTE_ARRAY,
+        ],
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => &[
+            Encoding::PLAIN,
+            Encoding::DELTA_BYTE_ARRAY,
+            Encoding::BYTE_STREAM_SPLIT,
+        ],
+    }
+}
+
 /// `p` with random encodings for some leaf columns, among those the
 /// reference accepts for their physical types, and sometimes a random
 /// `DELTA_BINARY_PACKED` layout. Drawn from a seed of their own, so that the
 /// rest of the case, and the snapshot corpus of [`case`], stay as they were.
-fn with_encodings(seed: u64, schema: &Schema, p: WriterProperties) -> WriterProperties {
+fn with_encodings(seed: u64, schema: &Schema, mut p: WriteOptions) -> WriteOptions {
     let mut rng = StdRng::seed_from_u64(seed ^ ENCODING_SALT);
 
     if rng.random_bool(0.4) {
         return p;
     }
 
-    let parquet = ArrowSchemaConverter::new()
-        .with_coerce_types(p.coerce_types())
-        .convert(schema)
-        .unwrap();
+    let parquet = arrow_to_parquet_schema(schema, p.coerce_types(), None).unwrap();
 
-    let mut b = p.into_builder();
     for c in parquet.columns() {
         if rng.random_bool(0.4) {
-            let choices = invariants::value_encodings(c.physical_type());
-            b = b.set_column_encoding(c.path().clone(), pick(&mut rng, choices));
+            let choices = value_encodings(c.physical_type());
+            let path = c.path();
+            let col = p
+                .column_override(path)
+                .cloned()
+                .unwrap_or_default()
+                .with_encoding(pick(&mut rng, choices));
+            p = p.with_column(path.clone(), col);
         }
     }
 
     if rng.random_bool(0.3) {
         let layouts = [(128, 1), (128, 4), (256, 8), (512, 4), (1024, 32)];
         let (block, miniblocks) = pick(&mut rng, &layouts);
-        let options = DeltaBinaryPackedEncoderOptions::try_new(block, miniblocks).unwrap();
-        b = b.set_delta_binary_packed_encoder_options(options);
+        p = p.with_delta_binary_packed(DeltaBinaryPackedOptions::new(block, miniblocks));
     }
 
-    b.build()
+    p
 }
 
 /// Mixed into the seeds of the bloom filters of a case.
@@ -1031,71 +1050,75 @@ const BLOOM_SALT: u64 = 0x0062_6c6f_6f6d;
 /// `p` with bloom filters for all or some leaf columns of `schema`, or
 /// none, and sometimes with distinct counts, drawn from a seed of their own
 /// as [`with_encodings`] draws encodings.
-fn with_bloom_filters(seed: u64, schema: &Schema, p: WriterProperties) -> WriterProperties {
+fn with_bloom_filters(seed: u64, schema: &Schema, mut p: WriteOptions) -> WriteOptions {
     let mut rng = StdRng::seed_from_u64(seed ^ BLOOM_SALT);
 
     // Not of `Date64` days, which `parquet` counts as milliseconds
-    let p = match rng.random_bool(0.3) && !format!("{schema:?}").contains("Date64") {
-        true => p
-            .into_builder()
-            .set_write_row_group_number_distinct_values(true)
-            .build(),
-        false => p,
-    };
+    if rng.random_bool(0.3) && !format!("{schema:?}").contains("Date64") {
+        p = p.with_row_group_distinct_counts(true);
+    }
 
     if rng.random_bool(0.5) {
         return p;
     }
 
-    let parquet = ArrowSchemaConverter::new()
-        .with_coerce_types(p.coerce_types())
-        .convert(schema)
-        .unwrap();
+    let parquet = arrow_to_parquet_schema(schema, p.coerce_types(), None).unwrap();
 
     // Without a row count limit, filters sized for a million values, which
     // tiny row groups make costly
     let small_row_groups = p.max_row_group_bytes().is_some_and(|b| b < 100_000);
     let fpps = [0.001, 0.01, 0.05, 0.3, 0.9];
     let ndvs = [1, 2, 100, 3000, 70_000];
-    let mut b = p
-        .into_builder()
-        .set_bloom_filter_position(match rng.random_bool(0.5) {
+    p = p
+        .with_bloom_filter_position(match rng.random_bool(0.5) {
             true => BloomFilterPosition::AfterRowGroup,
             false => BloomFilterPosition::End,
         })
-        .set_bloom_filter_for_dictionary_encoded_chunks(rng.random_bool(0.7));
+        .with_bloom_filter_for_dictionary(rng.random_bool(0.7));
 
     if rng.random_bool(0.5) {
-        b = b.set_bloom_filter_enabled(true);
+        let mut bf = BloomFilterOptions::new();
 
         if rng.random_bool(0.5) {
-            b = b.set_bloom_filter_fpp(pick(&mut rng, &fpps));
+            bf = bf.with_fpp(pick(&mut rng, &fpps));
         }
 
         if small_row_groups || rng.random_bool(0.5) {
-            b = b.set_bloom_filter_max_ndv(pick(&mut rng, &ndvs));
+            bf = bf.with_ndv(pick(&mut rng, &ndvs));
         }
+
+        p = p.with_bloom_filter(Some(bf));
     }
 
     for c in parquet.columns() {
-        let path = || c.path().clone();
-
-        b = match rng.random_range(0..5) {
-            0 => b.set_column_bloom_filter_enabled(path(), rng.random_bool(0.6)),
-            1 => b.set_column_bloom_filter_fpp(path(), pick(&mut rng, &fpps)),
-            2 => b.set_column_bloom_filter_max_ndv(path(), pick(&mut rng, &ndvs)),
-            3 => {
-                let properties = BloomFilterProperties::builder()
+        let path = c.path();
+        let bloom = match rng.random_range(0..5) {
+            0 => Some(rng.random_bool(0.6).then(BloomFilterOptions::new)),
+            1 => Some(Some(
+                BloomFilterOptions::new().with_fpp(pick(&mut rng, &fpps)),
+            )),
+            2 => Some(Some(
+                BloomFilterOptions::new().with_ndv(pick(&mut rng, &ndvs)),
+            )),
+            3 => Some(Some(
+                BloomFilterOptions::new()
                     .with_fpp(pick(&mut rng, &fpps))
-                    .with_max_ndv(pick(&mut rng, &ndvs))
-                    .build();
-                b.set_column_bloom_filter_properties(path(), properties)
-            }
-            _ => b,
+                    .with_ndv(pick(&mut rng, &ndvs)),
+            )),
+            _ => None,
         };
+
+        if let Some(bloom) = bloom {
+            let col = p
+                .column_override(path)
+                .cloned()
+                .unwrap_or_default()
+                .with_bloom_filter(bloom);
+            p = p.with_column(path.clone(), col);
+        }
     }
 
-    b.build()
+    p
 }
 
 /// Mixed into the seeds of the dictionary columns of a case.
@@ -1329,7 +1352,7 @@ fn check_case(
     schema: SchemaRef,
     batch: RecordBatch,
     batches: Vec<RecordBatch>,
-    p: WriterProperties,
+    p: WriteOptions,
 ) -> Vec<String> {
     let types = || {
         let t: Vec<_> = schema
@@ -1341,8 +1364,8 @@ fn check_case(
         format!(
             "types {t:?}, coerce {}, {:?}, {}",
             p.coerce_types(),
-            p.writer_version(),
-            p.compression(&ColumnPath::from("c0"))
+            p.data_page_version(),
+            p.column_compression(&ColumnPath::from("c0"))
         )
     };
 
@@ -1371,9 +1394,28 @@ fn check_case(
 
     errs.extend(invariants::check_file_with(&new, Some(&p)));
 
+    let pq_opts = match arrow_writer_options_to_parquet(&p, &schema) {
+        Ok(opts) => opts,
+        Err(e) => {
+            errs.push(format!("reference options conversion failed: {e}"));
+            return errs;
+        }
+    };
+
     // `parquet` panics on distinct counts of dictionaries without entries
     let old = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        helpers::write_old(&schema, &batches, Some(p.clone()))
+        let mut out = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new_with_options(
+            &mut out,
+            Arc::clone(&schema),
+            pq_opts,
+        )
+        .unwrap();
+        for batch in &batches {
+            w.write(batch).unwrap();
+        }
+        w.close().unwrap();
+        bytes::Bytes::from(out)
     }));
 
     let Ok(old) = old else {
@@ -1628,31 +1670,7 @@ fn run_mismatch_case(seed: u64) -> Vec<String> {
     let t = mismatched(&mut rng, fields[c].data_type());
     fields[c] = fields[c].clone().with_data_type(t);
     let writer = Arc::new(Schema::new(fields));
-    let write = |new: bool| -> Result<RecordBatch, String> {
-        let mut out = Vec::new();
-        let props = Some(p.clone());
-        let e = |e: parquet::errors::ParquetError| e.to_string();
-
-        if new {
-            let mut w = par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(&writer), props)
-                .map_err(e)?;
-
-            for b in &batches {
-                w.write(b).map_err(e)?;
-            }
-
-            w.close().map_err(e)?;
-        } else {
-            let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(&writer), props)
-                .map_err(e)?;
-
-            for b in &batches {
-                w.write(b).map_err(e)?;
-            }
-
-            w.close().map_err(e)?;
-        }
-
+    let read_back = |out: Vec<u8>| {
         // Without dictionary types if `parquet`'s reader cannot read them,
         // so that a file only one writer's reader refuses still differs
         let file = bytes::Bytes::from(out);
@@ -1661,8 +1679,17 @@ fn run_mismatch_case(seed: u64) -> Vec<String> {
             true => helpers::try_read(&file, Some(helpers::schema_without_dictionaries(&writer))),
             false => read,
         };
+        read.unwrap().0
+    };
 
-        Ok(read.unwrap().0)
+    let write_new_mismatch = || -> Result<RecordBatch, ParquetError> {
+        let mut out = Vec::new();
+        let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(&writer), p.clone())?;
+        for b in &batches {
+            w.write(b)?;
+        }
+        w.finish()?;
+        Ok(read_back(out))
     };
 
     let ctx = format!(
@@ -1671,19 +1698,46 @@ fn run_mismatch_case(seed: u64) -> Vec<String> {
         schema.field(c).data_type()
     );
 
+    let pq_opts = match arrow_writer_options_to_parquet(&p, &writer) {
+        Ok(opts) => opts,
+        Err(e) => return vec![format!("reference options conversion failed ({ctx}): {e}")],
+    };
+
     // The reference panics on some unsupported writer types
-    let old = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(false)));
+    let old = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut out = Vec::new();
+        let mut w = parquet::arrow::ArrowWriter::try_new_with_options(
+            &mut out,
+            Arc::clone(&writer),
+            pq_opts,
+        )?;
+        for b in &batches {
+            w.write(b)?;
+        }
+        w.close()?;
+        Ok::<RecordBatch, parquet::errors::ParquetError>(read_back(out))
+    }));
     let Ok(old) = old else {
         return vec![format!("INFO reference panics: {ctx}")];
     };
 
-    match (write(true), old) {
+    match (write_new_mismatch(), old) {
         (Ok(n), Ok(o)) if n.columns() == o.columns() => vec![],
-        (Err(n), Err(o)) if n == o => vec![],
-        (Err(n), Err(o)) if n.contains("NYI") || n.contains("not yet") => {
+        (Err(n), Err(_))
+            if matches!(
+                n.kind(),
+                ParquetErrorKind::InvalidInput(_) | ParquetErrorKind::General(_)
+            ) =>
+        {
+            vec![]
+        }
+        (Err(n), Err(o)) if matches!(n.kind(), ParquetErrorKind::NYI(_)) => {
             vec![format!("INFO {ctx}: new {n}, reference {o}")]
         }
-        (Err(n), _) if n.contains("not yet") || n.contains("cannot write") => {
+        (Err(n), _) if matches!(n.kind(), ParquetErrorKind::NYI(_)) => {
+            vec![format!("INFO {ctx}: new {n}")]
+        }
+        (Err(n), _) if n.to_string().contains("cannot write") => {
             vec![format!("INFO {ctx}: new {n}")]
         }
         (n, o) => vec![format!(

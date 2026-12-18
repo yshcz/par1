@@ -12,11 +12,13 @@ use std::sync::Arc;
 use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
+use par1_arrow::writer::{ColumnPath, WriteOptions};
+use par1_tests::reference::write_reference_file;
 use parquet::arrow::bloom_filter::ArrowSbbf;
 use parquet::basic::Encoding;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::{ReaderProperties, WriterProperties};
+use parquet::file::properties::ReaderProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::serialized_reader::ReadOptionsBuilder;
 use parquet::file::statistics::Statistics;
@@ -34,18 +36,9 @@ pub use super::invariants::reference::try_write_new as write_new;
 pub fn write_old(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: WriterProperties,
+    options: &WriteOptions,
 ) -> Result<Bytes, String> {
-    let mut out = Vec::new();
-    let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(schema), Some(props))
-        .map_err(|e| e.to_string())?;
-
-    for b in batches {
-        w.write(b).map_err(|e| e.to_string())?;
-    }
-
-    w.close().map_err(|e| e.to_string())?;
-    Ok(Bytes::from(out))
+    write_reference_file(schema, batches, Some(options)).map_err(|e| e.to_string())
 }
 
 /// Filters per row group per leaf column, read the way readers read them.
@@ -113,7 +106,7 @@ pub fn compare(
     ctx: &str,
     old: &Bytes,
     new: &Bytes,
-    props: &WriterProperties,
+    props: &WriteOptions,
     errs: &mut Vec<String>,
     stats: &mut Stats,
 ) {
@@ -137,10 +130,10 @@ pub fn compare(
         }
 
         for c in 0..omd.row_group(rg).num_columns() {
-            let path = nmd.row_group(rg).column(c).column_path().clone();
-            let bloom_on = props.bloom_filter_properties(&path).is_some();
+            let path = ColumnPath::new(nmd.row_group(rg).column(c).column_path().parts().to_vec());
+            let bloom_on = props.column_bloom_filter(&path).is_some();
             let need = bloom_on
-                && (props.bloom_filter_for_dictionary_encoded_chunks()
+                && (props.bloom_filter_for_dictionary()
                     || has_non_dict_page(&nmd, rg, c).unwrap_or(true));
 
             match (&of[rg][c], &nf[rg][c]) {
@@ -175,7 +168,7 @@ pub fn compare(
 
             let (od, density) = (distinct(&omd, rg, c), distinct(&nmd, rg, c));
 
-            if props.write_row_group_number_distinct_values() {
+            if props.row_group_distinct_counts() {
                 stats.distinct_compared += 1;
             }
 

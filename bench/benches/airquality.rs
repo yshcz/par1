@@ -62,7 +62,6 @@ fn repack_v2(source: &Bytes) -> Bytes {
 }
 
 const QUERIES: &[Query] = &[
-    // --- airquality (original ZSTD + 100% PLAIN, 12x INT32 -> Int16) ---
     Query {
         variant: Variant::Original,
         name: "aq_full",
@@ -123,7 +122,6 @@ const QUERIES: &[Query] = &[
         ],
         expected_rows: 38_567,
     },
-    // --- airquality_v2 (LZ4_RAW + DELTA_BINARY_PACKED + PLAIN Int16) ---
     Query {
         variant: Variant::V2,
         name: "aq_v2_full",

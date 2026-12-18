@@ -10,7 +10,8 @@ use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
 use helpers::{concat, full, numeric_array, read, single, summarize, write_new, write_old};
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use par1_arrow::writer::{DataPageVersion, ParquetWriter, StatisticsLevel, WriteOptions};
+use par1_tests::reference::write_options_to_parquet;
 
 /// Checks that `file` reads back as `expected` and holds its invariants.
 fn check(file: &Bytes, expected: &RecordBatch) {
@@ -34,12 +35,11 @@ fn full_hash_switch_with_medium_values() {
     values.extend((0..100).map(medium));
     let strings = StringArray::from(values);
     let props = [
-        WriterProperties::default(),
+        WriteOptions::default(),
         // A row group per call of the dictionary: reuse after the switch
-        WriterProperties::builder()
-            .set_max_row_group_row_count(Some(2600))
-            .set_data_page_row_count_limit(700)
-            .build(),
+        WriteOptions::new()
+            .with_max_row_group_rows(Some(2600))
+            .with_data_page_rows(700),
     ];
 
     for data_type in helpers::byte_types() {
@@ -67,12 +67,10 @@ fn full_hash_switch_with_medium_values() {
 fn boundary_order_describes_truncated_column_index_values() {
     let column: ArrayRef = Arc::new(StringArray::from(vec!["\u{ffff}\u{ffff}", "\u{ffff}a"]));
     let batch = single("s", column);
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(1)
-        .set_write_batch_size(1)
-        .set_column_index_truncate_length(Some(4))
-        .set_dictionary_enabled(false)
-        .build();
+    let props = WriteOptions::new()
+        .with_data_page_rows(1)
+        .with_column_index_truncate_length(Some(4))
+        .with_dictionary(false);
 
     let file = write_new(&batch.schema(), std::slice::from_ref(&batch), Some(props));
     let (_, metadata) = read(&file);
@@ -94,12 +92,10 @@ fn flba_boundary_order_describes_truncated_column_index_values() {
     let column: ArrayRef =
         Arc::new(FixedSizeBinaryArray::try_from_iter(values.into_iter()).unwrap());
     let batch = single("f", column);
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(1)
-        .set_write_batch_size(1)
-        .set_column_index_truncate_length(Some(2))
-        .set_dictionary_enabled(false)
-        .build();
+    let props = WriteOptions::new()
+        .with_data_page_rows(1)
+        .with_column_index_truncate_length(Some(2))
+        .with_dictionary(false);
 
     let file = write_new(&batch.schema(), std::slice::from_ref(&batch), Some(props));
     let (_, metadata) = read(&file);
@@ -129,17 +125,12 @@ fn big_dictionaries_and_reprobe() {
     let batch = single("s", Arc::new(StringArray::from(values)));
 
     for props in [
-        WriterProperties::builder()
-            .set_dictionary_page_size_limit(100 << 20)
-            .build(),
-        WriterProperties::builder()
-            .set_dictionary_page_size_limit(100 << 20)
-            .set_data_page_row_count_limit(65_537)
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .build(),
-        WriterProperties::builder()
-            .set_max_row_group_row_count(Some(20_000))
-            .build(),
+        WriteOptions::new().with_dictionary_page_bytes(100 << 20),
+        WriteOptions::new()
+            .with_dictionary_page_bytes(100 << 20)
+            .with_data_page_rows(65_537)
+            .with_statistics(StatisticsLevel::Chunk),
+        WriteOptions::new().with_max_row_group_rows(Some(20_000)),
     ] {
         let file = write_new(&batch.schema(), std::slice::from_ref(&batch), Some(props));
         check(&file, &batch);
@@ -156,9 +147,7 @@ fn big_dictionaries_and_reprobe() {
         .collect();
 
     let batch = single("s", Arc::new(StringArray::from(values)));
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(17_000))
-        .build();
+    let props = WriteOptions::new().with_max_row_group_rows(Some(17_000));
 
     let file = write_new(&batch.schema(), std::slice::from_ref(&batch), Some(props));
     check(&file, &batch);
@@ -192,15 +181,12 @@ fn numeric_dictionaries_hold_their_invariants() {
         ),
     ];
     let props = [
-        WriterProperties::default(),
-        WriterProperties::builder()
-            .set_data_page_row_count_limit(3000)
-            .set_max_row_group_row_count(Some(20_000))
-            .set_write_page_header_statistics(true)
-            .build(),
-        WriterProperties::builder()
-            .set_dictionary_page_size_limit(2000)
-            .build(),
+        WriteOptions::default(),
+        WriteOptions::new()
+            .with_data_page_rows(3000)
+            .with_max_row_group_rows(Some(20_000))
+            .with_page_header_statistics(true),
+        WriteOptions::new().with_dictionary_page_bytes(2000),
     ];
 
     // One type per physical type and sort order, and a narrow conversion,
@@ -273,11 +259,7 @@ fn numeric_dictionaries_hold_their_invariants() {
             );
 
             check(&file, &batch);
-            let old = write_old(
-                &batch.schema(),
-                std::slice::from_ref(&batch),
-                Some(p.clone()),
-            );
+            let old = write_old(&batch.schema(), std::slice::from_ref(&batch), Some(p));
 
             assert_eq!(summarize(&read(&old).1), summarize(&read(&file).1));
         }
@@ -308,20 +290,17 @@ fn huge_single_values() {
         let batch = single("s", arrow::compute::cast(&strings, &data_type).unwrap());
 
         for props in [
-            WriterProperties::builder()
-                .set_write_page_header_statistics(true)
-                .set_statistics_truncate_length(None)
-                .set_column_index_truncate_length(None)
-                .build(),
-            WriterProperties::builder()
-                .set_write_page_header_statistics(true)
-                .set_statistics_truncate_length(Some(1))
-                .set_dictionary_enabled(false)
-                .build(),
-            WriterProperties::builder()
-                .set_write_page_header_statistics(true)
-                .set_data_page_row_count_limit(1)
-                .build(),
+            WriteOptions::new()
+                .with_page_header_statistics(true)
+                .with_statistics_truncate_length(None)
+                .with_column_index_truncate_length(None),
+            WriteOptions::new()
+                .with_page_header_statistics(true)
+                .with_statistics_truncate_length(Some(1))
+                .with_dictionary(false),
+            WriteOptions::new()
+                .with_page_header_statistics(true)
+                .with_data_page_rows(1),
         ] {
             let file = write_new(
                 &batch.schema(),
@@ -330,7 +309,7 @@ fn huge_single_values() {
             );
 
             check(&file, &batch);
-            let old = write_old(&batch.schema(), std::slice::from_ref(&batch), Some(props));
+            let old = write_old(&batch.schema(), std::slice::from_ref(&batch), Some(&props));
 
             assert_eq!(
                 summarize(&read(&old).1),
@@ -366,9 +345,7 @@ fn large_offsets_beyond_u32() {
     let batch = single("b", Arc::new(array));
 
     for dictionary in [true, false] {
-        let props = WriterProperties::builder()
-            .set_dictionary_enabled(dictionary)
-            .build();
+        let props = WriteOptions::new().with_dictionary(dictionary);
 
         let file = write_new(&batch.schema(), std::slice::from_ref(&batch), Some(props));
         let (data, _) = read(&file);
@@ -429,10 +406,9 @@ fn unsupported_types_are_errors() {
     for dt in types {
         for coerce in [false, true] {
             let schema = Arc::new(Schema::new(vec![Field::new("c", dt.clone(), true)]));
-            let props = WriterProperties::builder().set_coerce_types(coerce).build();
+            let props = WriteOptions::new().with_coerce_types(coerce);
             let r = std::panic::catch_unwind(|| {
-                par1_compat::ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props))
-                    .map(|_| ())
+                ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), props).map(|_| ())
             });
 
             match r {
@@ -491,14 +467,14 @@ fn errors_leave_writer_usable() {
     .unwrap();
 
     let mut out = Vec::new();
-    let mut w = par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(&schema), None).unwrap();
+    let mut w = ParquetWriter::try_new(&mut out, Arc::clone(&schema)).unwrap();
     w.write(&good).unwrap();
     assert!(w.write(&bad_nulls).is_err());
     assert!(w.write(&bad_type).is_err());
-    w.flush().unwrap();
-    w.flush().unwrap();
+    w.flush_row_group().unwrap();
+    w.flush_row_group().unwrap();
     w.write(&good).unwrap();
-    w.close().unwrap();
+    w.finish().unwrap();
     let file = Bytes::from(out);
     check(&file, &concat(&schema, &[good.clone(), good]));
 }
@@ -545,9 +521,7 @@ fn row_group_layout() {
 
     for batches in [&even, &uneven] {
         for rows in [1, 999, 10_000, 65_536] {
-            let props = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(rows))
-                .build();
+            let props = WriteOptions::new().with_max_row_group_rows(Some(rows));
 
             // A row group per row: fewer rows
             let batches = if rows == 1 {
@@ -557,15 +531,13 @@ fn row_group_layout() {
             };
 
             let new = write_new(&schema, batches, Some(props.clone()));
-            let old = write_old(&schema, batches, Some(props));
+            let old = write_old(&schema, batches, Some(&props));
             assert_eq!(row_group_rows(&new), row_group_rows(&old), "{rows} rows");
         }
     }
 
     for limit in [1usize, 100, 64 << 10, 1 << 20] {
-        let props = WriterProperties::builder()
-            .set_max_row_group_bytes(Some(limit))
-            .build();
+        let props = WriteOptions::new().with_max_row_group_bytes(Some(limit));
 
         let batches = if limit < 1000 { &even[..1] } else { &even[..] };
         let new = write_new(&schema, batches, Some(props));
@@ -587,10 +559,9 @@ fn max_row_group_bytes_after_leading_null() {
     let n = 200_000;
     let values = StringArray::from_iter((0..n).map(|i| (i != 0).then(|| format!("{i:0100}"))));
     let batch = single("s", Arc::new(values));
-    let props = WriterProperties::builder()
-        .set_max_row_group_bytes(Some(1 << 20))
-        .set_dictionary_enabled(false)
-        .build();
+    let props = WriteOptions::new()
+        .with_max_row_group_bytes(Some(1 << 20))
+        .with_dictionary(false);
 
     let largest = |file: &Bytes| {
         let metadata = invariants::read_metadata(file);
@@ -604,7 +575,7 @@ fn max_row_group_bytes_after_leading_null() {
 
     let schema = batch.schema();
     let new = write_new(&schema, std::slice::from_ref(&batch), Some(props.clone()));
-    let old = write_old(&schema, std::slice::from_ref(&batch), Some(props));
+    let old = write_old(&schema, std::slice::from_ref(&batch), Some(&props));
     check(&new, &batch);
 
     assert!(
@@ -691,22 +662,39 @@ fn page_level_metadata_matches_reference() {
     .unwrap();
 
     let base = || {
-        WriterProperties::builder()
-            .set_data_page_row_count_limit(100)
-            .set_write_batch_size(100)
-            .set_write_page_header_statistics(true)
+        WriteOptions::new()
+            .with_data_page_rows(100)
+            .with_page_header_statistics(true)
     };
 
     for props in [
-        base().set_dictionary_enabled(false).build(),
+        base().with_dictionary(false),
         base()
-            .set_dictionary_enabled(false)
-            .set_statistics_truncate_length(Some(3))
-            .set_column_index_truncate_length(Some(2))
-            .build(),
-        base().build(),
+            .with_dictionary(false)
+            .with_statistics_truncate_length(Some(3))
+            .with_column_index_truncate_length(Some(2)),
+        base(),
     ] {
-        let old = write_old(&schema, std::slice::from_ref(&batch), Some(props.clone()));
+        // `parquet` only checks `data_page_row_count_limit` between
+        // `write_batch_size` chunks (default 1024), so set `write_batch_size`
+        // to 100 on the reference writer so both cut the same 100-row pages.
+        let ref_props = write_options_to_parquet(&props, &schema)
+            .unwrap()
+            .into_builder()
+            .set_write_batch_size(100)
+            .build();
+        let old = {
+            let mut out = Vec::new();
+            let mut w = parquet::arrow::ArrowWriter::try_new(
+                &mut out,
+                Arc::clone(&schema),
+                Some(ref_props),
+            )
+            .unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+            Bytes::from(out)
+        };
         let new = write_new(&schema, std::slice::from_ref(&batch), Some(props));
         check(&new, &batch);
         let (pages_old, pages_new) = (page_stats(&old), page_stats(&new));
@@ -742,9 +730,9 @@ fn empty_schema() {
     let options = RecordBatchOptions::new().with_row_count(Some(5));
     let batch = RecordBatch::try_new_with_options(Arc::clone(&schema), vec![], &options).unwrap();
 
-    if let Ok(mut w) = par1_compat::ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None) {
+    if let Ok(mut w) = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)) {
         let _ = w.write(&batch);
-        let _ = w.close();
+        let _ = w.finish();
     }
 }
 
@@ -842,18 +830,17 @@ fn all_null_and_single_value_columns() {
     .unwrap();
 
     for v2 in [false, true] {
-        let props = WriterProperties::builder()
-            .set_data_page_row_count_limit(700)
-            .set_writer_version(if v2 {
-                WriterVersion::PARQUET_2_0
+        let props = WriteOptions::new()
+            .with_data_page_rows(700)
+            .with_data_page_version(if v2 {
+                DataPageVersion::V2
             } else {
-                WriterVersion::PARQUET_1_0
-            })
-            .build();
+                DataPageVersion::V1
+            });
 
         let new = write_new(&schema, std::slice::from_ref(&batch), Some(props.clone()));
         check(&new, &batch);
-        let old = write_old(&schema, std::slice::from_ref(&batch), Some(props));
+        let old = write_old(&schema, std::slice::from_ref(&batch), Some(&props));
         let (_, old_meta) = read(&old);
         let (_, new_meta) = read(&new);
         assert_eq!(summarize(&old_meta), summarize(&new_meta));

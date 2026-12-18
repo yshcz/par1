@@ -1,32 +1,32 @@
-//! Helpers shared by the tests.
+//! Shared writer test data, reference comparisons, and file checks.
 //!
 //! # Environment variables
 //!
-//! Every test runs with none set. The ones that run random cases or a
-//! subset of a long sweep take:
+//! The default suite needs no environment variables. To customize a run,
+//! set any of the following.
 //!
-//! - `PAR1_SEED`: the first seed (see [`env::seed`]);
-//! - `PAR1_CASES`: the number of cases (see [`env::num_cases`]), instead of
-//!   each test's default;
-//! - `PAR1_FULL_TESTS`: the long variants, such as every failure point of a
-//!   sink or every case of a grid (see [`env::full`]);
-//! - `PAR1_VERBOSE`: print what is checked besides failures.
+//! - `PAR1_SEED` selects the first random seed.
+//! - `PAR1_CASES` overrides the number of random cases.
+//! - `PAR1_FULL_TESTS` enables longer sweeps, including every failure point
+//!   of a sink or every combination in an encoding matrix.
+//! - `PAR1_VERBOSE` prints details for successful cases as well as failures.
 //!
-//! Some have their own, documented in their module:
+//! # Specialized suites
 //!
-//! - `PAR1_SNAPSHOT_DIR`, `PAR1_SNAPSHOT_FILES`, `PAR1_SNAPSHOT_PLAIN`,
-//!   `PAR1_SNAPSHOT_FUZZ_CASES`: the output snapshot corpus (`verification/snapshot.rs`, `verification/fuzz.rs`);
-//! - `DUCKDB`, `PAR1_DUCKDB_DIR`: the DuckDB cross-reads (`interop/duckdb.rs`);
-//! - `PAR1_REPR_CORPUS`, `PAR1_REPR_CORPUS_N`, `PAR1_REPR_CORPUS_CMP`,
-//!   `PAR1_REPR_FAM`: the corpus of `types/representation.rs`;
-//! - `PAR1_SCRATCH_DIR`: where `verification/large_values.rs` writes its large file;
-//! - `PAR1_RAW_SMALL`, `PAR1_RAW_STRUCTS`, `PAR1_DUMP_DIR`: the generator of
-//!   `raw` (`nested/raw_nested.rs`, `nested/unusual_schemas.rs`, `verification/large_rows.rs`), and
-//!   `PAR1_LARGE_ROWS_CARD` in `verification/large_rows.rs`;
-//! - `PAR1_REPEAT`: how many times `types/byte_statistics.rs` repeats `PAR1_SEED`.
+//! - Snapshots (`verification/snapshot.rs` and `verification/fuzz.rs`) use
+//!   `PAR1_SNAPSHOT_DIR`, `PAR1_SNAPSHOT_FILES`, `PAR1_SNAPSHOT_PLAIN`, and
+//!   `PAR1_SNAPSHOT_FUZZ_CASES`.
+//! - DuckDB comparisons (`interop/duckdb.rs`) use `DUCKDB` and `PAR1_DUCKDB_DIR`.
+//! - The representation corpus (`types/representation.rs`) uses `PAR1_REPR_CORPUS`,
+//!   `PAR1_REPR_CORPUS_N`, `PAR1_REPR_CORPUS_CMP`, and `PAR1_REPR_FAM`.
+//! - `verification/large_values.rs` stores its large file in `PAR1_SCRATCH_DIR`.
+//! - The nested data generator uses `PAR1_RAW_SMALL`, `PAR1_RAW_STRUCTS`, and
+//!   `PAR1_DUMP_DIR`. `verification/large_rows.rs` also uses `PAR1_LARGE_ROWS_CARD`.
+//! - `PAR1_REPEAT` controls how often `types/byte_statistics.rs` repeats a seed.
 //!
-//! Tests that time writes, need other programs or much disk are ignored;
-//! `cargo test -p par1-writer -- --ignored` runs them.
+//! List resource-intensive tests with
+//! `cargo test -p par1-tests --test writer -- --ignored --list`.
+//! Check the module's prerequisites before running an ignored test.
 
 #![allow(dead_code, unused_imports, reason = "each test binary uses a subset")]
 
@@ -50,6 +50,8 @@ use arrow::array::*;
 use arrow::compute::concat_batches;
 use arrow::datatypes::*;
 use bytes::Bytes;
+use par1_arrow::writer::{ParquetWriter, WriteOptions};
+use par1_tests::reference::write_reference_file;
 use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::basic::{BoundaryOrder, Encoding, PageType, SortOrder};
 use parquet::file::metadata::{
@@ -57,7 +59,6 @@ use parquet::file::metadata::{
     ParquetMetaDataReader,
 };
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
-use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescriptor;
 use rand::rngs::StdRng;
@@ -462,35 +463,27 @@ pub fn random_array(
 pub fn write_new(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: Option<WriterProperties>,
+    options: Option<WriteOptions>,
 ) -> Bytes {
     let mut out = Vec::new();
     let mut writer =
-        par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(schema), props).unwrap();
+        ParquetWriter::try_new_with(&mut out, Arc::clone(schema), options.unwrap_or_default())
+            .unwrap();
 
     for batch in batches {
         writer.write(batch).unwrap();
     }
 
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }
 
 pub fn write_old(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: Option<WriterProperties>,
+    options: Option<&WriteOptions>,
 ) -> Bytes {
-    let mut out = Vec::new();
-    let mut writer =
-        parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(schema), props).unwrap();
-
-    for batch in batches {
-        writer.write(batch).unwrap();
-    }
-
-    writer.close().unwrap();
-    Bytes::from(out)
+    write_reference_file(schema, batches, options).unwrap()
 }
 
 /// Reads `file` with `parquet`'s reader into one batch, and its metadata
@@ -620,9 +613,9 @@ pub fn concat(schema: &SchemaRef, batches: &[RecordBatch]) -> RecordBatch {
 pub fn check_roundtrip(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: Option<WriterProperties>,
+    options: Option<WriteOptions>,
 ) -> Bytes {
-    let file = write_new(schema, batches, props);
+    let file = write_new(schema, batches, options);
     let (actual, metadata) = read(&file);
     let expected = concat(schema, batches);
     assert_eq!(actual.schema(), *schema);

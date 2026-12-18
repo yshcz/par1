@@ -9,7 +9,7 @@
 
 use par1_format::errors::Result;
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
-use par1_format::types::{Encoding, PhysicalType};
+use par1_format::types::Encoding;
 
 use super::encoding::fallback_encoding;
 use super::values::{Decision, Step, page_row_limit};
@@ -54,40 +54,20 @@ pub(crate) enum AbandonPolicy {
     /// Fallback is `PLAIN` (or `BYTE_STREAM_SPLIT` / `DELTA_LENGTH_BYTE_ARRAY`):
     /// standard `entry_bytes`-based cost-benefit model against PLAIN.
     Standard,
-    /// Fallback is `DELTA_BINARY_PACKED` (Parquet V2 default or explicit for
-    /// `INT32` / `INT64`): delta encoding is compact and fast, so marginal
-    /// dictionaries are abandoned more readily.
+    /// Fallback is `DELTA_BINARY_PACKED`: delta encoding is compact and fast,
+    /// so marginal dictionaries are abandoned more readily.
     DeltaBinaryPacked,
-    /// Fallback is `DELTA_BYTE_ARRAY` (Parquet V2 default or explicit for
-    /// `BYTE_ARRAY` / untyped `FIXED_LEN_BYTE_ARRAY`, or explicitly configured):
-    /// prefix-delta encoding is slower and less effective on unsorted random
-    /// values, so dictionaries are kept more conservatively.
+    /// Fallback is `DELTA_BYTE_ARRAY`: prefix-delta encoding is slower and less
+    /// effective on unsorted random values, so dictionaries are kept more
+    /// conservatively.
     DeltaByteArray,
-    /// Parquet V2 default `DELTA_BYTE_ARRAY` on a `FIXED_LEN_BYTE_ARRAY` column
-    /// with a logical or converted type (e.g. Decimal, Float16, Interval, UUID):
-    /// skip ratio-based early abandonment and only fall back when the dictionary
-    /// reaches `dictionary_page_size_limit`, preserving compatibility with
-    /// readers (such as DuckDB 1.4.1) that reject `DELTA_BYTE_ARRAY` on typed
-    /// fixed-length columns.
-    LimitOnly,
 }
 
 impl AbandonPolicy {
     pub(crate) fn of(descr: &ColumnDescriptor, props: &WriteOptions) -> Self {
-        let fallback = fallback_encoding(descr, props);
-        let explicit = props.column_encoding(descr.path()).is_some();
-
-        match fallback {
+        match fallback_encoding(descr, props) {
             Encoding::DELTA_BINARY_PACKED => Self::DeltaBinaryPacked,
-            Encoding::DELTA_BYTE_ARRAY => {
-                let typed_flba = descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
-                    && (descr.logical_type().is_some() || descr.converted_type().is_some());
-                if !explicit && typed_flba {
-                    Self::LimitOnly
-                } else {
-                    Self::DeltaByteArray
-                }
-            }
+            Encoding::DELTA_BYTE_ARRAY => Self::DeltaByteArray,
             _ => Self::Standard,
         }
     }
@@ -99,7 +79,6 @@ impl AbandonPolicy {
             Self::Standard => 0.95,
             Self::DeltaBinaryPacked => 0.85,
             Self::DeltaByteArray => 1.00,
-            Self::LimitOnly => f64::INFINITY,
         }
     }
 
@@ -110,7 +89,6 @@ impl AbandonPolicy {
             Self::Standard => 0.90,
             Self::DeltaBinaryPacked => 0.85,
             Self::DeltaByteArray => 0.95,
-            Self::LimitOnly => f64::INFINITY,
         }
     }
 }
@@ -355,7 +333,7 @@ impl<D: Interner> Dictionary<D> {
         let page_bytes = self.values.page_bytes().len();
         let mut abandon = self.values.max_probe_len() > self.max_probe_len;
 
-        if !abandon && self.policy != AbandonPolicy::LimitOnly {
+        if !abandon {
             if !self.ratio_checked && self.chunk_rows >= ABANDON_CHECK_ROWS {
                 self.early_checked = true;
                 self.ratio_checked = true;
@@ -574,7 +552,7 @@ mod tests {
     use std::sync::Arc;
 
     use par1_format::schema::PrimitiveType;
-    use par1_format::types::{ConvertedType, DecimalType, LogicalType, Repetition};
+    use par1_format::types::{ConvertedType, DecimalType, LogicalType, PhysicalType, Repetition};
 
     use crate::options::DataPageVersion;
 
@@ -768,16 +746,13 @@ mod tests {
     }
 
     #[test]
-    fn v2_fallback_policies_map_and_behave_as_designed() {
-        let v1 = WriteOptions::new().with_data_page_version(DataPageVersion::V1);
-        let v2 = WriteOptions::new()
+    fn fallback_policies_map_and_behave_as_designed() {
+        let default_v1 = WriteOptions::new().with_data_page_version(DataPageVersion::V1);
+        let default_v2 = WriteOptions::new().with_data_page_version(DataPageVersion::V2);
+        let explicit_dbp = WriteOptions::new()
             .with_data_page_version(DataPageVersion::V2)
-            .with_legacy_v2_default_encodings(true);
-        let v2_plain = WriteOptions::new()
-            .with_data_page_version(DataPageVersion::V2)
-            .with_legacy_v2_default_encodings(true)
-            .with_encoding(Encoding::PLAIN);
-        let v2_explicit_delta = WriteOptions::new()
+            .with_encoding(Encoding::DELTA_BINARY_PACKED);
+        let explicit_dba = WriteOptions::new()
             .with_data_page_version(DataPageVersion::V2)
             .with_encoding(Encoding::DELTA_BYTE_ARRAY);
 
@@ -789,7 +764,6 @@ mod tests {
             Some(LogicalType::String),
             Some(ConvertedType::UTF8),
         );
-        let raw_flba = col_descr(PhysicalType::FIXED_LEN_BYTE_ARRAY, Some(16), None, None);
         let decimal_flba = col_descr(
             PhysicalType::FIXED_LEN_BYTE_ARRAY,
             Some(13),
@@ -799,52 +773,33 @@ mod tests {
             })),
             Some(ConvertedType::DECIMAL),
         );
-        let float16_flba = col_descr(
-            PhysicalType::FIXED_LEN_BYTE_ARRAY,
-            Some(2),
-            Some(LogicalType::Float16),
-            None,
-        );
-        let interval_flba = col_descr(
-            PhysicalType::FIXED_LEN_BYTE_ARRAY,
-            Some(12),
-            None,
-            Some(ConvertedType::INTERVAL),
-        );
 
-        assert_eq!(AbandonPolicy::of(&int64, &v1), AbandonPolicy::Standard);
         assert_eq!(
-            AbandonPolicy::of(&int64, &v2),
+            AbandonPolicy::of(&int64, &default_v1),
+            AbandonPolicy::Standard
+        );
+        assert_eq!(
+            AbandonPolicy::of(&int64, &default_v2),
+            AbandonPolicy::Standard
+        );
+        assert_eq!(
+            AbandonPolicy::of(&int64, &explicit_dbp),
             AbandonPolicy::DeltaBinaryPacked
         );
         assert_eq!(
-            AbandonPolicy::of(&int64, &v2_plain),
+            AbandonPolicy::of(&float64, &default_v2),
             AbandonPolicy::Standard
         );
-        assert_eq!(AbandonPolicy::of(&float64, &v2), AbandonPolicy::Standard);
-        assert_eq!(AbandonPolicy::of(&utf8, &v2), AbandonPolicy::DeltaByteArray);
         assert_eq!(
-            AbandonPolicy::of(&raw_flba, &v2),
+            AbandonPolicy::of(&utf8, &explicit_dba),
             AbandonPolicy::DeltaByteArray
         );
         assert_eq!(
-            AbandonPolicy::of(&decimal_flba, &v1),
+            AbandonPolicy::of(&decimal_flba, &default_v2),
             AbandonPolicy::Standard
         );
         assert_eq!(
-            AbandonPolicy::of(&decimal_flba, &v2),
-            AbandonPolicy::LimitOnly
-        );
-        assert_eq!(
-            AbandonPolicy::of(&float16_flba, &v2),
-            AbandonPolicy::LimitOnly
-        );
-        assert_eq!(
-            AbandonPolicy::of(&interval_flba, &v2),
-            AbandonPolicy::LimitOnly
-        );
-        assert_eq!(
-            AbandonPolicy::of(&decimal_flba, &v2_explicit_delta),
+            AbandonPolicy::of(&decimal_flba, &explicit_dba),
             AbandonPolicy::DeltaByteArray
         );
 
@@ -861,33 +816,14 @@ mod tests {
         assert_eq!(d_dbp.check(), Decision::Restart);
 
         // DeltaByteArray is more conservative than Standard (36B strings, 94% distinct -> cost_ratio = 0.989)
-        let mut d_str_std = dict_with(&v1, AbandonPolicy::Standard);
+        let mut d_str_std = dict_with(&default_v1, AbandonPolicy::Standard);
         d_str_std.values.set(15_400, 36);
         d_str_std.took(16_384, 16_384, 16_384 * 36);
         assert_eq!(d_str_std.check(), Decision::Restart);
 
-        let mut d_str_dba = dict_with(&v2, AbandonPolicy::DeltaByteArray);
+        let mut d_str_dba = dict_with(&explicit_dba, AbandonPolicy::DeltaByteArray);
         d_str_dba.values.set(15_400, 36);
         d_str_dba.took(16_384, 16_384, 16_384 * 36);
         assert_eq!(d_str_dba.check(), Decision::Keep);
-
-        // LimitOnly skips 4K and 16K ratio abandonment, only falling back at dictionary_limit
-        // or abandoning on hash-collision probe length
-        let mut d_lim = dict_with(&v2, AbandonPolicy::LimitOnly);
-        d_lim.values.set(4096, 16);
-        d_lim.took(4096, 4096, 4096 * 16);
-        assert_eq!(d_lim.check(), Decision::Keep);
-        d_lim.values.set(16_384, 16);
-        d_lim.took(12_288, 12_288, 12_288 * 16);
-        assert_eq!(d_lim.check(), Decision::Keep);
-        d_lim.values.set(65_536, 16); // 1 MiB == dictionary_limit
-        d_lim.took(49_152, 49_152, 49_152 * 16);
-        assert_eq!(d_lim.check(), Decision::Fallback);
-
-        let mut d_probe = dict_with(&v2, AbandonPolicy::LimitOnly);
-        d_probe.values.set(100, 16);
-        d_probe.values.max_probe = 33;
-        d_probe.took(4096, 4096, 4096 * 16);
-        assert_eq!(d_probe.check(), Decision::Restart);
     }
 }

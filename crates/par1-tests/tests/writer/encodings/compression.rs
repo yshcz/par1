@@ -1,7 +1,6 @@
-//! Compressed pages and Data Page v2: every type family under every codec
-//! and writer version, against `parquet::arrow::ArrowWriter`. Where both
-//! writers encode a page to the same bytes, its stored (compressed) bytes
-//! must be the same too.
+//! Compare compressed pages across codecs, type families, and page versions.
+//! When both writers produce the same uncompressed page bytes, check that
+//! their compressed bytes also match.
 
 use crate::helpers;
 use crate::helpers::invariants;
@@ -14,11 +13,12 @@ use bytes::Bytes;
 use helpers::flba::drawn_ids;
 use helpers::*;
 use invariants::raw::{self, RawPage};
-use parquet::basic::Compression;
-use parquet::file::properties::{WriterProperties, WriterVersion};
-use parquet::schema::types::ColumnPath;
+use par1_arrow::writer::{
+    ColumnOptions, ColumnPath, Compression, DataPageVersion, ParquetWriter, WriteOptions,
+};
+use par1_writer::ParquetErrorKind;
 
-const VERSIONS: [WriterVersion; 2] = [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0];
+const VERSIONS: [DataPageVersion; 2] = [DataPageVersion::V1, DataPageVersion::V2];
 
 /// One type of each family: the physical types, their conversions, the
 /// byte array layouts and the fixed-length logical types.
@@ -46,13 +46,14 @@ fn families() -> Vec<DataType> {
 }
 
 fn with_codec(
-    props: &WriterProperties,
+    options: &WriteOptions,
     codec: Compression,
-    version: WriterVersion,
-) -> WriterProperties {
-    let mut b = props.clone().into_builder();
-    b = b.set_compression(codec).set_writer_version(version);
-    b.build()
+    version: DataPageVersion,
+) -> WriteOptions {
+    options
+        .clone()
+        .with_compression(codec)
+        .with_data_page_version(version)
 }
 
 /// The stored pages of every chunk of `file`, with their decompressed
@@ -108,16 +109,16 @@ fn compare_stored(old: &Bytes, new: &Bytes) -> (usize, usize) {
     (same, total)
 }
 
-/// Writes `batches` with both writers under `props` and checks the new file
+/// Writes `batches` with both writers under `options` and checks the new file
 /// against its contents and the reference file. Returns
 /// [`compare_stored`].
 fn check_case(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    options: &WriteOptions,
 ) -> (usize, usize) {
-    let new = write_new(schema, batches, Some(props.clone()));
-    let old = write_old(schema, batches, Some(props.clone()));
+    let new = write_new(schema, batches, Some(options.clone()));
+    let old = write_old(schema, batches, Some(options));
     let (new_data, new_meta) = read(&new);
     let (old_data, old_meta) = read(&old);
     assert_eq!(new_data, concat(schema, batches));
@@ -131,10 +132,10 @@ fn check_case(
         }
     }
 
-    let errs = invariants::failures(&new, Some(props));
+    let errs = invariants::failures(&new, Some(options));
     assert!(errs.is_empty(), "{errs:#?}");
 
-    if props.writer_version() == WriterVersion::PARQUET_1_0 {
+    if options.data_page_version() == DataPageVersion::V1 {
         // The checker accepts the reference's files
         // The reference cuts pages past the row count limit
         let errs = invariants::failures(&old, None);
@@ -309,17 +310,16 @@ fn v2_compression_threshold() {
         let batch = batch(&schema, array);
 
         for threshold in [1e-9, 1.0, 1.5, 1e9] {
-            let props = WriterProperties::builder()
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_compression(Compression::SNAPPY)
-                .set_dictionary_enabled(false)
-                .set_encoding(parquet::basic::Encoding::PLAIN)
-                .set_data_page_v2_compression_ratio_threshold(threshold)
-                .build();
+            let options = WriteOptions::new()
+                .with_data_page_version(DataPageVersion::V2)
+                .with_compression(Compression::SNAPPY)
+                .with_dictionary(false)
+                .with_encoding(par1_arrow::writer::Encoding::PLAIN)
+                .with_page_v2_compression_ratio_threshold(threshold);
 
-            let (same, total) = check_case(&schema, std::slice::from_ref(&batch), &props);
+            let (same, total) = check_case(&schema, std::slice::from_ref(&batch), &options);
             assert_eq!((same, total), (1, 1));
-            let file = write_new(&schema, std::slice::from_ref(&batch), Some(props));
+            let file = write_new(&schema, std::slice::from_ref(&batch), Some(options));
             let page = &stored_pages(&file)[0][0].0;
             let expected = match threshold {
                 1e-9 => false,
@@ -376,16 +376,15 @@ fn batch_split_invariance() {
 
     for codec in codecs {
         for version in VERSIONS {
-            let props = WriterProperties::builder()
-                .set_compression(codec)
-                .set_writer_version(version)
-                .set_data_page_row_count_limit(5000)
-                .set_max_row_group_row_count(Some(12_000))
-                .build();
-            let one = write_new(&schema, std::slice::from_ref(&batch), Some(props.clone()));
-            let many = write_new(&schema, &splits, Some(props.clone()));
+            let options = WriteOptions::new()
+                .with_compression(codec)
+                .with_data_page_version(version)
+                .with_data_page_rows(5000)
+                .with_max_row_group_rows(Some(12_000));
+            let one = write_new(&schema, std::slice::from_ref(&batch), Some(options.clone()));
+            let many = write_new(&schema, &splits, Some(options.clone()));
             assert!(one == many, "{codec} {version:?}");
-            assert!(invariants::failures(&one, Some(&props)).is_empty());
+            assert!(invariants::failures(&one, Some(&options)).is_empty());
         }
     }
 }
@@ -436,20 +435,20 @@ fn encoders_reused_across_row_groups() {
                 continue;
             }
 
-            let props = WriterProperties::builder()
-                .set_compression(codec)
-                .set_writer_version(version)
-                .set_max_row_group_row_count(Some(20_000))
-                .build();
+            let options = WriteOptions::new()
+                .with_compression(codec)
+                .with_data_page_version(version)
+                .with_max_row_group_rows(Some(20_000));
 
-            check_case(&schema, &batches, &props);
+            check_case(&schema, &batches, &options);
         }
     }
 }
 
-/// Codecs that are disabled at compile time are the reference's errors,
-/// for the file and for one column, before anything is written; LZO is not
-/// implemented. Run with `--no-default-features` too.
+/// Check codec availability for both file-wide and per-column settings.
+/// An unsupported codec must fail before the writer emits any bytes.
+/// The `writer` target currently requires all bundled codecs. LZO is
+/// unsupported in every configuration.
 #[test]
 fn unavailable_codecs_are_errors() {
     let schema = Arc::new(Schema::new(vec![
@@ -476,15 +475,16 @@ fn unavailable_codecs_are_errors() {
     for (codec, enabled, feature) in codecs {
         for version in VERSIONS {
             for per_column in [false, true] {
-                let builder = WriterProperties::builder().set_writer_version(version);
-                let props = match per_column {
-                    false => builder.set_compression(codec),
-                    true => builder.set_column_compression(ColumnPath::from("c"), codec),
-                }
-                .build();
+                let base = WriteOptions::new().with_data_page_version(version);
+                let options = match per_column {
+                    false => base.with_compression(codec),
+                    true => base.with_column(
+                        ColumnPath::from("c"),
+                        ColumnOptions::new().with_compression(codec),
+                    ),
+                };
                 let mut out = Vec::new();
-                let result =
-                    par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props));
+                let result = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options);
                 match result {
                     Ok(mut writer) => {
                         assert!(enabled, "{codec}");
@@ -496,7 +496,7 @@ fn unavailable_codecs_are_errors() {
                             ],
                         );
                         writer.write(&batch).unwrap();
-                        writer.close().unwrap();
+                        writer.finish().unwrap();
                     }
                     Err(e) => {
                         assert!(!enabled, "{codec}: {e}");
@@ -511,12 +511,9 @@ fn unavailable_codecs_are_errors() {
         }
     }
 
-    let props = WriterProperties::builder()
-        .set_compression(Compression::LZO)
-        .build();
-
-    let err = par1_compat::ArrowWriter::try_new(Vec::new(), schema, Some(props)).unwrap_err();
-
+    let options = WriteOptions::new().with_compression(Compression::LZO);
+    let err = ParquetWriter::try_new_with(Vec::new(), schema, options).unwrap_err();
+    assert!(matches!(err.kind(), ParquetErrorKind::NYI(_)), "{err}");
     assert_eq!(
         err.to_string(),
         "NYI: The codec type LZO is not supported yet"

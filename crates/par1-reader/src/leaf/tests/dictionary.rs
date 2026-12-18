@@ -676,9 +676,6 @@ fn views_of_a_dictionary_point_into_its_page() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Dictionary leaves of nested fields
-
 /// A file of one column `l`, `list<binary>` (of `len` bytes each if
 /// `fixed`, as `fixed_size_binary(len)`): a row of `copies` copies of one
 /// value of `len` bytes, in a dictionary-encoded page, then `rows` rows of

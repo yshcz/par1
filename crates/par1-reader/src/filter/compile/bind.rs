@@ -178,9 +178,6 @@ pub(super) fn bind_predicate(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bool binding
-
 fn scalar_as_bool(s: &ScalarValue) -> Result<bool> {
     match s {
         ScalarValue::Bool(b) => Ok(*b),
@@ -189,9 +186,6 @@ fn scalar_as_bool(s: &ScalarValue) -> Result<bool> {
         ))),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Integer & temporal domain binding
 
 /// Extracts an exact `i128` value from an integer [`ScalarValue`], or `None`
 /// for non-integer variants.
@@ -544,9 +538,6 @@ fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<C
     )
 }
 
-// ---------------------------------------------------------------------------
-// Decimal32 / 64 / 128 / 256 binding (Int32/64/128 + signed BE Bytes, b"" == 0)
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecimalScalar {
     BelowMin,
@@ -575,9 +566,6 @@ fn scalar_as_decimal(s: &ScalarValue) -> Result<DecimalScalar> {
         ))),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Bytes / Utf8 / View / FixedSizeBinary binding
 
 fn scalar_as_bytes(s: &ScalarValue) -> Result<Bytes> {
     match s {

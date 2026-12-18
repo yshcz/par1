@@ -9,51 +9,50 @@ use arrow::array::*;
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::*;
 use helpers::*;
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use par1_arrow::writer::{StatisticsLevel, WriteOptions};
 use rand::RngExt;
 use rand::rngs::StdRng;
 
-fn random_props(rng: &mut StdRng) -> WriterProperties {
-    let mut builder = WriterProperties::builder();
+fn random_props(rng: &mut StdRng) -> WriteOptions {
+    let mut builder = WriteOptions::new();
 
     if rng.random_bool(0.5) {
-        builder = builder.set_data_page_row_count_limit(rng.random_range(1..3000));
+        builder = builder.with_data_page_rows(rng.random_range(1..3000));
     }
 
     if rng.random_bool(0.3) {
-        builder = builder.set_data_page_size_limit(rng.random_range(1..20_000));
+        builder = builder.with_data_page_bytes(rng.random_range(1..20_000));
     }
 
     if rng.random_bool(0.5) {
-        builder = builder.set_max_row_group_row_count(Some(rng.random_range(1..10_000)));
+        builder = builder.with_max_row_group_rows(Some(rng.random_range(1..10_000)));
     }
 
     if rng.random_bool(0.2) {
-        builder = builder.set_dictionary_enabled(false);
+        builder = builder.with_dictionary(false);
     }
 
     if rng.random_bool(0.3) {
-        builder = builder.set_dictionary_page_size_limit(rng.random_range(1..50_000));
+        builder = builder.with_dictionary_page_bytes(rng.random_range(1..50_000));
     }
 
     if rng.random_bool(0.3) {
         let length = rng.random_bool(0.8).then(|| rng.random_range(1..100));
         builder = builder
-            .set_statistics_truncate_length(length)
-            .set_column_index_truncate_length(length);
+            .with_statistics_truncate_length(length)
+            .with_column_index_truncate_length(length);
     }
 
     let statistics = [
-        EnabledStatistics::None,
-        EnabledStatistics::Chunk,
-        EnabledStatistics::Page,
+        StatisticsLevel::None,
+        StatisticsLevel::Chunk,
+        StatisticsLevel::Page,
     ][rng.random_range(0..3)];
 
     builder
-        .set_statistics_enabled(statistics)
-        .set_offset_index_disabled(rng.random_bool(0.2))
-        .set_write_page_header_statistics(rng.random_bool(0.3))
-        .build()
+        .with_statistics(statistics)
+        .with_offset_index(!rng.random_bool(0.2))
+        .with_page_header_statistics(rng.random_bool(0.3))
 }
 
 /// Splits `0..rows` into random batch lengths, including empty batches.

@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BooleanArray, Float32Array, Int64Array, StringArray};
+use par1_arrow::writer::{DataPageVersion, Encoding};
 use par1_kernel::delta::DeltaLayout;
-use parquet::basic::Encoding;
-use parquet::file::properties::WriterVersion;
 
 use super::byte_array::{binary, encode_dba, encode_dlba};
 use super::byte_stream_split::encode_bss;
@@ -47,11 +46,14 @@ fn nullable_pages_match_reference() {
 
             let present_floats: Vec<f32> = floats.iter().flatten().copied().collect();
 
-            for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            for version in [DataPageVersion::V1, DataPageVersion::V2] {
                 let label = |e: Encoding| format!("{e} n={n} valid={p_valid} {version:?}");
                 let array: ArrayRef = Arc::new(Int64Array::from(ints.clone()));
-                let (_, expected) =
-                    reference_values(&array, true, props(Encoding::DELTA_BINARY_PACKED, version));
+                let (_, expected) = reference_values(
+                    &array,
+                    true,
+                    &options(Encoding::DELTA_BINARY_PACKED, version),
+                );
 
                 if encode_dbp(
                     &present,
@@ -67,7 +69,7 @@ fn nullable_pages_match_reference() {
                 let (_, expected) = reference_values(
                     &array,
                     true,
-                    props(Encoding::DELTA_LENGTH_BYTE_ARRAY, version),
+                    &options(Encoding::DELTA_LENGTH_BYTE_ARRAY, version),
                 );
 
                 if encode_dlba(&present, Chunking::Random(2), false) != expected {
@@ -75,14 +77,15 @@ fn nullable_pages_match_reference() {
                 }
 
                 let (_, expected) =
-                    reference_values(&array, true, props(Encoding::DELTA_BYTE_ARRAY, version));
+                    reference_values(&array, true, &options(Encoding::DELTA_BYTE_ARRAY, version));
 
                 if encode_dba(&present, Chunking::Random(3), true) != expected {
                     differences.push(label(Encoding::DELTA_BYTE_ARRAY));
                 }
 
                 let array: ArrayRef = Arc::new(BooleanArray::from(bools.clone()));
-                let (_, expected) = reference_values(&array, true, props(Encoding::RLE, version));
+                let (_, expected) =
+                    reference_values(&array, true, &options(Encoding::RLE, version));
 
                 if encode_bools(&present_bools, Chunking::Random(4)) != expected {
                     differences.push(label(Encoding::RLE));
@@ -90,7 +93,7 @@ fn nullable_pages_match_reference() {
 
                 let array: ArrayRef = Arc::new(Float32Array::from(floats.clone()));
                 let (_, expected) =
-                    reference_values(&array, true, props(Encoding::BYTE_STREAM_SPLIT, version));
+                    reference_values(&array, true, &options(Encoding::BYTE_STREAM_SPLIT, version));
                 let bytes: Vec<u8> = present_floats
                     .iter()
                     .flat_map(|f| f.to_le_bytes())

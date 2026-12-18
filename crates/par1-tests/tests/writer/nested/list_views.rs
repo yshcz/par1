@@ -15,8 +15,8 @@ use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::*;
 use bloom::*;
 use bytes::Bytes;
+use par1_arrow::writer::{BloomFilterOptions, DataPageVersion, ParquetWriter, WriteOptions};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::file::properties::{WriterProperties, WriterVersion};
 use rand::RngExt;
 use rand::rngs::StdRng;
 
@@ -164,17 +164,15 @@ fn list_views_vs_reference() {
     for (name, child) in children(&mut rng) {
         for large in [false, true] {
             for (vi, props) in [
-                WriterProperties::builder()
-                    .set_bloom_filter_enabled(true)
-                    .set_write_row_group_number_distinct_values(true)
-                    .set_data_page_row_count_limit(100)
-                    .build(),
-                WriterProperties::builder()
-                    .set_bloom_filter_enabled(true)
-                    .set_dictionary_enabled(false)
-                    .set_writer_version(WriterVersion::PARQUET_2_0)
-                    .set_max_row_group_row_count(Some(700))
-                    .build(),
+                WriteOptions::new()
+                    .with_bloom_filter(Some(BloomFilterOptions::new()))
+                    .with_row_group_distinct_counts(true)
+                    .with_data_page_rows(100),
+                WriteOptions::new()
+                    .with_bloom_filter(Some(BloomFilterOptions::new()))
+                    .with_dictionary(false)
+                    .with_data_page_version(DataPageVersion::V2)
+                    .with_max_row_group_rows(Some(700)),
             ]
             .into_iter()
             .enumerate()
@@ -203,7 +201,7 @@ fn list_views_vs_reference() {
                     }
                 };
 
-                let old = match write_old(&schema, &batches, props.clone()) {
+                let old = match write_old(&schema, &batches, &props) {
                     Ok(f) => f,
                     Err(e) => {
                         eprintln!("{ctx}: reference cannot write: {e}");
@@ -228,19 +226,13 @@ fn list_views_vs_reference() {
     assert!(errs.is_empty(), "{}", errs.join("\n"));
 }
 
-/// `batches` written with `props` and without the embedded Arrow schema,
+/// `batches` written with `options` and without the embedded Arrow schema,
 /// which names the input types.
-fn write_bare(schema: &SchemaRef, batches: &[RecordBatch], props: WriterProperties) -> Vec<u8> {
-    let options = par1_compat::ArrowWriterOptions::new()
-        .with_properties(props)
-        .with_skip_arrow_metadata(true);
-
-    let mut w =
-        par1_compat::ArrowWriter::try_new_with_options(Vec::new(), Arc::clone(schema), options)
-            .unwrap();
-
+fn write_bare(schema: &SchemaRef, batches: &[RecordBatch], options: WriteOptions) -> Vec<u8> {
+    let options = options.with_embed_arrow_schema(false);
+    let mut w = ParquetWriter::try_new_with(Vec::new(), Arc::clone(schema), options).unwrap();
     batches.iter().for_each(|b| w.write(b).unwrap());
-    w.into_inner().unwrap()
+    w.finish_into_inner().unwrap().1
 }
 
 /// A list view whose views are those of a list array, in order and
@@ -297,10 +289,9 @@ fn list_view_in_list_order_writes_the_list() {
                 let vs = Arc::new(Schema::new(vec![field(&view)]));
                 let lb = RecordBatch::try_new(Arc::clone(&ls), vec![list]).unwrap();
                 let vb = RecordBatch::try_new(Arc::clone(&vs), vec![view]).unwrap();
-                let props = WriterProperties::builder()
-                    .set_bloom_filter_enabled(true)
-                    .set_data_page_row_count_limit(20)
-                    .build();
+                let props = WriteOptions::new()
+                    .with_bloom_filter(Some(BloomFilterOptions::new()))
+                    .with_data_page_rows(20);
                 let split =
                     |b: &RecordBatch| vec![b.slice(0, len / 3), b.slice(len / 3, len - len / 3)];
                 assert!(
@@ -341,7 +332,7 @@ fn list_view_of_run_end_child_cost() {
 
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![lv]).unwrap();
         let t = Instant::now();
-        write_new(&schema, &[batch], WriterProperties::default()).unwrap();
+        write_new(&schema, &[batch], WriteOptions::default()).unwrap();
         times.push((n, t.elapsed()));
     }
 
@@ -375,7 +366,7 @@ fn list_view_fan_out_cost() {
 
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![lv]).unwrap();
         let t = Instant::now();
-        write_new(&schema, &[batch], WriterProperties::default()).unwrap();
+        write_new(&schema, &[batch], WriteOptions::default()).unwrap();
         times.push((n, t.elapsed()));
     }
 
@@ -403,7 +394,7 @@ fn list_view_slices_cost() {
     for rows in [100usize, 1000] {
         let batches: Vec<RecordBatch> = (0..rows).map(|i| batch.slice(i * 1000, 1000)).collect();
         let t = Instant::now();
-        write_new(&schema, &batches, WriterProperties::default()).unwrap();
+        write_new(&schema, &batches, WriteOptions::default()).unwrap();
         times.push((rows, t.elapsed()));
     }
 
@@ -437,7 +428,7 @@ fn list_view_dictionary_child_slices_cost() {
     for rows in [50usize, 500] {
         let batches: Vec<RecordBatch> = (0..rows).map(|i| batch.slice(i * 100, 100)).collect();
         let t = Instant::now();
-        write_new(&schema, &batches, WriterProperties::default()).unwrap();
+        write_new(&schema, &batches, WriteOptions::default()).unwrap();
         times.push((rows, t.elapsed()));
     }
 
@@ -473,13 +464,13 @@ fn list_view_of_run_end_child_timing() {
         let new = write_new(
             &schema,
             std::slice::from_ref(&batch),
-            WriterProperties::default(),
+            WriteOptions::default(),
         )
         .unwrap();
 
         let tn = t.elapsed();
         let t = Instant::now();
-        let old = write_old(&schema, &[batch], WriterProperties::default()).unwrap();
+        let old = write_old(&schema, &[batch], &WriteOptions::default()).unwrap();
         let to = t.elapsed();
         assert_eq!(concat_read(&new), concat_read(&old));
         eprintln!("views {n}: par1-writer {tn:?}, reference {to:?}");
@@ -518,12 +509,12 @@ fn list_view_of_struct_of_run_end_timing() {
         write_new(
             &schema,
             std::slice::from_ref(&batch),
-            WriterProperties::default(),
+            WriteOptions::default(),
         )
         .unwrap();
         let tn = t.elapsed();
         let t = Instant::now();
-        let r = write_old(&schema, &[batch], WriterProperties::default());
+        let r = write_old(&schema, &[batch], &WriteOptions::default());
 
         eprintln!(
             "struct views {n}: par1-writer {tn:?}, reference {:?} ({})",

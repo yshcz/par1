@@ -13,9 +13,9 @@ use arrow::datatypes::*;
 use helpers::nested::{Shape, random_array, random_type};
 use helpers::{env, pick};
 use invariants::reference::{compare_with_reference, run_seeds};
-use parquet::basic::Encoding;
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
-use parquet::schema::types::ColumnPath;
+use par1_arrow::writer::{
+    ColumnOptions, ColumnPath, DataPageVersion, Encoding, StatisticsLevel, WriteOptions,
+};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -231,56 +231,56 @@ fn leaf_types() -> Vec<DataType> {
     ]
 }
 
-fn props(rng: &mut StdRng, names: &[String]) -> WriterProperties {
-    let mut b = WriterProperties::builder().set_statistics_enabled(pick(
+fn props(rng: &mut StdRng, names: &[String]) -> WriteOptions {
+    let mut b = WriteOptions::new().with_statistics(pick(
         rng,
         &[
-            EnabledStatistics::Page,
-            EnabledStatistics::Page,
-            EnabledStatistics::Chunk,
+            StatisticsLevel::Page,
+            StatisticsLevel::Page,
+            StatisticsLevel::Chunk,
         ],
     ));
 
     if rng.random_bool(0.3) {
-        b = b.set_dictionary_enabled(false);
+        b = b.with_dictionary(false);
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_data_page_row_count_limit(pick(rng, &[1, 2, 3, 7, 50, 500]));
+        b = b.with_data_page_rows(pick(rng, &[1, 2, 3, 7, 50, 500]));
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_dictionary_page_size_limit(pick(rng, &[1, 40, 300, 2000]));
+        b = b.with_dictionary_page_bytes(pick(rng, &[1, 40, 300, 2000]));
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_data_page_size_limit(pick(rng, &[1, 100, 1000]));
+        b = b.with_data_page_bytes(pick(rng, &[1, 100, 1000]));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_write_page_header_statistics(true);
+        b = b.with_page_header_statistics(true);
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_statistics_truncate_length(pick(
+        b = b.with_statistics_truncate_length(pick(
             rng,
             &[None, Some(1), Some(7), Some(8), Some(9), Some(16), Some(17)],
         ));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_column_index_truncate_length(pick(
+        b = b.with_column_index_truncate_length(pick(
             rng,
             &[None, Some(1), Some(8), Some(9), Some(16), Some(33)],
         ));
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+        b = b.with_data_page_version(DataPageVersion::V2);
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_max_row_group_row_count(Some(pick(rng, &[3, 100, 1000])));
+        b = b.with_max_row_group_rows(Some(pick(rng, &[3, 100, 1000])));
     }
 
     for name in names {
@@ -294,11 +294,11 @@ fn props(rng: &mut StdRng, names: &[String]) -> WriterProperties {
                 ],
             );
 
-            b = b.set_column_encoding(ColumnPath::from(name.as_str()), enc);
+            b = b.with_column(name.as_str(), ColumnOptions::new().with_encoding(enc));
         }
     }
 
-    b.build()
+    b
 }
 
 fn case(seed: u64) -> Vec<String> {
@@ -349,27 +349,25 @@ fn case(seed: u64) -> Vec<String> {
         .any(|f| format!("{}", f.data_type()).contains("FixedSizeBinary"));
 
     if has_fsb || nested {
-        let mut b = p.into_builder();
         for name in &names {
-            b = b.set_column_encoding(ColumnPath::from(name.as_str()), Encoding::PLAIN);
+            p = p.with_column(
+                name.as_str(),
+                ColumnOptions::new().with_encoding(Encoding::PLAIN),
+            );
         }
-
-        p = b.build();
 
         if nested {
             // per-leaf paths unknown: drop per-column encodings
-            p = WriterProperties::builder()
-                .set_statistics_enabled(p.statistics_enabled(&ColumnPath::from("x")))
-                .set_dictionary_enabled(p.dictionary_enabled(&ColumnPath::from("x")))
-                .set_data_page_row_count_limit(p.data_page_row_count_limit())
-                .set_dictionary_page_size_limit(p.dictionary_page_size_limit())
-                .set_write_page_header_statistics(
-                    p.write_page_header_statistics(&ColumnPath::from("x")),
-                )
-                .set_statistics_truncate_length(p.statistics_truncate_length())
-                .set_column_index_truncate_length(p.column_index_truncate_length())
-                .set_writer_version(p.writer_version())
-                .build();
+            let x = ColumnPath::from("x");
+            p = WriteOptions::new()
+                .with_statistics(p.column_statistics(&x))
+                .with_dictionary(p.column_dictionary(&x))
+                .with_data_page_rows(p.data_page_rows())
+                .with_dictionary_page_bytes(p.dictionary_page_bytes())
+                .with_page_header_statistics(p.column_page_header_statistics(&x))
+                .with_statistics_truncate_length(p.statistics_truncate_length())
+                .with_column_index_truncate_length(p.column_index_truncate_length())
+                .with_data_page_version(p.data_page_version());
         }
     }
 

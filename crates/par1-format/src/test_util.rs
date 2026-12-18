@@ -1,8 +1,5 @@
-//! Conversions from the types of the `parquet` crate, for the tests that
-//! compare against it.
-//!
-//! `par1-compat` has the same conversions, but it depends on this crate, so
-//! the tests here cannot use it.
+//! Conversions from the types of the `parquet` crate, for unit tests inside
+//! `par1-format` that compare against it.
 
 use parquet::basic as pq;
 use parquet::column::page::{CompressedPage, Page, PageWriter};

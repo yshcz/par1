@@ -3,7 +3,7 @@
 //! position and page indexes. A writer that keeps being used after the error
 //! must not finish with `Ok` and a file that does not hold the rows it
 //! accepted, and once a call failed every later call that writes must fail
-//! and write nothing, `into_inner` and `close` included.
+//! and write nothing, `finish_into_inner` and `finish` included.
 //!
 //! `PAR1_FULL_TESTS=1` fails every write call and every byte rather than a
 //! subset.
@@ -18,10 +18,11 @@ use std::sync::Arc;
 use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
-use par1_compat::{ArrowWriter, FileWriter, LeafColumn};
+use par1_arrow::writer::{
+    BloomFilterOptions, BloomFilterPosition, LeafColumn, ParquetWriter, WriteOptions,
+};
+use par1_tests::reference::write_options_to_parquet;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::file::metadata::KeyValue;
-use parquet::file::properties::{BloomFilterPosition, WriterProperties};
 
 /// Fails the `fail_at`-th call to `write` (1-based) after writing half of the
 /// buffer in the call before, so `write_all` fails with a partial write.
@@ -80,20 +81,19 @@ fn batches() -> (SchemaRef, Vec<RecordBatch>) {
     (schema, batches)
 }
 
-fn props() -> WriterProperties {
-    WriterProperties::builder()
-        .set_max_row_group_row_count(Some(4000))
-        .set_data_page_size_limit(2000)
-        .build()
+fn options() -> WriteOptions {
+    WriteOptions::new()
+        .with_max_row_group_rows(Some(4000))
+        .with_data_page_bytes(2000)
 }
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
-    /// `close` returned an error.
+    /// Finalizing returned an error.
     Error,
-    /// `close` returned Ok and the file holds exactly the accepted rows.
+    /// Finalizing returned Ok and the file holds exactly the accepted rows.
     Ok,
-    /// `close` returned Ok but the file is unreadable or holds other rows.
+    /// Finalizing returned Ok but the file is unreadable or holds other rows.
     Corrupt(String),
 }
 
@@ -108,61 +108,82 @@ fn read_all(file: Bytes) -> Result<RecordBatch, String> {
     arrow::compute::concat_batches(&schema, &batches).map_err(|e| e.to_string())
 }
 
-/// Writes every batch, ignoring errors after the first, then closes, as a
+/// Writes every batch, ignoring errors after the first, then finishes, as a
 /// caller that logs and carries on would.
-macro_rules! scenario {
-    ($writer:ty, $fail_at:expr, $partial:expr, $keep_going:expr) => {{
-        let (schema, batches) = batches();
-        let mut sink = Flaky {
-            out: vec![],
-            calls: 0,
-            fail_at: $fail_at,
-            partial: $partial,
-        };
-        let mut accepted = vec![];
-        let outcome = {
-            match <$writer>::try_new(&mut sink, Arc::clone(&schema), Some(props())) {
-                Err(_) => Outcome::Error,
-                Ok(mut w) => {
-                    let mut failed = false;
-                    for b in &batches {
-                        if failed && !$keep_going {
-                            break;
-                        }
-                        match w.write(b) {
-                            Ok(()) => accepted.push(b.clone()),
-                            Err(_) => failed = true,
-                        }
+fn run_scenario(new: bool, fail_at: usize, partial: bool, keep_going: bool) -> Outcome {
+    let (schema, batches) = batches();
+    let mut sink = Flaky {
+        out: vec![],
+        calls: 0,
+        fail_at,
+        partial,
+    };
+    let mut accepted = vec![];
+    let opts = options();
+    let outcome = if new {
+        match ParquetWriter::try_new_with(&mut sink, Arc::clone(&schema), opts) {
+            Err(_) => Outcome::Error,
+            Ok(mut w) => {
+                let mut failed = false;
+                for b in &batches {
+                    if failed && !keep_going {
+                        break;
                     }
-                    match w.close() {
-                        Err(_) => Outcome::Error,
-                        Ok(_) => Outcome::Ok,
+                    match w.write(b) {
+                        Ok(()) => accepted.push(b.clone()),
+                        Err(_) => failed = true,
                     }
                 }
-            }
-        };
-        match outcome {
-            Outcome::Ok => {
-                let file = Bytes::from(std::mem::take(&mut sink.out));
-                match read_all(file) {
-                    Err(e) => Outcome::Corrupt(format!("unreadable: {e}")),
-                    Ok(got) => {
-                        let want = arrow::compute::concat_batches(&schema, &accepted).unwrap();
-                        if got == want {
-                            Outcome::Ok
-                        } else {
-                            Outcome::Corrupt(format!(
-                                "{} rows read, {} accepted",
-                                got.num_rows(),
-                                want.num_rows()
-                            ))
-                        }
-                    }
+                match w.finish() {
+                    Err(_) => Outcome::Error,
+                    Ok(_) => Outcome::Ok,
                 }
             }
-            o => o,
         }
-    }};
+    } else {
+        let ref_props = write_options_to_parquet(&opts, &schema).unwrap();
+        match parquet::arrow::ArrowWriter::try_new(&mut sink, Arc::clone(&schema), Some(ref_props))
+        {
+            Err(_) => Outcome::Error,
+            Ok(mut w) => {
+                let mut failed = false;
+                for b in &batches {
+                    if failed && !keep_going {
+                        break;
+                    }
+                    match w.write(b) {
+                        Ok(()) => accepted.push(b.clone()),
+                        Err(_) => failed = true,
+                    }
+                }
+                match w.close() {
+                    Err(_) => Outcome::Error,
+                    Ok(_) => Outcome::Ok,
+                }
+            }
+        }
+    };
+    match outcome {
+        Outcome::Ok => {
+            let file = Bytes::from(std::mem::take(&mut sink.out));
+            match read_all(file) {
+                Err(e) => Outcome::Corrupt(format!("unreadable: {e}")),
+                Ok(got) => {
+                    let want = arrow::compute::concat_batches(&schema, &accepted).unwrap();
+                    if got == want {
+                        Outcome::Ok
+                    } else {
+                        Outcome::Corrupt(format!(
+                            "{} rows read, {} accepted",
+                            got.num_rows(),
+                            want.num_rows()
+                        ))
+                    }
+                }
+            }
+        }
+        o => o,
+    }
 }
 
 fn sweep(new: bool, partial: bool, keep_going: bool) -> Vec<(usize, Outcome)> {
@@ -173,23 +194,7 @@ fn sweep(new: bool, partial: bool, keep_going: bool) -> Vec<(usize, Outcome)> {
     let points = (1..200).filter(|&f| helpers::full() || f < 24 || f % 5 == 0);
 
     for fail_at in points {
-        let o = if new {
-            scenario!(
-                par1_compat::ArrowWriter<&mut Flaky>,
-                fail_at,
-                partial,
-                keep_going
-            )
-        } else {
-            scenario!(
-                parquet::arrow::ArrowWriter<&mut Flaky>,
-                fail_at,
-                partial,
-                keep_going
-            )
-        };
-
-        out.push((fail_at, o));
+        out.push((fail_at, run_scenario(new, fail_at, partial, keep_going)));
     }
 
     out
@@ -234,8 +239,9 @@ fn close_after_a_sink_error_never_reports_success_for_a_corrupt_file() {
     assert!(bad.is_empty(), "{} cases:\n{}", bad.len(), bad.join("\n"));
 }
 
-/// One batch, a `flush` that fails after the sink took half of a write, then
-/// `close`, which must not report success for a file no reader can open.
+/// One batch, a `flush_row_group` that fails after the sink took half of a
+/// write, then `finish`, which must not report success for a file no reader
+/// can open.
 #[test]
 fn close_after_a_failed_partial_flush() {
     let (schema, batches) = batches();
@@ -246,16 +252,19 @@ fn close_after_a_failed_partial_flush() {
         partial: true,
     };
 
-    let mut w = par1_compat::ArrowWriter::try_new(&mut sink, Arc::clone(&schema), None).unwrap();
+    let mut w = ParquetWriter::try_new(&mut sink, Arc::clone(&schema)).unwrap();
     w.write(&batches[0]).unwrap();
-    assert!(w.flush().is_err(), "the injected failure surfaces");
-    let closed = w.close();
+    assert!(
+        w.flush_row_group().is_err(),
+        "the injected failure surfaces"
+    );
+    let closed = w.finish();
     let file = Bytes::from(std::mem::take(&mut sink.out));
     let read = read_all(file);
 
     assert!(
         closed.is_err() || read.is_ok(),
-        "close returned Ok, but the file does not read: {:?}",
+        "finish returned Ok, but the file does not read: {:?}",
         read.err()
     );
 }
@@ -281,8 +290,8 @@ fn reference_close_after_failed_flush() {
     assert!(closed.is_err() || read.is_ok());
 }
 
-/// A failed `flush` whose sink took nothing, then `close`, which must not
-/// write a file with the rows once and a second, empty row group.
+/// A failed `flush_row_group` whose sink took nothing, then `finish`, which
+/// must not write a file with the rows once and a second, empty row group.
 #[test]
 fn close_after_a_failed_flush_without_partial_write() {
     let (schema, batches) = batches();
@@ -293,11 +302,11 @@ fn close_after_a_failed_flush_without_partial_write() {
         partial: false,
     };
 
-    let mut w = par1_compat::ArrowWriter::try_new(&mut sink, Arc::clone(&schema), None).unwrap();
+    let mut w = ParquetWriter::try_new(&mut sink, Arc::clone(&schema)).unwrap();
     w.write(&batches[0]).unwrap();
-    assert!(w.flush().is_err());
+    assert!(w.flush_row_group().is_err());
 
-    if w.close().is_err() {
+    if w.finish().is_err() {
         return;
     }
 
@@ -314,7 +323,7 @@ fn close_after_a_failed_flush_without_partial_write() {
 /// then fails every write; fails every flush if `fail_flush`.
 #[derive(Debug, Default)]
 struct Limited {
-    /// Shared, as `FileWriter` does not lend its sink.
+    /// Shared so callers can inspect bytes written across consuming calls.
     out: Rc<RefCell<Vec<u8>>>,
     limit: usize,
     partial: bool,
@@ -368,14 +377,12 @@ fn tail_batches() -> (SchemaRef, Vec<RecordBatch>) {
 }
 
 /// Bloom filters at `position`, column and offset indexes, two row groups.
-fn tail_props(position: BloomFilterPosition) -> WriterProperties {
-    WriterProperties::builder()
-        .set_bloom_filter_enabled(true)
-        .set_bloom_filter_max_ndv(50)
-        .set_bloom_filter_position(position)
-        .set_max_row_group_row_count(Some(450))
-        .set_data_page_size_limit(500)
-        .build()
+fn tail_options(position: BloomFilterPosition) -> WriteOptions {
+    WriteOptions::new()
+        .with_bloom_filter(Some(BloomFilterOptions::new().with_ndv(50)))
+        .with_bloom_filter_position(position)
+        .with_max_row_group_rows(Some(450))
+        .with_data_page_bytes(500)
 }
 
 /// The failure points of a file of `len` bytes whose last `tail` bytes
@@ -385,9 +392,10 @@ fn limits(len: usize, tail: usize) -> impl Iterator<Item = usize> {
     (0..len).filter(move |&l| helpers::full() || l >= len - tail || l % 11 == 0)
 }
 
-/// The calls of `ArrowWriter` up to `into_inner` or `close`, with the sink
-/// failing at `limit`: after the first that fails, every method is called
-/// and those that write must fail and leave the sink as it is.
+/// The sequential calls of `ParquetWriter` up to `finish_into_inner` or
+/// `finish`, with the sink failing at `limit`: after the first that fails,
+/// every method is called and those that write must fail and leave the sink
+/// as it is.
 fn arrow_writer_case(
     position: BloomFilterPosition,
     limit: usize,
@@ -400,8 +408,8 @@ fn arrow_writer_case(
         ..Default::default()
     };
 
-    let mut w = ArrowWriter::try_new(sink, schema, Some(tail_props(position)))
-        .map_err(|_| "try_new failed".to_string())?;
+    let mut w = ParquetWriter::try_new_with(sink, schema, tail_options(position))
+        .map_err(|_| "try_new_with failed".to_string())?;
     let mut first = None;
     {
         let mut step = |name: &'static str, ok: bool| {
@@ -413,16 +421,22 @@ fn arrow_writer_case(
 
         let _ = step("write", w.write(&batches[0]).is_ok())
             && step("write", w.write(&batches[1]).is_ok())
-            && step("write_all", w.write_all(b"between").is_ok())
+            && step("flush_row_group", w.flush_row_group().is_ok())
             && step("flush", w.flush().is_ok())
-            && step("sync", w.sync().is_ok())
-            && step("write", w.write(&batches[2]).is_ok())
-            && step("finish", w.finish().is_ok());
+            && step("write", w.write(&batches[2]).is_ok());
     }
 
-    let Some(first) = first else {
-        return Err("no call failed, yet the sink took only part of the file".to_string());
-    };
+    if first.is_none() {
+        let consumed = match limit % 2 {
+            0 => w.finish_into_inner().map(|_| ()),
+            _ => w.finish().map(|_| ()),
+        };
+        return match consumed {
+            Err(_) => Ok(()),
+            Ok(()) => Err("no call failed, yet the sink took only part of the file".to_string()),
+        };
+    }
+    let first = first.unwrap();
 
     let held = w.inner().out.borrow().len();
     let mut ok = vec![];
@@ -431,43 +445,35 @@ fn arrow_writer_case(
         ok.push("write");
     }
 
+    if w.flush_row_group().is_ok() {
+        ok.push("flush_row_group");
+    }
+
     if w.flush().is_ok() {
         ok.push("flush");
     }
 
-    if w.write_all(b"x").is_ok() {
-        ok.push("write_all");
-    }
-
-    if w.sync().is_ok() {
-        ok.push("sync");
-    }
-
-    if w.finish().is_ok() {
-        ok.push("finish");
-    }
-
-    w.append_key_value_metadata(KeyValue::new("k".to_string(), "v".to_string()));
+    w.append_metadata("k", Some("v".to_string()));
+    let m = w.metrics();
     let _ = (
-        w.flushed_row_groups().len(),
-        w.in_progress_rows(),
-        w.in_progress_size(),
-        w.memory_size(),
-        w.bytes_written(),
+        w.row_groups().len(),
+        m.buffered_rows,
+        m.estimated_row_group_bytes,
+        m.memory_bytes,
+        m.bytes_written,
     );
 
-    let _ = w.inner_mut();
     let wrote = w.inner().out.borrow().len() != held;
     let consumed = match limit % 2 {
-        0 => w.into_inner().map(|_| ()),
-        _ => w.close().map(|_| ()),
+        0 => w.finish_into_inner().map(|_| ()),
+        _ => w.finish().map(|_| ()),
     };
 
     if consumed.is_ok() {
         ok.push(if limit.is_multiple_of(2) {
-            "into_inner"
+            "finish_into_inner"
         } else {
-            "close"
+            "finish"
         });
     }
 
@@ -479,7 +485,8 @@ fn arrow_writer_case(
     }
 }
 
-/// The calls of `FileWriter` with the sink failing at `limit`, as
+/// The chunk-assembly calls of `ParquetWriter` (`begin_row_group` /
+/// `RowGroupWriter`) with the sink failing at `limit`, as
 /// [`arrow_writer_case`].
 fn file_writer_case(
     position: BloomFilterPosition,
@@ -494,8 +501,8 @@ fn file_writer_case(
     };
 
     let out = Rc::clone(&sink.out);
-    let mut w = FileWriter::try_new(sink, Arc::clone(&schema), Some(tail_props(position)))
-        .map_err(|_| "try_new failed".to_string())?;
+    let mut w = ParquetWriter::try_new_with(sink, Arc::clone(&schema), tail_options(position))
+        .map_err(|_| "try_new_with failed".to_string())?;
     let mut encoders = w.column_encoders().unwrap();
     let leaves = |b: &RecordBatch| -> Vec<LeafColumn> {
         schema
@@ -507,17 +514,17 @@ fn file_writer_case(
     };
 
     let mut row_group =
-        |w: &mut FileWriter<Limited>, b: &RecordBatch| -> Result<(), &'static str> {
-            w.start_row_group().map_err(|_| "start_row_group")?;
+        |w: &mut ParquetWriter<Limited>, b: &RecordBatch| -> Result<(), &'static str> {
+            let mut rg = w.begin_row_group().map_err(|_| "begin_row_group")?;
 
             for (encoder, leaf) in encoders.iter_mut().zip(leaves(b)) {
                 encoder.write(&leaf).unwrap();
                 let mut chunk = encoder.finish_chunk().unwrap();
-                w.append_chunk(&mut chunk).map_err(|_| "append_chunk")?;
+                rg.append(&mut chunk).map_err(|_| "append")?;
                 encoder.recycle(chunk);
             }
 
-            w.close_row_group().map_err(|_| "close_row_group")
+            rg.finish().map_err(|_| "finish_row_group")
         };
 
     let mut first = None;
@@ -529,9 +536,9 @@ fn file_writer_case(
     }
 
     let Some(first) = first else {
-        return match w.close() {
+        return match w.finish() {
             Err(_) => Ok(()),
-            Ok(_) => Err("close succeeded, yet the sink took only part of the file".to_string()),
+            Ok(_) => Err("finish succeeded, yet the sink took only part of the file".to_string()),
         };
     };
 
@@ -542,16 +549,20 @@ fn file_writer_case(
         ok.push("a row group");
     }
 
-    if w.close_row_group().is_ok() {
-        ok.push("close_row_group");
+    if w.write_row_group(&mut []).is_ok() {
+        ok.push("write_row_group");
     }
 
-    w.append_key_value_metadata(KeyValue::new("k".to_string(), "v".to_string()));
+    if w.flush().is_ok() {
+        ok.push("flush");
+    }
+
+    w.append_metadata("k", Some("v".to_string()));
     let _ = w.column_encoders();
     let wrote = out.borrow().len() != held;
 
-    if w.close().is_ok() {
-        ok.push("close");
+    if w.finish().is_ok() {
+        ok.push("finish");
     }
 
     match (ok.is_empty(), wrote) {
@@ -565,14 +576,14 @@ fn file_writer_case(
 /// The length of the complete file, and of its part after the rows.
 fn file_len(position: BloomFilterPosition) -> (usize, usize) {
     let (schema, batches) = tail_batches();
-    let mut w = ArrowWriter::try_new(Vec::new(), schema, Some(tail_props(position))).unwrap();
+    let mut w = ParquetWriter::try_new_with(Vec::new(), schema, tail_options(position)).unwrap();
     for b in &batches {
         w.write(b).unwrap();
     }
 
-    w.flush().unwrap();
-    let rows = w.bytes_written();
-    let file = w.into_inner().unwrap();
+    w.flush_row_group().unwrap();
+    let rows = w.metrics().bytes_written as usize;
+    let (_, file) = w.finish_into_inner().unwrap();
     (file.len(), file.len() - rows)
 }
 
@@ -624,10 +635,10 @@ fn file_writer_calls_fail_after_a_failure_at_any_byte_filters_at_end() {
     sweep_limits(file_writer_case, BloomFilterPosition::End);
 }
 
-/// After `finish` failed at any byte of the end of the file, `into_inner`
-/// must not return the sink with the truncated file.
+/// Finalizing at any byte of the end of the file must fail rather than
+/// returning a truncated sink.
 #[test]
-fn into_inner_after_failed_finish() {
+fn into_inner_fails_on_truncated_tail() {
     for position in [BloomFilterPosition::AfterRowGroup, BloomFilterPosition::End] {
         let (len, tail) = file_len(position);
         let (schema, batches) = tail_batches();
@@ -638,23 +649,19 @@ fn into_inner_after_failed_finish() {
                 ..Default::default()
             };
 
-            let mut w = ArrowWriter::try_new(sink, Arc::clone(&schema), Some(tail_props(position)))
-                .unwrap();
+            let mut w =
+                ParquetWriter::try_new_with(sink, Arc::clone(&schema), tail_options(position))
+                    .unwrap();
 
             for b in &batches {
                 w.write(b).unwrap();
             }
 
+            w.flush_row_group().unwrap();
             w.flush().unwrap();
-            w.sync().unwrap();
             assert!(
-                w.finish().is_err(),
-                "{position:?} limit {limit}: finish succeeded"
-            );
-
-            assert!(
-                w.into_inner().is_err(),
-                "{position:?} limit {limit}: into_inner succeeded"
+                w.finish_into_inner().is_err(),
+                "{position:?} limit {limit}: finish_into_inner succeeded"
             );
         }
     }
@@ -662,7 +669,7 @@ fn into_inner_after_failed_finish() {
 
 /// A footer that never reached the sink because flushing it failed.
 #[test]
-fn into_inner_after_failed_flush_of_footer() {
+fn into_inner_fails_on_footer_flush_error() {
     let (schema, batches) = tail_batches();
     let sink = Limited {
         limit: usize::MAX,
@@ -670,85 +677,10 @@ fn into_inner_after_failed_flush_of_footer() {
         ..Default::default()
     };
 
-    let mut w = ArrowWriter::try_new(sink, schema, None).unwrap();
+    let mut w = ParquetWriter::try_new(sink, schema).unwrap();
     w.write(&batches[0]).unwrap();
-    assert!(w.finish().is_err());
-
     assert!(
-        w.into_inner().is_err(),
-        "finish failed but into_inner returned the sink"
+        w.finish_into_inner().is_err(),
+        "flush failed but finish_into_inner returned the sink"
     );
-}
-
-/// After a successful `finish`, `into_inner` returns the complete file, and
-/// the calls that write fail without writing.
-#[test]
-fn calls_after_a_successful_finish() {
-    let (schema, batches) = tail_batches();
-    let mut w = ArrowWriter::try_new(
-        Vec::new(),
-        schema,
-        Some(tail_props(BloomFilterPosition::End)),
-    )
-    .unwrap();
-
-    w.write(&batches[0]).unwrap();
-    let metadata = w.finish().unwrap();
-    let len = w.inner().len();
-    assert!(w.write(&batches[1]).is_err());
-    assert!(w.flush().is_err());
-    assert!(w.write_all(b"x").is_err());
-    assert!(w.finish().is_err());
-    assert!(w.sync().is_ok(), "sync only flushes the sink");
-    w.append_key_value_metadata(KeyValue::new("k".to_string(), "v".to_string()));
-    assert_eq!(w.flushed_row_groups().len(), metadata.num_row_groups());
-    assert_eq!((w.in_progress_rows(), w.in_progress_size()), (0, 0));
-    assert_eq!(w.bytes_written(), len);
-    let file = w.into_inner().unwrap();
-    assert_eq!(file.len(), len);
-    assert_eq!(read_all(Bytes::from(file)).unwrap(), batches[0]);
-}
-
-/// After a `finish` that failed on the sink, the native writer lists its
-/// row groups as they were before: without the locations of page indexes and
-/// bloom filters that never reached the sink.
-#[test]
-fn failed_finish_leaves_the_flushed_row_groups() {
-    use par1_arrow::writer::options::{
-        BloomFilterOptions, BloomFilterPosition as Position, StatisticsLevel, WriteOptions,
-    };
-
-    let (schema, batches) = tail_batches();
-    for position in [Position::AfterRowGroup, Position::End] {
-        for extra in [0, 1, 100] {
-            let options = WriteOptions::new()
-                .with_bloom_filter(Some(BloomFilterOptions::new()))
-                .with_bloom_filter_position(position)
-                .with_statistics(StatisticsLevel::Page)
-                .with_max_row_group_rows(Some(450));
-            let sink = Limited {
-                limit: usize::MAX,
-                ..Default::default()
-            };
-            let mut w =
-                par1_arrow::writer::ParquetWriter::try_new_with(sink, Arc::clone(&schema), options)
-                    .unwrap();
-            for b in &batches {
-                w.write(b).unwrap();
-            }
-            w.flush_row_group().unwrap();
-            w.flush().unwrap();
-            let before = w.row_groups().to_vec();
-            let written = w.inner().out.borrow().len();
-            par1_writer::compat::inner_mut(par1_arrow::writer::compat::writer_mut(&mut w)).limit =
-                written + extra;
-
-            let (native, writer_schema) = par1_arrow::writer::compat::into_writer_parts(w);
-            let Err((_, native)) = par1_writer::compat::finish_into_inner_or_self(native) else {
-                panic!("{position:?} +{extra}");
-            };
-            let w = par1_arrow::writer::compat::from_writer_parts(native, writer_schema);
-            assert_eq!(w.row_groups(), before, "{position:?} +{extra}");
-        }
-    }
 }

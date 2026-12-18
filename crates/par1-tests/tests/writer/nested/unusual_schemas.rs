@@ -10,16 +10,15 @@ use arrow::array::*;
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::*;
 use arrow_data::ArrayDataBuilder;
-use parquet::file::properties::{WriterProperties, WriterVersion};
+use par1_arrow::writer::{DataPageVersion, WriteOptions};
 
-fn props() -> Vec<WriterProperties> {
+fn props() -> Vec<WriteOptions> {
     vec![
-        WriterProperties::default(),
-        WriterProperties::builder()
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .set_data_page_row_count_limit(2)
-            .set_max_row_group_row_count(Some(3))
-            .build(),
+        WriteOptions::default(),
+        WriteOptions::new()
+            .with_data_page_version(DataPageVersion::V2)
+            .with_data_page_rows(2)
+            .with_max_row_group_rows(Some(3)),
     ]
 }
 
@@ -306,7 +305,7 @@ fn lying_schemas_are_rejected_like_the_reference() {
         let ws = Arc::new(Schema::new(vec![Field::new("c", writer_type, true)]));
         let bs = Arc::new(Schema::new(vec![Field::new("c", batch_type, true)]));
         let batch = RecordBatch::try_new(bs, vec![array]).unwrap();
-        let p = WriterProperties::default();
+        let p = WriteOptions::default();
         let new = raw::check::try_new(&ws, std::slice::from_ref(&batch), &p);
         let old = raw::check::try_old(&ws, &[batch], &p);
 

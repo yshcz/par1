@@ -84,7 +84,6 @@ fn repack_v2(source: &Bytes) -> Bytes {
 }
 
 const QUERIES: &[Query] = &[
-    // --- nyctaxi (original ZSTD + small RLE_DICTIONARY + DOUBLE + ~4% NULL) ---
     Query {
         variant: Variant::Original,
         name: "taxi_full",
@@ -168,7 +167,6 @@ const QUERIES: &[Query] = &[
         ],
         expected_rows: 116_218,
     },
-    // --- nyctaxi_v2 (LZ4_RAW + DELTA_BINARY_PACKED + BYTE_STREAM_SPLIT) ---
     Query {
         variant: Variant::V2,
         name: "taxi_v2_full",

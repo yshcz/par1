@@ -1,14 +1,14 @@
-//! A fixed corpus of files, to check that a change leaves the output bytes
-//! alone: every type family, required and nullable, under each dictionary
-//! outcome, writer version, codec and page / statistics setting.
+//! Compare output bytes across builds using a fixed matrix of types,
+//! nullability, dictionary behavior, page versions, codecs, and statistics.
 //!
-//! Ignored by default. `PAR1_SNAPSHOT_DIR=/some/dir cargo test --release -p
-//! par1-writer --test verification -- --ignored snapshot` writes
-//! `matrix.txt` (this file's cases) and `fuzz.txt` (the cases of the fuzz
-//! test's seeds, `PAR1_SNAPSHOT_FUZZ_CASES` of them, default 2000) to that
-//! directory, with the length and a hash of each file. Diff them against
-//! the lists of an earlier build. `PAR1_SNAPSHOT_FILES=<substring>` also writes
-//! the files whose names contain it, to `<dir>/files`.
+//! Set `PAR1_SNAPSHOT_DIR` to an existing directory and run
+//! `cargo test --release -p par1-tests --test writer snapshot -- --ignored`.
+//! Compare `matrix.txt`, `fuzz.txt`, and `fuzz_nested.txt` across builds.
+//! Each entry records the file length and hash or the write error.
+//!
+//! `PAR1_SNAPSHOT_FUZZ_CASES` controls the number of seeds in each fuzz list
+//! (default 2,000). Set `PAR1_SNAPSHOT_FILES` to a substring to save matching
+//! files under `files/` in the snapshot directory.
 
 use crate::helpers;
 
@@ -18,8 +18,7 @@ use arrow::array::*;
 use arrow::datatypes::*;
 use helpers::flba::{drawn_ids, flba_array};
 use helpers::{drawn_array, random_array, rng, snapshot};
-use parquet::basic::{Compression, ZstdLevel};
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use par1_arrow::writer::{Compression, DataPageVersion, StatisticsLevel, WriteOptions, ZstdLevel};
 use rand::RngExt;
 use rand::rngs::StdRng;
 
@@ -283,40 +282,39 @@ fn split(batch: &RecordBatch) -> Vec<RecordBatch> {
 
 fn props(
     dictionary: &str,
-    version: WriterVersion,
+    version: DataPageVersion,
     codec: Compression,
     pages: &str,
-) -> WriterProperties {
-    let mut b = WriterProperties::builder()
-        .set_writer_version(version)
-        .set_compression(codec);
+) -> WriteOptions {
+    let mut b = WriteOptions::new()
+        .with_data_page_version(version)
+        .with_compression(codec);
 
     b = match dictionary {
         "default" => b,
-        "fallback" => b.set_dictionary_page_size_limit(2048),
-        "disabled" => b.set_dictionary_enabled(false),
+        "fallback" => b.with_dictionary_page_bytes(2048),
+        "disabled" => b.with_dictionary(false),
         d => panic!("{d}"),
     };
 
     match pages {
-        "default" => b.set_max_row_group_row_count(Some(ROWS / 2)),
+        "default" => b.with_max_row_group_rows(Some(ROWS / 2)),
         "small" => b
-            .set_max_row_group_row_count(Some(ROWS / 2))
-            .set_data_page_size_limit(8192)
-            .set_data_page_row_count_limit(3000)
-            .set_write_page_header_statistics(true)
-            .set_statistics_truncate_length(Some(10))
-            .set_column_index_truncate_length(Some(6)),
+            .with_max_row_group_rows(Some(ROWS / 2))
+            .with_data_page_bytes(8192)
+            .with_data_page_rows(3000)
+            .with_page_header_statistics(true)
+            .with_statistics_truncate_length(Some(10))
+            .with_column_index_truncate_length(Some(6)),
         "chunk" => b
-            .set_max_row_group_row_count(None)
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .set_offset_index_disabled(true),
+            .with_max_row_group_rows(None)
+            .with_statistics(StatisticsLevel::Chunk)
+            .with_offset_index(false),
         "nostats" => b
-            .set_max_row_group_bytes(Some(256 << 10))
-            .set_statistics_enabled(EnabledStatistics::None),
+            .with_max_row_group_bytes(Some(256 << 10))
+            .with_statistics(StatisticsLevel::None),
         p => panic!("{p}"),
     }
-    .build()
 }
 
 #[test]
@@ -327,10 +325,7 @@ fn snapshot_matrix() {
         ("snappy", Compression::SNAPPY),
         ("zstd", Compression::ZSTD(ZstdLevel::default())),
     ];
-    let versions = [
-        ("v1", WriterVersion::PARQUET_1_0),
-        ("v2", WriterVersion::PARQUET_2_0),
-    ];
+    let versions = [("v1", DataPageVersion::V1), ("v2", DataPageVersion::V2)];
     let mut corpus = snapshot::Corpus::new("matrix.txt");
     for (seed, (family_name, family)) in FAMILIES.into_iter().enumerate() {
         for nullable in [false, true] {

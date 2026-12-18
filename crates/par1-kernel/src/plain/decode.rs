@@ -133,10 +133,6 @@ pub fn decode_map<P: PlainValue, T>(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Auto-vectorized INT32 -> i16 / u16 / i8 / u8 narrowing decoders
-// ---------------------------------------------------------------------------
-
 #[inline(always)]
 fn narrow_i32_slice_loop<T: Copy>(src: &[[u8; 4]], dst: &mut [T], f: impl Fn([u8; 4]) -> T) {
     for (d, &s) in dst.iter_mut().zip(src) {

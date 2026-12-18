@@ -525,8 +525,6 @@ pub struct WriteOptions {
     parquet_schema: Option<SchemaDescriptor>,
     default_column: ColumnOptions,
     columns: HashMap<ColumnPath, ColumnOptions>,
-    file_version: i32,
-    legacy_v2_default_encodings: bool,
 }
 
 impl Default for WriteOptions {
@@ -550,8 +548,6 @@ impl Default for WriteOptions {
             parquet_schema: None,
             default_column: ColumnOptions::default(),
             columns: HashMap::new(),
-            file_version: 1,
-            legacy_v2_default_encodings: false,
         }
     }
 }
@@ -597,8 +593,6 @@ impl WriteOptions {
         }
         Ok(())
     }
-
-    // ---- Row group & format setters ----
 
     /// Sets the default data page wire format version (defaults to
     /// [`DEFAULT_DATA_PAGE_VERSION`]).
@@ -679,8 +673,6 @@ impl WriteOptions {
         self
     }
 
-    // ---- Metadata & schema setters ----
-
     /// Sets the `created_by` string in the file footer (defaults to
     /// [`DEFAULT_CREATED_BY`]).
     pub fn with_created_by(mut self, created_by: impl Into<String>) -> Self {
@@ -733,8 +725,6 @@ impl WriteOptions {
         self.parquet_schema = Some(schema);
         self
     }
-
-    // ---- Column defaults & per-column overrides ----
 
     /// Replaces the file-wide default [`ColumnOptions`].
     pub fn with_column_defaults(mut self, defaults: ColumnOptions) -> Self {
@@ -818,8 +808,6 @@ impl WriteOptions {
         self
     }
 
-    // ---- Hidden compatibility hooks for `par1-arrow` and `par1-compat` ----
-
     /// Replaces the accumulated key-value metadata vector (used by `par1-arrow`
     /// when inserting or updating `ARROW:schema`).
     #[doc(hidden)]
@@ -827,30 +815,6 @@ impl WriteOptions {
         self.key_value_metadata = kvs;
         self
     }
-
-    pub(crate) fn set_compat(&mut self, file_version: i32, legacy_v2_default_encodings: bool) {
-        self.file_version = file_version;
-        self.legacy_v2_default_encodings = legacy_v2_default_encodings;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_legacy_v2_default_encodings(mut self, enabled: bool) -> Self {
-        self.legacy_v2_default_encodings = enabled;
-        self
-    }
-
-    /// Thrift `FileMetaData.version` written in the footer (always `1` unless
-    /// overridden via [`crate::compat`]).
-    pub(crate) fn file_version(&self) -> i32 {
-        self.file_version
-    }
-
-    /// Whether legacy `PARQUET_2_0` fallback encoding defaults are active.
-    pub(crate) fn legacy_v2_default_encodings(&self) -> bool {
-        self.legacy_v2_default_encodings
-    }
-
-    // ---- File-level getters ----
 
     /// Default data page format version.
     pub fn data_page_version(&self) -> DataPageVersion {
@@ -963,8 +927,6 @@ impl WriteOptions {
         self.columns.iter()
     }
 
-    // ---- File-wide resolved column defaults ----
-
     /// Default uncompressed data page byte target.
     pub fn data_page_bytes(&self) -> usize {
         self.default_column
@@ -992,8 +954,6 @@ impl WriteOptions {
             .page_v2_compression_ratio_threshold
             .unwrap_or(DEFAULT_PAGE_V2_COMPRESSION_RATIO_THRESHOLD)
     }
-
-    // ---- Per-column resolved getters ----
 
     fn resolve<T: Copy>(
         &self,
@@ -1107,7 +1067,6 @@ mod tests {
             );
         opts.validate().unwrap();
 
-        assert_eq!(opts.file_version(), 1);
         assert_eq!(opts.data_page_version(), DataPageVersion::V1);
         assert_eq!(
             opts.column_data_page_version(&"skip_bf".into()),

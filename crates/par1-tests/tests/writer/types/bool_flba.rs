@@ -13,9 +13,9 @@ use arrow::datatypes::*;
 use helpers::flba::*;
 use helpers::*;
 use invariants::reference::{compare_with_reference, not_info, run_seeds};
+use par1_arrow::writer::{ColumnPath, DataPageVersion, StatisticsLevel, WriteOptions};
 use parquet::basic::{BoundaryOrder, Encoding, Type as PhysicalType};
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use rand::RngExt;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -80,46 +80,39 @@ fn every_type_keeps_abandons_falls_back_or_disables() {
     }
 }
 
-fn property_sets() -> Vec<(&'static str, WriterProperties)> {
+fn property_sets() -> Vec<(&'static str, WriteOptions)> {
     vec![
-        ("default", WriterProperties::default()),
+        ("default", WriteOptions::default()),
         (
             "small pages",
-            WriterProperties::builder()
-                .set_data_page_size_limit(200)
-                .set_data_page_row_count_limit(37)
-                .set_write_page_header_statistics(true)
-                .build(),
+            WriteOptions::new()
+                .with_data_page_bytes(200)
+                .with_data_page_rows(37)
+                .with_page_header_statistics(true),
         ),
         (
             "small pages, no dictionary",
-            WriterProperties::builder()
-                .set_dictionary_enabled(false)
-                .set_data_page_row_count_limit(333)
-                .set_max_row_group_row_count(Some(2500))
-                .set_write_page_header_statistics(true)
-                .build(),
+            WriteOptions::new()
+                .with_dictionary(false)
+                .with_data_page_rows(333)
+                .with_max_row_group_rows(Some(2500))
+                .with_page_header_statistics(true),
         ),
         (
             "chunk statistics",
-            WriterProperties::builder()
-                .set_statistics_enabled(EnabledStatistics::Chunk)
-                .build(),
+            WriteOptions::new().with_statistics(StatisticsLevel::Chunk),
         ),
         (
             "no statistics",
-            WriterProperties::builder()
-                .set_statistics_enabled(EnabledStatistics::None)
-                .build(),
+            WriteOptions::new().with_statistics(StatisticsLevel::None),
         ),
         (
             "truncated",
-            WriterProperties::builder()
-                .set_statistics_truncate_length(Some(3))
-                .set_column_index_truncate_length(Some(2))
-                .set_data_page_row_count_limit(500)
-                .set_write_page_header_statistics(true)
-                .build(),
+            WriteOptions::new()
+                .with_statistics_truncate_length(Some(3))
+                .with_column_index_truncate_length(Some(2))
+                .with_data_page_rows(500)
+                .with_page_header_statistics(true),
         ),
     ]
 }
@@ -170,8 +163,8 @@ fn every_type_under_every_property_set() {
                         .column_index(0)
                         .is_some();
 
-                    let expect_index = props.statistics_enabled(column.column_path())
-                        == EnabledStatistics::Page
+                    let path = ColumnPath::new(column.column_path().parts().to_vec());
+                    let expect_index = props.column_statistics(&path) == StatisticsLevel::Page
                         && !matches!(data_type, DataType::Interval(_));
 
                     assert_eq!(has_index, expect_index, "{context}");
@@ -191,10 +184,9 @@ fn column_index_matches_old_writer_on_single_pages() {
     for data_type in types {
         for nullable in [false, true] {
             let schema = schema_of(&data_type, nullable);
-            let props = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(300))
-                .set_write_page_header_statistics(true)
-                .build();
+            let props = WriteOptions::new()
+                .with_max_row_group_rows(Some(300))
+                .with_page_header_statistics(true);
 
             let batches: Vec<_> = (0..5)
                 .map(|i| {
@@ -236,10 +228,9 @@ fn boundary_orders_over_many_pages() {
         }
 
         let schema = schema_of(&data_type, true);
-        let props = WriterProperties::builder()
-            .set_data_page_row_count_limit(100)
-            .set_dictionary_enabled(false)
-            .build();
+        let props = WriteOptions::new()
+            .with_data_page_rows(100)
+            .with_dictionary(false);
 
         let n = 2000u64;
 
@@ -350,11 +341,10 @@ fn decimals_at_the_limits_of_their_precision() {
             .unwrap();
 
             for props in [
-                WriterProperties::default(),
-                WriterProperties::builder()
-                    .set_dictionary_enabled(false)
-                    .set_data_page_row_count_limit(7)
-                    .build(),
+                WriteOptions::default(),
+                WriteOptions::new()
+                    .with_dictionary(false)
+                    .with_data_page_rows(7),
             ] {
                 both(&schema, &[batch(&schema, Arc::new(array.clone()))], props);
             }
@@ -381,7 +371,7 @@ fn decimals_at_the_limits_of_their_precision() {
         both(
             &schema,
             &[batch(&schema, Arc::new(array))],
-            WriterProperties::default(),
+            WriteOptions::default(),
         );
     }
 }
@@ -404,12 +394,11 @@ fn float16_specials() {
 
     for values in cases {
         for props in [
-            WriterProperties::default(),
-            WriterProperties::builder()
-                .set_dictionary_enabled(false)
-                .set_data_page_row_count_limit(3)
-                .set_write_page_header_statistics(true)
-                .build(),
+            WriteOptions::default(),
+            WriteOptions::new()
+                .with_dictionary(false)
+                .with_data_page_rows(3)
+                .with_page_header_statistics(true),
         ] {
             let array = Float16Array::from_iter(
                 (0..1000).map(|i| (i % 5 != 4).then(|| F16::from_bits(values[i % values.len()]))),
@@ -451,7 +440,7 @@ fn all_null_and_empty_inputs() {
                 batch(&schema, column),
                 batch(&schema, empty),
             ];
-            let (old, new) = both(&schema, &batches, WriterProperties::default());
+            let (old, new) = both(&schema, &batches, WriteOptions::default());
             assert_eq!(shapes(&old), shapes(&new), "{data_type}");
             let (_, old) = read(&old);
             let (_, new) = read(&new);
@@ -461,7 +450,7 @@ fn all_null_and_empty_inputs() {
             let (old, new) = both(
                 &schema,
                 &[batch(&schema, new_empty_array(&data_type))],
-                WriterProperties::default(),
+                WriteOptions::default(),
             );
 
             assert_eq!(read(&old).0.num_rows(), read(&new).0.num_rows());
@@ -523,18 +512,14 @@ fn bool_array(
 fn boolean_patterns_offsets_and_lengths() {
     let mut rng = rng(53);
     let props = [
-        WriterProperties::default(),
-        WriterProperties::builder()
-            .set_data_page_row_count_limit(37)
-            .set_write_page_header_statistics(true)
-            .build(),
-        WriterProperties::builder()
-            .set_data_page_size_limit(3)
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .build(),
-        WriterProperties::builder()
-            .set_statistics_enabled(EnabledStatistics::None)
-            .build(),
+        WriteOptions::default(),
+        WriteOptions::new()
+            .with_data_page_rows(37)
+            .with_page_header_statistics(true),
+        WriteOptions::new()
+            .with_data_page_bytes(3)
+            .with_statistics(StatisticsLevel::Chunk),
+        WriteOptions::new().with_statistics(StatisticsLevel::None),
     ];
     let lens = [0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 1000, 20_001];
     let mut compared = 0;
@@ -597,10 +582,9 @@ fn boolean_pages_cut_at_unaligned_rows() {
         let schema = schema_of(&DataType::Boolean, nullable);
 
         for rows in [1, 3, 13, 61, 999] {
-            let props = WriterProperties::builder()
-                .set_data_page_row_count_limit(rows)
-                .set_max_row_group_row_count(Some(4321))
-                .build();
+            let props = WriteOptions::new()
+                .with_data_page_rows(rows)
+                .with_max_row_group_rows(Some(4321));
 
             let whole = batch(&schema, Arc::clone(&array));
 
@@ -645,9 +629,7 @@ fn mixed_columns_in_one_file() {
         Arc::new(Int64Array::from_iter_values((0..n as i64).map(|i| i * 3))),
     ];
     let whole = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(20_000))
-        .build();
+    let props = WriteOptions::new().with_max_row_group_rows(Some(20_000));
 
     let batches = split_lens(&whole, &[4096, 10_000, 1]);
     let (_, new) = both(&schema, &batches, props.clone());
@@ -661,30 +643,30 @@ fn mixed_columns_in_one_file() {
 // truncated column indexes and dictionary or PLAIN pages of every row count;
 // and booleans whose pages end mid-byte.
 
-fn edge_props(rng: &mut StdRng) -> WriterProperties {
-    let mut b = WriterProperties::builder()
-        .set_dictionary_enabled(rng.random_bool(0.5))
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .set_write_page_header_statistics(rng.random_bool(0.5))
-        .set_data_page_row_count_limit([1, 3, 7, 8, 9, 63, 64, 65, 1000][rng.random_range(0..9)]);
+fn edge_props(rng: &mut StdRng) -> WriteOptions {
+    let mut b = WriteOptions::new()
+        .with_dictionary(rng.random_bool(0.5))
+        .with_statistics(StatisticsLevel::Page)
+        .with_page_header_statistics(rng.random_bool(0.5))
+        .with_data_page_rows([1, 3, 7, 8, 9, 63, 64, 65, 1000][rng.random_range(0..9)]);
 
     if rng.random_bool(0.5) {
-        b = b.set_column_index_truncate_length(Some([1, 2, 3, 5][rng.random_range(0..4)]));
+        b = b.with_column_index_truncate_length(Some([1, 2, 3, 5][rng.random_range(0..4)]));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_statistics_truncate_length(Some([1, 2, 3, 5][rng.random_range(0..4)]));
+        b = b.with_statistics_truncate_length(Some([1, 2, 3, 5][rng.random_range(0..4)]));
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_dictionary_page_size_limit([1, 50, 500][rng.random_range(0..3)]);
+        b = b.with_dictionary_page_bytes([1, 50, 500][rng.random_range(0..3)]);
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+        b = b.with_data_page_version(DataPageVersion::V2);
     }
 
-    b.build()
+    b
 }
 
 fn edge_case(seed: u64) -> Vec<String> {

@@ -5,6 +5,7 @@
 //! `parquet`'s column writer encodes the chunks; both writers frame the same
 //! chunks, the framer after they are converted to the native types.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1074,12 +1075,12 @@ fn chunks_of_another_column_or_schema_are_rejected() {
 /// A sink that takes `limit` bytes, then fails.
 struct Limited {
     bytes: Vec<u8>,
-    limit: usize,
+    limit: Cell<usize>,
 }
 
 impl std::io::Write for Limited {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.len() + buf.len() > self.limit {
+        if self.bytes.len() + buf.len() > self.limit.get() {
             return Err(std::io::Error::other("full"));
         }
         self.bytes.extend_from_slice(buf);
@@ -1105,7 +1106,7 @@ fn failed_finish_leaves_the_row_groups() {
         let row_groups = encode_row_groups(&schemas, &props, &[300, 200]);
         let sink = Limited {
             bytes: Vec::new(),
-            limit: usize::MAX,
+            limit: Cell::new(usize::MAX),
         };
         let mut writer = FileFramer::try_new(sink, schemas.1, options(&props)).unwrap();
 
@@ -1124,7 +1125,7 @@ fn failed_finish_leaves_the_row_groups() {
         assert!(columns.clone().all(|c| c.column_index_offset().is_none()));
         assert!(columns.clone().all(|c| c.offset_index_offset().is_none()));
         let limit = writer.bytes_written() as usize;
-        writer.inner_mut().limit = limit;
+        writer.inner().limit.set(limit);
 
         assert!(writer.finish().is_err());
         assert_eq!(writer.flushed_row_groups(), before, "{position:?}");

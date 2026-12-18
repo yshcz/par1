@@ -28,9 +28,6 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
-// ---------------------------------------------------------------------------
-// Sources and files
-
 /// A source that counts its reads and records a read past its end.
 struct Counting<R> {
     inner: R,
@@ -220,9 +217,6 @@ fn config(hint: Option<u64>) -> OpenOptions {
 fn theirs(file: &Bytes, options: ArrowReaderOptions) -> SchemaRef {
     Arc::clone(ArrowReaderMetadata::load(file, options).unwrap().schema())
 }
-
-// ---------------------------------------------------------------------------
-// Opening
 
 #[test]
 fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
@@ -453,9 +447,6 @@ fn schema_options_map_to_the_arrow_types() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The footer decoder
-
 /// Drives `decoder` over `file` without a scheduler, checking each range
 /// against the file.
 fn drive(decoder: &mut MetadataDecoder, file: &[u8]) -> Result<PreparedMetadata> {
@@ -662,9 +653,6 @@ fn random_corruption_of_the_tail_is_ok_or_an_error() {
     }
     assert!(opened > 0);
 }
-
-// ---------------------------------------------------------------------------
-// The page index
 
 #[test]
 fn the_page_index_matches_arrow_rs() {
@@ -944,9 +932,6 @@ fn hostile_index_locations_are_left_out() {
     assert!(e.to_string().contains("past the end"), "{e}");
 }
 
-// ---------------------------------------------------------------------------
-// Projection
-
 /// A nested schema with field ids on `a` (1), `s.y` (2) and `m` (3), and
 /// its leaves:
 ///
@@ -1146,9 +1131,6 @@ fn projections_resolve_like_projection_masks() {
     )
     .unwrap();
 }
-
-// ---------------------------------------------------------------------------
-// BloomFilterLoader
 
 /// Writes a 2-row-group Parquet file with `par1-writer`:
 /// - col 0 (`id`): large bloom filter (bitset > 256 bytes, requires 2 RTTs without length)

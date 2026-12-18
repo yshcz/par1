@@ -13,13 +13,19 @@ use arrow::array::*;
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::*;
 use bytes::Bytes;
-use par1_compat::{ColumnEncoder, LeafColumn};
-
-type Outcome = Result<ArrayRef, String>;
+use par1_arrow::schema::arrow_to_parquet_schema;
+use par1_arrow::writer::{ColumnEncoder, LeafColumn, ParquetError, ParquetWriter, WriteOptions};
+use par1_format::errors::ParquetErrorKind;
 
 /// `array` written to a column of `writer_type` by both writers, and what
 /// each reads back.
-fn outcome(writer_type: DataType, array: ArrayRef) -> (Outcome, Outcome) {
+fn outcome(
+    writer_type: DataType,
+    array: ArrayRef,
+) -> (
+    Result<ArrayRef, ParquetError>,
+    Result<ArrayRef, parquet::errors::ParquetError>,
+) {
     let ws = Arc::new(Schema::new(vec![Field::new("c", writer_type, true)]));
     let bs = Arc::new(Schema::new(vec![Field::new(
         "c",
@@ -30,20 +36,18 @@ fn outcome(writer_type: DataType, array: ArrayRef) -> (Outcome, Outcome) {
     let batch = RecordBatch::try_new(bs, vec![array]).unwrap();
     let new = (|| {
         let mut out = vec![];
-        let mut w = par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(&ws), None)
-            .map_err(|e| e.to_string())?;
-        w.write(&batch).map_err(|e| e.to_string())?;
-        w.close().map_err(|e| e.to_string())?;
+        let mut w = ParquetWriter::try_new(&mut out, Arc::clone(&ws))?;
+        w.write(&batch)?;
+        w.finish()?;
         let (data, _) = helpers::read(&Bytes::from(out));
         Ok(Arc::clone(data.column(0)))
     })();
 
     let old = (|| {
         let mut out = vec![];
-        let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(&ws), None)
-            .map_err(|e| e.to_string())?;
-        w.write(&batch).map_err(|e| e.to_string())?;
-        w.close().map_err(|e| e.to_string())?;
+        let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(&ws), None)?;
+        w.write(&batch)?;
+        w.close()?;
         let (data, _) = helpers::read(&Bytes::from(out));
         Ok(Arc::clone(data.column(0)))
     })();
@@ -73,11 +77,14 @@ fn list_of(t: DataType) -> DataType {
     DataType::List(Arc::new(Field::new_list_field(t, true)))
 }
 
-/// Both writers reject it, with the same error.
+/// Both writers reject it, and `par1` reports `InvalidInput`.
 fn rejected_alike(writer_type: DataType, array: ArrayRef) {
     let ctx = format!("{writer_type} <- {}", array.data_type());
     match outcome(writer_type, array) {
-        (Err(n), Err(o)) => assert_eq!(n, o, "{ctx}"),
+        (Err(n), Err(_)) => assert!(
+            matches!(n.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{ctx}: expected InvalidInput, got {n}"
+        ),
         (n, o) => panic!("{ctx}: new {n:?}, reference {o:?}"),
     }
 }
@@ -137,12 +144,10 @@ fn timestamp_timezone_mismatch_is_rejected() {
 fn leaves_of_other_fields_are_rejected_by_the_encoder() {
     let field = Field::new("c", DataType::Decimal128(10, 3), true);
     let schema = Schema::new(vec![field.clone()]);
-    let parquet = parquet::arrow::ArrowSchemaConverter::new()
-        .convert(&schema)
-        .unwrap();
+    let parquet = arrow_to_parquet_schema(&schema, false, None).unwrap();
 
-    let descr = Arc::clone(&parquet.columns()[0]);
-    let mut encoder = ColumnEncoder::try_new(&field, descr, &Default::default()).unwrap();
+    let descr = Arc::clone(parquet.column(0));
+    let mut encoder = ColumnEncoder::try_new(&field, descr, &WriteOptions::default()).unwrap();
     let other = Field::new("c", DataType::Decimal128(10, 2), true);
     let array = dec(&[123], 10, 2);
     let leaves = LeafColumn::compute(&other, &array).unwrap();
@@ -163,8 +168,8 @@ fn runs(values: ArrayRef) -> ArrayRef {
 }
 
 /// Every pair of writer type and batch type of the matrix: both writers
-/// accept it and read back the same, or both reject it with the same error,
-/// except where this writer is documented to be stricter.
+/// accept it and read back the same, or both reject it (with `par1` returning
+/// `InvalidInput`), except where this writer is documented to be stricter.
 #[test]
 fn type_mismatch_matrix() {
     use DataType::*;
@@ -244,10 +249,13 @@ fn type_mismatch_matrix() {
 
             match outcome(wt.clone(), Arc::clone(a)) {
                 (Ok(n), Ok(o)) if n.as_ref() == o.as_ref() => {}
-                (Err(n), Err(o)) if n == o => {}
+                (Err(n), Err(_)) if matches!(n.kind(), ParquetErrorKind::InvalidInput(_)) => {}
                 // This writer has no dictionary input of booleans
                 (Err(n), Ok(_)) if wt == &Boolean && a.data_type() != &Boolean => {
-                    assert!(n.contains("Boolean"), "{ctx}: {n}");
+                    assert!(
+                        matches!(n.kind(), ParquetErrorKind::InvalidInput(_)),
+                        "{ctx}: {n}"
+                    );
                 }
                 (n, o) => differences.push(format!("{ctx}: new {n:?}, reference {o:?}")),
             }

@@ -12,23 +12,11 @@ use par1_kernel::delta::{DeltaBitPackEncoder, DeltaByteArrayEncoder, DeltaInt, D
 use crate::options::WriteOptions;
 
 /// The encoding of the column `descr` when it does not use the dictionary:
-/// the explicit override, or `PLAIN` (unless the legacy `parquet` v2 default
-/// encoding compatibility mode is enabled).
+/// the explicit override, or `PLAIN`.
 pub(crate) fn fallback_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> Encoding {
-    if let Some(encoding) = props.column_encoding(descr.path()) {
-        return encoding;
-    }
-
-    if !props.legacy_v2_default_encodings() {
-        return Encoding::PLAIN;
-    }
-
-    match descr.physical_type() {
-        PhysicalType::BOOLEAN => Encoding::RLE,
-        PhysicalType::INT32 | PhysicalType::INT64 => Encoding::DELTA_BINARY_PACKED,
-        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => Encoding::DELTA_BYTE_ARRAY,
-        _ => Encoding::PLAIN,
-    }
+    props
+        .column_encoding(descr.path())
+        .unwrap_or(Encoding::PLAIN)
 }
 
 /// Validates the configured encoding for the physical type of `descr`,

@@ -20,9 +20,8 @@ mod flat {
     use crate::helpers::bloom::*;
     use arrow::array::*;
     use arrow::datatypes::*;
-    use parquet::basic::Encoding;
-    use parquet::file::properties::{
-        BloomFilterPosition, WriterProperties, WriterPropertiesBuilder, WriterVersion,
+    use par1_arrow::writer::{
+        BloomFilterOptions, BloomFilterPosition, DataPageVersion, Encoding, WriteOptions,
     };
     use rand::RngExt;
 
@@ -70,75 +69,70 @@ mod flat {
         }
     }
 
-    fn bloom(b: WriterPropertiesBuilder, i: usize) -> WriterPropertiesBuilder {
-        let b = b
-            .set_bloom_filter_enabled(true)
-            .set_bloom_filter_fpp([0.05, 0.01, 0.3, 0.001][i % 4])
-            .set_bloom_filter_position(match i % 2 {
+    fn bloom(opts: WriteOptions, i: usize) -> WriteOptions {
+        let bf = BloomFilterOptions::new().with_fpp([0.05, 0.01, 0.3, 0.001][i % 4]);
+        let bf = match i % 5 {
+            0 => bf,
+            1 => bf.with_ndv(10),
+            2 => bf.with_ndv(100_000),
+            3 => bf.with_ndv(1),
+            _ => bf.with_ndv(3000),
+        };
+
+        opts.with_bloom_filter(Some(bf))
+            .with_bloom_filter_position(match i % 2 {
                 0 => BloomFilterPosition::AfterRowGroup,
                 _ => BloomFilterPosition::End,
             })
-            .set_bloom_filter_for_dictionary_encoded_chunks(i % 3 != 1)
-            .set_write_row_group_number_distinct_values(i % 5 != 4)
-            .set_writer_version(match (i / 2) % 2 {
-                0 => WriterVersion::PARQUET_1_0,
-                _ => WriterVersion::PARQUET_2_0,
-            });
-
-        match i % 5 {
-            0 => b,
-            1 => b.set_bloom_filter_max_ndv(10),
-            2 => b.set_bloom_filter_max_ndv(100_000),
-            3 => b.set_bloom_filter_max_ndv(1),
-            _ => b.set_bloom_filter_max_ndv(3000),
-        }
+            .with_bloom_filter_for_dictionary(i % 3 != 1)
+            .with_row_group_distinct_counts(i % 5 != 4)
+            .with_data_page_version(match (i / 2) % 2 {
+                0 => DataPageVersion::V1,
+                _ => DataPageVersion::V2,
+            })
     }
 
-    /// (pool size, rows, builder, batch lens)
-    fn scenario(
-        sc: Sc,
-        dt: &DataType,
-        v: usize,
-    ) -> (usize, usize, WriterPropertiesBuilder, Vec<usize>) {
-        let b = WriterProperties::builder();
+    /// (pool size, rows, options, batch lens)
+    fn scenario(sc: Sc, dt: &DataType, v: usize) -> (usize, usize, WriteOptions, Vec<usize>) {
+        let opts = WriteOptions::new();
         let encs = encodings(dt);
 
         match sc {
             Sc::Kept => (
                 50,
                 8000,
-                b.set_data_page_row_count_limit(2000),
+                opts.with_data_page_rows(2000),
                 vec![8000, 333, 1024],
             ),
-            Sc::Abandoned => (30_000, 20_000, b, vec![20_000, 4096, 7]),
+            Sc::Abandoned => (30_000, 20_000, opts, vec![20_000, 4096, 7]),
             Sc::Fallback => (
                 1500,
                 6000,
-                b.set_dictionary_page_size_limit(400)
-                    .set_data_page_row_count_limit(1000),
+                opts.with_dictionary_page_bytes(400)
+                    .with_data_page_rows(1000),
                 vec![6000, 999],
             ),
-            Sc::Disabled => (300, 5000, b.set_dictionary_enabled(false), vec![5000, 1234]),
+            Sc::Disabled => (300, 5000, opts.with_dictionary(false), vec![5000, 1234]),
             Sc::DisabledEnc => (
                 300,
                 5000,
-                b.set_dictionary_enabled(false)
-                    .set_encoding(encs[v % encs.len()])
-                    .set_data_page_row_count_limit(700),
+                opts.with_dictionary(false)
+                    .with_encoding(encs[v % encs.len()])
+                    .with_data_page_rows(700),
                 vec![5000, 611],
             ),
             Sc::EnabledEnc => (
                 30_000,
                 20_000,
-                b.set_encoding(encs[v % encs.len()]),
+                opts.with_encoding(encs[v % encs.len()]),
                 vec![20_000, 3000],
             ),
             Sc::RowGroups => (
                 0, // special
                 12_000,
-                b.set_max_row_group_row_count(Some(2500))
-                    .set_data_page_row_count_limit(900)
-                    .set_dictionary_page_size_limit(2000),
+                opts.with_max_row_group_rows(Some(2500))
+                    .with_data_page_rows(900)
+                    .with_dictionary_page_bytes(2000),
                 vec![1000, 1777],
             ),
         }
@@ -170,9 +164,9 @@ mod flat {
         stats: &mut Stats,
     ) {
         let mut rng = helpers::rng(i as u64 * 7919 + 17);
-        let (pool_n, rows, b, lens) = scenario(sc, dt, i);
+        let (pool_n, rows, opts, lens) = scenario(sc, dt, i);
         let coerce = matches!(dt, DataType::Date64) && i.is_multiple_of(2);
-        let props = bloom(b.set_coerce_types(coerce), i).build();
+        let props = bloom(opts.with_coerce_types(coerce), i);
         let density = if nullable { 0.15 } else { 0.0 };
         let pool_density = if nullable && i.is_multiple_of(3) {
             0.1
@@ -223,7 +217,7 @@ mod flat {
         nullable: bool,
         parts: Vec<ArrayRef>,
         lens: &[usize],
-        props: &WriterProperties,
+        props: &WriteOptions,
         errs: &mut Vec<String>,
         stats: &mut Stats,
     ) {
@@ -254,7 +248,7 @@ mod flat {
             }
         };
 
-        let old = write_old(&flat_schema, &flat_batches, props.clone()).unwrap();
+        let old = write_old(&flat_schema, &flat_batches, props).unwrap();
         stats.cases += 1;
         compare(&ctx, &old, &new, props, errs, stats);
         let refs: Vec<&dyn Array> = flat_all.iter().map(|a| a.as_ref()).collect();
@@ -396,18 +390,16 @@ mod flat {
                         }
                     }
 
-                    let mut b = WriterProperties::builder()
-                        .set_max_row_group_row_count(Some(20_000))
-                        .set_bloom_filter_enabled(true)
-                        .set_write_row_group_number_distinct_values(!matches!(dt, DataType::Date64))
-                        .set_bloom_filter_for_dictionary_encoded_chunks(i.is_multiple_of(2));
+                    let mut props = WriteOptions::new()
+                        .with_max_row_group_rows(Some(20_000))
+                        .with_bloom_filter(Some(BloomFilterOptions::new()))
+                        .with_row_group_distinct_counts(!matches!(dt, DataType::Date64))
+                        .with_bloom_filter_for_dictionary(i.is_multiple_of(2));
 
                     if let Some(e) = enc {
                         let encs = encodings(&dt);
-                        b = b.set_encoding(encs[e % encs.len()]);
+                        props = props.with_encoding(encs[e % encs.len()]);
                     }
-
-                    let props = b.build();
 
                     run_batches(
                         &dt,
@@ -450,41 +442,37 @@ mod edges {
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::*;
     use bytes::Bytes;
-    use parquet::file::properties::{
-        BloomFilterPosition, EnabledStatistics, WriterProperties, WriterVersion,
+    use par1_arrow::writer::{
+        BloomFilterOptions, BloomFilterPosition, ColumnOptions, ColumnPath, DataPageVersion,
+        ParquetWriter, StatisticsLevel, WriteOptions,
     };
-    use parquet::schema::types::ColumnPath;
 
-    fn new_with(
-        schema: &SchemaRef,
-        steps: &[Option<RecordBatch>],
-        props: &WriterProperties,
-    ) -> Bytes {
+    fn new_with(schema: &SchemaRef, steps: &[Option<RecordBatch>], props: &WriteOptions) -> Bytes {
         let mut out = Vec::new();
         let mut w =
-            par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(schema), Some(props.clone()))
-                .unwrap();
+            ParquetWriter::try_new_with(&mut out, Arc::clone(schema), props.clone()).unwrap();
 
         for s in steps {
             match s {
                 Some(b) => w.write(b).unwrap(),
-                None => w.flush().unwrap(),
+                None => w.flush_row_group().unwrap(),
             }
         }
 
-        w.close().unwrap();
+        w.finish().unwrap();
         Bytes::from(out)
     }
 
-    fn old_with(
-        schema: &SchemaRef,
-        steps: &[Option<RecordBatch>],
-        props: &WriterProperties,
-    ) -> Bytes {
+    fn old_with(schema: &SchemaRef, steps: &[Option<RecordBatch>], props: &WriteOptions) -> Bytes {
         let mut out = Vec::new();
-        let mut w =
-            parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(schema), Some(props.clone()))
-                .unwrap();
+        let pq_opts =
+            par1_tests::reference::arrow_writer_options_to_parquet(props, schema).unwrap();
+        let mut w = parquet::arrow::ArrowWriter::try_new_with_options(
+            &mut out,
+            Arc::clone(schema),
+            pq_opts,
+        )
+        .unwrap();
 
         for s in steps {
             match s {
@@ -501,7 +489,7 @@ mod edges {
         ctx: &str,
         schema: &SchemaRef,
         steps: &[Option<RecordBatch>],
-        props: &WriterProperties,
+        props: &WriteOptions,
         errs: &mut Vec<String>,
         stats: &mut Stats,
     ) {
@@ -565,10 +553,10 @@ mod edges {
         }
     }
 
-    fn base() -> parquet::file::properties::WriterPropertiesBuilder {
-        WriterProperties::builder()
-            .set_bloom_filter_enabled(true)
-            .set_write_row_group_number_distinct_values(true)
+    fn base() -> WriteOptions {
+        WriteOptions::new()
+            .with_bloom_filter(Some(BloomFilterOptions::new()))
+            .with_row_group_distinct_counts(true)
     }
 
     fn batch1(name: &str, a: ArrayRef) -> (SchemaRef, RecordBatch) {
@@ -588,15 +576,12 @@ mod edges {
         let mut stats = Stats::default();
         for dt in types() {
             for (pi, props) in [
-                base().build(),
+                base(),
+                base().with_bloom_filter_for_dictionary(false),
                 base()
-                    .set_bloom_filter_for_dictionary_encoded_chunks(false)
-                    .build(),
-                base()
-                    .set_dictionary_enabled(false)
-                    .set_writer_version(WriterVersion::PARQUET_2_0)
-                    .set_bloom_filter_position(BloomFilterPosition::End)
-                    .build(),
+                    .with_dictionary(false)
+                    .with_data_page_version(DataPageVersion::V2)
+                    .with_bloom_filter_position(BloomFilterPosition::End),
             ]
             .into_iter()
             .enumerate()
@@ -728,37 +713,34 @@ mod edges {
 
         for position in [BloomFilterPosition::AfterRowGroup, BloomFilterPosition::End] {
             for (pi, props) in [
-                base().set_bloom_filter_position(position).build(),
-                WriterProperties::builder()
-                    .set_bloom_filter_position(position)
-                    .set_write_row_group_number_distinct_values(true)
-                    .set_column_bloom_filter_enabled(
+                base().with_bloom_filter_position(position),
+                WriteOptions::new()
+                    .with_bloom_filter_position(position)
+                    .with_row_group_distinct_counts(true)
+                    .with_column(
                         ColumnPath::from(vec!["st".into(), "b".into()]),
-                        true,
+                        ColumnOptions::new().with_bloom_filter(Some(BloomFilterOptions::new())),
                     )
-                    .set_column_bloom_filter_enabled(
+                    .with_column(
                         ColumnPath::from(vec!["l".into(), "list".into(), "item".into()]),
-                        true,
+                        ColumnOptions::new()
+                            .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.001))),
                     )
-                    .set_column_bloom_filter_fpp(
-                        ColumnPath::from(vec!["l".into(), "list".into(), "item".into()]),
-                        0.001,
+                    .with_column(
+                        "s",
+                        ColumnOptions::new()
+                            .with_bloom_filter(Some(BloomFilterOptions::new().with_ndv(5)))
+                            .with_dictionary(false),
                     )
-                    .set_column_bloom_filter_max_ndv(ColumnPath::from("s"), 5)
-                    .set_column_bloom_filter_enabled(ColumnPath::from("s"), true)
-                    .set_column_dictionary_enabled(ColumnPath::from("s"), false)
-                    .set_max_row_group_row_count(Some(700))
-                    .build(),
+                    .with_max_row_group_rows(Some(700)),
                 base()
-                    .set_bloom_filter_position(position)
-                    .set_statistics_enabled(EnabledStatistics::None)
-                    .set_max_row_group_row_count(Some(1300))
-                    .build(),
+                    .with_bloom_filter_position(position)
+                    .with_statistics(StatisticsLevel::None)
+                    .with_max_row_group_rows(Some(1300)),
                 base()
-                    .set_bloom_filter_position(position)
-                    .set_statistics_enabled(EnabledStatistics::Chunk)
-                    .set_offset_index_disabled(true)
-                    .build(),
+                    .with_bloom_filter_position(position)
+                    .with_statistics(StatisticsLevel::Chunk)
+                    .with_offset_index(false),
             ]
             .into_iter()
             .enumerate()
@@ -800,9 +782,7 @@ mod edges {
                 }
 
                 let props = base()
-                    .set_bloom_filter_max_ndv(ndv)
-                    .set_bloom_filter_fpp(fpp)
-                    .build();
+                    .with_bloom_filter(Some(BloomFilterOptions::new().with_ndv(ndv).with_fpp(fpp)));
 
                 let ctx = format!("{dt} ndv {ndv} fpp {fpp}");
 
@@ -821,35 +801,42 @@ mod edges {
         assert!(errs.is_empty(), "{}", errs.join("\n"));
     }
 
-    /// An `fpp` that `Sbbf::new_with_ndv_fpp` rejects: both writers refuse.
+    /// An `fpp` outside `(0.0, 1.0)`: `ParquetWriter` rejects it without
+    /// panicking, and the reference writer refuses it as well.
     #[test]
     fn invalid_fpp() {
-        for fpp in [1.0, -0.1, f64::NAN, 1.5] {
-            let props = std::panic::catch_unwind(|| base().set_bloom_filter_fpp(fpp).build());
-            let Ok(props) = props else {
-                eprintln!("fpp {fpp}: builder panics");
-                continue;
-            };
+        let a: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let (schema, b) = batch1("c", a);
 
-            let a: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-            let (schema, b) = batch1("c", a);
+        for fpp in [1.0, -0.1, f64::NAN, 1.5] {
+            let options = base().with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(fpp)));
             let new = (|| {
                 let mut out = Vec::new();
-                let mut w = par1_compat::ArrowWriter::try_new(
-                    &mut out,
-                    Arc::clone(&schema),
-                    Some(props.clone()),
-                )?;
+                let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), options)?;
                 w.write(&b)?;
-                w.close()
+                w.finish()
             })();
+
+            assert!(new.is_err(), "fpp {fpp}: expected ParquetWriter to reject");
+
+            let old_props = std::panic::catch_unwind(|| {
+                parquet::file::properties::WriterProperties::builder()
+                    .set_bloom_filter_enabled(true)
+                    .set_write_row_group_number_distinct_values(true)
+                    .set_bloom_filter_fpp(fpp)
+                    .build()
+            });
+            let Ok(props) = old_props else {
+                eprintln!("fpp {fpp}: reference builder panics");
+                continue;
+            };
 
             let old = (|| {
                 let mut out = Vec::new();
                 let mut w = parquet::arrow::ArrowWriter::try_new(
                     &mut out,
                     Arc::clone(&schema),
-                    Some(props.clone()),
+                    Some(props),
                 )?;
                 w.write(&b)?;
                 w.close()
@@ -878,8 +865,9 @@ mod nested {
     use crate::helpers::nested::{Shape, random_array, random_type};
     use arrow::array::*;
     use arrow::datatypes::*;
-    use parquet::basic::Encoding;
-    use parquet::file::properties::{BloomFilterPosition, WriterProperties, WriterVersion};
+    use par1_arrow::writer::{
+        BloomFilterOptions, BloomFilterPosition, DataPageVersion, Encoding, WriteOptions,
+    };
     use rand::RngExt;
 
     #[test]
@@ -958,32 +946,31 @@ mod nested {
             let array = random_array(&mut rng, &field, rows, &shape, &mut leaf);
             let schema = Arc::new(Schema::new(vec![field.clone()]));
             let batch = RecordBatch::try_new(Arc::clone(&schema), vec![array]).unwrap();
-            let mut b = WriterProperties::builder()
-                .set_bloom_filter_enabled(true)
-                .set_write_row_group_number_distinct_values(seed % 4 != 3)
-                .set_bloom_filter_for_dictionary_encoded_chunks(seed % 3 != 0)
-                .set_bloom_filter_position(match seed % 2 {
+            let mut props = WriteOptions::new()
+                .with_bloom_filter(Some(BloomFilterOptions::new()))
+                .with_row_group_distinct_counts(seed % 4 != 3)
+                .with_bloom_filter_for_dictionary(seed % 3 != 0)
+                .with_bloom_filter_position(match seed % 2 {
                     0 => BloomFilterPosition::AfterRowGroup,
                     _ => BloomFilterPosition::End,
                 })
-                .set_data_page_row_count_limit(rng.random_range(1..500))
-                .set_data_page_size_limit(rng.random_range(16..4096))
-                .set_dictionary_page_size_limit(rng.random_range(16..2000))
-                .set_max_row_group_row_count(Some(rng.random_range(100..2000)))
-                .set_writer_version(match seed % 3 {
-                    0 => WriterVersion::PARQUET_1_0,
-                    _ => WriterVersion::PARQUET_2_0,
+                .with_data_page_rows(rng.random_range(1..500))
+                .with_data_page_bytes(rng.random_range(16..4096))
+                .with_dictionary_page_bytes(rng.random_range(16..2000))
+                .with_max_row_group_rows(Some(rng.random_range(100..2000)))
+                .with_data_page_version(match seed % 3 {
+                    0 => DataPageVersion::V1,
+                    _ => DataPageVersion::V2,
                 });
 
             if seed % 5 == 1 {
-                b = b.set_dictionary_enabled(false);
+                props = props.with_dictionary(false);
             }
 
             if seed % 7 == 2 {
-                b = b.set_encoding(Encoding::DELTA_BYTE_ARRAY);
+                props = props.with_encoding(Encoding::DELTA_BYTE_ARRAY);
             }
 
-            let props = b.build();
             let mut batches = vec![];
             let mut at = 0;
             while at < batch.num_rows() {
@@ -1002,7 +989,7 @@ mod nested {
                 }
             };
 
-            let old = match write_old(&schema, &batches, props.clone()) {
+            let old = match write_old(&schema, &batches, &props) {
                 Ok(f) => f,
                 Err(e) => {
                     // DELTA_BYTE_ARRAY on non-byte leaves

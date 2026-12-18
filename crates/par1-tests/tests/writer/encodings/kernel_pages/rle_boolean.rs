@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BooleanArray};
+use par1_arrow::writer::{DataPageVersion, Encoding};
 use par1_kernel::rle::RleBoolEncoder;
-use parquet::basic::Encoding;
-use parquet::file::properties::WriterVersion;
 
 use super::*;
 
@@ -96,9 +95,9 @@ fn rle_booleans_match_reference() {
         for (name, bits) in bool_datasets(n, &mut rng) {
             let array: ArrayRef = Arc::new(BooleanArray::from(bits.clone()));
 
-            for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            for version in [DataPageVersion::V1, DataPageVersion::V2] {
                 let (encoding, expected) =
-                    reference_values(&array, false, props(Encoding::RLE, version));
+                    reference_values(&array, false, &options(Encoding::RLE, version));
                 assert_eq!(encoding, Encoding::RLE);
 
                 for chunking in CHUNKINGS {

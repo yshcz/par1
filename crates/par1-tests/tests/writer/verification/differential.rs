@@ -1,5 +1,5 @@
 //! The same input through `parquet::arrow::ArrowWriter` and
-//! `par1_compat::ArrowWriter` must give files with the same data, row
+//! `par1_arrow::writer::ParquetWriter` must give files with the same data, row
 //! groups and column chunk statistics. Page boundaries and encodings may
 //! differ, so they are not compared.
 
@@ -10,27 +10,20 @@ use std::sync::Arc;
 use arrow::array::*;
 use arrow::datatypes::*;
 use helpers::*;
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use par1_arrow::writer::{StatisticsLevel, WriteOptions};
 use rand::RngExt;
 
-fn property_sets() -> Vec<WriterProperties> {
+fn property_sets() -> Vec<WriteOptions> {
     vec![
-        WriterProperties::default(),
-        WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .build(),
-        WriterProperties::builder()
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .build(),
-        WriterProperties::builder()
-            .set_statistics_enabled(EnabledStatistics::None)
-            .build(),
-        WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .set_data_page_row_count_limit(333)
-            .set_max_row_group_row_count(Some(2500))
-            .set_write_page_header_statistics(true)
-            .build(),
+        WriteOptions::default(),
+        WriteOptions::new().with_dictionary(false),
+        WriteOptions::new().with_statistics(StatisticsLevel::Chunk),
+        WriteOptions::new().with_statistics(StatisticsLevel::None),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(333)
+            .with_max_row_group_rows(Some(2500))
+            .with_page_header_statistics(true),
     ]
 }
 
@@ -38,7 +31,7 @@ fn compare(schema: &SchemaRef, batches: &[RecordBatch]) {
     compare_with(schema, batches, property_sets());
 }
 
-fn compare_with(schema: &SchemaRef, batches: &[RecordBatch], property_sets: Vec<WriterProperties>) {
+fn compare_with(schema: &SchemaRef, batches: &[RecordBatch], property_sets: Vec<WriteOptions>) {
     for props in property_sets {
         both(schema, batches, props);
     }
@@ -145,30 +138,25 @@ fn row_groups_and_slices() {
     compare(&schema, &batches);
 }
 
-fn byte_property_sets() -> Vec<WriterProperties> {
+fn byte_property_sets() -> Vec<WriteOptions> {
     vec![
-        WriterProperties::default(),
-        WriterProperties::builder()
-            .set_statistics_truncate_length(Some(3))
-            .set_column_index_truncate_length(Some(2))
-            .build(),
-        WriterProperties::builder()
-            .set_statistics_truncate_length(None)
-            .set_column_index_truncate_length(None)
-            .build(),
-        WriterProperties::builder()
-            .set_statistics_truncate_length(Some(1))
-            .set_dictionary_page_size_limit(2000)
-            .set_data_page_row_count_limit(500)
-            .build(),
-        WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .set_data_page_size_limit(3000)
-            .build(),
-        WriterProperties::builder()
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .set_max_row_group_row_count(Some(7000))
-            .build(),
+        WriteOptions::default(),
+        WriteOptions::new()
+            .with_statistics_truncate_length(Some(3))
+            .with_column_index_truncate_length(Some(2)),
+        WriteOptions::new()
+            .with_statistics_truncate_length(None)
+            .with_column_index_truncate_length(None),
+        WriteOptions::new()
+            .with_statistics_truncate_length(Some(1))
+            .with_dictionary_page_bytes(2000)
+            .with_data_page_rows(500),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_bytes(3000),
+        WriteOptions::new()
+            .with_statistics(StatisticsLevel::Chunk)
+            .with_max_row_group_rows(Some(7000)),
     ]
 }
 
@@ -283,11 +271,10 @@ fn boundary_order_of_multi_page_chunks() {
                 .collect();
 
             for dictionary in [true, false] {
-                let props = WriterProperties::builder()
-                    .set_dictionary_enabled(dictionary)
-                    .set_data_page_row_count_limit(1000)
-                    .set_max_row_group_row_count(Some(rows))
-                    .build();
+                let props = WriteOptions::new()
+                    .with_dictionary(dictionary)
+                    .with_data_page_rows(1000)
+                    .with_max_row_group_rows(Some(rows));
 
                 let order = |file: &bytes::Bytes| -> Vec<_> {
                     let (_, metadata) = read(file);
@@ -301,7 +288,7 @@ fn boundary_order_of_multi_page_chunks() {
                         .collect()
                 };
 
-                let old = write_old(&schema, &batches, Some(props.clone()));
+                let old = write_old(&schema, &batches, Some(&props));
                 let new = check_roundtrip(&schema, &batches, Some(props));
                 let context = format!("{data_type} nullable={nullable} dictionary={dictionary}");
                 assert_eq!(order(&new), order(&old), "{context}");
@@ -323,16 +310,14 @@ fn numeric_dictionaries() {
     let mut rng = rng(15);
     let property_sets = || {
         vec![
-            WriterProperties::default(),
-            WriterProperties::builder()
-                .set_dictionary_page_size_limit(1000)
-                .set_data_page_row_count_limit(500)
-                .set_write_page_header_statistics(true)
-                .build(),
-            WriterProperties::builder()
-                .set_statistics_enabled(EnabledStatistics::Chunk)
-                .set_max_row_group_row_count(Some(7000))
-                .build(),
+            WriteOptions::default(),
+            WriteOptions::new()
+                .with_dictionary_page_bytes(1000)
+                .with_data_page_rows(500)
+                .with_page_header_statistics(true),
+            WriteOptions::new()
+                .with_statistics(StatisticsLevel::Chunk)
+                .with_max_row_group_rows(Some(7000)),
         ]
     };
 
