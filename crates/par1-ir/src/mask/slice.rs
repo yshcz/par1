@@ -43,44 +43,6 @@ impl<'a> BitSlice<'a> {
         }
     }
 
-    /// Borrows `len` bits of `bits` starting at bit `offset`, attaching a
-    /// caller-verified set-bit count without recounting in release builds.
-    ///
-    /// # Safety
-    ///
-    /// `valid` must equal the exact number of set (`1`) bits in
-    /// `offset..offset + len` of `bits`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::IrErrorKind::BitRange`] if the range exceeds `bits`, or
-    /// [`crate::IrErrorKind::Count`] if `valid > len`.
-    #[inline]
-    #[expect(
-        unsafe_code,
-        reason = "attaches a caller-verified popcount without rescanning the bitmap"
-    )]
-    pub unsafe fn with_valid_unchecked(
-        bits: &'a [u8],
-        offset: usize,
-        len: usize,
-        valid: usize,
-    ) -> Result<Self> {
-        let slice = Self::try_new(bits, offset, len)?;
-        if valid > len {
-            return Err(IrError::count("mask valid rows", valid, len));
-        }
-        debug_assert_eq!(
-            count_set_bits(bits, offset, len),
-            valid,
-            "verified BitSlice count did not match bitmap"
-        );
-        Ok(Self {
-            count: BitCount::new_verified(valid),
-            ..slice
-        })
-    }
-
     #[inline]
     pub(crate) fn from_checked(bits: &'a [u8], offset: usize, len: usize, count: BitCount) -> Self {
         debug_assert!(

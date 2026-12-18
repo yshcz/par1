@@ -133,7 +133,7 @@
 
 #![deny(unsafe_code)]
 
-mod buffer;
+mod buf_owner;
 pub mod convert;
 #[cfg(feature = "reader")]
 pub mod reader;
@@ -148,29 +148,10 @@ pub use par1_writer::levels::Levels;
 #[cfg(feature = "writer")]
 pub use writer::LeafColumn;
 
-pub(crate) use buffer::ArrowBufferOwner;
-#[cfg(feature = "writer")]
-pub(crate) use buffer::mask;
+pub(crate) use buf_owner::ArrowBufferOwner;
 
 #[cfg(all(test, feature = "writer"))]
 mod tests {
-    use super::mask;
-    use arrow_buffer::NullBuffer;
-
-    #[test]
-    fn mask_omits_all_valid_and_preserves_sliced_offsets() {
-        assert!(mask(None).is_none());
-        assert!(mask(Some(&NullBuffer::new_valid(9))).is_none());
-        let nulls = NullBuffer::from(vec![true, false, true, true, false, true]);
-        let nulls = nulls.slice(1, 5);
-        let mask = mask(Some(&nulls)).unwrap();
-        assert_eq!(mask.known_valid_count(), Some(3));
-        let window = mask.window(1, 3).unwrap();
-        assert_eq!(window.valid_runs().collect::<Vec<_>>(), [(0, 2)]);
-        assert!(mask.window(4, 2).is_err());
-    }
-
-    #[cfg(feature = "writer")]
     #[test]
     fn arrow_writer_signatures() {
         use std::sync::Arc;

@@ -1,6 +1,5 @@
 use arrow_array::types::Int8Type;
-use arrow_array::{DictionaryArray, Int32Array, ListArray, StructArray};
-use arrow_buffer::NullBuffer;
+use arrow_array::{Array, DictionaryArray, Int32Array, ListArray, StructArray};
 use par1_ir::buffer::{IrBuf, RawBuf};
 use par1_ir::column::{DictKeys, Dictionary, SharedDict};
 use par1_ir::offset::Offsets;
@@ -148,35 +147,6 @@ fn an_outer_dictionary_hit_skips_its_descendant_slots() {
         arrow_values(changed.as_ref())
     ));
     assert!(Arc::ptr_eq(&later, &later_hit));
-}
-
-#[test]
-fn bitmap_round_trip_shares_storage_and_sliced_bit_offset() {
-    let values = vec![0b1011_0101, 0b0101_0110];
-    let address = values.as_ptr();
-    let bitmap = BitBuf::try_new(RawBuf::from_vec(values), 5, 8).unwrap();
-    let array = bitmap_to_boolean_array(bitmap);
-    assert_eq!(array.values().inner().as_ptr(), address);
-    let sliced = array.slice(2, 4);
-    let bitmap = boolean_array_to_bitmap(&sliced).unwrap();
-    assert_eq!(bitmap.mask().bytes().as_ptr(), address);
-    assert_eq!(bitmap.mask().offset(), 7);
-    assert_eq!(bitmap_to_boolean_array(bitmap), sliced);
-}
-
-#[test]
-fn nullable_mask_intersects_independently_sliced_windows() {
-    let values = BooleanBuffer::from(vec![false, true, true, false, true, true]).slice(1, 4);
-    let validity = BooleanBuffer::from(vec![false, false, false, true, true, false]).slice(2, 4);
-    let array = BooleanArray::new(values, Some(NullBuffer::new(validity))).slice(1, 3);
-    assert_ne!(array.values().offset(), array.nulls().unwrap().offset());
-    let bitmap = boolean_array_to_bitmap(&array).unwrap();
-    assert_eq!(bitmap.len(), 3);
-    assert_eq!(bitmap.count_set(), 1);
-    assert_eq!(
-        bitmap_to_boolean_array(bitmap),
-        BooleanArray::from(vec![true, false, false])
-    );
 }
 
 #[test]
