@@ -1,8 +1,7 @@
-//! SIMD kernels and uninitialized stack batching for dictionary-key predicate
-//! matching.
+//! SIMD kernels and stack batching for dictionary-key predicate matching.
 //!
 //! All entry points expose safe slice interfaces and isolate architecture-gated
-//! dispatch and unaligned vector loads/stores from [`super`].
+//! SIMD dispatch from [`super`].
 
 use std::mem::MaybeUninit;
 
@@ -16,6 +15,7 @@ use par1_ir::bit::BitWordWriter;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::bitpack::BitPackedSlice;
 use crate::bitpack::unpack_groups_u32;
+use crate::buffers::InitCursor;
 
 /// Leaf copy of `DictKeyPred` so this submodule has no back-edge to `super`.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -37,7 +37,7 @@ pub(super) fn match_keys_bitset64_prefix(keys: &[u32], mask: u64) -> Option<(u64
         if keys.len() >= 32 && crate::dispatch::has_avx2_popcnt() {
             let mut out = [0u64; 1];
             // SAFETY: [cpu-feature] AVX2 availability was checked immediately above.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
             let done = unsafe { x86::match_keys_bitset64_words_avx2(keys, mask, &mut out) };
             return Some((out[0], done));
         }
@@ -46,7 +46,7 @@ pub(super) fn match_keys_bitset64_prefix(keys: &[u32], mask: u64) -> Option<(u64
     {
         if keys.len() >= 16 {
             // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
             return Some(unsafe { neon::match_keys_bitset64_prefix(keys, mask) });
         }
     }
@@ -70,7 +70,7 @@ pub(super) fn match_keys_bitset64_words_prefix(
     {
         if keys.len() >= 32 && crate::dispatch::has_avx2_popcnt() {
             // SAFETY: [cpu-feature] AVX2 availability was checked once above.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
             return Some(unsafe { x86::match_keys_bitset64_words_avx2(keys, mask, out) });
         }
     }
@@ -79,7 +79,7 @@ pub(super) fn match_keys_bitset64_words_prefix(
         let (full, tail) = keys.as_chunks::<64>();
         for (dst, block) in out.iter_mut().zip(full) {
             // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
             let (bits, done) = unsafe { neon::match_keys_bitset64_prefix(block, mask) };
             debug_assert_eq!(done, 64);
             *dst = bits;
@@ -87,7 +87,7 @@ pub(super) fn match_keys_bitset64_words_prefix(
         let base = full.len() * 64;
         if tail.len() >= 16 {
             // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
             let (bits, done) = unsafe { neon::match_keys_bitset64_prefix(tail, mask) };
             out[full.len()] = bits;
             return Some(base + done);
@@ -109,7 +109,7 @@ pub(super) fn match_keys_bitset64_words_avx2_test(
 ) -> usize {
     assert!(crate::dispatch::has_avx2_popcnt());
     // SAFETY: [cpu-feature] AVX2 availability was asserted immediately above.
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "test invokes AVX2 key matcher after detection")]
     unsafe {
         x86::match_keys_bitset64_words_avx2(keys, mask, out)
     }
@@ -142,7 +142,7 @@ pub(super) fn try_match_groups32_fused(
         if avx_groups > 0 {
             let src = &slice.stream()[first_byte..];
             // SAFETY: [cpu-feature] `safe_groups32_dyn` verified AVX2 support.
-            #[expect(unsafe_code)]
+            #[expect(unsafe_code, reason = "AVX2 runtime feature dispatch")]
             let amax = unsafe {
                 x86::match_groups32_fused_avx2(
                     width,
@@ -172,17 +172,15 @@ pub(super) fn for_each_unpacked_batch32(
 ) -> Result<()> {
     const BATCH_GROUPS: usize = 8;
     let stride = 4 * usize::from(bit_width);
-    let mut buf = [[const { MaybeUninit::<u32>::uninit() }; 32]; BATCH_GROUPS];
+    let mut buf = [const { MaybeUninit::<u32>::uninit() }; 32 * BATCH_GROUPS];
     let mut src_at = 0usize;
     let mut rem = groups;
     while rem > 0 {
         let batch = rem.min(BATCH_GROUPS);
         let bytes = batch * stride;
-        unpack_groups_u32(bit_width, &src[src_at..src_at + bytes], &mut buf[..batch]);
-        // SAFETY: [local] `unpack_groups_u32` initialized all `batch * 32` slots.
-        #[expect(unsafe_code)]
-        let keys = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u32>(), batch * 32) };
-        f(keys)?;
+        let mut cursor = InitCursor::new(&mut buf[..batch * 32]);
+        unpack_groups_u32(bit_width, &src[src_at..src_at + bytes], &mut cursor, batch);
+        f(cursor.as_slice())?;
         src_at += bytes;
         rem -= batch;
     }
@@ -197,7 +195,7 @@ pub(super) fn match_blocks32_single_neon(
     writer: &mut BitWordWriter<&mut [u64]>,
 ) {
     // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
     unsafe {
         neon::match_blocks32_single(blocks, needle, writer)
     };
@@ -211,7 +209,7 @@ pub(super) fn match_blocks32_small16_neon(
     writer: &mut BitWordWriter<&mut [u64]>,
 ) {
     // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
     unsafe {
         neon::match_blocks32_small16(blocks, mask16, writer)
     };
@@ -225,7 +223,7 @@ pub(super) fn match_blocks32_small64_neon(
     writer: &mut BitWordWriter<&mut [u64]>,
 ) {
     // SAFETY: [cpu-feature] NEON is statically enabled under `target_feature = "neon"`.
-    #[expect(unsafe_code)]
+    #[expect(unsafe_code, reason = "NEON target_feature dispatch")]
     unsafe {
         neon::match_blocks32_small64(blocks, mask64, writer)
     };
@@ -238,6 +236,9 @@ mod x86 {
         _mm256_packus_epi32, _mm256_permutevar8x32_epi32, _mm256_set1_epi8, _mm256_set1_epi64x,
         _mm256_setr_epi8, _mm256_setr_epi32, _mm256_shuffle_epi8, _mm256_srli_epi16,
     };
+
+    #[cfg(not(miri))]
+    use crate::simd::x86::{load_m128i, load_m256i, store_m256i};
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -257,37 +258,11 @@ mod x86 {
     #[cfg(not(miri))]
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn load_u8x16(src: &[u8; 16]) -> std::arch::x86_64::__m128i {
-        let (w, _) = src.as_chunks::<4>();
-        std::arch::x86_64::_mm_setr_epi32(
-            i32::from_le_bytes(w[0]),
-            i32::from_le_bytes(w[1]),
-            i32::from_le_bytes(w[2]),
-            i32::from_le_bytes(w[3]),
-        )
-    }
-
-    #[cfg(not(miri))]
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn load_u8x32(src: &[u8; 32]) -> __m256i {
-        let (q, _) = src.as_chunks::<8>();
-        std::arch::x86_64::_mm256_setr_epi64x(
-            i64::from_le_bytes(q[0]),
-            i64::from_le_bytes(q[1]),
-            i64::from_le_bytes(q[2]),
-            i64::from_le_bytes(q[3]),
-        )
-    }
-
-    #[cfg(not(miri))]
-    #[inline]
-    #[target_feature(enable = "avx2")]
     fn store_u32x8(dst: &mut [u32; 8], v: __m256i) {
-        // SAFETY: [local] `dst` is an 8-element `u32` array (32 writable bytes).
-        #[expect(unsafe_code)]
-        unsafe {
-            std::arch::x86_64::_mm256_storeu_si256(dst.as_mut_ptr().cast(), v)
+        let mut bytes = [0u8; 32];
+        store_m256i(&mut bytes, v);
+        for (slot, chunk) in dst.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *slot = u32::from_ne_bytes(*chunk);
         }
     }
 
@@ -379,34 +354,30 @@ mod x86 {
         assert!((1..=crate::bitpack::avx2::MAX_WIDTH).contains(&width));
         let half_off = (4 * width) / 8;
         let stride = 4 * width;
-        let needed = (groups32 * 4 - 1)
-            .checked_mul(width)
-            .and_then(|n| n.checked_add(half_off + 16))
+        let group_span = 3 * width + half_off + 16;
+        let needed = (groups32 - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(group_span))
             .expect("bit-packed slice length overflow");
-        assert!(src.len() >= needed);
-        let ptr = src.as_ptr();
+        let window = &src[..needed];
 
         let (shuf_arr, shift_arr) = crate::bitpack::avx2::consts_dyn(width);
-        let shuffle = load_u8x32(shuf_arr);
+        let shuffle = load_m256i(shuf_arr);
         let shifts = load_u32x8(shift_arr);
         let wmask = _mm256_set1_epi32(par1_ir::bit::low_bits(width as u32) as i32);
         let zero = _mm256_setzero_si256();
         let mut max_v = zero;
 
-        for g in 0..groups32 {
-            let base = g * stride;
+        let mut base = 0usize;
+        for _ in 0..groups32 {
+            let grp = &window[base..base + group_span];
             let mut ks = [zero; 4];
             for (lane, slot) in ks.iter_mut().enumerate() {
-                let off = base + lane * width;
-                // SAFETY: [local] `g < groups32` and `lane < 4`, so
-                // `off + half_off + 16 <= needed <= src.len()`.
-                #[expect(unsafe_code)]
-                let (lo_bytes, hi_bytes) = unsafe {
-                    let p = ptr.add(off);
-                    (&*p.cast::<[u8; 16]>(), &*p.add(half_off).cast::<[u8; 16]>())
-                };
+                let off = lane * width;
+                let lo_bytes = grp[off..].first_chunk::<16>().unwrap();
+                let hi_bytes = grp[off + half_off..].first_chunk::<16>().unwrap();
                 let v = _mm256_shuffle_epi8(
-                    _mm256_set_m128i(load_u8x16(hi_bytes), load_u8x16(lo_bytes)),
+                    _mm256_set_m128i(load_m128i(hi_bytes), load_m128i(lo_bytes)),
                     shuffle,
                 );
                 *slot = _mm256_and_si256(_mm256_srlv_epi32(v, shifts), wmask);
@@ -418,6 +389,7 @@ mod x86 {
                 max_v = _mm256_max_epu32(max_v, _mm256_max_epu32(m01, m23));
             }
             f(k0, k1, k2, k3)?;
+            base += stride;
         }
 
         if !need_bounds {
@@ -475,7 +447,7 @@ mod x86 {
                 for (i, slot) in lut_arr.iter_mut().enumerate() {
                     *slot = if (mask16 >> i) & 1 != 0 { 0xFF } else { 0 };
                 }
-                let lut16 = _mm256_broadcastsi128_si256(load_u8x16(&lut_arr));
+                let lut16 = _mm256_broadcastsi128_si256(load_m128i(&lut_arr));
                 let fix_order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
                 for_each32_avx2(width, src, groups32, need_bounds, |k0, k1, k2, k3| {
                     let p01 = _mm256_packus_epi32(k0, k1);
@@ -540,23 +512,15 @@ mod neon {
     use std::arch::aarch64::{
         uint8x16_t, uint8x16x4_t, uint32x4_t, vaddv_u8, vandq_u8, vceqq_u32, vcombine_u64,
         vcreate_u64, vdupq_n_u32, vget_high_u8, vget_low_u8, vgetq_lane_u32, vpaddq_u8, vqtbl1q_u8,
-        vqtbl4q_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u64, vreinterpretq_u16_u32,
-        vreinterpretq_u32_u8, vreinterpretq_u32_u64, vuzp1q_u8, vuzp1q_u16,
+        vqtbl4q_u8, vreinterpretq_u8_u16, vreinterpretq_u16_u32, vreinterpretq_u32_u8,
+        vreinterpretq_u32_u64, vuzp1q_u8, vuzp1q_u16,
     };
 
     use par1_ir::bit::BitWordWriter;
 
-    const POS_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    use crate::simd::neon::load_u8x16;
 
-    #[inline]
-    #[target_feature(enable = "neon")]
-    fn load_u8x16(src: &[u8; 16]) -> uint8x16_t {
-        let (q, _) = src.as_chunks::<8>();
-        vreinterpretq_u8_u64(vcombine_u64(
-            vcreate_u64(u64::from_ne_bytes(q[0])),
-            vcreate_u64(u64::from_ne_bytes(q[1])),
-        ))
-    }
+    const POS_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
     #[inline]
     #[target_feature(enable = "neon")]

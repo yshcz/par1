@@ -93,27 +93,6 @@ impl<'a, T> InitCursor<'a, T> {
         Ok(true)
     }
 
-    #[inline(always)]
-    #[expect(unsafe_code)]
-    pub(crate) fn unpack_lane<const MAX: bool>(
-        &mut self,
-        bit_width: u8,
-        slice: crate::bitpack::BitPackedSlice<'_>,
-        offset: usize,
-        count: usize,
-    ) -> u32
-    where
-        T: crate::bitpack::Lane,
-    {
-        assert!(count <= self.buf.len() - self.len);
-        // SAFETY: [local] at least `count` writable slots remain starting at `self.len`.
-        let slot =
-            unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().add(self.len), count) };
-        let max = T::unpack_stream_uninit::<MAX>(bit_width, slice, offset, slot);
-        self.len += count;
-        max
-    }
-
     /// Appends `count` copies of `value` via `slice::fill` (preserving `memset`).
     #[inline(always)]
     pub(crate) fn write_fill(&mut self, count: usize, value: T)
@@ -401,6 +380,19 @@ impl<'a, T> InitCursor<'a, T> {
     pub(crate) fn as_slice(&self) -> &[T] {
         // SAFETY: [invariant] slots `0..self.len` were initialized through this cursor.
         unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<T>(), self.len) }
+    }
+
+    /// Consumes the cursor after verifying every slot of its backing slice was
+    /// initialized, returning the fully initialized mutable slice.
+    #[inline(always)]
+    #[expect(
+        unsafe_code,
+        reason = "convert fully initialized cursor backing into initialized slice"
+    )]
+    pub(crate) fn into_init_exact(self) -> &'a mut [T] {
+        assert_eq!(self.len, self.buf.len());
+        // SAFETY: [invariant] all `self.len` slots of `self.buf` were initialized through this cursor.
+        unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<T>(), self.len) }
     }
 }
 

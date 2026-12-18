@@ -143,6 +143,21 @@ pub(crate) mod x86 {
         )
     }
 
+    /// Loads 8 `u32` lanes in ascending memory order into an AVX2 register;
+    /// packing pairs into 64-bit lanes lets LLVM lower aligned tables to a
+    /// single `vmovdqa`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn load_m256i_u32(lanes: &[u32; 8]) -> __m256i {
+        let q = |a: u32, b: u32| (u64::from(a) | (u64::from(b) << 32)) as i64;
+        _mm256_setr_epi64x(
+            q(lanes[0], lanes[1]),
+            q(lanes[2], lanes[3]),
+            q(lanes[4], lanes[5]),
+            q(lanes[6], lanes[7]),
+        )
+    }
+
     /// Stores an AVX2 register into 32 bytes in ascending memory order without
     /// raw pointer casts; LLVM lowers this to a single unaligned `vmovdqu`.
     #[inline]
@@ -153,6 +168,44 @@ pub(crate) mod x86 {
         lanes[1] = _mm256_extract_epi64::<1>(value).to_ne_bytes();
         lanes[2] = _mm256_extract_epi64::<2>(value).to_ne_bytes();
         lanes[3] = _mm256_extract_epi64::<3>(value).to_ne_bytes();
+    }
+
+    /// Extracts an AVX2 register as 32 bytes in ascending memory order without
+    /// raw pointer casts; LLVM lowers stores of the array to `vmovdqu`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn m256i_to_u8x32(value: __m256i) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        store_m256i(&mut out, value);
+        out
+    }
+
+    /// Extracts an AVX2 register as eight `u32` lanes without raw pointer casts.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn m256i_to_u32x8(value: __m256i) -> [u32; 8] {
+        [
+            _mm256_extract_epi32::<0>(value).cast_unsigned(),
+            _mm256_extract_epi32::<1>(value).cast_unsigned(),
+            _mm256_extract_epi32::<2>(value).cast_unsigned(),
+            _mm256_extract_epi32::<3>(value).cast_unsigned(),
+            _mm256_extract_epi32::<4>(value).cast_unsigned(),
+            _mm256_extract_epi32::<5>(value).cast_unsigned(),
+            _mm256_extract_epi32::<6>(value).cast_unsigned(),
+            _mm256_extract_epi32::<7>(value).cast_unsigned(),
+        ]
+    }
+
+    /// Extracts an AVX2 register as four `u64` lanes without raw pointer casts.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn m256i_to_u64x4(value: __m256i) -> [u64; 4] {
+        [
+            _mm256_extract_epi64::<0>(value).cast_unsigned(),
+            _mm256_extract_epi64::<1>(value).cast_unsigned(),
+            _mm256_extract_epi64::<2>(value).cast_unsigned(),
+            _mm256_extract_epi64::<3>(value).cast_unsigned(),
+        ]
     }
 
     /// Extracts the low 8 bytes of an SSE2 register as eight 1-byte arrays
