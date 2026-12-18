@@ -72,16 +72,10 @@ pub(crate) fn props() -> (OldProperties, WriteOptions) {
         .set_bloom_filter_enabled(bloom)
         .build();
 
-    let mut new = WriteOptions::new()
+    let new = WriteOptions::new()
         .with_compression(compression)
         .with_data_page_version(version)
         .with_bloom_filter(bloom.then(BloomFilterOptions::new));
-    if version == DataPageVersion::V2 {
-        // Match `parquet`'s `PARQUET_2_0` fallback encoding defaults for apples-to-apples timings.
-        let mut compat = par1_writer::compat::options(par1_arrow::writer::compat::options(&new));
-        compat.legacy_v2_default_encodings = true;
-        par1_writer::compat::set_options(par1_arrow::writer::compat::options_mut(&mut new), compat);
-    }
 
     (old, new)
 }

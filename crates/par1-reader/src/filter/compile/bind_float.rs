@@ -8,9 +8,6 @@ use super::super::{ColumnPred, ScalarValue};
 use super::bound::{bind_bound, string_pred_invalid};
 use super::{CompiledPredKind, F16, FloatPred, TypedPred};
 
-// ---------------------------------------------------------------------------
-// Float16 / Float32 / Float64 binding (SQL float semantics, exact f16/f32 rounding)
-
 fn scalar_as_f64(s: &ScalarValue) -> Result<f64> {
     match s {
         ScalarValue::Float32(v) => Ok(f64::from(*v)),

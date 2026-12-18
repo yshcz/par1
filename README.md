@@ -7,142 +7,164 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE.txt)
 ![MSRV](https://img.shields.io/badge/rustc-1.88+-blue.svg)
 
-par1 is a standalone Apache Parquet implementation in Rust.
+par1 reads and writes Apache Parquet files in Rust. You can work with Rust structs, native columnar batches, or Apache Arrow record batches.
 
-par1 is still in a very early stage and APIs may change, though it should cover most common Parquet workloads.
-
-See the [API documentation](https://docs.rs/par1) for examples and the full API.
+The project is in early development. Public APIs may change.
 
 ## Features
 
-- **Format**
-  - [x] Flat and nested columns
-  - [x] Data Page v1 and v2
-  - [x] Standalone Thrift metadata reader/writer
-  - [x] Arrow-compatible native columnar representation (`IrBatch`), with a separate `par1-arrow` adapter crate
-  - [x] Bidirectional type bridge with the `parquet` crate (separate `par1-compat` adapter crate)
-  - [ ] Variant, Geometry/Geography
-  - [ ] Parquet Modular Encryption
-- **Encodings**
-  - [x] `PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`
-  - [x] Uncompressed, Snappy, ZSTD, LZ4, LZ4_RAW, GZIP, Brotli
-  - [x] Runtime SIMD dispatch (AVX2/BMI2 on x86_64, NEON on aarch64)
-  - [ ] ALP floating-point encoding
-- **Reader**
-  - [x] Column projection (by name, path, or field ID)
-  - [x] Row-group and page pruning via statistics, `ColumnIndex`/`OffsetIndex`, and Bloom filters
-  - [x] Filter pushdown (equality, range, `IN`, `IS NULL`, `Contains`, `LIKE`, dictionary and raw `PLAIN` evaluation)
-  - [x] Late materialization and selective decoding (filter-first evaluation, dead-tail skipping, sparse view compaction)
-  - [x] Zero-copy `Utf8View`/`BinaryView` decoding, page buffer pooling, and tiled streaming decompression
-  - [x] Byte-budgeted batching and I/O prefetching
-  - [ ] Virtual columns (`row_number`, `row_group_index`)
-- **Writer**
-  - [x] Statistics, `ColumnIndex`/`OffsetIndex`, and Bloom filter generation
-  - [x] Column-level encoding API for parallel row-group encoding
-  - [x] Bulk nested level computation and vectorized encoding kernels
-  - [ ] Content-defined chunking (CDC)
-- **I/O**
-  - [x] Runtime-agnostic I/O scheduling with range coalescing and splitting
-  - [x] Built-in async reader and writer drivers
-  - [x] `object_store` integration (separate `par1-object-store` adapter crate)
+### Typed Rust rows
 
-## Usage
+- [x] Derive-based reading and writing for plain Rust structs
+- [x] Zero-copy borrowed views and type-checked pushdown filters
+- [x] Optional date/time and UUID mappings
 
-par1 exposes 10 additive Cargo features, with none enabled by default; enable only what your build needs.
+### Reader
 
-| Feature | Description |
-|---|---|
-| `reader` | par1 native Parquet reader |
-| `writer` | par1 native Parquet writer |
-| `codecs` | All bundled codecs (`snap`, `zstd`, `lz4`, `brotli`, `flate2-zlib-rs`) |
-| `snap`, `zstd`, `lz4`, `brotli`, `flate2-zlib-rs`, `flate2-rust_backend` | Individual compression codecs |
-| `full` | `reader` + `writer` + `codecs` |
+- [x] Column projection and pruning via statistics, page indexes, and Bloom filters
+- [x] Filter pushdown with late materialization
+- [x] Zero-copy string/binary views and byte-budgeted batching
+- [ ] Virtual columns
 
-Native (`IrBatch`):
+### Writer
+
+- [x] Sequential and column-parallel encoding with per-column options
+- [x] Statistics, page indexes, Bloom filters, and optional page checksums
+- [ ] Content-defined chunking (CDC)
+
+### I/O and interoperability
+
+- [x] Runtime-agnostic I/O scheduling (coalescing, splitting, prefetching)
+- [x] Sync, async, and `object_store` drivers
+- [x] Native columnar batches and optional zero-copy Arrow integration
+
+### Format and encodings
+
+- [x] Plain, dictionary, RLE, delta, and byte-stream-split encodings
+- [x] Snappy, ZSTD, LZ4, GZIP, and Brotli compression
+- [x] Runtime SIMD dispatch (AVX2/BMI2 on x86_64, NEON on aarch64)
+- [ ] ALP floating-point encoding
+- [ ] Variant, Geometry/Geography
+- [ ] Parquet Modular Encryption
+
+## Quick start
+
+The examples below use `full`, which enables reading, writing, derive macros, and the bundled compression codecs.
 
 ```toml
 [dependencies]
 par1 = { version = "0.1.0", features = ["full"] }
 ```
 
-Arrow (`RecordBatch`) — depend on `par1-arrow` directly (`full` enables `ipc`, `reader`, `writer`, and `codecs`). Pair either `par1` or `par1-arrow` with `par1-object-store` for remote storage:
+For a smaller build, choose individual [feature flags](https://docs.rs/par1#feature-flags). The [par1-arrow](https://docs.rs/par1-arrow) and [par1-object-store](https://docs.rs/par1-object-store) crates provide Arrow and `object_store` integration.
 
-```toml
-[dependencies]
-par1-arrow = { version = "0.1.0", features = ["full"] }
-# Optional: object_store integration (works with either `par1` or `par1-arrow`)
-# par1-object-store = { version = "0.1.0", features = ["full"] }
-arrow-array = "60.2"
-arrow-schema = "60.2"
-```
+### Write a file
 
-### Writing
+Derive `ParquetRow` for each struct in the schema. This example writes three events to `events.parquet` in the current directory. It overwrites any existing file at that path. For streaming writes, use `RowWriter`.
 
 ```rust
-use std::fs::File;
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
-use par1_arrow::writer::ParquetWriter;
+use par1::ParquetRow;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, true),
-    ]));
+#[derive(Debug, ParquetRow)]
+struct Request {
+    city: String,
+    headers: BTreeMap<String, Vec<String>>,
+}
 
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from(vec![1, 2, 3])),
-            Arc::new(StringArray::from(vec![Some("alice"), None, Some("carol")])),
-        ],
-    )?;
+#[derive(Debug, ParquetRow)]
+struct Event {
+    id: i64,
+    user: Option<String>,
+    request: Request,
+}
 
-    let file = File::create("example.parquet")?;
-    let mut writer = ParquetWriter::try_new(file, schema)?;
-    writer.write(&batch)?;
-    writer.finish()?;
+fn main() -> par1::Result<()> {
+    let events = vec![
+        Event {
+            id: 1,
+            user: Some("alice".into()),
+            request: Request {
+                city: "Seoul".into(),
+                headers: BTreeMap::from([("accept".into(), vec!["application/json".into()])]),
+            },
+        },
+        Event {
+            id: 2,
+            user: Some("bob".into()),
+            request: Request {
+                city: "Tokyo".into(),
+                headers: BTreeMap::from([("accept".into(), vec!["text/html".into()])]),
+            },
+        },
+        Event {
+            id: 3,
+            user: None,
+            request: Request {
+                city: "Seoul".into(),
+                headers: BTreeMap::from([(
+                    "accept".into(),
+                    vec!["application/json".into(), "*/*".into()],
+                )]),
+            },
+        },
+    ];
+
+    par1::write_file("events.parquet", &events)?;
     Ok(())
 }
 ```
 
-### Reading
+### Read selected rows
 
-Read an entire file with defaults via `ParquetReader::open`, or configure projection and filter pushdown with `ReadOptions`:
+To read every field into owned values, use `par1::read_file::<Event>("events.parquet")?` with the `Event` type above.
+
+This second example reads the same file and leaves out `user`. It prints only event 3, the one with an ID greater than 1 and a city of Seoul. The strings in `EventView` borrow from the decoded batch and are valid for the duration of the callback.
 
 ```rust
+use std::collections::BTreeMap;
 use std::fs::File;
 
-use par1_arrow::reader::{
-    ColumnPred, ColumnTarget, Filter, OpenOptions, ParquetReader, Projection, ReadOptions,
-    ScalarValue,
-};
+use par1::{OpenOptions, ParquetRead, ReadOptions};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let file = File::open("example.parquet")?;
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())?;
+#[derive(Debug, ParquetRead)]
+struct RequestView<'a> {
+    city: &'a str,
+    headers: BTreeMap<&'a str, Vec<&'a str>>,
+}
+
+#[derive(Debug, ParquetRead)]
+struct EventView<'a> {
+    id: i64,
+    request: RequestView<'a>,
+}
+
+fn main() -> par1::Result<()> {
+    let c = EventView::cols();
     let options = ReadOptions::new()
-        .with_projection(Projection::Names(vec!["name".into()]))
-        .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("id".into()),
-            pred: ColumnPred::Gt(ScalarValue::Int64(1)),
-            null_allowed: false,
-        });
-    let reader = ParquetReader::from_metadata(file, metadata, options)?;
+        .with_filter(c.id.gt(1))
+        .with_filter(c.request.city.eq("Seoul"));
 
-    for batch in reader {
-        let batch = batch?;
-        println!("{} rows", batch.num_rows());
-    }
+    par1::for_each_row::<EventView<'_>, _, _>(
+        File::open("events.parquet")?,
+        OpenOptions::default(),
+        options,
+        |row| {
+            println!(
+                "id={} city={} headers={:?}",
+                row.id, row.request.city, row.request.headers
+            );
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 ```
 
 ## Benchmarks
 
-Single-threaded ClickBench benchmark comparing `ParquetReader` against `ParquetPushDecoder` (`parquet` 60.2.0).
+The table compares single-threaded reads with par1's `ParquetReader` and `parquet` 60.2.0's `ParquetPushDecoder`. The ratio is the `parquet` time divided by the par1 time.
 
 | Query | `parquet` 60.2.0 | `par1` | Ratio |
 |---|---:|---:|---:|
@@ -177,7 +199,7 @@ Single-threaded ClickBench benchmark comparing `ParquetReader` against `ParquetP
 - Timing: one pinned core (`taskset -c 0`), fastest of 5 alternating runs (`PAR1_BEST=5`).
 - Host: AWS EC2 `c6a.2xlarge` (AMD EPYC 7R13), Ubuntu 24.04 x86_64, default Cargo bench profile (`x86-64` target, glibc allocator).
 
-### Running Benchmarks
+### Running benchmarks
 
 ```bash
 # Fetch and verify hits_1.parquet

@@ -241,49 +241,6 @@ impl<W: Write> ParquetWriter<W> {
     }
 }
 
-/// Internal accessor bridge letting `par1-compat` reach [`par1_writer::compat`]
-/// without duplicating compatibility shims on Arrow wrapper types.
-#[doc(hidden)]
-pub mod compat {
-    use arrow_schema::SchemaRef;
-
-    use super::{ParquetWriter, WriteOptions};
-
-    /// Borrows the underlying native writer options.
-    pub fn options(opts: &WriteOptions) -> &par1_writer::WriteOptions {
-        &opts.native
-    }
-
-    /// Mutably borrows the underlying native writer options.
-    pub fn options_mut(opts: &mut WriteOptions) -> &mut par1_writer::WriteOptions {
-        &mut opts.native
-    }
-
-    /// Mutably borrows the underlying native writer.
-    pub fn writer_mut<W>(writer: &mut ParquetWriter<W>) -> &mut par1_writer::ParquetWriter<W> {
-        &mut writer.inner
-    }
-
-    /// Unwraps the underlying native writer and Arrow schema for compatibility finalization.
-    pub fn into_writer_parts<W>(
-        writer: ParquetWriter<W>,
-    ) -> (par1_writer::ParquetWriter<W>, SchemaRef) {
-        (writer.inner, writer.schema)
-    }
-
-    /// Reconstructs an Arrow writer wrapper after a failed compatibility finalization.
-    pub fn from_writer_parts<W>(
-        inner: par1_writer::ParquetWriter<W>,
-        schema: SchemaRef,
-    ) -> ParquetWriter<W> {
-        ParquetWriter {
-            inner,
-            schema,
-            leaves: Vec::new(),
-        }
-    }
-}
-
 /// Scoped guard for appending the pre-encoded column chunks of one row group to
 /// an Arrow [`ParquetWriter`].
 #[derive(Debug)]

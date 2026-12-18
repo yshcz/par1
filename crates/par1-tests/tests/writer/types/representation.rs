@@ -17,8 +17,11 @@ use arrow::array::*;
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::*;
 use bytes::Bytes;
-use parquet::basic::{Compression, Encoding};
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use par1_arrow::writer::{
+    Compression, DataPageVersion, DeltaBinaryPackedOptions, Encoding, ParquetWriter,
+    StatisticsLevel, WriteOptions,
+};
+use par1_tests::reference::write_reference_file;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -742,24 +745,24 @@ fn leaf_range(col: &Column, r0: usize, r1: usize) -> (usize, usize) {
     }
 }
 
-fn random_props(fam: Fam, rng: &mut StdRng) -> (WriterProperties, String) {
-    let mut b = WriterProperties::builder();
+fn random_props(fam: Fam, rng: &mut StdRng) -> (WriteOptions, String) {
+    let mut b = WriteOptions::new();
     let mut d = vec![];
     let v2 = rng.random_bool(0.5);
 
     if v2 {
-        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+        b = b.with_data_page_version(DataPageVersion::V2);
         d.push("v2".to_string());
     }
 
     match rng.random_range(0..5) {
         0 => {
-            b = b.set_dictionary_enabled(false);
+            b = b.with_dictionary(false);
             d.push("nodict".into());
         }
         1 => {
             let l = [16, 200, 1500][rng.random_range(0..3)];
-            b = b.set_dictionary_page_size_limit(l);
+            b = b.with_dictionary_page_bytes(l);
             d.push(format!("dictlimit={l}"));
         }
         _ => {}
@@ -767,19 +770,19 @@ fn random_props(fam: Fam, rng: &mut StdRng) -> (WriterProperties, String) {
 
     if rng.random_bool(0.5) {
         let l = [64, 700, 5000][rng.random_range(0..3)];
-        b = b.set_data_page_size_limit(l);
+        b = b.with_data_page_bytes(l);
         d.push(format!("pagebytes={l}"));
     }
 
     if rng.random_bool(0.4) {
         let l = [1, 33, 1024, 3000][rng.random_range(0..4)];
-        b = b.set_data_page_row_count_limit(l);
+        b = b.with_data_page_rows(l);
         d.push(format!("pagerows={l}"));
     }
 
     if rng.random_bool(0.3) {
         let l = [1000, 4097][rng.random_range(0..2)];
-        b = b.set_max_row_group_row_count(Some(l));
+        b = b.with_max_row_group_rows(Some(l));
         d.push(format!("rgrows={l}"));
     }
 
@@ -807,7 +810,7 @@ fn random_props(fam: Fam, rng: &mut StdRng) -> (WriterProperties, String) {
         };
 
         let e = encs[rng.random_range(0..encs.len())];
-        b = b.set_encoding(e);
+        b = b.with_encoding(e);
         d.push(format!("{e}"));
 
         if (e == Encoding::DELTA_BINARY_PACKED || e == Encoding::DELTA_BYTE_ARRAY)
@@ -815,25 +818,22 @@ fn random_props(fam: Fam, rng: &mut StdRng) -> (WriterProperties, String) {
         {
             let (bs, mb) =
                 [(128, 1), (128, 4), (256, 2), (1024, 8), (2048, 1)][rng.random_range(0..5)];
-            b = b.set_delta_binary_packed_encoder_options(
-                parquet::file::properties::DeltaBinaryPackedEncoderOptions::try_new(bs, mb)
-                    .unwrap(),
-            );
+            b = b.with_delta_binary_packed(DeltaBinaryPackedOptions::new(bs, mb));
             d.push(format!("dbp({bs},{mb})"));
         }
     }
 
     match rng.random_range(0..6) {
         0 => {
-            b = b.set_statistics_enabled(EnabledStatistics::Chunk);
+            b = b.with_statistics(StatisticsLevel::Chunk);
             d.push("stats=chunk".into());
         }
         1 => {
-            b = b.set_statistics_enabled(EnabledStatistics::None);
+            b = b.with_statistics(StatisticsLevel::None);
             d.push("stats=none".into());
         }
         2 => {
-            b = b.set_write_page_header_statistics(true);
+            b = b.with_page_header_statistics(true);
             d.push("headerstats".into());
         }
         _ => {}
@@ -842,35 +842,34 @@ fn random_props(fam: Fam, rng: &mut StdRng) -> (WriterProperties, String) {
     if rng.random_bool(0.3) {
         let t = [1, 4, 16][rng.random_range(0..3)];
         b = b
-            .set_column_index_truncate_length(Some(t))
-            .set_statistics_truncate_length(Some(t));
+            .with_column_index_truncate_length(Some(t))
+            .with_statistics_truncate_length(Some(t));
         d.push(format!("trunc={t}"));
     }
 
     if rng.random_bool(0.25) {
-        b = b.set_compression(Compression::SNAPPY);
+        b = b.with_compression(Compression::SNAPPY);
         d.push("snappy".into());
     }
 
-    (b.build(), d.join(" "))
+    (b, d.join(" "))
 }
 
 fn write(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Result<Bytes, String> {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut out = Vec::new();
-        let mut w =
-            par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(schema), Some(props.clone()))
-                .map_err(|e| format!("try_new: {e}"))?;
+        let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(schema), props.clone())
+            .map_err(|e| format!("try_new: {e}"))?;
 
         for b in batches {
             w.write(b).map_err(|e| format!("write: {e}"))?;
         }
 
-        w.close().map_err(|e| format!("close: {e}"))?;
+        w.finish().map_err(|e| format!("finish: {e}"))?;
 
         Ok(Bytes::from(out))
     }));
@@ -1134,17 +1133,7 @@ fn corpus() {
 
         let new = write(&schema, &batches, &props);
         let old = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut out = Vec::new();
-            let mut w = parquet::arrow::ArrowWriter::try_new(
-                &mut out,
-                Arc::clone(&schema),
-                Some(props.clone()),
-            )
-            .unwrap();
-
-            w.write(&plain_batch).unwrap();
-            w.close().unwrap();
-            out
+            write_reference_file(&schema, &[plain_batch], Some(&props)).unwrap()
         }));
 
         if let (Ok(new), Ok(old)) = (new, old) {

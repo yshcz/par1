@@ -17,9 +17,11 @@ use helpers::flba::drawn_ids;
 use helpers::nested::{LeafGen, Shape, random_array, random_type};
 use helpers::*;
 use invariants::reference::{compare_with_reference, not_info, run_seeds};
-use par1_compat::{ColumnEncoder, FileWriter, LeafColumn};
-use parquet::basic::{Compression, Encoding};
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use par1_arrow::writer::{
+    ColumnEncoder, Compression, DataPageVersion, LeafColumn, ParquetWriter, StatisticsLevel,
+    WriteOptions,
+};
+use parquet::basic::Encoding;
 use rand::RngExt;
 use rand::rngs::StdRng;
 
@@ -151,7 +153,7 @@ fn schema1(name: &str, data_type: DataType, nullable: bool) -> SchemaRef {
 
 /// The failures of writing `batches` with both writers, see the module
 /// documentation.
-fn check(schema: &SchemaRef, batches: &[RecordBatch], props: &WriterProperties) -> Vec<String> {
+fn check(schema: &SchemaRef, batches: &[RecordBatch], props: &WriteOptions) -> Vec<String> {
     compare_with_reference(schema, batches, props)
         .into_iter()
         .filter(|e| !e.contains("INFO"))
@@ -181,35 +183,32 @@ fn random_batches(
     split_lens(&batch, &[rows / 3 + 1, 7, rows])
 }
 
-fn property_sets() -> Vec<(&'static str, WriterProperties)> {
+fn property_sets() -> Vec<(&'static str, WriteOptions)> {
     vec![
-        ("default", WriterProperties::default()),
+        ("default", WriteOptions::default()),
         (
             "v2_snappy_small",
-            WriterProperties::builder()
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_compression(Compression::SNAPPY)
-                .set_data_page_row_count_limit(100)
-                .set_data_page_size_limit(1000)
-                .set_max_row_group_row_count(Some(700))
-                .set_write_page_header_statistics(true)
-                .build(),
+            WriteOptions::new()
+                .with_data_page_version(DataPageVersion::V2)
+                .with_compression(Compression::SNAPPY)
+                .with_data_page_rows(100)
+                .with_data_page_bytes(1000)
+                .with_max_row_group_rows(Some(700))
+                .with_page_header_statistics(true),
         ),
         (
             "plain_snappy",
-            WriterProperties::builder()
-                .set_dictionary_enabled(false)
-                .set_compression(Compression::SNAPPY)
-                .set_statistics_enabled(EnabledStatistics::Chunk)
-                .build(),
+            WriteOptions::new()
+                .with_dictionary(false)
+                .with_compression(Compression::SNAPPY)
+                .with_statistics(StatisticsLevel::Chunk),
         ),
         (
             "fallback",
-            WriterProperties::builder()
-                .set_dictionary_page_size_limit(200)
-                .set_data_page_row_count_limit(333)
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .build(),
+            WriteOptions::new()
+                .with_dictionary_page_bytes(200)
+                .with_data_page_rows(333)
+                .with_data_page_version(DataPageVersion::V2),
         ),
     ]
 }
@@ -271,26 +270,23 @@ fn dictionary_outcomes_match_the_reference() {
         let schema = schema1("c", data_type, nullable);
 
         for scenario in DICTIONARY_SCENARIOS {
-            for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            for version in [DataPageVersion::V1, DataPageVersion::V2] {
                 for codec in [Compression::UNCOMPRESSED, Compression::SNAPPY] {
-                    let (cardinality, rows, mut b) = match scenario {
-                        Scenario::Kept => (Some(50), 4000, WriterProperties::builder()),
-                        Scenario::Disabled => (
-                            Some(50),
-                            4000,
-                            WriterProperties::builder().set_dictionary_enabled(false),
-                        ),
-                        Scenario::Abandoned => (None, 12_000, WriterProperties::builder()),
+                    let (cardinality, rows, b) = match scenario {
+                        Scenario::Kept => (Some(50), 4000, WriteOptions::new()),
+                        Scenario::Disabled => {
+                            (Some(50), 4000, WriteOptions::new().with_dictionary(false))
+                        }
+                        Scenario::Abandoned => (None, 12_000, WriteOptions::new()),
                         _ => (
                             Some(3000),
                             4000,
-                            WriterProperties::builder()
-                                .set_dictionary_page_size_limit(400)
-                                .set_data_page_row_count_limit(1000),
+                            WriteOptions::new()
+                                .with_dictionary_page_bytes(400)
+                                .with_data_page_rows(1000),
                         ),
                     };
-                    b = b.set_writer_version(version).set_compression(codec);
-                    let props = b.build();
+                    let props = b.with_data_page_version(version).with_compression(codec);
                     let shape = Shape {
                         gaps: 0.0,
                         long: 0.0,
@@ -302,7 +298,7 @@ fn dictionary_outcomes_match_the_reference() {
                     let ctx = format!("{name} {scenario:?} {version:?} {codec}");
                     assert_ok(&ctx, check(&schema, &batches, &props));
                     let new = write_new(&schema, &batches, Some(props.clone()));
-                    let old = write_old(&schema, &batches, Some(props.clone()));
+                    let old = write_old(&schema, &batches, Some(&props));
                     // Booleans have no dictionary
                     let has_dict = |f: &Bytes| {
                         read_full_metadata(f).row_groups().iter().all(|rg| {
@@ -337,17 +333,12 @@ fn dictionary_outcomes_match_the_reference() {
                             let c = meta.row_group(0).column(0);
                             let pages = c.page_encoding_stats().unwrap();
                             let kinds: Vec<Encoding> = pages.iter().map(|p| p.encoding).collect();
-                            let fallback = match (version, c.column_type()) {
-                                (WriterVersion::PARQUET_1_0, _) => Encoding::PLAIN,
-                                (_, parquet::basic::Type::INT64) => Encoding::DELTA_BINARY_PACKED,
-                                _ => Encoding::DELTA_BYTE_ARRAY,
-                            };
                             assert_eq!(kinds[0], Encoding::PLAIN, "{ctx}");
                             assert!(
                                 kinds.contains(&Encoding::RLE_DICTIONARY),
                                 "{ctx}: {kinds:?}"
                             );
-                            assert!(kinds[1..].contains(&fallback), "{ctx}: {kinds:?}");
+                            assert!(kinds[1..].contains(&Encoding::PLAIN), "{ctx}: {kinds:?}");
                         }
                     }
                 }
@@ -360,7 +351,7 @@ fn dictionary_outcomes_match_the_reference() {
 fn try_new(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Result<Bytes, String> {
     invariants::reference::try_write_new(schema, batches, props.clone())
 }
@@ -378,17 +369,13 @@ fn files_do_not_depend_on_batch_splits() {
     for case in 0..120 {
         let data_type = random_type(&mut rng, 3, &leaves_of);
         let schema = schema1("c", data_type, rng.random_bool(0.7));
-        let props = WriterProperties::builder()
-            .set_data_page_row_count_limit(pick(&mut rng, &[1, 3, 50, 20_000]))
-            .set_data_page_size_limit(pick(&mut rng, &[1, 100, 2000, 1 << 20]))
-            .set_dictionary_page_size_limit(pick(&mut rng, &[10, 1000, 1 << 20]))
-            .set_dictionary_enabled(rng.random_bool(0.7))
-            .set_writer_version(pick(
-                &mut rng,
-                &[WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0],
-            ))
-            .set_max_row_group_row_count(pick(&mut rng, &[None, Some(400)]))
-            .build();
+        let props = WriteOptions::new()
+            .with_data_page_rows(pick(&mut rng, &[1, 3, 50, 20_000]))
+            .with_data_page_bytes(pick(&mut rng, &[1, 100, 2000, 1 << 20]))
+            .with_dictionary_page_bytes(pick(&mut rng, &[10, 1000, 1 << 20]))
+            .with_dictionary(rng.random_bool(0.7))
+            .with_data_page_version(pick(&mut rng, &[DataPageVersion::V1, DataPageVersion::V2]))
+            .with_max_row_group_rows(pick(&mut rng, &[None, Some(400)]));
 
         let mut leaf = leaves(pick(&mut rng, &[Some(5), Some(500), None]), 0.2);
         let shape = Shape::default();
@@ -454,9 +441,9 @@ fn files_do_not_depend_on_batch_splits() {
                 }
 
                 panic!(
-                    "case {case}: {schema:?} split {lens:?} page limit {:?} dict {}\n{diffs:#?}",
-                    props.data_page_size_limit(),
-                    props.dictionary_page_size_limit()
+                    "case {case}: {schema:?} split {lens:?} page limit {} dict {}\n{diffs:#?}",
+                    props.data_page_bytes(),
+                    props.dictionary_page_bytes()
                 );
             }
         }
@@ -497,14 +484,13 @@ fn rows_larger_than_a_page_are_written_whole() {
     let schema = schema1("l", column.data_type().clone(), true);
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
 
-    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
         for dictionary in [false, true] {
-            let props = WriterProperties::builder()
-                .set_writer_version(version)
-                .set_dictionary_enabled(dictionary)
-                .set_data_page_size_limit(1000)
-                .set_data_page_row_count_limit(10)
-                .build();
+            let props = WriteOptions::new()
+                .with_data_page_version(version)
+                .with_dictionary(dictionary)
+                .with_data_page_bytes(1000)
+                .with_data_page_rows(10);
 
             assert_ok(
                 "huge row",
@@ -568,7 +554,7 @@ fn deep_nesting() {
         let batches = random_batches(&mut rng, &schema, 500, &Shape::default(), &mut leaf);
         assert_ok(
             &format!("list3 {bits:04b}"),
-            check(&schema, &batches, &WriterProperties::default()),
+            check(&schema, &batches, &WriteOptions::default()),
         );
     }
 }
@@ -600,7 +586,7 @@ fn null_structs_over_values() {
 #[test]
 fn nulls_in_required_fields() {
     use DataType::*;
-    let props = WriterProperties::default();
+    let props = WriteOptions::default();
 
     // A required child null where its struct is null is fine
     let f = fields(vec![Field::new("a", Int32, false)]);
@@ -704,7 +690,7 @@ fn empty_and_all_null_columns() {
 
         assert_ok(
             "empty lists",
-            check(&schema, &[batch], &WriterProperties::default()),
+            check(&schema, &[batch], &WriteOptions::default()),
         );
     }
 }
@@ -731,10 +717,9 @@ fn several_columns_and_row_groups() {
     let batches = random_batches(&mut rng, &schema, 6000, &Shape::default(), &mut leaf);
 
     for max_rows in [None, Some(1), Some(999)] {
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(max_rows)
-            .set_data_page_row_count_limit(512)
-            .build();
+        let props = WriteOptions::new()
+            .with_max_row_group_rows(max_rows)
+            .with_data_page_rows(512);
 
         let batches = if max_rows == Some(1) {
             &batches[..1]
@@ -768,13 +753,11 @@ fn column_encoders_write_nested_leaves() {
     let mut leaf = leaves(Some(30), 0.1);
     let batch = random_batches(&mut rng, &schema, 3000, &Shape::default(), &mut leaf);
     let batch = concat(&schema, &batch);
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(100)
-        .build();
+    let props = WriteOptions::new().with_data_page_rows(100);
 
     let mut out = Vec::new();
     let mut writer =
-        FileWriter::try_new(&mut out, Arc::clone(&schema), Some(props.clone())).unwrap();
+        ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), props.clone()).unwrap();
     let mut encoders: Vec<ColumnEncoder> = writer.column_encoders().unwrap();
     assert_eq!(encoders.len(), 4);
 
@@ -789,19 +772,19 @@ fn column_encoders_write_nested_leaves() {
 
         assert_eq!(leaves.len(), 4);
         assert!(leaves.iter().all(|l| l.len() == rows.len()));
-        writer.start_row_group().unwrap();
+        let mut rg = writer.begin_row_group().unwrap();
 
         for (encoder, leaf) in encoders.iter_mut().zip(&leaves) {
             encoder.write(leaf).unwrap();
             let mut chunk = encoder.finish_chunk().unwrap();
-            writer.append_chunk(&mut chunk).unwrap();
+            rg.append(&mut chunk).unwrap();
             encoder.recycle(chunk);
         }
 
-        writer.close_row_group().unwrap();
+        rg.finish().unwrap();
     }
 
-    writer.close().unwrap();
+    writer.finish().unwrap();
     let file = Bytes::from(out);
     let (data, _) = read(&file);
     assert_eq!(data, batch);
@@ -816,8 +799,8 @@ fn column_encoders_write_nested_leaves() {
     assert!(encoders[0].write(&leaves[0]).is_err());
 }
 
-fn writer_encoders(schema: &SchemaRef, props: &WriterProperties) -> Vec<ColumnEncoder> {
-    FileWriter::try_new(Vec::new(), Arc::clone(schema), Some(props.clone()))
+fn writer_encoders(schema: &SchemaRef, props: &WriteOptions) -> Vec<ColumnEncoder> {
+    ParquetWriter::try_new_with(Vec::new(), Arc::clone(schema), props.clone())
         .unwrap()
         .column_encoders()
         .unwrap()
@@ -936,13 +919,10 @@ fn list_views_match_the_reference() {
                 let schema = schema1("c", column.data_type().clone(), true);
                 let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
                 for props in [
-                    WriterProperties::builder()
-                        .set_data_page_row_count_limit(300)
-                        .build(),
-                    WriterProperties::builder()
-                        .set_dictionary_enabled(false)
-                        .set_writer_version(WriterVersion::PARQUET_2_0)
-                        .build(),
+                    WriteOptions::new().with_data_page_rows(300),
+                    WriteOptions::new()
+                        .with_dictionary(false)
+                        .with_data_page_version(DataPageVersion::V2),
                 ] {
                     let half = batch.num_rows() / 2;
                     let batches = [

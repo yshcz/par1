@@ -8,6 +8,8 @@ use arrow::array::*;
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::*;
 use bytes::Bytes;
+use par1_arrow::writer::ParquetWriter;
+use par1_tests::reference::write_reference_file;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 /// A run-end encoded array of 6 rows, no nulls, whose values field is
@@ -28,18 +30,15 @@ fn write_both(column: ArrayRef) -> (Result<Bytes, String>, Bytes) {
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).unwrap();
     let new = (|| {
         let mut out = Vec::new();
-        let mut w = par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(&schema), None)
-            .map_err(|e| e.to_string())?;
+        let mut w =
+            ParquetWriter::try_new(&mut out, Arc::clone(&schema)).map_err(|e| e.to_string())?;
         w.write(&batch).map_err(|e| e.to_string())?;
-        w.close().map_err(|e| e.to_string())?;
+        w.finish().map_err(|e| e.to_string())?;
         Ok(Bytes::from(out))
     })();
 
-    let mut out = Vec::new();
-    let mut w = parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(&schema), None).unwrap();
-    w.write(&batch).unwrap();
-    w.close().unwrap();
-    (new, Bytes::from(out))
+    let old = write_reference_file(&schema, &[batch], None).unwrap();
+    (new, old)
 }
 
 fn rows(file: &Bytes) -> usize {

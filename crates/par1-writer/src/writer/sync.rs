@@ -280,10 +280,11 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// Returns an error if the writer has failed or if finalizing/flushing
     /// fails.
-    pub fn finish_into_inner(self) -> Result<(ParquetMetaData, W)> {
-        self.finish_into_inner_or_self()
-            .map(|(metadata, sink, _)| (metadata, sink))
-            .map_err(|(err, _)| err)
+    pub fn finish_into_inner(mut self) -> Result<(ParquetMetaData, W)> {
+        self.check_usable()?;
+        self.flush_row_group_inner()?;
+        let metadata = self.framer.finish()?;
+        Ok((metadata, self.framer.into_sink()))
     }
 
     /// Returns an error if the writer is no longer open (used by facades before
@@ -291,47 +292,6 @@ impl<W: Write> ParquetWriter<W> {
     #[doc(hidden)]
     pub fn check_open(&self) -> Result<()> {
         self.check_usable()
-    }
-
-    /// Appends opaque bytes between row groups that Parquet readers skip (exposed
-    /// via [`crate::compat::write_raw`]).
-    pub(crate) fn write_raw(&mut self, buf: &[u8]) -> Result<()> {
-        self.check_usable()?;
-        let result = self.framer.write_all(buf);
-        self.fail_on_err(result)
-    }
-
-    /// Mutably borrows the sink (exposed via [`crate::compat::inner_mut`]).
-    pub(crate) fn inner_mut_compat(&mut self) -> &mut W {
-        self.framer.inner_mut()
-    }
-
-    /// Finalizes the file, returning `(metadata, sink, bytes_written)` on
-    /// success or `(err, self)` on error (exposed via
-    /// [`crate::compat::finish_into_inner_or_self`]).
-    #[expect(
-        clippy::result_large_err,
-        reason = "compat shim returns writer by value on finish failure"
-    )]
-    pub(crate) fn finish_into_inner_or_self(
-        mut self,
-    ) -> std::result::Result<(ParquetMetaData, W, u64), (ParquetError, Self)> {
-        if let Err(err) = self.check_usable() {
-            return Err((err, self));
-        }
-        let result = self
-            .flush_row_group_inner()
-            .and_then(|()| self.framer.finish());
-        match result {
-            Ok(metadata) => {
-                let written = self.framer.bytes_written();
-                Ok((metadata, self.framer.into_sink(), written))
-            }
-            Err(err) => {
-                self.framer.mark_failed();
-                Err((err, self))
-            }
-        }
     }
 
     fn write_checked(&mut self, num_rows: usize, leaves: &[WriteLeaf]) -> Result<()> {

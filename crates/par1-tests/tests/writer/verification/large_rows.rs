@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arrow::array::*;
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::*;
-use parquet::file::properties::{WriterProperties, WriterVersion};
+use par1_arrow::writer::{DataPageVersion, WriteOptions};
 
 fn list_of(
     values: ArrayRef,
@@ -44,7 +44,7 @@ fn strings(n: usize, card: usize, salt: u64) -> ArrayRef {
     })))
 }
 
-fn run(name: &str, schema: SchemaRef, batches: Vec<RecordBatch>, props: Vec<WriterProperties>) {
+fn run(name: &str, schema: SchemaRef, batches: Vec<RecordBatch>, props: Vec<WriteOptions>) {
     let mut bad = vec![];
     for (i, p) in props.into_iter().enumerate() {
         let errs = raw::check::check_case(i as u64, Arc::clone(&schema), batches.clone(), p);
@@ -63,29 +63,25 @@ fn run(name: &str, schema: SchemaRef, batches: Vec<RecordBatch>, props: Vec<Writ
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-fn props_set() -> Vec<WriterProperties> {
+fn props_set() -> Vec<WriteOptions> {
     vec![
-        WriterProperties::default(),
-        WriterProperties::builder()
-            .set_dictionary_page_size_limit(3000)
-            .set_data_page_size_limit(2000)
-            .set_data_page_row_count_limit(3)
-            .build(),
-        WriterProperties::builder()
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .set_dictionary_page_size_limit(100_000)
-            .set_data_page_size_limit(500)
-            .set_max_row_group_row_count(Some(2))
-            .set_write_page_header_statistics(true)
-            .build(),
-        WriterProperties::builder()
-            .set_max_row_group_bytes(Some(30_000))
-            .set_dictionary_page_size_limit(1)
-            .build(),
-        WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .set_data_page_size_limit(100)
-            .build(),
+        WriteOptions::default(),
+        WriteOptions::new()
+            .with_dictionary_page_bytes(3000)
+            .with_data_page_bytes(2000)
+            .with_data_page_rows(3),
+        WriteOptions::new()
+            .with_data_page_version(DataPageVersion::V2)
+            .with_dictionary_page_bytes(100_000)
+            .with_data_page_bytes(500)
+            .with_max_row_group_rows(Some(2))
+            .with_page_header_statistics(true),
+        WriteOptions::new()
+            .with_max_row_group_bytes(Some(30_000))
+            .with_dictionary_page_bytes(1),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_bytes(100),
     ]
 }
 
@@ -153,10 +149,9 @@ fn sibling_leaves_with_different_row_sizes() {
     let batches = helpers::split_lens(&batch, &[150, 1, 249]);
     let mut props = props_set();
     props.push(
-        WriterProperties::builder()
-            .set_max_row_group_bytes(Some(4000))
-            .set_data_page_row_count_limit(10)
-            .build(),
+        WriteOptions::new()
+            .with_max_row_group_bytes(Some(4000))
+            .with_data_page_rows(10),
     );
     run("siblings", schema, batches, props);
 }
@@ -198,7 +193,7 @@ fn large_list_offsets_beyond_i32() {
         "large offsets",
         schema,
         vec![batch],
-        vec![WriterProperties::default()],
+        vec![WriteOptions::default()],
     );
 }
 
@@ -225,9 +220,7 @@ fn dictionary_page_size_with_one_huge_row() {
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![a]).unwrap();
 
     for limit in [64usize << 10, 1 << 20] {
-        let p = WriterProperties::builder()
-            .set_dictionary_page_size_limit(limit)
-            .build();
+        let p = WriteOptions::new().with_dictionary_page_bytes(limit);
 
         let new = raw::check::try_new(&schema, std::slice::from_ref(&batch), &p).unwrap();
         let old = raw::check::try_old(&schema, std::slice::from_ref(&batch), &p).unwrap();

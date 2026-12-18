@@ -15,8 +15,7 @@ use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::*;
 use helpers::{exact, full, pick};
 use invariants::reference::{compare_with_reference, not_info, run_seeds};
-use parquet::basic::{Compression, ZstdLevel};
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use par1_arrow::writer::{Compression, DataPageVersion, StatisticsLevel, WriteOptions, ZstdLevel};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -231,55 +230,54 @@ fn views_array(
     }
 }
 
-fn props(rng: &mut StdRng) -> WriterProperties {
-    let mut b = WriterProperties::builder();
-    b = b.set_dictionary_enabled(rng.random_bool(0.6));
+fn props(rng: &mut StdRng) -> WriteOptions {
+    let mut b = WriteOptions::new().with_dictionary(rng.random_bool(0.6));
 
     if rng.random_bool(0.6) {
-        b = b.set_data_page_size_limit(pick(rng, &[1, 7, 64, 300, 1000, 4096]));
+        b = b.with_data_page_bytes(pick(rng, &[1, 7, 64, 300, 1000, 4096]));
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_data_page_row_count_limit(pick(rng, &[1, 3, 64, 255, 1000]));
+        b = b.with_data_page_rows(pick(rng, &[1, 3, 64, 255, 1000]));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_dictionary_page_size_limit(pick(rng, &[1, 16, 100, 1000, 20_000]));
+        b = b.with_dictionary_page_bytes(pick(rng, &[1, 16, 100, 1000, 20_000]));
     }
 
-    b = b.set_statistics_enabled(pick(
+    b = b.with_statistics(pick(
         rng,
         &[
-            EnabledStatistics::Page,
-            EnabledStatistics::Page,
-            EnabledStatistics::Chunk,
+            StatisticsLevel::Page,
+            StatisticsLevel::Page,
+            StatisticsLevel::Chunk,
         ],
     ));
 
     if rng.random_bool(0.5) {
-        b = b.set_write_page_header_statistics(true);
+        b = b.with_page_header_statistics(true);
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_statistics_truncate_length(pick(
+        b = b.with_statistics_truncate_length(pick(
             rng,
             &[None, Some(1), Some(7), Some(8), Some(9), Some(16)],
         ));
     }
 
     if rng.random_bool(0.5) {
-        b = b.set_column_index_truncate_length(pick(
+        b = b.with_column_index_truncate_length(pick(
             rng,
             &[None, Some(1), Some(2), Some(8), Some(9)],
         ));
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+        b = b.with_data_page_version(DataPageVersion::V2);
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_compression(pick(
+        b = b.with_compression(pick(
             rng,
             &[
                 Compression::SNAPPY,
@@ -290,10 +288,10 @@ fn props(rng: &mut StdRng) -> WriterProperties {
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_max_row_group_row_count(Some(pick(rng, &[1, 7, 100, 1000])));
+        b = b.with_max_row_group_rows(Some(pick(rng, &[1, 7, 100, 1000])));
     }
 
-    b.build()
+    b
 }
 
 fn run_case(seed: u64) -> Vec<String> {
@@ -313,7 +311,7 @@ fn run_case(seed: u64) -> Vec<String> {
     );
 
     let p = props(&mut rng);
-    let tiny = p.data_page_size_limit() < 100 || p.data_page_row_count_limit() < 10;
+    let tiny = p.data_page_bytes() < 100 || p.data_page_rows() < 10;
     let n = if tiny { n.min(3000) } else { n };
     let mut fields = vec![];
     let mut cols = vec![];

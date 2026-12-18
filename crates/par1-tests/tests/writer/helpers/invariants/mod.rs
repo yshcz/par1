@@ -10,6 +10,8 @@ pub mod reference;
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
+use par1_arrow::writer::{ColumnPath, DataPageVersion, StatisticsLevel, WriteOptions};
+use par1_tests::reference::{compression_to_parquet, encoding_to_parquet};
 use parquet::basic::{
     BoundaryOrder, Compression, Encoding, PageType, SortOrder, Type as PhysicalType,
 };
@@ -20,10 +22,13 @@ use parquet::file::metadata::{
     ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
 };
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
 use parquet::schema::types::ColumnDescriptor;
+
+fn native_path(path: &parquet::schema::types::ColumnPath) -> ColumnPath {
+    ColumnPath::new(path.parts().to_vec())
+}
 
 pub use super::flba::{FlbaOrder, flba_order};
 
@@ -392,16 +397,16 @@ pub fn bitset(filter: &Sbbf) -> Vec<u8> {
     out
 }
 
-/// The bloom filter `parquet`'s writer computes for the chunk of the column
-/// at `path` with the values `values` (see [`chunk_plain_values`]), if
-/// `props` give the column one.
+/// The bloom filter expected for the chunk of the column at `path` with the
+/// values `values` (see [`chunk_plain_values`]), if `props` give the column one.
 pub fn expected_bloom_filter(
-    props: &WriterProperties,
+    props: &WriteOptions,
     path: &parquet::schema::types::ColumnPath,
     values: &[Vec<u8>],
 ) -> Option<Sbbf> {
-    let p = props.bloom_filter_properties(path)?;
-    let mut filter = Sbbf::new_with_ndv_fpp(p.ndv(), p.fpp()).unwrap();
+    let p = props.column_bloom_filter(&native_path(path))?;
+    let ndv = p.ndv().expect("column_bloom_filter resolves ndv");
+    let mut filter = Sbbf::new_with_ndv_fpp(ndv, p.fpp()).unwrap();
     for v in values {
         filter.insert(v.as_slice());
     }
@@ -412,15 +417,15 @@ pub fn expected_bloom_filter(
 
 /// Checks the bloom filter of the column chunk `col` of `file`: where its
 /// metadata says it is, readable, holding every value of the chunk, and with
-/// `props`, present exactly where `parquet` writes one and equal to the
-/// filter it computes for these values.
+/// `props`, present exactly where `par1` writes one and equal to the filter
+/// expected for these values.
 fn check_bloom_filter(
     ctx: &str,
     file: &Bytes,
     col: &ColumnChunkMetaData,
     data_pages: &[&PageInfo],
     values: &[Vec<u8>],
-    props: Option<&WriterProperties>,
+    props: Option<&WriteOptions>,
     errs: &mut Vec<String>,
 ) {
     let filter = match Sbbf::read_from_column_chunk(col, file) {
@@ -471,7 +476,7 @@ fn check_bloom_filter(
     });
 
     let expected = expected_bloom_filter(props, path, values)
-        .filter(|_| props.bloom_filter_for_dictionary_encoded_chunks() || !dictionary_only);
+        .filter(|_| props.bloom_filter_for_dictionary() || !dictionary_only);
 
     match (&filter, expected) {
         (None, None) => {}
@@ -496,13 +501,13 @@ fn check_distinct_count(
     ctx: &str,
     col: &ColumnChunkMetaData,
     values: &[Vec<u8>],
-    props: Option<&WriterProperties>,
+    props: Option<&WriteOptions>,
     errs: &mut Vec<String>,
 ) {
     let distinct = values.iter().collect::<BTreeSet<_>>().len() as u64;
     let count = col.statistics().and_then(Statistics::distinct_count_opt);
     let expected = match props {
-        Some(p) if !p.write_row_group_number_distinct_values() => None,
+        Some(p) if !p.row_group_distinct_counts() => None,
         Some(_) if col.statistics().is_none() => None,
         Some(_) => (distinct > 0).then_some(distinct),
         None => count.map(|_| distinct),
@@ -808,21 +813,13 @@ pub fn value_encodings(physical: PhysicalType) -> &'static [Encoding] {
     }
 }
 
-/// The encoding `parquet`'s writer gives the data pages of `descr` that do
-/// not use the dictionary under `props`.
-pub fn fallback_encoding(descr: &ColumnDescriptor, props: &WriterProperties) -> Encoding {
-    let v2 = props.writer_version() == WriterVersion::PARQUET_2_0;
-
+/// The encoding `par1`'s writer gives data pages of `descr` that do not use
+/// the dictionary under `props`: the explicit override, or `PLAIN`.
+pub fn fallback_encoding(descr: &ColumnDescriptor, props: &WriteOptions) -> Encoding {
     props
-        .encoding(descr.path())
-        .unwrap_or_else(|| match descr.physical_type() {
-            PhysicalType::BOOLEAN if v2 => Encoding::RLE,
-            PhysicalType::INT32 | PhysicalType::INT64 if v2 => Encoding::DELTA_BINARY_PACKED,
-            PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY if v2 => {
-                Encoding::DELTA_BYTE_ARRAY
-            }
-            _ => Encoding::PLAIN,
-        })
+        .column_encoding(&native_path(descr.path()))
+        .map(encoding_to_parquet)
+        .unwrap_or(Encoding::PLAIN)
 }
 
 /// Checks the dictionary page, if any, and which data pages use it: the
@@ -968,7 +965,7 @@ fn check_stored_pages(
     ranges: &[std::ops::Range<usize>],
     levels: &ChunkLevels,
     offset_index: Option<&parquet::file::page_index::offset_index::OffsetIndexMetaData>,
-    props: Option<&WriterProperties>,
+    props: Option<&WriteOptions>,
     errs: &mut Vec<String>,
 ) {
     let stored = match raw::chunk_pages(file, col) {
@@ -993,22 +990,21 @@ fn check_stored_pages(
     let mut threshold = None;
 
     if let Some(props) = props {
-        let path = descr.path();
+        let path = native_path(descr.path());
 
         // Files do not record the level
         let kind = std::mem::discriminant::<Compression>;
+        let want_codec = compression_to_parquet(props.column_compression(&path)).unwrap();
 
-        if kind(&codec) != kind(&props.compression(path)) {
-            errs.push(format!(
-                "{ctx}: codec {codec}, properties {}",
-                props.compression(path)
-            ));
+        if kind(&codec) != kind(&want_codec) {
+            errs.push(format!("{ctx}: codec {codec}, properties {want_codec}"));
         }
 
-        threshold = Some(props.column_data_page_v2_compression_ratio_threshold(path));
-        let expected = match props.writer_version() {
-            WriterVersion::PARQUET_1_0 => raw::DATA_PAGE,
-            WriterVersion::PARQUET_2_0 => raw::DATA_PAGE_V2,
+        threshold = Some(props.column_page_v2_compression_ratio_threshold(&path));
+        let version = props.column_data_page_version(&path);
+        let expected = match version {
+            DataPageVersion::V1 => raw::DATA_PAGE,
+            DataPageVersion::V2 => raw::DATA_PAGE_V2,
         };
 
         if let Some(p) = stored
@@ -1016,9 +1012,8 @@ fn check_stored_pages(
             .find(|p| p.page_type != raw::DICTIONARY_PAGE && p.page_type != expected)
         {
             errs.push(format!(
-                "{ctx}: page type {} under {:?}",
-                p.page_type,
-                props.writer_version()
+                "{ctx}: page type {} under {version:?}",
+                p.page_type
             ));
         }
     }
@@ -1182,7 +1177,7 @@ pub fn check_file(file: &Bytes) -> Vec<String> {
 }
 
 /// The errors of [`check_file_with`] that are failures, not `INFO`.
-pub fn failures(file: &Bytes, props: Option<&WriterProperties>) -> Vec<String> {
+pub fn failures(file: &Bytes, props: Option<&WriteOptions>) -> Vec<String> {
     check_file_with(file, props)
         .into_iter()
         .filter(|e| !e.contains("INFO"))
@@ -1191,7 +1186,7 @@ pub fn failures(file: &Bytes, props: Option<&WriterProperties>) -> Vec<String> {
 
 /// [`check_file`], and that the file follows `props`: no dictionary where
 /// it is disabled and no data page over its row count limit.
-pub fn check_file_with(file: &Bytes, props: Option<&WriterProperties>) -> Vec<String> {
+pub fn check_file_with(file: &Bytes, props: Option<&WriteOptions>) -> Vec<String> {
     let mut errs = vec![];
     let metadata = read_metadata(file);
     let reader = SerializedFileReader::new(file.clone()).unwrap();
@@ -1254,8 +1249,8 @@ pub fn check_file_with(file: &Bytes, props: Option<&WriterProperties>) -> Vec<St
             let has_dict = dict_pages == 1;
 
             if let Some(props) = props {
-                let path = descr.path();
-                if has_dict && !props.dictionary_enabled(path) {
+                let path = native_path(descr.path());
+                if has_dict && !props.column_dictionary(&path) {
                     errs.push(format!("{ctx}: dictionary page although disabled"));
                 }
             }
@@ -1324,7 +1319,7 @@ pub fn check_file_with(file: &Bytes, props: Option<&WriterProperties>) -> Vec<St
             }
 
             if let Some(props) = props {
-                let limit = props.column_data_page_row_count_limit(descr.path());
+                let limit = props.column_data_page_rows(&native_path(descr.path()));
 
                 for (i, r) in ranges.iter().enumerate() {
                     let page_rows = levels.rows_in(r.clone());
@@ -1428,8 +1423,8 @@ pub fn check_file_with(file: &Bytes, props: Option<&WriterProperties>) -> Vec<St
             }
 
             if let Some(props) = props {
-                // As `parquet` writes them
-                let want = props.statistics_enabled(descr.path()) != EnabledStatistics::None;
+                let want =
+                    props.column_statistics(&native_path(descr.path())) != StatisticsLevel::None;
                 let has = (
                     col.definition_level_histogram().is_some(),
                     col.repetition_level_histogram().is_some(),

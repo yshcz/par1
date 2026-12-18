@@ -8,23 +8,20 @@ use arrow::array::{
     Int32Array, Int64Array, RecordBatch,
 };
 use bytes::Bytes;
-use par1_compat::{
-    encoding_from_parquet, schema_descriptor_from_parquet, write_options_from_parquet,
-};
+use par1_arrow::writer::{DataPageVersion, WriteOptions};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
 };
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{self as native, CompressionCodec, EncodingMask};
+use par1_format::types::{CompressionCodec, Encoding, EncodingMask};
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
 use par1_kernel::delta::{
     DeltaBitPackEncoder, DeltaByteArrayEncoder, DeltaInt, DeltaLayout, DeltaLengthEncoder,
 };
+use par1_tests::reference::schema_descriptor_from_parquet;
 use par1_writer::file::{ColumnCloseResult, FileFramer, FramerOptions};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::basic::Encoding;
-use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::SchemaDescriptor;
 
@@ -66,7 +63,7 @@ fn hand_chunk(
     leaf: Arc<ColumnDescriptor>,
     pages: &[(Range<usize>, u8)],
 ) -> (Vec<u8>, ColumnCloseResult) {
-    let encoding = encoding_from_parquet(column.encoding);
+    let encoding = column.encoding;
     let mut bytes = vec![];
     let mut uncompressed = 0;
     let mut num_values = 0;
@@ -95,8 +92,8 @@ fn hand_chunk(
                 crc: None,
                 num_values: rows.len() as u32,
                 encoding,
-                def_level_encoding: native::Encoding::RLE,
-                rep_level_encoding: native::Encoding::RLE,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
                 statistics: None,
             };
 
@@ -131,7 +128,7 @@ fn hand_chunk(
     let mut encodings = vec![encoding];
 
     if column.valid.is_some() {
-        encodings.push(native::Encoding::RLE);
+        encodings.push(Encoding::RLE);
     }
 
     let metadata = ColumnChunkMetaData::new()
@@ -159,12 +156,11 @@ fn hand_file(columns: &[HandColumn], pages: &[(Range<usize>, u8)]) -> Bytes {
 
     let parquet = SchemaDescriptor::new(Arc::new(parse_message_type(&message).unwrap()));
     let descr = Arc::new(schema_descriptor_from_parquet(&parquet).unwrap());
-    let props = write_options_from_parquet(&WriterProperties::default(), &parquet).unwrap();
+    let props = WriteOptions::new();
     let kvs = props.key_value_metadata();
     let sorting = props.sorting_columns();
     let options = FramerOptions {
-        writer_version: par1_writer::compat::options(par1_arrow::writer::compat::options(&props))
-            .file_version,
+        writer_version: 1,
         created_by: props.created_by().to_string(),
         key_value_metadata: (!kvs.is_empty()).then(|| kvs.to_vec()),
         sorting_columns: (!sorting.is_empty()).then(|| sorting.to_vec()),
@@ -584,7 +580,7 @@ fn cross_read_with_duckdb() {
         let file = write_reference(
             &column.expected,
             nullable,
-            base_props(WriterVersion::PARQUET_1_0).build(),
+            &base_options(DataPageVersion::V1),
         );
 
         std::fs::write(&plain, file).unwrap();
@@ -592,7 +588,7 @@ fn cross_read_with_duckdb() {
         let file = write_reference(
             &column.expected,
             nullable,
-            props(column.encoding, WriterVersion::PARQUET_2_0),
+            &options(column.encoding, DataPageVersion::V2),
         );
 
         std::fs::write(&forced, file).unwrap();

@@ -21,11 +21,11 @@ use helpers::nested::{Shape, random_array};
 use helpers::{rng, supported_types, write_new, write_old};
 use invariants::reference::{bloom_filters as filters, compare_bloom_filters};
 use invariants::{bitset, chunk_plain_values, failures};
-use parquet::file::properties::{
-    BloomFilterPosition, BloomFilterProperties, WriterProperties, WriterVersion,
+use par1_arrow::writer::{
+    BloomFilterOptions, BloomFilterPosition, ColumnEncoder, ColumnOptions, DataPageVersion,
+    ParquetWriter, WriteOptions,
 };
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use parquet::schema::types::ColumnPath;
 use rand::RngExt;
 use rand::rngs::StdRng;
 
@@ -50,20 +50,17 @@ struct Bloom {
 }
 
 impl Bloom {
-    fn apply(self, props: WriterProperties) -> WriterProperties {
-        let mut b = props
-            .into_builder()
-            .set_bloom_filter_enabled(true)
-            .set_bloom_filter_fpp(self.fpp)
-            .set_bloom_filter_position(self.position)
-            .set_bloom_filter_for_dictionary_encoded_chunks(self.for_dictionary_chunks)
-            .set_write_row_group_number_distinct_values(self.distinct);
-
+    fn apply(self, options: WriteOptions) -> WriteOptions {
+        let mut bf = BloomFilterOptions::new().with_fpp(self.fpp);
         if let Some(ndv) = self.ndv {
-            b = b.set_bloom_filter_max_ndv(ndv);
+            bf = bf.with_ndv(ndv);
         }
 
-        b.build()
+        options
+            .with_bloom_filter(Some(bf))
+            .with_bloom_filter_position(self.position)
+            .with_bloom_filter_for_dictionary(self.for_dictionary_chunks)
+            .with_row_group_distinct_counts(self.distinct)
     }
 
     fn of(i: usize) -> Self {
@@ -81,7 +78,7 @@ impl Bloom {
 }
 
 /// [`compare_bloom_filters`], where other row groups are an error.
-fn compare_filters(old: &Bytes, new: &Bytes, props: &WriterProperties) -> Vec<String> {
+fn compare_filters(old: &Bytes, new: &Bytes, props: &WriteOptions) -> Vec<String> {
     let mut errs = compare_bloom_filters(old, new, props);
     errs.retain(|e| !e.starts_with("INFO rg"));
     errs
@@ -138,20 +135,17 @@ fn check_case(
     ctx: &str,
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Vec<String> {
     // `parquet` counts `Date64` milliseconds where the file holds days
-    let props = &match format!("{schema:?}").contains("Date64") {
-        true => props
-            .clone()
-            .into_builder()
-            .set_write_row_group_number_distinct_values(false)
-            .build(),
-        false => props.clone(),
+    let props = &if format!("{schema:?}").contains("Date64") {
+        props.clone().with_row_group_distinct_counts(false)
+    } else {
+        props.clone()
     };
 
     let new = write_new(schema, batches, Some(props.clone()));
-    let old = write_old(schema, batches, Some(props.clone()));
+    let old = write_old(schema, batches, Some(props));
     let mut errs: Vec<String> = failures(&new, Some(props));
     errs.extend(compare_filters(&old, &new, props));
     let counts = |f: &Bytes| -> Vec<Option<u64>> {
@@ -191,16 +185,14 @@ fn flat_filters_match_the_reference() {
                 let schema = schema_of(&data_type, nullable);
                 let batch = helpers::cases::batch(&schema, array_of(&data_type, &ids));
                 let probes = helpers::cases::batch(&schema, array_of(&data_type, &probe_ids(3000)));
-                for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+                for version in [DataPageVersion::V1, DataPageVersion::V2] {
                     let bloom = Bloom::of(case);
                     case += 1;
                     let props = bloom.apply(
                         props
                             .clone()
-                            .into_builder()
-                            .set_writer_version(version)
-                            .set_max_row_group_row_count(Some(7000))
-                            .build(),
+                            .with_data_page_version(version)
+                            .with_max_row_group_rows(Some(7000)),
                     );
                     let ctx = format!(
                         "{data_type} nullable {nullable} {scenario:?} {version:?} {bloom:?}"
@@ -279,7 +271,7 @@ fn dictionary_input_filters_match_the_reference() {
                         .flatten()
                         .zip(fb.iter().flatten())
                         .all(|(x, y)| x.as_ref().map(bitset) == y.as_ref().map(bitset));
-                if !same && props.bloom_filter_for_dictionary_encoded_chunks() {
+                if !same && props.bloom_filter_for_dictionary() {
                     errs.push(format!("{ctx}: filters differ from those of the values"));
                 }
             }
@@ -335,7 +327,7 @@ fn nested_filters_match_the_reference() {
     for leaf_type in &leaves {
         for nullable in [false, true] {
             for scenario in DICTIONARY_SCENARIOS {
-                for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+                for version in [DataPageVersion::V1, DataPageVersion::V2] {
                     let item = Arc::new(Field::new("item", leaf_type.clone(), nullable));
                     let data_type = match case % 3 {
                         0 => DataType::List(item),
@@ -360,8 +352,7 @@ fn nested_filters_match_the_reference() {
                     let (_, props) = scenario.input(nullable, &mut rng);
                     let bloom = Bloom::of(case);
                     case += 1;
-                    let props =
-                        bloom.apply(props.into_builder().set_writer_version(version).build());
+                    let props = bloom.apply(props.with_data_page_version(version));
                     let ctx = format!("{} {scenario:?} {version:?} {bloom:?}", schema.field(0));
                     let batches = split_lens(&batch, &[rng.random_range(1..3000), 2500]);
                     errs.extend(check_case(&ctx, &schema, &batches, &props));
@@ -378,9 +369,10 @@ fn nested_filters_match_the_reference() {
     );
 }
 
-/// Columns with and without filters, of other settings, through
-/// [`par1_compat::FileWriter`] with encoders reused across row groups,
-/// fresh encoders and through `parquet`'s `SerializedFileWriter`.
+/// Columns with different bloom filter settings through [`ParquetWriter`]
+/// with encoders reused across row groups, fresh encoders, and standalone
+/// [`ColumnEncoder::try_new_for_schema`] appended via
+/// [`ParquetWriter::write_row_group`].
 #[test]
 fn encoders_reused_across_row_groups_keep_filters_apart() {
     let mut rng = rng(24);
@@ -403,19 +395,24 @@ fn encoders_reused_across_row_groups_keep_filters_apart() {
     ]));
 
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ints, strings, fixed]).unwrap();
-    let props = WriterProperties::builder()
-        .set_column_bloom_filter_enabled(ColumnPath::from("i"), true)
-        .set_column_bloom_filter_properties(
-            ColumnPath::from("f"),
-            BloomFilterProperties::builder()
-                .with_fpp(0.01)
-                .with_max_ndv(4000)
-                .build(),
+    let props = WriteOptions::new()
+        .with_column(
+            "i",
+            ColumnOptions::new().with_bloom_filter(Some(BloomFilterOptions::new())),
         )
-        .set_column_bloom_filter_max_ndv(ColumnPath::from("s"), 10_000)
-        .set_dictionary_page_size_limit(2000)
-        .set_bloom_filter_position(BloomFilterPosition::End)
-        .build();
+        .with_column(
+            "f",
+            ColumnOptions::new().with_bloom_filter(Some(
+                BloomFilterOptions::new().with_fpp(0.01).with_ndv(4000),
+            )),
+        )
+        .with_column(
+            "s",
+            ColumnOptions::new()
+                .with_bloom_filter(Some(BloomFilterOptions::new().with_ndv(10_000))),
+        )
+        .with_dictionary_page_bytes(2000)
+        .with_bloom_filter_position(BloomFilterPosition::End);
 
     let row_groups: Vec<RecordBatch> = [0, 1000, 4000, 4001, 9000]
         .windows(2)
@@ -423,8 +420,9 @@ fn encoders_reused_across_row_groups_keep_filters_apart() {
         .collect();
 
     let mut out = Vec::new();
+    let pq_opts = par1_tests::reference::arrow_writer_options_to_parquet(&props, &schema).unwrap();
     let mut writer =
-        parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(props.clone()))
+        parquet::arrow::ArrowWriter::try_new_with_options(&mut out, Arc::clone(&schema), pq_opts)
             .unwrap();
 
     for batch in &row_groups {
@@ -447,40 +445,34 @@ fn encoders_reused_across_row_groups_keep_filters_apart() {
         assert_eq!(present, vec![vec![true, true, true]; 4], "{reuse:?}");
     }
 
-    // Through `SerializedFileWriter`, appending the chunks of this writer
+    // Through standalone `ColumnEncoder::try_new_for_schema` and `ParquetWriter::write_row_group`
     let mut out = Vec::new();
-    let parquet = parquet::arrow::ArrowSchemaConverter::new()
-        .convert(&schema)
-        .unwrap();
-
-    let mut file = parquet::file::writer::SerializedFileWriter::new(
-        &mut out,
-        parquet.root_schema_ptr(),
-        Arc::new(props.clone()),
+    let parquet = par1_arrow::schema::arrow_to_parquet_schema(
+        &schema,
+        props.coerce_types(),
+        props.schema_root(),
     )
     .unwrap();
-
-    let mut encoders =
-        par1_compat::ColumnEncoder::try_new_for_schema(&schema, &parquet, &props).unwrap();
+    let mut encoders = ColumnEncoder::try_new_for_schema(&schema, &parquet, &props).unwrap();
+    let mut file =
+        ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), props.clone()).unwrap();
 
     for batch in &row_groups {
-        let chunks = helpers::compare::encode(&mut encoders, batch);
-        let mut row_group = file.next_row_group().unwrap();
-        for mut chunk in chunks {
-            chunk.append_to_row_group(&mut row_group).unwrap();
+        let mut chunks = helpers::compare::encode(&mut encoders, batch);
+        file.write_row_group(&mut chunks).unwrap();
+        for (encoder, chunk) in encoders.iter_mut().zip(chunks) {
+            encoder.recycle(chunk);
         }
-
-        row_group.close().unwrap();
     }
 
-    file.close().unwrap();
+    file.finish().unwrap();
     let new = Bytes::from(out);
     errs.extend(failures(&new, Some(&props)));
     let (fo, fnew) = (filters(&old), filters(&new));
 
     for (a, b) in fo.iter().flatten().zip(fnew.iter().flatten()) {
         if a.as_ref().map(bitset) != b.as_ref().map(bitset) {
-            errs.push("SerializedFileWriter: bitsets differ".to_string());
+            errs.push("write_row_group: bitsets differ".to_string());
         }
     }
 
@@ -502,14 +494,13 @@ fn null_and_empty_chunks() {
             let schema = schema_of(&data_type, true);
             let nulls = helpers::cases::batch(&schema, new_null_array(&data_type, 100));
             let empty = helpers::cases::batch(&schema, new_empty_array(&data_type));
-            let props = WriterProperties::builder()
-                .set_bloom_filter_enabled(true)
-                .set_bloom_filter_for_dictionary_encoded_chunks(for_dictionary_chunks)
-                .build();
+            let props = WriteOptions::new()
+                .with_bloom_filter(Some(BloomFilterOptions::new()))
+                .with_bloom_filter_for_dictionary(for_dictionary_chunks);
 
             for batches in [vec![nulls.clone()], vec![empty.clone()], vec![]] {
                 let new = write_new(&schema, &batches, Some(props.clone()));
-                let old = write_old(&schema, &batches, Some(props.clone()));
+                let old = write_old(&schema, &batches, Some(&props));
                 let errs = failures(&new, Some(&props));
                 assert!(
                     errs.is_empty(),
@@ -579,12 +570,10 @@ fn distinct_count_of_out_of_precision_decimals() {
         )]));
 
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&array)]).unwrap();
-        let props = WriterProperties::builder()
-            .set_write_row_group_number_distinct_values(true)
-            .build();
+        let props = WriteOptions::new().with_row_group_distinct_counts(true);
 
         let new = helpers::write_new(&schema, std::slice::from_ref(&batch), Some(props.clone()));
-        let old = helpers::write_old(&schema, &[batch], Some(props));
+        let old = helpers::write_old(&schema, &[batch], Some(&props));
         let (read, metadata) = helpers::read(&new);
         assert_eq!(
             read,

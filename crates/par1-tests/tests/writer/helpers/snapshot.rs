@@ -4,16 +4,15 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
 
-use parquet::basic::Encoding;
-use parquet::file::properties::WriterProperties;
+use par1_arrow::writer::{Encoding, WriteOptions};
 
-/// `props`, or with `PAR1_SNAPSHOT_PLAIN` set, `props` with PLAIN as the
+/// `options`, or with `PAR1_SNAPSHOT_PLAIN` set, `options` with PLAIN as the
 /// encoding of every column without one of its own: the files of the
 /// writer before it had other value encodings.
-pub fn plain_if_asked(props: WriterProperties) -> WriterProperties {
+pub fn plain_if_asked(options: WriteOptions) -> WriteOptions {
     match std::env::var_os("PAR1_SNAPSHOT_PLAIN") {
-        Some(_) => props.into_builder().set_encoding(Encoding::PLAIN).build(),
-        None => props,
+        Some(_) => options.with_encoding(Encoding::PLAIN),
+        None => options,
     }
 }
 

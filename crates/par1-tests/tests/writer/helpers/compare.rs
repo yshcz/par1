@@ -6,10 +6,9 @@ use std::sync::Arc;
 use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
-use par1_compat::{ColumnEncoder, EncodedChunk, FileWriter, LeafColumn};
+use par1_arrow::writer::{ColumnEncoder, EncodedChunk, LeafColumn, ParquetWriter, WriteOptions};
 use parquet::basic::{Encoding, PageType};
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::WriterProperties;
 
 use super::{
     EncodingShape, check_roundtrip, encoding_shape, read, read_full_metadata, summarize, write_old,
@@ -18,13 +17,9 @@ use super::{
 /// Writes with both writers, checks the new file (see [`check_roundtrip`])
 /// and that both agree on the data, the chunk statistics and the schema, and
 /// returns (old, new).
-pub fn both(
-    schema: &SchemaRef,
-    batches: &[RecordBatch],
-    props: WriterProperties,
-) -> (Bytes, Bytes) {
-    let new = check_roundtrip(schema, batches, Some(props.clone()));
-    let old = write_old(schema, batches, Some(props));
+pub fn both(schema: &SchemaRef, batches: &[RecordBatch], options: WriteOptions) -> (Bytes, Bytes) {
+    let old = write_old(schema, batches, Some(&options));
+    let new = check_roundtrip(schema, batches, Some(options));
     let (old_data, old_meta) = read(&old);
     let (new_data, new_meta) = read(&new);
     assert_eq!(old_data, new_data);
@@ -132,16 +127,17 @@ pub enum Reuse {
     Fresh,
 }
 
-/// Writes each of `row_groups` as a row group through [`FileWriter`].
+/// Writes each of `row_groups` as a row group through [`ParquetWriter`]'s
+/// column-parallel chunk API.
 pub fn write_row_groups(
     schema: &SchemaRef,
     row_groups: &[RecordBatch],
-    props: &WriterProperties,
+    options: &WriteOptions,
     reuse: Reuse,
 ) -> Bytes {
     let mut out = Vec::new();
     let mut writer =
-        FileWriter::try_new(&mut out, Arc::clone(schema), Some(props.clone())).unwrap();
+        ParquetWriter::try_new_with(&mut out, Arc::clone(schema), options.clone()).unwrap();
     let mut encoders = writer.column_encoders().unwrap();
     for batch in row_groups {
         if reuse == Reuse::Fresh {
@@ -149,18 +145,18 @@ pub fn write_row_groups(
         }
 
         let chunks = encode(&mut encoders, batch);
-        writer.start_row_group().unwrap();
+        let mut rg = writer.begin_row_group().unwrap();
 
         for (encoder, mut chunk) in encoders.iter_mut().zip(chunks) {
-            writer.append_chunk(&mut chunk).unwrap();
+            rg.append(&mut chunk).unwrap();
             if reuse == Reuse::Recycle {
                 encoder.recycle(chunk);
             }
         }
 
-        writer.close_row_group().unwrap();
+        rg.finish().unwrap();
     }
 
-    writer.close().unwrap();
+    writer.finish().unwrap();
     Bytes::from(out)
 }

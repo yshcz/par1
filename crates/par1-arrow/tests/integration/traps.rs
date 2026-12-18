@@ -26,9 +26,6 @@ use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 
-// ---------------------------------------------------------------------------
-// Files and readers
-
 /// `batch` written by arrow-rs with `props`, in one row group per
 /// `rows_per_group` rows.
 fn arrow_rs_file(batch: &RecordBatch, props: WriterProperties) -> Bytes {
@@ -123,9 +120,6 @@ fn page_at(file: &[u8], at: usize) -> (usize, usize, i32) {
     let (header, len) = decode_page_header(&file[at..], &PageHeaderOptions::new()).unwrap();
     (len, header.compressed_size, header.kind.code())
 }
-
-// ---------------------------------------------------------------------------
-// Where column chunks are
 
 /// `ColumnChunk.file_offset` and `RowGroup.file_offset` mean different
 /// things to different writers (parquet-mr 1.12.0 wrote a wrong row group
@@ -235,9 +229,6 @@ fn old_parquet_mr_chunk_sizes_leave_out_the_dictionary_header() {
         assert!(ours(&short(created_by)).is_err(), "{created_by}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// Pages
 
 /// The page header of a page of type `page_type` (written as an `i32` of
 /// one byte) of a body of `len` bytes of garbage, carrying the struct of a
@@ -475,9 +466,6 @@ fn v2_pages_of_old_parquet_cpp_are_compressed_whatever_they_say() {
         assert!(ours(&by(modern)).is_err(), "{modern}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// Annotations
 
 /// "readers should ignore both the logical type annotation and column
 /// order" of "an unrecognized logical/physical type combination" and read

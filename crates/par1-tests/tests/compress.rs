@@ -2,7 +2,7 @@
 //! codec crates, files read back by `parquet`, and byte identity with the
 //! pages `parquet::arrow::ArrowWriter` writes.
 //!
-//! The pages and files are built with the native types; `par1_compat`
+//! The pages and files are built with the native types; `par1_tests::reference`
 //! converts the schema and the codec where `parquet` needs them.
 
 mod common {
@@ -32,10 +32,6 @@ use arrow::array::{Array, ArrayRef, FixedSizeBinaryArray, Int64Array, RecordBatc
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use common::{brotli, gzip, zstd};
-use par1_compat::{
-    compression_to_parquet, key_value_from_parquet, schema_descriptor_from_parquet,
-    sorting_column_from_parquet,
-};
 use par1_compress::Compressor;
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::page_header::{
@@ -44,6 +40,10 @@ use par1_format::page_header::{
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor as NativeSchemaDescriptor};
 use par1_format::types::{Compression, Encoding, EncodingMask};
+use par1_tests::reference::{
+    compression_to_parquet, key_value_from_parquet, schema_descriptor_from_parquet,
+    sorting_column_from_parquet,
+};
 use par1_writer::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;

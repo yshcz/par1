@@ -10,11 +10,12 @@ use arrow::array::*;
 use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::*;
 use bytes::Bytes;
+use par1_arrow::writer::{DataPageVersion, ParquetWriter, StatisticsLevel, WriteOptions};
+use par1_tests::reference::write_reference_file;
 use parquet::arrow::arrow_reader::{
     ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };
 use parquet::file::metadata::PageIndexPolicy;
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 
 const GAP: usize = (4 << 30) + 12345;
 
@@ -82,16 +83,15 @@ fn gapped(utf8: bool, head: &[&[u8]], tail: &[&[u8]], split: bool) -> (ArrayRef,
     }
 }
 
-fn write(schema: &SchemaRef, col: ArrayRef, props: WriterProperties, ctx: &str) -> Bytes {
+fn write(schema: &SchemaRef, col: ArrayRef, props: WriteOptions, ctx: &str) -> Bytes {
     let batch = RecordBatch::try_new(Arc::clone(schema), vec![col]).unwrap();
     let mut out = Vec::new();
-    let mut w =
-        par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(schema), Some(props)).unwrap();
+    let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(schema), props).unwrap();
     w.write(&batch).unwrap_or_else(|e| panic!("{ctx}: {e}"));
 
     // Sliced so that the values start past 4 GiB
     w.write(&batch.slice(batch.num_rows() - 3, 3)).unwrap();
-    w.close().unwrap();
+    w.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -129,16 +129,15 @@ fn run(cases: &[(bool, bool)]) {
 
         for dict in [true, false] {
             for v2 in [false, true] {
-                let props = WriterProperties::builder()
-                    .set_dictionary_enabled(dict)
-                    .set_statistics_enabled(EnabledStatistics::Page)
-                    .set_write_page_header_statistics(true)
-                    .set_writer_version(if v2 {
-                        WriterVersion::PARQUET_2_0
+                let props = WriteOptions::new()
+                    .with_dictionary(dict)
+                    .with_statistics(StatisticsLevel::Page)
+                    .with_page_header_statistics(true)
+                    .with_data_page_version(if v2 {
+                        DataPageVersion::V2
                     } else {
-                        WriterVersion::PARQUET_1_0
-                    })
-                    .build();
+                        DataPageVersion::V1
+                    });
 
                 let file = write(
                     &schema,
@@ -151,19 +150,8 @@ fn run(cases: &[(bool, bool)]) {
                     let batch =
                         RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&compact)])
                             .unwrap();
-
-                    let mut out = Vec::new();
-                    let mut w = parquet::arrow::ArrowWriter::try_new(
-                        &mut out,
-                        Arc::clone(&schema),
-                        Some(props),
-                    )
-                    .unwrap();
-
-                    w.write(&batch).unwrap();
-                    w.write(&batch.slice(batch.num_rows() - 3, 3)).unwrap();
-                    w.close().unwrap();
-                    Bytes::from(out)
+                    let sliced = batch.slice(batch.num_rows() - 3, 3);
+                    write_reference_file(&schema, &[batch, sliced], Some(&props)).unwrap()
                 };
 
                 let read = |f: &Bytes| {
@@ -233,17 +221,15 @@ fn file_past_4_gib() {
         Field::new("v", DataType::LargeBinary, true),
     ]));
 
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_max_row_group_row_count(Some(64 * 6))
-        .set_data_page_size_limit(3 << 20)
-        .build();
+    let props = WriteOptions::new()
+        .with_dictionary(false)
+        .with_max_row_group_rows(Some(64 * 6))
+        .with_data_page_bytes(3 << 20);
 
     let batches = 70;
     {
         let file = std::fs::File::create(&path).unwrap();
-        let mut w =
-            par1_compat::ArrowWriter::try_new(file, Arc::clone(&schema), Some(props)).unwrap();
+        let mut w = ParquetWriter::try_new_with(file, Arc::clone(&schema), props).unwrap();
 
         for b in 0..batches {
             let i = Int64Array::from_iter_values(ints.values().iter().map(|v| v + 64 * b));
@@ -256,7 +242,7 @@ fn file_past_4_gib() {
             w.write(&batch).unwrap();
         }
 
-        w.close().unwrap();
+        w.finish().unwrap();
     }
 
     let file = std::fs::File::open(&path).unwrap();

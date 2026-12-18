@@ -1,5 +1,5 @@
-//! Chunk storage and the public `FileWriter`: buffer reuse, page sizes, and
-//! how bytes reach the sink.
+//! Chunk storage and `ParquetWriter`'s chunk assembly API: buffer reuse,
+//! page sizes, and how bytes reach the sink.
 
 use crate::helpers;
 use crate::helpers::invariants;
@@ -11,10 +11,15 @@ use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
 use helpers::*;
-use par1_compat::{ArrowWriter, ColumnEncoder, EncodedChunk, FileWriter, LeafColumn};
+use par1_arrow::schema::{arrow_to_parquet_schema, embed_arrow_schema};
+use par1_arrow::writer::file::{FileFramer, FramerOptions};
+use par1_arrow::writer::{
+    ColumnEncoder, ColumnOptions, EncodedChunk, LeafColumn, ParquetWriter, StatisticsLevel,
+    WriteOptions,
+};
 use parquet::basic::PageType;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
-use parquet::file::properties::{EnabledStatistics, ReaderProperties, WriterProperties};
+use parquet::file::properties::ReaderProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::serialized_reader::ReadOptionsBuilder;
 use parquet::file::statistics::Statistics;
@@ -69,13 +74,11 @@ fn long_lived_encoders_match_fresh_ones() {
         .map(|rows| mixed_batch(&schema, rows, &mut rng))
         .collect();
 
-    let small_pages = WriterProperties::builder()
-        .set_data_page_row_count_limit(300)
-        .build();
+    let small_pages = WriteOptions::new().with_data_page_rows(300);
 
-    for props in [WriterProperties::default(), small_pages] {
-        let recycled = write_row_groups(&schema, &row_groups, &props, Reuse::Recycle);
-        let dropped = write_row_groups(&schema, &row_groups, &props, Reuse::Drop);
+    for options in [WriteOptions::default(), small_pages] {
+        let recycled = write_row_groups(&schema, &row_groups, &options, Reuse::Recycle);
+        let dropped = write_row_groups(&schema, &row_groups, &options, Reuse::Drop);
         assert!(recycled == dropped, "recycled buffers change the file");
 
         // A reused encoder remembers that the random columns abandoned their
@@ -86,8 +89,8 @@ fn long_lived_encoders_match_fresh_ones() {
             .map(|b| b.project(&[1]).unwrap())
             .collect();
 
-        let reused = write_row_groups(&others, &others_rgs, &props, Reuse::Recycle);
-        let fresh = write_row_groups(&others, &others_rgs, &props, Reuse::Fresh);
+        let reused = write_row_groups(&others, &others_rgs, &options, Reuse::Recycle);
+        let fresh = write_row_groups(&others, &others_rgs, &options, Reuse::Fresh);
         assert!(reused == fresh, "a reused encoder differs from fresh ones");
 
         let (actual, metadata) = read(&recycled);
@@ -100,11 +103,10 @@ fn long_lived_encoders_match_fresh_ones() {
 #[test]
 fn pages_larger_than_a_segment() {
     // 8 MiB pages; segments grow to 4 MiB.
-    let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
-        .set_data_page_size_limit(8 << 20)
-        .set_data_page_row_count_limit(usize::MAX)
-        .build();
+    let options = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_bytes(8 << 20)
+        .with_data_page_rows(usize::MAX);
 
     let rows: i64 = 1_100_000;
     let schema = Arc::new(Schema::new(vec![
@@ -118,7 +120,7 @@ fn pages_larger_than_a_segment() {
         .collect();
 
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(i), Arc::new(s)]).unwrap();
-    let file = check_roundtrip(&schema, &[batch], Some(props));
+    let file = check_roundtrip(&schema, &[batch], Some(options));
     let (_, metadata) = read(&file);
     let page_index = metadata.page_index_for_row_group(0);
 
@@ -151,15 +153,14 @@ fn statistics_longer_than_the_header_gap() {
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![array]).unwrap();
 
     for (dictionary, page_rows) in [(false, 20_000), (false, 7), (true, 20_000), (true, 7)] {
-        let props = WriterProperties::builder()
-            .set_dictionary_enabled(dictionary)
-            .set_write_page_header_statistics(true)
-            .set_statistics_truncate_length(None)
-            .set_column_index_truncate_length(None)
-            .set_data_page_row_count_limit(page_rows)
-            .build();
+        let options = WriteOptions::new()
+            .with_dictionary(dictionary)
+            .with_page_header_statistics(true)
+            .with_statistics_truncate_length(None)
+            .with_column_index_truncate_length(None)
+            .with_data_page_rows(page_rows);
 
-        let file = check_roundtrip(&schema, std::slice::from_ref(&batch), Some(props));
+        let file = check_roundtrip(&schema, std::slice::from_ref(&batch), Some(options));
         let (_, metadata) = read(&file);
         let page_index = metadata.page_index_for_row_group(0);
         let Some(ColumnIndexMetaData::BYTE_ARRAY(column_index)) = page_index.column_index(0) else {
@@ -254,24 +255,21 @@ fn sink_sees_few_writes_and_every_byte_once() {
 
     // Thousands of dictionary pages of a few dozen bytes, 8 MiB of PLAIN
     // pages, and many row groups of small chunks.
-    let props = WriterProperties::builder()
-        .set_column_data_page_row_count_limit("tiny_pages".into(), 256)
-        .set_max_row_group_row_count(Some(rows / 2))
-        .build();
+    let options = WriteOptions::new()
+        .with_column("tiny_pages", ColumnOptions::new().with_data_page_rows(256))
+        .with_max_row_group_rows(Some(rows / 2));
 
     let mut sink = Recorder::default();
-    let mut writer = ArrowWriter::try_new(&mut sink, Arc::clone(&schema), Some(props)).unwrap();
+    let mut writer = ParquetWriter::try_new_with(&mut sink, Arc::clone(&schema), options).unwrap();
     writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    let small_props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(100))
-        .build();
+    writer.finish().unwrap();
+    let small_options = WriteOptions::new().with_max_row_group_rows(Some(100));
 
     let mut small_sink = Recorder::default();
     let mut writer =
-        ArrowWriter::try_new(&mut small_sink, Arc::clone(&schema), Some(small_props)).unwrap();
+        ParquetWriter::try_new_with(&mut small_sink, Arc::clone(&schema), small_options).unwrap();
     writer.write(&batch.slice(0, 10_000)).unwrap();
-    writer.close().unwrap();
+    writer.finish().unwrap();
 
     for (sink, row_groups) in [(sink, 2), (small_sink, 100)] {
         let file = Bytes::from(sink.data);
@@ -323,7 +321,7 @@ fn parallel_encoders_through_file_writer() {
         .collect();
 
     let mut out = Vec::new();
-    let mut writer = FileWriter::try_new(&mut out, Arc::clone(&schema), None).unwrap();
+    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema)).unwrap();
 
     // Two row groups in flight, each with its own encoders, every column
     // on its own thread.
@@ -362,22 +360,19 @@ fn parallel_encoders_through_file_writer() {
         });
 
         for (encoders, chunks) in slots.iter_mut().zip(encoded) {
-            writer.start_row_group().unwrap();
+            let mut rg = writer.begin_row_group().unwrap();
 
             for (encoder, mut chunk) in encoders.iter_mut().zip(chunks) {
-                writer.append_chunk(&mut chunk).unwrap();
+                rg.append(&mut chunk).unwrap();
                 encoder.recycle(chunk);
             }
 
-            writer.close_row_group().unwrap();
+            rg.finish().unwrap();
         }
     }
 
-    writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new(
-        "k".to_string(),
-        "v".to_string(),
-    ));
-    let metadata = writer.close().unwrap();
+    writer.append_metadata("k", Some("v".to_string()));
+    let metadata = writer.finish().unwrap();
     assert_eq!(metadata.num_row_groups(), row_groups.len());
 
     let file = Bytes::from(out);
@@ -395,7 +390,7 @@ fn file_writer_rejects_misuse() {
     let schema = mixed_schema();
     let batch = mixed_batch(&schema, 100, &mut rng(33));
     let mut out = Vec::new();
-    let mut writer = FileWriter::try_new(&mut out, Arc::clone(&schema), None).unwrap();
+    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema)).unwrap();
     let mut encoders = writer.column_encoders().unwrap();
 
     // A leaf of another type, and nulls in a required column, leave the
@@ -408,82 +403,111 @@ fn file_writer_rejects_misuse() {
     assert!(encoders[3].write(&leaf[0]).is_err());
     let mut chunks = encode(&mut encoders, &batch);
 
-    assert!(
-        writer.append_chunk(&mut chunks[0]).is_err(),
-        "no open row group"
-    );
-    assert!(writer.close_row_group().is_err(), "no open row group");
-    writer.start_row_group().unwrap();
-    assert!(writer.start_row_group().is_err());
-    assert!(writer.append_chunk(&mut chunks[1]).is_err(), "wrong column");
-    writer.append_chunk(&mut chunks[0]).unwrap();
-    assert!(
-        writer.append_chunk(&mut chunks[0]).is_err(),
-        "appended twice"
-    );
-    assert!(writer.close_row_group().is_err(), "missing columns");
-
     let shorter = mixed_batch(&schema, 99, &mut rng(34));
     let mut other = encode(&mut writer.column_encoders().unwrap(), &shorter);
-    assert!(writer.append_chunk(&mut other[1]).is_err(), "row count");
+
+    assert!(
+        writer.write_row_group(&mut chunks[..1]).is_err(),
+        "missing columns"
+    );
+    assert!(
+        writer.begin_row_group().unwrap().finish().is_err(),
+        "empty row group missing columns"
+    );
+
+    let mut rg = writer.begin_row_group().unwrap();
+    assert!(rg.append(&mut chunks[1]).is_err(), "wrong column");
+    rg.append(&mut chunks[0]).unwrap();
+    assert!(rg.append(&mut chunks[0]).is_err(), "appended twice");
+    assert!(rg.append(&mut other[1]).is_err(), "row count");
 
     // Failed appends leave the chunks appendable.
     for chunk in &mut chunks[1..] {
         assert!(chunk.close_result().is_some());
-        writer.append_chunk(chunk).unwrap();
+        rg.append(chunk).unwrap();
     }
 
-    writer.close_row_group().unwrap();
-    writer.close().unwrap();
+    rg.finish().unwrap();
+    writer.finish().unwrap();
     let file = Bytes::from(out);
     let errs = invariants::failures(&file, None);
     assert!(errs.is_empty(), "{errs:#?}");
     let (actual, _) = read(&file);
     assert_eq!(actual, batch);
+
+    // Finishing an incomplete row group after writing chunks poisons the writer.
+    let mut partial = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
+    let mut rg = partial.begin_row_group().unwrap();
+    rg.append(&mut other[0]).unwrap();
+    assert!(rg.finish().is_err(), "missing columns");
+    assert!(
+        partial.finish().is_err(),
+        "incomplete row group poisons writer"
+    );
 }
 
 #[test]
-fn interop_path_matches_file_writer() {
+fn chunk_assembly_paths_match() {
     let schema = mixed_schema();
     let mut rng = rng(35);
     let row_groups: Vec<_> = [20_000, 3]
         .map(|n| mixed_batch(&schema, n, &mut rng))
         .to_vec();
 
-    let props = WriterProperties::builder()
-        .set_statistics_enabled(EnabledStatistics::Page)
-        .build();
+    let options = WriteOptions::new().with_statistics(StatisticsLevel::Page);
+    let ours = write_row_groups(&schema, &row_groups, &options, Reuse::Recycle);
 
-    let ours = write_row_groups(&schema, &row_groups, &props, Reuse::Recycle);
+    let parquet = arrow_to_parquet_schema(&schema, false, None).unwrap();
 
-    let mut file_props = props.clone();
-    parquet::arrow::add_encoded_arrow_schema_to_metadata(&schema, &mut file_props);
-    let parquet = parquet::arrow::ArrowSchemaConverter::new()
-        .convert(&schema)
-        .unwrap();
-
-    let mut encoders = ColumnEncoder::try_new_for_schema(&schema, &parquet, &props).unwrap();
-    let mut out = Vec::new();
-    let mut writer = parquet::file::writer::SerializedFileWriter::new(
-        &mut out,
-        parquet.root_schema_ptr(),
-        Arc::new(file_props),
-    )
-    .unwrap();
-
+    // Standalone encoders through ParquetWriter::write_row_group.
+    let mut encoders = ColumnEncoder::try_new_for_schema(&schema, &parquet, &options).unwrap();
+    let mut via_write_rg = Vec::new();
+    let mut writer =
+        ParquetWriter::try_new_with(&mut via_write_rg, Arc::clone(&schema), options.clone())
+            .unwrap();
     for batch in &row_groups {
-        let chunks = encode(&mut encoders, batch);
-        let mut row_group = writer.next_row_group().unwrap();
-        for (encoder, mut chunk) in encoders.iter_mut().zip(chunks) {
-            chunk.append_to_row_group(&mut row_group).unwrap();
+        let mut chunks = encode(&mut encoders, batch);
+        writer.write_row_group(&mut chunks).unwrap();
+        for (encoder, chunk) in encoders.iter_mut().zip(chunks) {
+            assert!(chunk.close_result().is_none());
             encoder.recycle(chunk);
         }
-
-        row_group.close().unwrap();
     }
+    writer.finish().unwrap();
+    assert!(
+        ours == via_write_rg,
+        "write_row_group and begin_row_group differ"
+    );
 
-    writer.close().unwrap();
-    assert!(ours == out, "files differ");
+    // Low-level EncodedChunk::slices + take_close through FileFramer.
+    let mut key_value_metadata = None;
+    embed_arrow_schema(&schema, &mut key_value_metadata);
+    let framer_options = FramerOptions {
+        writer_version: 1,
+        created_by: options.created_by().to_string(),
+        key_value_metadata,
+        sorting_columns: None,
+        bloom_filter_position: options.bloom_filter_position(),
+        offset_index_disabled: !options.offset_index(),
+        write_path_in_schema: options.write_path_in_schema(),
+    };
+    let mut encoders = ColumnEncoder::try_new_for_schema(&schema, &parquet, &options).unwrap();
+    let mut framed = Vec::new();
+    let mut framer = FileFramer::try_new(&mut framed, Arc::new(parquet), framer_options).unwrap();
+    for batch in &row_groups {
+        let chunks = encode(&mut encoders, batch);
+        framer.start_row_group().unwrap();
+        for (encoder, mut chunk) in encoders.iter_mut().zip(chunks) {
+            let close = chunk.take_close().unwrap();
+            let slices: Vec<&[u8]> = chunk.slices().collect();
+            framer.append_chunk(&slices, close).unwrap();
+            drop(slices);
+            encoder.recycle(chunk);
+        }
+        framer.close_row_group().unwrap();
+    }
+    framer.close().unwrap();
+    assert!(ours == framed, "FileFramer and ParquetWriter files differ");
 }
 
 fn varied_schema() -> SchemaRef {
@@ -536,11 +560,10 @@ const VARIED: &[(usize, bool)] = &[
     (40_000, false),
 ];
 
-fn varied_props() -> WriterProperties {
-    WriterProperties::builder()
-        .set_dictionary_page_size_limit(64 << 10)
-        .set_data_page_row_count_limit(4000)
-        .build()
+fn varied_options() -> WriteOptions {
+    WriteOptions::new()
+        .with_dictionary_page_bytes(64 << 10)
+        .with_data_page_rows(4000)
 }
 
 /// The row groups of [`VARIED`] through recycled encoders, or fresh ones
@@ -548,7 +571,8 @@ fn varied_props() -> WriterProperties {
 fn write_varied(recycle: bool) -> Bytes {
     let schema = varied_schema();
     let mut out = Vec::new();
-    let mut w = FileWriter::try_new(&mut out, Arc::clone(&schema), Some(varied_props())).unwrap();
+    let mut w =
+        ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), varied_options()).unwrap();
     let mut encoders = w.column_encoders().unwrap();
     let mut start = 0;
     for &(n, distinct) in VARIED {
@@ -558,11 +582,7 @@ fn write_varied(recycle: bool) -> Bytes {
         let batch = varied_columns(start, n, distinct);
         start += n;
         let mut chunks = encode(&mut encoders, &batch);
-        w.start_row_group().unwrap();
-        for c in &mut chunks {
-            w.append_chunk(c).unwrap();
-        }
-        w.close_row_group().unwrap();
+        w.write_row_group(&mut chunks).unwrap();
         if recycle {
             // Into the encoders of other columns, to mix buffer sizes
             let k = encoders.len();
@@ -572,7 +592,7 @@ fn write_varied(recycle: bool) -> Bytes {
         }
     }
 
-    w.close().unwrap();
+    w.finish().unwrap();
     Bytes::from(out)
 }
 
@@ -658,33 +678,29 @@ fn many_row_groups_and_columns() {
         .collect();
 
     let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(7))
-        .build();
+    let options = WriteOptions::new().with_max_row_group_rows(Some(7));
 
-    let new = helpers::write_new(&schema, std::slice::from_ref(&batch), Some(props.clone()));
+    let new = helpers::write_new(&schema, std::slice::from_ref(&batch), Some(options.clone()));
     let errs = invariants::failures(&new, None);
     assert!(errs.is_empty(), "{:#?}", &errs[..errs.len().min(10)]);
     let (data, meta) = helpers::read(&new);
     assert_eq!(meta.num_row_groups(), n.div_ceil(7));
     assert_eq!(data.columns(), batch.columns());
-    let old = helpers::write_old(&schema, &[batch], Some(props));
+    let old = helpers::write_old(&schema, &[batch], Some(&options));
     let (_, ometa) = helpers::read(&old);
     assert_eq!(helpers::summarize(&meta), helpers::summarize(&ometa));
 }
 
-/// The native `ParquetWriter` appends a chunk only where its schema has the
+/// `ParquetWriter` appends a chunk only where its schema has the
 /// chunk's column: not a chunk of the same position of another schema, nor a
 /// chunk of another column of its own.
 #[test]
 fn native_file_writer_rejects_chunks_of_other_columns() {
-    use par1_arrow::writer::{ColumnEncoder as Encoder, ParquetWriter as Writer};
-
     let mismatch = |r: par1_arrow::writer::Result<()>| match r {
         Err(e) => assert!(e.to_string().contains("column descriptor mismatch"), "{e}"),
         Ok(()) => panic!("appended a chunk of another column"),
     };
-    let encode = |encoder: &mut Encoder, field: &Field, array: ArrayRef| {
+    let encode = |encoder: &mut ColumnEncoder, field: &Field, array: ArrayRef| {
         for leaf in LeafColumn::compute(field, &array).unwrap() {
             encoder.write(&leaf).unwrap();
         }
@@ -694,12 +710,12 @@ fn native_file_writer_rejects_chunks_of_other_columns() {
     // A chunk of another file's INT64 column into this file's INT32 column.
     let a64 = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
     let a32 = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-    let other = Writer::try_new(Vec::new(), Arc::clone(&a64)).unwrap();
+    let other = ParquetWriter::try_new(Vec::new(), Arc::clone(&a64)).unwrap();
     let mut encoders = other.column_encoders().unwrap();
     let ints: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
     let mut chunk = encode(&mut encoders[0], a64.field(0), ints);
     let mut out = Vec::new();
-    let mut writer = Writer::try_new(&mut out, Arc::clone(&a32)).unwrap();
+    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&a32)).unwrap();
     {
         let mut rg = writer.begin_row_group().unwrap();
         mismatch(rg.append(&mut chunk));
@@ -707,7 +723,7 @@ fn native_file_writer_rejects_chunks_of_other_columns() {
     assert!(chunk.close_result().is_some());
 
     // A file of the same schema, made apart, takes it.
-    let mut same = Writer::try_new(Vec::new(), Arc::clone(&a64)).unwrap();
+    let mut same = ParquetWriter::try_new(Vec::new(), Arc::clone(&a64)).unwrap();
     let mut rg = same.begin_row_group().unwrap();
     rg.append(&mut chunk).unwrap();
     rg.finish().unwrap();
@@ -719,16 +735,16 @@ fn native_file_writer_rejects_chunks_of_other_columns() {
         Field::new("y", DataType::Int64, false),
     ]));
     let mut out = Vec::new();
-    let mut writer = Writer::try_new(&mut out, Arc::clone(&schema)).unwrap();
+    let mut writer = ParquetWriter::try_new(&mut out, Arc::clone(&schema)).unwrap();
     let encoders = writer.column_encoders().unwrap();
-    let options = par1_arrow::writer::WriteOptions::default();
+    let options = WriteOptions::default();
     let chunk_of = |i: usize| {
         let array: ArrayRef = match i {
             0 => Arc::new(Int32Array::from(vec![1, 2, 3])),
             _ => Arc::new(Int64Array::from(vec![10, 20, 30])),
         };
         let descr = Arc::clone(encoders[i].column_descr());
-        let mut encoder = Encoder::try_new(schema.field(i), descr, &options).unwrap();
+        let mut encoder = ColumnEncoder::try_new(schema.field(i), descr, &options).unwrap();
         encode(&mut encoder, schema.field(i), array)
     };
     let mut rg = writer.begin_row_group().unwrap();

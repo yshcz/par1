@@ -798,9 +798,6 @@ fn budgets_cut_reads_of_a_field_at_rows() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The budget on whole files
-
 /// `batch` written by the arrow-rs writer with its defaults.
 fn arrow_rs_file(batch: &RecordBatch) -> Bytes {
     let mut out = Vec::new();

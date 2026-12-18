@@ -111,7 +111,6 @@ pub struct FramerOptions {
 /// | [`Self::start_row_group`] | opens one | error | error | error |
 /// | [`Self::check_chunk`], [`Self::append_chunk`] | error | appends | error | error |
 /// | [`Self::close_row_group`] | error | closes it | error | error |
-/// | [`Self::write_all`] | writes | error | error | error |
 /// | [`Self::flush`] | flushes | flushes | flushes the sink | error |
 /// | [`Self::finish`], [`Self::close`] | finishes | error | error | error |
 /// | [`Self::into_inner`] | error | error | the sink | error |
@@ -239,15 +238,6 @@ impl FramerCore {
         if self.state == State::Open {
             self.kv_metadata.push(kv);
         }
-    }
-
-    /// Verifies that raw skipped bytes can be written at the current offset.
-    pub fn check_write_raw(&self) -> Result<()> {
-        self.state.check_open()?;
-        if self.open.is_some() {
-            return Err(general("cannot write bytes into an open row group"));
-        }
-        Ok(())
     }
 
     /// Advances the file byte offset after writing raw bytes.
@@ -714,22 +704,6 @@ impl<W: Write> FileFramer<W> {
     /// The sink, which may not have received the gathered bytes yet.
     pub fn inner(&self) -> &W {
         &self.sink.inner
-    }
-
-    /// The sink. Writing to it directly corrupts the file; see
-    /// [`Self::write_all`].
-    pub fn inner_mut(&mut self) -> &mut W {
-        &mut self.sink.inner
-    }
-
-    /// Writes `buf` to the file at the current offset, which must be between
-    /// row groups. Readers skip such bytes.
-    pub fn write_all(&mut self, buf: &[u8]) -> Result<()> {
-        self.check_writable()?;
-        self.core.check_write_raw()?;
-
-        let result = self.write(buf);
-        self.fail_on_err(result)
     }
 
     /// Passes the gathered bytes to the sink and flushes it.

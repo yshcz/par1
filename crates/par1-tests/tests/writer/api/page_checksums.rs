@@ -158,13 +158,24 @@ fn chunks(file: &Bytes) -> Vec<(String, Vec<RawPage>)> {
         .collect()
 }
 
-fn codecs() -> [Compression; 4] {
-    [
-        Compression::UNCOMPRESSED,
-        Compression::SNAPPY,
-        Compression::ZSTD(ZstdLevel::default()),
-        Compression::GZIP(GzipLevel::default()),
-    ]
+fn codecs() -> Vec<Compression> {
+    #[cfg_attr(
+        not(any(
+            feature = "snap",
+            feature = "zstd",
+            feature = "flate2-zlib-rs",
+            feature = "flate2-rust_backend"
+        )),
+        expect(unused_mut, reason = "optional codecs are feature-gated")
+    )]
+    let mut out = vec![Compression::UNCOMPRESSED];
+    #[cfg(feature = "snap")]
+    out.push(Compression::SNAPPY);
+    #[cfg(feature = "zstd")]
+    out.push(Compression::ZSTD(ZstdLevel::default()));
+    #[cfg(any(feature = "flate2-zlib-rs", feature = "flate2-rust_backend"))]
+    out.push(Compression::GZIP(GzipLevel::default()));
+    out
 }
 
 #[test]

@@ -10,9 +10,9 @@ use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
 use helpers::*;
-use parquet::basic::Encoding;
+use par1_arrow::writer::{DataPageVersion, Encoding as NativeEncoding, WriteOptions};
+use parquet::basic::{Encoding, PageType};
 use parquet::column::page::Page;
-use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use rand::RngExt;
 
@@ -107,7 +107,7 @@ fn float_bit_patterns_round_trip_through_the_dictionary() {
             let (_, new) = both(
                 &schema,
                 &[batch(&schema, Arc::clone(&array))],
-                WriterProperties::default(),
+                WriteOptions::default(),
             );
 
             let (actual, _) = read(&new);
@@ -234,11 +234,9 @@ fn negative_and_unsigned_extremes() {
             };
 
             let schema = schema_of(&data_type, nullable);
-            let props = WriterProperties::builder()
-                .set_data_page_row_count_limit(4000)
-                .build();
+            let options = WriteOptions::new().with_data_page_rows(4000);
 
-            let (old, new) = both(&schema, &[batch(&schema, array)], props);
+            let (old, new) = both(&schema, &[batch(&schema, array)], options);
             assert_eq!(has_dictionary(&new), vec![true], "{data_type}");
             assert_eq!(shapes(&old), shapes(&new), "{data_type}");
         }
@@ -250,10 +248,9 @@ fn range_widens_across_pages_and_row_groups() {
     // Per column: a direct table that grows, one that switches to hashing
     // within a chunk, and chunks that start direct again
     let rows = 120_000i64;
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(5000)
-        .set_max_row_group_row_count(Some(50_000))
-        .build();
+    let options = WriteOptions::new()
+        .with_data_page_rows(5000)
+        .with_max_row_group_rows(Some(50_000));
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("grows", DataType::Int64, false),
@@ -295,7 +292,7 @@ fn range_widens_across_pages_and_row_groups() {
         .map(|o| whole.slice(o, 7_001.min(rows as usize - o)))
         .collect();
 
-    let (_, new) = both(&schema, &batches, props.clone());
+    let (_, new) = both(&schema, &batches, options.clone());
     let metadata = read_full_metadata(&new);
     assert_eq!(metadata.num_row_groups(), 3);
 
@@ -305,7 +302,7 @@ fn range_widens_across_pages_and_row_groups() {
         }
     }
 
-    let single = write_new(&schema, std::slice::from_ref(&whole), Some(props));
+    let single = write_new(&schema, std::slice::from_ref(&whole), Some(options));
     assert_eq!(single, new);
 }
 
@@ -330,23 +327,21 @@ fn dictionary_decision_is_stateless_per_row_group() {
             &mut rng,
         );
 
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(rows))
-            .build();
+        let options = WriteOptions::new().with_max_row_group_rows(Some(rows));
 
         let batches = vec![
             batch(&schema, numeric_array(&data_type, &distinct)),
             batch(&schema, low),
         ];
-        let new = check_roundtrip(&schema, &batches, Some(props.clone()));
+        let new = check_roundtrip(&schema, &batches, Some(options.clone()));
         let mut expected = vec![false];
         expected.extend([true; 9]);
         assert_eq!(has_dictionary(&new), expected, "{data_type}");
 
         // Reusing an encoder across an abandoned row group matches fresh encoders.
         let rgs = split_lens(&concat(&schema, &batches), &[rows]);
-        let reused = write_row_groups(&schema, &rgs, &props, Reuse::Recycle);
-        let fresh = write_row_groups(&schema, &rgs, &props, Reuse::Fresh);
+        let reused = write_row_groups(&schema, &rgs, &options, Reuse::Recycle);
+        let fresh = write_row_groups(&schema, &rgs, &options, Reuse::Fresh);
         assert!(reused == fresh, "{data_type}: reused differed from fresh");
     }
 }
@@ -358,24 +353,19 @@ fn early_4k_restart_avoids_partial_dictionary_before_5k_page() {
     let rows = 20_000;
     let schema = schema_of(&DataType::Int64, false);
     let values = Int64Array::from_iter_values((0..rows as i64).map(|i| i * 31 + 7));
-    let props = WriterProperties::builder()
-        .set_data_page_row_count_limit(5000)
-        .build();
+    let options = WriteOptions::new().with_data_page_rows(5000);
 
-    let file = check_roundtrip(&schema, &[batch(&schema, Arc::new(values))], Some(props));
+    let file = check_roundtrip(&schema, &[batch(&schema, Arc::new(values))], Some(options));
     assert_eq!(has_dictionary(&file), vec![false]);
     assert_eq!(shapes(&file), vec![shape(false, &[PLAIN])]);
 }
 
 #[test]
-fn v2_typed_flba_keeps_dictionary_until_limit() {
-    use parquet::file::properties::WriterVersion;
-
+fn v2_typed_flba_abandons_dictionary_to_configured_fallback() {
     // 20,000 distinct Decimal128(30, 2) values (13 bytes each = 260 KiB < 1 MiB):
-    // - V1 default (PLAIN): abandons early at 4K
-    // - V2 default (DELTA_BYTE_ARRAY on typed FLBA): LimitOnly keeps dictionary
-    //   for DuckDB 1.4.1 compatibility
-    // - V2 explicit DELTA_BYTE_ARRAY: abandons early
+    // - V1 default (PLAIN): abandons early at 4K -> DATA_PAGE + PLAIN
+    // - V2 default (orthogonal PLAIN fallback): abandons early at 4K -> DATA_PAGE_V2 + PLAIN
+    // - V2 explicit DELTA_BYTE_ARRAY: abandons early at 4K -> DATA_PAGE_V2 + DELTA_BYTE_ARRAY
     let rows = 20_000;
     let data_type = DataType::Decimal128(30, 2);
     let schema = schema_of(&data_type, false);
@@ -389,36 +379,48 @@ fn v2_typed_flba_keeps_dictionary_until_limit() {
     let v1 = check_roundtrip(
         &schema,
         &batches,
-        Some(
-            WriterProperties::builder()
-                .set_writer_version(WriterVersion::PARQUET_1_0)
-                .build(),
-        ),
+        Some(WriteOptions::new().with_data_page_version(DataPageVersion::V1)),
     );
     assert_eq!(has_dictionary(&v1), vec![false]);
+    assert_eq!(
+        shapes(&v1),
+        vec![(
+            vec![Encoding::PLAIN],
+            vec![(PageType::DATA_PAGE, Encoding::PLAIN)]
+        )]
+    );
 
     let v2 = check_roundtrip(
         &schema,
         &batches,
-        Some(
-            WriterProperties::builder()
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .build(),
-        ),
+        Some(WriteOptions::new().with_data_page_version(DataPageVersion::V2)),
     );
-    assert_eq!(has_dictionary(&v2), vec![true]);
+    assert_eq!(has_dictionary(&v2), vec![false]);
+    assert_eq!(
+        shapes(&v2),
+        vec![(
+            vec![Encoding::PLAIN],
+            vec![(PageType::DATA_PAGE_V2, Encoding::PLAIN)]
+        )]
+    );
 
     let v2_explicit = check_roundtrip(
         &schema,
         &batches,
         Some(
-            WriterProperties::builder()
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_encoding(Encoding::DELTA_BYTE_ARRAY)
-                .build(),
+            WriteOptions::new()
+                .with_data_page_version(DataPageVersion::V2)
+                .with_encoding(NativeEncoding::DELTA_BYTE_ARRAY),
         ),
     );
     assert_eq!(has_dictionary(&v2_explicit), vec![false]);
+    assert_eq!(
+        shapes(&v2_explicit),
+        vec![(
+            vec![Encoding::DELTA_BYTE_ARRAY],
+            vec![(PageType::DATA_PAGE_V2, Encoding::DELTA_BYTE_ARRAY)]
+        )]
+    );
 }
 
 #[test]
@@ -436,7 +438,7 @@ fn single_value_all_null_and_empty() {
                 batch(&schema, numeric_array(&data_type, &values)),
                 batch(&schema, empty),
             ];
-            let (old, new) = both(&schema, &batches, WriterProperties::default());
+            let (old, new) = both(&schema, &batches, WriteOptions::default());
             assert_eq!(shapes(&old), shapes(&new));
             assert_eq!(dictionary_page(&new).1, 1);
             assert!(
@@ -463,11 +465,7 @@ fn single_value_all_null_and_empty() {
 
             if nullable {
                 let nulls = new_null_array(&data_type, 30_000);
-                let (old, new) = both(
-                    &schema,
-                    &[batch(&schema, nulls)],
-                    WriterProperties::default(),
-                );
+                let (old, new) = both(&schema, &[batch(&schema, nulls)], WriteOptions::default());
 
                 assert_eq!(shapes(&old), shapes(&new));
                 assert_eq!(new.len(), old.len());
@@ -482,10 +480,9 @@ fn column_index_matches_old_writer_on_single_pages() {
     let mut rng = rng(43);
     for data_type in numeric_types() {
         let schema = schema_of(&data_type, true);
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(300))
-            .set_write_page_header_statistics(true)
-            .build();
+        let options = WriteOptions::new()
+            .with_max_row_group_rows(Some(300))
+            .with_page_header_statistics(true);
 
         let batches: Vec<_> = (0..4)
             .map(|i| {
@@ -496,7 +493,7 @@ fn column_index_matches_old_writer_on_single_pages() {
             })
             .collect();
 
-        let (old, new) = both(&schema, &batches, props);
+        let (old, new) = both(&schema, &batches, options);
         let (_, new) = read(&new);
         let (_, old) = read(&old);
         assert_eq!(compare_page_indexes(&old, &new), 4, "{data_type}");
@@ -529,14 +526,12 @@ fn reused_encoders_match_fresh_ones() {
         })
         .collect();
 
-    for props in [
-        WriterProperties::default(),
-        WriterProperties::builder()
-            .set_data_page_row_count_limit(700)
-            .build(),
+    for options in [
+        WriteOptions::default(),
+        WriteOptions::new().with_data_page_rows(700),
     ] {
-        let reused = write_row_groups(&schema, &row_groups, &props, Reuse::Recycle);
-        let fresh = write_row_groups(&schema, &row_groups, &props, Reuse::Fresh);
+        let reused = write_row_groups(&schema, &row_groups, &options, Reuse::Recycle);
+        let fresh = write_row_groups(&schema, &row_groups, &options, Reuse::Fresh);
         assert!(reused == fresh, "a reused encoder differs from fresh ones");
         assert!(has_dictionary(&reused).iter().all(|&d| d));
         let (actual, metadata) = read(&reused);

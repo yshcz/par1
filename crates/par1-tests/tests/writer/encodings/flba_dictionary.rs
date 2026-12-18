@@ -20,10 +20,10 @@ use arrow::array::*;
 use arrow::datatypes::*;
 use bytes::Bytes;
 use helpers::rng;
+use par1_arrow::writer::{DataPageVersion, Encoding as NativeEncoding, WriteOptions};
 use parquet::basic::{BoundaryOrder, Encoding};
 use parquet::column::page::Page;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
-use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::statistics::Statistics;
 use rand::RngExt;
@@ -223,6 +223,7 @@ struct Case {
     page_rows: usize,
     dictionary: Dictionary,
     v2: bool,
+    encoding: Option<NativeEncoding>,
 }
 
 impl Case {
@@ -237,24 +238,30 @@ impl Case {
             dictionary: [Dictionary::Kept, Dictionary::Fallback, Dictionary::Disabled]
                 [rng.random_range(0..3)],
             v2: rng.random_bool(0.5),
+            encoding: rng
+                .random_bool(0.5)
+                .then_some(NativeEncoding::DELTA_BYTE_ARRAY),
         }
     }
 
-    fn props(&self, width: usize) -> WriterProperties {
-        let b = WriterProperties::builder()
-            .set_data_page_row_count_limit(self.page_rows)
-            .set_write_page_header_statistics(true)
-            .set_writer_version(match self.v2 {
-                false => WriterVersion::PARQUET_1_0,
-                true => WriterVersion::PARQUET_2_0,
+    fn options(&self, width: usize) -> WriteOptions {
+        let mut opts = WriteOptions::new()
+            .with_data_page_rows(self.page_rows)
+            .with_page_header_statistics(true)
+            .with_data_page_version(match self.v2 {
+                false => DataPageVersion::V1,
+                true => DataPageVersion::V2,
             });
 
-        match self.dictionary {
-            Dictionary::Kept => b,
-            Dictionary::Fallback => b.set_dictionary_page_size_limit(40 * width),
-            Dictionary::Disabled => b.set_dictionary_enabled(false),
+        if let Some(encoding) = self.encoding {
+            opts = opts.with_encoding(encoding);
         }
-        .build()
+
+        match self.dictionary {
+            Dictionary::Kept => opts,
+            Dictionary::Fallback => opts.with_dictionary_page_bytes(40 * width),
+            Dictionary::Disabled => opts.with_dictionary(false),
+        }
     }
 
     /// The batches of the case, of `rows` rows in all.
@@ -478,7 +485,7 @@ fn flba_dictionaries_match_the_model() {
                 .iter()
                 .flat_map(|b| stored(b.column(0).as_ref(), width))
                 .collect();
-            let file = helpers::write_new(&schema, &batches, Some(case.props(width)));
+            let file = helpers::write_new(&schema, &batches, Some(case.options(width)));
             let errs = check(&file, &data_type, &input);
             failures.extend(
                 errs.into_iter()

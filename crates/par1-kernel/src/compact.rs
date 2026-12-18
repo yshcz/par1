@@ -743,10 +743,6 @@ mod avx2 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SIMD compress-store compaction (values + packed u64 bitmask -> dense Vec<T>)
-// ---------------------------------------------------------------------------
-
 /// Portable scalar compaction of at most 64 elements selected by `mask_word`.
 #[inline(always)]
 fn compact_chunk_scalar<T: Copy>(

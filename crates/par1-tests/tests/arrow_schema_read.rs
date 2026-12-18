@@ -25,10 +25,11 @@ mod test_gen;
 #[cfg(feature = "ipc")]
 use par1_arrow::schema::arrow_to_parquet_schema;
 use par1_arrow::schema::read::{
-    ArrowSchemaMapping, ArrowSchemaOptions, FieldMatching, Int96Timestamp, LossyTarget,
-    MAX_NESTING_DEPTH, ParquetField, ParquetFieldKind, decode_arrow_schema, parquet_to_arrow,
-    parquet_to_arrow_requested,
+    ArrowSchemaMapping, ArrowSchemaOptions, FieldMatching, ParquetField, ParquetFieldKind,
+    decode_arrow_schema, parquet_to_arrow, parquet_to_arrow_requested,
 };
+#[cfg(feature = "ipc")]
+use par1_arrow::schema::read::{Int96Timestamp, LossyTarget, MAX_NESTING_DEPTH};
 use par1_arrow::schema::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, embed_arrow_schema};
 use test_gen::Rng;
 #[cfg(feature = "ipc")]
@@ -126,12 +127,9 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-
 fn descriptor(message: &str) -> SchemaDescriptor {
     let parsed = parse_message_type(message).unwrap();
-    let SchemaType::Group(root) = par1_compat::schema::schema_type_from_parquet(&parsed).unwrap()
+    let SchemaType::Group(root) = par1_tests::reference::schema_type_from_parquet(&parsed).unwrap()
     else {
         panic!("not a group: {message}");
     };
@@ -153,12 +151,12 @@ type Levels = (Vec<(i16, i16, bool)>, Vec<usize>);
 fn theirs(schema: &SchemaDescriptor, kv: Option<&[KeyValue]>) -> Result<(Schema, Levels), String> {
     let kv: Option<Vec<_>> = kv.map(|kv| {
         kv.iter()
-            .map(par1_compat::metadata::key_value_to_parquet)
+            .map(par1_tests::reference::key_value_to_parquet)
             .collect()
     });
     catch_unwind(AssertUnwindSafe(|| {
-        let pq =
-            par1_compat::schema::schema_descriptor_to_parquet(schema).map_err(|e| e.to_string())?;
+        let pq = par1_tests::reference::schema_descriptor_to_parquet(schema)
+            .map_err(|e| e.to_string())?;
         let schema = parquet_to_arrow_schema(&pq, kv.as_ref()).map_err(|e| e.to_string())?;
         let levels = parquet_to_arrow_field_levels(&pq, ProjectionMask::all(), None)
             .map_err(|e| e.to_string())?;
@@ -297,9 +295,6 @@ fn types(mapping: &ArrowSchemaMapping) -> Vec<DataType> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Differential tests over generated Arrow schemas
-
 #[cfg(feature = "ipc")]
 /// The leaf types of the writer's tests that are valid Arrow types (not a
 /// `Decimal256` of more than 76 digits).
@@ -364,9 +359,6 @@ fn every_leaf_type_round_trips_through_the_embedded_schema() {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Hand-written Parquet schemas
 
 /// Schemas where this conversion agrees with arrow-rs (or both reject).
 const AGREEING: &[&str] = &[
@@ -789,9 +781,6 @@ fn contradictory_group_annotations_are_errors() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// The embedded schema
-
 #[cfg(feature = "ipc")]
 fn embedded(schema: &Schema) -> Vec<KeyValue> {
     let mut kv = None;
@@ -890,8 +879,8 @@ fn without_ipc_the_embedded_schema_is_ignored() {
         let error = decode_arrow_schema(input).unwrap_err();
         assert!(
             matches!(
-                error,
-                par1_format::errors::ParquetError::General(ref reason)
+                error.kind(),
+                par1_format::errors::ParquetErrorKind::General(reason)
                     if reason == "The embedded Arrow schema needs the `ipc` feature"
             ),
             "{error}"
@@ -1059,9 +1048,6 @@ fn embedded_schema_hints_types() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Options
-
 #[cfg(feature = "ipc")]
 #[test]
 fn options_choose_types() {
@@ -1152,9 +1138,6 @@ fn options_choose_types() {
         ]
     );
 }
-
-// ---------------------------------------------------------------------------
-// Requested schemas
 
 const REQUESTED_PARQUET: &str = "message m {
     required int32 a = 1;
@@ -1459,9 +1442,6 @@ fn requested_types_follow_the_accepted_table() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Lookups and projections
-
 const NESTED: &str = "message m {
     required int32 a = 1;
     optional group s = 2 {
@@ -1539,7 +1519,7 @@ fn lookups_find_leaves() {
 fn projections_keep_parents() {
     let parquet = descriptor(&NESTED.replace("`dotted.name`", "dotted_name"));
     let mapping = convert(&parquet);
-    let pq = par1_compat::schema::schema_descriptor_to_parquet(&parquet).unwrap();
+    let pq = par1_tests::reference::schema_descriptor_to_parquet(&parquet).unwrap();
     for leaves in [
         vec![],
         vec![0],
@@ -1614,7 +1594,7 @@ fn projections_of_maps_keep_the_key_and_prune_the_value() {
         }",
     );
     let mapping = convert(&parquet);
-    let pq = par1_compat::schema::schema_descriptor_to_parquet(&parquet).unwrap();
+    let pq = par1_tests::reference::schema_descriptor_to_parquet(&parquet).unwrap();
     for (leaves, read) in [
         (vec![3], vec![1, 2, 3]),
         (vec![4, 1], vec![1, 2, 4]),
@@ -1651,9 +1631,6 @@ fn projections_of_maps_keep_the_key_and_prune_the_value() {
     };
     assert_eq!(kv[1].data_type().to_string().matches("Struct").count(), 2);
 }
-
-// ---------------------------------------------------------------------------
-// Hostile schemas
 
 #[cfg(feature = "ipc")]
 fn nested_structs(depth: usize, repetition: Repetition) -> SchemaDescriptor {
@@ -2057,9 +2034,6 @@ fn out_of_scope_annotations_read_as_their_storage() {
     assert!(assert_agrees(&schema, None, "out of scope annotations"));
 }
 
-// ---------------------------------------------------------------------------
-// Lossy targets and requested structs
-
 #[cfg(feature = "ipc")]
 /// The lossy part of the first leaf of `mapping`, in pre-order.
 fn first_lossy(mapping: &ArrowSchemaMapping) -> Option<LossyTarget> {
@@ -2307,9 +2281,6 @@ fn matching_by_name_and_id_is_one_lookup_per_level() {
     assert_eq!(mapping.leaves(), [3]);
 }
 
-// ---------------------------------------------------------------------------
-// Levels of the shapes that differ from arrow-rs or that it leaves out
-
 /// Every node in pre-order: its kind, name, repetition and definition
 /// levels, and whether it is nullable.
 fn nodes(mapping: &ArrowSchemaMapping) -> Vec<(&'static str, String, i16, i16, bool)> {
@@ -2478,9 +2449,6 @@ fn levels_of_the_shapes_that_differ_from_arrow_rs() {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// The bounds of the embedded schema
 
 #[cfg(feature = "ipc")]
 /// The number of fields of `fields` and under them.

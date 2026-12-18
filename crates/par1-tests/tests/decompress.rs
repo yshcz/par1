@@ -12,16 +12,16 @@ use std::sync::Arc;
 use arrow::array::{Array, FixedSizeBinaryArray, Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
-use par1_compat::{
-    compression_to_parquet, key_value_from_parquet, schema_descriptor_from_parquet,
-    sorting_column_from_parquet,
-};
 use par1_compress::{Compressor, Decompressor, MAX_PAGE_LEN, SegmentBuf};
 use par1_format::metadata::ColumnChunkMetaData;
 use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor as NativeSchemaDescriptor};
 use par1_format::types::{
     BrotliLevel, Compression, CompressionCodec, Encoding, EncodingMask, GzipLevel, ZstdLevel,
+};
+use par1_tests::reference::{
+    compression_to_parquet, key_value_from_parquet, schema_descriptor_from_parquet,
+    sorting_column_from_parquet,
 };
 use par1_writer::file::{self, ColumnCloseResult, FileFramer, FramerOptions};
 use parquet::arrow::ArrowWriter;

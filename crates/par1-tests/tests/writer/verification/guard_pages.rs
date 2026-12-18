@@ -14,8 +14,9 @@ use crate::helpers::pick;
 use arrow::array::*;
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::*;
-use parquet::basic::{Compression, ZstdLevel};
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use par1_arrow::writer::{
+    Compression, DataPageVersion, ParquetWriter, StatisticsLevel, WriteOptions, ZstdLevel,
+};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -286,43 +287,43 @@ fn fixed_column(rng: &mut StdRng, dt: &DataType, n: usize, at_end: bool) -> Arra
     }
 }
 
-fn props(rng: &mut StdRng) -> WriterProperties {
-    let mut b = WriterProperties::builder()
-        .set_dictionary_enabled(rng.random_bool(0.6))
-        .set_statistics_enabled(pick(
+fn props(rng: &mut StdRng) -> WriteOptions {
+    let mut b = WriteOptions::new()
+        .with_dictionary(rng.random_bool(0.6))
+        .with_statistics(pick(
             rng,
             &[
-                EnabledStatistics::Page,
-                EnabledStatistics::Chunk,
-                EnabledStatistics::None,
+                StatisticsLevel::Page,
+                StatisticsLevel::Chunk,
+                StatisticsLevel::None,
             ],
         ))
-        .set_write_page_header_statistics(rng.random_bool(0.5));
+        .with_page_header_statistics(rng.random_bool(0.5));
 
     if rng.random_bool(0.5) {
-        b = b.set_data_page_size_limit(pick(rng, &[1, 33, 100, 1000]));
+        b = b.with_data_page_bytes(pick(rng, &[1, 33, 100, 1000]));
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_dictionary_page_size_limit(pick(rng, &[1, 64, 1000]));
+        b = b.with_dictionary_page_bytes(pick(rng, &[1, 64, 1000]));
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+        b = b.with_data_page_version(DataPageVersion::V2);
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_compression(pick(
+        b = b.with_compression(pick(
             rng,
             &[Compression::SNAPPY, Compression::ZSTD(ZstdLevel::default())],
         ));
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_statistics_truncate_length(Some(pick(rng, &[1, 8, 9])));
+        b = b.with_statistics_truncate_length(Some(pick(rng, &[1, 8, 9])));
     }
 
-    b.build()
+    b
 }
 
 #[test]
@@ -382,10 +383,9 @@ fn every_input_buffer_ends_at_a_guard_page() {
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![col]).unwrap();
         let p = props(&mut rng);
         let mut out = Vec::new();
-        let mut w =
-            par1_compat::ArrowWriter::try_new(&mut out, Arc::clone(&schema), Some(p)).unwrap();
+        let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), p).unwrap();
         w.write(&batch).unwrap();
-        w.close().unwrap();
+        w.finish().unwrap();
         let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
             bytes::Bytes::from(out),
         )

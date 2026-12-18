@@ -13,9 +13,6 @@ use super::{
     TypedPred,
 };
 
-// ---------------------------------------------------------------------------
-// Target resolution & nested target policy
-
 /// Resolves `target` against `ctl`, rejecting missing/ambiguous targets and
 /// repeated leaves (`max_rep_level > 0`) with
 /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
@@ -186,9 +183,6 @@ pub(crate) fn find_struct_leaf<'a>(
         ParquetFieldKind::List { .. } | ParquetFieldKind::Map { .. } => None,
     }
 }
-
-// ---------------------------------------------------------------------------
-// ColumnPred compilation, domain binding, folding & capability guards
 
 /// Compiles `pred` against `target` and `descriptor`, performing domain
 /// binding, NULL-aware constant folding, and [`PruneCaps`] analysis.

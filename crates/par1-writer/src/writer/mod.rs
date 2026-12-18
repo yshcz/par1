@@ -67,7 +67,7 @@ pub(super) fn resolve_file(
     let kvs = options.key_value_metadata();
     let sorting = options.sorting_columns();
     let framer_options = FramerOptions {
-        writer_version: options.file_version(),
+        writer_version: 1,
         created_by: options.created_by().to_string(),
         key_value_metadata: (!kvs.is_empty()).then(|| kvs.to_vec()),
         sorting_columns: (!sorting.is_empty()).then(|| sorting.to_vec()),

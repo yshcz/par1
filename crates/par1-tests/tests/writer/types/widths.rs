@@ -12,8 +12,7 @@ use arrow::array::*;
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::*;
 use invariants::reference::{compare_with_reference, not_info};
-use parquet::basic::Encoding;
-use parquet::file::properties::{WriterProperties, WriterVersion};
+use par1_arrow::writer::{DataPageVersion, Encoding, WriteOptions};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -49,10 +48,10 @@ fn dictionaried(a: &ArrayRef) -> ArrayRef {
 fn compare_physical(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Vec<String> {
     let new = helpers::write_new(schema, batches, Some(props.clone()));
-    let old = helpers::write_old(schema, batches, Some(props.clone()));
+    let old = helpers::write_old(schema, batches, Some(props));
     let mut errs = invariants::check_file_with(&new, Some(props));
     errs.extend(invariants::reference::compare_levels(&old, &new));
     errs
@@ -83,16 +82,15 @@ fn run(name: &str, column: ArrayRef, failures: &mut Vec<String>) {
 
             for enc in [Encoding::PLAIN, Encoding::BYTE_STREAM_SPLIT, delta] {
                 for v2 in [false, true] {
-                    let mut b = WriterProperties::builder()
-                        .set_encoding(enc)
-                        .set_data_page_size_limit(2000)
-                        .set_dictionary_page_size_limit(1500);
+                    let mut props = WriteOptions::new()
+                        .with_encoding(enc)
+                        .with_data_page_bytes(2000)
+                        .with_dictionary_page_bytes(1500);
 
                     if v2 {
-                        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+                        props = props.with_data_page_version(DataPageVersion::V2);
                     }
 
-                    let props = b.build();
                     let errs = if dict {
                         compare_physical(&schema, &batches, &props)
                     } else {
@@ -223,17 +221,16 @@ fn huge_values_alone_over_the_page_limit() {
                 Some(Encoding::DELTA_BYTE_ARRAY),
             ] {
                 for dict in [false, true] {
-                    let mut b = WriterProperties::builder()
-                        .set_dictionary_enabled(dict)
-                        .set_data_page_size_limit(1024)
-                        .set_dictionary_page_size_limit(4096)
-                        .set_writer_version(WriterVersion::PARQUET_2_0);
+                    let mut props = WriteOptions::new()
+                        .with_dictionary(dict)
+                        .with_data_page_bytes(1024)
+                        .with_dictionary_page_bytes(4096)
+                        .with_data_page_version(DataPageVersion::V2);
 
                     if let Some(e) = enc {
-                        b = b.set_encoding(e);
+                        props = props.with_encoding(e);
                     }
 
-                    let props = b.build();
                     let errs = compare_with_reference(&schema, &batches, &props);
 
                     for e in not_info(&errs) {

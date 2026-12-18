@@ -1,4 +1,4 @@
-//! The native API of the writer, without `par1_compat`: the metadata that
+//! Direct API coverage for [`ParquetWriter`]: the metadata that
 //! [`ParquetWriter`] returns against what the footer decoder of `par1_format`
 //! reads from the file, and the options of [`WriteOptions`] and pre-encoded
 //! chunk assembly as `parquet` reads them.

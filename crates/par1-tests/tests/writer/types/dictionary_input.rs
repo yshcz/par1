@@ -18,8 +18,7 @@ use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::*;
 use helpers::{array_of, full, read_full_metadata, rng};
 use invariants::reference::{compare_levels, compare_with_reference, not_info};
-use parquet::basic::Compression;
-use parquet::file::properties::{WriterProperties, WriterVersion};
+use par1_arrow::writer::{Compression, DataPageVersion, WriteOptions};
 use rand::RngExt;
 use rand::rngs::StdRng;
 
@@ -226,26 +225,24 @@ fn batches(
     (schema, batches)
 }
 
-/// The writer properties of the `i`-th case.
-fn props(i: usize, dictionary: &str) -> WriterProperties {
-    let mut b = WriterProperties::builder()
-        .set_data_page_row_count_limit([20_000, 1000, 333][i % 3])
-        .set_writer_version(match i % 2 {
-            0 => WriterVersion::PARQUET_1_0,
-            _ => WriterVersion::PARQUET_2_0,
+/// The writer options of the `i`-th case.
+fn props(i: usize, dictionary: &str) -> WriteOptions {
+    let mut b = WriteOptions::new()
+        .with_data_page_rows([20_000, 1000, 333][i % 3])
+        .with_data_page_version(match i % 2 {
+            0 => DataPageVersion::V1,
+            _ => DataPageVersion::V2,
         });
 
     if i % 4 == 3 {
-        b = b.set_compression(Compression::SNAPPY);
+        b = b.with_compression(Compression::SNAPPY);
     }
 
-    b = match dictionary {
-        "disabled" => b.set_dictionary_enabled(false),
-        "fallback" => b.set_dictionary_page_size_limit(300),
+    match dictionary {
+        "disabled" => b.with_dictionary(false),
+        "fallback" => b.with_dictionary_page_bytes(300),
         _ => b,
-    };
-
-    b.build()
+    }
 }
 
 /// The checks of [`compare_with_reference`] that do not read the files
@@ -254,10 +251,10 @@ fn props(i: usize, dictionary: &str) -> WriterProperties {
 fn compare_physical(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Vec<String> {
     let new = helpers::write_new(schema, batches, Some(props.clone()));
-    let old = helpers::write_old(schema, batches, Some(props.clone()));
+    let old = helpers::write_old(schema, batches, Some(props));
     let mut errs = invariants::check_file_with(&new, Some(props));
     errs.extend(compare_levels(&old, &new));
     let (mo, mn) = (read_full_metadata(&old), read_full_metadata(&new));
@@ -296,7 +293,7 @@ fn dictionary_arrays_match_the_reference() {
                         let props = props(i, dictionary);
                         let ctx = format!(
                             "{key} {value_type} {shape:?} {dictionary} nested={nested} {:?}",
-                            props.writer_version()
+                            props.data_page_version()
                         );
 
                         // `parquet`'s reader cannot read these as dictionaries
@@ -369,7 +366,7 @@ fn only_referenced_entries_reach_the_dictionary() {
     assert_eq!(stats.min_bytes_opt(), Some(&b"a"[..]));
     assert_eq!(stats.max_bytes_opt(), Some(&b"b"[..]));
     assert_eq!(stats.null_count_opt(), Some(2));
-    let errs = compare_with_reference(&schema, &[batch], &WriterProperties::default());
+    let errs = compare_with_reference(&schema, &[batch], &WriteOptions::default());
     assert!(not_info(&errs).is_empty(), "{errs:?}");
 }
 
@@ -526,7 +523,7 @@ fn chunk_differences(a: &bytes::Bytes, b: &bytes::Bytes) -> Vec<String> {
 fn differences_from_plain(
     schema: &SchemaRef,
     batches: &[RecordBatch],
-    props: &WriterProperties,
+    props: &WriteOptions,
 ) -> Vec<String> {
     let plain = helpers::schema_without_dictionaries(schema);
     let cast: Vec<RecordBatch> = batches
@@ -561,10 +558,8 @@ fn dictionary_arrays_write_what_their_values_write() {
                         }
 
                         let (schema, batches) = batches(&key, &value_type, shape, nested, &mut rng);
-                        let props = props(i, dictionary)
-                            .into_builder()
-                            .set_write_page_header_statistics(i.is_multiple_of(2))
-                            .build();
+                        let props =
+                            props(i, dictionary).with_page_header_statistics(i.is_multiple_of(2));
                         let ctx = format!("{key} {value_type} {shape:?} {dictionary} {nested}");
                         let errs = differences_from_plain(&schema, &batches, &props);
                         failures.extend(errs.into_iter().map(|e| format!("{ctx}: {e}")));
@@ -631,10 +626,9 @@ fn unreferenced_entries_reach_no_statistics() {
             let batches = helpers::split_lens(&batch, &[1000, 7, 1500]);
 
             for rows in [20_000, 100] {
-                let props = WriterProperties::builder()
-                    .set_data_page_row_count_limit(rows)
-                    .set_write_page_header_statistics(true)
-                    .build();
+                let props = WriteOptions::new()
+                    .with_data_page_rows(rows)
+                    .with_page_header_statistics(true);
                 let errs = differences_from_plain(&schema, &batches, &props);
                 assert!(errs.is_empty(), "{key} {}: {errs:?}", values.data_type());
             }

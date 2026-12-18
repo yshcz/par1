@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array};
+use par1_arrow::writer::{DataPageVersion, Encoding};
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
-use parquet::basic::Encoding;
-use parquet::file::properties::WriterVersion;
 
 use super::byte_array::{FLBA_WIDTHS, flba_array};
 use super::*;
@@ -69,7 +68,7 @@ fn byte_stream_split_matches_reference() {
             let (encoding, expected) = reference_values(
                 &array,
                 false,
-                props(Encoding::BYTE_STREAM_SPLIT, WriterVersion::PARQUET_1_0),
+                &options(Encoding::BYTE_STREAM_SPLIT, DataPageVersion::V1),
             );
 
             assert_eq!(encoding, Encoding::BYTE_STREAM_SPLIT);
@@ -135,7 +134,7 @@ fn byte_stream_split_matches_reference() {
             let (_, expected) = reference_values(
                 &array,
                 false,
-                props(Encoding::BYTE_STREAM_SPLIT, WriterVersion::PARQUET_2_0),
+                &options(Encoding::BYTE_STREAM_SPLIT, DataPageVersion::V2),
             );
             for chunking in CHUNKINGS {
                 if encode_bss(&values, width, chunking) != expected {

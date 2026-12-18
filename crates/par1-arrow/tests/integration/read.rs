@@ -21,9 +21,6 @@ use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
 use rand::prelude::*;
 
-// ---------------------------------------------------------------------------
-// Random files
-
 /// The types read from files of the arrow-rs writer.
 fn arrow_rs_types() -> Vec<DataType> {
     use DataType::*;
@@ -499,9 +496,6 @@ fn random_file_in_other_encodings(rng: &mut StdRng) -> (Bytes, Settings) {
     (file, s)
 }
 
-// ---------------------------------------------------------------------------
-// Reads and their comparison
-
 /// The settings of one read, given to both readers.
 #[derive(Debug, Clone)]
 struct Read {
@@ -764,9 +758,6 @@ fn checksums_verify_on_good_files() {
         assert_same_rows(&batches, &expected, &s);
     }
 }
-
-// ---------------------------------------------------------------------------
-// The builder
 
 fn simple_file(rows: usize, row_group_rows: usize) -> Bytes {
     simple_file_with(rows, row_group_rows, true)
@@ -1148,9 +1139,6 @@ fn corpus_files_with_invalid_utf8_are_replaced() {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// The decoder driven by hand
 
 /// Answers every request drained from `decoder` from `file`, in a random
 /// order.
@@ -1743,9 +1731,6 @@ fn the_reader_yields_an_error_once() {
     assert!(reader.next().is_none());
     let _: Failing = reader.into_inner();
 }
-
-// ---------------------------------------------------------------------------
-// Corrupted files
 
 /// Reads all of `file` with the par1 reader; whether it was read without an
 /// error. A panic fails the test, naming `context`.

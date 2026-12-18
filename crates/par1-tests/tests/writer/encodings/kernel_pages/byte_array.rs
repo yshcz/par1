@@ -6,9 +6,8 @@ use std::sync::Arc;
 use arrow::array::{
     Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, LargeBinaryArray, StringArray,
 };
+use par1_arrow::writer::{DataPageVersion, DeltaBinaryPackedOptions, Encoding};
 use par1_kernel::delta::{DeltaByteArrayEncoder, DeltaLayout, DeltaLengthEncoder};
-use parquet::basic::Encoding;
-use parquet::file::properties::{DeltaBinaryPackedEncoderOptions, WriterVersion};
 
 use super::*;
 
@@ -178,7 +177,7 @@ fn byte_array_encodings_match_reference() {
                 Encoding::DELTA_BYTE_ARRAY,
             ] {
                 let (e, expected) =
-                    reference_values(&arrow, false, props(encoding, WriterVersion::PARQUET_1_0));
+                    reference_values(&arrow, false, &options(encoding, DataPageVersion::V1));
                 assert_eq!(e, encoding);
 
                 for (i, chunking) in CHUNKINGS.into_iter().enumerate() {
@@ -220,7 +219,7 @@ fn large_offsets_and_strings() {
         Encoding::DELTA_BYTE_ARRAY,
     ] {
         let (_, expected) =
-            reference_values(&strings, false, props(encoding, WriterVersion::PARQUET_2_0));
+            reference_values(&strings, false, &options(encoding, DataPageVersion::V2));
         let (offsets, data) = (large.value_offsets(), large.value_data());
         let mut out = vec![];
 
@@ -287,7 +286,7 @@ fn slices_match_offsets() {
 /// byte array columns, but not of fixed-length byte arrays.
 #[test]
 fn byte_array_lengths_ignore_delta_options() {
-    let options = DeltaBinaryPackedEncoderOptions::try_new(256, 8).unwrap();
+    let delta_options = DeltaBinaryPackedOptions::new(256, 8);
     let strings: ArrayRef = Arc::new(StringArray::from_iter_values(
         (0..1000).map(|i| format!("{i}")),
     ));
@@ -295,16 +294,15 @@ fn byte_array_lengths_ignore_delta_options() {
     let default = reference_values(
         &strings,
         false,
-        props(Encoding::DELTA_BYTE_ARRAY, WriterVersion::PARQUET_2_0),
+        &options(Encoding::DELTA_BYTE_ARRAY, DataPageVersion::V2),
     );
 
     let with_options = reference_values(
         &strings,
         false,
-        base_props(WriterVersion::PARQUET_2_0)
-            .set_encoding(Encoding::DELTA_BYTE_ARRAY)
-            .set_delta_binary_packed_encoder_options(options)
-            .build(),
+        &base_options(DataPageVersion::V2)
+            .with_encoding(Encoding::DELTA_BYTE_ARRAY)
+            .with_delta_binary_packed(delta_options),
     );
 
     assert_eq!(default, with_options);
@@ -344,23 +342,23 @@ pub(super) fn flba_array(values: &[u8], width: usize) -> ArrayRef {
 fn fixed_len_delta_byte_array_matches_reference() {
     let mut differences = vec![];
     let mut rng = Rng::new(5);
-    let options = DeltaBinaryPackedEncoderOptions::try_new(256, 8).unwrap();
+    let delta_options = DeltaBinaryPackedOptions::new(256, 8);
 
     for width in FLBA_WIDTHS {
         for n in [1, 2, 129, 1000] {
             for (name, values) in flba_datasets(width, n, &mut rng) {
                 let array = flba_array(&values, width);
-                for options in [None, Some(options)] {
-                    let mut builder = base_props(WriterVersion::PARQUET_2_0)
-                        .set_encoding(Encoding::DELTA_BYTE_ARRAY);
-                    let layout = match options {
+                for delta_opt in [None, Some(delta_options)] {
+                    let mut opts =
+                        base_options(DataPageVersion::V2).with_encoding(Encoding::DELTA_BYTE_ARRAY);
+                    let layout = match delta_opt {
                         Some(o) => {
-                            builder = builder.set_delta_binary_packed_encoder_options(o);
+                            opts = opts.with_delta_binary_packed(o);
                             DeltaLayout::try_new(o.block_size(), o.mini_blocks_per_block()).unwrap()
                         }
                         None => DeltaLayout::default_for::<i32>(),
                     };
-                    let (_, expected) = reference_values(&array, false, builder.build());
+                    let (_, expected) = reference_values(&array, false, &opts);
                     for chunking in CHUNKINGS {
                         let mut encoder = DeltaByteArrayEncoder::new(layout);
                         let mut out = vec![];
@@ -373,7 +371,7 @@ fn fixed_len_delta_byte_array_matches_reference() {
                         encoder.finish(&mut out).unwrap();
                         if out != expected {
                             differences
-                                .push(format!("{width} {name} n={n} {options:?} {chunking:?}"));
+                                .push(format!("{width} {name} n={n} {delta_opt:?} {chunking:?}"));
                         }
                     }
                 }

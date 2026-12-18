@@ -1,12 +1,10 @@
-//! Cross-reads files of this writer and of `parquet::arrow::ArrowWriter` with
-//! the DuckDB command line, which must find the same rows both ways, the same
-//! per-column aggregates and the same rows for filters on values of the data.
+//! Use DuckDB to compare files produced by `par1` and
+//! `parquet::arrow::ArrowWriter`. Check rows, aggregates, and filtered results.
 //!
-//! Needs the `duckdb` binary, so it is ignored by default:
-//! `DUCKDB=/path/to/duckdb PAR1_DUCKDB_DIR=/tmp/pw cargo test --release
-//! -p par1-writer --test duckdb -- --ignored`. `DUCKDB` defaults to
-//! `duckdb` on the path and `PAR1_DUCKDB_DIR` to a directory under the
-//! system temporary one, which keeps the files and `compare.sql`.
+//! Run `cargo test --release -p par1-tests --test writer interop::duckdb::duckdb_ -- --ignored`.
+//! Set `DUCKDB` to the executable path if `duckdb` is unavailable on `PATH`.
+//! `PAR1_DUCKDB_DIR` selects the output directory for files and SQL scripts.
+//! The separate `write_descending_files` test requires this variable.
 
 use crate::helpers;
 use crate::helpers::bloom;
@@ -19,24 +17,23 @@ use arrow::array::*;
 use arrow::datatypes::*;
 use arrow::util::display::array_value_to_string;
 use helpers::{write_new, write_old};
-use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::file::properties::{
-    EnabledStatistics, WriterProperties, WriterPropertiesBuilder, WriterVersion,
+use par1_arrow::writer::{
+    BloomFilterOptions, BloomFilterPosition, ColumnDescriptor, ColumnOptions, Compression,
+    DataPageVersion, Encoding, StatisticsLevel, WriteOptions, ZstdLevel,
 };
-use parquet::schema::types::ColumnPath;
+use par1_format::types::PhysicalType;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 /// Whether DuckDB reads `DELTA_BYTE_ARRAY` pages of the column `c`: of
 /// fixed-length byte arrays only without a logical type, whichever the
 /// writer.
-fn duckdb_reads_delta_bytes(c: &parquet::schema::types::ColumnDescriptor) -> bool {
-    c.physical_type() != parquet::basic::Type::FIXED_LEN_BYTE_ARRAY
-        || (c.logical_type_ref().is_none()
-            && c.converted_type() == parquet::basic::ConvertedType::NONE)
+fn duckdb_reads_delta_bytes(c: &ColumnDescriptor) -> bool {
+    c.physical_type() != PhysicalType::FIXED_LEN_BYTE_ARRAY
+        || (c.logical_type().is_none() && c.converted_type().is_none())
 }
 
-/// `builder` with an encoding for every leaf column of `schema`, one the
+/// `options` with an encoding for every leaf column of `schema`, one the
 /// reference accepts for its physical type and DuckDB reads: if `explicit`,
 /// `DELTA_BINARY_PACKED` for integers, `BYTE_STREAM_SPLIT` for floats, `RLE`
 /// for booleans, `DELTA_BYTE_ARRAY` for fixed-length byte arrays, and for
@@ -44,32 +41,37 @@ fn duckdb_reads_delta_bytes(c: &parquet::schema::types::ColumnDescriptor) -> boo
 /// else the defaults. DuckDB rejects `BYTE_STREAM_SPLIT` on other types than
 /// floats and `DELTA_BYTE_ARRAY` on fixed-length byte arrays of logical
 /// types, from either writer, so those are PLAIN.
-fn encodings(
-    schema: &Schema,
-    explicit: bool,
-    mut builder: WriterPropertiesBuilder,
-) -> WriterPropertiesBuilder {
-    use parquet::basic::Type;
-    let parquet = parquet::arrow::ArrowSchemaConverter::new()
-        .convert(schema)
-        .unwrap();
+fn encodings(schema: &Schema, explicit: bool, mut options: WriteOptions) -> WriteOptions {
+    let parquet = par1_arrow::schema::arrow_to_parquet_schema(
+        schema,
+        options.coerce_types(),
+        options.schema_root(),
+    )
+    .unwrap();
 
     for (i, c) in parquet.columns().iter().enumerate() {
         let encoding = match c.physical_type() {
-            Type::FIXED_LEN_BYTE_ARRAY if !duckdb_reads_delta_bytes(c) => Encoding::PLAIN,
+            PhysicalType::FIXED_LEN_BYTE_ARRAY if !duckdb_reads_delta_bytes(c) => Encoding::PLAIN,
             _ if !explicit => continue,
-            Type::BOOLEAN => Encoding::RLE,
-            Type::INT32 | Type::INT64 => Encoding::DELTA_BINARY_PACKED,
-            Type::FLOAT | Type::DOUBLE => Encoding::BYTE_STREAM_SPLIT,
-            Type::BYTE_ARRAY if i % 2 == 0 => Encoding::DELTA_LENGTH_BYTE_ARRAY,
-            Type::BYTE_ARRAY | Type::FIXED_LEN_BYTE_ARRAY => Encoding::DELTA_BYTE_ARRAY,
-            Type::INT96 => Encoding::PLAIN,
+            PhysicalType::BOOLEAN => Encoding::RLE,
+            PhysicalType::INT32 | PhysicalType::INT64 => Encoding::DELTA_BINARY_PACKED,
+            PhysicalType::FLOAT | PhysicalType::DOUBLE => Encoding::BYTE_STREAM_SPLIT,
+            PhysicalType::BYTE_ARRAY if i % 2 == 0 => Encoding::DELTA_LENGTH_BYTE_ARRAY,
+            PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                Encoding::DELTA_BYTE_ARRAY
+            }
+            PhysicalType::INT96 => Encoding::PLAIN,
         };
 
-        builder = builder.set_column_encoding(c.path().clone(), encoding);
+        let col = options
+            .column_override(c.path())
+            .cloned()
+            .unwrap_or_default()
+            .with_encoding(encoding);
+        options = options.with_column(c.path().clone(), col);
     }
 
-    builder
+    options
 }
 
 fn dataset(rng: &mut StdRng, n: usize) -> RecordBatch {
@@ -447,90 +449,79 @@ fn duckdb_reads_both_writers_alike() {
     let batch = dataset(&mut StdRng::seed_from_u64(42), 150_000);
     let schema = batch.schema();
     let batches: Vec<RecordBatch> = (0..150).map(|i| batch.slice(i * 1000, 1000)).collect();
-    let props_sets: Vec<(&str, WriterProperties)> = vec![
-        ("default", WriterProperties::default()),
+    let props_sets: Vec<(&str, WriteOptions)> = vec![
+        ("default", WriteOptions::default()),
         (
             "small",
-            WriterProperties::builder()
-                .set_max_row_group_row_count(Some(40_000))
-                .set_data_page_row_count_limit(3000)
-                .set_dictionary_page_size_limit(64 << 10)
-                .set_column_dictionary_enabled(ColumnPath::from("bin"), false)
-                .set_write_page_header_statistics(true)
-                .build(),
+            WriteOptions::new()
+                .with_max_row_group_rows(Some(40_000))
+                .with_data_page_rows(3000)
+                .with_dictionary_page_bytes(64 << 10)
+                .with_column("bin", ColumnOptions::new().with_dictionary(false))
+                .with_page_header_statistics(true),
         ),
         (
             "chunkstats",
-            WriterProperties::builder()
-                .set_statistics_enabled(EnabledStatistics::Chunk)
-                .set_max_row_group_row_count(Some(33_333))
-                .set_statistics_truncate_length(Some(3))
-                .build(),
+            WriteOptions::new()
+                .with_statistics(StatisticsLevel::Chunk)
+                .with_max_row_group_rows(Some(33_333))
+                .with_statistics_truncate_length(Some(3)),
         ),
         (
             "plain",
-            WriterProperties::builder()
-                .set_dictionary_enabled(false)
-                .set_data_page_size_limit(4096)
-                .set_column_index_truncate_length(Some(2))
-                .build(),
+            WriteOptions::new()
+                .with_dictionary(false)
+                .with_data_page_bytes(4096)
+                .with_column_index_truncate_length(Some(2)),
         ),
         (
             "snappy",
-            WriterProperties::builder()
-                .set_compression(Compression::SNAPPY)
-                .build(),
+            WriteOptions::new().with_compression(Compression::SNAPPY),
         ),
         (
             "zstd_v2",
-            encodings(&schema, false, WriterProperties::builder())
-                .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_max_row_group_row_count(Some(40_000))
-                .set_data_page_row_count_limit(3000)
-                .set_write_page_header_statistics(true)
-                .build(),
+            encodings(&schema, false, WriteOptions::new())
+                .with_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+                .with_data_page_version(DataPageVersion::V2)
+                .with_max_row_group_rows(Some(40_000))
+                .with_data_page_rows(3000)
+                .with_page_header_statistics(true),
         ),
         (
             "lz4_v2_plain",
-            WriterProperties::builder()
-                .set_compression(Compression::LZ4_RAW)
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_dictionary_enabled(false)
-                .set_encoding(Encoding::PLAIN)
-                .set_data_page_size_limit(8192)
-                .build(),
+            WriteOptions::new()
+                .with_compression(Compression::LZ4_RAW)
+                .with_data_page_version(DataPageVersion::V2)
+                .with_dictionary(false)
+                .with_encoding(Encoding::PLAIN)
+                .with_data_page_bytes(8192),
         ),
-        // The encodings of Data Page v2 without a dictionary
+        // Data Page v2 default encodings without a dictionary
         (
             "v2_nodict",
-            encodings(&schema, false, WriterProperties::builder())
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_dictionary_enabled(false)
-                .set_max_row_group_row_count(Some(60_000))
-                .set_data_page_size_limit(16 << 10)
-                .build(),
+            encodings(&schema, false, WriteOptions::new())
+                .with_data_page_version(DataPageVersion::V2)
+                .with_dictionary(false)
+                .with_max_row_group_rows(Some(60_000))
+                .with_data_page_bytes(16 << 10),
         ),
         (
             "explicit_v1",
-            encodings(&schema, true, WriterProperties::builder())
-                .set_dictionary_page_size_limit(16 << 10)
-                .build(),
+            encodings(&schema, true, WriteOptions::new()).with_dictionary_page_bytes(16 << 10),
         ),
         (
             "explicit_v2_nodict_snappy",
-            encodings(&schema, true, WriterProperties::builder())
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_compression(Compression::SNAPPY)
-                .set_dictionary_enabled(false)
-                .set_write_page_header_statistics(true)
-                .build(),
+            encodings(&schema, true, WriteOptions::new())
+                .with_data_page_version(DataPageVersion::V2)
+                .with_compression(Compression::SNAPPY)
+                .with_dictionary(false)
+                .with_page_header_statistics(true),
         ),
     ];
     let mut sql = String::new();
     for (name, props) in props_sets {
         let new = write_new(&schema, &batches, Some(props.clone()));
-        let old = write_old(&schema, &batches, Some(props));
+        let old = write_old(&schema, &batches, Some(&props));
 
         if name == "default" {
             // The numeric columns of few values are dictionary encoded
@@ -649,48 +640,52 @@ fn duckdb_bloom_filters_prune_alike() {
     let absent = dataset(&mut StdRng::seed_from_u64(7), 1000);
     let schema = batch.schema();
     let batches: Vec<RecordBatch> = (0..150).map(|i| batch.slice(i * 1000, 1000)).collect();
-    let props_sets: Vec<(&str, WriterProperties)> = vec![
+    let props_sets: Vec<(&str, WriteOptions)> = vec![
         (
             "bloom",
-            WriterProperties::builder()
-                .set_bloom_filter_enabled(true)
-                .build(),
+            WriteOptions::new().with_bloom_filter(Some(BloomFilterOptions::new())),
         ),
         (
             "bloom_end_small",
-            WriterProperties::builder()
-                .set_bloom_filter_enabled(true)
-                .set_bloom_filter_fpp(0.01)
-                .set_bloom_filter_max_ndv(5000)
-                .set_bloom_filter_position(parquet::file::properties::BloomFilterPosition::End)
-                .set_max_row_group_row_count(Some(40_000))
-                .set_dictionary_page_size_limit(16 << 10)
-                .build(),
+            WriteOptions::new()
+                .with_bloom_filter(Some(
+                    BloomFilterOptions::new().with_fpp(0.01).with_ndv(5000),
+                ))
+                .with_bloom_filter_position(BloomFilterPosition::End)
+                .with_max_row_group_rows(Some(40_000))
+                .with_dictionary_page_bytes(16 << 10),
         ),
         (
             "bloom_plain_v2",
-            encodings(&schema, false, WriterProperties::builder())
-                .set_bloom_filter_enabled(true)
-                .set_bloom_filter_max_ndv(200_000)
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_dictionary_enabled(false)
-                .set_compression(Compression::SNAPPY)
-                .build(),
+            encodings(&schema, false, WriteOptions::new())
+                .with_bloom_filter(Some(BloomFilterOptions::new().with_ndv(200_000)))
+                .with_data_page_version(DataPageVersion::V2)
+                .with_dictionary(false)
+                .with_compression(Compression::SNAPPY),
         ),
         (
             "bloom_some_columns",
-            WriterProperties::builder()
-                .set_column_bloom_filter_enabled(ColumnPath::from("i32"), true)
-                .set_column_bloom_filter_enabled(ColumnPath::from("s_high"), true)
-                .set_column_bloom_filter_fpp(ColumnPath::from("dec18"), 0.2)
-                .set_bloom_filter_for_dictionary_encoded_chunks(false)
-                .build(),
+            WriteOptions::new()
+                .with_column(
+                    "i32",
+                    ColumnOptions::new().with_bloom_filter(Some(BloomFilterOptions::new())),
+                )
+                .with_column(
+                    "s_high",
+                    ColumnOptions::new().with_bloom_filter(Some(BloomFilterOptions::new())),
+                )
+                .with_column(
+                    "dec18",
+                    ColumnOptions::new()
+                        .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.2))),
+                )
+                .with_bloom_filter_for_dictionary(false),
         ),
     ];
     let mut sql = String::from("CREATE TABLE excluded (n BIGINT);\n");
     for (name, props) in props_sets {
         let new = write_new(&schema, &batches, Some(props.clone()));
-        let old = write_old(&schema, &batches, Some(props));
+        let old = write_old(&schema, &batches, Some(&props));
         let (new_name, old_name) = (format!("{name}_new.parquet"), format!("{name}_old.parquet"));
         std::fs::write(dir.join(&new_name), &new).unwrap();
         std::fs::write(dir.join(&old_name), &old).unwrap();
@@ -870,38 +865,29 @@ fn duckdb_reads_nested_columns_alike() {
     let batch = nested_dataset(&mut StdRng::seed_from_u64(43), 60_000);
     let schema = batch.schema();
     let batches: Vec<RecordBatch> = (0..60).map(|i| batch.slice(i * 1000, 1000)).collect();
-    let props_sets: Vec<(&str, WriterProperties)> = vec![
-        ("nested_default", WriterProperties::default()),
+    let props_sets: Vec<(&str, WriteOptions)> = vec![
+        ("nested_default", WriteOptions::default()),
         (
             "nested_small_v2_snappy",
-            encodings(&schema, false, WriterProperties::builder())
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_compression(Compression::SNAPPY)
-                .set_max_row_group_row_count(Some(25_000))
-                .set_data_page_row_count_limit(700)
-                .set_data_page_size_limit(4096)
-                .set_write_page_header_statistics(true)
-                .build(),
+            encodings(&schema, false, WriteOptions::new())
+                .with_data_page_version(DataPageVersion::V2)
+                .with_compression(Compression::SNAPPY)
+                .with_max_row_group_rows(Some(25_000))
+                .with_data_page_rows(700)
+                .with_data_page_bytes(4096)
+                .with_page_header_statistics(true),
         ),
-        (
-            "nested_plain",
-            WriterProperties::builder()
-                .set_dictionary_enabled(false)
-                .build(),
-        ),
+        ("nested_plain", WriteOptions::new().with_dictionary(false)),
         (
             "nested_v2_nodict",
-            encodings(&schema, false, WriterProperties::builder())
-                .set_writer_version(WriterVersion::PARQUET_2_0)
-                .set_dictionary_enabled(false)
-                .set_data_page_size_limit(8192)
-                .build(),
+            encodings(&schema, false, WriteOptions::new())
+                .with_data_page_version(DataPageVersion::V2)
+                .with_dictionary(false)
+                .with_data_page_bytes(8192),
         ),
         (
             "nested_explicit",
-            encodings(&schema, true, WriterProperties::builder())
-                .set_dictionary_page_size_limit(8192)
-                .build(),
+            encodings(&schema, true, WriteOptions::new()).with_dictionary_page_bytes(8192),
         ),
     ];
     let mut sql = String::new();
@@ -909,7 +895,7 @@ fn duckdb_reads_nested_columns_alike() {
 
     for (name, props) in props_sets {
         let new = write_new(&schema, &batches, Some(props.clone()));
-        let old = write_old(&schema, &batches, Some(props));
+        let old = write_old(&schema, &batches, Some(&props));
         let (new_name, old_name) = (format!("{name}_new.parquet"), format!("{name}_old.parquet"));
         std::fs::write(dir.join(&new_name), &new).unwrap();
         std::fs::write(dir.join(&old_name), &old).unwrap();
@@ -981,11 +967,9 @@ fn write_descending_files() {
         )
         .unwrap();
 
-        let props = WriterProperties::builder()
-            .set_data_page_row_count_limit(100)
-            .set_write_batch_size(100)
-            .set_dictionary_enabled(dictionary)
-            .build();
+        let props = WriteOptions::new()
+            .with_data_page_rows(100)
+            .with_dictionary(dictionary);
 
         let batches = std::slice::from_ref(&batch);
         let new = write_new(&schema, batches, Some(props.clone()));
@@ -1000,7 +984,7 @@ fn write_descending_files() {
         }
 
         std::fs::write(format!("{dir}/desc_{name}_new.parquet"), &new).unwrap();
-        let old = write_old(&schema, batches, Some(props));
+        let old = write_old(&schema, batches, Some(&props));
         std::fs::write(format!("{dir}/desc_{name}_old.parquet"), &old).unwrap();
     }
 }
@@ -1124,31 +1108,21 @@ fn duckdb_bloom_filters_hold_every_value() {
         .collect();
 
     let mut sql = String::new();
-    use parquet::file::properties::BloomFilterPosition;
 
     for (pi, position) in [BloomFilterPosition::AfterRowGroup, BloomFilterPosition::End]
         .into_iter()
         .enumerate()
     {
-        let props = WriterProperties::builder()
-            .set_bloom_filter_enabled(true)
-            .set_bloom_filter_position(position)
-            .set_max_row_group_row_count(Some(rows_rg))
-            .set_dictionary_page_size_limit(if pi == 0 { 1 << 20 } else { 600 })
-            .set_writer_version(WriterVersion::PARQUET_1_0)
-            .build();
+        let props = WriteOptions::new()
+            .with_bloom_filter(Some(BloomFilterOptions::new()))
+            .with_bloom_filter_position(position)
+            .with_max_row_group_rows(Some(rows_rg))
+            .with_dictionary_page_bytes(if pi == 0 { 1 << 20 } else { 600 })
+            .with_data_page_version(DataPageVersion::V1);
 
         let new = bloom::write_new(&schema, &batches, props.clone()).unwrap();
-        let plain = bloom::write_new(
-            &schema,
-            &batches,
-            props
-                .clone()
-                .into_builder()
-                .set_bloom_filter_enabled(false)
-                .build(),
-        )
-        .unwrap();
+        let plain =
+            bloom::write_new(&schema, &batches, props.clone().with_bloom_filter(None)).unwrap();
 
         let flat_schema = Arc::new(Schema::new(
             cols.iter()
@@ -1171,7 +1145,7 @@ fn duckdb_bloom_filters_hold_every_value() {
             })
             .collect();
 
-        let old = bloom::write_old(&flat_schema, &flat_batches, props.clone()).unwrap();
+        let old = bloom::write_old(&flat_schema, &flat_batches, &props).unwrap();
         std::fs::write(dir.join(format!("old{pi}.parquet")), &old).unwrap();
         let nf = dir.join(format!("new{pi}.parquet"));
         let pf = dir.join(format!("plain{pi}.parquet"));

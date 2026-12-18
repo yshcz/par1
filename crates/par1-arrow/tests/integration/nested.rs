@@ -26,9 +26,6 @@ use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use rand::prelude::*;
 
-// ---------------------------------------------------------------------------
-// Random nested arrays
-
 fn field(name: &str, data_type: DataType, nullable: bool) -> FieldRef {
     Arc::new(Field::new(name, data_type, nullable))
 }
@@ -400,9 +397,6 @@ fn write_arrow_rs(batch: &RecordBatch, s: &Settings, rng: &mut StdRng) -> Bytes 
     writer.close().unwrap();
     Bytes::from(out)
 }
-
-// ---------------------------------------------------------------------------
-// Reads and their comparison
 
 /// The settings of one read, given to both readers.
 #[derive(Debug, Clone)]
@@ -970,9 +964,6 @@ fn invalid_utf8_of_leaves_is_replaced() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Rows that span pages
-
 /// The levels and values of one column chunk, read by the arrow-rs column
 /// reader.
 struct ChunkLevels {
@@ -1224,9 +1215,6 @@ fn rows_spanning_pages_match_arrow_rs() {
     assert!(mid_row > 100, "{mid_row} pages start inside a row");
 }
 
-// ---------------------------------------------------------------------------
-// Corrupted files
-
 /// Reads all of `file` with the par1 reader; whether it read without an
 /// error. A panic fails the test, naming `context`.
 fn read_corrupt(file: Bytes, batch_size: usize, context: &dyn std::fmt::Debug) -> Result<()> {
@@ -1440,9 +1428,6 @@ fn row_counts_of_leaves_are_checked() {
         assert!(result.is_err(), "{rows} {offset:?}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// Required nodes under optional ones, projections of leaves, and budgets
 
 /// A file of `batch`, as the arrow-rs writer writes it by default.
 fn write_default(batch: &RecordBatch) -> Bytes {

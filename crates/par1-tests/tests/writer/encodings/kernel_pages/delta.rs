@@ -5,9 +5,8 @@ use std::sync::Arc;
 use arrow::array::{
     ArrayRef, BooleanArray, FixedSizeBinaryArray, Int32Array, Int64Array, StringArray,
 };
+use par1_arrow::writer::{DataPageVersion, DeltaBinaryPackedOptions, Encoding};
 use par1_kernel::delta::{DeltaBitPackEncoder, DeltaInt, DeltaLayout};
-use parquet::basic::Encoding;
-use parquet::file::properties::{DeltaBinaryPackedEncoderOptions, WriterVersion};
 
 use super::*;
 
@@ -44,20 +43,19 @@ fn check_dbp<T: DeltaInt>(
     label: &str,
     values: &[T],
     array: &ArrayRef,
-    options: Option<DeltaBinaryPackedEncoderOptions>,
+    delta_options: Option<DeltaBinaryPackedOptions>,
     differences: &mut Vec<String>,
 ) {
-    let mut builder =
-        base_props(WriterVersion::PARQUET_2_0).set_encoding(Encoding::DELTA_BINARY_PACKED);
-    let layout = match options {
+    let mut opts = base_options(DataPageVersion::V2).with_encoding(Encoding::DELTA_BINARY_PACKED);
+    let layout = match delta_options {
         Some(o) => {
-            builder = builder.set_delta_binary_packed_encoder_options(o);
+            opts = opts.with_delta_binary_packed(o);
             DeltaLayout::try_new(o.block_size(), o.mini_blocks_per_block()).unwrap()
         }
         None => DeltaLayout::default_for::<T>(),
     };
 
-    let (encoding, expected) = reference_values(array, false, builder.build());
+    let (encoding, expected) = reference_values(array, false, &opts);
     assert_eq!(encoding, Encoding::DELTA_BINARY_PACKED);
     let chunking = Chunking::Random(values.len() as u64);
     let ours = encode_dbp(values, layout, chunking);
@@ -112,9 +110,14 @@ fn delta_binary_packed_layouts_match_reference() {
     let mut differences = vec![];
     let mut rng = Rng::new(2);
     for (block, miniblocks) in layouts {
-        let options = DeltaBinaryPackedEncoderOptions::try_new(block, miniblocks).unwrap();
+        let delta_options = DeltaBinaryPackedOptions::new(block, miniblocks);
+        delta_options.validate().unwrap();
         assert_eq!(
-            DeltaLayout::try_new(options.block_size(), options.mini_blocks_per_block()).unwrap(),
+            DeltaLayout::try_new(
+                delta_options.block_size(),
+                delta_options.mini_blocks_per_block()
+            )
+            .unwrap(),
             DeltaLayout::try_new(block, miniblocks).unwrap()
         );
 
@@ -125,7 +128,7 @@ fn delta_binary_packed_layouts_match_reference() {
                     &format!("i32 {name}"),
                     &values,
                     &array,
-                    Some(options),
+                    Some(delta_options),
                     &mut differences,
                 );
             }
@@ -136,7 +139,7 @@ fn delta_binary_packed_layouts_match_reference() {
                     &format!("i64 {name}"),
                     &values,
                     &array,
-                    Some(options),
+                    Some(delta_options),
                     &mut differences,
                 );
             }
@@ -154,7 +157,9 @@ fn delta_layouts_are_validated() {
     for (block, miniblocks) in [(0, 1), (64, 2), (128, 0), (128, 3), (128, 8), (384, 3)] {
         assert_eq!(
             DeltaLayout::try_new(block, miniblocks).is_ok(),
-            DeltaBinaryPackedEncoderOptions::try_new(block, miniblocks).is_ok(),
+            DeltaBinaryPackedOptions::new(block, miniblocks)
+                .validate()
+                .is_ok(),
             "{block} {miniblocks}"
         );
     }
@@ -163,8 +168,8 @@ fn delta_layouts_are_validated() {
     assert!(DeltaLayout::try_new(128, 8).is_err());
 }
 
-/// Version 2 pages of columns without a dictionary default to the encodings
-/// of the kernels, which `ArrowWriter` writes as when asked for them.
+/// Data Page v1 and v2 both default to `PLAIN` unless an encoding is configured
+/// explicitly; explicit kernel encodings match the reference under v2.
 #[test]
 fn version_2_defaults() {
     let ints: ArrayRef = Arc::new(Int64Array::from_iter_values((0..5000).map(|i| i * 7)));
@@ -186,23 +191,20 @@ fn version_2_defaults() {
         (flba, Encoding::DELTA_BYTE_ARRAY),
         (bools, Encoding::RLE),
     ] {
-        let default = reference_values(
+        let v1_default = par1_values(&array, false, &base_options(DataPageVersion::V1));
+        let v2_default = par1_values(&array, false, &base_options(DataPageVersion::V2));
+        let v2_plain = reference_values(
             &array,
             false,
-            base_props(WriterVersion::PARQUET_2_0).build(),
+            &options(Encoding::PLAIN, DataPageVersion::V2),
         );
+        assert_eq!(v1_default.0, Encoding::PLAIN);
+        assert_eq!(v2_default.0, Encoding::PLAIN);
+        assert_eq!(v2_default, v2_plain);
 
-        let explicit = reference_values(&array, false, props(encoding, WriterVersion::PARQUET_2_0));
-        assert_eq!(default.0, encoding);
-        assert_eq!(default, explicit);
-
-        // Version 1 pages default to PLAIN
-        let v1 = reference_values(
-            &array,
-            false,
-            base_props(WriterVersion::PARQUET_1_0).build(),
-        );
-
-        assert_eq!(v1.0, Encoding::PLAIN);
+        let explicit_par1 = par1_values(&array, false, &options(encoding, DataPageVersion::V2));
+        let explicit_ref = reference_values(&array, false, &options(encoding, DataPageVersion::V2));
+        assert_eq!(explicit_par1.0, encoding);
+        assert_eq!(explicit_par1, explicit_ref);
     }
 }

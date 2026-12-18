@@ -25,9 +25,12 @@ mod common;
 use std::hint::black_box;
 
 use arrow_array::RecordBatch;
+use arrow_schema::Schema;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1::{ParquetError, ParquetErrorKind};
-use par1_arrow::writer::{ParquetWriter, WriteOptions};
+use par1_arrow::schema::arrow_to_parquet_schema;
+use par1_arrow::writer::{ColumnOptions, DataPageVersion, Encoding, ParquetWriter, WriteOptions};
+use par1_format::types::PhysicalType;
 use parquet::file::properties::WriterProperties as OldProperties;
 
 use common::{cases, props, rows, selected};
@@ -39,6 +42,35 @@ fn write_old(batch: &RecordBatch, props: &OldProperties, out: &mut Vec<u8>) {
         parquet::arrow::ArrowWriter::try_new(&mut *out, batch.schema(), props).unwrap();
     writer.write(batch).unwrap();
     black_box(writer.close().unwrap());
+}
+
+/// Matches `parquet`'s `PARQUET_2_0` fallback encoding defaults per leaf column
+/// via public [`WriteOptions`] so V2 timings stay apples-to-apples.
+fn options_for_schema(base: &WriteOptions, schema: &Schema) -> WriteOptions {
+    if base.data_page_version() != DataPageVersion::V2 {
+        return base.clone();
+    }
+    let Ok(parquet_schema) = arrow_to_parquet_schema(schema, base.coerce_types(), None) else {
+        return base.clone();
+    };
+    let mut opts = base.clone();
+    for col in parquet_schema.columns() {
+        let encoding = match col.physical_type() {
+            PhysicalType::BOOLEAN => Some(Encoding::RLE),
+            PhysicalType::INT32 | PhysicalType::INT64 => Some(Encoding::DELTA_BINARY_PACKED),
+            PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                Some(Encoding::DELTA_BYTE_ARRAY)
+            }
+            _ => None,
+        };
+        if let Some(encoding) = encoding {
+            opts = opts.with_column(
+                col.path().clone(),
+                ColumnOptions::new().with_encoding(encoding),
+            );
+        }
+    }
+    opts
 }
 
 fn write_new(
@@ -63,6 +95,7 @@ fn bench(c: &mut Criterion) {
         }
 
         let batch = make();
+        let props = options_for_schema(&props, &batch.schema());
         let mut out = Vec::with_capacity(batch.get_array_memory_size() * 2 + (1 << 20));
         write_old(&batch, &old_props, &mut out);
         let old_size = out.len();
@@ -109,6 +142,7 @@ fn best_of(reps: usize) {
         }
 
         let batch = make();
+        let props = options_for_schema(&props, &batch.schema());
         let mut out = Vec::with_capacity(batch.get_array_memory_size() * 2 + (1 << 20));
 
         if write_new(&batch, &props, &mut out).is_err() {

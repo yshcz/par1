@@ -1,21 +1,17 @@
-//! The cost of a `write` follows the batch's rows, not the buffers it
-//! shares with other batches: a large Arrow dictionary shared by many small
-//! batches (slices of one `DictionaryArray`, as a reader of a
-//! dictionary-encoded file or an IPC stream hands them out), and slices of one
-//! list array, which keep its whole child. Those that compare with
-//! `parquet`'s writer are ignored, as they time writes:
+//! Measure how write time scales with the number of rows in a slice.
+//! The inputs share large Arrow dictionaries or list child arrays. Growing
+//! the shared buffers tenfold should have little effect on the time to write
+//! the same rows.
 //!
-//! cargo test --release -p par1-writer --test shared_buffers_perf -- --ignored --nocapture
-//!
-//! The others compare this writer with itself: the same batches over a
-//! shared layer ten times as large must take about as long.
+//! The timing comparisons with `parquet` are ignored by default. Run them with
+//! `cargo test --release -p par1-tests --test writer verification::shared_buffers_perf:: -- --ignored --nocapture`.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use arrow::array::*;
 use arrow::datatypes::*;
-use parquet::file::properties::WriterProperties;
+use par1_arrow::writer::ParquetWriter;
 
 fn seconds<W: FnOnce()>(f: W) -> f64 {
     let t = Instant::now();
@@ -47,23 +43,16 @@ fn compare(
         .map(|i| all.slice(i * batch_rows, batch_rows))
         .collect();
 
-    let props = WriterProperties::builder().build();
     let new = seconds(|| {
-        let mut w =
-            par1_compat::ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props.clone()))
-                .unwrap();
+        let mut w = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
 
         parts.iter().for_each(|b| w.write(b).unwrap());
-        w.close().unwrap();
+        w.finish().unwrap();
     });
 
     let old = seconds(|| {
-        let mut w = parquet::arrow::ArrowWriter::try_new(
-            Vec::new(),
-            Arc::clone(&schema),
-            Some(props.clone()),
-        )
-        .unwrap();
+        let mut w =
+            parquet::arrow::ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None).unwrap();
 
         parts.iter().for_each(|b| w.write(b).unwrap());
         w.close().unwrap();
@@ -130,26 +119,19 @@ fn sliced_lists(
     let all = RecordBatch::try_new(Arc::clone(&schema), vec![list]).unwrap();
     let per = lists / batches;
     let parts: Vec<RecordBatch> = (0..batches).map(|i| all.slice(i * per, per)).collect();
-    let props = WriterProperties::builder().build();
     let new = seconds(|| {
-        let mut w =
-            par1_compat::ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), Some(props.clone()))
-                .unwrap();
+        let mut w = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
 
         parts.iter().for_each(|b| w.write(b).unwrap());
-        w.close().unwrap();
+        w.finish().unwrap();
     });
 
     let old = if !reference {
         f64::NAN
     } else {
         seconds(|| {
-            let mut w = parquet::arrow::ArrowWriter::try_new(
-                Vec::new(),
-                Arc::clone(&schema),
-                Some(props.clone()),
-            )
-            .unwrap();
+            let mut w = parquet::arrow::ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None)
+                .unwrap();
 
             parts.iter().for_each(|b| w.write(b).unwrap());
             w.close().unwrap();
@@ -246,10 +228,9 @@ fn best_of_three(schema: &SchemaRef, batches: &[RecordBatch]) -> f64 {
     (0..3)
         .map(|_| {
             seconds(|| {
-                let mut w = par1_compat::ArrowWriter::try_new(Vec::new(), Arc::clone(schema), None)
-                    .unwrap();
+                let mut w = ParquetWriter::try_new(Vec::new(), Arc::clone(schema)).unwrap();
                 batches.iter().for_each(|b| w.write(b).unwrap());
-                w.close().unwrap();
+                w.finish().unwrap();
             })
         })
         .fold(f64::INFINITY, f64::min)

@@ -12,8 +12,7 @@ use arrow::array::*;
 use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::*;
 use helpers::pick;
-use parquet::basic::Encoding;
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
+use par1_arrow::writer::{DataPageVersion, Encoding, StatisticsLevel, WriteOptions};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -163,25 +162,25 @@ fn case(seed: u64) -> Vec<String> {
     )]));
 
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![col]).unwrap();
-    let mut b = WriterProperties::builder().set_statistics_enabled(pick(
+    let mut b = WriteOptions::new().with_statistics(pick(
         &mut rng,
-        &[EnabledStatistics::Page, EnabledStatistics::Chunk],
+        &[StatisticsLevel::Page, StatisticsLevel::Chunk],
     ));
 
     if rng.random_bool(0.4) {
-        b = b.set_dictionary_enabled(false);
+        b = b.with_dictionary(false);
     }
 
     if rng.random_bool(0.4) {
-        b = b.set_writer_version(WriterVersion::PARQUET_2_0);
+        b = b.with_data_page_version(DataPageVersion::V2);
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_dictionary_page_size_limit(pick(&mut rng, &[1, 200]));
+        b = b.with_dictionary_page_bytes(pick(&mut rng, &[1, 200]));
     }
 
     if rng.random_bool(0.3) {
-        b = b.set_data_page_row_count_limit(pick(&mut rng, &[1, 7, 100]));
+        b = b.with_data_page_rows(pick(&mut rng, &[1, 7, 100]));
     }
 
     if rng.random_bool(0.3) {
@@ -194,11 +193,10 @@ fn case(seed: u64) -> Vec<String> {
             ],
         );
 
-        b = b.set_encoding(enc);
+        b = b.with_encoding(enc);
     }
 
-    let p = b.build();
-    invariants::reference::compare_with_reference(&schema, &[batch], &p)
+    invariants::reference::compare_with_reference(&schema, &[batch], &b)
 }
 
 #[test]

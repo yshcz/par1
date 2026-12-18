@@ -211,10 +211,6 @@ fn sync_read_ranges_wrong_len_cleans_up_scheduler() {
     dispatcher.core.scheduler.assert_invariants();
 }
 
-// ---------------------------------------------------------------------------
-// AsyncDispatcher tests
-// ---------------------------------------------------------------------------
-
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};

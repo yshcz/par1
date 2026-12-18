@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::*;
 use arrow::datatypes::*;
-use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
-use parquet::file::properties::WriterProperties;
+use par1_arrow::writer::{BrotliLevel, Compression, Encoding, GzipLevel, WriteOptions, ZstdLevel};
 use rand::rngs::StdRng;
 
 use super::flba::{drawn_ids, flba_array};
@@ -135,38 +134,31 @@ pub const DICTIONARY_SCENARIOS: [Scenario; 4] = [
 impl Scenario {
     /// The ids of the values of a chunk of this scenario (see [`array_of`]),
     /// with the writer properties.
-    pub fn input(self, nullable: bool, rng: &mut StdRng) -> (Vec<Option<u64>>, WriterProperties) {
+    pub fn input(self, nullable: bool, rng: &mut StdRng) -> (Vec<Option<u64>>, WriteOptions) {
         let null_density = if nullable { 0.2 } else { 0.0 };
         let valid = |i: u64| !nullable || i % 5 != 2;
-        let builder = WriterProperties::builder();
+        let opts = WriteOptions::new();
 
         match self {
             Self::Kept | Self::Disabled => (
                 drawn_ids(8000, null_density, 50, rng),
-                builder
-                    .set_dictionary_enabled(self == Self::Kept)
-                    .set_data_page_row_count_limit(2000)
-                    .build(),
+                opts.with_dictionary(self == Self::Kept)
+                    .with_data_page_rows(2000),
             ),
             Self::Abandoned => (
                 (0..20_000)
                     .map(|i| valid(i).then_some(i * 7919 % 60_000))
                     .collect(),
-                builder.build(),
+                opts,
             ),
             Self::Fallback => (
                 (0..6000).map(|i| valid(i).then_some(i / 4)).collect(),
-                builder
-                    .set_dictionary_page_size_limit(400)
-                    .set_data_page_row_count_limit(1000)
-                    .build(),
+                opts.with_dictionary_page_bytes(400)
+                    .with_data_page_rows(1000),
             ),
             Self::SinglePage => (
                 drawn_ids(3000, null_density, 200, rng),
-                builder
-                    .set_dictionary_enabled(false)
-                    .set_encoding(Encoding::PLAIN)
-                    .build(),
+                opts.with_dictionary(false).with_encoding(Encoding::PLAIN),
             ),
         }
     }

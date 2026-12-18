@@ -107,9 +107,6 @@ fn eval_dynamic_snapshot(
     filter_column(column, None, &snapshot)
 }
 
-// ---------------------------------------------------------------------------
-// 1. UInt8 Eq(-1) + null_allowed = true folding & IsNull AND Eq(7, true)
-
 #[test]
 fn uint8_out_of_domain_folding_and_null_conjunction() {
     let (descr, mapping) = make_schema(vec![prim(
@@ -236,9 +233,6 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         vec![false, true, false]
     );
 }
-
-// ---------------------------------------------------------------------------
-// 2. Float ±0.0, NaN, and exhaustive Float16 rounding
 
 #[test]
 fn float_sql_semantics_f16_f32_f64() {
@@ -444,9 +438,6 @@ fn float_sql_semantics_f16_f32_f64() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3. Utf8Mode::Replace capability guards & post-replacement evaluation
-
 #[test]
 fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
     let (descr, mapping) = make_schema(vec![prim(
@@ -555,9 +546,6 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         vec![false, true, false]
     );
 }
-
-// ---------------------------------------------------------------------------
-// 4. Decimal32/64/128/256 with Int128 & signed BE Bytes (b"" == 0)
 
 #[test]
 fn decimals_be_bytes_empty_zero_and_bloom_guard() {
@@ -732,9 +720,6 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         vec![true, false, false]
     );
 }
-
-// ---------------------------------------------------------------------------
-// 5. INT32 DATE -> Date64 (Euclidean day rounding) & INT64 -> Date64
 
 #[test]
 fn date64_from_int32_days_and_int64_ms() {
@@ -938,9 +923,6 @@ fn date64_from_int32_days_and_int64_ms() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 6. LossyTarget / SortOrder::UNDEFINED / BOOLEAN Bloom guards
-
 #[test]
 fn lossy_undefined_and_boolean_pruning_capability_guards() {
     let descr = SchemaDescriptor::new(
@@ -1031,9 +1013,6 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
     assert_eq!(c_geo.caps, PruneCaps::NONE);
 }
 
-// ---------------------------------------------------------------------------
-// 7. optional struct s { required int x; } with s = NULL & child slot 0
-
 #[test]
 fn struct_ancestor_null_synthesis_and_non_flat_detection() {
     // optional group s { required int32 x; } -> x has max_def_level == 1, max_rep_level == 0!
@@ -1107,9 +1086,6 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
         .expect("expected INT32");
     assert_eq!(values[1], 0);
 }
-
-// ---------------------------------------------------------------------------
-// 8. Repeated leaf (max_rep > 0) rejected with InvalidInput at compile time
 
 #[test]
 fn repeated_leaf_and_invalid_targets_rejected() {
@@ -1226,9 +1202,6 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         ));
     }
 }
-
-// ---------------------------------------------------------------------------
-// 9. Dictionary values, opaque callbacks, dynamic predicates, and fixed order
 
 struct Mod2Eval {
     allow_null: bool,
