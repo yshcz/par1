@@ -17,7 +17,8 @@ use super::{
 // Target resolution & nested target policy
 
 /// Resolves `target` against `ctl`, rejecting missing/ambiguous targets and
-/// repeated leaves (`max_rep_level > 0`) with [`ParquetError::InvalidInput`].
+/// repeated leaves (`max_rep_level > 0`) with
+/// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
 pub(crate) fn resolve_target(
     ctl: &CompileCtl<'_>,
     target: &ColumnTarget,

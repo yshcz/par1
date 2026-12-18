@@ -7,10 +7,6 @@ mod dictionary;
 mod differential;
 mod generate;
 mod hostile;
-#[expect(
-    unsafe_code,
-    reason = "unit tests construct unchecked IR inputs to test edge invariants"
-)]
 mod leaf;
 mod memory;
 mod utf8;

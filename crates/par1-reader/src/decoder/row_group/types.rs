@@ -94,7 +94,8 @@ pub(crate) struct BoundLeaf {
 
 /// A logical column of a read (output or filter-only): the leaves it decodes,
 /// the native column type, and for a nested field how its leaves are assembled.
-/// Shared by [`FileDecoder`](crate::FileDecoder) and its [`RowGroupDecoder`]s.
+/// Shared by [`FileDecoder`](crate::FileDecoder) and its
+/// [`RowGroupDecoder`](super::RowGroupDecoder)s.
 #[derive(Debug)]
 pub(crate) struct BoundColumn {
     /// The leaves, in schema order: one for a flat column, those of `nested`
@@ -450,8 +451,9 @@ impl OutputBuffer {
     }
 }
 
-/// Counters transferred from a partly-decoded [`RowGroupDecoder`] back to
-/// [`FileDecoder`](super::FileDecoder) on mid-row-group hand-off.
+/// Counters transferred from a partly-decoded
+/// [`RowGroupDecoder`](super::RowGroupDecoder) back to
+/// [`FileDecoder`](crate::FileDecoder) on mid-row-group hand-off.
 pub(crate) struct HandoffStats {
     pub(crate) metrics: DecodeMetrics,
     pub(crate) filter_metrics: Vec<FilterMetrics>,
@@ -461,7 +463,8 @@ pub(crate) struct HandoffStats {
 }
 
 /// Tracks distinct candidate and surviving payload pages (both counts for
-/// [`RowGroupReport::pages_survival_ratio`] and compressed bytes for adaptive
+/// [`RowGroupReport::pages_survival_ratio`](crate::RowGroupReport::pages_survival_ratio)
+/// and compressed bytes for adaptive
 /// fetch policy decisions), recorded per window right after filter evaluation
 /// (before `OFFSET`/`LIMIT`) and reset on mid-RG hand-off.
 #[derive(Debug)]
@@ -962,7 +965,8 @@ pub(crate) struct RowGroupInit {
     /// stops before any skipped run that omits a sparse page.
     pub(crate) leaf_page_indexes: Vec<ValidatedOffsetIndex>,
     /// Validated `OffsetIndex`es of payload (output-only, or output) leaves
-    /// used to measure [`RowGroupReport::pages_survival_ratio`].
+    /// used to measure
+    /// [`RowGroupReport::pages_survival_ratio`](crate::RowGroupReport::pages_survival_ratio).
     pub(crate) payload_page_indexes: Vec<(usize, ValidatedOffsetIndex)>,
     /// Whether dictionary-page filter pre-evaluation and whole-page skipping
     /// are enabled (`PruningOptions::dictionary_pages`).

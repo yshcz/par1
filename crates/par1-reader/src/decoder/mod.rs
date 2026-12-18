@@ -83,7 +83,7 @@ fn bloom_request_intent(front_rg: usize, req: &IoRequest) -> IoIntent {
     }
 }
 
-/// The settings [`ReadOptions`](crate::ReadOptions) gathers, read by the
+/// The settings [`ReadOptions`] gathers, read by the
 /// [`FileDecoder`].
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSettings {

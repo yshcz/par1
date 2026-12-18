@@ -1,4 +1,4 @@
-//! Safe page-decoder handles ([`DataPage`], [`DictKeysPage`], [`LevelsPage`],
+//! Page-decoder handles ([`DataPage`], [`DictKeysPage`], [`LevelsPage`],
 //! [`OwnedLevels`]) pairing owned page buffers with lifetime-free decoder
 //! states bound per batch or extent.
 

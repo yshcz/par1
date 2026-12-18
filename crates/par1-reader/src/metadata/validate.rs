@@ -76,7 +76,8 @@ const PARQUET_816_PADDING: u64 = 100;
 ///
 /// Fails on a negative offset or size, an empty chunk, an end that
 /// overflows or lies past the end of the file, and a chunk in another file
-/// (`file_path`), which is [`ParquetError::NYI`].
+/// (`file_path`), which is
+/// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
 pub(crate) fn chunk_range(meta: ColumnChunkRef<'_>, file_size: u64) -> Result<Range<u64>> {
     if meta.file_path().is_some_and(|p| !p.is_empty()) {
         return crate::nyi("Reading column chunks in other files (ColumnChunk.file_path)");

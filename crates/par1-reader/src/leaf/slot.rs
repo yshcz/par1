@@ -14,7 +14,9 @@ use par1_kernel::levels::nested::{RowSkip, SlotLevels, count_ge, slot_bits};
 
 use super::header::PageHeaderStream;
 use super::mask::project_mask;
-pub(crate) use super::pinned::{DataPage, DictKeysPage, LevelsPage, OwnedLevels, not_a_row_start};
+pub(crate) use super::page_handles::{
+    DataPage, DictKeysPage, LevelsPage, OwnedLevels, not_a_row_start,
+};
 use super::sparse_dict::flush_pending_dict;
 use crate::page::{DataHeader, DataKind, DecompressingPage, PageBuffer, Pages};
 use crate::selection::MaskSlice;
@@ -287,7 +289,7 @@ impl StreamPage {
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "forwards streaming tile source and pinned levels into DirectPack selection"
+        reason = "forwards streaming tile source and owned levels into DirectPack selection"
     )]
     pub(crate) fn select_plain_views_direct_pack(
         &mut self,
@@ -357,7 +359,7 @@ impl PageSlot {
         }
     }
 
-    /// Opens and pins a Data Page v2's uncompressed definition levels into
+    /// Opens a Data Page v2's uncompressed definition levels into
     /// [`PageStage::LevelsOpened`] without decompressing its value payload.
     pub(crate) fn open_v2_levels(
         header: DataHeader,
@@ -385,7 +387,7 @@ impl PageSlot {
     }
 
     /// Transitions a dictionary-keys-only page into a materialized [`PageSlot`]
-    /// pinned to the same backing [`PageBuffer`].
+    /// backed by the same [`PageBuffer`].
     #[inline]
     pub(crate) fn from_dict_keys(
         dict_page: DictKeysPage,
@@ -495,7 +497,8 @@ impl PageSlot {
         Ok((slot, body_bytes))
     }
 
-    /// Pins an already-decompressed `buffer` into [`PageStage::Materialized`].
+    /// Materializes an already-decompressed `buffer` into
+    /// [`PageStage::Materialized`].
     pub(crate) fn from_buffer(
         stream: &mut PageHeaderStream,
         family: &mut dyn DynValueDecoder,

@@ -7,8 +7,12 @@
 //!   classification shared with [`crate::nested`].
 //! - [`mask`]: run counting, byte compaction, and level-to-value mask
 //!   projection shared across row-aligned and repeated selective reads.
+//! - [`page_handles`]: owned page-decoder handles ([`DataPage`](page_handles::DataPage),
+//!   [`DictKeysPage`](page_handles::DictKeysPage), [`LevelsPage`](page_handles::LevelsPage),
+//!   [`OwnedLevels`](page_handles::OwnedLevels)) pairing page buffers with
+//!   lifetime-free decoder states.
 //! - [`slot`]: non-generic 5-stage monotonic [`PageSlot`](slot::PageSlot)
-//!   state machine and pinned level/value slot emission helpers.
+//!   state machine and level/value slot emission helpers.
 //! - [`sparse_dict`]: deferred sparse dictionary eligibility, key staging, and
 //!   flushing helpers over [`PendingSparseDict`](crate::value::PendingSparseDict).
 //! - [`spent`]: single error/panic-poisoning guard shared by
@@ -19,7 +23,7 @@
 
 pub(crate) mod header;
 pub(crate) mod mask;
-mod pinned;
+mod page_handles;
 pub(crate) mod row_aligned;
 mod select;
 pub(crate) mod slot;
@@ -246,7 +250,7 @@ impl FlatLeafDecoder {
             #[cfg(test)]
             converter: ArrowColumnConverter::new(
                 par1_arrow::convert::type_to_arrow(data_type)
-                    .expect("decoder target has an Arrow representation"),
+                    .expect("test target converts to Arrow"),
             ),
         }
     }
@@ -260,7 +264,8 @@ impl FlatLeafDecoder {
         self.inner.run(|leaf| f(leaf))
     }
 
-    /// Reads the next rows, at most `n`, as an Arrow array.
+    /// Reads the next rows, at most `n`, converting the decoded IR column to an
+    /// Arrow array for tests.
     #[cfg(test)]
     pub(crate) fn read(&mut self, n: usize) -> Result<ArrayRef> {
         let column = self.read_ir(n)?;
