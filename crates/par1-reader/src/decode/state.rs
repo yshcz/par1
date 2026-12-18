@@ -642,6 +642,21 @@ impl DecodeState {
         }
     }
 
+    /// Records pre-`OFFSET`/pre-`LIMIT` decoded-row and survivor counters once
+    /// when active filter evaluation completes on `win`, so subsequent window
+    /// splits (`LIMIT` truncation, batch sizing, or page-gap narrowing) neither
+    /// shrink `rows_decoded` / `pages_survival_ratio` nor double-count tails.
+    pub(super) fn record_filtered_window_metrics(&mut self, win: &mut RowWindow) {
+        if win.filter_accounted {
+            return;
+        }
+        win.filter_accounted = true;
+        let cur_len = win.sel.len();
+        let survivors = win.sel.selected_count();
+        self.metrics.decode.rows_decoded += cur_len as u64;
+        self.metrics.total_survivors += survivors;
+    }
+
     /// Records candidate (pre-filter) and surviving (post-filter) payload pages
     /// for `win` once filter evaluation finishes, before `OFFSET`/`LIMIT`.
     pub(super) fn record_payload_pages_for_window(&mut self, win: &mut RowWindow) {
@@ -654,14 +669,18 @@ impl DecodeState {
         }
     }
 
-    /// Commits `budget` against `survivors` and returns how many survivors to
-    /// skip and emit.
+    /// Commits `budget` against `survivors` (adding survivor counts only when
+    /// not already recorded on filter completion) and returns how many
+    /// survivors to skip and emit.
     pub(super) fn commit_window_survivors(
         &mut self,
         survivors: usize,
+        filter_accounted: bool,
         budget: &mut RowBudget,
     ) -> (usize, usize) {
-        self.metrics.total_survivors += survivors;
+        if !filter_accounted {
+            self.metrics.total_survivors += survivors;
+        }
         let skip = budget.offset.min(survivors);
         budget.offset -= skip;
         self.metrics.offset_consumed += skip;
