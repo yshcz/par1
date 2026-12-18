@@ -156,6 +156,47 @@ pub fn compact_bytes_into(
     }
 }
 
+/// Appends `chunks`'s selected elements from `src` directly into `out`'s
+/// reserved spare capacity without pre-zeroing, returning the number written.
+///
+/// # Panics
+///
+/// Panics if `bits > src.len()` or `chunks.count_ones() > out.capacity() - out.len()`.
+#[inline]
+pub(crate) fn extend_compacted<T: Copy>(
+    src: &[T],
+    chunks: &BitChunks<'_>,
+    out: &mut Vec<T>,
+) -> usize {
+    assert!(
+        checked_chunk_bits(chunks) <= src.len(),
+        "source range exceeds slice"
+    );
+    let selected = chunks.count_ones();
+    let base = out.len();
+    assert!(
+        out.capacity() - base >= selected,
+        "destination spare capacity insufficient"
+    );
+    // SAFETY: [local] `src` and `out` are disjoint, `src` holds at least `bits`
+    // elements, `out` has `>= selected` spare slots, and `compact_unaligned`
+    // initializes exactly `selected` contiguous `T` slots at `out.as_mut_ptr().add(base)`.
+    #[expect(
+        unsafe_code,
+        reason = "entry-checked out-of-place bitmask compaction into Vec spare capacity"
+    )]
+    unsafe {
+        let written = compact_unaligned::<T>(
+            src.as_ptr().cast::<u8>(),
+            chunks,
+            out.as_mut_ptr().add(base).cast::<u8>(),
+        );
+        debug_assert_eq!(written, selected);
+        out.set_len(base + written);
+        written
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +240,31 @@ mod tests {
             assert_eq!(n3, expected_idx.len());
             assert_eq!(&padded[..expected.len()], expected.as_slice());
         }
+
+        let src_u128: Vec<u128> = (0..total as u128).map(|i| i * 0x10001 + 7).collect();
+        let expected_u128: Vec<u128> = expected_idx.iter().map(|&i| src_u128[i]).collect();
+        let mut out_u128 = Vec::<u128>::with_capacity(1 + expected_u128.len());
+        out_u128.push(0xDEAD_BEEF);
+        let n_ext = extend_compacted(&src_u128, &chunks, &mut out_u128);
+        assert_eq!(n_ext, expected_u128.len());
+        assert_eq!(out_u128[0], 0xDEAD_BEEF);
+        assert_eq!(&out_u128[1..], expected_u128.as_slice());
+
+        let mut short_cap = Vec::<u128>::with_capacity(expected_u128.len() - 1);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                extend_compacted(&src_u128, &chunks, &mut short_cap);
+            }))
+            .is_err()
+        );
+        assert!(short_cap.is_empty());
+        let mut ok_cap = Vec::<u128>::with_capacity(expected_u128.len());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                extend_compacted(&src_u128[..total - 1], &chunks, &mut ok_cap);
+            }))
+            .is_err()
+        );
+        assert!(ok_cap.is_empty());
     }
 }

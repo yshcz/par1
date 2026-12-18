@@ -32,6 +32,7 @@ mod layout;
 mod raw;
 mod spare;
 
+pub(crate) use compact::extend_compacted;
 pub use compact::{compact_bytes_in_place, compact_bytes_into};
 pub use layout::MAX_BUF_ALIGN;
 pub(crate) use layout::MAX_BUF_ALIGN_LOG2;
