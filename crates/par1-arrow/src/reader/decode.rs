@@ -10,7 +10,7 @@ use bytes::Bytes;
 use super::{
     AsyncReadAt, DecodeMetrics, FetchPolicy, Filter, FilterOrder, IoFuture, IoHints, IoRequest,
     MemoryUsage, OpenOptions, PollDecode, PreparedMetadata, Projection, PruningOptions, ReadAt,
-    RequestId, Result, RowGroupReport, RowGroupSpec, VirtualColumn,
+    RequestId, Result, RowGroupSpec, VirtualColumn,
 };
 
 /// Temporarily overrides `hints()` while `open_with` reads the file footer.
@@ -62,14 +62,11 @@ impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
 /// Pull-driven Arrow Parquet decoder that performs no I/O directly.
 ///
 /// Construct a decoder from [`PreparedMetadata`] and [`ReadOptions`] with
-/// [`Self::try_new`], then drive it in one of two ways:
-///
-/// - In-place decoding: call [`Self::poll_batch`] to receive Arrow
-///   [`RecordBatch`]es directly, including late-materialization fetch policies.
-/// - Parallel row-group handoff: call [`Self::poll_row_group`] to take each
-///   ready, `Send + 'static` [`RowGroupDecoder`] and run it on a worker
-///   thread, optionally feeding its [`RowGroupReport`] back via
-///   [`Self::report_row_group`].
+/// [`Self::try_new`], then drive it via [`Self::poll_batch`] to receive Arrow
+/// [`RecordBatch`]es directly, including late-materialization fetch policies.
+/// To decode row groups in parallel across threads or tasks, clone
+/// [`PreparedMetadata`] and drive independent [`FileDecoder`] instances with
+/// disjoint row-group plans.
 ///
 /// Whenever polling returns [`PollDecode::NeedIo`], call
 /// [`Self::drain_requests`] to fetch pending [`IoRequest`] byte ranges
@@ -173,26 +170,6 @@ impl FileDecoder {
         &self.metadata
     }
 
-    /// Advances the decoder until an independent row group is available.
-    pub fn poll_row_group(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
-        self.check_failed()?;
-        Ok(match self.native.poll_row_group()? {
-            PollDecode::Ready(native) => PollDecode::Ready(RowGroupDecoder {
-                converter: ArrowBatchConverter::with_schemas(
-                    Arc::clone(native.schema()),
-                    Arc::clone(self.converter.schema()),
-                ),
-                native,
-                done: false,
-            }),
-            PollDecode::NeedIo => PollDecode::NeedIo,
-            PollDecode::RowGroupSkipped { row_group, reason } => {
-                PollDecode::RowGroupSkipped { row_group, reason }
-            }
-            PollDecode::Finished => PollDecode::Finished,
-        })
-    }
-
     /// Advances the decoder until another Arrow batch is available.
     pub fn poll_batch(&mut self) -> Result<PollDecode<RecordBatch>> {
         self.check_failed()?;
@@ -268,29 +245,15 @@ impl FileDecoder {
         self.native.fail(id, error);
     }
 
-    /// Takes the [`RowGroupReport`] of a [`RowGroupDecoder`] produced by
-    /// [`Self::poll_row_group`].
-    ///
-    /// Merges the row group's counters into [`Self::metrics`] and feeds its
-    /// filter metrics and page survival ratio into adaptive filter ordering
-    /// ([`FilterOrder::Adaptive`]) and fetch scheduling
-    /// ([`FetchPolicy::Adaptive`]) for subsequent row groups. Reporting is
-    /// optional and strictly advisory; omitting, duplicating, or reordering
-    /// reports never affects global `offset` or `limit` accounting.
-    pub fn report_row_group(&mut self, report: RowGroupReport) {
-        self.native.report_row_group(report);
-    }
-
-    /// The next row group of the plan not yet handed out or reported, if
-    /// any; it may still turn out to be skipped (by the offset or the
-    /// limit).
+    /// The next row group of the plan not yet completed or skipped, if any;
+    /// it may still turn out to be skipped (by the offset or the limit).
     pub fn next_row_group(&self) -> Option<usize> {
         self.native.next_row_group()
     }
 
-    /// Whether no row group is partly handed out, so that a plan change
-    /// applies from the next row group on: [`Self::poll_batch`] has not
-    /// returned some, but not all, of the batches of a row group.
+    /// Whether no row group is partly emitted, so that a plan change applies
+    /// from the next row group on: [`Self::poll_batch`] has not returned some,
+    /// but not all, of the batches of a row group.
     pub fn is_at_row_group_boundary(&self) -> bool {
         self.native.is_at_row_group_boundary()
     }
@@ -302,20 +265,19 @@ impl FileDecoder {
     /// offset and the limit, which go on to the next row groups. Returns
     /// whether it was skipped. Constant time.
     ///
-    /// Row group decoders handed out already, and the rest of the row group
-    /// [`Self::poll_batch`] decodes, are not affected.
+    /// The rest of any row group [`Self::poll_batch`] is currently decoding
+    /// is not affected.
     pub fn skip_row_group(&mut self, row_group: usize) -> bool {
         self.native.skip_row_group(row_group)
     }
 
-    /// Turns row filters on or off for upcoming, not-yet-handed-off
-    /// occurrences of `row_group` in the plan.
+    /// Turns row filters on or off for upcoming occurrences of `row_group` in
+    /// the plan.
     ///
-    /// Leaves any already handed-out [`RowGroupDecoder`] and any in-progress
-    /// row group being decoded by [`Self::poll_batch`] untouched. Returns
-    /// `true` if at least one upcoming occurrence changed, or `false` if no
-    /// filters are configured, `row_group` was skipped or already passed, or
-    /// its setting already matched `enabled`.
+    /// Leaves any in-progress row group being decoded by [`Self::poll_batch`]
+    /// untouched. Returns `true` if at least one upcoming occurrence changed,
+    /// or `false` if no filters are configured, `row_group` was skipped or
+    /// already passed, or its setting already matched `enabled`.
     pub fn set_row_group_filter_enabled(&mut self, row_group: usize, enabled: bool) -> bool {
         self.native.set_row_group_filter_enabled(row_group, enabled)
     }
@@ -324,10 +286,9 @@ impl FileDecoder {
     /// never grows.
     ///
     /// The rows count from the next one [`Self::poll_batch`] returns, the
-    /// rest of a row group it decodes included; the rows of row group decoders
-    /// [`Self::poll_row_group`] handed out already are not counted (each such
-    /// decoder returns the rows it was handed out with). Row groups the new
-    /// limit does not reach are reported as [`SkipReason::LimitReached`](super::SkipReason::LimitReached).
+    /// rest of a row group it decodes included. Row groups the new limit does
+    /// not reach are reported as
+    /// [`SkipReason::LimitReached`](super::SkipReason::LimitReached).
     pub fn tighten_limit(&mut self, remaining_rows: usize) {
         self.native.tighten_limit(remaining_rows);
     }
@@ -338,76 +299,12 @@ impl FileDecoder {
         self.native.memory_usage()
     }
 
-    /// Cumulative [`DecodeMetrics`] for the read so far, combining row groups
-    /// decoded in place, reported [`RowGroupDecoder`]s, and skipped row
-    /// groups, including page counters ([`DecodeMetrics::pages_decompressed`]
-    /// and [`DecodeMetrics::pages_skipped`]).
+    /// Cumulative [`DecodeMetrics`] for the read so far, combining decoded and
+    /// skipped row groups, including page counters
+    /// ([`DecodeMetrics::pages_decompressed`] and
+    /// [`DecodeMetrics::pages_skipped`]).
     pub fn metrics(&self) -> DecodeMetrics {
         self.native.metrics()
-    }
-}
-
-/// Self-contained decoder for one Parquet row group, yielding Arrow
-/// [`RecordBatch`]es via [`Iterator`].
-///
-/// Returned by [`FileDecoder::poll_row_group`] once the row group's column
-/// bytes are resident. Because `RowGroupDecoder` owns its chunk buffers and is
-/// `Send + 'static`, a coordinator can hand each instance to a worker thread
-/// or task while continuing to fetch subsequent row groups. Iteration stops
-/// after the first error; call [`Self::into_report`] when finished to feed
-/// counters and adaptive statistics back to [`FileDecoder::report_row_group`].
-#[derive(Debug)]
-pub struct RowGroupDecoder {
-    native: par1_reader::RowGroupDecoder,
-    converter: ArrowBatchConverter,
-    done: bool,
-}
-
-impl RowGroupDecoder {
-    /// The projected Arrow schema.
-    pub fn schema(&self) -> &SchemaRef {
-        self.converter.schema()
-    }
-
-    /// The row group this decoder decodes.
-    pub fn row_group(&self) -> usize {
-        self.native.row_group()
-    }
-
-    /// The rows of the row group this decoder yields, in row-group-local
-    /// coordinates, from when it was handed out: for a decoder of the rest of
-    /// a row group ([`FileDecoder::poll_row_group`](FileDecoder::poll_row_group)
-    /// after [`poll_batch`](FileDecoder::poll_batch)), the rest only.
-    pub fn row_range(&self) -> Range<usize> {
-        self.native.row_range()
-    }
-
-    /// An estimate of this decoder's peak working memory in bytes: its chunks,
-    /// and a batch of every column at the chunk's average decoded row size.
-    pub fn estimated_memory_bytes(&self) -> usize {
-        self.native.estimated_memory_bytes()
-    }
-
-    /// Consumes this decoder, finished or not, and returns its report: the rows
-    /// and counters of the batches it yielded since it was handed out.
-    pub fn into_report(self) -> RowGroupReport {
-        self.native.into_report()
-    }
-}
-
-impl Iterator for RowGroupDecoder {
-    type Item = Result<RecordBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let result = self
-            .native
-            .next_batch()?
-            .and_then(|batch| self.converter.convert(batch));
-        self.done = result.is_err();
-        Some(result)
     }
 }
 
@@ -857,9 +754,9 @@ mod tests {
             assert!(Arc::ptr_eq(&expected, reader.schema()));
             let mut decoder =
                 FileDecoder::try_new(metadata.clone(), ReadOptions::default()).unwrap();
-            let row_group = loop {
-                match decoder.poll_row_group().unwrap() {
-                    PollDecode::Ready(row_group) => break row_group,
+            let batch = loop {
+                match decoder.poll_batch().unwrap() {
+                    PollDecode::Ready(batch) => break batch,
                     PollDecode::NeedIo => {
                         let mut requests = Vec::new();
                         decoder.drain_requests(&mut requests);
@@ -872,10 +769,10 @@ mod tests {
                                 .unwrap();
                         }
                     }
-                    other => panic!("expected a row group, got {other:?}"),
+                    other => panic!("expected a batch, got {other:?}"),
                 }
             };
-            assert!(Arc::ptr_eq(&expected, row_group.schema()));
+            assert!(Arc::ptr_eq(&expected, &batch.schema()));
             let projected = FileDecoder::try_new(
                 metadata,
                 ReadOptions::new().with_projection(Projection::None),

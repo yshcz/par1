@@ -76,7 +76,7 @@ impl ResidencySource for AllResident {
 
 /// Internal step result returned prior to updating emission counters.
 enum RawStep<M> {
-    Batch(IrBatch, usize),
+    Batch(IrBatch),
     NeedLeaves(M),
     Done,
 }
@@ -86,8 +86,8 @@ enum RawStep<M> {
 enum WindowOutcome {
     Empty,
     Skipped,
-    ProjectionNone { rows: usize, rg_end: usize },
-    Batch { batch: IrBatch, rg_end: usize },
+    ProjectionNone(usize),
+    Batch(IrBatch),
 }
 
 impl RowGroupState {
@@ -99,10 +99,9 @@ impl RowGroupState {
         budget: &mut RowBudget,
     ) -> (usize, usize) {
         self.metrics.total_survivors += survivors;
-        self.metrics.handoff.survivors += survivors;
         let skip = budget.offset.min(survivors);
         budget.offset -= skip;
-        self.metrics.handoff.offset_consumed += skip;
+        self.metrics.offset_consumed += skip;
         let after_offset = survivors - skip;
         let take = if let Some(limit) = &mut budget.limit {
             let take = after_offset.min(*limit);
@@ -132,17 +131,13 @@ impl RowGroupState {
         if take_n == 0 {
             return Ok(WindowOutcome::Skipped);
         }
-        let rg_end = self.orig_rg_cursor;
         if self.output_columns == 0 {
-            return Ok(WindowOutcome::ProjectionNone {
-                rows: take_n,
-                rg_end,
-            });
+            return Ok(WindowOutcome::ProjectionNone(take_n));
         }
         let emit_sel = win.sel.slice_selected(skip_off, take_n);
         debug_assert_eq!(emit_sel.selected_count(), take_n);
         let batch = self.emit_window(win, &emit_sel, skip_off, take_n, survivors)?;
-        Ok(WindowOutcome::Batch { batch, rg_end })
+        Ok(WindowOutcome::Batch(batch))
     }
 
     /// Takes decoded columns and compacts them once into a native batch.
@@ -200,7 +195,7 @@ impl RowGroupState {
     fn trim_window_leading(&mut self, win: &mut RowWindow, lead: usize) {
         debug_assert!(lead > 0 && lead < win.sel.len());
         if win.peeked || win.columns.iter().any(|c| !c.is_undecoded()) {
-            self.metrics.handoff.decode.rows_decoded += lead as u64;
+            self.metrics.decode.rows_decoded += lead as u64;
         }
         if let Some(open) = self.stage.as_open_mut() {
             for (cursor, col) in open.columns.iter_mut().zip(&mut win.columns) {
@@ -375,16 +370,6 @@ impl RowGroupStepper {
         }
     }
 
-    /// Moves any suspended window back to the front of `pending_windows`
-    /// before switching to resident decoding or hand-off.
-    pub(crate) fn requeue_active_window(&mut self) {
-        if let Some(step_win) = self.active_window.take()
-            && let Some(open) = self.state.stage.as_open_mut()
-        {
-            open.pending_windows.push_front(step_win.into_window());
-        }
-    }
-
     /// Advances a row group against a caller-supplied on-demand
     /// [`ResidencySource`], yielding [`RowGroupStep::NeedLeaves`] whenever
     /// required filter or output leaves are not yet available.
@@ -398,8 +383,8 @@ impl RowGroupStepper {
         S: ResidencySource<Missing = LeafDemand>,
     {
         match self.run_step(source, budget, pool)? {
-            RawStep::Batch(batch, rg_end) => {
-                self.state.metrics.record_emitted(batch.num_rows(), rg_end);
+            RawStep::Batch(batch) => {
+                self.state.metrics.record_emitted(batch.num_rows());
                 Ok(RowGroupStep::Batch(batch))
             }
             RawStep::NeedLeaves(LeafDemand { usage, rows }) => {
@@ -417,30 +402,15 @@ impl RowGroupStepper {
         budget: &mut RowBudget,
         pool: Option<&mut BufPool>,
     ) -> Option<Result<IrBatch>> {
-        match self.next_raw_resident(resident, budget, pool) {
-            Ok(Some((batch, rg_end))) => {
-                self.state.metrics.record_emitted(batch.num_rows(), rg_end);
+        let mut source = AllResident(resident);
+        match self.run_step(&mut source, budget, pool) {
+            Ok(RawStep::Batch(batch)) => {
+                self.state.metrics.record_emitted(batch.num_rows());
                 Some(Ok(batch))
             }
-            Ok(None) => None,
+            Ok(RawStep::NeedLeaves(never)) => match never {},
+            Ok(RawStep::Done) => None,
             Err(err) => Some(Err(err)),
-        }
-    }
-
-    /// Produces the next resident batch without updating emission counters, so
-    /// [`super::RowGroupDecoder::resolve_remaining_for_handoff`] can buffer
-    /// batches without double counting.
-    pub(super) fn next_raw_resident(
-        &mut self,
-        resident: Resident,
-        budget: &mut RowBudget,
-        pool: Option<&mut BufPool>,
-    ) -> Result<Option<(IrBatch, usize)>> {
-        let mut source = AllResident(resident);
-        match self.run_step(&mut source, budget, pool)? {
-            RawStep::Batch(batch, rg_end) => Ok(Some((batch, rg_end))),
-            RawStep::NeedLeaves(never) => match never {},
-            RawStep::Done => Ok(None),
         }
     }
 
@@ -485,17 +455,13 @@ impl RowGroupStepper {
         {
             return Ok(RawStep::Done);
         }
-        if let Some((batch, rg_end)) = self.state.output.pop_batch() {
-            return Ok(RawStep::Batch(batch, rg_end));
+        if let Some(batch) = self.state.output.pop_batch() {
+            return Ok(RawStep::Batch(batch));
         }
         if matches!(self.state.stage, RowGroupStage::Drained) || budget.limit == Some(0) {
             return Ok(
-                match self
-                    .state
-                    .output
-                    .take_projection_none(&self.state.schema, self.state.orig_rg_cursor)?
-                {
-                    Some((batch, rg_end)) => RawStep::Batch(batch, rg_end),
+                match self.state.output.take_projection_none(&self.state.schema)? {
+                    Some(batch) => RawStep::Batch(batch),
                     None => RawStep::Done,
                 },
             );
@@ -503,7 +469,7 @@ impl RowGroupStepper {
 
         if !self.state.started {
             self.state.started = true;
-            self.state.metrics.handoff.decode.row_groups_read = 1;
+            self.state.metrics.decode.row_groups_read = 1;
         }
 
         if !self.is_dynamic() {
@@ -527,21 +493,20 @@ impl RowGroupStepper {
             self.state.selected_ordinal += available;
             self.state.metrics.total_survivors += take;
             self.state.stage = RowGroupStage::Drained;
-            let (carried, _) = self.state.output.take_projection_none_raw(0);
+            let carried = self.state.output.take_projection_none_raw();
             let total_rows = take + carried;
             if total_rows == 0 {
                 return Ok(RawStep::Done);
             }
-            self.state.metrics.handoff.decode.rows_decoded += take as u64;
+            self.state.metrics.decode.rows_decoded += take as u64;
             let batch = IrBatch::try_new(Arc::clone(&self.state.schema), Vec::new(), total_rows)?;
-            return Ok(RawStep::Batch(batch, self.state.row_range.end));
+            return Ok(RawStep::Batch(batch));
         }
 
         let mut accum: Vec<IrBatch> = Vec::new();
         let mut coalesce_budget: Option<IrCoalesceBudget> = None;
         let mut accum_rows = 0usize;
         let mut accum_bytes = 0usize;
-        let mut accum_rg_end = self.state.orig_rg_cursor;
 
         let pending_missing = loop {
             if budget.limit == Some(0) {
@@ -591,9 +556,7 @@ impl RowGroupStepper {
                         let (_, take_n) = self.state.commit_window_survivors(survivors, budget);
                         self.state
                             .skip_undecoded_and_advance(&win, cur_len, survivors);
-                        self.state
-                            .output
-                            .carry_projection_none(take_n, self.state.orig_rg_cursor);
+                        self.state.output.carry_projection_none(take_n);
                         continue;
                     }
 
@@ -638,13 +601,13 @@ impl RowGroupStepper {
                     .ensure_output_columns_decoded(&mut win, dynamic, pool.as_deref_mut())?;
             }
 
-            let (batch, window_rg_end) = match self.state.commit_and_emit_window(win, budget)? {
+            let batch = match self.state.commit_and_emit_window(win, budget)? {
                 WindowOutcome::Empty | WindowOutcome::Skipped => continue,
-                WindowOutcome::ProjectionNone { rows, rg_end } => {
-                    self.state.output.carry_projection_none(rows, rg_end);
+                WindowOutcome::ProjectionNone(rows) => {
+                    self.state.output.carry_projection_none(rows);
                     continue;
                 }
-                WindowOutcome::Batch { batch, rg_end } => (batch, rg_end),
+                WindowOutcome::Batch(batch) => batch,
             };
 
             // Fast path: on-demand window, full-size, near-full (> half
@@ -657,10 +620,10 @@ impl RowGroupStepper {
             {
                 if batch.num_rows() > self.state.batch_size {
                     let (head, tail) = batch.split_at(self.state.batch_size)?;
-                    self.state.output.push_batch(tail, window_rg_end);
-                    return Ok(RawStep::Batch(head, window_rg_end));
+                    self.state.output.push_batch(tail);
+                    return Ok(RawStep::Batch(head));
                 }
-                return Ok(RawStep::Batch(batch, window_rg_end));
+                return Ok(RawStep::Batch(batch));
             }
 
             // Coalesce small surviving windows up to `self.state.batch_size` /
@@ -670,13 +633,12 @@ impl RowGroupStepper {
                 && (!cb.admits(&batch)
                     || accum_bytes.saturating_add(batch_mem) > self.state.batch_bytes)
             {
-                self.state.output.push_batch(batch, window_rg_end);
+                self.state.output.push_batch(batch);
                 break None;
             }
             if accum_rows + batch.num_rows() <= self.state.batch_size {
                 accum_rows += batch.num_rows();
                 accum_bytes = accum_bytes.saturating_add(batch_mem);
-                accum_rg_end = window_rg_end;
                 match &mut coalesce_budget {
                     Some(cb) => cb.add(&batch)?,
                     None => coalesce_budget = Some(IrCoalesceBudget::new(&batch)?),
@@ -685,27 +647,22 @@ impl RowGroupStepper {
             } else {
                 let need = self.state.batch_size - accum_rows;
                 let (head, tail) = batch.split_at(need)?;
-                accum_rg_end = window_rg_end;
                 accum.push(head);
-                self.state.output.push_batch(tail, window_rg_end);
+                self.state.output.push_batch(tail);
                 break None;
             }
         };
 
         if !accum.is_empty() {
             let combined = concat_ir_batches(&self.state.schema, accum)?;
-            return Ok(RawStep::Batch(combined, accum_rg_end));
+            return Ok(RawStep::Batch(combined));
         }
         if let Some(missing) = pending_missing {
             return Ok(RawStep::NeedLeaves(missing));
         }
         Ok(
-            match self
-                .state
-                .output
-                .take_projection_none(&self.state.schema, self.state.orig_rg_cursor)?
-            {
-                Some((batch, rg_end)) => RawStep::Batch(batch, rg_end),
+            match self.state.output.take_projection_none(&self.state.schema)? {
+                Some(batch) => RawStep::Batch(batch),
                 None => RawStep::Done,
             },
         )

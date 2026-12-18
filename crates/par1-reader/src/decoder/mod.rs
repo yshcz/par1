@@ -3,22 +3,22 @@
 //! [`FileDecoder`] uses [`ReadOptions`] to plan row groups, apply pruning,
 //! track the global offset and limit, and request byte ranges. Polling returns
 //! [`PollDecode`]. Inspect [`SkipReason`] for skipped row groups and
-//! [`MemoryUsage`], [`DecodeMetrics`], and [`FilterMetrics`] for scan metrics.
+//! [`MemoryUsage`] and [`DecodeMetrics`] for scan metrics.
 //!
-//! # Choosing where to decode
+//! # Decoding in place and in parallel
 //!
 //! - Call [`FileDecoder::poll_batch`] to decode on the current thread. Use
 //!   [`FileDecoder::poll_batch_into`] to reuse batch buffers. With
 //!   [`FetchPolicy::FilterFirst`], the decoder can skip requests for payload
 //!   pages ruled out by filters.
-//! - Call [`FileDecoder::poll_row_group`] to fetch the required bytes up front
-//!   and pass a self-contained [`RowGroupDecoder`] (`Send + 'static`) to a
-//!   worker. Return its [`RowGroupReport`] via [`FileDecoder::report_row_group`]
-//!   to update metrics and adaptive feedback.
+//! - To decode row groups in parallel across threads or tasks, clone
+//!   [`PreparedMetadata`] and drive independent [`FileDecoder`] instances with
+//!   disjoint [`ReadOptions::with_row_groups`] or
+//!   [`ReadOptions::with_row_group_specs`] plans.
 //!
 //! # Driving I/O
 //!
-//! 1. Poll [`FileDecoder::poll_batch`] (or [`FileDecoder::poll_row_group`]).
+//! 1. Poll [`FileDecoder::poll_batch`] (or [`FileDecoder::poll_batch_into`]).
 //! 2. When [`PollDecode::NeedIo`] is returned, drain pending requests with
 //!    [`FileDecoder::drain_requests`] and dispatch them through
 //!    [`IoScheduler`](crate::IoScheduler) or a custom storage driver.
@@ -56,18 +56,15 @@ use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, Vir
 use crate::value::ChunkOptions;
 use adaptive::AdaptiveFeedback;
 pub use builder::ReadOptions;
-pub use metrics::{DecodeMetrics, FilterMetrics, RowGroupReport};
+pub use metrics::DecodeMetrics;
 use plan::{
     ActiveRowGroup, ActiveRowGroupDecode, BloomStage, DecodePhase, FetchStrategy, LeafFetchPlan,
     LeafFetchStore, PageIndexStage, ReqKey, RequestLedger, active_column_index_leaves,
     active_rg_leaves, compute_footer_batch_rows, compute_window_rows, prepare_leaf_plans,
-    resident_row_range, resolve_fetch_strategy, step_on_demand,
+    resolve_fetch_strategy, step_on_demand,
 };
-pub use row_group::RowGroupDecoder;
 pub(crate) use row_group::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding};
-use row_group::{
-    FilterRuntime, HandoffStats, Resident, RowBudget, RowGroupInit, RowGroupStep, RowGroupStepper,
-};
+use row_group::{FilterRuntime, Resident, RowBudget, RowGroupInit, RowGroupStep, RowGroupStepper};
 
 /// Upper bound (16 MiB) on retained dictionary filter state per column.
 /// Charge the evaluation array, any separate decompressed body it keeps for
@@ -173,7 +170,7 @@ pub enum SkipReason {
 /// The outcome of one CPU-only step of a [`FileDecoder`].
 #[derive(Debug)]
 pub enum PollDecode<T> {
-    /// The next row group decoder or native batch.
+    /// The next decoded batch.
     Ready(T),
     /// A row group of the plan produces nothing. Every such row group is
     /// reported, in plan order, so that a caller tracking row groups stays
@@ -253,16 +250,14 @@ fn committed_bytes(
 ///
 /// Built by [`FileDecoder::try_new`]. It emits [`IoRequest`]s through
 /// [`Self::drain_requests`] and receives answers by [`RequestId`] through
-/// [`Self::complete`], [`Self::decline`], and [`Self::fail`]. Drive it either
-/// via [`Self::poll_batch`] / [`Self::poll_batch_into`] (decoding [`IrBatch`]es
-/// in place, including [`FetchPolicy::FilterFirst`] late materialization) or
-/// via [`Self::poll_row_group`] (handing out a self-contained
-/// [`RowGroupDecoder`] per row group). Calling [`Self::poll_row_group`] while
-/// [`Self::poll_batch`] has partly decoded a row group fetches any remaining
-/// needed pages and hands out a decoder for the rest. The plan can change
-/// mid-read through [`Self::skip_row_group`],
-/// [`Self::set_row_group_filter_enabled`], and [`Self::tighten_limit`] without
-/// rebuilding the decoder.
+/// [`Self::complete`], [`Self::decline`], and [`Self::fail`]. Drive it via
+/// [`Self::poll_batch`] / [`Self::poll_batch_into`] (decoding [`IrBatch`]es in
+/// place, including [`FetchPolicy::FilterFirst`] late materialization). To
+/// decode row groups in parallel across threads or tasks, clone
+/// [`PreparedMetadata`] and create independent [`FileDecoder`] instances with
+/// disjoint row-group plans. The plan can change mid-read through
+/// [`Self::skip_row_group`], [`Self::set_row_group_filter_enabled`], and
+/// [`Self::tighten_limit`] without rebuilding the decoder.
 ///
 /// # Example
 ///
@@ -302,13 +297,12 @@ fn committed_bytes(
 ///
 /// Row groups are processed in plan order
 /// ([`ReadOptions::with_row_groups`] or [`ReadOptions::with_row_group_specs`]),
-/// producing one [`RowGroupDecoder`] or one stream of batches per surviving
-/// row group. For unfiltered or statically proven row groups,
-/// [`ReadOptions::with_offset`] and [`ReadOptions::with_limit`] are applied
-/// directly from footer counts and selections without I/O; for dynamically
-/// filtered row groups, surviving rows are counted after filtering and global
-/// offset/limit advance strictly in plan order. Each handed-out
-/// [`RowGroupDecoder`] is independent of later plan changes.
+/// producing one stream of batches per surviving row group. For unfiltered or
+/// statically proven row groups, [`ReadOptions::with_offset`] and
+/// [`ReadOptions::with_limit`] are applied directly from footer counts and
+/// selections without I/O; for dynamically filtered row groups, surviving rows
+/// are counted after filtering and global offset/limit advance strictly in plan
+/// order.
 ///
 /// Chunk ranges are computed from page offsets and compressed sizes (never from
 /// `file_offset`) and checked against [`PreparedMetadata::file_size`]. For old
@@ -587,127 +581,6 @@ impl FileDecoder {
         }
     }
 
-    /// Advances the read and returns the next self-contained
-    /// [`RowGroupDecoder`], a skipped row group, [`PollDecode::NeedIo`], or
-    /// [`PollDecode::Finished`].
-    ///
-    /// Unlike [`Self::poll_batch`], this method does not use
-    /// [`FetchPolicy::FilterFirst`] late materialization: it loads all
-    /// remaining needed bytes for the row group so the returned
-    /// [`RowGroupDecoder`] is resident and `Send + 'static`. When active row
-    /// filters are combined with a global `offset` or `limit`, the remaining
-    /// rows of that row group are resolved before handoff so global offset and
-    /// limit stay exact in plan order.
-    ///
-    /// Rows belonging to a handed-out [`RowGroupDecoder`] are already deducted
-    /// from the file decoder's remaining row budget; the file decoder does not
-    /// count them again and later [`Self::tighten_limit`] calls apply only to
-    /// rows not yet handed out.
-    ///
-    /// When called after [`Self::poll_batch`] has already emitted some batches
-    /// from the current row group, this method fetches any remaining pages and
-    /// returns a decoder for the rest: its [`RowGroupDecoder::row_range`] and
-    /// [`RowGroupDecoder::into_report`] cover only the rows it yields itself,
-    /// while the file decoder retains the counters for the batches
-    /// [`Self::poll_batch`] emitted.
-    pub fn poll_row_group(&mut self) -> Result<PollDecode<RowGroupDecoder>> {
-        loop {
-            match std::mem::replace(&mut self.active, ActiveRowGroup::Idle) {
-                state @ ActiveRowGroup::Failed(_) => {
-                    self.active = state;
-                    self.check_failed()?;
-                }
-                ActiveRowGroup::RowGroup(mut active) => {
-                    if active.try_promote_resident().is_none() {
-                        if matches!(active.phase, DecodePhase::OnDemand { .. }) {
-                            let row_range = resident_row_range(&active.stepper, active.rg_rows);
-                            let mut projected = committed_bytes(&active, &self.ledger, self.budget);
-                            active.store.request_range(
-                                &mut self.ledger,
-                                active.plan_idx,
-                                active.row_group,
-                                ColumnUsage::ALL,
-                                row_range,
-                                IoIntent::Required,
-                                self.settings.prefetch_bytes,
-                                &mut projected,
-                            );
-                            if let DecodePhase::OnDemand {
-                                handoff_requested, ..
-                            } = &mut active.phase
-                            {
-                                *handoff_requested = true;
-                            }
-                        }
-                        self.active = ActiveRowGroup::RowGroup(active);
-                        return Ok(PollDecode::NeedIo);
-                    }
-                    let DecodePhase::Resident {
-                        resident,
-                        static_budget,
-                        had_batch_poll,
-                        from_on_demand,
-                    } = &active.phase
-                    else {
-                        unreachable!("try_promote_resident transitions phase to Resident");
-                    };
-                    let (resident, static_budget, had_batch_poll, from_on_demand) =
-                        (*resident, *static_budget, *had_batch_poll, *from_on_demand);
-                    let rg_budget = static_budget.unwrap_or(self.budget);
-                    self.abandon_plan_requests(active.plan_idx);
-                    if !active.plan_popped {
-                        self.pop_planned_row_group();
-                    }
-                    if had_batch_poll && active.stepper.is_done_with(rg_budget) {
-                        self.record_rg_feedback(&active.stepper);
-                        self.metrics.add(&active.stepper.metrics());
-                        continue;
-                    }
-                    if had_batch_poll || from_on_demand {
-                        let done = active.stepper.hand_off();
-                        self.record_handoff_stats(done);
-                    }
-                    let rg = active
-                        .stepper
-                        .into_decoder(resident, static_budget.unwrap_or_default());
-                    if let Some(poll) = self.finish_poll_row_group_handoff(rg)? {
-                        return Ok(poll);
-                    }
-                }
-                state @ (ActiveRowGroup::Idle
-                | ActiveRowGroup::Bloom(_)
-                | ActiveRowGroup::PageIndex(_)) => {
-                    self.active = state;
-                    let step = self.advance(false);
-                    match self.guard(step)? {
-                        AdvanceStep::EnteredRowGroup => {}
-                        AdvanceStep::RowGroupSkipped { row_group, reason } => {
-                            return Ok(PollDecode::RowGroupSkipped { row_group, reason });
-                        }
-                        AdvanceStep::NeedIo => return Ok(PollDecode::NeedIo),
-                        AdvanceStep::Finished => return Ok(PollDecode::Finished),
-                    }
-                }
-            }
-        }
-    }
-
-    /// Merges already-completed row-group handoff stats into adaptive feedback
-    /// and cumulative file metrics.
-    fn record_handoff_stats(&mut self, done: HandoffStats) {
-        if let Some(ratio) = done
-            .payload_bytes_survival_ratio
-            .or(done.pages_survival_ratio)
-        {
-            self.adaptive.record_survival_ratio(ratio);
-        }
-        if !done.filter_metrics.is_empty() {
-            self.adaptive
-                .record_filter_metrics(&done.filter_metrics, &done.filter_input_rows);
-        }
-        self.metrics.add(&done.metrics);
-    }
-
     /// Records adaptive feedback and cumulative metrics for an exhausted
     /// row-group stepper, yielding its terminal skip reason when a dynamic row
     /// group produced zero rows across its lifetime.
@@ -746,27 +619,6 @@ impl FileDecoder {
             self.pop_planned_row_group();
         }
         self.finalize_exhausted_stepper(&active.stepper)
-    }
-
-    /// Resolves remaining rows of a dynamic [`RowGroupDecoder`] against global
-    /// `offset`/`limit`, returning `Ok(Some(poll))` to return or `Ok(None)`
-    /// when the exhausted row group should be skipped silently.
-    fn finish_poll_row_group_handoff(
-        &mut self,
-        mut rg: RowGroupDecoder,
-    ) -> Result<Option<PollDecode<RowGroupDecoder>>> {
-        if rg.stepper().is_dynamic() && (self.budget.offset > 0 || self.budget.limit.is_some()) {
-            if let Err(e) = rg.resolve_remaining_for_handoff(&mut self.budget) {
-                self.metrics.add(&rg.stepper().metrics());
-                return self.guard(Err(e));
-            }
-            if rg.stepper().is_done_with(self.budget) {
-                return Ok(self
-                    .finalize_exhausted_stepper(rg.stepper())
-                    .map(|(row_group, reason)| PollDecode::RowGroupSkipped { row_group, reason }));
-            }
-        }
-        Ok(Some(PollDecode::Ready(rg)))
     }
 
     /// Advances the read and decodes the next batch in place.
@@ -838,33 +690,7 @@ impl FileDecoder {
                     self.pop_planned_row_group();
                 }
             }
-            DecodePhase::OnDemand {
-                handoff_requested: true,
-                ..
-            } => {
-                if active.try_promote_resident().is_none() {
-                    let row_range = resident_row_range(&active.stepper, active.rg_rows);
-                    let mut projected = committed_bytes(&active, &self.ledger, self.budget);
-                    active.store.request_range(
-                        &mut self.ledger,
-                        active.plan_idx,
-                        active.row_group,
-                        ColumnUsage::ALL,
-                        row_range,
-                        IoIntent::Required,
-                        prefetch_budget,
-                        &mut projected,
-                    );
-                    self.active = ActiveRowGroup::RowGroup(active);
-                    return Ok(Some(PollDecode::NeedIo));
-                }
-                self.abandon_plan_requests(active.plan_idx);
-            }
-            DecodePhase::OnDemand {
-                handoff_requested: false,
-                ..
-            }
-            | DecodePhase::Resident { .. } => {}
+            DecodePhase::OnDemand | DecodePhase::Resident { .. } => {}
         }
 
         let pool = pooled.then_some(&mut self.pool);
@@ -872,10 +698,7 @@ impl FileDecoder {
             DecodePhase::Resident {
                 resident,
                 static_budget,
-                had_batch_poll,
-                ..
             } => {
-                *had_batch_poll = true;
                 let resident = *resident;
                 let budget = static_budget.as_mut().unwrap_or(&mut self.budget);
                 match active.stepper.step_resident(resident, budget, pool) {
@@ -899,8 +722,7 @@ impl FileDecoder {
                         })),
                 }
             }
-            DecodePhase::OnDemand { had_batch_poll, .. } => {
-                *had_batch_poll = true;
+            DecodePhase::OnDemand => {
                 match step_on_demand(
                     &mut active.stepper,
                     &mut active.store,
@@ -996,7 +818,7 @@ impl FileDecoder {
                 | ActiveRowGroup::Bloom(_)
                 | ActiveRowGroup::PageIndex(_)) => {
                     self.active = state;
-                    let step = self.advance(true);
+                    let step = self.advance();
                     match self.guard(step)? {
                         AdvanceStep::EnteredRowGroup => {}
                         AdvanceStep::RowGroupSkipped { row_group, reason } => {
@@ -1008,33 +830,6 @@ impl FileDecoder {
                 }
             }
         }
-    }
-
-    /// Merges the [`RowGroupReport`] produced by
-    /// [`RowGroupDecoder::into_report`] for a decoder obtained from
-    /// [`Self::poll_row_group`]: its counters join [`Self::metrics`] and its
-    /// filter metrics and page survival ratio update [`FilterOrder::Adaptive`]
-    /// and [`FetchPolicy::Adaptive`] feedback for subsequent row groups.
-    ///
-    /// Reporting is optional and strictly advisory; missing, duplicated, or
-    /// out-of-order reports are safe and never affect `offset` or `limit`.
-    pub fn report_row_group(&mut self, report: RowGroupReport) {
-        if let Some(plan) = &self.filter_plan {
-            if let Some(ratio) = report
-                .payload_bytes_survival_ratio
-                .or(report.pages_survival_ratio)
-            {
-                self.adaptive.record_survival_ratio(ratio);
-            }
-            if let Some(hit) = report.predicate_hit {
-                self.adaptive.record_row_group_hit(hit);
-            }
-            if report.filter_metrics.len() == plan.filters().len() {
-                self.adaptive
-                    .record_filter_metrics(&report.filter_metrics, &report.filter_input_rows);
-            }
-        }
-        self.metrics.add(&report.metrics);
     }
 
     /// Merges a finished [`RowGroupStepper`]'s survival ratio and per-filter
@@ -1056,19 +851,18 @@ impl FileDecoder {
             .record_filter_metrics(stepper.filter_metrics(), stepper.filter_input_rows());
     }
 
-    /// The next row group of the plan not yet handed out or reported, if
-    /// any; it may still turn out to be skipped (by the offset or the
-    /// limit).
+    /// The next row group of the plan not yet completed or skipped, if any;
+    /// it may still turn out to be skipped (by the offset or the limit).
     pub fn next_row_group(&self) -> Option<usize> {
         self.plan.front().map(|entry| entry.row_group)
     }
 
-    /// Whether no row group is partly handed out, so that a plan change
-    /// applies from the next row group on: [`Self::poll_batch`] has not
-    /// returned some, but not all, of the batches of a row group.
+    /// Whether no row group is partly emitted, so that a plan change applies
+    /// from the next row group on: [`Self::poll_batch`] has not returned some,
+    /// but not all, of the batches of a row group.
     pub fn is_at_row_group_boundary(&self) -> bool {
         match &self.active {
-            ActiveRowGroup::RowGroup(active) if active.is_resident() => {
+            ActiveRowGroup::RowGroup(active) if active.has_live_stepper() => {
                 !active.plan_popped
                     || active
                         .stepper
@@ -1089,8 +883,8 @@ impl FileDecoder {
     /// offset and the limit, which go on to the next row groups. Returns
     /// whether it was skipped. Constant time.
     ///
-    /// Row group decoders handed out already, and the rest of the row group
-    /// [`Self::poll_batch`] decodes, are not affected.
+    /// The rest of any row group [`Self::poll_batch`] is currently decoding
+    /// is not affected.
     pub fn skip_row_group(&mut self, row_group: usize) -> bool {
         let (Some(skipped), Some(&to_come)) = (
             self.caller_skipped.get_mut(row_group),
@@ -1154,9 +948,7 @@ impl FileDecoder {
     /// most `remaining_rows`; an existing limit never grows.
     ///
     /// Applies to the active row group decoded via [`Self::poll_batch`] and to
-    /// upcoming row groups in the plan. Rows in [`RowGroupDecoder`]s already
-    /// handed out by [`Self::poll_row_group`] are already accounted for and are
-    /// not affected.
+    /// upcoming row groups in the plan.
     pub fn tighten_limit(&mut self, remaining_rows: usize) {
         let mut budget = remaining_rows;
         match &mut self.active {
@@ -1176,7 +968,7 @@ impl FileDecoder {
                     active.stepper.tighten(keep, static_budget);
                     budget -= keep;
                 }
-                DecodePhase::OnDemand { .. } => {
+                DecodePhase::OnDemand => {
                     active.stepper.tighten(remaining_rows, &mut self.budget);
                     if self.budget.limit == Some(0)
                         && active.stepper.ready_rows() == 0
@@ -1296,7 +1088,7 @@ impl FileDecoder {
                     );
                 }
                 DecodePhase::LoadingDynamic
-                | DecodePhase::OnDemand { .. }
+                | DecodePhase::OnDemand
                 | DecodePhase::Resident {
                     static_budget: None,
                     ..
@@ -1416,7 +1208,7 @@ impl FileDecoder {
     }
 
     /// Advances the front row group through `Bloom` -> `PageIndex` -> `RowGroup`.
-    fn advance(&mut self, for_batch: bool) -> Result<AdvanceStep> {
+    fn advance(&mut self) -> Result<AdvanceStep> {
         match &self.active {
             ActiveRowGroup::Bloom(stage)
                 if self
@@ -1441,7 +1233,6 @@ impl FileDecoder {
                     row_group,
                     base_selection,
                     filters,
-                    for_batch: stage_for_batch,
                     mut loader,
                 } = stage;
                 let loaded = loader.poll_filters()?.unwrap_or_default();
@@ -1458,7 +1249,6 @@ impl FileDecoder {
                     (plan_idx, row_group),
                     base_selection,
                     filters,
-                    for_batch && stage_for_batch,
                     &by_leaf,
                 );
             }
@@ -1468,7 +1258,6 @@ impl FileDecoder {
                     row_group,
                     base_selection,
                     filters,
-                    for_batch: stage_for_batch,
                     loader,
                     run_ci_pruning,
                 } = stage;
@@ -1478,7 +1267,6 @@ impl FileDecoder {
                     row_group,
                     base_selection,
                     filters,
-                    for_batch && stage_for_batch,
                     Some(&loaded_pi),
                     run_ci_pruning,
                 );
@@ -1565,7 +1353,6 @@ impl FileDecoder {
                         (planned.plan_idx, row_group),
                         base_selection,
                         filters,
-                        for_batch,
                         &by_leaf,
                     );
                 }
@@ -1587,7 +1374,6 @@ impl FileDecoder {
                         row_group,
                         base_selection,
                         filters,
-                        for_batch,
                         loader,
                     });
                     return Ok(AdvanceStep::NeedIo);
@@ -1595,13 +1381,7 @@ impl FileDecoder {
             }
         }
 
-        self.enter_page_index_or_fetch(
-            planned.plan_idx,
-            row_group,
-            base_selection,
-            filters,
-            for_batch,
-        )
+        self.enter_page_index_or_fetch(planned.plan_idx, row_group, base_selection, filters)
     }
 
     /// Moves any previously prefetched bloom filters for `row_group` out of
@@ -1733,7 +1513,6 @@ impl FileDecoder {
         (plan_idx, row_group): (usize, usize),
         base_selection: RowSelection,
         filters: FilterRuntime,
-        for_batch: bool,
         by_leaf: &HashMap<usize, par1_format::bloom_filter::Sbbf>,
     ) -> Result<AdvanceStep> {
         let parquet = self.metadata.parquet_metadata();
@@ -1754,13 +1533,9 @@ impl FileDecoder {
                 self.pop_planned_row_group();
                 Ok(self.skipped(row_group, SkipReason::DynamicFilterPruned))
             }
-            BloomPruningResult::Keep => self.enter_page_index_or_fetch(
-                plan_idx,
-                row_group,
-                base_selection,
-                Some(filters),
-                for_batch,
-            ),
+            BloomPruningResult::Keep => {
+                self.enter_page_index_or_fetch(plan_idx, row_group, base_selection, Some(filters))
+            }
         }
     }
 
@@ -1772,7 +1547,6 @@ impl FileDecoder {
         row_group: usize,
         base_selection: RowSelection,
         filters: Option<FilterRuntime>,
-        for_batch: bool,
     ) -> Result<AdvanceStep> {
         let run_ci_pruning = self.settings.pruning.page_index && filters.is_some();
 
@@ -1783,7 +1557,6 @@ impl FileDecoder {
                 row_group,
                 base_selection,
                 filters,
-                for_batch,
                 Some(attached.as_ref()),
                 run_ci_pruning,
             );
@@ -1802,8 +1575,7 @@ impl FileDecoder {
 
         let hints = self.effective_io_hints();
         let partial_selection = !base_selection.selects_all();
-        let wants_filter_first_oi = for_batch
-            && dynamic
+        let wants_filter_first_oi = dynamic
             && match self.settings.fetch_policy {
                 FetchPolicy::FilterFirst => true,
                 FetchPolicy::Adaptive => !hints.in_memory(),
@@ -1825,7 +1597,6 @@ impl FileDecoder {
                         row_group,
                         base_selection,
                         filters,
-                        for_batch,
                         loader,
                         run_ci_pruning,
                     });
@@ -1839,7 +1610,6 @@ impl FileDecoder {
             row_group,
             base_selection,
             filters,
-            for_batch,
             None,
             false,
         )
@@ -1848,17 +1618,12 @@ impl FileDecoder {
     /// Runs [`prune_pages`] (if enabled), reserves static offset/limit when
     /// applicable, chooses [`FetchStrategy::RowGroup`] vs
     /// [`FetchStrategy::FilterFirst`], and enters the row-group stage.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal stage hand-off carrying RG selection, filters, and optional provider"
-    )]
     fn apply_page_index_and_start_fetch(
         &mut self,
         plan_idx: usize,
         row_group: usize,
         mut selection: RowSelection,
         mut filters: Option<FilterRuntime>,
-        for_batch: bool,
         provider: Option<&dyn PageIndexProvider>,
         run_ci_pruning: bool,
     ) -> Result<AdvanceStep> {
@@ -1973,7 +1738,6 @@ impl FileDecoder {
         )?;
         let strategy = resolve_fetch_strategy(
             self.settings.fetch_policy,
-            for_batch,
             dynamic,
             self.effective_io_hints(),
             &leaves,
@@ -2002,10 +1766,7 @@ impl FileDecoder {
                 pending_selection: selection.clone(),
             },
             FetchStrategy::RowGroup => DecodePhase::LoadingDynamic,
-            FetchStrategy::FilterFirst => DecodePhase::OnDemand {
-                handoff_requested: false,
-                had_batch_poll: false,
-            },
+            FetchStrategy::FilterFirst => DecodePhase::OnDemand,
         };
         let stepper = RowGroupStepper::new(self.build_row_group_init(
             row_group,
@@ -2195,7 +1956,7 @@ impl FileDecoder {
 
 /// Selects validated `OffsetIndex`es of output-only payload leaves (falling
 /// back to any output leaf when all outputs are also filter columns) for
-/// [`RowGroupReport::pages_survival_ratio`].
+/// adaptive fetch-policy survival estimation.
 fn payload_page_indexes_of<'a>(
     leaves: impl Iterator<Item = &'a LeafFetchPlan> + Clone,
 ) -> Vec<(usize, crate::metadata::validate::ValidatedOffsetIndex)> {

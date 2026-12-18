@@ -253,8 +253,7 @@ fn reader_module_paths_and_signatures() {
     let _: Option<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>> =
         None::<reader::reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
     same_types!(reader, decoder;
-        DecodeMetrics, FileDecoder, FilterMetrics, MemoryUsage, RowGroupDecoder,
-        RowGroupReport, SkipReason,
+        DecodeMetrics, FileDecoder, MemoryUsage, SkipReason,
     );
     let _: Option<reader::PollDecode<()>> = None::<decoder::PollDecode<()>>;
     same_types!(reader, filter; ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue);
@@ -287,7 +286,6 @@ fn reader_module_paths_and_signatures() {
     type DecodeBatch = reader::Result<reader::PollDecode<RecordBatch>>;
     type NextBatch = Option<reader::Result<RecordBatch>>;
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
-    let _: fn(&mut reader::RowGroupDecoder) -> NextBatch = reader::RowGroupDecoder::next;
     let _: fn(&mut reader::FileDecoder) -> DecodeBatch = reader::FileDecoder::poll_batch;
     let _: fn(&reader::PreparedMetadata) -> &SchemaRef = metadata::PreparedMetadata::arrow_schema;
     let _: fn(&reader::PreparedMetadata, SchemaRef) -> reader::Result<reader::PreparedMetadata> =

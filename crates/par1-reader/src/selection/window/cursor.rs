@@ -51,14 +51,6 @@ impl OwnedSelectionCursor {
         self.orig_row_cursor == self.total_rows
     }
 
-    /// Whether all remaining selected rows form a single contiguous run
-    /// starting immediately at `orig_row_cursor` (followed only by skips, if
-    /// any).
-    #[inline]
-    pub(crate) fn is_remaining_contiguous(&self) -> bool {
-        self.selectors.iter().skip(self.run_idx + 1).all(|r| r.skip)
-    }
-
     /// Whether the next row is selected, so that a window taken now starts
     /// right here, with no leading skip.
     #[inline]
@@ -224,23 +216,5 @@ impl OwnedSelectionCursor {
             skipped += n;
         }
         skipped
-    }
-
-    /// Returns the row-group-local bounding span `[first_selected..last_selected_end)`
-    /// of all selected rows in `selection`, or `0..0` if none are selected.
-    pub(crate) fn selected_bounds(selection: &RowSelection) -> Range<usize> {
-        let mut pos = 0usize;
-        let mut start: Option<usize> = None;
-        let mut end = 0usize;
-        for sel in selection.selectors() {
-            if !sel.skip && sel.count > 0 {
-                if start.is_none() {
-                    start = Some(pos);
-                }
-                end = pos + sel.count;
-            }
-            pos += sel.count;
-        }
-        start.map_or(0..0, |s| s..end)
     }
 }
