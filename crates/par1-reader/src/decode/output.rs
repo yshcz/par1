@@ -1,0 +1,159 @@
+//! Output layout ([`OutputPlan`]) and buffered ready output ([`OutputBuffer`])
+//! for [`RowGroupDecoder`](super::RowGroupDecoder).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use par1_format::errors::Result;
+use par1_ir::IrBatch;
+use par1_ir::schema::IrSchema;
+
+/// Immutable output-column shape shared by a row-group decode: final output
+/// schema and physical output column count.
+#[derive(Debug, Clone)]
+pub(crate) struct OutputPlan {
+    schema: Arc<IrSchema>,
+    physical_columns: usize,
+}
+
+impl OutputPlan {
+    #[inline]
+    pub(crate) fn new(schema: Arc<IrSchema>, physical_columns: usize) -> Self {
+        Self {
+            schema,
+            physical_columns,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn schema(&self) -> &Arc<IrSchema> {
+        &self.schema
+    }
+
+    #[inline]
+    pub(crate) fn physical_columns(&self) -> usize {
+        self.physical_columns
+    }
+
+    /// Whether emitted batches carry zero columns (`Projection::None`),
+    /// enabling the single-batch-per-row-group row-count shortcut.
+    #[inline]
+    pub(crate) fn is_zero_column(&self) -> bool {
+        self.physical_columns == 0
+    }
+}
+
+/// Buffered ready output for one [`RowGroupDecoder`](super::RowGroupDecoder):
+/// queued batches when columns are projected, or a single coalesced row count
+/// for zero-column (`Projection::None`) reads.
+#[derive(Debug)]
+pub(super) enum OutputBuffer {
+    Batches(VecDeque<IrBatch>),
+    ProjectionNone { rows: usize },
+}
+
+impl OutputBuffer {
+    pub(super) fn new(is_zero_column: bool) -> Self {
+        if is_zero_column {
+            Self::ProjectionNone { rows: 0 }
+        } else {
+            Self::Batches(VecDeque::new())
+        }
+    }
+
+    /// Pops the next queued batch when columns are projected. Always returns
+    /// `None` for zero-column output so incremental filtering never emits a
+    /// partial 0-column count mid-row-group.
+    pub(super) fn pop_batch(&mut self) -> Option<IrBatch> {
+        match self {
+            Self::Batches(batches) => batches.pop_front(),
+            Self::ProjectionNone { .. } => None,
+        }
+    }
+
+    pub(super) fn push_batch(&mut self, batch: IrBatch) {
+        match self {
+            Self::Batches(batches) => batches.push_back(batch),
+            Self::ProjectionNone { rows } => {
+                *rows += batch.num_rows();
+            }
+        }
+    }
+
+    pub(super) fn ready_rows(&self) -> usize {
+        match self {
+            Self::Batches(batches) => batches.iter().map(IrBatch::num_rows).sum(),
+            Self::ProjectionNone { rows } => *rows,
+        }
+    }
+
+    pub(super) fn trim(&mut self, max_rows: usize) {
+        match self {
+            Self::Batches(batches) => {
+                let _ = trim_batch_queue(batches, max_rows);
+            }
+            Self::ProjectionNone { rows } => {
+                *rows = (*rows).min(max_rows);
+            }
+        }
+    }
+
+    pub(super) fn carry_projection_none(&mut self, add_rows: usize) {
+        match self {
+            Self::ProjectionNone { rows } => {
+                *rows += add_rows;
+            }
+            Self::Batches { .. } => {
+                debug_assert_eq!(
+                    add_rows, 0,
+                    "carry_projection_none called with output columns"
+                );
+            }
+        }
+    }
+
+    pub(super) fn take_projection_none_raw(&mut self) -> usize {
+        match self {
+            Self::ProjectionNone { rows } => std::mem::take(rows),
+            Self::Batches { .. } => 0,
+        }
+    }
+
+    pub(super) fn take_projection_none(
+        &mut self,
+        schema: &Arc<IrSchema>,
+    ) -> Result<Option<IrBatch>> {
+        let rows = self.take_projection_none_raw();
+        if rows == 0 {
+            return Ok(None);
+        }
+        Ok(Some(IrBatch::try_new(
+            Arc::clone(schema),
+            Vec::new(),
+            rows,
+        )?))
+    }
+}
+
+fn trim_batch_queue(batches: &mut VecDeque<IrBatch>, max_rows: usize) -> usize {
+    let mut keep = max_rows;
+    let mut kept_rows = 0usize;
+    let mut trimmed = VecDeque::new();
+    while let Some(batch) = batches.pop_front() {
+        if keep == 0 {
+            break;
+        }
+        let n = batch.num_rows();
+        if n <= keep {
+            keep -= n;
+            kept_rows += n;
+            trimmed.push_back(batch);
+        } else {
+            trimmed.push_back(batch.into_slice(0, keep).expect("trim fits batch"));
+            kept_rows += keep;
+            keep = 0;
+        }
+    }
+    *batches = trimmed;
+    kept_rows
+}

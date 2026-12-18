@@ -613,7 +613,7 @@ fn pages_of_every_kind_in_one_chunk_as_a_dictionary() {
         let chunk = TestChunk {
             data: Bytes::from(data),
             column: Arc::clone(&dict_chunk.column),
-            meta: super::ChunkMeta {
+            meta: super::ChunkDecodeInfo {
                 num_values: rows as u64,
                 num_rows: rows as u64,
                 ..dict_chunk.meta.clone()

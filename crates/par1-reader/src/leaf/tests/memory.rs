@@ -15,7 +15,7 @@ use rand::prelude::*;
 use super::differential::{arrow_rs_codec, page_bodies, write_arrow_rs};
 use super::generate::Settings;
 use super::hostile::{column_of_length, meta, plain_v1, rle_run, v1_levels};
-use super::{ChunkMeta, ChunkOptions, TestChunk, byte_limited_reader, chunks, footer};
+use super::{ChunkDecodeInfo, ChunkOptions, TestChunk, byte_limited_reader, chunks, footer};
 
 /// A chunk of one page of `nulls` nulls of an optional fixed-size binary
 /// column of `width` bytes, whose footer claims `num_values`.
@@ -230,7 +230,7 @@ fn page_sizes_of_the_footer_are_not_trusted() {
     let chunk = &chunks(&file)[0];
     let mut rg = footer.row_groups()[0].clone();
     rg.column_mut(0).set_total_uncompressed_size(-1);
-    let meta = ChunkMeta::from_metadata(rg.column(0), chunk.meta.file_offset).unwrap();
+    let meta = ChunkDecodeInfo::from_metadata(rg.column(0), chunk.meta.file_offset).unwrap();
     let mut r = super::FlatLeafDecoder::try_new(
         chunk.data.clone(),
         &chunk.column,

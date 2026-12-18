@@ -36,7 +36,7 @@ use super::leaf::{
 use super::{BatchBudget, NestedDecoder, NestedField, plan_rows};
 use crate::metadata::{OpenOptions, PreparedMetadata};
 use crate::reader::{ParquetReader, ReadOptions};
-use crate::value::{ChunkMeta, ChunkOptions};
+use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
 /// The leaf of `optional group l (LIST) { repeated group list { optional
 /// int32 element; } }`: definition level 3, repetition level 1, elements
@@ -228,7 +228,7 @@ fn reader_of(
     target: &DataType,
     codec: CompressionCodec,
 ) -> Result<NestedLeafDecoder> {
-    let meta = ChunkMeta {
+    let meta = ChunkDecodeInfo {
         codec,
         num_values,
         num_rows,
@@ -834,7 +834,7 @@ fn nested_reader(
                 .dictionary_page_offset()
                 .unwrap_or_else(|| c.data_page_offset()) as usize;
             let data = file.slice(start..start + c.total_compressed_size() as usize);
-            let meta = ChunkMeta::from_metadata(c, start as u64)
+            let meta = ChunkDecodeInfo::from_metadata(c, start as u64)
                 .unwrap()
                 .with_rows(rg.num_rows())
                 .unwrap();

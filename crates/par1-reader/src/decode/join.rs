@@ -9,8 +9,9 @@ use par1_ir::column::DictId;
 use par1_ir::schema::IrType;
 use par1_ir::{IrColumn, IrData};
 
-use super::types::{BoundColumn, FilterBinding, FilterChain, RowBudget, RowWindow, WindowColumn};
-use super::{RowGroupState, RowGroupStepper};
+use super::filters::{FilterChain, FilterRuntime, run_active_filters_on_window};
+use super::state::{BoundColumn, DecodeState, FilterBinding, RowBudget};
+use super::window::{RowWindow, WindowColumn};
 use crate::selection::WindowSelection;
 use crate::transform::gather::{GatherOffset, dict_key_max};
 use crate::transform::{
@@ -136,10 +137,11 @@ impl JoinedFilterCols {
     }
 }
 
-impl RowGroupState {
-    /// Projected output columns (`0..self.output_columns`) referenced by at
+impl DecodeState {
+    /// Projected output columns (`0..self.output_columns()`) referenced by at
     /// least one active (non-skipped) filter in `chain`.
     fn actively_filtered_output_columns(&self, chain: &FilterChain) -> Vec<usize> {
+        let output_columns = self.output_columns();
         let mut cols = Vec::new();
         for prog in chain.plan.filters() {
             if chain.skip_filter[prog.id()] {
@@ -147,13 +149,13 @@ impl RowGroupState {
             }
             match &chain.bindings[prog.id()] {
                 FilterBinding::Single { col_idx, .. } => {
-                    if *col_idx < self.output_columns && !cols.contains(col_idx) {
+                    if *col_idx < output_columns && !cols.contains(col_idx) {
                         cols.push(*col_idx);
                     }
                 }
                 FilterBinding::Batch { col_indices, .. } => {
                     for &col_idx in col_indices {
-                        if col_idx < self.output_columns && !cols.contains(&col_idx) {
+                        if col_idx < output_columns && !cols.contains(&col_idx) {
                             cols.push(col_idx);
                         }
                     }
@@ -173,7 +175,7 @@ impl RowGroupState {
             return false;
         }
         let has_survivors = !win.sel.is_empty();
-        for (c, win_col) in win.columns[..self.output_columns].iter().enumerate() {
+        for (c, win_col) in win.columns[..self.output_columns()].iter().enumerate() {
             if filtered_out_cols.contains(&c) {
                 if has_survivors
                     && !matches!(
@@ -194,13 +196,14 @@ impl RowGroupState {
     /// consumed: dropping the columns the filters read, and deferring the
     /// rows of `win` in `pending_skips` for a column they left unread.
     fn settle_filter_columns(&mut self, win: &mut RowWindow) {
+        let output_columns = self.output_columns();
         let Some(open) = self.stage.as_open_mut() else {
             return;
         };
         let rows = win.sel.len();
-        for (win_col, cursor) in win.columns[self.output_columns..]
+        for (win_col, cursor) in win.columns[output_columns..]
             .iter_mut()
-            .zip(&mut open.columns[self.output_columns..])
+            .zip(&mut open.columns[output_columns..])
         {
             if win_col.is_undecoded() {
                 cursor.pending_skips += rows;
@@ -208,166 +211,158 @@ impl RowGroupState {
             *win_col = WindowColumn::Consumed;
         }
     }
-
-    /// Records candidate (pre-filter) and surviving (post-filter) payload pages
-    /// for `win` once filter evaluation finishes, before `OFFSET`/`LIMIT`.
-    pub(super) fn record_payload_pages_for_window(&mut self, win: &mut RowWindow) {
-        let Some(pre) = win.pre_filter_sel.take() else {
-            return;
-        };
-        for tracker in &mut self.payload_page_trackers {
-            tracker.record_candidates(win.rg_start, &pre);
-            tracker.record_surviving(win.rg_start, &win.sel);
-        }
-    }
 }
 
-impl RowGroupStepper {
-    /// Whether the output columns of a filtered window can be deferred and
-    /// read once across consecutive windows: dynamic filters are active, there
-    /// is no `OFFSET`/`LIMIT` that could cut mid-span, every output column is
-    /// either flat or an output-only nested column (which decodes selectively
-    /// over the joined selection), and at least one output column is
-    /// output-only so joining amortizes undecoded output reads across windows.
-    fn joins_filtered_windows(&self, budget: RowBudget) -> bool {
-        self.is_dynamic()
-            && self.state.output_columns > 0
-            && budget.offset == 0
-            && budget.limit.is_none()
-            && self.state.columns[..self.state.output_columns]
-                .iter()
-                .all(|c| c.nested.is_none() || c.usage.is_output_only())
-            && self.state.columns[..self.state.output_columns]
-                .iter()
-                .any(|c| c.usage.is_output_only())
-    }
-
-    /// Before the undecoded output-only columns of the filtered window `win`
-    /// are decoded, runs the filters on the windows right after it and joins
-    /// them to `win` while survivors stay within `max_survivors` and column
-    /// budgets admit them, so each output-only column is read once over the
-    /// joined span rather than once per tiny window.
-    ///
-    /// Already-evaluated filter-and-output columns are compacted per joined
-    /// window (releasing sparse page buffers immediately) and concatenated once
-    /// into [`WindowColumn::Selected`] at the end of joining, while every
-    /// output-only decoder stays at `win.rg_start`. Any window that does not
-    /// fit is queued on the front of `pending_windows` with its filters done.
-    pub(super) fn join_following_windows(
-        &mut self,
-        win: &mut RowWindow,
-        budget: RowBudget,
-        max_survivors: usize,
-        mut pool: Option<&mut BufPool>,
-    ) -> Result<()> {
-        if !self.joins_filtered_windows(budget) {
-            return Ok(());
-        }
-        let all_output_only = self.state.columns[..self.state.output_columns]
+/// Whether the output columns of a filtered window can be deferred and read
+/// once across consecutive windows: residual filters are active, there is no
+/// `OFFSET`/`LIMIT` that could cut mid-span, every output column is either flat
+/// or an output-only nested column (which decodes selectively over the joined
+/// selection), and at least one output column is output-only so joining
+/// amortizes undecoded output reads across windows.
+fn joins_filtered_windows(state: &DecodeState, has_filters: bool, budget: RowBudget) -> bool {
+    let output_columns = state.output_columns();
+    has_filters
+        && output_columns > 0
+        && budget.offset == 0
+        && budget.limit.is_none()
+        && state.columns[..output_columns]
             .iter()
-            .all(|c| c.usage.is_output_only());
-        // When every output column is output-only, joining has zero
-        // filter-and-output concat cost, so keep joining up to `max_survivors`.
-        // When filter-and-output columns are present, skip speculative
-        // lookahead on already-dense (`> max_survivors / 2`) windows.
-        if !all_output_only && win.sel.selected_count() > max_survivors / 2 {
-            return Ok(());
-        }
-        let filtered_out_cols = if all_output_only {
-            Vec::new()
-        } else {
-            match self.filters.as_ref() {
-                Some(filters) => self.state.actively_filtered_output_columns(&filters.chain),
-                None => return Ok(()),
-            }
-        };
-        if !self.state.filtered_window_joinable(win, &filtered_out_cols) {
-            return Ok(());
-        }
+            .all(|c| c.nested.is_none() || c.usage.is_output_only())
+        && state.columns[..output_columns]
+            .iter()
+            .any(|c| c.usage.is_output_only())
+}
 
-        let mut settled_win = false;
-        let mut joined_cols: Option<JoinedFilterCols> = None;
-
-        while win.sel.selected_count() < max_survivors {
-            let Some(open) = self.state.stage.as_open() else {
-                break;
-            };
-            // Windows join only in row order: none queued ahead, and none
-            // starting after skipped rows
-            if !open.pending_windows.is_empty() || !self.state.cursor.next_row_selected() {
-                break;
-            }
-            let rg_start = win.rg_start + win.sel.len();
-            let max_len = self.cap_window_len(self.state.window_rows.max(1));
-            let mut next = self.take_cursor_window(rg_start, max_len);
-            if !settled_win {
-                self.state.settle_filter_columns(win);
-                settled_win = true;
-            }
-            self.run_active_filters_on_window(&mut next, pool.as_deref_mut())?;
-            let next_survivors = next.sel.selected_count();
-            let basic_fits = self
-                .state
-                .filtered_window_joinable(&next, &filtered_out_cols)
-                && win.sel.selected_count() + next_survivors <= max_survivors;
-            let split = self
-                .state
-                .stage
-                .as_open()
-                .is_some_and(|open| !open.pending_windows.is_empty());
-            if !basic_fits {
-                if let Some(open) = self.state.stage.as_open_mut() {
-                    open.pending_windows.push_front(next);
-                }
-                break;
-            }
-
-            if !filtered_out_cols.is_empty() {
-                if joined_cols.is_none() {
-                    joined_cols = Some(JoinedFilterCols::from_first_window(
-                        &self.state.columns,
-                        &filtered_out_cols,
-                        win,
-                    )?);
-                }
-
-                if next_survivors == 0 {
-                    if let Some(open) = self.state.stage.as_open_mut() {
-                        let rows = next.sel.len();
-                        for &c in &filtered_out_cols {
-                            if next.columns[c].is_undecoded() {
-                                open.columns[c].pending_skips += rows;
-                            }
-                        }
-                    }
-                } else {
-                    let jc = joined_cols.as_mut().expect("initialized above");
-                    if !jc.try_append_window(
-                        &self.state.columns,
-                        &filtered_out_cols,
-                        &mut next,
-                        self.state.batch_bytes,
-                    )? {
-                        if let Some(open) = self.state.stage.as_open_mut() {
-                            open.pending_windows.push_front(next);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            self.state.settle_filter_columns(&mut next);
-            win.sel.append(&next.sel);
-            if split {
-                break;
-            }
-        }
-
-        if let Some(jc) = joined_cols {
-            jc.finish_into_window(&self.state.columns, &filtered_out_cols, win)?;
-        }
-        Ok(())
+/// Before the undecoded output-only columns of the filtered window `win` are
+/// decoded, runs the filters on the windows right after it and joins them to
+/// `win` while survivors stay within `max_survivors` and column budgets admit
+/// them, so each output-only column is read once over the joined span rather
+/// than once per tiny window.
+///
+/// Already-evaluated filter-and-output columns are compacted per joined window
+/// (releasing sparse page buffers immediately) and concatenated once into
+/// [`WindowColumn::Selected`] at the end of joining, while every output-only
+/// decoder stays at `win.rg_start`. Any window that does not fit is queued on
+/// the front of `pending_windows` with its filters done.
+pub(super) fn join_following_windows(
+    state: &mut DecodeState,
+    mut filters: Option<&mut FilterRuntime>,
+    win: &mut RowWindow,
+    budget: RowBudget,
+    max_survivors: usize,
+    mut pool: Option<&mut BufPool>,
+) -> Result<()> {
+    if !joins_filtered_windows(state, filters.is_some(), budget) {
+        return Ok(());
     }
+    let output_columns = state.output_columns();
+    let all_output_only = state.columns[..output_columns]
+        .iter()
+        .all(|c| c.usage.is_output_only());
+    // When every output column is output-only, joining has zero
+    // filter-and-output concat cost, so keep joining up to `max_survivors`.
+    // When filter-and-output columns are present, skip speculative lookahead
+    // on already-dense (`> max_survivors / 2`) windows.
+    if !all_output_only && win.sel.selected_count() > max_survivors / 2 {
+        return Ok(());
+    }
+    let filtered_out_cols = if all_output_only {
+        Vec::new()
+    } else {
+        match filters.as_deref() {
+            Some(filters) => state.actively_filtered_output_columns(&filters.chain),
+            None => return Ok(()),
+        }
+    };
+    if !state.filtered_window_joinable(win, &filtered_out_cols) {
+        return Ok(());
+    }
+
+    let has_active_filters = filters.as_deref().is_some_and(FilterRuntime::has_filters);
+    let mut settled_win = false;
+    let mut joined_cols: Option<JoinedFilterCols> = None;
+
+    while win.sel.selected_count() < max_survivors {
+        let Some(open) = state.stage.as_open() else {
+            break;
+        };
+        // Windows join only in row order: none queued ahead, and none starting
+        // after skipped rows.
+        if !open.pending_windows.is_empty() || !state.cursor.next_row_selected() {
+            break;
+        }
+        let rg_start = win.rg_start + win.sel.len();
+        let max_len = DecodeState::cap_window_len(true, state.window_rows.max(1));
+        let mut next = state.take_cursor_window(has_active_filters, rg_start, max_len);
+        if !settled_win {
+            state.settle_filter_columns(win);
+            settled_win = true;
+        }
+        run_active_filters_on_window(
+            state,
+            filters.as_deref_mut(),
+            &mut next,
+            pool.as_deref_mut(),
+        )?;
+        let next_survivors = next.sel.selected_count();
+        let basic_fits = state.filtered_window_joinable(&next, &filtered_out_cols)
+            && win.sel.selected_count() + next_survivors <= max_survivors;
+        let split = state
+            .stage
+            .as_open()
+            .is_some_and(|open| !open.pending_windows.is_empty());
+        if !basic_fits {
+            if let Some(open) = state.stage.as_open_mut() {
+                open.pending_windows.push_front(next);
+            }
+            break;
+        }
+
+        if !filtered_out_cols.is_empty() {
+            if joined_cols.is_none() {
+                joined_cols = Some(JoinedFilterCols::from_first_window(
+                    &state.columns,
+                    &filtered_out_cols,
+                    win,
+                )?);
+            }
+
+            if next_survivors == 0 {
+                if let Some(open) = state.stage.as_open_mut() {
+                    let rows = next.sel.len();
+                    for &c in &filtered_out_cols {
+                        if next.columns[c].is_undecoded() {
+                            open.columns[c].pending_skips += rows;
+                        }
+                    }
+                }
+            } else {
+                let jc = joined_cols.as_mut().expect("initialized above");
+                if !jc.try_append_window(
+                    &state.columns,
+                    &filtered_out_cols,
+                    &mut next,
+                    state.batch_bytes,
+                )? {
+                    if let Some(open) = state.stage.as_open_mut() {
+                        open.pending_windows.push_front(next);
+                    }
+                    break;
+                }
+            }
+        }
+
+        state.settle_filter_columns(&mut next);
+        win.sel.append(&next.sel);
+        if split {
+            break;
+        }
+    }
+
+    if let Some(jc) = joined_cols {
+        jc.finish_into_window(&state.columns, &filtered_out_cols, win)?;
+    }
+    Ok(())
 }
 
 /// Compacts a filter-and-output column down to the rows surviving `sel`,
@@ -398,12 +393,11 @@ fn extract_surviving_column(
 
 #[cold]
 #[inline(never)]
-fn invalid_ir_concat() -> ParquetError {
+fn invalid_coalesce_layout() -> ParquetError {
     ParquetError::invalid_input("column layout or range does not match native concatenation")
 }
 
-/// Running representability bounds for concatenating one native column across
-/// windows (e.g. 32-bit offset limits and dictionary key capacities).
+/// Running representability bound for coalescing a single column across windows.
 pub(super) struct IrColumnBudget(IrBudget);
 
 impl IrColumnBudget {
@@ -441,9 +435,9 @@ fn measure_column<'a>(
     len: usize,
     ty: &'a IrType,
 ) -> Result<(IrCharge, Vec<ChildWindow<'a>>)> {
-    let end = start.checked_add(len).ok_or_else(invalid_ir_concat)?;
+    let end = start.checked_add(len).ok_or_else(invalid_coalesce_layout)?;
     if end > col.len() {
-        return Err(invalid_ir_concat());
+        return Err(invalid_coalesce_layout());
     }
     let mut charge = IrCharge {
         used: 0,
@@ -565,7 +559,7 @@ fn measure_column<'a>(
             | IrData::Struct { .. }
             | IrData::Dict(_),
             _,
-        ) => return Err(invalid_ir_concat()),
+        ) => return Err(invalid_coalesce_layout()),
         _ => {}
     }
     Ok((charge, children))
@@ -622,7 +616,7 @@ impl IrBudget {
             *shared &= charge.dictionary.is_some_and(|(id, _)| id == *first);
         }
         if children.len() != self.children.len() {
-            return Err(invalid_ir_concat());
+            return Err(invalid_coalesce_layout());
         }
         for (budget, (c, s, l, t)) in self.children.iter_mut().zip(children) {
             budget.add(c, s, l, &t)?;

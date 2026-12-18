@@ -25,12 +25,9 @@
 //! 3. Deliver answers back by [`RequestId`] via [`FileDecoder::complete`],
 //!    [`FileDecoder::decline`], or [`FileDecoder::fail`].
 
-mod adaptive;
 mod builder;
-mod metrics;
 mod plan;
 mod ranges;
-mod row_group;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -42,6 +39,12 @@ use par1_ir::IrBatch;
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrSchema;
 
+pub use crate::decode::DecodeMetrics;
+use crate::decode::{
+    AdaptiveFeedback, DecodeStep, FilterRuntime, LeafDemand, OutputPlan, Resident, RowBudget,
+    RowGroupDecoder, RowGroupInit,
+};
+pub(crate) use crate::decode::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding};
 use crate::filter::compile::FilterPlan;
 use crate::filter::{Filter, FilterOrder};
 use crate::io::{IoHints, IoIntent, IoRequest, RequestId};
@@ -54,17 +57,13 @@ use crate::pruning::stats::{RowGroupStatsOutcome, prune_row_group};
 use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 use crate::value::ChunkOptions;
-use adaptive::AdaptiveFeedback;
 pub use builder::ReadOptions;
-pub use metrics::DecodeMetrics;
 use plan::{
     ActiveRowGroup, ActiveRowGroupDecode, BloomStage, DecodePhase, FetchStrategy, LeafFetchPlan,
     LeafFetchStore, PageIndexStage, ReqKey, RequestLedger, active_column_index_leaves,
     active_rg_leaves, compute_footer_batch_rows, compute_window_rows, prepare_leaf_plans,
     resolve_fetch_strategy, step_on_demand,
 };
-pub(crate) use row_group::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding};
-use row_group::{FilterRuntime, Resident, RowBudget, RowGroupInit, RowGroupStep, RowGroupStepper};
 
 /// Upper bound (16 MiB) on retained dictionary filter state per column.
 /// Charge the evaluation array, any separate decompressed body it keeps for
@@ -586,9 +585,9 @@ impl FileDecoder {
     /// group produced zero rows across its lifetime.
     fn finalize_exhausted_stepper(
         &mut self,
-        stepper: &RowGroupStepper,
+        stepper: &RowGroupDecoder,
     ) -> Option<(usize, SkipReason)> {
-        let dynamic = stepper.is_dynamic();
+        let dynamic = stepper.has_residual_filters();
         self.record_rg_feedback(stepper);
         self.metrics.add(&stepper.metrics());
         if dynamic && stepper.total_emitted_ever() == 0 {
@@ -597,7 +596,7 @@ impl FileDecoder {
             } else {
                 SkipReason::FilteredOut
             };
-            return Some((stepper.row_group(), reason));
+            return Some((stepper.row_group_index(), reason));
         }
         None
     }
@@ -729,7 +728,7 @@ impl FileDecoder {
                     &mut self.budget,
                     pool,
                 ) {
-                    Ok(RowGroupStep::Batch(batch)) => {
+                    Ok(DecodeStep::Batch(batch)) => {
                         if !active.plan_popped && batch.num_rows() > 0 {
                             active.plan_popped = true;
                             self.pop_planned_row_group();
@@ -737,7 +736,7 @@ impl FileDecoder {
                         self.active = ActiveRowGroup::RowGroup(active);
                         Ok(Some(PollDecode::Ready(batch)))
                     }
-                    Ok(RowGroupStep::NeedLeaves { usage, rows }) => {
+                    Ok(DecodeStep::NeedLeaves(LeafDemand { usage, rows })) => {
                         let mut projected = committed_bytes(&active, &self.ledger, self.budget);
                         let missing = active.store.request_range(
                             &mut self.ledger,
@@ -781,7 +780,7 @@ impl FileDecoder {
                         self.active = ActiveRowGroup::RowGroup(active);
                         Ok(Some(PollDecode::NeedIo))
                     }
-                    Ok(RowGroupStep::Done) => {
+                    Ok(DecodeStep::Done) => {
                         Ok(self
                             .finish_active_row_group(*active)
                             .map(|(row_group, reason)| PollDecode::RowGroupSkipped {
@@ -832,10 +831,10 @@ impl FileDecoder {
         }
     }
 
-    /// Merges a finished [`RowGroupStepper`]'s survival ratio and per-filter
+    /// Merges a finished [`RowGroupDecoder`]'s survival ratio and per-filter
     /// measurements into `self.adaptive`.
-    fn record_rg_feedback(&mut self, stepper: &RowGroupStepper) {
-        if !stepper.is_dynamic() {
+    fn record_rg_feedback(&mut self, stepper: &RowGroupDecoder) {
+        if !stepper.has_residual_filters() {
             return;
         }
         if let Some(ratio) = stepper
@@ -1707,7 +1706,7 @@ impl FileDecoder {
         let rg_rows = self.row_count(row_group)?;
         if no_leaves {
             self.pop_planned_row_group();
-            let stepper = RowGroupStepper::new(self.build_row_group_init(
+            let stepper = RowGroupDecoder::new(self.build_row_group_init(
                 row_group,
                 selection,
                 filters,
@@ -1768,7 +1767,7 @@ impl FileDecoder {
             FetchStrategy::RowGroup => DecodePhase::LoadingDynamic,
             FetchStrategy::FilterFirst => DecodePhase::OnDemand,
         };
-        let stepper = RowGroupStepper::new(self.build_row_group_init(
+        let stepper = RowGroupDecoder::new(self.build_row_group_init(
             row_group,
             selection,
             filters,
@@ -1862,7 +1861,7 @@ impl FileDecoder {
         }
     }
 
-    /// Assembles a [`RowGroupInit`] for [`RowGroupStepper::new`].
+    /// Assembles a [`RowGroupInit`] for [`RowGroupDecoder::new`].
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper assembling resolved row-group initialization inputs"
@@ -1888,9 +1887,8 @@ impl FileDecoder {
         RowGroupInit {
             row_group,
             selection,
-            schema: Arc::clone(&self.schema),
+            output_plan: OutputPlan::new(Arc::clone(&self.schema), self.output_columns),
             columns: Arc::clone(&self.columns),
-            output_columns: self.output_columns,
             batch_size,
             batch_bytes: self.settings.batch_bytes,
             window_rows,

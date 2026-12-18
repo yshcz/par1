@@ -1,22 +1,27 @@
-//! Column-decoder lifecycle for [`RowGroupDecoder`](super::RowGroupDecoder): lazy opening from
-//! contiguous or sparse chunks, incremental page delivery, deferred skip
-//! flushing, and dense/selective decoding into [`RowWindow`] slots.
+//! Column-decoder lifecycle and window-splitting helpers for [`DecodeState`]:
+//! lazy opening from contiguous or sparse chunks, incremental page delivery,
+//! deferred skip flushing, dense/selective decoding into [`RowWindow`] slots,
+//! and pre-payload truncation/trimming.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::BufPool;
 
+use super::state::{
+    BoundColumn, ChunkBytes, ChunkInput, ColumnDecoder, DecodeState, ResidencySource, RowBudget,
+    chunk_ended,
+};
+use super::window::{
+    FilterProgress, MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn, split_window,
+};
 use crate::leaf::FlatLeafDecoder;
 use crate::nested::leaf::NestedLeafDecoder;
 use crate::nested::{BatchBudget, NestedDecoder, plan_rows};
 use crate::page::SparsePage;
-use crate::value::{ChunkMeta, ChunkOptions};
-
-use super::types::{BoundColumn, ChunkBytes, ColumnDecoder, LeafChunk, RowWindow, WindowColumn};
-use super::window_state::split_window;
-use super::{RowGroupState, RowGroupStepper, chunk_ended};
+use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
 #[inline]
 fn sparse_page_entry(sp: &SparsePage) -> (usize, u64) {
@@ -25,11 +30,11 @@ fn sparse_page_entry(sp: &SparsePage) -> (usize, u64) {
     (end_row, sp.bytes.len() as u64)
 }
 
-impl RowGroupState {
+impl DecodeState {
     /// Returns `ChunkOptions` with this row group's
-    /// [`SharedPageCache`](crate::page::SharedPageCache) and/or
-    /// validated `OffsetIndex` attached for `leaf`, or `None` when
-    /// `self.options` can be used directly with zero overhead.
+    /// [`SharedPageCache`](crate::page::SharedPageCache) and/or validated
+    /// `OffsetIndex` attached for `leaf`, or `None` when `self.options` can be
+    /// used directly with zero overhead.
     fn options_for_leaf(&self, leaf: usize, include_offset_index: bool) -> Option<ChunkOptions> {
         let shared = self
             .shared_pages
@@ -53,10 +58,10 @@ impl RowGroupState {
     fn open_column_decoder(
         &self,
         column: &BoundColumn,
-        chunks: &HashMap<usize, LeafChunk>,
+        chunks: &HashMap<usize, ChunkInput>,
         budget: &BatchBudget,
     ) -> Result<ColumnDecoder> {
-        let get_chunk = |leaf: usize| -> Result<&LeafChunk> {
+        let get_chunk = |leaf: usize| -> Result<&ChunkInput> {
             chunks.get(&leaf).ok_or_else(|| {
                 ParquetError::general_fmt(format_args!(
                     "The row group decoder has no chunk of {} (leaf {leaf})",
@@ -211,7 +216,7 @@ impl RowGroupState {
     }
 
     /// Delivers a full contiguous chunk for `leaf`.
-    pub(in super::super) fn deliver_leaf_contiguous(&mut self, leaf: usize, chunk: LeafChunk) {
+    pub(crate) fn deliver_leaf_contiguous(&mut self, leaf: usize, chunk: ChunkInput) {
         let len = chunk.bytes.byte_len();
         self.account_delivered_bytes(leaf, len, chunk.uncompressed_size, chunk.meta.num_rows);
         if let Some(open) = self.stage.as_open_mut() {
@@ -223,12 +228,12 @@ impl RowGroupState {
     /// delivery) for `leaf`, pushing directly into already-open column decoders
     /// so boundary page decoders stay open across windows with zero
     /// re-decompressions.
-    pub(in super::super) fn deliver_leaf_sparse(
+    pub(crate) fn deliver_leaf_sparse(
         &mut self,
         leaf: usize,
         dict_prefix: Option<(bytes::Bytes, u64)>,
         pages: Vec<SparsePage>,
-        meta: ChunkMeta,
+        meta: ChunkDecodeInfo,
         uncompressed_size: u64,
     ) {
         let bytes_added = dict_prefix
@@ -261,14 +266,17 @@ impl RowGroupState {
         }
 
         if any_unopened {
-            let entry = open.staged_chunks.entry(leaf).or_insert_with(|| LeafChunk {
-                bytes: ChunkBytes::Sparse {
-                    dict_prefix: dict_prefix.clone(),
-                    pages: VecDeque::new(),
-                },
-                meta,
-                uncompressed_size,
-            });
+            let entry = open
+                .staged_chunks
+                .entry(leaf)
+                .or_insert_with(|| ChunkInput {
+                    bytes: ChunkBytes::Sparse {
+                        dict_prefix: dict_prefix.clone(),
+                        pages: VecDeque::new(),
+                    },
+                    meta,
+                    uncompressed_size,
+                });
             if let ChunkBytes::Sparse {
                 dict_prefix: existing_dict,
                 pages: staged_pages,
@@ -381,7 +389,7 @@ impl RowGroupState {
     ) -> Result<()> {
         self.open_and_flush_column(col_idx)?;
         let want = win.sel.len();
-        let output_columns = self.output_columns;
+        let output_columns = self.output_columns();
         let decoder = self.stage.flat_decoder_mut(col_idx)?;
         let (array, consumed) = match pool {
             Some(pool) if col_idx < output_columns => {
@@ -483,7 +491,7 @@ impl RowGroupState {
             ));
         };
 
-        let output_columns = self.output_columns;
+        let output_columns = self.output_plan.physical_columns();
         for &c in to_decode {
             let want = win.sel.len();
             let decoder = open.columns[c]
@@ -538,18 +546,19 @@ impl RowGroupState {
         res
     }
 
-    /// Decodes any still-undecoded output columns (`0..self.output_columns`)
+    /// Decodes any still-undecoded output columns (`0..self.output_columns()`)
     /// after all active filters have run on `win`, using selective decoding
     /// (`read_selected`) for flat columns when `win.sel` is a partial mask.
     pub(super) fn ensure_output_columns_decoded(
         &mut self,
         win: &mut RowWindow,
-        has_filter_runtime: bool,
+        has_residual_filters: bool,
         mut pool: Option<&mut BufPool>,
     ) -> Result<()> {
         let mut to_decode = std::mem::take(&mut self.scratch_to_decode);
         to_decode.clear();
-        for (c, col) in win.columns.iter().enumerate().take(self.output_columns) {
+        let output_columns = self.output_columns();
+        for (c, col) in win.columns.iter().enumerate().take(output_columns) {
             debug_assert!(
                 !matches!(col, WindowColumn::Consumed),
                 "ensure_output_columns_decoded called on consumed column {c}"
@@ -563,7 +572,7 @@ impl RowGroupState {
             return Ok(());
         }
 
-        if win.sel.is_all() && !has_filter_runtime {
+        if win.sel.is_all() && !has_residual_filters {
             let res = self.decode_dense_columns(win, &to_decode, pool);
             self.scratch_to_decode = to_decode;
             return res;
@@ -578,7 +587,7 @@ impl RowGroupState {
                 ));
             };
 
-            let output_columns = self.output_columns;
+            let output_columns = self.output_plan.physical_columns();
             for &c in &to_decode {
                 if win.sel.is_empty() {
                     break;
@@ -659,16 +668,146 @@ impl RowGroupState {
         self.selected_ordinal += survivors;
         self.reclaim_consumed_sparse_pages();
     }
-}
 
-impl RowGroupStepper {
-    /// Records omitted sparse pages directly in this row group's metrics.
-    pub(crate) fn record_sparse_skipped_pages(&mut self, skipped: u64) {
-        self.state.metrics.decode.pages_skipped = self
-            .state
-            .metrics
-            .decode
-            .pages_skipped
-            .saturating_add(skipped);
+    /// Keeps the supplied bounds, preserving filter progress in any tail.
+    pub(super) fn trim_payload_window(&mut self, win: &mut RowWindow, bounds: Range<usize>) {
+        let end = bounds.end - bounds.start;
+        if bounds.start > 0 {
+            self.trim_window_leading(win, bounds.start);
+        }
+        if end < win.sel.len()
+            && let Some(open) = self.stage.as_open_mut()
+        {
+            split_window(win, end, &mut open.pending_windows);
+        }
+    }
+
+    /// Trims `lead` leading unselected rows off `win`, advancing decoders
+    /// through the same accounting as an eliminated window.
+    pub(super) fn trim_window_leading(&mut self, win: &mut RowWindow, lead: usize) {
+        debug_assert!(lead > 0 && lead < win.sel.len());
+        if win.peeked || win.columns.iter().any(|c| !c.is_undecoded()) {
+            self.metrics.decode.rows_decoded += lead as u64;
+        }
+        if let Some(open) = self.stage.as_open_mut() {
+            for (cursor, col) in open.columns.iter_mut().zip(&mut win.columns) {
+                match col {
+                    WindowColumn::Dense(_) => {
+                        let WindowColumn::Dense(arr) =
+                            std::mem::replace(col, WindowColumn::Undecoded)
+                        else {
+                            unreachable!()
+                        };
+                        let len = arr.len();
+                        *col = WindowColumn::Dense(
+                            arr.into_slice(lead, len - lead).expect("valid window trim"),
+                        );
+                    }
+                    WindowColumn::Undecoded => cursor.pending_skips += lead,
+                    WindowColumn::Selected { .. } | WindowColumn::Consumed => {}
+                }
+            }
+        }
+        win.sel = win.sel.slice(lead, win.sel.len() - lead);
+        win.rg_start += lead;
+        self.orig_rg_cursor += lead;
+        self.reclaim_consumed_sparse_pages();
+    }
+
+    /// Splits `win` at `keep` (`0 < keep < win.sel.len()`), queuing the tail on
+    /// `pending_windows`.
+    pub(super) fn split_open_window(&mut self, win: &mut RowWindow, keep: usize) {
+        if let Some(open) = self.stage.as_open_mut() {
+            split_window(win, keep, &mut open.pending_windows);
+        }
+    }
+
+    /// Bounds a filtered window to the last survivor needed for OFFSET and
+    /// LIMIT, before any payload fetch or decode. Keep the tail queued so a
+    /// payload short read can split the retained prefix in the normal order.
+    pub(super) fn truncate_terminal_payload_window(
+        &mut self,
+        win: &mut RowWindow,
+        budget: RowBudget,
+    ) {
+        let Some(limit) = budget.limit.filter(|&limit| limit != 0) else {
+            return;
+        };
+        let needed = budget.offset.saturating_add(limit);
+        if needed >= win.sel.selected_count() {
+            return;
+        }
+        let prefix = win
+            .sel
+            .as_mask_slice()
+            .map_or(needed, |mask| mask.prefix_for_selected(needed));
+        self.split_open_window(win, prefix);
+    }
+
+    /// Trims unselected boundary rows and splits before the first unselected
+    /// gap spanning a full output-only data page.
+    pub(super) fn narrow_on_demand_payload_window<S: ResidencySource>(
+        &mut self,
+        win: &mut RowWindow,
+        source: &S,
+    ) {
+        if let Some(bounds) = win.sel.selected_bounds() {
+            self.trim_payload_window(win, bounds);
+        }
+        let win_rg_start = win.rg_start;
+        if let Some(split_at) = win.sel.find_page_skipping_gap(|g| {
+            source.gap_skips_payload_page(win_rg_start + g.start..win_rg_start + g.end)
+        }) {
+            self.split_open_window(win, split_at);
+        }
+    }
+
+    /// Bounds newly pulled filter windows to [`MAX_FILTER_WINDOW_ROWS`] so
+    /// deferred relative survivor positions fit in `u16`, leaving unfiltered
+    /// scans at the caller's configured batch length.
+    #[inline]
+    pub(super) fn cap_window_len(has_residual_filters: bool, max_len: usize) -> usize {
+        if has_residual_filters {
+            max_len.min(MAX_FILTER_WINDOW_ROWS)
+        } else {
+            max_len
+        }
+    }
+
+    /// Takes the next window of at most `max_len` rows from `self.cursor`,
+    /// starting at the row-group-local row `rg_start`, with every column
+    /// undecoded and `FilterProgress::At(0)` when filters are non-empty.
+    pub(super) fn take_cursor_window(
+        &mut self,
+        has_filters: bool,
+        rg_start: usize,
+        max_len: usize,
+    ) -> RowWindow {
+        let sel = if self.leaf_page_indexes.is_empty() {
+            self.cursor.take_window(max_len)
+        } else {
+            let indexes = &self.leaf_page_indexes;
+            self.cursor.take_window_stopping_at(max_len, |gap| {
+                indexes.iter().any(|oi| oi.has_page_within(&gap))
+            })
+        };
+        debug_assert_ne!(sel.len(), 0);
+        let pre_filter_sel = (!self.payload_page_trackers.is_empty()).then(|| sel.clone());
+        let filter_progress = if has_filters {
+            FilterProgress::At(0)
+        } else {
+            FilterProgress::Done
+        };
+        RowWindow {
+            rg_start,
+            sel,
+            pre_filter_sel,
+            columns: (0..self.active_columns)
+                .map(|_| WindowColumn::Undecoded)
+                .collect(),
+            filter_progress,
+            peeked: false,
+            shared_view_columns: Vec::new(),
+        }
     }
 }

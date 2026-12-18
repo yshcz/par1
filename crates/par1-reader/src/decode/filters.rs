@@ -1,26 +1,24 @@
-//! Conjunctive [`FilterChain`] execution for
-//! [`RowGroupDecoder`](super::RowGroupDecoder): page-level
-//! offload dispatch (nullability, dictionary masks, `PLAIN` byte-array and
-//! fixed-width scans), host-side fallback execution, adaptive filter
-//! reordering, and live-column mask compaction.
+//! Conjunctive [`FilterChain`] execution, adaptive filter ordering and
+//! cross-row-group feedback ([`AdaptiveFeedback`]), page-level offload
+//! dispatch, and live-column mask compaction.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_format::metadata::{ColumnChunkRef, RowGroupMetaData};
+use par1_format::schema::SchemaDescriptor;
+use par1_format::types::{Encoding, PageType, PhysicalType};
 use par1_ir::bit::{BitChunks, low_bits};
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, Validity};
 
-use super::super::adaptive::{FilterFeedback, rank_adaptive_filters};
-use super::types::{
-    FilterBinding, FilterChain, FilterRuntime, FilterStats, MAX_FILTER_WINDOW_ROWS, RowWindow,
-    WindowColumn,
-};
-use super::{RowGroupState, RowGroupStepper, chunk_ended};
+use super::state::{DecodeState, FilterBinding, FilterMetrics, chunk_ended};
+use super::window::{MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn};
 use crate::filter::FilterOrder;
-use crate::filter::compile::{CompiledPred, CompiledPredKind, FilterProg};
+use crate::filter::compile::{CompiledPred, CompiledPredKind, FilterPlan, FilterProg};
 use crate::filter::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use crate::leaf::FlatLeafDecoder;
 use crate::page_filter::{
@@ -32,6 +30,454 @@ use crate::transform::{
     compact_column, compact_column_view, compact_shared_column, compact_sparse_view_column,
     compact_validity, gather_u16_indices,
 };
+
+/// Minimum input rows a filter must observe before adaptive filter ordering
+/// overrides its cold-start static ordering with runtime cost-per-drop stats.
+const MIN_ADAPTIVE_SAMPLES: f64 = 64.0;
+
+/// Cold-start static ordering key for one compiled filter within a row group.
+///
+/// Ordered lexicographically by `(tier, compressed_bytes, id)`:
+/// - tier 0: `IsNull` / `IsNotNull` (or constant-folded) single-column predicate
+/// - tier 1: dictionary-encoded single-column predicate
+/// - tier 2: fixed-width single-column predicate
+/// - tier 3: variable-width (`BYTE_ARRAY`) single-column predicate
+/// - tier 4: `Filter::Column` (`ColumnFilter` callback)
+/// - tier 5: `Filter::Batch` (`BatchFilter` callback)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ColdFilterKey {
+    pub(super) tier: u8,
+    pub(super) compressed_bytes: u64,
+    pub(super) id: usize,
+}
+
+/// Returns whether a column chunk's data pages are dictionary-encoded.
+fn is_chunk_dictionary_encoded(chunk: ColumnChunkRef<'_>) -> bool {
+    if let Some(stats) = chunk.encoding_stats()
+        && !stats.is_empty()
+    {
+        let mut has_dict_data = false;
+        let mut has_non_dict_data = false;
+        for stat in stats {
+            if stat.count() <= 0 {
+                continue;
+            }
+            if matches!(
+                stat.page_type(),
+                PageType::DATA_PAGE | PageType::DATA_PAGE_V2
+            ) {
+                if matches!(
+                    stat.encoding(),
+                    Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
+                ) {
+                    has_dict_data = true;
+                } else {
+                    has_non_dict_data = true;
+                }
+            }
+        }
+        if has_dict_data || has_non_dict_data {
+            return has_dict_data && !has_non_dict_data;
+        }
+    }
+    let encodings = chunk.encodings_mask();
+    chunk.dictionary_page_offset().is_some()
+        || encodings.is_set(Encoding::RLE_DICTIONARY)
+        || encodings.is_set(Encoding::PLAIN_DICTIONARY)
+}
+
+/// Computes cold-start static sort keys for every filter in `plan` against
+/// `rg_meta` and `schema_descr`, indexed by registration order (`0..n`).
+pub(crate) fn cold_filter_keys(
+    plan: &FilterPlan,
+    rg_meta: &RowGroupMetaData,
+    schema_descr: &SchemaDescriptor,
+) -> Vec<ColdFilterKey> {
+    let leaf_compressed = |leaf: usize| -> u64 {
+        rg_meta
+            .get_column(leaf)
+            .and_then(|c| u64::try_from(c.total_compressed_size()).ok())
+            .unwrap_or(u64::MAX)
+    };
+    let single_col_tier = |leaf: usize| -> u8 {
+        if rg_meta
+            .get_column(leaf)
+            .is_some_and(is_chunk_dictionary_encoded)
+        {
+            1
+        } else if schema_descr
+            .columns()
+            .get(leaf)
+            .is_some_and(|col| col.physical_type() == PhysicalType::BYTE_ARRAY)
+        {
+            3
+        } else {
+            2
+        }
+    };
+
+    plan.filters()
+        .iter()
+        .map(|prog| match prog {
+            FilterProg::Pred { id, pred: compiled } => {
+                let leaf = compiled.target.leaf;
+                let tier = if compiled.is_terminal() {
+                    0
+                } else {
+                    single_col_tier(leaf)
+                };
+                ColdFilterKey {
+                    tier,
+                    compressed_bytes: leaf_compressed(leaf),
+                    id: *id,
+                }
+            }
+            FilterProg::Dynamic { id, target, .. } => ColdFilterKey {
+                tier: single_col_tier(target.leaf),
+                compressed_bytes: leaf_compressed(target.leaf),
+                id: *id,
+            },
+            FilterProg::Column { id, target, .. } => ColdFilterKey {
+                tier: 4,
+                compressed_bytes: leaf_compressed(target.leaf),
+                id: *id,
+            },
+            FilterProg::Batch { id, projection, .. } => {
+                let bytes = projection
+                    .leaves
+                    .iter()
+                    .fold(0u64, |acc, &leaf| acc.saturating_add(leaf_compressed(leaf)));
+                ColdFilterKey {
+                    tier: 5,
+                    compressed_bytes: bytes,
+                    id: *id,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Decayed or cumulative runtime filter sample used by adaptive filter ranking.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FilterFeedback {
+    rows_in: f64,
+    rows_dropped: f64,
+    rows_scanned: f64,
+    run_nanos: f64,
+}
+
+impl FilterFeedback {
+    /// Accumulates one observed window sample directly (intra-row-group).
+    fn add_window(&mut self, rows_in: u64, rows_out: u64, rows_scanned: u64, run_nanos: u64) {
+        self.rows_in += rows_in as f64;
+        self.rows_dropped += rows_in.saturating_sub(rows_out) as f64;
+        self.rows_scanned += rows_scanned.max(rows_in) as f64;
+        self.run_nanos += run_nanos as f64;
+    }
+
+    /// Merges one row group's filter metrics with exponential decay (`0.5`) so
+    /// cross-row-group feedback adapts to shifting distributions and stays
+    /// bounded even if reports are duplicated.
+    fn merge_row_group(&mut self, metrics: &FilterMetrics, scanned_rows: u64) {
+        if metrics.rows_in == 0 {
+            return;
+        }
+        const DECAY: f64 = 0.5;
+        const MAX_ACCUM: f64 = 1e15;
+        let scanned = scanned_rows.max(metrics.rows_in) as f64;
+        self.rows_in = (self.rows_in * DECAY + metrics.rows_in as f64).min(MAX_ACCUM);
+        self.rows_dropped =
+            (self.rows_dropped * DECAY + metrics.rows_dropped() as f64).min(MAX_ACCUM);
+        self.rows_scanned = (self.rows_scanned * DECAY + scanned).min(MAX_ACCUM);
+        self.run_nanos = (self.run_nanos * DECAY + metrics.run_nanos as f64).min(MAX_ACCUM);
+    }
+
+    /// Returns whether this filter has accumulated enough input rows for
+    /// runtime cost-per-drop ordering.
+    #[inline]
+    fn has_min_samples(&self) -> bool {
+        self.rows_in >= MIN_ADAPTIVE_SAMPLES
+    }
+
+    /// The fraction of input rows that passed, once any row was observed.
+    fn pass_ratio(&self) -> Option<f64> {
+        (self.rows_in > 0.0).then(|| 1.0 - self.rows_dropped / self.rows_in)
+    }
+}
+
+/// Ranks filter indices (`0..cold_keys.len()`) for adaptive ordering:
+///
+/// - Bucket 0: observed (`rows_in >= MIN_ADAPTIVE_SAMPLES`) and dropping rows
+///   (`rows_dropped > 0`), ordered by ascending `cost_per_drop`
+///   (`per_row_cost / drop_rate`).
+/// - Bucket 1: insufficient runtime observations (`rows_in < MIN_ADAPTIVE_SAMPLES`),
+///   ordered by `cold_keys`.
+/// - Bucket 2: observed and dropping zero rows (`rows_dropped == 0`), ordered
+///   by ascending per-row cost.
+///
+/// Ties within every bucket break deterministically by `cold_keys` (ending with
+/// original registration index).
+pub(crate) fn rank_adaptive_filters(
+    cold_keys: &[ColdFilterKey],
+    stats: &[FilterFeedback],
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..cold_keys.len()).collect();
+    par1_ir::sort::sort_by(&mut order, |&a, &b| {
+        cmp_filter_rank(a, b, cold_keys, stats)
+            .then_with(|| a.cmp(&b))
+            .is_lt()
+    });
+    order
+}
+
+fn filter_rank_key(id: usize, stats: &[FilterFeedback]) -> (u8, f64) {
+    let Some(fb) = stats.get(id) else {
+        return (1, 0.0);
+    };
+    if !fb.has_min_samples() || !fb.rows_in.is_finite() || !fb.run_nanos.is_finite() {
+        return (1, 0.0);
+    }
+    let rows_scanned = fb.rows_scanned.max(fb.rows_in).max(1.0);
+    // Small floor ensures distinct drop rates still separate when a coarse
+    // wall clock reports 0 ns on short windows.
+    let effective_nanos = fb.run_nanos.max(rows_scanned * 0.01).max(1.0);
+    let per_row_cost = effective_nanos / rows_scanned;
+    if fb.rows_dropped > 0.0 {
+        let drop_rate = (fb.rows_dropped / fb.rows_in).clamp(f64::MIN_POSITIVE, 1.0);
+        (0, per_row_cost / drop_rate)
+    } else {
+        (2, per_row_cost)
+    }
+}
+
+fn cmp_filter_rank(
+    a: usize,
+    b: usize,
+    cold_keys: &[ColdFilterKey],
+    stats: &[FilterFeedback],
+) -> Ordering {
+    let (bucket_a, score_a) = filter_rank_key(a, stats);
+    let (bucket_b, score_b) = filter_rank_key(b, stats);
+    bucket_a
+        .cmp(&bucket_b)
+        .then_with(|| match bucket_a {
+            1 => Ordering::Equal,
+            _ => score_a.total_cmp(&score_b),
+        })
+        .then_with(|| cold_keys[a].cmp(&cold_keys[b]))
+}
+
+/// Runtime feedback aggregated by [`FileDecoder`](crate::FileDecoder)
+/// across completed and reported row groups for adaptive fetching and ordering.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AdaptiveFeedback {
+    /// EWMA of observed payload page (or row) survival ratios in `0.0..=1.0`.
+    survival_ratio: Option<f64>,
+    /// EWMA of whether complete row groups had at least one surviving row.
+    row_group_hit_rate: Option<f64>,
+    /// Per-filter decayed runtime feedback indexed by registration order.
+    filters: Vec<FilterFeedback>,
+    /// Last observed generation per filter for [`FilterProg::Dynamic`],
+    /// so tightening a dynamic filter invalidates stale cross-RG feedback.
+    dynamic_generations: Vec<Option<u64>>,
+}
+
+impl AdaptiveFeedback {
+    /// Clears stale cross-RG feedback for any [`FilterProg::Dynamic`]
+    /// whose generation changed since the previous row group.
+    pub(crate) fn sync_dynamic_generations(&mut self, plan: &FilterPlan) {
+        let filters = plan.filters();
+        if self.dynamic_generations.len() < filters.len() {
+            self.dynamic_generations.resize(filters.len(), None);
+        }
+        for prog in filters {
+            if let FilterProg::Dynamic { id, source, .. } = prog {
+                let generation = source.generation();
+                if let Some(prev) = self.dynamic_generations[*id]
+                    && prev != generation
+                    && let Some(slot) = self.filters.get_mut(*id)
+                {
+                    *slot = FilterFeedback::default();
+                }
+                self.dynamic_generations[*id] = Some(generation);
+            }
+        }
+    }
+
+    /// Records one row group's observed survival ratio (`0.0..=1.0`), ignoring
+    /// non-finite values.
+    pub(crate) fn record_survival_ratio(&mut self, ratio: f64) {
+        if !ratio.is_finite() {
+            return;
+        }
+        ewma(&mut self.survival_ratio, ratio.clamp(0.0, 1.0));
+    }
+
+    /// Observed survival ratio for adaptive fetching, if any.
+    pub(crate) fn survival_ratio(&self) -> Option<f64> {
+        self.survival_ratio
+    }
+
+    /// Records whether a complete filtered row group had any survivors.
+    pub(crate) fn record_row_group_hit(&mut self, hit: bool) {
+        ewma(&mut self.row_group_hit_rate, f64::from(u8::from(hit)));
+    }
+
+    pub(crate) fn row_group_hit_rate(&self) -> Option<f64> {
+        self.row_group_hit_rate
+    }
+
+    /// Merges per-filter measurements from a finished or reported row group.
+    pub(crate) fn record_filter_metrics(&mut self, metrics: &[FilterMetrics], input_rows: &[u64]) {
+        if metrics.is_empty() {
+            return;
+        }
+        if self.filters.len() < metrics.len() {
+            self.filters
+                .resize(metrics.len(), FilterFeedback::default());
+        }
+        for (idx, m) in metrics.iter().enumerate() {
+            let input = input_rows.get(idx).copied().unwrap_or(m.rows_in);
+            self.filters[idx].merge_row_group(m, input);
+        }
+    }
+
+    /// Per-filter cross-row-group feedback slice.
+    fn filters(&self) -> &[FilterFeedback] {
+        &self.filters
+    }
+
+    /// Computes the initial adaptive filter order for a new row group using
+    /// cross-row-group feedback and `cold_keys`.
+    pub(crate) fn rank_filters(&self, cold_keys: &[ColdFilterKey]) -> Vec<usize> {
+        rank_adaptive_filters(cold_keys, &self.filters)
+    }
+}
+
+/// Folds `sample` into the exponentially weighted average `avg` with
+/// weight one half, starting from the first sample.
+fn ewma(avg: &mut Option<f64>, sample: f64) {
+    *avg = Some(avg.map_or(sample, |prev| 0.5 * prev + 0.5 * sample));
+}
+
+/// Ordered chain of filters active on one [`RowGroupDecoder`](super::RowGroupDecoder).
+#[derive(Debug, Clone)]
+pub(crate) struct FilterChain {
+    pub(crate) plan: Arc<FilterPlan>,
+    /// Indexed by [`FilterProg::id`]: `true` when row-group statistics already
+    /// proved this static filter `AllMatched` on this row group.
+    pub(crate) skip_filter: Vec<bool>,
+    /// Indexed by [`FilterProg::id`]: `BoundColumn` binding for each filter.
+    pub(crate) bindings: Arc<[FilterBinding]>,
+    /// Cold-start static ordering keys indexed by registration order (`0..n`);
+    /// populated only under [`FilterOrder::Adaptive`].
+    cold_keys: Vec<ColdFilterKey>,
+    /// Cross-row-group feedback prior indexed by registration order (`0..n`);
+    /// populated only under [`FilterOrder::Adaptive`].
+    prior_feedback: Vec<FilterFeedback>,
+    /// Filter indices (`0..plan.filters().len()`) in execution order
+    /// (strictly `0..n` for [`FilterOrder::Fixed`]).
+    pub(crate) run_order: Vec<usize>,
+}
+
+impl FilterChain {
+    /// The column and struct path filter `id` reads, which must be a
+    /// single-column filter.
+    fn single_binding(&self, id: usize) -> Result<(usize, &[usize])> {
+        match &self.bindings[id] {
+            FilterBinding::Single {
+                col_idx,
+                struct_path,
+            } => Ok((*col_idx, struct_path)),
+            FilterBinding::Batch { .. } => Err(ParquetError::general_fmt(format_args!(
+                "Filter {id} reads one column but is bound to several"
+            ))),
+        }
+    }
+}
+
+/// Mutable per-filter counters kept separate from [`FilterChain`] so filter
+/// execution can borrow the plan immutably while recording samples.
+#[derive(Debug)]
+pub(super) struct FilterStats {
+    /// Per-filter runtime counters for this row group, indexed by registration
+    /// order (`0..num_filters`), merged into adaptive feedback on row-group
+    /// completion.
+    pub(super) metrics: Vec<FilterMetrics>,
+    /// Per-filter scanned row counts aligned with `metrics`.
+    pub(super) input_rows: Vec<u64>,
+    /// Intra-RG cumulative adaptive stats per filter (reset per filter when a
+    /// `DynamicFilter` generation changes).
+    rg_adaptive: Vec<FilterFeedback>,
+}
+
+/// Active filter chain together with its per-row-group counters, adaptive
+/// feedback, and dynamic-filter generation snapshots.
+#[derive(Debug)]
+pub(crate) struct FilterRuntime {
+    pub(crate) chain: FilterChain,
+    pub(super) stats: FilterStats,
+    /// Last observed `DynamicFilter::generation()` per filter index, captured
+    /// alongside `prior_feedback` before chunk I/O so later generation bumps
+    /// invalidate stale priors before the first window runs.
+    dynamic_generations: Vec<Option<u64>>,
+    /// Number of filtered windows processed in this row group (controls
+    /// periodic reordering cadence under [`FilterOrder::Adaptive`]).
+    windows_filtered: u64,
+}
+
+impl FilterRuntime {
+    pub(crate) fn new(
+        plan: Arc<FilterPlan>,
+        skip_filter: Vec<bool>,
+        bindings: Arc<[FilterBinding]>,
+        rg_meta: &RowGroupMetaData,
+        schema_descr: &SchemaDescriptor,
+        adaptive: &AdaptiveFeedback,
+    ) -> Self {
+        let n = plan.filters().len();
+        let dynamic_generations: Vec<Option<u64>> = plan
+            .filters()
+            .iter()
+            .map(|prog| match prog {
+                FilterProg::Dynamic { source, .. } => Some(source.generation()),
+                _ => None,
+            })
+            .collect();
+        let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
+            let cold_keys = cold_filter_keys(&plan, rg_meta, schema_descr);
+            let run_order = adaptive.rank_filters(&cold_keys);
+            let mut prior = adaptive.filters().to_vec();
+            prior.resize(n, FilterFeedback::default());
+            (cold_keys, prior, run_order)
+        } else {
+            (Vec::new(), Vec::new(), (0..n).collect())
+        };
+        Self {
+            chain: FilterChain {
+                plan,
+                skip_filter,
+                bindings,
+                cold_keys,
+                prior_feedback,
+                run_order,
+            },
+            stats: FilterStats {
+                metrics: vec![FilterMetrics::default(); n],
+                input_rows: vec![0; n],
+                rg_adaptive: vec![FilterFeedback::default(); n],
+            },
+            dynamic_generations,
+            windows_filtered: 0,
+        }
+    }
+
+    /// Whether the active execution order holds at least one filter.
+    #[inline]
+    pub(super) fn has_filters(&self) -> bool {
+        !self.chain.run_order.is_empty()
+    }
+}
 
 /// Configuration governing offload and selective decode for one single-column
 /// filter evaluation.
@@ -45,27 +491,26 @@ struct SingleColFilter<'a> {
     select_denom: usize,
 }
 
-impl RowGroupStepper {
-    /// Runs active filters on `win` if any remain, borrowing `self.filters` and
-    /// `self.state` disjointly, records pre/post-filter payload page survival
-    /// before `OFFSET`/`LIMIT`, and updates [`FilterOrder::Adaptive`] order at
-    /// clean window boundaries.
-    pub(super) fn run_active_filters_on_window(
-        &mut self,
-        win: &mut RowWindow,
-        pool: Option<&mut BufPool>,
-    ) -> Result<()> {
-        let Some(filters) = self.filters.as_mut() else {
-            return Ok(());
-        };
-        if !win.filters_done() {
-            filters.run_window(&mut self.state, win, pool)?;
-        }
-        if win.filters_done() {
-            self.state.record_payload_pages_for_window(win);
-        }
-        Ok(())
+/// Runs active filters on `win` if any remain, borrowing `filters` and `state`
+/// disjointly, records pre/post-filter payload page survival and pre-LIMIT
+/// filter metrics once filters finish, and updates [`FilterOrder::Adaptive`]
+/// order at clean window boundaries.
+pub(super) fn run_active_filters_on_window(
+    state: &mut DecodeState,
+    filters: Option<&mut FilterRuntime>,
+    win: &mut RowWindow,
+    pool: Option<&mut BufPool>,
+) -> Result<()> {
+    let Some(filters) = filters else {
+        return Ok(());
+    };
+    if !win.filters_done() {
+        filters.run_window(state, win, pool)?;
     }
+    if win.filters_done() {
+        state.record_payload_pages_for_window(win);
+    }
+    Ok(())
 }
 
 /// Records the current generation of dynamic filter `id`, resetting its
@@ -90,8 +535,7 @@ fn refresh_dynamic_generation(
 }
 
 impl FilterStats {
-    /// Records one filter runtime measurement for both
-    /// [`RowGroupReport`](super::super::RowGroupReport) and intra-RG
+    /// Records one filter runtime measurement for both cross-RG and intra-RG
     /// [`FilterOrder::Adaptive`] ranking.
     fn record_sample(
         &mut self,
@@ -120,7 +564,7 @@ impl FilterStats {
     /// [`FilterStep::Fallback`].
     fn apply_filter_step(
         &mut self,
-        state: &mut RowGroupState,
+        state: &mut DecodeState,
         win: &mut RowWindow,
         spec: &SingleColFilter<'_>,
         step: FilterStep,
@@ -162,7 +606,7 @@ impl FilterStats {
                 _ => WindowColumn::Consumed,
             };
         }
-        if col_idx < state.output_columns
+        if col_idx < state.output_columns()
             && matches!(
                 state.columns[col_idx].ir_type,
                 IrType::Utf8View | IrType::BinaryView
@@ -178,7 +622,7 @@ impl FilterStats {
 
     /// Runs a single-column filter (compiled predicate or opaque hook) on
     /// `win`, attempting `offload` when the column is flat and undecoded and
-    /// falling back to [`RowGroupState::prepare_filter_columns`] plus
+    /// falling back to [`DecodeState::prepare_filter_columns`] plus
     /// `match_selected` / `match_dense`.
     #[expect(
         clippy::too_many_arguments,
@@ -187,7 +631,7 @@ impl FilterStats {
     fn run_single_column_filter(
         &mut self,
         chain: &FilterChain,
-        state: &mut RowGroupState,
+        state: &mut DecodeState,
         win: &mut RowWindow,
         spec: SingleColFilter<'_>,
         pool: Option<&mut BufPool>,
@@ -288,7 +732,7 @@ impl FilterStats {
     fn run_compiled_pred_filter(
         &mut self,
         chain: &FilterChain,
-        state: &mut RowGroupState,
+        state: &mut DecodeState,
         win: &mut RowWindow,
         filter_id: usize,
         allow_dictionary_cache: bool,
@@ -445,7 +889,7 @@ impl FilterRuntime {
     /// this row group's feedback, falling back to the prior feedback of filters
     /// without enough samples yet. Does nothing for fixed order, a single
     /// filter, or while a queued window is mid-way through filtering.
-    fn rerank_filters(&mut self, state: &RowGroupState) {
+    fn rerank_filters(&mut self, state: &DecodeState) {
         let num_filters = self.chain.run_order.len();
         if self.chain.plan.order() != FilterOrder::Adaptive
             || num_filters <= 1
@@ -475,9 +919,9 @@ impl FilterRuntime {
     /// `win.columns`, measuring execution time excluding column decode and
     /// initialization overhead, and periodically reordering under
     /// `FilterOrder::Adaptive`.
-    pub(super) fn run_window(
+    fn run_window(
         &mut self,
-        state: &mut RowGroupState,
+        state: &mut DecodeState,
         win: &mut RowWindow,
         mut pool: Option<&mut BufPool>,
     ) -> Result<()> {
@@ -706,7 +1150,7 @@ fn drop_selected_columns(win: &mut RowWindow) {
     }
 }
 
-impl RowGroupState {
+impl DecodeState {
     /// Whether no queued short-read tail is mid-way through filter execution,
     /// so mutating `chain.run_order` cannot skip or duplicate a filter.
     fn can_reorder_filters(&self) -> bool {
@@ -918,7 +1362,7 @@ impl RowGroupState {
     }
 }
 
-/// Borrowed relative narrowing mask for [`RowGroupState::compact_selected_columns`],
+/// Borrowed relative narrowing mask for [`DecodeState::compact_selected_columns`],
 /// avoiding [`WindowSelection`] allocation when narrowing `u16` index buffers.
 #[derive(Clone, Copy)]
 enum RelativeMask<'a> {

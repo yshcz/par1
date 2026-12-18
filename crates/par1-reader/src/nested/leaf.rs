@@ -57,7 +57,7 @@ use crate::selection::{MaskSlice, SelectionView};
 use crate::value::bytes::Views;
 use crate::value::extent::{ExtentMask, PageExtent};
 use crate::value::{
-    Batch, BufMode, ChunkMeta, ChunkOptions, Dictionary, DynValueDecoder, NullValues,
+    Batch, BufMode, ChunkDecodeInfo, ChunkOptions, Dictionary, DynValueDecoder, NullValues,
     PendingSparseDict, build_decoder, open_pages, open_sparse_pages,
 };
 
@@ -2006,7 +2006,7 @@ impl std::fmt::Debug for NestedLeafDecoder {
 impl NestedLeafDecoder {
     fn from_pages(
         column: &ColumnDescriptor,
-        chunk: &ChunkMeta,
+        chunk: &ChunkDecodeInfo,
         data_type: &IrType,
         options: &ChunkOptions,
         shape: LeafShape,
@@ -2040,7 +2040,7 @@ impl NestedLeafDecoder {
     pub(crate) fn try_new(
         data: ::bytes::Bytes,
         column: &ColumnDescriptor,
-        chunk: &ChunkMeta,
+        chunk: &ChunkDecodeInfo,
         data_type: &IrType,
         options: &ChunkOptions,
         shape: LeafShape,
@@ -2055,7 +2055,7 @@ impl NestedLeafDecoder {
         dict_prefix: Option<(::bytes::Bytes, u64)>,
         sparse_pages: VecDeque<SparsePage>,
         column: &ColumnDescriptor,
-        chunk: &ChunkMeta,
+        chunk: &ChunkDecodeInfo,
         data_type: &IrType,
         options: &ChunkOptions,
         shape: LeafShape,

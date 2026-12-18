@@ -84,6 +84,7 @@
 
 #![forbid(unsafe_code)]
 
+mod decode;
 pub mod decoder;
 pub mod filter;
 pub mod io;

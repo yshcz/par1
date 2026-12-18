@@ -26,7 +26,7 @@ use crate::settings::{
     FetchPolicy, Projection, PruningOptions, ResolvedProjection, RowGroupSpec, Utf8Mode,
     VirtualColumn, resolve_projection,
 };
-use crate::value::{ChunkMeta, ChunkOptions};
+use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
 /// Declarative options for a Parquet read, passed to
 /// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
@@ -439,7 +439,7 @@ impl DecoderBuilder {
             ..ChunkOptions::default()
         };
         // A decoder of no bytes: making it checks the column and its type.
-        let probe = ChunkMeta {
+        let probe = ChunkDecodeInfo {
             codec: CompressionCodec::UNCOMPRESSED,
             num_values: 0,
             num_rows: 0,

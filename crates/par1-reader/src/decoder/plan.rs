@@ -10,16 +10,14 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetaData;
 use par1_ir::buffer::BufPool;
 
-use super::adaptive::AdaptiveFeedback;
 use super::ranges::{
     chunk_range, dict_prefix_range, pad_range, page_byte_range, pages_for_row_range,
     pages_for_selection,
 };
-use super::row_group::window_state::ResidencySource;
-use super::row_group::{
-    BoundColumn, ChunkBytes, ColumnUsage, FilterRuntime, LeafChunk, LeafDemand,
-    PROJECTION_NONE_FILTER_WINDOW, Resident, RowBudget, RowGroupState, RowGroupStep,
-    RowGroupStepper,
+use crate::decode::{
+    AdaptiveFeedback, BoundColumn, ChunkBytes, ChunkInput, ColumnUsage, DecodeState, DecodeStep,
+    FilterRuntime, LeafDemand, PROJECTION_NONE_FILTER_WINDOW, ResidencySource, Resident, RowBudget,
+    RowGroupDecoder,
 };
 use crate::filter::compile::FilterProg;
 use crate::io::{IoHints, IoIntent, IoRequest, RangeKind, RequestId};
@@ -28,7 +26,7 @@ use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider, Pre
 use crate::page::SparsePage;
 use crate::selection::RowSelection;
 use crate::settings::FetchPolicy;
-use crate::value::ChunkMeta;
+use crate::value::ChunkDecodeInfo;
 
 /// Compact sorted-vector map of pending page ordinals to [`SlotState`].
 /// Avoids instantiating `BTreeMap<usize, SlotState>` for small active page windows.
@@ -82,9 +80,9 @@ pub(crate) enum SlotState {
     /// A declinable prefetch was declined or failed; upgraded once to
     /// [`IoIntent::Required`] when needed to make progress.
     Declined,
-    /// Bytes received and buffered, awaiting delivery into [`RowGroupState`].
+    /// Bytes received and buffered, awaiting delivery into [`DecodeState`].
     Ready(Bytes),
-    /// Bytes already delivered into [`RowGroupState`].
+    /// Bytes already delivered into [`DecodeState`].
     Delivered,
 }
 
@@ -344,7 +342,7 @@ impl<K: Copy> RequestLedger<K> {
 pub(crate) struct LeafFetchPlan {
     pub(crate) leaf: usize,
     pub(crate) usage: ColumnUsage,
-    pub(crate) meta: ChunkMeta,
+    pub(crate) meta: ChunkDecodeInfo,
     pub(crate) uncompressed_size: u64,
     pub(crate) chunk_range: Range<u64>,
     pub(crate) padded_range: Range<u64>,
@@ -386,9 +384,9 @@ pub(crate) enum LeafLayout {
         /// when [`FetchStrategy::RowGroup`] fetches a strict subset of pages;
         /// `None` permits any page overlapping the requested row range.
         allowed_pages: Option<Vec<usize>>,
-        /// Highest page ordinal already delivered into `RowGroupState`.
+        /// Highest page ordinal already delivered into `DecodeState`.
         highest_delivered_ordinal: Option<usize>,
-        /// Total distinct page ordinals delivered into `RowGroupState`.
+        /// Total distinct page ordinals delivered into `DecodeState`.
         delivered_page_count: usize,
     },
 }
@@ -611,7 +609,7 @@ impl FetchingLeaf {
     /// Delivers ready bytes covering `row_range` into `state`, preserving strict
     /// ascending page ordinal order and never re-delivering boundary pages.
     /// Returns bytes drained from buffered ready storage.
-    fn flush_range_into(&mut self, row_range: Range<usize>, state: &mut RowGroupState) -> u64 {
+    fn flush_range_into(&mut self, row_range: Range<usize>, state: &mut DecodeState) -> u64 {
         let mut released: u64 = 0;
         let dict_start = self.dict_prefix_start();
         match &mut self.layout {
@@ -672,7 +670,7 @@ impl FetchingLeaf {
                     released = released.saturating_add(bytes.len() as u64);
                     state.deliver_leaf_contiguous(
                         self.plan.leaf,
-                        LeafChunk {
+                        ChunkInput {
                             bytes: ChunkBytes::Contiguous(bytes),
                             meta: self.plan.meta.clone(),
                             uncompressed_size: self.plan.uncompressed_size,
@@ -856,7 +854,7 @@ impl LeafFetchStore {
     )]
     pub(crate) fn prefetch_payload_tail(
         &mut self,
-        stepper: &RowGroupStepper,
+        stepper: &RowGroupDecoder,
         ledger: &mut RequestLedger<ReqKey>,
         plan_idx: usize,
         row_group: usize,
@@ -1053,7 +1051,7 @@ impl LeafFetchStore {
         &mut self,
         row_range: Range<usize>,
         usage: ColumnUsage,
-        state: &mut RowGroupState,
+        state: &mut DecodeState,
     ) -> bool {
         if !self
             .leaves
@@ -1079,7 +1077,7 @@ impl LeafFetchStore {
     pub(crate) fn flush_all_resident(
         &mut self,
         rg_rows: usize,
-        stepper: &mut RowGroupStepper,
+        stepper: &mut RowGroupDecoder,
     ) -> Option<Resident> {
         self.flush_range_into(0..rg_rows, ColumnUsage::ALL, stepper.state_mut())
             .then(Resident::from_flushed_store)
@@ -1125,7 +1123,7 @@ impl ResidencySource for OnDemandSource<'_> {
 
     fn ensure(
         &mut self,
-        state: &mut RowGroupState,
+        state: &mut DecodeState,
         usage: ColumnUsage,
         rows: Range<usize>,
     ) -> std::result::Result<(), LeafDemand> {
@@ -1146,14 +1144,14 @@ impl ResidencySource for OnDemandSource<'_> {
 }
 
 /// Advances an on-demand row group, pulling resident bytes from `store` and
-/// yielding [`RowGroupStep::NeedLeaves`] whenever required filter or output
+/// yielding [`DecodeStep::NeedLeaves`] whenever required filter or output
 /// leaves are not yet available.
 pub(super) fn step_on_demand(
-    stepper: &mut RowGroupStepper,
+    stepper: &mut RowGroupDecoder,
     store: &mut LeafFetchStore,
     budget: &mut RowBudget,
     pool: Option<&mut BufPool>,
-) -> Result<RowGroupStep> {
+) -> Result<DecodeStep> {
     let mut source = OnDemandSource { store };
     stepper.step_with_source(&mut source, budget, pool)
 }
@@ -1195,7 +1193,7 @@ pub(crate) struct ActiveRowGroupDecode {
     /// already been popped.
     pub(crate) plan_popped: bool,
     pub(crate) phase: DecodePhase,
-    pub(crate) stepper: RowGroupStepper,
+    pub(crate) stepper: RowGroupDecoder,
     pub(crate) store: LeafFetchStore,
 }
 
@@ -1204,10 +1202,10 @@ impl ActiveRowGroupDecode {
         plan_idx: usize,
         row_group: usize,
         rg_rows: usize,
-        stepper: RowGroupStepper,
+        stepper: RowGroupDecoder,
         resident: Resident,
     ) -> Self {
-        let static_budget = (!stepper.is_dynamic()).then(RowBudget::default);
+        let static_budget = (!stepper.has_residual_filters()).then(RowBudget::default);
         Self {
             plan_idx,
             row_group,
@@ -1267,7 +1265,7 @@ impl ActiveRowGroupDecode {
             DecodePhase::LoadingDynamic => None,
             DecodePhase::OnDemand | DecodePhase::Resident { .. } => unreachable!(),
         };
-        debug_assert_eq!(static_budget.is_none(), self.stepper.is_dynamic());
+        debug_assert_eq!(static_budget.is_none(), self.stepper.has_residual_filters());
         self.phase = DecodePhase::Resident {
             resident,
             static_budget,
@@ -1296,7 +1294,7 @@ impl ActiveRowGroup {
         }
     }
 
-    pub(crate) fn active_stepper(&self) -> Option<&RowGroupStepper> {
+    pub(crate) fn active_stepper(&self) -> Option<&RowGroupDecoder> {
         match self {
             Self::RowGroup(s) if s.has_live_stepper() => Some(&s.stepper),
             Self::Idle
@@ -1557,7 +1555,7 @@ pub(crate) fn prepare_leaf_plans(
                 ))
             })?;
         let uncompressed_size = u64::try_from(chunk.total_uncompressed_size()).unwrap_or(0);
-        let meta = ChunkMeta::from_metadata(chunk, range.start)?.with_rows(rg.num_rows())?;
+        let meta = ChunkDecodeInfo::from_metadata(chunk, range.start)?.with_rows(rg.num_rows())?;
         let padded_range = if pad_chunks {
             pad_range(range.clone(), file_size)
         } else {
@@ -1742,7 +1740,7 @@ mod tests {
         let leaf = LeafFetchPlan {
             leaf: 0,
             usage: ColumnUsage::OUTPUT,
-            meta: ChunkMeta {
+            meta: ChunkDecodeInfo {
                 codec: CompressionCodec::UNCOMPRESSED,
                 num_values: 20,
                 num_rows: 20,
@@ -1798,7 +1796,7 @@ mod tests {
         let leaf = LeafFetchPlan {
             leaf: 0,
             usage: ColumnUsage::OUTPUT,
-            meta: ChunkMeta {
+            meta: ChunkDecodeInfo {
                 codec: CompressionCodec::UNCOMPRESSED,
                 num_values: 300,
                 num_rows: 300,
@@ -1887,7 +1885,7 @@ mod tests {
             LeafFetchPlan {
                 leaf,
                 usage,
-                meta: ChunkMeta {
+                meta: ChunkDecodeInfo {
                     codec: CompressionCodec::UNCOMPRESSED,
                     num_values: 1000,
                     num_rows: 1000,
