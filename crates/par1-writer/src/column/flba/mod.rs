@@ -127,13 +127,23 @@ impl Keyed {
     }
 
     fn gather(
-        &self,
+        &mut self,
         array: KeyedLeafView<'_>,
+        input: FlbaInput,
         offset: usize,
         len: usize,
         width: usize,
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        if let Some(append_keys) = input.append_keys {
+            return append_keys(
+                array.values,
+                &array.keys[offset..offset + len],
+                mask_window(array.nulls, offset, len)?,
+                out,
+            );
+        }
+        self.load(array, input)?;
         let keys = &array.keys[offset..offset + len];
         let entries = self.physical.as_slice();
         for (s, e) in valid_runs(mask_window(array.nulls, offset, len)?, len) {
@@ -380,12 +390,14 @@ impl FlbaCodec {
     ) -> Result<()> {
         let width = self.width;
         let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
-        keyed.load(array, self.input)?;
+        if self.input.append_keys.is_none() {
+            keyed.load(array, self.input)?;
+        }
 
         if let Some((min_max, order)) = observer.active_min_max() {
             if order == Order::Float16 {
                 self.scratch.clear();
-                keyed.gather(array, offset, rows, width, &mut self.scratch)?;
+                keyed.gather(array, self.input, offset, rows, width, &mut self.scratch)?;
                 observer.page_nans += min_max(&self.scratch, width, &mut observer.page);
             } else {
                 observer.page_keyed = true;
@@ -399,11 +411,16 @@ impl FlbaCodec {
             ..
         } = keyed;
 
+        let append_keys = self.input.append_keys;
         remap.map(array, offset, rows, &mut dict.keys, |entries, out| {
             pending.clear();
-            for &k in entries {
-                let at = k as usize * width;
-                pending.extend_from_slice(&physical[at..at + width]);
+            if let Some(append_keys) = append_keys {
+                append_keys(array.values, entries, None, pending)?;
+            } else {
+                for &k in entries {
+                    let at = k as usize * width;
+                    pending.extend_from_slice(&physical[at..at + width]);
+                }
             }
             dict.values.intern(pending, out)
         })
@@ -429,13 +446,16 @@ impl FixedCodec for FlbaCodec {
     }
 
     fn check_array(&mut self, array: &LeafColumnData) -> Result<()> {
-        let array = match array.as_keyed() {
+        let values = match array.as_keyed() {
             None => array.as_flat()?,
             Some(dict) => dict.values,
         };
-        self.input.append(array, 0, 0, 0, &mut Vec::new())?;
+        self.input.append(values, 0, 0, 0, &mut Vec::new())?;
+        if let Some(check) = self.input.check {
+            check(array)?;
+        }
         if self.fixed_size_binary {
-            let width = fsb_width(array)?;
+            let width = fsb_width(values)?;
             if width != self.width {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
                     "Incompatible type: column expects values of {} bytes, got {width}",
@@ -507,9 +527,15 @@ impl FixedCodec for FlbaCodec {
         let bytes = if let (Some(keyed), Some(dict)) =
             (keyed_state(&mut self.keyed, array), array.as_keyed())
         {
-            keyed.load(dict, self.input)?;
             self.scratch.clear();
-            keyed.gather(dict, offset, rows, self.width, &mut self.scratch)?;
+            keyed.gather(
+                dict,
+                self.input,
+                offset,
+                rows,
+                self.width,
+                &mut self.scratch,
+            )?;
             self.scratch.as_slice()
         } else {
             let flat = array.as_flat()?;
@@ -540,8 +566,7 @@ impl FixedCodec for FlbaCodec {
                 .append(array.as_flat()?, offset, rows, values, out),
             Some(dict) => {
                 let keyed = &mut **self.keyed.get_or_insert_with(Box::default);
-                keyed.load(dict, self.input)?;
-                keyed.gather(dict, offset, rows, self.width, out)
+                keyed.gather(dict, self.input, offset, rows, self.width, out)
             }
         }
     }

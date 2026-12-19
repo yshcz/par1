@@ -367,16 +367,12 @@ fn unsupported_types_are_errors() {
     use DataType::*;
     let types = vec![
         FixedSizeBinary(0),
-        Interval(IntervalUnit::MonthDayNano),
         // Nested types with unsupported leaves or layouts; structs without
         // fields, which `parquet`'s schema conversion rejects
         Struct(Fields::empty()),
         List(Arc::new(Field::new("i", Struct(Fields::empty()), true))),
         LargeList(Arc::new(Field::new("i", FixedSizeBinary(0), true))),
-        FixedSizeList(
-            Arc::new(Field::new("i", Interval(IntervalUnit::MonthDayNano), true)),
-            2,
-        ),
+        FixedSizeList(Arc::new(Field::new("i", FixedSizeBinary(0), true)), 2),
         Map(
             Arc::new(Field::new(
                 "entries",
@@ -396,11 +392,7 @@ fn unsupported_types_are_errors() {
             false,
         ),
         ListView(Arc::new(Field::new("i", FixedSizeBinary(0), true))),
-        LargeListView(Arc::new(Field::new(
-            "i",
-            Interval(IntervalUnit::MonthDayNano),
-            true,
-        ))),
+        LargeListView(Arc::new(Field::new("i", FixedSizeBinary(0), true))),
     ];
 
     for dt in types {

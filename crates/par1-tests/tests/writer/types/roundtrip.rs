@@ -357,15 +357,10 @@ fn nyi(result: Result<ParquetWriter<Vec<u8>>, ParquetError>) {
 
 #[test]
 fn unsupported_returns_nyi() {
-    for data_type in [
-        DataType::Interval(IntervalUnit::MonthDayNano),
-        DataType::FixedSizeBinary(0),
-    ] {
-        nyi(ParquetWriter::try_new(
-            Vec::new(),
-            schema_of(&data_type, true),
-        ));
-    }
+    nyi(ParquetWriter::try_new(
+        Vec::new(),
+        schema_of(&DataType::FixedSizeBinary(0), true),
+    ));
 
     let schema = schema_of(&DataType::Int32, true);
     let props = [WriteOptions::new().with_compression(Compression::LZO)];
