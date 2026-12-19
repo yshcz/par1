@@ -337,3 +337,67 @@ fn decoded_sizes() {
     );
     assert!(size_of::<ColumnChunkMetadata>() < 20 * 30);
 }
+
+#[test]
+fn zero_row_deep_nested_schema_fits_under_base_path_budget_while_bombs_fail() {
+    // Valid 0-row schema: 30 nested 1-char structs wrapping 60 INT32 leaves
+    // (~1 kB footer, ~81 kB estimated path cost) must decode cleanly.
+    let leaves: Vec<SchemaType> = (0..60)
+        .map(|i| {
+            PrimitiveType::builder(&format!("c{i}"), PhysicalType::INT32)
+                .with_repetition(Repetition::OPTIONAL)
+                .build()
+                .unwrap()
+                .into()
+        })
+        .collect();
+    let mut current: SchemaType = GroupType::builder("a")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_fields(leaves)
+        .build()
+        .unwrap()
+        .into();
+    for _ in 0..29 {
+        current = GroupType::builder("a")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![current])
+            .build()
+            .unwrap()
+            .into();
+    }
+    let root = GroupType::builder("schema")
+        .with_fields(vec![current])
+        .build()
+        .unwrap();
+    let schema = Arc::new(SchemaDescriptor::new(root));
+    let props = FileProperties::new(1, 0, None, None, None);
+    let mut valid_bytes = Vec::new();
+    encode_footer_body(&mut valid_bytes, &props, &schema, &[], false).unwrap();
+    assert!(
+        valid_bytes.len() < 2048,
+        "expected small 0-row footer, got {} bytes",
+        valid_bytes.len()
+    );
+    let footer = decode_footer_body(&valid_bytes, &MetadataOptions::new())
+        .expect("0-row 30-deep x 60-leaf schema should decode under base path budget");
+    assert_eq!(footer.schema().num_columns(), 60);
+    assert_eq!(footer.properties().num_rows(), 0);
+
+    // Small footer exceeding the 1 MiB base floor (300 groups x 200 leaves,
+    // ~3.8 kB footer, ~2.4 MiB estimated path cost) is still rejected before
+    // constructing leaf paths.
+    let small_bomb = chain_footer(300, 200, b"g", b"l");
+    assert!(
+        small_bomb.len() * 64 < 1024 * 1024,
+        "small bomb should exercise the 1 MiB base floor"
+    );
+    let (result, peak) =
+        peak_allocation(|| decode_footer_body(&small_bomb, &MetadataOptions::new()));
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("column paths"), "{err}");
+    assert!(
+        peak <= allocation_bound(small_bomb.len()),
+        "{peak} bytes for {}",
+        small_bomb.len()
+    );
+}

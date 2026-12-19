@@ -14,18 +14,21 @@ const MIN_SCHEMA_ELEMENT_LEN: usize = 3;
 
 /// The schema descriptor stores the full path of every leaf, so a deep
 /// schema with many leaves holds far more than its footer: a schema whose
-/// leaf descriptors would take more than this many times the footer length
-/// is rejected.
+/// leaf descriptors would take more than
+/// `max(MIN_PATH_BUDGET, footer_len * PATH_BUDGET_FACTOR)` bytes is
+/// rejected.
 ///
-/// 64 keeps them in the order of the rest of the decode, which already
-/// takes up to about 40 times its input (a column chunk of 20 bytes decodes
-/// to some 400). Real schemas stay below it: a path component costs about
-/// 40 bytes (a `String` and its name), a leaf 80 more, and a leaf element
-/// of the footer takes at least 8 bytes, so even a footer without row
-/// groups holds any number of leaves under 9 levels of groups with one-byte
-/// names, or 21 levels with names of 8 bytes; every row group adds at least
-/// 19 bytes a leaf to the footer.
+/// 64 keeps large footers in the order of the rest of the decode, which
+/// already takes up to about 40 times its input (a column chunk of 20 bytes
+/// decodes to some 400). [`MIN_PATH_BUDGET`] (1 MiB) gives small zero-row
+/// footers with deeply nested structs headroom so valid empty files are not
+/// rejected merely because they lack row-group `ColumnChunk` metadata to
+/// inflate `footer_len`, while still stopping multi-megabyte quadratic path
+/// amplification from small inputs.
 const PATH_BUDGET_FACTOR: usize = 64;
+
+/// Minimum column-path heap budget in bytes for small footers (1 MiB).
+const MIN_PATH_BUDGET: usize = 1024 * 1024;
 
 /// The bytes the allocator takes for a request of `len` bytes: none for 0,
 /// else `len` rounded up to the 16 bytes that common allocators hand out at
@@ -61,11 +64,11 @@ pub(super) fn read_schema(r: &mut Decoder<'_>, footer_len: usize) -> Result<Arc<
 }
 
 /// Rejects a schema whose leaf descriptors, which hold the full path of
-/// their leaf, would take more than [`PATH_BUDGET_FACTOR`] times
-/// `footer_len` bytes. A leaf at depth `d` costs the allocation of its
-/// `Vec` of `d` names, that of each name, and [`LEAF_COST`]. The elements
-/// are walked as [`schema_from_elements`] reads them; it reports malformed
-/// lists.
+/// their leaf, would take more than
+/// `max(MIN_PATH_BUDGET, footer_len * PATH_BUDGET_FACTOR)` bytes. A leaf at
+/// depth `d` costs the allocation of its `Vec` of `d` names, that of each
+/// name, and [`LEAF_COST`]. The elements are walked as
+/// [`schema_from_elements`] reads them; it reports malformed lists.
 fn check_path_budget(elements: &[SchemaElement<'_>], footer_len: usize) -> Result<()> {
     struct Group {
         remaining: usize,
@@ -79,8 +82,10 @@ fn check_path_budget(elements: &[SchemaElement<'_>], footer_len: usize) -> Resul
         return Ok(());
     };
     let root_children = children(root);
-    let budget = footer_len.saturating_mul(PATH_BUDGET_FACTOR);
-    if root_children == rest.len() && rest.iter().all(|e| children(e) == 0) {
+    let budget = footer_len
+        .saturating_mul(PATH_BUDGET_FACTOR)
+        .max(MIN_PATH_BUDGET);
+    let total = if root_children == rest.len() && rest.iter().all(|e| children(e) == 0) {
         let mut total = 0usize;
         let single_name_vec = heap_cost(size_of::<String>());
         for element in rest {
@@ -89,48 +94,45 @@ fn check_path_budget(elements: &[SchemaElement<'_>], footer_len: usize) -> Resul
                 .saturating_add(LEAF_COST);
             total = total.saturating_add(leaf);
         }
-        if total > budget {
-            return Err(ParquetError::general_fmt(format_args!(
-                "Parquet footer: the column paths of a schema of {footer_len} bytes would take {total} bytes"
-            )));
-        }
-        return Ok(());
-    }
-    let mut stack = vec![Group {
-        remaining: root_children,
-        depth: 0,
-        name_cost: 0,
-    }];
-    let mut total = 0usize;
-    for element in rest {
-        while stack.last().is_some_and(|g| g.remaining == 0) {
-            stack.pop();
-        }
-        let Some(parent) = stack.last_mut() else {
-            break;
-        };
-        parent.remaining -= 1;
-        let depth = parent.depth + 1;
-        let name_cost = parent
-            .name_cost
-            .saturating_add(heap_cost(element.name.len()));
-        match children(element) {
-            0 => {
-                let names = heap_cost(depth.saturating_mul(size_of::<String>()));
-                let leaf = names.saturating_add(name_cost).saturating_add(LEAF_COST);
-                total = total.saturating_add(leaf);
+        total
+    } else {
+        let mut stack = vec![Group {
+            remaining: root_children,
+            depth: 0,
+            name_cost: 0,
+        }];
+        let mut total = 0usize;
+        for element in rest {
+            while stack.last().is_some_and(|g| g.remaining == 0) {
+                stack.pop();
             }
-            remaining => stack.push(Group {
-                remaining,
-                depth,
-                name_cost,
-            }),
+            let Some(parent) = stack.last_mut() else {
+                break;
+            };
+            parent.remaining -= 1;
+            let depth = parent.depth + 1;
+            let name_cost = parent
+                .name_cost
+                .saturating_add(heap_cost(element.name.len()));
+            match children(element) {
+                0 => {
+                    let names = heap_cost(depth.saturating_mul(size_of::<String>()));
+                    let leaf = names.saturating_add(name_cost).saturating_add(LEAF_COST);
+                    total = total.saturating_add(leaf);
+                }
+                remaining => stack.push(Group {
+                    remaining,
+                    depth,
+                    name_cost,
+                }),
+            }
         }
-    }
+        total
+    };
 
     if total > budget {
         return Err(ParquetError::general_fmt(format_args!(
-            "Parquet footer: the column paths of a schema of {footer_len} bytes would take {total} bytes"
+            "Parquet footer: the column paths of a schema of {footer_len} bytes would take {total} bytes (limit {budget} bytes)"
         )));
     }
     Ok(())
