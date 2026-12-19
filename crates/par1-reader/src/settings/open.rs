@@ -1,6 +1,6 @@
-//! File-opening, footer decoding, and schema-mapping options
+//! File-opening, footer decoding, page-index error, and schema-mapping options
 //! ([`OpenOptions`], [`FooterOptions`], [`SchemaOptions`],
-//! [`PageIndexPolicy`], and [`FieldMatching`]).
+//! [`PageIndexPolicy`], [`IndexErrorPolicy`], and [`FieldMatching`]).
 
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ pub enum PageIndexPolicy {
     /// still loads needed column and offset indexes lazily on demand when
     /// filters, partial [`RowSelection`](crate::RowSelection)s, or filter-first
     /// fetches benefit from them, and callers can also preload selected
-    /// targets with [`PageIndexLoader`](crate::PageIndexLoader).
+    /// targets with [`ParquetFile::page_index_loader`](crate::ParquetFile::page_index_loader).
     #[default]
     Skip,
     /// The column and offset indexes of every column chunk that records
@@ -29,6 +29,21 @@ pub enum PageIndexPolicy {
     /// As [`Self::Optional`], but the open fails if no column chunk records
     /// an index, or a recorded one is invalid or its read fails.
     Required,
+}
+
+/// How [`PageIndexLoader`](crate::PageIndexLoader) handles invalid locations,
+/// I/O failures, or corrupt payloads on recorded page-index targets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IndexErrorPolicy {
+    /// Fail [`PageIndexLoader::poll_indexes`](crate::PageIndexLoader::poll_indexes)
+    /// when any recorded target has an invalid or overlapping range, fails I/O,
+    /// or fails decoding, without exposing a partial [`SparsePageIndex`](crate::SparsePageIndex).
+    #[default]
+    Fail,
+    /// Omit invalid, unreadable, or corrupt entries and return only the valid
+    /// decoded indexes.
+    SkipInvalid,
 }
 
 /// How Parquet types map to native types.

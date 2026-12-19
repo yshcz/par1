@@ -168,17 +168,20 @@ impl ParquetScan {
                     Some(filters),
                 );
             }
-            ScanPhase::PageIndex(stage) => {
+            ScanPhase::PageIndex(mut stage) => {
+                let Some(loaded_pi) = stage.loader.poll_indexes()? else {
+                    self.active = ScanPhase::PageIndex(stage);
+                    return Ok(AdvanceStep::NeedIo);
+                };
                 let PageIndexStage {
                     plan_idx,
                     row_group,
                     base_selection,
                     filters,
-                    loader,
                     targets,
                     run_ci_pruning,
+                    ..
                 } = stage;
-                let loaded_pi = loader.finish_lenient();
                 self.lazy_page_index.merge_from(loaded_pi);
                 self.lazy_page_index.record_attempted(targets);
                 return self.finish_page_index_and_fetch(

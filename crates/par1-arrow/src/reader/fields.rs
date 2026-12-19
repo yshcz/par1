@@ -11,9 +11,9 @@ use par1_format::metadata::{FileMetadata, FileProperties, MetadataOptions};
 use par1_format::schema::SchemaDescriptor;
 
 use super::{
-    AsyncReadAt, FieldMatching, FooterOptions, IoHints, IoRequest, PageIndexPolicy,
-    PageIndexProvider, ParquetError, ParquetFooter, Projection, ReadAt, RequestId, Result,
-    Utf8Mode,
+    AsyncReadAt, BloomFilterLoader, FieldMatching, FooterOptions, IndexErrorPolicy, IoHints,
+    IoRequest, PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetError,
+    ParquetFooter, Projection, ReadAt, RequestId, Result, Utf8Mode,
 };
 
 /// How Parquet types map to Arrow types.
@@ -557,6 +557,34 @@ impl ParquetFile {
     /// The size in bytes of the file.
     pub fn file_size(&self) -> u64 {
         self.native.file_size()
+    }
+
+    /// Creates a pull-driven [`PageIndexLoader`] for the requested
+    /// `(row_group, leaf, kind)` targets under `policy`.
+    ///
+    /// Fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// if any target references a non-existent row group or leaf column.
+    /// Duplicate targets are requested once, and targets without a recorded
+    /// location in the footer are skipped.
+    pub fn page_index_loader(
+        &self,
+        targets: &[(usize, usize, PageIndexKind)],
+        policy: IndexErrorPolicy,
+    ) -> Result<PageIndexLoader> {
+        self.native.page_index_loader(targets, policy)
+    }
+
+    /// Creates a pull-driven [`BloomFilterLoader`] for the requested
+    /// `(row_group, leaf)` targets.
+    ///
+    /// Fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// if any target references a non-existent row group or leaf column.
+    /// Duplicate targets are requested once, and targets without a recorded
+    /// bloom filter in the footer are skipped.
+    pub fn bloom_filter_loader(&self, targets: &[(usize, usize)]) -> Result<BloomFilterLoader> {
+        self.native.bloom_filter_loader(targets)
     }
 
     /// The approximate retained metadata size in bytes.

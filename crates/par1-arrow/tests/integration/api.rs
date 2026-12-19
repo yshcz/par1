@@ -206,6 +206,7 @@ fn settings_values() {
     let options = SchemaOptions::default();
     assert_eq!(options.utf8_mode(), Utf8Mode::Strict);
     assert_eq!(OpenOptions::default().page_index(), PageIndexPolicy::Skip);
+    assert_eq!(IndexErrorPolicy::default(), IndexErrorPolicy::Fail);
     assert_eq!(FieldMatching::default(), FieldMatching::Name);
     assert_eq!(
         StatisticsTrustPolicy::default(),
@@ -280,8 +281,8 @@ fn reader_module_paths_and_signatures() {
     let _: BloomProbe = pruning::check_bloom_filter;
     same_types!(reader, selection; RowSelection, RowSelector);
     same_types!(reader, settings;
-        FetchPolicy, FieldMatching, FooterOptions, OpenOptions, PageIndexPolicy, Projection,
-        PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
+        FetchPolicy, FieldMatching, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy,
+        Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
     );
 
     type Reader = reader::ParquetReader<File>;
@@ -326,13 +327,13 @@ fn reader_module_paths_and_signatures() {
 
     type Targets<'a> = &'a [(usize, usize)];
     let _: fn(&file::ParquetFile, Targets<'_>) -> reader::Result<metadata::BloomFilterLoader> =
-        metadata::BloomFilterLoader::new;
+        file::ParquetFile::bloom_filter_loader;
+    type IndexTargets<'a> = &'a [(usize, usize, file::PageIndexKind)];
     let _: fn(
         &file::ParquetFile,
-        Targets<'_>,
-        bool,
-        bool,
-    ) -> reader::Result<metadata::PageIndexLoader> = metadata::PageIndexLoader::new;
+        IndexTargets<'_>,
+        settings::IndexErrorPolicy,
+    ) -> reader::Result<metadata::PageIndexLoader> = file::ParquetFile::page_index_loader;
     let _: fn(&pruning::StatisticsConverter<'_>, &[usize]) -> reader::Result<ArrayRef> =
         |stats, row_groups| stats.row_group_mins(row_groups);
     let _: Option<reader::FieldMatching> = None::<par1_arrow::schema::FieldMatching>;

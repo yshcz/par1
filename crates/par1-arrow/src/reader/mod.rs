@@ -116,8 +116,8 @@ pub use par1_reader::metadata::{BloomFilterLoader, PageIndexLoader};
 pub use par1_reader::scan::{MemoryUsage, ScanMetrics, ScanPoll, SkipReason};
 pub use par1_reader::selection::RowSelector;
 pub use par1_reader::settings::{
-    FetchPolicy, FieldMatching, FooterOptions, PageIndexPolicy, Projection, PruningOptions,
-    Utf8Mode,
+    FetchPolicy, FieldMatching, FooterOptions, IndexErrorPolicy, PageIndexPolicy, Projection,
+    PruningOptions, Utf8Mode,
 };
 
 /// Synchronous and asynchronous Arrow drivers.
@@ -159,8 +159,8 @@ pub mod selection {
 /// Read and open settings.
 pub mod settings {
     pub use super::{
-        FetchPolicy, FieldMatching, FooterOptions, OpenOptions, PageIndexPolicy, Projection,
-        PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
+        FetchPolicy, FieldMatching, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy,
+        Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
     };
 }
 

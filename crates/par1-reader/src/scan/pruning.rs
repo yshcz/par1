@@ -24,7 +24,7 @@ use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, probe_bloom
 use crate::pruning::page_index::{PageIndexPruning, prune_pages};
 use crate::pruning::stats::{RowGroupStatsOutcome, prune_row_group};
 use crate::selection::RowSelection;
-use crate::settings::FetchPolicy;
+use crate::settings::{FetchPolicy, IndexErrorPolicy};
 
 /// Maximum `(row_group, leaf)` bloom-filter targets loaded together in one
 /// remote round when prefetching ahead of the front row group.
@@ -356,7 +356,8 @@ impl ParquetScan {
                 }
                 #[cfg(not(test))]
                 let _ = inspected;
-                let mut loader = BloomFilterLoader::new(&self.file, &targets)?;
+                let mut loader =
+                    BloomFilterLoader::new_with_cache(&self.file, &targets, Some(&self.rg_chunks))?;
                 let mut reqs = Vec::new();
                 loader.drain_requests(&mut reqs);
                 if !reqs.is_empty() {
@@ -480,7 +481,17 @@ impl ParquetScan {
         }
 
         if !targets.is_empty() {
-            let mut loader = PageIndexLoader::for_kind_targets(&self.file, &targets);
+            let mut loader = PageIndexLoader::new_with_cache(
+                &self.file,
+                &targets,
+                IndexErrorPolicy::SkipInvalid,
+                Some(&self.rg_chunks),
+                true,
+            )?;
+            #[cfg(test)]
+            {
+                self.total_page_index_location_scans += loader.location_scans();
+            }
             if loader.has_pending() {
                 let mut reqs = Vec::new();
                 loader.drain_requests(&mut reqs);

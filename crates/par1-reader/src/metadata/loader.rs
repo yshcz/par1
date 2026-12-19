@@ -14,7 +14,7 @@ use super::page_index::{PageIndexLoader, check_answer_len, new_request};
 use crate::file::validate::check_file_size;
 use crate::file::{ParquetFile, ParquetFooter, SparsePageIndex};
 use crate::io::{IoHints, IoRequest, RangeKind, RequestId, Requester};
-use crate::settings::{FooterOptions, OpenOptions, PageIndexPolicy};
+use crate::settings::{FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy};
 
 /// Borrowed or owned Thrift `FileMetaData` body bytes passed into
 /// [`MetadataLoader::parse`].
@@ -88,11 +88,13 @@ fn finish_file(footer: ParquetFooter, options: &TargetOptions) -> Result<Step<Pa
         unreachable!("MetadataLoader<ParquetFile> always carries OpenOptions");
     };
     let file = ParquetFile::from_footer(footer, options.schema().clone())?;
-    if options.page_index() == PageIndexPolicy::Skip {
-        return Ok(Step::Done(file));
-    }
-    let loader = PageIndexLoader::for_all(&file);
-    if !loader.has_entries() {
+    let policy = match options.page_index() {
+        PageIndexPolicy::Skip => return Ok(Step::Done(file)),
+        PageIndexPolicy::Optional => IndexErrorPolicy::SkipInvalid,
+        PageIndexPolicy::Required => IndexErrorPolicy::Fail,
+    };
+    let loader = PageIndexLoader::for_all(&file, policy);
+    if !loader.has_recorded_entries() {
         if options.page_index() == PageIndexPolicy::Required {
             return Err(ParquetError::general(
                 "The page index is required, and no column chunk of the file has one".to_string(),
@@ -443,19 +445,13 @@ impl<T> MetadataLoader<T> {
                 Step::FooterRead { location, head } => self.read_footer(location, &head)?,
                 Step::PageIndex { file, mut loader } => {
                     self.forward_page_index_requests(&mut loader)?;
-                    if loader.is_waiting() {
-                        self.step = Step::PageIndex { file, loader };
-                        return Ok(());
+                    match loader.poll_indexes()? {
+                        Some(index) => Step::Done((self.attach_index)(file, index)),
+                        None => {
+                            self.step = Step::PageIndex { file, loader };
+                            return Ok(());
+                        }
                     }
-                    let policy = match &self.options {
-                        TargetOptions::File(options) => options.page_index(),
-                        TargetOptions::Footer(_) => PageIndexPolicy::Skip,
-                    };
-                    let index = match policy {
-                        PageIndexPolicy::Required => loader.finish()?,
-                        _ => loader.finish_lenient(),
-                    };
-                    Step::Done((self.attach_index)(file, index))
                 }
                 step => {
                     self.step = step;
