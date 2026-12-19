@@ -16,7 +16,8 @@ use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrField, IrSchema, IrType};
 
 pub use self::open::{
-    FieldMatching, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy, SchemaOptions,
+    FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy,
+    SchemaOptions,
 };
 use crate::selection::RowSelection;
 

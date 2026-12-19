@@ -1,23 +1,30 @@
 //! Shared Parquet footer metadata ([`ParquetFooter`]) and the per-row-group
-//! column-chunk cache ([`RowGroupChunkCache`]).
+//! column-chunk decoding cache ([`RowGroupChunkCache`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
-    ColumnChunk, ColumnChunkMetadata, DecodedFooter, FileProperties, FooterView,
+    ColumnChunk, ColumnChunkMetadata, DecodedFooter, FileProperties, FooterView, ThriftFooter,
 };
 use par1_format::schema::SchemaDescriptor;
 
 #[derive(Debug)]
+enum FooterStorage {
+    Materialized(Arc<DecodedFooter>),
+    Thrift(Arc<ThriftFooter>),
+}
+
+#[derive(Debug)]
 struct FooterInner {
-    footer: Arc<DecodedFooter>,
+    storage: FooterStorage,
     file_size: u64,
 }
 
-/// Shared Parquet footer metadata backed by a materialized [`DecodedFooter`],
-/// paired with the validated file length in bytes.
+/// Shared Parquet footer metadata backed by either a materialized
+/// [`DecodedFooter`] or a lazy [`ThriftFooter`], paired with the validated
+/// file length in bytes.
 ///
 /// Holds no I/O handle and clones cheaply via reference counting. Open one
 /// directly with [`ParquetFooter::open`], [`ParquetFooter::open_async`], or
@@ -36,7 +43,21 @@ impl ParquetFooter {
     #[inline]
     pub fn from_decoded(footer: Arc<DecodedFooter>, file_size: u64) -> Self {
         Self {
-            inner: Arc::new(FooterInner { footer, file_size }),
+            inner: Arc::new(FooterInner {
+                storage: FooterStorage::Materialized(footer),
+                file_size,
+            }),
+        }
+    }
+
+    /// Wraps a lazy [`ThriftFooter`] for a file of `file_size` bytes.
+    #[inline]
+    pub fn from_thrift(footer: Arc<ThriftFooter>, file_size: u64) -> Self {
+        Self {
+            inner: Arc::new(FooterInner {
+                storage: FooterStorage::Thrift(footer),
+                file_size,
+            }),
         }
     }
 
@@ -50,31 +71,46 @@ impl ParquetFooter {
     /// key-value metadata, and column sort orders).
     #[inline]
     pub fn properties(&self) -> &FileProperties {
-        self.inner.footer.properties()
+        match &self.inner.storage {
+            FooterStorage::Materialized(footer) => footer.properties(),
+            FooterStorage::Thrift(footer) => footer.properties(),
+        }
     }
 
     /// The Parquet schema descriptor.
     #[inline]
     pub fn schema(&self) -> &SchemaDescriptor {
-        self.inner.footer.schema()
+        match &self.inner.storage {
+            FooterStorage::Materialized(footer) => footer.schema(),
+            FooterStorage::Thrift(footer) => footer.schema(),
+        }
     }
 
     /// Shared handle to the Parquet schema descriptor.
     #[inline]
     pub fn schema_ptr(&self) -> &Arc<SchemaDescriptor> {
-        self.inner.footer.schema_ptr()
+        match &self.inner.storage {
+            FooterStorage::Materialized(footer) => footer.schema_ptr(),
+            FooterStorage::Thrift(footer) => footer.schema_ptr(),
+        }
     }
 
     /// Total row count recorded in the footer properties.
     #[inline]
     pub fn num_rows(&self) -> i64 {
-        self.inner.footer.num_rows()
+        match &self.inner.storage {
+            FooterStorage::Materialized(footer) => footer.num_rows(),
+            FooterStorage::Thrift(footer) => footer.num_rows(),
+        }
     }
 
     /// Number of row groups recorded in the footer.
     #[inline]
     pub fn num_row_groups(&self) -> usize {
-        self.inner.footer.num_row_groups()
+        match &self.inner.storage {
+            FooterStorage::Materialized(footer) => footer.num_row_groups(),
+            FooterStorage::Thrift(footer) => footer.num_row_groups(),
+        }
     }
 
     /// Number of leaf columns in the Parquet schema.
@@ -83,36 +119,69 @@ impl ParquetFooter {
         self.schema().num_columns()
     }
 
+    /// Whether column chunks are decoded lazily on demand from raw Thrift bytes
+    /// ([`FooterMode::Lazy`](crate::FooterMode::Lazy)).
+    #[inline]
+    pub fn is_lazy(&self) -> bool {
+        matches!(self.inner.storage, FooterStorage::Thrift(_))
+    }
+
+    /// Number of individual column chunks decoded so far when backed by a lazy
+    /// [`ThriftFooter`], or `None` when backed by an eager [`DecodedFooter`].
+    #[inline]
+    pub fn decoded_chunk_count(&self) -> Option<usize> {
+        match &self.inner.storage {
+            FooterStorage::Materialized(_) => None,
+            FooterStorage::Thrift(footer) => Some(footer.decoded_chunk_count()),
+        }
+    }
+
     /// Approximate heap bytes retained by this footer, for cache accounting.
     pub fn memory_size(&self) -> usize {
-        size_of::<FooterInner>() + size_of::<DecodedFooter>() + self.inner.footer.heap_size()
+        let storage_size = match &self.inner.storage {
+            FooterStorage::Materialized(footer) => size_of::<DecodedFooter>() + footer.heap_size(),
+            FooterStorage::Thrift(footer) => size_of::<ThriftFooter>() + footer.heap_size(),
+        };
+        size_of::<FooterInner>() + storage_size
     }
 
-    /// Returns a shared handle to the complete [`DecodedFooter`].
+    /// Returns a shared handle to the complete [`DecodedFooter`], cloning the
+    /// reference when already materialized or decoding every column chunk on
+    /// demand in lazy mode without performing any storage I/O.
     #[inline]
     pub fn materialize(&self) -> Result<Arc<DecodedFooter>> {
-        Ok(Arc::clone(&self.inner.footer))
+        match &self.inner.storage {
+            FooterStorage::Materialized(footer) => Ok(Arc::clone(footer)),
+            FooterStorage::Thrift(footer) => footer.materialize().map(Arc::new),
+        }
     }
 
-    /// Returns the underlying [`DecodedFooter`] if this footer is materialized.
+    /// Returns the underlying [`DecodedFooter`] if this footer is already
+    /// materialized, or `None` in lazy mode.
     #[inline]
     pub fn as_decoded(&self) -> Option<&DecodedFooter> {
-        Some(&self.inner.footer)
+        match &self.inner.storage {
+            FooterStorage::Materialized(footer) => Some(footer),
+            FooterStorage::Thrift(_) => None,
+        }
     }
 
     /// Borrowed low-level [`FooterView`] for internal reader and pruning code.
     #[inline]
     pub(crate) fn view(&self) -> FooterView<'_> {
-        FooterView::from_eager(&self.inner.footer)
+        match &self.inner.storage {
+            FooterStorage::Materialized(footer) => FooterView::from_eager(footer),
+            FooterStorage::Thrift(footer) => FooterView::from_lazy(footer),
+        }
     }
 }
 
-/// Per-row-group cache of decoded [`ColumnChunkMetadata`] entries owned by one
-/// scan so shared filter/output leaves decode at most once per row group and
-/// drop immediately once the row group finishes setup or is skipped.
+/// Per-row-group cache of lazily decoded [`ColumnChunkMetadata`] entries owned
+/// by one scan so shared filter/output leaves decode at most once per row group
+/// and drop immediately once the row group finishes setup or is skipped.
 ///
-/// For eager [`DecodedFooter`] views, [`Self::get_or_decode`] borrows directly
-/// without allocating or inserting.
+/// In [`FooterMode::Eager`](crate::FooterMode::Eager), [`Self::get_or_decode`]
+/// borrows directly from [`DecodedFooter`] without allocating or inserting.
 #[derive(Debug, Default)]
 pub(crate) struct RowGroupChunkCache {
     row_group: Option<usize>,

@@ -301,7 +301,7 @@ fn parquet_file_bloom_structure_offsets_shared_across_threads_and_skipped_when_s
     use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, WriteOptions};
 
     use crate::file::ParquetFile;
-    use crate::settings::OpenOptions;
+    use crate::settings::{FooterMode, OpenOptions};
 
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(
@@ -324,7 +324,11 @@ fn parquet_file_bloom_structure_offsets_shared_across_threads_and_skipped_when_s
 
     // Explicit `bloom_filter_length`: building a BloomFilterLoader never builds
     // the structure-offset table.
-    let file = ParquetFile::open(&bytes, OpenOptions::new()).unwrap();
+    let file = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
     let _bf = file.bloom_filter_loader(&[(0, 0)]).unwrap();
     assert!(
         !file.bloom_structure_offsets_cached(),

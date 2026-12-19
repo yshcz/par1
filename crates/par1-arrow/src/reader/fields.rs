@@ -11,9 +11,9 @@ use par1_format::metadata::{FileMetadata, FileProperties, MetadataOptions};
 use par1_format::schema::SchemaDescriptor;
 
 use super::{
-    AsyncReadAt, BloomFilterLoader, FieldMatching, FooterOptions, IndexErrorPolicy, IoHints,
-    IoRequest, PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetError,
-    ParquetFooter, Projection, ReadAt, RequestId, Result, Utf8Mode,
+    AsyncReadAt, BloomFilterLoader, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy,
+    IoHints, IoRequest, PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
+    ParquetError, ParquetFooter, Projection, ReadAt, RequestId, Result, Utf8Mode,
 };
 
 /// How Parquet types map to Arrow types.
@@ -149,11 +149,20 @@ impl Default for SchemaOptions {
 
 /// How a file's metadata is opened.
 ///
+/// Embeds [`FooterOptions`] (configurable wholesale via [`Self::with_footer`]
+/// or field by field via [`Self::with_file_size`],
+/// [`Self::with_footer_size_hint`], [`Self::with_footer_mode`], and
+/// [`Self::with_metadata`]), eager page-index loading
+/// ([`Self::with_page_index`]), and Arrow schema mapping
+/// ([`Self::with_schema`]).
+///
 /// Start from [`Self::new`] (or [`Default::default`]) and override fields:
 ///
 /// ```
-/// # use par1_arrow::reader::{OpenOptions, PageIndexPolicy};
-/// let options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
+/// # use par1_arrow::reader::{FooterMode, OpenOptions, PageIndexPolicy};
+/// let options = OpenOptions::new()
+///     .with_footer_mode(FooterMode::Lazy)
+///     .with_page_index(PageIndexPolicy::Optional);
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions {
@@ -199,6 +208,13 @@ impl OpenOptions {
         self
     }
 
+    /// Sets whether column-chunk footer entries are decoded eagerly on open or
+    /// lazily on first use (default: [`FooterMode::Eager`]).
+    pub fn with_footer_mode(mut self, footer_mode: FooterMode) -> Self {
+        self.footer = self.footer.with_footer_mode(footer_mode);
+        self
+    }
+
     /// Sets which footer fields are skipped while parsing metadata.
     pub fn with_metadata(mut self, metadata: MetadataOptions) -> Self {
         self.footer = self.footer.with_metadata(metadata);
@@ -241,6 +257,11 @@ impl OpenOptions {
     /// Explicit [`IoHints`] override for opening metadata, if set.
     pub fn io_hints(&self) -> Option<IoHints> {
         self.footer.io_hints()
+    }
+
+    /// Whether column-chunk footer entries are decoded eagerly or lazily.
+    pub fn footer_mode(&self) -> FooterMode {
+        self.footer.footer_mode()
     }
 
     /// The footer field decoding options.

@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{FOOTER_TAIL_LEN, FooterLocation, decode_footer_body, locate_footer};
+use par1_format::metadata::{
+    FOOTER_TAIL_LEN, FooterLocation, decode_footer_body, decode_lazy_footer_body, locate_footer,
+};
 
 use super::page_index::{PageIndexLoader, check_answer_len, new_request};
 use crate::file::validate::check_file_size;
 use crate::file::{ParquetFile, ParquetFooter, SparsePageIndex};
 use crate::io::{IoHints, IoRequest, RangeKind, RequestId, Requester};
-use crate::settings::{FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy};
+use crate::settings::{FooterMode, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy};
 
 /// Borrowed or owned Thrift `FileMetaData` body bytes passed into
 /// [`MetadataLoader::parse`].
@@ -28,6 +30,13 @@ impl FooterBytes<'_> {
         match self {
             Self::Borrowed(bytes) => bytes,
             Self::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn into_boxed_slice(self) -> Box<[u8]> {
+        match self {
+            Self::Borrowed(bytes) => bytes.to_vec().into_boxed_slice(),
+            Self::Owned(bytes) => bytes.into_boxed_slice(),
         }
     }
 }
@@ -515,8 +524,17 @@ impl<T> MetadataLoader<T> {
     /// Parses `footer` into a [`ParquetFooter`] and finishes building `T`.
     fn parse(&self, footer: FooterBytes<'_>) -> Result<Step<T>> {
         let footer_options = self.options.footer();
-        let decoded = decode_footer_body(footer.as_slice(), footer_options.metadata())?;
-        let parsed = ParquetFooter::from_decoded(Arc::new(decoded), self.file_size);
+        let parsed = match footer_options.footer_mode() {
+            FooterMode::Eager => {
+                let decoded = decode_footer_body(footer.as_slice(), footer_options.metadata())?;
+                ParquetFooter::from_decoded(Arc::new(decoded), self.file_size)
+            }
+            FooterMode::Lazy => {
+                let lazy =
+                    decode_lazy_footer_body(footer.into_boxed_slice(), *footer_options.metadata())?;
+                ParquetFooter::from_thrift(Arc::new(lazy), self.file_size)
+            }
+        };
         (self.finish)(parsed, &self.options)
     }
 

@@ -253,8 +253,8 @@ pub struct ParquetScan {
     pool: BufPool,
     /// Per-row-group cache of lazily decoded column chunks, populated during
     /// pruning and setup for the active front row group and cleared once setup
-    /// finishes or the row group is skipped/aborted. Always empty for eager
-    /// footers.
+    /// finishes or the row group is skipped/aborted. Always empty in
+    /// [`FooterMode::Eager`](crate::FooterMode::Eager).
     rg_chunks: RowGroupChunkCache,
     /// Test-only counters for bloom lookahead, lazy page-index location scans,
     /// and eager bitmap verification.

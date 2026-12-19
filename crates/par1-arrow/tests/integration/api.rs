@@ -205,6 +205,21 @@ fn settings_values() {
     assert_eq!(FilterOrder::default(), FilterOrder::Adaptive);
     let options = SchemaOptions::default();
     assert_eq!(options.utf8_mode(), Utf8Mode::Strict);
+    assert_eq!(FooterMode::default(), FooterMode::Eager);
+    assert_eq!(FooterOptions::default().footer_mode(), FooterMode::Eager);
+    assert_eq!(OpenOptions::default().footer_mode(), FooterMode::Eager);
+    assert_eq!(
+        FooterOptions::new()
+            .with_footer_mode(FooterMode::Lazy)
+            .footer_mode(),
+        FooterMode::Lazy
+    );
+    assert_eq!(
+        OpenOptions::new()
+            .with_footer_mode(FooterMode::Lazy)
+            .footer_mode(),
+        FooterMode::Lazy
+    );
     assert_eq!(OpenOptions::default().page_index(), PageIndexPolicy::Skip);
     assert_eq!(IndexErrorPolicy::default(), IndexErrorPolicy::Fail);
     assert_eq!(FieldMatching::default(), FieldMatching::Name);
@@ -281,8 +296,9 @@ fn reader_module_paths_and_signatures() {
     let _: BloomProbe = pruning::check_bloom_filter;
     same_types!(reader, selection; RowSelection, RowSelector);
     same_types!(reader, settings;
-        FetchPolicy, FieldMatching, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy,
-        Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
+        FetchPolicy, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, OpenOptions,
+        PageIndexPolicy, Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode,
+        VirtualColumn,
     );
 
     type Reader = reader::ParquetReader<File>;
@@ -312,6 +328,17 @@ fn reader_module_paths_and_signatures() {
     let _: fn(&settings::OpenOptions) -> &settings::FooterOptions = settings::OpenOptions::footer;
     let _: fn(&mut settings::OpenOptions) -> &mut settings::FooterOptions =
         settings::OpenOptions::footer_mut;
+    let _: fn(settings::OpenOptions, settings::FooterMode) -> settings::OpenOptions =
+        settings::OpenOptions::with_footer_mode;
+    let _: fn(&settings::OpenOptions) -> settings::FooterMode = settings::OpenOptions::footer_mode;
+    let _: fn(settings::FooterOptions, settings::FooterMode) -> settings::FooterOptions =
+        settings::FooterOptions::with_footer_mode;
+    let _: fn(&settings::FooterOptions) -> settings::FooterMode =
+        settings::FooterOptions::footer_mode;
+    let _: fn(Arc<par1_format::metadata::ThriftFooter>, u64) -> file::ParquetFooter =
+        file::ParquetFooter::from_thrift;
+    let _: fn(&file::ParquetFooter) -> bool = file::ParquetFooter::is_lazy;
+    let _: fn(&file::ParquetFooter) -> Option<usize> = file::ParquetFooter::decoded_chunk_count;
     let _: fn(&reader::ParquetFile) -> &SchemaRef = file::ParquetFile::arrow_schema;
     let _: fn(&reader::ParquetFile, SchemaRef) -> reader::Result<reader::ParquetFile> =
         file::ParquetFile::with_requested_schema;
