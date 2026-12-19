@@ -2632,3 +2632,167 @@ fn arrow_rows_api_sliced_masks_filters_offset_limit_and_errors() {
         "arrow group mask length mismatch",
     );
 }
+
+#[test]
+fn interval_unsigned_millis_roundtrip_default_month_day_nano_and_day_time_hint() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{IntervalDayTimeType, IntervalMonthDayNanoType};
+    use arrow_buffer::IntervalMonthDayNano;
+    use parquet::basic::{ConvertedType, Repetition, Type as PType};
+    use parquet::column::writer::ColumnWriter;
+    use parquet::data_type::FixedLenByteArray;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::types::Type as PSchemaType;
+
+    let write_interval_file = |rows: &[(i32, i32, u32)], dict: bool| -> Bytes {
+        let leaf = Arc::new(
+            PSchemaType::primitive_type_builder("iv", PType::FIXED_LEN_BYTE_ARRAY)
+                .with_repetition(Repetition::REQUIRED)
+                .with_length(12)
+                .with_converted_type(ConvertedType::INTERVAL)
+                .build()
+                .unwrap(),
+        );
+        let schema = Arc::new(
+            PSchemaType::group_type_builder("root")
+                .with_fields(vec![leaf])
+                .build()
+                .unwrap(),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_dictionary_enabled(dict)
+                .build(),
+        );
+        let mut buf = Vec::new();
+        let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        let values: Vec<FixedLenByteArray> = rows
+            .iter()
+            .map(|&(m, d, ms)| {
+                let mut raw = [0u8; 12];
+                raw[0..4].copy_from_slice(&m.to_le_bytes());
+                raw[4..8].copy_from_slice(&d.to_le_bytes());
+                raw[8..12].copy_from_slice(&ms.to_le_bytes());
+                FixedLenByteArray::from(raw.to_vec())
+            })
+            .collect();
+        match col.untyped() {
+            ColumnWriter::FixedLenByteArrayColumnWriter(w) => {
+                w.write_batch(&values, None, None).unwrap();
+            }
+            _ => unreachable!("expected FLBA writer"),
+        }
+        col.close().unwrap();
+        rg.close().unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    };
+
+    // File with non-zero months and unsigned u32 milliseconds >= 2^31.
+    let samples = [
+        (1i32, 2i32, 3_000u32),
+        (0, 0, 2_520_000_000),
+        (0, 0, 3_000_000_000),
+        (0, 0, u32::MAX),
+    ];
+    let want_mdn: Vec<IntervalMonthDayNano> = samples
+        .iter()
+        .map(|&(m, d, ms)| IntervalMonthDayNano::new(m, d, i64::from(ms) * 1_000_000))
+        .collect();
+    for dict in [false, true] {
+        let bytes = write_interval_file(&samples, dict);
+        let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+        assert_eq!(
+            file.arrow_schema().field(0).data_type(),
+            &DataType::Interval(IntervalUnit::MonthDayNano)
+        );
+        let batches: Vec<RecordBatch> = file
+            .scan(ScanOptions::new())
+            .unwrap()
+            .into_reader(bytes)
+            .map(Result::unwrap)
+            .collect();
+        let got: Vec<IntervalMonthDayNano> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<IntervalMonthDayNanoType>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(got, want_mdn, "dict={dict}");
+    }
+
+    // Zero-month file: default MonthDayNano widens milliseconds as unsigned u32,
+    // while an explicit Interval(DayTime) request keeps signed i32 milliseconds.
+    let zero_month = [
+        (0i32, 0i32, 0u32),
+        (0, 1, i32::MAX as u32),
+        (0, 0, i32::MAX as u32 + 1),
+        (0, 0, u32::MAX),
+    ];
+    let bytes = write_interval_file(&zero_month, false);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+    let mdn_batches: Vec<RecordBatch> = file
+        .scan(ScanOptions::new())
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(Result::unwrap)
+        .collect();
+    let got_mdn: Vec<IntervalMonthDayNano> = mdn_batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<IntervalMonthDayNanoType>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(
+        got_mdn,
+        vec![
+            IntervalMonthDayNano::new(0, 0, 0),
+            IntervalMonthDayNano::new(0, 1, i64::from(i32::MAX) * 1_000_000),
+            IntervalMonthDayNano::new(0, 0, (i64::from(i32::MAX) + 1) * 1_000_000),
+            IntervalMonthDayNano::new(0, 0, i64::from(u32::MAX) * 1_000_000),
+        ]
+    );
+
+    let dt_schema = Arc::new(Schema::new(vec![Field::new(
+        "iv",
+        DataType::Interval(IntervalUnit::DayTime),
+        false,
+    )]));
+    let dt_file = file.with_requested_schema(dt_schema).unwrap();
+    let dt_batches: Vec<RecordBatch> = dt_file
+        .scan(ScanOptions::new())
+        .unwrap()
+        .into_reader(bytes)
+        .map(Result::unwrap)
+        .collect();
+    let got_dt: Vec<IntervalDayTime> = dt_batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<IntervalDayTimeType>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(
+        got_dt,
+        vec![
+            IntervalDayTime::new(0, 0),
+            IntervalDayTime::new(1, i32::MAX),
+            IntervalDayTime::new(0, i32::MIN),
+            IntervalDayTime::new(0, -1),
+        ]
+    );
+}

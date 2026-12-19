@@ -212,15 +212,27 @@ fn widening_conversions_are_exact_at_their_bounds() {
         &[i128::from(i64::MAX), i128::from(i64::MIN), -1]
     );
 
-    // INTERVAL milliseconds as nanoseconds
-    let body = [int32s(&[1, 2, i32::MAX]), int32s(&[-1, -2, i32::MIN])].concat();
+    // INTERVAL unsigned u32 milliseconds widened losslessly to i64 nanoseconds
+    let u32_intervals = |rows: &[(i32, i32, u32)]| -> Vec<u8> {
+        rows.iter()
+            .flat_map(|&(m, d, ms)| [m.to_le_bytes(), d.to_le_bytes(), ms.to_le_bytes()].concat())
+            .collect()
+    };
+    let body = u32_intervals(&[
+        (0, 0, 0),
+        (1, 2, i32::MAX as u32),
+        (-1, -2, i32::MAX as u32 + 1),
+        (0, 0, u32::MAX),
+    ]);
     let target = DataType::Interval(IntervalUnit::MonthDayNano);
-    let a = read_page(PhysicalType::FIXED_LEN_BYTE_ARRAY, 12, 2, &body, &target).unwrap();
+    let a = read_page(PhysicalType::FIXED_LEN_BYTE_ARRAY, 12, 4, &body, &target).unwrap();
     assert_eq!(
         a.as_primitive::<IntervalMonthDayNanoType>().values(),
         &[
+            IntervalMonthDayNano::new(0, 0, 0),
             IntervalMonthDayNano::new(1, 2, i64::from(i32::MAX) * 1_000_000),
-            IntervalMonthDayNano::new(-1, -2, i64::from(i32::MIN) * 1_000_000),
+            IntervalMonthDayNano::new(-1, -2, (i64::from(i32::MAX) + 1) * 1_000_000),
+            IntervalMonthDayNano::new(0, 0, i64::from(u32::MAX) * 1_000_000),
         ]
     );
 }
@@ -561,4 +573,209 @@ fn int96_below_the_unit_rounds_toward_negative_infinity() {
         let ok = read_page(PhysicalType::INT96, 0, 1, &int96(day, 0), &target).is_ok();
         assert_eq!(ok, unit == TimeUnit::Second, "{unit:?} {day}");
     }
+}
+
+#[test]
+fn interval_month_day_nano_decodes_unsigned_millis_across_encodings() {
+    use arrow_buffer::IntervalDayTime;
+
+    let encode_raw = |rows: &[(i32, i32, u32)]| -> Vec<[u8; 12]> {
+        rows.iter()
+            .map(|&(m, d, ms)| {
+                let mut out = [0u8; 12];
+                out[0..4].copy_from_slice(&m.to_le_bytes());
+                out[4..8].copy_from_slice(&d.to_le_bytes());
+                out[8..12].copy_from_slice(&ms.to_le_bytes());
+                out
+            })
+            .collect()
+    };
+
+    let mdn_samples: &[(i32, i32, u32)] = &[
+        (0, 0, 0),
+        (1, 2, 3_000),
+        (1, 2, i32::MAX as u32),
+        (0, 0, i32::MAX as u32 + 1),
+        (0, 0, 2_520_000_000),
+        (0, 0, 3_000_000_000),
+        (0, 0, u32::MAX),
+    ];
+    let mdn_expected: Vec<IntervalMonthDayNano> = mdn_samples
+        .iter()
+        .map(|&(m, d, ms)| IntervalMonthDayNano::new(m, d, i64::from(ms) * 1_000_000))
+        .collect();
+    let raw = encode_raw(mdn_samples);
+    let plain_bytes: Vec<u8> = raw.iter().flat_map(|b| *b).collect();
+    let refs: Vec<&[u8]> = raw.iter().map(|b| b.as_slice()).collect();
+    let mdn_target = DataType::Interval(IntervalUnit::MonthDayNano);
+    let flba_req = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 0, 0, 12);
+
+    // PLAIN, BYTE_STREAM_SPLIT, DELTA_BYTE_ARRAY
+    for (encoding, section) in [
+        (Encoding::PLAIN, plain_bytes.clone()),
+        (
+            Encoding::BYTE_STREAM_SPLIT,
+            bytes_section(&refs, Encoding::BYTE_STREAM_SPLIT),
+        ),
+        (
+            Encoding::DELTA_BYTE_ARRAY,
+            bytes_section(&refs, Encoding::DELTA_BYTE_ARRAY),
+        ),
+    ] {
+        let mut r = reader(
+            plain_v1(mdn_samples.len() as u32, encoding, &section),
+            &flba_req,
+            &meta(mdn_samples.len() as u64, CompressionCodec::UNCOMPRESSED),
+            &mdn_target,
+        )
+        .unwrap();
+        let a = r.read(mdn_samples.len()).unwrap();
+        assert_eq!(
+            a.as_primitive::<IntervalMonthDayNanoType>().values(),
+            &mdn_expected[..],
+            "{encoding:?}"
+        );
+    }
+
+    // Nullable PLAIN with interleaved NULLs
+    let flba_opt = column_of_length(PhysicalType::FIXED_LEN_BYTE_ARRAY, 1, 0, 12);
+    let mut opt_levels = Vec::new();
+    for i in 0..mdn_samples.len() {
+        opt_levels.extend(rle_run(1, 1));
+        if i % 2 == 0 {
+            opt_levels.extend(rle_run(1, 0));
+        }
+    }
+    let total_opt = mdn_samples.len() + mdn_samples.len().div_ceil(2);
+    let mut opt_body = v1_levels(&opt_levels);
+    opt_body.extend_from_slice(&plain_bytes);
+    let mut r = reader(
+        plain_v1(total_opt as u32, Encoding::PLAIN, &opt_body),
+        &flba_opt,
+        &meta(total_opt as u64, CompressionCodec::UNCOMPRESSED),
+        &mdn_target,
+    )
+    .unwrap();
+    let a = r.read(total_opt).unwrap();
+    let arr = a.as_primitive::<IntervalMonthDayNanoType>();
+    let mut idx = 0usize;
+    for (i, &want) in mdn_expected.iter().enumerate() {
+        assert!(!arr.is_null(idx));
+        assert_eq!(arr.value(idx), want);
+        idx += 1;
+        if i % 2 == 0 {
+            assert!(arr.is_null(idx));
+            idx += 1;
+        }
+    }
+
+    // RLE_DICTIONARY (both flat MonthDayNano and Arrow Dictionary<Int8, MonthDayNano>)
+    let mut dict_chunk = dictionary(mdn_samples.len() as u32, &plain_bytes);
+    let mut idx_body = vec![3u8]; // bit width 3 covers 0..7
+    for i in 0..mdn_samples.len() {
+        idx_body.extend(rle_run(1, i as u8));
+    }
+    dict_chunk.extend(plain_v1(
+        mdn_samples.len() as u32,
+        Encoding::RLE_DICTIONARY,
+        &idx_body,
+    ));
+    let mut r = reader(
+        dict_chunk.clone(),
+        &flba_req,
+        &meta(mdn_samples.len() as u64, CompressionCodec::UNCOMPRESSED),
+        &mdn_target,
+    )
+    .unwrap();
+    let a = r.read(mdn_samples.len()).unwrap();
+    assert_eq!(
+        a.as_primitive::<IntervalMonthDayNanoType>().values(),
+        &mdn_expected[..],
+        "RLE_DICTIONARY flat"
+    );
+
+    let dict_target = DataType::Dictionary(Box::new(DataType::Int8), Box::new(mdn_target));
+    let mut r = reader(
+        dict_chunk,
+        &flba_req,
+        &meta(mdn_samples.len() as u64, CompressionCodec::UNCOMPRESSED),
+        &dict_target,
+    )
+    .unwrap();
+    let a = r.read(mdn_samples.len()).unwrap();
+    let d = a.as_dictionary::<Int8Type>();
+    assert_eq!(
+        d.values()
+            .as_primitive::<IntervalMonthDayNanoType>()
+            .values(),
+        &mdn_expected[..],
+        "RLE_DICTIONARY Arrow dictionary"
+    );
+
+    // Control: explicit Interval(DayTime) keeps signed i32 milliseconds across
+    // all encodings so DayTime retargeting remains compatible with arrow-rs.
+    let dt_samples: &[(i32, i32, u32)] = &[
+        (0, 0, 0),
+        (0, 2, i32::MAX as u32),
+        (0, -1, i32::MAX as u32 + 1),
+        (0, 0, 3_000_000_000),
+        (0, 0, u32::MAX),
+    ];
+    let dt_expected: Vec<IntervalDayTime> = dt_samples
+        .iter()
+        .map(|&(_, d, ms)| IntervalDayTime::new(d, ms.cast_signed()))
+        .collect();
+    let dt_raw = encode_raw(dt_samples);
+    let dt_plain: Vec<u8> = dt_raw.iter().flat_map(|b| *b).collect();
+    let dt_refs: Vec<&[u8]> = dt_raw.iter().map(|b| b.as_slice()).collect();
+    let dt_target = DataType::Interval(IntervalUnit::DayTime);
+
+    for (encoding, section) in [
+        (Encoding::PLAIN, dt_plain.clone()),
+        (
+            Encoding::BYTE_STREAM_SPLIT,
+            bytes_section(&dt_refs, Encoding::BYTE_STREAM_SPLIT),
+        ),
+        (
+            Encoding::DELTA_BYTE_ARRAY,
+            bytes_section(&dt_refs, Encoding::DELTA_BYTE_ARRAY),
+        ),
+    ] {
+        let mut r = reader(
+            plain_v1(dt_samples.len() as u32, encoding, &section),
+            &flba_req,
+            &meta(dt_samples.len() as u64, CompressionCodec::UNCOMPRESSED),
+            &dt_target,
+        )
+        .unwrap();
+        let a = r.read(dt_samples.len()).unwrap();
+        assert_eq!(
+            a.as_primitive::<IntervalDayTimeType>().values(),
+            &dt_expected[..],
+            "DayTime {encoding:?}"
+        );
+    }
+    let mut dt_dict = dictionary(dt_samples.len() as u32, &dt_plain);
+    let mut dt_idx = vec![3u8];
+    for i in 0..dt_samples.len() {
+        dt_idx.extend(rle_run(1, i as u8));
+    }
+    dt_dict.extend(plain_v1(
+        dt_samples.len() as u32,
+        Encoding::RLE_DICTIONARY,
+        &dt_idx,
+    ));
+    let mut r = reader(
+        dt_dict,
+        &flba_req,
+        &meta(dt_samples.len() as u64, CompressionCodec::UNCOMPRESSED),
+        &dt_target,
+    )
+    .unwrap();
+    let a = r.read(dt_samples.len()).unwrap();
+    assert_eq!(
+        a.as_primitive::<IntervalDayTimeType>().values(),
+        &dt_expected[..],
+        "DayTime RLE_DICTIONARY"
+    );
 }

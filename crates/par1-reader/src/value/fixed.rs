@@ -1017,15 +1017,29 @@ pub(crate) trait IntervalParts: Send + Sync + 'static {
     fn dropped(b: [u8; 12]) -> u32;
 }
 
-/// The months, days and milliseconds of a Parquet `INTERVAL`, read as
-/// `i32` as arrow-rs reads them.
+/// The months, days and milliseconds of a Parquet `INTERVAL` as little-endian
+/// unsigned 32-bit integers per the Parquet specification
+/// (`ConvertedType::INTERVAL`).
 #[inline(always)]
-pub(crate) fn interval_parts(b: [u8; 12]) -> (i32, i32, i32) {
+pub(crate) fn interval_words(b: [u8; 12]) -> (u32, u32, u32) {
     let [m0, m1, m2, m3, d0, d1, d2, d3, s0, s1, s2, s3] = b;
     (
-        i32::from_le_bytes([m0, m1, m2, m3]),
-        i32::from_le_bytes([d0, d1, d2, d3]),
-        i32::from_le_bytes([s0, s1, s2, s3]),
+        u32::from_le_bytes([m0, m1, m2, m3]),
+        u32::from_le_bytes([d0, d1, d2, d3]),
+        u32::from_le_bytes([s0, s1, s2, s3]),
+    )
+}
+
+/// The months, days and milliseconds of a Parquet `INTERVAL`, reinterpreted as
+/// `i32` for the 32-bit signed Arrow `YearMonth` and `DayTime` targets (as
+/// arrow-rs reads them).
+#[inline(always)]
+fn interval_parts(b: [u8; 12]) -> (i32, i32, i32) {
+    let (months, days, millis) = interval_words(b);
+    (
+        months.cast_signed(),
+        days.cast_signed(),
+        millis.cast_signed(),
     )
 }
 
