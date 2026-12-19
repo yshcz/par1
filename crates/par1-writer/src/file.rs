@@ -113,7 +113,17 @@ pub struct FramerOptions {
     pub bloom_filter_position: BloomFilterPosition,
     /// Whether offset indexes are left out of the file.
     pub offset_index_disabled: bool,
-    /// Whether the footer holds `path_in_schema` of each column chunk.
+    /// Whether the footer holds `ColumnMetaData.path_in_schema` for each
+    /// column chunk.
+    ///
+    /// # Compatibility
+    ///
+    /// `ColumnMetaData.path_in_schema` is declared `required` (field 3) in
+    /// `parquet.thrift`. Setting this to `false` emits non-standard footers
+    /// rejected by strict Parquet readers including DuckDB, `parquet-java`
+    /// (Spark), and `arrow-cpp` (PyArrow); only readers that reconstruct leaf
+    /// paths from the schema tree (such as `par1` and `arrow-rs`) accept them.
+    /// Keep `true` for interoperable Parquet files.
     pub write_path_in_schema: bool,
 }
 
