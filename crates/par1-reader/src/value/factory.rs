@@ -10,7 +10,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use par1_compress::MAX_PAGE_LEN;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::ColumnChunkRef;
+use par1_format::metadata::ColumnChunk;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, PhysicalType};
 use par1_ir::buffer::RawBuf;
@@ -18,7 +18,7 @@ use par1_ir::column::{DayTime as IrDayTime, Int256, IrBuf, MonthDayNano, Scalar}
 use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
-use crate::metadata::validate::ValidatedOffsetIndex;
+use crate::file::validate::ValidatedOffsetIndex;
 use crate::page::{PagePool, Pages, SharedPageCache, SparsePage};
 pub(crate) use crate::settings::Utf8Mode;
 
@@ -106,7 +106,11 @@ impl ChunkDecodeInfo {
     ///
     /// The sizes of the footer are not used: the writer of the file wrote
     /// them too, and the bound on a page is [`ChunkOptions::max_page_size`].
-    pub(crate) fn from_metadata(meta: ColumnChunkRef<'_>, file_offset: u64) -> Result<Self> {
+    pub(crate) fn from_metadata<'a>(
+        meta: impl Into<ColumnChunk<'a>>,
+        file_offset: u64,
+    ) -> Result<Self> {
+        let meta = meta.into();
         let num_values = u64::try_from(meta.num_values()).map_err(|_| {
             ParquetError::general_fmt(format_args!(
                 "column chunk with {} values",

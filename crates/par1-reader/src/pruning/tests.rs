@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_format::metadata::{
-    ColumnChunkMetadata, ColumnIndex, ColumnIndexBuilder, DecodedFooter, FileProperties,
-    OffsetIndex, OffsetIndexBuilder, RowGroupMetadata,
+    ColumnChunkMetadata, ColumnIndex, ColumnIndexBuilder, DecodedFooter, FileMetadata,
+    FileProperties, OffsetIndex, OffsetIndexBuilder, RowGroupMetadata,
 };
 use par1_format::schema::{SchemaDescriptor, SchemaType};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
@@ -109,10 +109,10 @@ fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
     stat_slots(column, |i| view.value(i))
 }
 
+use crate::file::{PageIndexProvider, ParquetFile, SharedPageIndex};
 use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg};
 use crate::filter::{ColumnSelector, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue};
-use crate::metadata::{PageIndexProvider, PreparedMetadata, SchemaOptions, Utf8Mode};
-use crate::settings::Projection;
+use crate::settings::{Projection, SchemaOptions, Utf8Mode};
 
 #[derive(Debug, Default)]
 struct TestPageIndex {
@@ -129,12 +129,24 @@ impl PageIndexProvider for TestPageIndex {
         !self.off.is_empty()
     }
 
-    fn column_index(&self, row_group: usize, column: usize) -> Option<Arc<ColumnIndex>> {
-        self.col.get(&(row_group, column)).cloned()
+    fn column_index(
+        &self,
+        row_group: usize,
+        column: usize,
+    ) -> Option<SharedPageIndex<ColumnIndex>> {
+        self.col
+            .get(&(row_group, column))
+            .map(|idx| SharedPageIndex::new(Arc::clone(idx)))
     }
 
-    fn offset_index(&self, row_group: usize, column: usize) -> Option<Arc<OffsetIndex>> {
-        self.off.get(&(row_group, column)).cloned()
+    fn offset_index(
+        &self,
+        row_group: usize,
+        column: usize,
+    ) -> Option<SharedPageIndex<OffsetIndex>> {
+        self.off
+            .get(&(row_group, column))
+            .map(|idx| SharedPageIndex::new(Arc::clone(idx)))
     }
 
     fn memory_size(&self) -> usize {
@@ -216,7 +228,7 @@ fn make_reader_metadata(
     column_orders: Option<Vec<ColumnOrder>>,
     row_groups: Vec<RowGroupMetadata>,
     options: SchemaOptions,
-) -> PreparedMetadata {
+) -> ParquetFile {
     let total_rows: i64 = row_groups.iter().map(RowGroupMetadata::num_rows).sum();
     let props = FileProperties::new(
         2,
@@ -226,7 +238,7 @@ fn make_reader_metadata(
         column_orders,
     );
     let parquet = Arc::new(DecodedFooter::new(props, schema, row_groups.into()));
-    PreparedMetadata::try_new(parquet, 1024, options).unwrap()
+    ParquetFile::from_metadata(FileMetadata::from(parquet), 1024, options).unwrap()
 }
 
 fn single_col_rg(num_rows: i64, stats: Option<Statistics>) -> RowGroupMetadata {
@@ -235,7 +247,7 @@ fn single_col_rg(num_rows: i64, stats: Option<Statistics>) -> RowGroupMetadata {
     rg
 }
 
-fn compile_for_meta(meta: &PreparedMetadata, filters: &[Filter], utf8_replace: bool) -> FilterPlan {
+fn compile_for_meta(meta: &ParquetFile, filters: &[Filter], utf8_replace: bool) -> FilterPlan {
     let ctx = CompileCtl {
         parquet_schema: meta.parquet_schema(),
         mapping: meta.leaf_mapping().mapping(),
@@ -245,7 +257,7 @@ fn compile_for_meta(meta: &PreparedMetadata, filters: &[Filter], utf8_replace: b
 }
 
 fn eval_single_predicate(
-    meta: &PreparedMetadata,
+    meta: &ParquetFile,
     rg_idx: usize,
     pred: Predicate,
     null_allowed: bool,
@@ -258,10 +270,10 @@ fn eval_single_predicate(
         null_allowed,
     }];
     let compiled = compile_for_meta(meta, &filters, utf8_replace);
-    let parquet = meta.parquet_metadata();
+    let parquet = meta.footer_view();
     let descr = meta.parquet_schema().column(0);
-    let chunk = parquet.row_groups()[rg_idx].column(0);
-    let resolved = resolve_row_group_stats(parquet.properties(), 0, descr, chunk, policy);
+    let chunk = parquet.try_column(rg_idx, 0).unwrap();
+    let resolved = resolve_row_group_stats(parquet.properties(), 0, descr, &chunk, policy);
     let FilterProg::Pred { pred: compiled, .. } = &compiled.filters()[0] else {
         panic!("expected compiled column filter");
     };
@@ -1593,7 +1605,7 @@ fn statistics_converter_rg_and_page_arrays() {
     );
 
     // Direct resolve_page_stats check on null page.
-    let parquet = meta_with_pi.parquet_metadata();
+    let parquet = meta_with_pi.footer();
     let ci = meta_with_pi
         .page_index()
         .unwrap()
@@ -1643,7 +1655,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         vec![rg],
         SchemaOptions::default(),
     );
-    let parquet = meta.parquet_metadata();
+    let parquet = meta.footer_view();
 
     // 1) All static filters AllMatched -> RowGroupStatsOutcome::AllMatched.
     let all_match_filters = vec![
@@ -1664,14 +1676,16 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
             null_allowed: false,
         },
     ];
+    let mut rg_chunks = crate::file::footer::RowGroupChunkCache::new();
     let compiled = compile_for_meta(&meta, &all_match_filters, false);
     let eval = prune_row_group(
-        parquet.properties(),
-        parquet.schema(),
-        &parquet.row_groups()[0],
+        parquet,
+        0,
+        &mut rg_chunks,
         &compiled,
         StatisticsTrustPolicy::SpecCompliant,
-    );
+    )
+    .unwrap();
     assert_eq!(eval.outcome, RowGroupStatsOutcome::AllMatched);
     assert_eq!(eval.matched_filters, vec![true, true]);
 
@@ -1686,12 +1700,13 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     ];
     let compiled_mixed = compile_for_meta(&meta, &mixed_filters, false);
     let eval_mixed = prune_row_group(
-        parquet.properties(),
-        parquet.schema(),
-        &parquet.row_groups()[0],
+        parquet,
+        0,
+        &mut rg_chunks,
         &compiled_mixed,
         StatisticsTrustPolicy::SpecCompliant,
-    );
+    )
+    .unwrap();
     assert_eq!(eval_mixed.outcome, RowGroupStatsOutcome::Partial);
     assert_eq!(eval_mixed.matched_filters, vec![true, false]);
 
@@ -1711,12 +1726,13 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     ];
     let compiled_dyn = compile_for_meta(&meta, &dyn_filters, false);
     let eval_dyn = prune_row_group(
-        parquet.properties(),
-        parquet.schema(),
-        &parquet.row_groups()[0],
+        parquet,
+        0,
+        &mut rg_chunks,
         &compiled_dyn,
         StatisticsTrustPolicy::SpecCompliant,
-    );
+    )
+    .unwrap();
     assert_eq!(eval_dyn.outcome, RowGroupStatsOutcome::Partial);
     assert_eq!(eval_dyn.matched_filters, vec![true, false]);
 
@@ -1726,12 +1742,13 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         upper: None,
     });
     let eval_dyn_excluded = prune_row_group(
-        parquet.properties(),
-        parquet.schema(),
-        &parquet.row_groups()[0],
+        parquet,
+        0,
+        &mut rg_chunks,
         &compiled_dyn,
         StatisticsTrustPolicy::SpecCompliant,
-    );
+    )
+    .unwrap();
     assert_eq!(
         eval_dyn_excluded.outcome,
         RowGroupStatsOutcome::DynamicExcluded
@@ -1751,12 +1768,13 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     ];
     let compiled_opaque = compile_for_meta(&meta, &opaque_filters, false);
     let eval_opaque = prune_row_group(
-        parquet.properties(),
-        parquet.schema(),
-        &parquet.row_groups()[0],
+        parquet,
+        0,
+        &mut rg_chunks,
         &compiled_opaque,
         StatisticsTrustPolicy::SpecCompliant,
-    );
+    )
+    .unwrap();
     assert_eq!(eval_opaque.outcome, RowGroupStatsOutcome::Partial);
     assert_eq!(eval_opaque.matched_filters, vec![true, false]);
 
@@ -1781,12 +1799,13 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     ];
     let compiled_contradictory = compile_for_meta(&meta, &contradictory, false);
     let eval_contradictory = prune_row_group(
-        parquet.properties(),
-        parquet.schema(),
-        &parquet.row_groups()[0],
+        parquet,
+        0,
+        &mut rg_chunks,
         &compiled_contradictory,
         StatisticsTrustPolicy::SpecCompliant,
-    );
+    )
+    .unwrap();
     assert_eq!(eval_contradictory.outcome, RowGroupStatsOutcome::Excluded);
 }
 
@@ -2460,7 +2479,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         vec![rg0, rg1],
         SchemaOptions::default(),
     );
-    let parquet = meta.parquet_metadata();
+    let parquet = meta.footer_view();
 
     let mut by_leaf = HashMap::new();
     by_leaf.insert(0, sbbf_x);
@@ -2478,27 +2497,30 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         }],
         false,
     );
+    let mut rg_chunks = crate::file::footer::RowGroupChunkCache::new();
     assert_eq!(
         super::bloom::bloom_probe_targets(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &in_partial,
             &[false],
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         vec![0]
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &in_partial,
             &[false],
             &by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Keep
     );
 
@@ -2514,38 +2536,41 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &in_all_miss,
             &[false],
             &by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Excluded
     );
     // Skipped (AllMatched) filter neither requests a Bloom probe nor excludes.
     assert!(
         super::bloom::bloom_probe_targets(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &in_all_miss,
             &[true],
             StatisticsTrustPolicy::SpecCompliant,
         )
+        .unwrap()
         .is_empty()
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &in_all_miss,
             &[true],
             &by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Keep
     );
 
@@ -2561,37 +2586,40 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &eq_null_allowed,
             &[false],
             &by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Excluded
     );
     assert!(
         super::bloom::bloom_probe_targets(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[1],
+            parquet,
+            1,
+            &mut rg_chunks,
             &eq_null_allowed,
             &[false],
             StatisticsTrustPolicy::SpecCompliant,
         )
+        .unwrap()
         .is_empty()
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[1],
+            parquet,
+            1,
+            &mut rg_chunks,
             &eq_null_allowed,
             &[false],
             &by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Keep
     );
 
@@ -2619,25 +2647,27 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert!(
         super::bloom::bloom_probe_targets(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &excluded_filters,
             &[false, false, false],
             StatisticsTrustPolicy::SpecCompliant,
         )
+        .unwrap()
         .is_empty()
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &excluded_filters,
             &[false, false, false],
             &by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Keep
     );
 
@@ -2654,25 +2684,27 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert!(
         super::bloom::bloom_probe_targets(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &large_in_compiled,
             &[false],
             StatisticsTrustPolicy::SpecCompliant,
         )
+        .unwrap()
         .is_empty()
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &large_in_compiled,
             &[false],
             &by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Keep
     );
 
@@ -2689,14 +2721,15 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.properties(),
-            parquet.schema(),
-            &parquet.row_groups()[0],
+            parquet,
+            0,
+            &mut rg_chunks,
             &dyn_compiled,
             &[false],
             &by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::DynamicExcluded
     );
 
@@ -2734,7 +2767,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     let ts_meta = ts_meta
         .with_requested_schema(&par1_arrow::schema_from_arrow(&requested_ts_schema).unwrap())
         .unwrap();
-    let ts_parquet = ts_meta.parquet_metadata();
+    let ts_parquet = ts_meta.footer_view();
 
     let mut ts_sbbf = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
     ts_sbbf.insert_hash(hash_bytes(&42i32.to_le_bytes()));
@@ -2753,14 +2786,15 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            ts_parquet.properties(),
-            ts_parquet.schema(),
-            &ts_parquet.row_groups()[0],
+            ts_parquet,
+            0,
+            &mut rg_chunks,
             &ts_hit,
             &[false],
             &ts_by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Keep
     );
 
@@ -2776,14 +2810,15 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            ts_parquet.properties(),
-            ts_parquet.schema(),
-            &ts_parquet.row_groups()[0],
+            ts_parquet,
+            0,
+            &mut rg_chunks,
             &ts_miss,
             &[false],
             &ts_by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Excluded
     );
 
@@ -2802,14 +2837,15 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            ts_parquet.properties(),
-            ts_parquet.schema(),
-            &ts_parquet.row_groups()[0],
+            ts_parquet,
+            0,
+            &mut rg_chunks,
             &ts_oob,
             &[false],
             &ts_by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ),
+        )
+        .unwrap(),
         super::bloom::BloomPruningResult::Excluded
     );
 }
@@ -2830,9 +2866,9 @@ fn build_single_leaf_page_index_meta(
     boundary_order: BoundaryOrder,
     pages: &[TestPage],
 ) -> (
-    PreparedMetadata,
+    ParquetFile,
     Arc<ColumnIndex>,
-    crate::metadata::validate::ValidatedOffsetIndex,
+    crate::file::validate::ValidatedOffsetIndex,
 ) {
     let schema = schema_with_fields(vec![field]);
     let phys = schema.column(0).physical_type();
@@ -2872,12 +2908,12 @@ fn build_single_leaf_page_index_meta(
     .with_page_index(Arc::new(pi));
 
     let validated_oi = if pages.is_empty() {
-        crate::metadata::validate::ValidatedOffsetIndex {
+        crate::file::validate::ValidatedOffsetIndex {
             pages: Vec::new(),
             rg_num_rows: 0,
         }
     } else {
-        crate::metadata::validate::validate_offset_index(&oi, 100..chunk_end, total_rows as i64)
+        crate::file::validate::validate_offset_index(&oi, 100..chunk_end, total_rows as i64)
             .expect("valid test OffsetIndex")
     };
 
@@ -3027,7 +3063,7 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
         }],
         false,
     );
-    let fm = meta.parquet_metadata().properties();
+    let fm = meta.footer().properties();
     let descr = meta.parquet_schema().column(0);
     let FilterProg::Pred { pred: cp, .. } = &compiled.filters()[0] else {
         unreachable!();
@@ -3490,7 +3526,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             s.name
         );
 
-        let parquet = meta.parquet_metadata();
+        let parquet = meta.footer_view();
 
         // 3. Bloom filter pruning: in-domain probes & excludes on miss, keeps on hit;
         //    out-of-domain / one-sided RGs never probe and always keep!
@@ -3521,43 +3557,47 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             false,
         );
 
+        let mut rg_chunks = crate::file::footer::RowGroupChunkCache::new();
         assert_eq!(
             super::bloom::bloom_probe_targets(
-                parquet.properties(),
-                parquet.schema(),
-                &parquet.row_groups()[0],
+                parquet,
+                0,
+                &mut rg_chunks,
                 &bloom_miss,
                 &[false],
                 StatisticsTrustPolicy::SpecCompliant,
-            ),
+            )
+            .unwrap(),
             vec![0],
             "{} in-domain RG must be Bloom-eligible",
             s.name
         );
         assert_eq!(
             super::bloom::probe_bloom(
-                parquet.properties(),
-                parquet.schema(),
-                &parquet.row_groups()[0],
+                parquet,
+                0,
+                &mut rg_chunks,
                 &bloom_hit,
                 &[false],
                 &by_leaf,
                 StatisticsTrustPolicy::SpecCompliant,
-            ),
+            )
+            .unwrap(),
             super::bloom::BloomPruningResult::Keep,
             "{} present value must hit Bloom",
             s.name
         );
         assert_eq!(
             super::bloom::probe_bloom(
-                parquet.properties(),
-                parquet.schema(),
-                &parquet.row_groups()[0],
+                parquet,
+                0,
+                &mut rg_chunks,
                 &bloom_miss,
                 &[false],
                 &by_leaf,
                 StatisticsTrustPolicy::SpecCompliant,
-            ),
+            )
+            .unwrap(),
             super::bloom::BloomPruningResult::Excluded,
             "{} absent values in domain-proven RG must be Excluded by Bloom",
             s.name
@@ -3567,27 +3607,29 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         for bad_rg in [2usize, 3, 4, 5] {
             assert!(
                 super::bloom::bloom_probe_targets(
-                    parquet.properties(),
-                    parquet.schema(),
-                    &parquet.row_groups()[bad_rg],
+                    parquet,
+                    bad_rg,
+                    &mut rg_chunks,
                     &bloom_miss,
                     &[false],
                     StatisticsTrustPolicy::SpecCompliant,
                 )
+                .unwrap()
                 .is_empty(),
                 "{} bad_rg={bad_rg} must not be Bloom-probed",
                 s.name
             );
             assert_eq!(
                 super::bloom::probe_bloom(
-                    parquet.properties(),
-                    parquet.schema(),
-                    &parquet.row_groups()[bad_rg],
+                    parquet,
+                    bad_rg,
+                    &mut rg_chunks,
                     &bloom_miss,
                     &[false],
                     &by_leaf,
                     StatisticsTrustPolicy::SpecCompliant,
-                ),
+                )
+                .unwrap(),
                 super::bloom::BloomPruningResult::Keep,
                 "{} bad_rg={bad_rg} must not be excluded by Bloom",
                 s.name
@@ -3600,18 +3642,21 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
 fn page_index_partial_selection_edge_cases() {
     use crate::selection::RowSelection;
 
-    let run = |meta: &PreparedMetadata, filters: &[Filter]| {
+    let run = |meta: &ParquetFile, filters: &[Filter]| {
         let compiled = compile_for_meta(meta, filters, false);
         let skip = vec![false; filters.len()];
+        let mut rg_chunks = crate::file::footer::RowGroupChunkCache::new();
         super::page_index::prune_pages(
             meta,
             meta.page_index().unwrap().as_ref(),
             0,
+            &mut rg_chunks,
             &compiled,
             &skip,
             None,
             false,
         )
+        .unwrap()
     };
     let page =
         |min: Vec<u8>, max: Vec<u8>, null_count: Option<i64>, nan_count: Option<i64>| TestPage {

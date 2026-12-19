@@ -5,14 +5,15 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::RowGroupMetadata;
+use par1_format::metadata::FooterView;
 
 use super::metrics::SkipReason;
 use super::ranges::{chunk_range, dict_prefix_range, pad_range};
 use crate::decode::{BoundColumn, ColumnUsage, FilterRuntime, PROJECTION_NONE_FILTER_WINDOW};
+use crate::file::footer::RowGroupChunkCache;
+use crate::file::validate::{ValidatedOffsetIndex, validate_offset_index};
+use crate::file::{PageIndexProvider, ParquetFile};
 use crate::filter::compile::FilterProg;
-use crate::metadata::validate::{ValidatedOffsetIndex, validate_offset_index};
-use crate::metadata::{PageIndexProvider, PreparedMetadata};
 use crate::selection::RowSelection;
 use crate::value::ChunkDecodeInfo;
 
@@ -59,20 +60,14 @@ pub(super) struct LeafFetchPlan {
 }
 
 /// Validates chunk ranges and optional `OffsetIndex` for every unique leaf
-/// needed by `columns` (`0..output_columns` for static RGs, all `columns` for
-/// filtered RGs) in `row_group`, reusing any entries in
+/// needed by `active_cols` in `row_group`, reusing any entries in
 /// `prevalidated_offset_indexes` (sorted strictly ascending by leaf index) that
 /// were already checked during page-index pruning.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper reusing offset indexes validated during page-index pruning"
-)]
 pub(super) fn prepare_leaf_plans(
-    metadata: &PreparedMetadata,
+    file: &ParquetFile,
     row_group: usize,
-    columns: &[BoundColumn],
-    output_columns: usize,
-    has_residual_filters: bool,
+    rg_chunks: &mut RowGroupChunkCache,
+    active_cols: &[BoundColumn],
     pad_chunks: bool,
     page_index: Option<&dyn PageIndexProvider>,
     mut prevalidated_offset_indexes: Vec<(usize, ValidatedOffsetIndex)>,
@@ -83,19 +78,14 @@ pub(super) fn prepare_leaf_plans(
             .all(|w| w[0].0 < w[1].0),
         "prevalidated_offset_indexes must be sorted and unique by leaf index"
     );
-    let parquet = metadata.parquet_metadata();
-    let Some(rg) = parquet.row_groups().get(row_group) else {
+    let parquet = file.footer_view();
+    let Some(rg) = parquet.get_row_group(row_group) else {
         return Err(ParquetError::general_fmt(format_args!(
             "The file has no row group {row_group}"
         )));
     };
     let rg_num_rows = rg.num_rows();
-    let file_size = metadata.file_size();
-    let active_cols = if has_residual_filters {
-        columns
-    } else {
-        &columns[..output_columns]
-    };
+    let file_size = file.file_size();
 
     // Combine per-leaf usage flags across all active columns referencing each leaf.
     let mut leaf_usages: HashMap<usize, ColumnUsage> = HashMap::new();
@@ -116,13 +106,7 @@ pub(super) fn prepare_leaf_plans(
         if !seen.insert(column.leaf) {
             continue;
         }
-        let chunk = rg.get_column(column.leaf).ok_or_else(|| {
-            ParquetError::general_fmt(format_args!(
-                "Row group {row_group} has {} column chunks, need column {}",
-                rg.num_columns(),
-                column.leaf
-            ))
-        })?;
+        let chunk = rg_chunks.get_or_decode(parquet, row_group, column.leaf)?;
         let name = || column.descriptor.path().parts().join(".");
         let repeated = column.descriptor.max_rep_level() > 0;
         if chunk.num_values() != rg_num_rows && !(repeated && chunk.num_values() > rg_num_rows) {
@@ -133,7 +117,7 @@ pub(super) fn prepare_leaf_plans(
                 chunk.num_values(),
             )));
         }
-        let range = chunk_range(chunk, file_size).map_err(|e| {
+        let range = chunk_range(chunk.as_borrowed(), file_size).map_err(|e| {
             if let par1_format::errors::ParquetErrorKind::General(m) = e.kind() {
                 ParquetError::general_fmt(format_args!(
                     "The column chunk of {} in row group {row_group}: {m}",
@@ -201,14 +185,18 @@ pub(super) fn prepare_leaf_plans(
 /// `columns` selected by `include`, returning `0` when `row_group` is empty or
 /// has no selected column chunks.
 fn estimate_footer_row_bytes(
-    rg: &RowGroupMetadata,
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
     columns: &[BoundColumn],
     include: impl Fn(usize, &BoundColumn) -> bool,
-) -> u64 {
+) -> Result<u64> {
+    let rg = footer.row_group(row_group);
     let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
     if rg_rows == 0 {
-        return 0;
+        return Ok(0);
     }
+    let num_cols = rg.num_columns();
     let mut est_row_bytes: u64 = 0;
     let mut seen = HashSet::new();
     for (idx, col) in columns.iter().enumerate() {
@@ -216,12 +204,10 @@ fn estimate_footer_row_bytes(
             continue;
         }
         for l in &col.leaves {
-            if !seen.insert(l.leaf) {
+            if !seen.insert(l.leaf) || l.leaf >= num_cols {
                 continue;
             }
-            let Some(chunk) = rg.get_column(l.leaf) else {
-                continue;
-            };
+            let chunk = rg_chunks.get_or_decode(footer, row_group, l.leaf)?;
             let bytes = chunk
                 .unencoded_byte_array_data_bytes()
                 .and_then(|b| u64::try_from(b).ok())
@@ -231,59 +217,64 @@ fn estimate_footer_row_bytes(
             est_row_bytes = est_row_bytes.saturating_add(per_row);
         }
     }
-    est_row_bytes
+    Ok(est_row_bytes)
 }
 
 /// Computes `RowWindow` row span from `window_bytes` and `batch_size`, using
-/// footer byte estimates across relevant columns (clamped to `[1, batch_size]`).
+/// footer byte estimates across `active_cols` (clamped to `[1, batch_size]`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal window-sizing helper reusing per-RG chunk cache"
+)]
 pub(super) fn compute_window_rows(
-    rg: &RowGroupMetadata,
-    columns: &[BoundColumn],
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
+    active_cols: &[BoundColumn],
     output_columns: usize,
     filter_only_estimate: bool,
     window_bytes: usize,
     batch_size: usize,
-) -> usize {
-    if rg.num_rows() <= 0 {
-        return batch_size.max(1);
+) -> Result<usize> {
+    if footer.row_group(row_group).num_rows() <= 0 {
+        return Ok(batch_size.max(1));
     }
-    let est_row_bytes = estimate_footer_row_bytes(rg, columns, |idx, col| {
-        if filter_only_estimate {
-            !col.usage.is_output_only()
-        } else {
-            idx < output_columns || !col.usage.is_output_only()
-        }
-    });
+    let est_row_bytes =
+        estimate_footer_row_bytes(footer, row_group, rg_chunks, active_cols, |_, col| {
+            !filter_only_estimate || !col.usage.is_output_only()
+        })?;
     let upper = if output_columns == 0 {
         PROJECTION_NONE_FILTER_WINDOW
     } else {
         batch_size.max(1)
     };
     if est_row_bytes == 0 {
-        return upper;
+        return Ok(upper);
     }
     let by_bytes = usize::try_from((window_bytes as u64) / est_row_bytes).unwrap_or(usize::MAX);
-    by_bytes.clamp(1, upper)
+    Ok(by_bytes.clamp(1, upper))
 }
 
 /// Computes effective output batch row cap from `batch_size` and `batch_bytes`
-/// using footer byte estimates across output leaves.
+/// using footer byte estimates across `output_cols`.
 pub(super) fn compute_footer_batch_rows(
-    rg: &RowGroupMetadata,
-    columns: &[BoundColumn],
-    output_columns: usize,
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
+    output_cols: &[BoundColumn],
     batch_size: usize,
     batch_bytes: usize,
-) -> usize {
-    if output_columns == 0 {
-        return usize::MAX;
+) -> Result<usize> {
+    if output_cols.is_empty() {
+        return Ok(usize::MAX);
     }
-    let est_row_bytes = estimate_footer_row_bytes(rg, columns, |idx, _| idx < output_columns);
+    let est_row_bytes =
+        estimate_footer_row_bytes(footer, row_group, rg_chunks, output_cols, |_, _| true)?;
     if est_row_bytes == 0 {
-        return batch_size.max(1);
+        return Ok(batch_size.max(1));
     }
     let by_bytes = usize::try_from((batch_bytes as u64) / est_row_bytes).unwrap_or(usize::MAX);
-    batch_size.min(by_bytes.max(1)).max(1)
+    Ok(batch_size.min(by_bytes.max(1)).max(1))
 }
 
 /// Collects Parquet leaf indices targeted by active single-column filters (for

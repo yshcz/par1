@@ -7,12 +7,13 @@ use crate::schema::read::embedded_hint_schema;
 use crate::schema_from_arrow;
 use arrow_schema::{FieldRef, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use par1_format::metadata::{DecodedFooter, MetadataOptions};
+use par1_format::metadata::{FileMetadata, FileProperties, MetadataOptions};
 use par1_format::schema::SchemaDescriptor;
 
 use super::{
-    FieldMatching, IoRequest, PageIndexPolicy, PageIndexProvider, ParquetError, Projection,
-    RequestId, Result, Utf8Mode,
+    AsyncReadAt, FieldMatching, FooterOptions, IoHints, IoRequest, PageIndexPolicy,
+    PageIndexProvider, ParquetError, ParquetFooter, Projection, ReadAt, RequestId, Result,
+    Utf8Mode,
 };
 
 /// How Parquet types map to Arrow types.
@@ -156,9 +157,7 @@ impl Default for SchemaOptions {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions {
-    file_size: Option<u64>,
-    footer_size_hint: Option<u64>,
-    metadata: MetadataOptions,
+    footer: FooterOptions,
     page_index: PageIndexPolicy,
     schema: SchemaOptions,
 }
@@ -169,28 +168,40 @@ impl OpenOptions {
         Self::default()
     }
 
-    /// Sets the file's length, if known (from a listing): saves
-    /// [`ParquetReader::open_metadata`](super::ParquetReader::open_metadata)
-    /// and
-    /// [`AsyncParquetReader::open_metadata`](super::AsyncParquetReader::open_metadata)
-    /// from querying the source. A [`MetadataDecoder`] takes the length as an
-    /// argument instead.
-    pub fn with_file_size(mut self, file_size: u64) -> Self {
-        self.file_size = Some(file_size);
+    /// Sets the footer reading and decoding options.
+    pub fn with_footer(mut self, footer: FooterOptions) -> Self {
+        self.footer = footer;
         self
     }
 
-    /// Sets the length of the first read of the file's tail, instead of the
-    /// source's [`footer_prefetch`](super::IoHints::footer_prefetch); the
-    /// footer's exact length, if known, saves a second read.
+    /// Sets the file's length, if known (from a listing): saves
+    /// [`ParquetFile::open`] and [`ParquetFile::open_async`] from querying
+    /// the source. A [`MetadataLoader`] takes the length as an argument
+    /// instead.
+    pub fn with_file_size(mut self, file_size: u64) -> Self {
+        self.footer = self.footer.with_file_size(file_size);
+        self
+    }
+
+    /// Sets the length of the first read of the file's tail, instead of
+    /// [`Self::with_io_hints`] or the source's
+    /// [`footer_prefetch`](super::IoHints::footer_prefetch); the footer's
+    /// exact length, if known, saves a second read.
     pub fn with_footer_size_hint(mut self, footer_size_hint: u64) -> Self {
-        self.footer_size_hint = Some(footer_size_hint);
+        self.footer = self.footer.with_footer_size_hint(footer_size_hint);
+        self
+    }
+
+    /// Overrides the source's [`ReadAt::hints`] or [`AsyncReadAt::hints`] while
+    /// opening the file footer and any eager page index.
+    pub fn with_io_hints(mut self, io_hints: IoHints) -> Self {
+        self.footer = self.footer.with_io_hints(io_hints);
         self
     }
 
     /// Sets which footer fields are skipped while parsing metadata.
     pub fn with_metadata(mut self, metadata: MetadataOptions) -> Self {
-        self.metadata = metadata;
+        self.footer = self.footer.with_metadata(metadata);
         self
     }
 
@@ -207,19 +218,34 @@ impl OpenOptions {
         self
     }
 
+    /// The footer reading and decoding options.
+    pub fn footer(&self) -> &FooterOptions {
+        &self.footer
+    }
+
+    /// Mutable access to the footer reading and decoding options.
+    pub fn footer_mut(&mut self) -> &mut FooterOptions {
+        &mut self.footer
+    }
+
     /// The configured file length, if any.
     pub fn file_size(&self) -> Option<u64> {
-        self.file_size
+        self.footer.file_size()
     }
 
     /// The configured initial tail-read length, if any.
     pub fn footer_size_hint(&self) -> Option<u64> {
-        self.footer_size_hint
+        self.footer.footer_size_hint()
+    }
+
+    /// Explicit [`IoHints`] override for opening metadata, if set.
+    pub fn io_hints(&self) -> Option<IoHints> {
+        self.footer.io_hints()
     }
 
     /// The footer field decoding options.
     pub fn metadata(&self) -> &MetadataOptions {
-        &self.metadata
+        self.footer.metadata()
     }
 
     /// Whether the page index is loaded on open.
@@ -255,17 +281,10 @@ impl From<SchemaOptions> for par1_reader::SchemaOptions {
 
 impl From<OpenOptions> for par1_reader::OpenOptions {
     fn from(options: OpenOptions) -> Self {
-        let mut native = Self::new()
-            .with_metadata(options.metadata)
+        Self::new()
+            .with_footer(options.footer)
             .with_page_index(options.page_index)
-            .with_schema(options.schema.into());
-        if let Some(file_size) = options.file_size {
-            native = native.with_file_size(file_size);
-        }
-        if let Some(footer_size_hint) = options.footer_size_hint {
-            native = native.with_footer_size_hint(footer_size_hint);
-        }
-        native
+            .with_schema(options.schema.into())
     }
 }
 
@@ -276,9 +295,8 @@ impl From<OpenOptions> for par1_reader::OpenOptions {
 /// Lookup keys follow the same conventions as [`Projection`] and
 /// [`ColumnSelector`](super::ColumnSelector):
 ///
-/// - A name refers to a flat top-level field of [`PreparedMetadata::arrow_schema`]
-///   (including any rename applied by
-///   [`PreparedMetadata::with_requested_schema`]).
+/// - A name refers to a flat top-level field of [`ParquetFile::arrow_schema`]
+///   (including any rename applied by [`ParquetFile::with_requested_schema`]).
 /// - A path is a Parquet column path with one Parquet element name per schema
 ///   level (including intermediate list/element groups).
 /// - A field id is a Parquet `field_id`. Leaves omitted by a requested schema
@@ -286,24 +304,24 @@ impl From<OpenOptions> for par1_reader::OpenOptions {
 ///   [`Self::arrow_field_for_leaf`] returns `None` for unread leaves.
 #[derive(Debug, Clone)]
 pub struct LeafMapping {
-    metadata: par1_reader::PreparedMetadata,
+    file: par1_reader::ParquetFile,
     fields: Arc<[Option<FieldRef>]>,
 }
 
 impl LeafMapping {
     /// The leaf of a flat top-level column by output name.
     pub fn leaf_for_name(&self, name: &str) -> Option<usize> {
-        self.metadata.leaf_mapping().leaf_for_name(name)
+        self.file.leaf_mapping().leaf_for_name(name)
     }
 
     /// The leaf at a Parquet path, with one component per schema level.
     pub fn leaf_for_path(&self, path: &[&str]) -> Option<usize> {
-        self.metadata.leaf_mapping().leaf_for_path(path)
+        self.file.leaf_mapping().leaf_for_path(path)
     }
 
     /// The first Parquet leaf with this field id, in schema order.
     pub fn leaf_for_field_id(&self, id: i32) -> Option<usize> {
-        self.metadata.leaf_mapping().leaf_for_field_id(id)
+        self.file.leaf_mapping().leaf_for_field_id(id)
     }
 
     /// The Arrow field produced from the selected Parquet leaf.
@@ -313,44 +331,64 @@ impl LeafMapping {
 
     /// Resolves a projection into Parquet leaf indices in schema order.
     pub fn resolve_projection(&self, projection: &Projection) -> Result<Vec<usize>> {
-        self.metadata.leaf_mapping().resolve_projection(projection)
+        self.file.leaf_mapping().resolve_projection(projection)
     }
 }
 
-/// Prepared metadata of an opened Parquet file: its parsed footer, mapped
+/// Shared metadata of an opened Parquet file: its [`ParquetFooter`], mapped
 /// Arrow schema, [`LeafMapping`], file length bound, and optional
 /// [`PageIndexProvider`].
 ///
 /// Holds no I/O handle, is `Send + Sync`, and clones cheaply via internal
 /// reference counts, so one instance can live in a metadata cache and serve
-/// concurrent reads. Load one from a source with
-/// [`ParquetReader::open_metadata`](super::ParquetReader::open_metadata) or
-/// [`AsyncParquetReader::open_metadata`](super::AsyncParquetReader::open_metadata),
-/// drive a [`MetadataDecoder`] directly, or build from a cached footer with
-/// [`Self::try_new`].
+/// concurrent reads. Load one from a source with [`Self::open`] or
+/// [`Self::open_async`], drive a [`MetadataLoader`] via
+/// [`Self::metadata_loader`] or [`Self::metadata_loader_from_suffix`], wrap an
+/// existing [`ParquetFooter`] with [`Self::from_footer`], or build from an
+/// existing [`FileMetadata`] (such as the value returned by a writer) via
+/// [`Self::from_metadata`].
 #[derive(Debug, Clone)]
-pub struct PreparedMetadata {
-    pub(super) native: par1_reader::PreparedMetadata,
+pub struct ParquetFile {
+    pub(super) native: par1_reader::ParquetFile,
     schema: SchemaRef,
     mapping: LeafMapping,
 }
 
-impl AsRef<par1_reader::PreparedMetadata> for PreparedMetadata {
+impl AsRef<par1_reader::ParquetFile> for ParquetFile {
     #[inline]
-    fn as_ref(&self) -> &par1_reader::PreparedMetadata {
+    fn as_ref(&self) -> &par1_reader::ParquetFile {
         &self.native
     }
 }
 
-impl PreparedMetadata {
+impl ParquetFile {
+    /// Reads the footer and optionally the page index synchronously, then maps
+    /// the Arrow schema.
+    pub fn open<R: ReadAt + ?Sized>(source: &R, options: OpenOptions) -> Result<Self> {
+        let use_embedded_arrow_schema = options.schema().use_embedded_arrow_schema();
+        let native = par1_reader::ParquetFile::open(source, options.into())?;
+        Self::from_opened(native, use_embedded_arrow_schema)
+    }
+
+    /// Reads the footer and optionally the page index asynchronously, then
+    /// maps the Arrow schema.
+    pub async fn open_async<R: AsyncReadAt + ?Sized>(
+        source: &R,
+        options: OpenOptions,
+    ) -> Result<Self> {
+        let use_embedded_arrow_schema = options.schema().use_embedded_arrow_schema();
+        let native = par1_reader::ParquetFile::open_async(source, options.into()).await?;
+        Self::from_opened(native, use_embedded_arrow_schema)
+    }
+
     pub(super) fn from_opened(
-        native: par1_reader::PreparedMetadata,
+        native: par1_reader::ParquetFile,
         use_embedded_arrow_schema: bool,
     ) -> Result<Self> {
         let native = if use_embedded_arrow_schema
             && let Some(hint) = embedded_hint_schema(
                 native
-                    .parquet_metadata()
+                    .footer()
                     .properties()
                     .key_value_metadata()
                     .unwrap_or_default(),
@@ -362,7 +400,7 @@ impl PreparedMetadata {
         Self::from_native(native)
     }
 
-    fn from_native(native: par1_reader::PreparedMetadata) -> Result<Self> {
+    fn from_native(native: par1_reader::ParquetFile) -> Result<Self> {
         let schema = schema_to_arrow(native.schema())?;
         let fields = (0..native.parquet_schema().num_columns())
             .map(|i| {
@@ -374,7 +412,7 @@ impl PreparedMetadata {
             })
             .collect::<Result<Vec<_>>>()?;
         let mapping = LeafMapping {
-            metadata: native.clone(),
+            file: native.clone(),
             fields: fields.into(),
         };
         Ok(Self {
@@ -384,31 +422,81 @@ impl PreparedMetadata {
         })
     }
 
-    /// Maps an already parsed footer and `file_size` to Arrow metadata under
-    /// `options`.
+    /// Starts a pull-driven [`MetadataLoader`] for a file of known length.
+    pub fn metadata_loader(file_size: u64, options: OpenOptions) -> MetadataLoader {
+        MetadataLoader::new(file_size, options)
+    }
+
+    /// Starts a pull-driven [`MetadataLoader`] with a suffix of the file
+    /// already in memory.
+    pub fn metadata_loader_from_suffix(
+        file_size: u64,
+        tail: Bytes,
+        options: OpenOptions,
+    ) -> Result<MetadataLoader> {
+        MetadataLoader::from_suffix(file_size, tail, options)
+    }
+
+    /// Maps an existing [`ParquetFooter`] to an Arrow [`ParquetFile`] under
+    /// `options`, sharing the underlying footer without performing any storage
+    /// I/O.
+    pub fn from_footer(footer: ParquetFooter, options: SchemaOptions) -> Result<Self> {
+        let use_embedded_arrow_schema = options.use_embedded_arrow_schema;
+        let native = par1_reader::ParquetFile::from_footer(footer, options.into())?;
+        Self::from_opened(native, use_embedded_arrow_schema)
+    }
+
+    /// Maps an existing [`FileMetadata`] (such as the value returned by a
+    /// writer or stored in a metadata cache) and `file_size` to an Arrow
+    /// [`ParquetFile`] under `options`.
+    ///
+    /// Shares the underlying [`DecodedFooter`](par1_format::metadata::DecodedFooter)
+    /// and, when `metadata.page_indexes()` is non-empty, validates its
+    /// `(row_group, leaf)` dimensions against the footer and connects it
+    /// directly as the file's [`PageIndexProvider`].
     ///
     /// `file_size` is the byte length of the underlying file; subsequent reads
     /// bounds-check every requested byte range against it, so a value smaller
     /// than the actual file causes valid reads to fail rather than reading
     /// past the end.
-    pub fn try_new(
-        parquet: Arc<DecodedFooter>,
+    pub fn from_metadata(
+        metadata: FileMetadata,
         file_size: u64,
         options: SchemaOptions,
     ) -> Result<Self> {
         let use_embedded_arrow_schema = options.use_embedded_arrow_schema;
-        let native = par1_reader::PreparedMetadata::try_new(parquet, file_size, options.into())?;
+        let native = par1_reader::ParquetFile::from_metadata(metadata, file_size, options.into())?;
         Self::from_opened(native, use_embedded_arrow_schema)
     }
 
-    /// Gives the native metadata, with Arrow hints already applied.
-    pub fn into_native(self) -> par1_reader::PreparedMetadata {
+    /// Gives the native file metadata, with Arrow hints already applied.
+    pub fn into_native(self) -> par1_reader::ParquetFile {
         self.native
     }
 
-    /// The Parquet footer.
-    pub fn parquet_metadata(&self) -> &Arc<DecodedFooter> {
-        self.native.parquet_metadata()
+    /// The shared Parquet footer.
+    pub fn footer(&self) -> &ParquetFooter {
+        self.native.footer()
+    }
+
+    /// File-level properties recorded in the footer.
+    pub fn properties(&self) -> &FileProperties {
+        self.native.properties()
+    }
+
+    /// Total row count recorded in the footer.
+    pub fn num_rows(&self) -> i64 {
+        self.native.num_rows()
+    }
+
+    /// Number of row groups recorded in the footer.
+    pub fn num_row_groups(&self) -> usize {
+        self.native.num_row_groups()
+    }
+
+    /// Number of leaf columns in the Parquet schema.
+    pub fn num_columns(&self) -> usize {
+        self.native.num_columns()
     }
 
     /// The Parquet schema.
@@ -416,7 +504,7 @@ impl PreparedMetadata {
         self.native.parquet_schema()
     }
 
-    /// The schema of a read of every selected Arrow field.
+    /// The Arrow schema of a read of every mapped column.
     pub fn arrow_schema(&self) -> &SchemaRef {
         &self.schema
     }
@@ -436,7 +524,7 @@ impl PreparedMetadata {
         let native = self.native.with_page_index(provider);
         Self {
             mapping: LeafMapping {
-                metadata: native.clone(),
+                file: native.clone(),
                 fields: Arc::clone(&self.mapping.fields),
             },
             native,
@@ -485,36 +573,37 @@ impl PreparedMetadata {
     }
 }
 
-/// Pull-driven footer and optional page-index decoder that performs no I/O
+/// Pull-driven footer and optional page-index loader that performs no I/O
 /// directly.
 ///
 /// Construct with [`Self::new`] when only the file length is known, or
 /// [`Self::from_suffix`] when a tail suffix is already in memory. Loop over
 /// [`Self::poll_metadata`], draining pending byte-range requests via
 /// [`Self::drain_requests`] and answering them via [`Self::complete`] or
-/// [`Self::fail`], until `Ok(Some(PreparedMetadata))` is returned with the
-/// Arrow schema mapped (applying embedded `ARROW:schema` hints when configured
-/// and the `ipc` feature is enabled).
+/// [`Self::fail`], until `Ok(Some(ParquetFile))` is returned with the Arrow
+/// schema mapped (applying embedded `ARROW:schema` hints when configured and
+/// the `ipc` feature is enabled). Polling again after `Ok(Some(_))` returns an
+/// error.
 #[derive(Debug)]
-pub struct MetadataDecoder {
-    native: par1_reader::MetadataDecoder,
+pub struct MetadataLoader {
+    native: par1_reader::MetadataLoader,
     use_embedded_arrow_schema: bool,
 }
 
-impl MetadataDecoder {
-    /// Starts decoding metadata of a file of known length.
+impl MetadataLoader {
+    /// Starts loading metadata of a file of known length.
     pub fn new(file_size: u64, options: OpenOptions) -> Self {
         Self {
             use_embedded_arrow_schema: options.schema.use_embedded_arrow_schema,
-            native: par1_reader::MetadataDecoder::new(file_size, options.into()),
+            native: par1_reader::MetadataLoader::new(file_size, options.into()),
         }
     }
 
-    /// Starts decoding with a suffix of the file already in memory.
+    /// Starts loading with a suffix of the file already in memory.
     pub fn from_suffix(file_size: u64, tail: Bytes, options: OpenOptions) -> Result<Self> {
         Ok(Self {
             use_embedded_arrow_schema: options.schema.use_embedded_arrow_schema,
-            native: par1_reader::MetadataDecoder::from_suffix(file_size, tail, options.into())?,
+            native: par1_reader::MetadataLoader::from_suffix(file_size, tail, options.into())?,
         })
     }
 
@@ -534,10 +623,13 @@ impl MetadataDecoder {
     }
 
     /// Polls for completed metadata and maps its Arrow schema when ready.
-    pub fn poll_metadata(&mut self) -> Result<Option<PreparedMetadata>> {
+    ///
+    /// Returns `Ok(Some(ParquetFile))` once on completion; any subsequent poll
+    /// returns an error.
+    pub fn poll_metadata(&mut self) -> Result<Option<ParquetFile>> {
         self.native
             .poll_metadata()?
-            .map(|native| PreparedMetadata::from_opened(native, self.use_embedded_arrow_schema))
+            .map(|native| ParquetFile::from_opened(native, self.use_embedded_arrow_schema))
             .transpose()
     }
 }

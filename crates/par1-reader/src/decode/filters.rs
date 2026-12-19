@@ -7,8 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ColumnChunkRef, RowGroupMetadata};
-use par1_format::schema::SchemaDescriptor;
+use par1_format::metadata::{ColumnChunk, FooterView};
 use par1_format::types::{Encoding, PageType, PhysicalType};
 use par1_ir::bit::{BitChunks, low_bits};
 use par1_ir::buffer::BufPool;
@@ -17,6 +16,7 @@ use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, Validity};
 
 use super::state::{DecodeState, FilterBinding, FilterMetrics, chunk_ended};
 use super::window::{MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn};
+use crate::file::footer::RowGroupChunkCache;
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledPred, CompiledPredKind, FilterPlan, FilterProg};
 use crate::filter::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
@@ -52,7 +52,7 @@ pub(crate) struct ColdFilterKey {
 }
 
 /// Returns whether a column chunk's data pages are dictionary-encoded.
-fn is_chunk_dictionary_encoded(chunk: ColumnChunkRef<'_>) -> bool {
+fn is_chunk_dictionary_encoded(chunk: &ColumnChunk<'_>) -> bool {
     if let Some(stats) = chunk.encoding_stats()
         && !stats.is_empty()
     {
@@ -87,23 +87,31 @@ fn is_chunk_dictionary_encoded(chunk: ColumnChunkRef<'_>) -> bool {
 }
 
 /// Computes cold-start static sort keys for every filter in `plan` against
-/// `rg_meta` and `schema_descr`, indexed by registration order (`0..n`).
+/// `footer`'s `row_group`, indexed by registration order (`0..n`).
 pub(crate) fn cold_filter_keys(
     plan: &FilterPlan,
-    rg_meta: &RowGroupMetadata,
-    schema_descr: &SchemaDescriptor,
-) -> Vec<ColdFilterKey> {
-    let leaf_compressed = |leaf: usize| -> u64 {
-        rg_meta
-            .get_column(leaf)
-            .and_then(|c| u64::try_from(c.total_compressed_size()).ok())
-            .unwrap_or(u64::MAX)
-    };
-    let single_col_tier = |leaf: usize| -> u8 {
-        if rg_meta
-            .get_column(leaf)
-            .is_some_and(is_chunk_dictionary_encoded)
-        {
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
+) -> Result<Vec<ColdFilterKey>> {
+    let schema_descr = footer.schema();
+    let num_cols = footer.row_group(row_group).num_columns();
+    let mut leaf_info = |leaf: usize| -> Result<(u64, u8)> {
+        if leaf >= num_cols {
+            let tier = if schema_descr
+                .columns()
+                .get(leaf)
+                .is_some_and(|col| col.physical_type() == PhysicalType::BYTE_ARRAY)
+            {
+                3
+            } else {
+                2
+            };
+            return Ok((u64::MAX, tier));
+        }
+        let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
+        let bytes = u64::try_from(chunk.total_compressed_size()).unwrap_or(u64::MAX);
+        let tier = if is_chunk_dictionary_encoded(&chunk) {
             1
         } else if schema_descr
             .columns()
@@ -113,48 +121,58 @@ pub(crate) fn cold_filter_keys(
             3
         } else {
             2
-        }
+        };
+        Ok((bytes, tier))
     };
 
-    plan.filters()
-        .iter()
-        .map(|prog| match prog {
+    let mut keys = Vec::with_capacity(plan.filters().len());
+    for prog in plan.filters() {
+        let key = match prog {
             FilterProg::Pred { id, pred: compiled } => {
-                let leaf = compiled.target.leaf;
+                let (compressed_bytes, single_tier) = leaf_info(compiled.target.leaf)?;
                 let tier = if compiled.is_terminal() {
                     0
                 } else {
-                    single_col_tier(leaf)
+                    single_tier
                 };
                 ColdFilterKey {
                     tier,
-                    compressed_bytes: leaf_compressed(leaf),
+                    compressed_bytes,
                     id: *id,
                 }
             }
-            FilterProg::Dynamic { id, target, .. } => ColdFilterKey {
-                tier: single_col_tier(target.leaf),
-                compressed_bytes: leaf_compressed(target.leaf),
-                id: *id,
-            },
-            FilterProg::Column { id, target, .. } => ColdFilterKey {
-                tier: 4,
-                compressed_bytes: leaf_compressed(target.leaf),
-                id: *id,
-            },
+            FilterProg::Dynamic { id, target, .. } => {
+                let (compressed_bytes, tier) = leaf_info(target.leaf)?;
+                ColdFilterKey {
+                    tier,
+                    compressed_bytes,
+                    id: *id,
+                }
+            }
+            FilterProg::Column { id, target, .. } => {
+                let (compressed_bytes, _) = leaf_info(target.leaf)?;
+                ColdFilterKey {
+                    tier: 4,
+                    compressed_bytes,
+                    id: *id,
+                }
+            }
             FilterProg::Batch { id, projection, .. } => {
-                let bytes = projection
-                    .leaves
-                    .iter()
-                    .fold(0u64, |acc, &leaf| acc.saturating_add(leaf_compressed(leaf)));
+                let mut bytes = 0u64;
+                for &leaf in &projection.leaves {
+                    let (leaf_bytes, _) = leaf_info(leaf)?;
+                    bytes = bytes.saturating_add(leaf_bytes);
+                }
                 ColdFilterKey {
                     tier: 5,
                     compressed_bytes: bytes,
                     id: *id,
                 }
             }
-        })
-        .collect()
+        };
+        keys.push(key);
+    }
+    Ok(keys)
 }
 
 /// Decayed or cumulative runtime filter sample used by adaptive filter ranking.
@@ -431,10 +449,11 @@ impl FilterRuntime {
         plan: Arc<FilterPlan>,
         skip_filter: Vec<bool>,
         bindings: Arc<[FilterBinding]>,
-        rg_meta: &RowGroupMetadata,
-        schema_descr: &SchemaDescriptor,
+        footer: FooterView<'_>,
+        row_group: usize,
+        rg_chunks: &mut RowGroupChunkCache,
         adaptive: &AdaptiveFeedback,
-    ) -> Self {
+    ) -> Result<Self> {
         let n = plan.filters().len();
         let dynamic_generations: Vec<Option<u64>> = plan
             .filters()
@@ -445,7 +464,7 @@ impl FilterRuntime {
             })
             .collect();
         let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
-            let cold_keys = cold_filter_keys(&plan, rg_meta, schema_descr);
+            let cold_keys = cold_filter_keys(&plan, footer, row_group, rg_chunks)?;
             let run_order = adaptive.rank_filters(&cold_keys);
             let mut prior = adaptive.filters().to_vec();
             prior.resize(n, FilterFeedback::default());
@@ -453,7 +472,7 @@ impl FilterRuntime {
         } else {
             (Vec::new(), Vec::new(), (0..n).collect())
         };
-        Self {
+        Ok(Self {
             chain: FilterChain {
                 plan,
                 skip_filter,
@@ -469,7 +488,7 @@ impl FilterRuntime {
             },
             dynamic_generations,
             windows_filtered: 0,
-        }
+        })
     }
 
     /// Whether the active execution order holds at least one filter.

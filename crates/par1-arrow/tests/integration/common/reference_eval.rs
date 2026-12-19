@@ -104,17 +104,17 @@ impl ReferenceResult {
 /// full-projection reads of each referenced row group as the baseline.
 pub fn evaluate_file<R: ReadAt>(
     source: &R,
-    metadata: &PreparedMetadata,
+    metadata: &ParquetFile,
     query: &ReferenceQuery,
 ) -> Result<ReferenceResult> {
     let plan = effective_plan(metadata, query)?;
+    let footer = metadata.footer().materialize()?;
     let mut rg_cache: HashMap<usize, RecordBatch> = HashMap::new();
     for spec in &plan {
         if rg_cache.contains_key(&spec.row_group) {
             continue;
         }
-        let rg_rows = metadata
-            .parquet_metadata()
+        let rg_rows = footer
             .row_groups()
             .get(spec.row_group)
             .ok_or_else(|| {
@@ -124,13 +124,13 @@ pub fn evaluate_file<R: ReadAt>(
                 ))
             })?
             .num_rows() as usize;
-        let reader = ParquetReader::from_metadata(
-            source,
-            metadata.clone(),
-            ScanOptions::new()
-                .with_row_groups([spec.row_group])
-                .with_batch_size(rg_rows.max(1)),
-        )?;
+        let reader = metadata
+            .scan(
+                ScanOptions::new()
+                    .with_row_groups([spec.row_group])
+                    .with_batch_size(rg_rows.max(1)),
+            )?
+            .into_reader(source);
         let mut parts = Vec::new();
         for batch in reader {
             parts.push(batch?);
@@ -148,7 +148,7 @@ pub fn evaluate_file<R: ReadAt>(
 /// Evaluates `query` against pre-read unfiltered full-projection per-row-group
 /// `RecordBatch`es (indexed by row-group number).
 pub fn evaluate_batches(
-    metadata: &PreparedMetadata,
+    metadata: &ParquetFile,
     row_group_batches: &[RecordBatch],
     query: &ReferenceQuery,
 ) -> Result<ReferenceResult> {
@@ -166,11 +166,8 @@ pub fn evaluate_batches(
     evaluate_rg_map(metadata, &plan, &rg_cache, query)
 }
 
-fn effective_plan(
-    metadata: &PreparedMetadata,
-    query: &ReferenceQuery,
-) -> Result<Vec<RowGroupSpec>> {
-    let num_rgs = metadata.parquet_metadata().row_groups().len();
+fn effective_plan(metadata: &ParquetFile, query: &ReferenceQuery) -> Result<Vec<RowGroupSpec>> {
+    let num_rgs = metadata.num_row_groups();
     let plan = match &query.row_groups {
         Some(specs) => specs.clone(),
         None => (0..num_rgs).map(RowGroupSpec::all).collect(),
@@ -187,7 +184,7 @@ fn effective_plan(
 }
 
 fn evaluate_rg_map(
-    metadata: &PreparedMetadata,
+    metadata: &ParquetFile,
     plan: &[RowGroupSpec],
     rg_cache: &HashMap<usize, RecordBatch>,
     query: &ReferenceQuery,
@@ -267,7 +264,7 @@ fn evaluate_rg_map(
 }
 
 fn eval_filter(
-    metadata: &PreparedMetadata,
+    metadata: &ParquetFile,
     full_batch: &RecordBatch,
     filter: &Filter,
 ) -> Result<Vec<bool>> {
@@ -348,7 +345,7 @@ fn eval_filter(
 /// the combined validity of all enclosing `Struct` ancestors (so a required
 /// child under a NULL optional struct is treated as logically NULL).
 fn resolve_target_array(
-    metadata: &PreparedMetadata,
+    metadata: &ParquetFile,
     full_batch: &RecordBatch,
     target: &ColumnSelector,
 ) -> Result<(ArrayRef, Option<NullBuffer>)> {
@@ -1490,14 +1487,8 @@ fn scalar_as_bytes(s: &ScalarValue) -> Result<&[u8]> {
     }
 }
 
-fn resolve_projected_schema(
-    metadata: &PreparedMetadata,
-    projection: &Projection,
-) -> Result<SchemaRef> {
-    let decoder = ParquetScan::try_new(
-        metadata.clone(),
-        ScanOptions::new().with_projection(projection.clone()),
-    )?;
+fn resolve_projected_schema(metadata: &ParquetFile, projection: &Projection) -> Result<SchemaRef> {
+    let decoder = metadata.scan(ScanOptions::new().with_projection(projection.clone()))?;
     Ok(Arc::clone(decoder.schema()))
 }
 

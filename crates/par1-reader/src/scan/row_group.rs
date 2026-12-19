@@ -5,6 +5,7 @@ use par1_format::errors::ParquetError;
 
 use super::input::RowGroupInput;
 use crate::decode::{FilterRuntime, Resident, RowBudget, RowGroupDecoder};
+use crate::file::PageIndexKind;
 use crate::metadata::{BloomFilterLoader, PageIndexLoader};
 use crate::selection::RowSelection;
 
@@ -26,6 +27,7 @@ pub(super) struct PageIndexStage {
     pub(super) base_selection: RowSelection,
     pub(super) filters: Option<FilterRuntime>,
     pub(super) loader: PageIndexLoader,
+    pub(super) targets: Vec<(usize, usize, PageIndexKind)>,
     pub(super) run_ci_pruning: bool,
 }
 
@@ -182,7 +184,7 @@ impl ScanPhase {
         }
     }
 
-    /// Whether this stage still sits unemitted at the front of the scan plan
+    /// Whether this stage still sits unemitted at the front of the read plan
     /// with `plan_idx` and may be cancelled by a plan change.
     pub(super) fn is_unemitted_plan_entry(&self, plan_idx: usize) -> bool {
         match self {

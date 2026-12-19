@@ -1,6 +1,6 @@
 //! Arrow output from native pull-driven scans and synchronous/asynchronous readers.
 
-use std::{io, ops::Range, sync::Arc};
+use std::{io, sync::Arc};
 
 use crate::convert::ArrowBatchConverter;
 use arrow_array::RecordBatch;
@@ -8,68 +8,49 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use super::{
-    AsyncReadAt, FetchPolicy, Filter, FilterOrder, IoFuture, IoHints, IoRequest, MemoryUsage,
-    OpenOptions, PreparedMetadata, Projection, PruningOptions, ReadAt, RequestId, Result,
-    RowGroupSpec, ScanMetrics, ScanPoll, VirtualColumn,
+    AsyncReadAt, FetchPolicy, Filter, FilterOrder, IoHints, IoRequest, MemoryUsage, OpenOptions,
+    ParquetFile, Projection, PruningOptions, ReadAt, RequestId, Result, RowGroupSpec, ScanMetrics,
+    ScanPoll, VirtualColumn,
 };
 
-/// Temporarily overrides `hints()` while `open_with` reads the file footer.
-struct HintedSource<R> {
-    inner: R,
-    hints: IoHints,
-}
-
-impl<R: ReadAt> ReadAt for HintedSource<R> {
-    fn size(&self) -> io::Result<u64> {
-        self.inner.size()
-    }
-
-    fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
-        self.inner.read_at(range)
-    }
-
-    fn read_ranges(&self, ranges: &[Range<u64>]) -> io::Result<Vec<Bytes>> {
-        self.inner.read_ranges(ranges)
-    }
-
-    fn hints(&self) -> IoHints {
-        self.hints
-    }
-}
-
-impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
-    fn size(&self) -> IoFuture<u64> {
-        self.inner.size()
-    }
-
-    fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
-        self.inner.read_at(range)
-    }
-
-    fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
-        self.inner.read_suffix(len)
-    }
-
-    fn read_ranges(&self, ranges: &[Range<u64>]) -> Vec<IoFuture<Bytes>> {
-        self.inner.read_ranges(ranges)
-    }
-
-    fn hints(&self) -> IoHints {
-        self.hints
+impl ParquetFile {
+    /// Creates an independent pull-driven Arrow [`ParquetScan`] bound to this
+    /// file with `options`, sharing the file's footer, Arrow schema, and
+    /// attached page indexes without performing storage I/O.
+    ///
+    /// Drive the returned scan directly via [`ParquetScan::poll_batch`], or
+    /// attach a storage source via [`ParquetScan::into_reader`] or
+    /// [`ParquetScan::into_async_reader`].
+    ///
+    /// Fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// when `options` does not fit the file: a [`Projection`] selection or
+    /// [`RowGroupSpec`] row group that does not exist, an out-of-bounds row
+    /// selection or mismatched length, an invalid [`Filter`] target or scalar,
+    /// or a zero [`ScanOptions::with_batch_size`],
+    /// [`ScanOptions::with_batch_bytes`], or [`ScanOptions::with_window_bytes`].
+    ///
+    /// Returns
+    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
+    /// naming it, for unimplemented features: a projected or filter column with
+    /// definition or repetition levels deeper than 255, or
+    /// [`ScanOptions::with_virtual_columns`].
+    pub fn scan(&self, options: ScanOptions) -> Result<ParquetScan> {
+        ParquetScan::try_new(self.clone(), options)
     }
 }
 
 /// Pull-driven Arrow Parquet scan that performs no storage I/O directly.
 ///
-/// Construct one from [`PreparedMetadata`] and [`ScanOptions`] with
-/// [`Self::try_new`], then either attach a storage source via
+/// Construct one from [`ParquetFile`] and [`ScanOptions`] with
+/// [`ParquetFile::scan`], then either attach a storage source via
 /// [`Self::into_reader`] / [`Self::into_async_reader`] or drive it directly:
 ///
 /// - In-place decoding: call [`Self::poll_batch`] to receive Arrow
 ///   [`RecordBatch`]es directly, including late-materialization fetch policies.
-/// - Parallel reads: clone [`PreparedMetadata`] and create independent
-///   [`ParquetScan`]s with disjoint row-group plans across worker threads or
-///   async tasks.
+/// - Parallel reads: clone [`ParquetFile`] (sharing its footer, Arrow schema,
+///   and attached page indexes) and create independent [`ParquetScan`]s with
+///   disjoint row-group plans across worker threads or async tasks.
 ///
 /// Whenever polling returns [`ScanPoll::NeedIo`], call
 /// [`Self::drain_requests`] to fetch pending [`IoRequest`] byte ranges
@@ -89,9 +70,7 @@ impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
 /// use arrow_array::{Int64Array, RecordBatch};
 /// use arrow_schema::{DataType, Field, Schema};
 /// use bytes::Bytes;
-/// use par1_arrow::reader::{
-///     OpenOptions, ParquetReader, ParquetScan, ScanOptions, ScanPoll,
-/// };
+/// use par1_arrow::reader::{OpenOptions, ParquetFile, ScanOptions, ScanPoll};
 /// use par1_arrow::writer::ParquetWriter;
 ///
 /// let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
@@ -105,8 +84,8 @@ impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
 /// writer.finish()?;
 /// let bytes = Bytes::from(buf);
 ///
-/// let metadata = ParquetReader::open_metadata(&bytes, OpenOptions::default())?;
-/// let mut scan = ParquetScan::try_new(metadata, ScanOptions::default())?;
+/// let file = ParquetFile::open(&bytes, OpenOptions::default())?;
+/// let mut scan = file.scan(ScanOptions::default())?;
 /// let mut requests = Vec::new();
 /// let mut rows = 0;
 /// loop {
@@ -133,23 +112,21 @@ impl<R: AsyncReadAt> AsyncReadAt for HintedSource<R> {
 #[derive(Debug)]
 pub struct ParquetScan {
     native: par1_reader::ParquetScan,
-    metadata: PreparedMetadata,
+    file: ParquetFile,
     converter: ArrowBatchConverter,
     failed: bool,
 }
 
 impl ParquetScan {
-    /// Builds a pull-driven Arrow scan for `metadata` with `options`.
-    pub fn try_new(metadata: PreparedMetadata, options: ScanOptions) -> Result<Self> {
-        let native =
-            par1_reader::ParquetScan::try_new(metadata.native.clone(), options.into_native())?;
+    fn try_new(file: ParquetFile, options: ScanOptions) -> Result<Self> {
+        let native = file.native.scan(options.into_native())?;
 
-        // An unprojected read retains the native metadata's schema. Its
-        // Arrow counterpart was already assembled when opening that metadata.
-        let converter = if Arc::ptr_eq(native.schema(), metadata.native.schema()) {
+        // An unprojected read retains the native file's schema. Its Arrow
+        // counterpart was already assembled when opening that file.
+        let converter = if Arc::ptr_eq(native.schema(), file.native.schema()) {
             ArrowBatchConverter::with_schemas(
                 Arc::clone(native.schema()),
-                Arc::clone(metadata.arrow_schema()),
+                Arc::clone(file.arrow_schema()),
             )
         } else {
             ArrowBatchConverter::try_new(Arc::clone(native.schema()))?
@@ -157,7 +134,7 @@ impl ParquetScan {
 
         Ok(Self {
             native,
-            metadata,
+            file,
             converter,
             failed: false,
         })
@@ -171,7 +148,7 @@ impl ParquetScan {
     /// its first read step.
     pub fn into_reader<R: ReadAt>(self, source: R) -> ParquetReader<R> {
         ParquetReader {
-            metadata: self.metadata,
+            file: self.file,
             converter: self.converter,
             done: self.failed,
             native: self.native.into_reader(source),
@@ -186,7 +163,7 @@ impl ParquetScan {
     /// [`AsyncParquetReader`] fails on its first read step.
     pub fn into_async_reader<R: AsyncReadAt>(self, source: R) -> AsyncParquetReader<R> {
         AsyncParquetReader {
-            metadata: self.metadata,
+            file: self.file,
             converter: self.converter,
             done: self.failed,
             native: self.native.into_async_reader(source),
@@ -198,9 +175,9 @@ impl ParquetScan {
         self.converter.schema()
     }
 
-    /// The metadata from which this scan was configured.
-    pub fn metadata(&self) -> &PreparedMetadata {
-        &self.metadata
+    /// The opened Parquet file from which this scan was configured.
+    pub fn file(&self) -> &ParquetFile {
+        &self.file
     }
 
     /// Advances the scan until another Arrow batch is available.
@@ -278,10 +255,10 @@ impl ParquetScan {
         self.native.fail(id, error);
     }
 
-    /// The next row group of the plan not yet completed or skipped, if any;
-    /// it may still turn out to be skipped (by the offset or the limit).
-    pub fn next_row_group(&self) -> Option<usize> {
-        self.native.next_row_group()
+    /// The next row group index of the plan not yet started or reported, if
+    /// any; it may still turn out to be skipped (by the offset or the limit).
+    pub fn peek_row_group_index(&self) -> Option<usize> {
+        self.native.peek_row_group_index()
     }
 
     /// Whether no row group is partly emitted, so that a plan change applies
@@ -342,9 +319,8 @@ impl ParquetScan {
 }
 
 /// Declarative options for an Arrow Parquet scan, passed to
-/// [`ParquetReader::open_with`], [`ParquetReader::from_metadata`],
-/// [`AsyncParquetReader::open_with`], [`AsyncParquetReader::from_metadata`],
-/// or [`ParquetScan::try_new`].
+/// [`ParquetFile::scan`], [`ParquetReader::open_with`], or
+/// [`AsyncParquetReader::open_with`].
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
     native: par1_reader::ScanOptions,
@@ -501,35 +477,27 @@ impl ScanOptions {
 ///
 /// Implements [`Iterator`]`<Item = Result<RecordBatch>>`, stopping after the
 /// first error. Use [`Self::open`] or [`Self::open_with`] for one-shot reads;
-/// use [`Self::open_metadata`] followed by [`Self::from_metadata`] (or
-/// [`ParquetScan::try_new`] and [`ParquetScan::into_reader`]) to apply custom
-/// [`OpenOptions`] or reuse parsed [`PreparedMetadata`] across multiple reads
-/// without re-reading the footer.
+/// use [`ParquetFile::open`] followed by [`ParquetFile::scan`] and
+/// [`ParquetScan::into_reader`] to apply custom [`OpenOptions`] or reuse
+/// an opened [`ParquetFile`] across multiple reads without re-reading the
+/// footer.
 #[derive(Debug)]
 pub struct ParquetReader<R: ?Sized> {
-    metadata: PreparedMetadata,
+    file: ParquetFile,
     converter: ArrowBatchConverter,
     done: bool,
     native: par1_reader::ParquetReader<R>,
 }
 
 impl<R: ReadAt + ?Sized> ParquetReader<R> {
-    /// Reads the footer and optionally the page index synchronously, then maps
-    /// the Arrow schema.
-    pub fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
-        let use_embedded_arrow_schema = options.schema().use_embedded_arrow_schema();
-        let native = par1_reader::ParquetReader::open_metadata(source, options.into())?;
-        PreparedMetadata::from_opened(native, use_embedded_arrow_schema)
-    }
-
     /// The projected Arrow schema.
     pub fn schema(&self) -> &SchemaRef {
         self.converter.schema()
     }
 
-    /// The metadata from which this reader was configured.
-    pub fn metadata(&self) -> &PreparedMetadata {
-        &self.metadata
+    /// The opened Parquet file from which this reader was configured.
+    pub fn file(&self) -> &ParquetFile {
+        &self.file
     }
 
     /// Current scan metrics.
@@ -549,34 +517,15 @@ impl<R: ReadAt> ParquetReader<R> {
     ///
     /// If `options` sets [`ScanOptions::with_io_hints`], those hints also
     /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
-    /// metadata across reads), call [`Self::open_metadata`] followed by
-    /// [`Self::from_metadata`].
+    /// opened metadata across reads), call [`ParquetFile::open`] followed by
+    /// [`ParquetFile::scan`] and [`ParquetScan::into_reader`].
     pub fn open_with(source: R, options: ScanOptions) -> Result<Self> {
-        let (source, metadata) = match options.io_hints() {
-            Some(hints) => {
-                let hinted = HintedSource {
-                    inner: source,
-                    hints,
-                };
-                let metadata = ParquetReader::open_metadata(&hinted, OpenOptions::default())?;
-                (hinted.inner, metadata)
-            }
-            None => {
-                let metadata = Self::open_metadata(&source, OpenOptions::default())?;
-                (source, metadata)
-            }
-        };
-        Self::from_metadata(source, metadata, options)
-    }
-
-    /// Configures a reader over `source` using already opened `metadata` and
-    /// `options`, without performing metadata I/O.
-    pub fn from_metadata(
-        source: R,
-        metadata: PreparedMetadata,
-        options: ScanOptions,
-    ) -> Result<Self> {
-        Ok(ParquetScan::try_new(metadata, options)?.into_reader(source))
+        let mut open_options = OpenOptions::default();
+        if let Some(hints) = options.io_hints() {
+            open_options = open_options.with_io_hints(hints);
+        }
+        let file = ParquetFile::open(&source, open_options)?;
+        Ok(ParquetScan::try_new(file, options)?.into_reader(source))
     }
 
     /// Returns the source this reader owns.
@@ -605,36 +554,27 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
 ///
 /// Pipelines coalesced range reads and yields Arrow [`RecordBatch`]es via its
 /// cancellation-safe [`Self::next_batch`] method. Use [`Self::open`] or
-/// [`Self::open_with`] for one-shot reads; use [`Self::open_metadata`]
-/// followed by [`Self::from_metadata`] (or [`ParquetScan::try_new`] and
-/// [`ParquetScan::into_async_reader`]) to apply custom [`OpenOptions`] or
-/// reuse parsed [`PreparedMetadata`] across multiple reads without re-reading
-/// the footer.
+/// [`Self::open_with`] for one-shot reads; use [`ParquetFile::open_async`]
+/// followed by [`ParquetFile::scan`] and [`ParquetScan::into_async_reader`] to
+/// apply custom [`OpenOptions`] or reuse an opened [`ParquetFile`] across
+/// multiple reads without re-reading the footer.
 #[derive(Debug)]
 pub struct AsyncParquetReader<R: ?Sized> {
-    metadata: PreparedMetadata,
+    file: ParquetFile,
     converter: ArrowBatchConverter,
     done: bool,
     native: par1_reader::AsyncParquetReader<R>,
 }
 
 impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
-    /// Reads the footer and optionally the page index asynchronously, then
-    /// maps the Arrow schema.
-    pub async fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
-        let use_embedded_arrow_schema = options.schema().use_embedded_arrow_schema();
-        let native = par1_reader::AsyncParquetReader::open_metadata(source, options.into()).await?;
-        PreparedMetadata::from_opened(native, use_embedded_arrow_schema)
-    }
-
     /// The projected Arrow schema.
     pub fn schema(&self) -> &SchemaRef {
         self.converter.schema()
     }
 
-    /// The metadata from which this reader was configured.
-    pub fn metadata(&self) -> &PreparedMetadata {
-        &self.metadata
+    /// The opened Parquet file from which this reader was configured.
+    pub fn file(&self) -> &ParquetFile {
+        &self.file
     }
 
     /// Current scan metrics.
@@ -655,35 +595,16 @@ impl<R: AsyncReadAt> AsyncParquetReader<R> {
     ///
     /// If `options` sets [`ScanOptions::with_io_hints`], those hints also
     /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
-    /// metadata across reads), call [`Self::open_metadata`] followed by
-    /// [`Self::from_metadata`].
+    /// opened metadata across reads), call [`ParquetFile::open_async`]
+    /// followed by [`ParquetFile::scan`] and
+    /// [`ParquetScan::into_async_reader`].
     pub async fn open_with(source: R, options: ScanOptions) -> Result<Self> {
-        let (source, metadata) = match options.io_hints() {
-            Some(hints) => {
-                let hinted = HintedSource {
-                    inner: source,
-                    hints,
-                };
-                let metadata =
-                    AsyncParquetReader::open_metadata(&hinted, OpenOptions::default()).await?;
-                (hinted.inner, metadata)
-            }
-            None => {
-                let metadata = Self::open_metadata(&source, OpenOptions::default()).await?;
-                (source, metadata)
-            }
-        };
-        Self::from_metadata(source, metadata, options)
-    }
-
-    /// Configures an async reader over `source` using already opened
-    /// `metadata` and `options`, without performing metadata I/O.
-    pub fn from_metadata(
-        source: R,
-        metadata: PreparedMetadata,
-        options: ScanOptions,
-    ) -> Result<Self> {
-        Ok(ParquetScan::try_new(metadata, options)?.into_async_reader(source))
+        let mut open_options = OpenOptions::default();
+        if let Some(hints) = options.io_hints() {
+            open_options = open_options.with_io_hints(hints);
+        }
+        let file = ParquetFile::open_async(&source, open_options).await?;
+        Ok(ParquetScan::try_new(file, options)?.into_async_reader(source))
     }
 
     /// Returns the source this reader owns.
@@ -720,7 +641,10 @@ impl<R: AsyncReadAt> AsyncParquetReader<R> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::*;
+    use crate::reader::IoFuture;
     use arrow_array::{Int32Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use bytes::Bytes;
@@ -745,7 +669,7 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let file = Bytes::from(file);
-        let original = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+        let original = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let requested = original
             .with_requested_schema(Arc::new(Schema::new(vec![Field::new(
                 "s",
@@ -759,14 +683,13 @@ mod tests {
         ));
         for metadata in [original, requested] {
             let expected = Arc::clone(metadata.arrow_schema());
-            let reader = ParquetReader::from_metadata(
-                file.clone(),
-                metadata.clone(),
-                ScanOptions::default(),
-            )
-            .unwrap();
+            let reader = metadata
+                .scan(ScanOptions::default())
+                .unwrap()
+                .into_reader(file.clone());
             assert!(Arc::ptr_eq(&expected, reader.schema()));
-            let mut scan = ParquetScan::try_new(metadata.clone(), ScanOptions::default()).unwrap();
+            let mut scan = metadata.scan(ScanOptions::default()).unwrap();
+            assert!(Arc::ptr_eq(&expected, scan.schema()));
             let batch = loop {
                 match scan.poll_batch().unwrap() {
                     ScanPoll::Ready(batch) => break batch,
@@ -784,11 +707,9 @@ mod tests {
                 }
             };
             assert!(Arc::ptr_eq(&expected, &batch.schema()));
-            let projected = ParquetScan::try_new(
-                metadata,
-                ScanOptions::new().with_projection(Projection::None),
-            )
-            .unwrap();
+            let projected = metadata
+                .scan(ScanOptions::new().with_projection(Projection::None))
+                .unwrap();
             assert!(projected.schema().fields().is_empty());
             assert!(!Arc::ptr_eq(&expected, projected.schema()));
         }
@@ -1141,13 +1062,13 @@ mod tests {
         writer.close().unwrap();
         let bytes = Bytes::from(buf);
 
-        let metadata = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
+        let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
         let opts = ScanOptions::new()
             .with_projection(Projection::names(["id"]))
             .with_batch_size(2);
 
         // 1. Direct `ParquetScan` vs `into_reader` vs `into_async_reader` parity + shared SchemaRef.
-        let mut direct = ParquetScan::try_new(metadata.clone(), opts.clone()).unwrap();
+        let mut direct = file.scan(opts.clone()).unwrap();
         let mut direct_batches = Vec::new();
         let mut reqs = Vec::new();
         loop {
@@ -1166,7 +1087,7 @@ mod tests {
         }
         let direct_metrics = direct.metrics();
 
-        let b_scan = ParquetScan::try_new(metadata.clone(), opts.clone()).unwrap();
+        let b_scan = file.scan(opts.clone()).unwrap();
         let b_schema = Arc::clone(b_scan.schema());
         let mut blocking = b_scan.into_reader(bytes.clone());
         assert!(Arc::ptr_eq(&b_schema, blocking.schema()));
@@ -1174,7 +1095,7 @@ mod tests {
         assert_eq!(blocking_batches, direct_batches);
         assert_eq!(blocking.metrics().rows_emitted, direct_metrics.rows_emitted);
 
-        let a_scan = ParquetScan::try_new(metadata.clone(), opts.clone()).unwrap();
+        let a_scan = file.scan(opts.clone()).unwrap();
         let a_schema = Arc::clone(a_scan.schema());
         let mut async_reader = a_scan.into_async_reader(ReadyAsync(bytes.clone()));
         assert!(Arc::ptr_eq(&a_schema, async_reader.schema()));
@@ -1196,7 +1117,7 @@ mod tests {
         );
 
         // 2. Attach guard on Arrow `into_reader` and `into_async_reader`.
-        let mut drained_b = ParquetScan::try_new(metadata.clone(), opts.clone()).unwrap();
+        let mut drained_b = file.scan(opts.clone()).unwrap();
         assert!(matches!(drained_b.poll_batch().unwrap(), ScanPoll::NeedIo));
         reqs.clear();
         drained_b.drain_requests(&mut reqs);
@@ -1212,7 +1133,7 @@ mod tests {
         );
         assert!(attached_b.next().is_none());
 
-        let mut drained_a = ParquetScan::try_new(metadata, opts).unwrap();
+        let mut drained_a = file.scan(opts).unwrap();
         assert!(matches!(drained_a.poll_batch().unwrap(), ScanPoll::NeedIo));
         reqs.clear();
         drained_a.drain_requests(&mut reqs);

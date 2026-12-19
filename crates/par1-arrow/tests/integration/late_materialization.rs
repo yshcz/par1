@@ -208,8 +208,9 @@ fn adaptive_unindexed_fetch_uses_complete_row_group_hits_before_offset() {
             .with_offset_index(false)
             .with_max_row_group_rows(Some(ROWS)),
     );
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let row_groups = meta.parquet_metadata().row_groups();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let footer = meta.footer().materialize().unwrap();
+    let row_groups = footer.row_groups();
     assert_eq!(row_groups.len(), 4);
     let payload_size = row_groups[0].column(1).total_compressed_size() as u64;
     assert!(row_groups.iter().all(|rg| {
@@ -222,21 +223,21 @@ fn adaptive_unindexed_fetch_uses_complete_row_group_hits_before_offset() {
     assert!(
         payload_size / 2 <= hints.coalesce_gap() && hints.coalesce_gap() < 3 * payload_size / 4
     );
-    let mut decoder = ParquetScan::try_new(
-        meta,
-        ScanOptions::new()
-            .with_projection(Projection::Names(vec!["id".into()]))
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("keep".into()),
-                pred: Predicate::Eq(ScalarValue::Bool(true)),
-                null_allowed: false,
-            })
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_fetch_policy(FetchPolicy::Adaptive)
-            .with_io_hints(hints)
-            .with_offset(1),
-    )
-    .unwrap();
+    let mut decoder = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::Names(vec!["id".into()]))
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("keep".into()),
+                    pred: Predicate::Eq(ScalarValue::Bool(true)),
+                    null_allowed: false,
+                })
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_fetch_policy(FetchPolicy::Adaptive)
+                .with_io_hints(hints)
+                .with_offset(1),
+        )
+        .unwrap();
     let mut waves: [Vec<Vec<u32>>; 4] = std::array::from_fn(|_| Vec::new());
     let mut ids = Vec::new();
     loop {
@@ -324,13 +325,13 @@ struct OverridePageIndex {
 }
 
 impl PageIndexProvider for OverridePageIndex {
-    fn column_index(&self, row_group: usize, leaf: usize) -> Option<Arc<ColumnIndex>> {
+    fn column_index(&self, row_group: usize, leaf: usize) -> Option<SharedPageIndex<ColumnIndex>> {
         self.inner.column_index(row_group, leaf)
     }
 
-    fn offset_index(&self, row_group: usize, leaf: usize) -> Option<Arc<OffsetIndex>> {
+    fn offset_index(&self, row_group: usize, leaf: usize) -> Option<SharedPageIndex<OffsetIndex>> {
         if let Some(oi) = self.override_offset.get(&(row_group, leaf)) {
-            return Some(Arc::clone(oi));
+            return Some(SharedPageIndex::new(Arc::clone(oi)));
         }
         self.inner.offset_index(row_group, leaf)
     }
@@ -364,7 +365,7 @@ fn failed_adjacent_filter_prefetch_does_not_fail_the_first_batch() {
         .with_compression(CompressionCodec::UNCOMPRESSED.into());
     let bytes = write_par1_rgs(&[batch], props);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
+    let metadata = ParquetFile::open(&bytes, open).unwrap();
     let index = metadata.page_index().unwrap().offset_index(0, 0).unwrap();
     let [first, second] = index.page_locations() else {
         panic!("expected two data pages");
@@ -378,23 +379,23 @@ fn failed_adjacent_filter_prefetch_does_not_fail_the_first_batch() {
         fault_at: second.offset() as u64,
         failures: AtomicU64::new(0),
     };
-    let mut reader = ParquetReader::from_metadata(
-        &source,
-        metadata,
-        ScanOptions::new()
-            .with_batch_size(PAGE_ROWS)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("k".into()),
-                pred: Predicate::Range {
-                    lower: None,
-                    upper: Some((ScalarValue::Int32(100), false)),
-                },
-                null_allowed: false,
-            }),
-    )
-    .unwrap();
+    let mut reader = metadata
+        .scan(
+            ScanOptions::new()
+                .with_batch_size(PAGE_ROWS)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("k".into()),
+                    pred: Predicate::Range {
+                        lower: None,
+                        upper: Some((ScalarValue::Int32(100), false)),
+                    },
+                    null_allowed: false,
+                }),
+        )
+        .unwrap()
+        .into_reader(&source);
 
     let first = reader.next().unwrap().unwrap();
     let values = first
@@ -447,7 +448,7 @@ fn remote_filter_first_bounds_physical_overread_and_keeps_dense_reads_coalesced(
         let bytes = write_par1_rgs(std::slice::from_ref(&batch), props.clone());
         let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
         // Open and index I/O are separate from the physical scan reads below.
-        let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
+        let metadata = ParquetFile::open(&bytes, open).unwrap();
         let read = |hints, filter: Option<Filter>, batch_size| {
             let source = RecordingSource::new(bytes.clone(), hints);
             let mut options = ScanOptions::new()
@@ -458,8 +459,10 @@ fn remote_filter_first_bounds_physical_overread_and_keeps_dense_reads_coalesced(
             if let Some(filter) = filter {
                 options = options.with_filter(filter);
             }
-            let batches = ParquetReader::from_metadata(&source, metadata.clone(), options)
+            let batches = metadata
+                .scan(options)
                 .unwrap()
+                .into_reader(&source)
                 .collect::<Result<Vec<_>>>()
                 .unwrap();
             let ranges = source.ranges.into_inner().unwrap();
@@ -542,32 +545,32 @@ fn filter_first_limits_required_payload_to_last_needed_survivor() {
             .with_max_row_group_rows(Some(ROWS)),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let metadata = ParquetReader::open_metadata(&file, open).unwrap();
+    let metadata = ParquetFile::open(&file, open).unwrap();
     let index = metadata.page_index().unwrap().offset_index(0, 1).unwrap();
     assert_eq!(index.page_locations().len(), 8);
-    assert_eq!(metadata.parquet_metadata().row_groups().len(), 2);
+    assert_eq!(metadata.num_row_groups(), 2);
     let hints = IoHints::REMOTE.with_coalesce_gap(0);
     for offset in [0, 6] {
         for policy in [FetchPolicy::FilterFirst, FetchPolicy::RowGroup] {
             let source = RecordingSource::new(file.clone(), hints);
-            let mut decoder = ParquetScan::try_new(
-                metadata.clone(),
-                ScanOptions::new()
-                    .with_batch_size(ROWS)
-                    .with_prefetch_bytes(0)
-                    .with_fetch_policy(policy)
-                    .with_io_hints(hints)
-                    .with_pruning(PruningOptions::DECODE_ONLY)
-                    .with_projection(Projection::names(["id"]))
-                    .with_filter(Filter::Pred {
-                        column: ColumnSelector::Name("keep".into()),
-                        pred: Predicate::Eq(ScalarValue::Bool(true)),
-                        null_allowed: false,
-                    })
-                    .with_offset(offset)
-                    .with_limit(10),
-            )
-            .unwrap();
+            let mut decoder = metadata
+                .scan(
+                    ScanOptions::new()
+                        .with_batch_size(ROWS)
+                        .with_prefetch_bytes(0)
+                        .with_fetch_policy(policy)
+                        .with_io_hints(hints)
+                        .with_pruning(PruningOptions::DECODE_ONLY)
+                        .with_projection(Projection::names(["id"]))
+                        .with_filter(Filter::Pred {
+                            column: ColumnSelector::Name("keep".into()),
+                            pred: Predicate::Eq(ScalarValue::Bool(true)),
+                            null_allowed: false,
+                        })
+                        .with_offset(offset)
+                        .with_limit(10),
+                )
+                .unwrap();
             let mut required_pages = Vec::new();
             let mut ids = Vec::new();
             let mut batches = 0;
@@ -654,27 +657,27 @@ fn limit_payload_prefix_survives_byte_budget_short_reads() {
             .with_statistics(StatisticsLevel::Page),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let metadata = ParquetReader::open_metadata(&file, open).unwrap();
+    let metadata = ParquetFile::open(&file, open).unwrap();
     for policy in [FetchPolicy::FilterFirst, FetchPolicy::RowGroup] {
-        let mut decoder = ParquetScan::try_new(
-            metadata.clone(),
-            ScanOptions::new()
-                .with_batch_size(ROWS)
-                .with_batch_bytes(1024)
-                .with_window_bytes(1 << 20)
-                .with_prefetch_bytes(0)
-                .with_fetch_policy(policy)
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_projection(Projection::names(["id", "payload"]))
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("keep".into()),
-                    pred: Predicate::Eq(ScalarValue::Bool(true)),
-                    null_allowed: false,
-                })
-                .with_offset(2)
-                .with_limit(10),
-        )
-        .unwrap();
+        let mut decoder = metadata
+            .scan(
+                ScanOptions::new()
+                    .with_batch_size(ROWS)
+                    .with_batch_bytes(1024)
+                    .with_window_bytes(1 << 20)
+                    .with_prefetch_bytes(0)
+                    .with_fetch_policy(policy)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_projection(Projection::names(["id", "payload"]))
+                    .with_filter(Filter::Pred {
+                        column: ColumnSelector::Name("keep".into()),
+                        pred: Predicate::Eq(ScalarValue::Bool(true)),
+                        null_allowed: false,
+                    })
+                    .with_offset(2)
+                    .with_limit(10),
+            )
+            .unwrap();
         let (batches, _) = drive_batches(&mut decoder, &file);
         assert!(batches.len() > 1, "{policy:?} must short-read payload");
         let ids: Vec<_> = batches
@@ -723,7 +726,7 @@ fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
             .with_dictionary(true),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
+    let metadata = ParquetFile::open(&bytes, open).unwrap();
     let index = metadata.page_index().unwrap().offset_index(0, 1).unwrap();
     assert_eq!(index.page_locations().len(), 8);
 
@@ -738,24 +741,24 @@ fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
         (0, 6, 1, &[], false, false),
     ] {
         let source = RecordingSource::new(bytes.clone(), IoHints::REMOTE);
-        let mut decoder = ParquetScan::try_new(
-            metadata.clone(),
-            ScanOptions::new()
-                .with_batch_size(ROWS)
-                .with_fetch_policy(FetchPolicy::FilterFirst)
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_io_hints(IoHints::REMOTE)
-                .with_prefetch_bytes(budget)
-                .with_projection(Projection::names(["payload"]))
-                .with_offset(offset)
-                .with_limit(limit)
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("keep".into()),
-                    pred: Predicate::Eq(ScalarValue::Bool(true)),
-                    null_allowed: false,
-                }),
-        )
-        .unwrap();
+        let mut decoder = metadata
+            .scan(
+                ScanOptions::new()
+                    .with_batch_size(ROWS)
+                    .with_fetch_policy(FetchPolicy::FilterFirst)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_io_hints(IoHints::REMOTE)
+                    .with_prefetch_bytes(budget)
+                    .with_projection(Projection::names(["payload"]))
+                    .with_offset(offset)
+                    .with_limit(limit)
+                    .with_filter(Filter::Pred {
+                        column: ColumnSelector::Name("keep".into()),
+                        pred: Predicate::Eq(ScalarValue::Bool(true)),
+                        null_allowed: false,
+                    }),
+            )
+            .unwrap();
         assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
         answer_all(&mut decoder, &source);
         assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
@@ -873,22 +876,22 @@ fn payload_lookahead_bounds_duplicate_runs_and_long_rejected_gaps() {
             .with_dictionary(false),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
-    let mut decoder = ParquetScan::try_new(
-        metadata,
-        ScanOptions::new()
-            .with_batch_size(ROWS)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_io_hints(IoHints::REMOTE)
-            .with_projection(Projection::names(["payload"]))
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("keep".into()),
-                pred: Predicate::Eq(ScalarValue::Bool(true)),
-                null_allowed: false,
-            }),
-    )
-    .unwrap();
+    let metadata = ParquetFile::open(&bytes, open).unwrap();
+    let mut decoder = metadata
+        .scan(
+            ScanOptions::new()
+                .with_batch_size(ROWS)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_io_hints(IoHints::REMOTE)
+                .with_projection(Projection::names(["payload"]))
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("keep".into()),
+                    pred: Predicate::Eq(ScalarValue::Bool(true)),
+                    null_allowed: false,
+                }),
+        )
+        .unwrap();
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     answer_all(&mut decoder, &bytes);
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
@@ -943,26 +946,26 @@ fn payload_lookahead_reduces_total_rounds_without_delaying_first_batch() {
         .unwrap();
         let bytes = write_par1_rgs(&[batch], props.clone());
         let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-        let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
+        let metadata = ParquetFile::open(&bytes, open).unwrap();
         let read = |budget| {
             let hints = IoHints::REMOTE.with_coalesce_gap(0);
             let source = RecordingSource::new(bytes.clone(), hints);
-            let mut reader = ParquetReader::from_metadata(
-                &source,
-                metadata.clone(),
-                ScanOptions::new()
-                    .with_projection(Projection::names(["payload"]))
-                    .with_batch_size(ROWS)
-                    .with_prefetch_bytes(budget)
-                    .with_fetch_policy(FetchPolicy::FilterFirst)
-                    .with_pruning(PruningOptions::DECODE_ONLY)
-                    .with_filter(Filter::Pred {
-                        column: ColumnSelector::Name("keep".into()),
-                        pred: Predicate::Eq(ScalarValue::Bool(true)),
-                        null_allowed: false,
-                    }),
-            )
-            .unwrap();
+            let mut reader = metadata
+                .scan(
+                    ScanOptions::new()
+                        .with_projection(Projection::names(["payload"]))
+                        .with_batch_size(ROWS)
+                        .with_prefetch_bytes(budget)
+                        .with_fetch_policy(FetchPolicy::FilterFirst)
+                        .with_pruning(PruningOptions::DECODE_ONLY)
+                        .with_filter(Filter::Pred {
+                            column: ColumnSelector::Name("keep".into()),
+                            pred: Predicate::Eq(ScalarValue::Bool(true)),
+                            null_allowed: false,
+                        }),
+                )
+                .unwrap()
+                .into_reader(&source);
             let first = reader.next().unwrap().unwrap();
             let first_round = source.rounds.load(Ordering::Relaxed);
             let mut batches = vec![first];
@@ -1018,7 +1021,7 @@ fn prefetched_nested_pages_are_reused_across_batches() {
             .with_statistics(StatisticsLevel::Page),
     );
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let metadata = ParquetReader::open_metadata(&bytes, open).unwrap();
+    let metadata = ParquetFile::open(&bytes, open).unwrap();
     let index = metadata.page_index().unwrap().offset_index(0, 1).unwrap();
     let ordinals = selected.map(|row| {
         let ordinal = index
@@ -1033,17 +1036,17 @@ fn prefetched_nested_pages_are_reused_across_batches() {
         pred: Predicate::Eq(ScalarValue::Bool(true)),
         null_allowed: false,
     };
-    let mut decoder = ParquetScan::try_new(
-        metadata,
-        ScanOptions::new()
-            .with_io_hints(IoHints::REMOTE)
-            .with_projection(Projection::names(["items"]))
-            .with_batch_size(ROWS)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_filter(filter),
-    )
-    .unwrap();
+    let mut decoder = metadata
+        .scan(
+            ScanOptions::new()
+                .with_io_hints(IoHints::REMOTE)
+                .with_projection(Projection::names(["items"]))
+                .with_batch_size(ROWS)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_filter(filter),
+        )
+        .unwrap();
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     answer_all(&mut decoder, &bytes);
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
@@ -1160,7 +1163,7 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     let file = write_par1_rgs(&[batch], props);
 
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let meta = ParquetReader::open_metadata(&file, open).unwrap();
+    let meta = ParquetFile::open(&file, open).unwrap();
     let pi = meta.page_index().expect("page index loaded");
     let oi_k = pi.offset_index(0, 0).expect("k offset index");
     let oi_payload = pi.offset_index(0, 1).expect("payload offset index");
@@ -1203,16 +1206,16 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     .unwrap();
 
     let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
-    let mut decoder = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_filter(filter_every_third)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(50)
-            .with_io_hints(IoHints::LOCAL),
-    )
-    .unwrap();
+    let mut decoder = meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(filter_every_third)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(50)
+                .with_io_hints(IoHints::LOCAL),
+        )
+        .unwrap();
     let (got, skips) = drive_batches(&mut decoder, &source);
     assert!(skips.is_empty(), "{skips:?}");
     assert_batches_eq_exact(&got, &expected.batches, "misaligned FilterFirst mod3");
@@ -1227,24 +1230,24 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     assert!(metrics.pages_decompressed > 0);
 
     // B) 0-survivor filter under FilterFirst -> ZERO payload bytes read!
-    let payload_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(1));
-    let s_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(2));
+    let payload_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(1));
+    let s_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(2));
     let zero_filter = Filter::Pred {
         column: ColumnSelector::Name("k".into()),
         pred: Predicate::Eq(ScalarValue::Int32(999_999)),
         null_allowed: false,
     };
     source.clear();
-    let mut decoder_zero = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_filter(zero_filter)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(50)
-            .with_io_hints(IoHints::LOCAL),
-    )
-    .unwrap();
+    let mut decoder_zero = meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(zero_filter)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(50)
+                .with_io_hints(IoHints::LOCAL),
+        )
+        .unwrap();
     let (got_zero, skips_zero) = drive_batches(&mut decoder_zero, &source);
     assert!(got_zero.is_empty());
     assert_eq!(skips_zero, vec![(0, SkipReason::FilteredOut)]);
@@ -1268,16 +1271,16 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     )
     .unwrap();
     source.clear();
-    let mut decoder_single = ParquetScan::try_new(
-        meta,
-        ScanOptions::new()
-            .with_filter(single_filter)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(50)
-            .with_io_hints(IoHints::LOCAL),
-    )
-    .unwrap();
+    let mut decoder_single = meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(single_filter)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(50)
+                .with_io_hints(IoHints::LOCAL),
+        )
+        .unwrap();
     let (got_single, _) = drive_batches(&mut decoder_single, &source);
     assert_batches_eq_exact(
         &got_single,
@@ -1319,7 +1322,7 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
     let clean_file = write_par1_rgs(&[batch], props);
 
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let clean_meta = ParquetReader::open_metadata(&clean_file, open.clone()).unwrap();
+    let clean_meta = ParquetFile::open(&clean_file, open.clone()).unwrap();
     let pi = clean_meta.page_index().unwrap();
     let oi_k = pi.offset_index(0, 0).unwrap();
     let oi_v = pi.offset_index(0, 1).unwrap();
@@ -1345,14 +1348,13 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
     let corrupt_k_file = corrupt_page(&clean_file, k_p1);
 
     // Unfiltered read with verify_checksums(true) MUST fail with ChecksumMismatch.
-    let err = ParquetScan::try_new(
-        ParquetReader::open_metadata(&corrupt_k_file, open.clone()).unwrap(),
-        ScanOptions::new().with_verify_checksums(true),
-    )
-    .unwrap()
-    .into_reader(corrupt_k_file.clone())
-    .collect::<Result<Vec<_>>>()
-    .unwrap_err();
+    let err = ParquetFile::open(&corrupt_k_file, open.clone())
+        .unwrap()
+        .scan(ScanOptions::new().with_verify_checksums(true))
+        .unwrap()
+        .into_reader(corrupt_k_file.clone())
+        .collect::<Result<Vec<_>>>()
+        .unwrap_err();
     assert!(
         matches!(
             err.kind(),
@@ -1379,17 +1381,18 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
         },
     )
     .unwrap();
-    let got_a: Vec<RecordBatch> = ParquetScan::try_new(
-        ParquetReader::open_metadata(&corrupt_k_file, open.clone()).unwrap(),
-        ScanOptions::new()
-            .with_filter(filter_after_p1)
-            .with_fetch_policy(FetchPolicy::RowGroup)
-            .with_verify_checksums(true),
-    )
-    .unwrap()
-    .into_reader(corrupt_k_file.clone())
-    .collect::<Result<_>>()
-    .unwrap();
+    let got_a: Vec<RecordBatch> = ParquetFile::open(&corrupt_k_file, open.clone())
+        .unwrap()
+        .scan(
+            ScanOptions::new()
+                .with_filter(filter_after_p1)
+                .with_fetch_policy(FetchPolicy::RowGroup)
+                .with_verify_checksums(true),
+        )
+        .unwrap()
+        .into_reader(corrupt_k_file.clone())
+        .collect::<Result<_>>()
+        .unwrap();
     assert_batches_eq_exact(
         &got_a,
         &expected_a.batches,
@@ -1422,19 +1425,20 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
         },
     )
     .unwrap();
-    let got_b: Vec<RecordBatch> = ParquetScan::try_new(
-        ParquetReader::open_metadata(&corrupt_v_file, open).unwrap(),
-        ScanOptions::new()
-            .with_filter(filter_skip_v_p1)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_verify_checksums(true)
-            .with_batch_size(300),
-    )
-    .unwrap()
-    .into_reader(corrupt_v_file.clone())
-    .collect::<Result<_>>()
-    .unwrap();
+    let got_b: Vec<RecordBatch> = ParquetFile::open(&corrupt_v_file, open)
+        .unwrap()
+        .scan(
+            ScanOptions::new()
+                .with_filter(filter_skip_v_p1)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_verify_checksums(true)
+                .with_batch_size(300),
+        )
+        .unwrap()
+        .into_reader(corrupt_v_file.clone())
+        .collect::<Result<_>>()
+        .unwrap();
     assert_batches_eq_exact(
         &got_b,
         &expected_b.batches,
@@ -1460,11 +1464,11 @@ fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
     let file = write_par1_rgs(&[batch], props);
 
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let base_meta = ParquetReader::open_metadata(&file, open).unwrap();
+    let base_meta = ParquetFile::open(&file, open).unwrap();
     let orig_pi = base_meta.page_index().unwrap().clone();
 
     // Corrupt OffsetIndex on column 1 (`b`): duplicate first_row_index = 0 (0-row continuation).
-    let base_offset = base_meta.parquet_metadata().row_groups()[0]
+    let base_offset = base_meta.footer().materialize().unwrap().row_groups()[0]
         .column(1)
         .data_page_offset();
     let l0 = PageLocation::new(base_offset, 16, 0);
@@ -1497,17 +1501,17 @@ fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
     .unwrap();
 
     for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
-        let got: Vec<RecordBatch> = ParquetScan::try_new(
-            meta.clone(),
-            ScanOptions::new()
-                .with_filter(filter.clone())
-                .with_fetch_policy(policy)
-                .with_batch_size(32),
-        )
-        .unwrap()
-        .into_reader(file.clone())
-        .collect::<Result<_>>()
-        .unwrap();
+        let got: Vec<RecordBatch> = meta
+            .scan(
+                ScanOptions::new()
+                    .with_filter(filter.clone())
+                    .with_fetch_policy(policy)
+                    .with_batch_size(32),
+            )
+            .unwrap()
+            .into_reader(file.clone())
+            .collect::<Result<_>>()
+            .unwrap();
         assert_batches_eq_exact(
             &got,
             &expected.batches,
@@ -1579,7 +1583,7 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
             .with_max_row_group_rows(Some(n));
         let clean = write_par1_rgs(std::slice::from_ref(&batch), props);
         let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-        let meta = ParquetReader::open_metadata(&clean, open).unwrap();
+        let meta = ParquetFile::open(&clean, open).unwrap();
         let index = meta.page_index().unwrap();
         let mut corrupt = clean.to_vec();
         let mut boundaries = Vec::new();
@@ -1603,14 +1607,12 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
             "fixture needs misaligned payload pages"
         );
         let corrupt = Bytes::from(corrupt);
-        let err = ParquetReader::from_metadata(
-            corrupt.clone(),
-            meta.clone(),
-            ScanOptions::new().with_verify_checksums(true),
-        )
-        .unwrap()
-        .collect::<Result<Vec<_>>>()
-        .unwrap_err();
+        let err = meta
+            .scan(ScanOptions::new().with_verify_checksums(true))
+            .unwrap()
+            .into_reader(corrupt.clone())
+            .collect::<Result<Vec<_>>>()
+            .unwrap_err();
         assert!(matches!(
             err.kind(),
             par1_arrow::reader::ParquetErrorKind::ChecksumMismatch { .. }
@@ -1637,11 +1639,10 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
                 .with_offset(1)
                 .with_limit(4)
         };
-        let payload = chunk_span(meta.parquet_metadata().row_groups()[0].column(3));
+        let payload = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(3));
         for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
             let src = RecordingSource::new(corrupt.clone(), IoHints::IN_MEMORY);
-            let mut reader =
-                ParquetReader::from_metadata(&src, meta.clone(), options(policy)).unwrap();
+            let mut reader = meta.scan(options(policy)).unwrap().into_reader(&src);
             let got = reader.by_ref().collect::<Result<Vec<_>>>().unwrap();
             assert_batches_eq_exact(&got, &expected.batches, &format!("{version:?} {policy:?}"));
             assert!(
@@ -1675,26 +1676,26 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
             // trusts a validated `OffsetIndex`; callers recover from a broken
             // index by opening with `PageIndexPolicy::Skip`.
             let skip_index = OpenOptions::new().with_page_index(PageIndexPolicy::Skip);
-            ParquetReader::open_metadata(&clean, skip_index).unwrap()
+            ParquetFile::open(&clean, skip_index).unwrap()
         };
-        let got = ParquetReader::from_metadata(
-            clean.clone(),
-            probe_meta,
-            ScanOptions::new()
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("k".into()),
-                    pred: Predicate::Eq(ScalarValue::Int32(actual_start as i32)),
-                    null_allowed: false,
-                })
-                .with_fetch_policy(FetchPolicy::RowGroup)
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_verify_checksums(true)
-                .with_batch_size(64)
-                .with_limit(1),
-        )
-        .unwrap()
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
+        let got = probe_meta
+            .scan(
+                ScanOptions::new()
+                    .with_filter(Filter::Pred {
+                        column: ColumnSelector::Name("k".into()),
+                        pred: Predicate::Eq(ScalarValue::Int32(actual_start as i32)),
+                        null_allowed: false,
+                    })
+                    .with_fetch_policy(FetchPolicy::RowGroup)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_verify_checksums(true)
+                    .with_batch_size(64)
+                    .with_limit(1),
+            )
+            .unwrap()
+            .into_reader(clean.clone())
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
         assert_batches_eq_exact(
             &got,
             &[batch.slice(actual_start as usize, 1)],
@@ -1714,14 +1715,12 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
                 inner: Arc::clone(index),
                 override_offset: HashMap::from([((0, 3), Arc::new(invalid))]),
             }));
-            let got = ParquetReader::from_metadata(
-                clean.clone(),
-                fallback,
-                options(FetchPolicy::RowGroup),
-            )
-            .unwrap()
-            .collect::<Result<Vec<_>>>()
-            .unwrap();
+            let got = fallback
+                .scan(options(FetchPolicy::RowGroup))
+                .unwrap()
+                .into_reader(clean.clone())
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
             assert_batches_eq_exact(&got, &expected.batches, "unusable List index falls back");
         }
     }
@@ -1767,7 +1766,7 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
         let file = write_par1_rgs(std::slice::from_ref(&batch), props);
 
         let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-        let meta = ParquetReader::open_metadata(&file, open).unwrap();
+        let meta = ParquetFile::open(&file, open).unwrap();
         let oi_items = meta.page_index().unwrap().offset_index(0, 1).unwrap();
         assert!(oi_items.page_locations().len() >= 4);
 
@@ -1792,17 +1791,17 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
         .unwrap();
 
         for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
-            let got: Vec<RecordBatch> = ParquetScan::try_new(
-                meta.clone(),
-                ScanOptions::new()
-                    .with_filter(filter.clone())
-                    .with_fetch_policy(policy)
-                    .with_batch_size(30),
-            )
-            .unwrap()
-            .into_reader(file.clone())
-            .collect::<Result<_>>()
-            .unwrap();
+            let got: Vec<RecordBatch> = meta
+                .scan(
+                    ScanOptions::new()
+                        .with_filter(filter.clone())
+                        .with_fetch_policy(policy)
+                        .with_batch_size(30),
+                )
+                .unwrap()
+                .into_reader(file.clone())
+                .collect::<Result<_>>()
+                .unwrap();
             assert_batches_eq_exact(
                 &got,
                 &expected.batches,
@@ -1812,16 +1811,16 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
 
         // Nested batch_bytes cap splits repeated List batches while preserving exact parity.
         let expected_full = evaluate_file(&file, &meta, &ReferenceQuery::default()).unwrap();
-        let got_nested_budget: Vec<RecordBatch> = ParquetScan::try_new(
-            meta.clone(),
-            ScanOptions::new()
-                .with_batch_size(8192)
-                .with_batch_bytes(512),
-        )
-        .unwrap()
-        .into_reader(file.clone())
-        .collect::<Result<_>>()
-        .unwrap();
+        let got_nested_budget: Vec<RecordBatch> = meta
+            .scan(
+                ScanOptions::new()
+                    .with_batch_size(8192)
+                    .with_batch_bytes(512),
+            )
+            .unwrap()
+            .into_reader(file.clone())
+            .collect::<Result<_>>()
+            .unwrap();
         assert_batches_eq_exact(
             &got_nested_budget,
             &expected_full.batches,
@@ -1844,7 +1843,7 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
         .with_max_row_group_rows(Some(n));
     let v1_file = write_par1_rgs(&[batch], props_uncomp);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let v1_meta = ParquetReader::open_metadata(&v1_file, open).unwrap();
+    let v1_meta = ParquetFile::open(&v1_file, open).unwrap();
     let orig_oi = v1_meta.page_index().unwrap().offset_index(0, 1).unwrap();
     assert!(orig_oi.page_locations().len() >= 2);
     let p1 = &orig_oi.page_locations()[1];
@@ -1894,20 +1893,20 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
     }));
 
     let target_row = p1.first_row_index() as i32;
-    let res: Result<Vec<RecordBatch>> = ParquetScan::try_new(
-        bad_meta,
-        ScanOptions::new()
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("k".into()),
-                pred: Predicate::Eq(ScalarValue::Int32(target_row)),
-                null_allowed: false,
-            })
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY),
-    )
-    .unwrap()
-    .into_reader(bad_file)
-    .collect();
+    let res: Result<Vec<RecordBatch>> = bad_meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("k".into()),
+                    pred: Predicate::Eq(ScalarValue::Int32(target_row)),
+                    null_allowed: false,
+                })
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY),
+        )
+        .unwrap()
+        .into_reader(bad_file)
+        .collect();
     assert!(
         res.is_err(),
         "jumping into a page with rep[0] != 0 must fail"
@@ -1977,24 +1976,26 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
     bloom_only.bloom_filters = true;
 
     for (label, file) in [("1-RTT", file_1rtt), ("2-RTT", file_2rtt)] {
-        let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        let rg0_data_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(0));
-        let rg1_data_span = chunk_span(meta.parquet_metadata().row_groups()[1].column(0));
+        let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+        let rg0_data_span =
+            chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(0));
+        let rg1_data_span =
+            chunk_span(meta.footer().materialize().unwrap().row_groups()[1].column(0));
         let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
 
         // A) Missing value prunes BOTH RGs with SkipReason::BloomPruned & 0 data chunk I/O.
         source.clear();
-        let mut dec_miss = ParquetScan::try_new(
-            meta.clone(),
-            ScanOptions::new()
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("id".into()),
-                    pred: Predicate::Eq(ScalarValue::Int64(500)),
-                    null_allowed: false,
-                })
-                .with_pruning(bloom_only),
-        )
-        .unwrap();
+        let mut dec_miss = meta
+            .scan(
+                ScanOptions::new()
+                    .with_filter(Filter::Pred {
+                        column: ColumnSelector::Name("id".into()),
+                        pred: Predicate::Eq(ScalarValue::Int64(500)),
+                        null_allowed: false,
+                    })
+                    .with_pruning(bloom_only),
+            )
+            .unwrap();
         let (got_miss, skips_miss) = drive_batches(&mut dec_miss, &source);
         assert!(got_miss.is_empty(), "{label}");
         assert_eq!(
@@ -2025,13 +2026,13 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
         )
         .unwrap();
         source.clear();
-        let mut dec_zero = ParquetScan::try_new(
-            meta.clone(),
-            ScanOptions::new()
-                .with_filter(f_zero)
-                .with_pruning(bloom_only),
-        )
-        .unwrap();
+        let mut dec_zero = meta
+            .scan(
+                ScanOptions::new()
+                    .with_filter(f_zero)
+                    .with_pruning(bloom_only),
+            )
+            .unwrap();
         let (got_zero, skips_zero) = drive_batches(&mut dec_zero, &source);
         assert_batches_eq_exact(&got_zero, &expected_zero.batches, &format!("{label} +0.0"));
         assert_eq!(skips_zero, vec![(1, SkipReason::BloomPruned)], "{label}");
@@ -2053,13 +2054,13 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
         )
         .unwrap();
         source.clear();
-        let mut dec_in = ParquetScan::try_new(
-            meta.clone(),
-            ScanOptions::new()
-                .with_filter(f_in)
-                .with_pruning(bloom_only),
-        )
-        .unwrap();
+        let mut dec_in = meta
+            .scan(
+                ScanOptions::new()
+                    .with_filter(f_in)
+                    .with_pruning(bloom_only),
+            )
+            .unwrap();
         let (got_in, skips_in) = drive_batches(&mut dec_in, &source);
         assert_batches_eq_exact(&got_in, &expected_in.batches, &format!("{label} IN"));
         assert_eq!(skips_in, vec![(1, SkipReason::BloomPruned)], "{label}");
@@ -2079,13 +2080,13 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
             },
         )
         .unwrap();
-        let mut dec_plain = ParquetScan::try_new(
-            meta,
-            ScanOptions::new()
-                .with_filter(f_plain)
-                .with_pruning(bloom_only),
-        )
-        .unwrap();
+        let mut dec_plain = meta
+            .scan(
+                ScanOptions::new()
+                    .with_filter(f_plain)
+                    .with_pruning(bloom_only),
+            )
+            .unwrap();
         let (got_plain, skips_plain) = drive_batches(&mut dec_plain, &source);
         assert_batches_eq_exact(
             &got_plain,
@@ -2123,21 +2124,21 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
         .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(&[make_rg(0), make_rg(1000)], props);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let meta = ParquetReader::open_metadata(&file, open).unwrap();
+    let meta = ParquetFile::open(&file, open).unwrap();
 
     // DynamicFilter tightening mid-RG (None -> k < 10) under FilterFirst.
     let dyn_filter = DynamicSwitch::new(None);
-    let mut dec_dyn = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_filter(Filter::Dynamic {
-                column: ColumnSelector::Name("k".into()),
-                source: Arc::clone(&dyn_filter) as Arc<dyn DynamicFilter>,
-            })
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_batch_size(50),
-    )
-    .unwrap();
+    let mut dec_dyn = meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(Filter::Dynamic {
+                    column: ColumnSelector::Name("k".into()),
+                    source: Arc::clone(&dyn_filter) as Arc<dyn DynamicFilter>,
+                })
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_batch_size(50),
+        )
+        .unwrap();
     let mut dyn_rows = 0usize;
     let mut dyn_skips = Vec::new();
     let mut tightened = false;
@@ -2188,15 +2189,15 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     )
     .unwrap();
     let src_none = RecordingSource::new(file.clone(), IoHints::LOCAL);
-    let mut dec_none = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_projection(Projection::None)
-            .with_filter(filter_range)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_batch_size(40),
-    )
-    .unwrap();
+    let mut dec_none = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::None)
+                .with_filter(filter_range)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_batch_size(40),
+        )
+        .unwrap();
     let (got_none, _) = drive_batches(&mut dec_none, &src_none);
     assert_batches_eq_exact(
         &got_none,
@@ -2210,7 +2211,7 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     );
     assert_eq!(
         src_none.bytes_overlapping(chunk_span(
-            meta.parquet_metadata().row_groups()[0].column(1)
+            meta.footer().materialize().unwrap().row_groups()[0].column(1)
         )),
         0
     );
@@ -2218,37 +2219,37 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     // D) FetchPolicy::Adaptive: IN_MEMORY uses 1-RTT RowGroup (reads payload),
     //    whereas REMOTE with small coalesce_gap and <= 25% filter share uses
     //    FilterFirst (0 payload bytes read on 0-survivor RG!).
-    let payload_rg0 = chunk_span(meta.parquet_metadata().row_groups()[0].column(1));
+    let payload_rg0 = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(1));
     let zero_filter = Filter::Pred {
         column: ColumnSelector::Name("k".into()),
         pred: Predicate::Eq(ScalarValue::Int32(-1)),
         null_allowed: false,
     };
     let src_mem = RecordingSource::new(file.clone(), IoHints::IN_MEMORY);
-    let mut dec_mem = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_filter(zero_filter.clone())
-            .with_fetch_policy(FetchPolicy::Adaptive)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_io_hints(IoHints::IN_MEMORY),
-    )
-    .unwrap();
+    let mut dec_mem = meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(zero_filter.clone())
+                .with_fetch_policy(FetchPolicy::Adaptive)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_io_hints(IoHints::IN_MEMORY),
+        )
+        .unwrap();
     let (b_mem, _) = drive_batches(&mut dec_mem, &src_mem);
     assert!(b_mem.is_empty());
     assert!(src_mem.bytes_overlapping(payload_rg0.clone()) > 0);
 
     let remote_hints = IoHints::REMOTE.with_coalesce_gap(1024);
     let src_remote = RecordingSource::new(file.clone(), remote_hints);
-    let mut dec_remote = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_filter(zero_filter)
-            .with_fetch_policy(FetchPolicy::Adaptive)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_io_hints(remote_hints),
-    )
-    .unwrap();
+    let mut dec_remote = meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(zero_filter)
+                .with_fetch_policy(FetchPolicy::Adaptive)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_io_hints(remote_hints),
+        )
+        .unwrap();
     let (b_remote, _) = drive_batches(&mut dec_remote, &src_remote);
     assert!(b_remote.is_empty());
     assert_eq!(
@@ -2259,17 +2260,17 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
 
     // E) batch_bytes and window_bytes budgets cut batches smaller while preserving exact parity.
     let expected_all = evaluate_file(&file, &meta, &ReferenceQuery::default()).unwrap();
-    let got_budgeted: Vec<RecordBatch> = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_batch_size(8192)
-            .with_batch_bytes(2 * 1024)
-            .with_window_bytes(2 * 1024),
-    )
-    .unwrap()
-    .into_reader(file.clone())
-    .collect::<Result<_>>()
-    .unwrap();
+    let got_budgeted: Vec<RecordBatch> = meta
+        .scan(
+            ScanOptions::new()
+                .with_batch_size(8192)
+                .with_batch_bytes(2 * 1024)
+                .with_window_bytes(2 * 1024),
+        )
+        .unwrap()
+        .into_reader(file.clone())
+        .collect::<Result<_>>()
+        .unwrap();
     assert_batches_eq_exact(&got_budgeted, &expected_all.batches, "batch_bytes budget");
     assert!(
         got_budgeted.len() > 2,
@@ -2282,23 +2283,23 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     );
 
     // F) FilterFirst recovers without error when every IoIntent::Prefetch request is declined.
-    let mut dec_decline = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("k".into()),
-                pred: Predicate::Range {
-                    lower: Some((ScalarValue::Int32(25), true)),
-                    upper: Some((ScalarValue::Int32(1025), false)),
-                },
-                null_allowed: false,
-            })
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(40)
-            .with_prefetch_bytes(64 * 1024),
-    )
-    .unwrap();
+    let mut dec_decline = meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("k".into()),
+                    pred: Predicate::Range {
+                        lower: Some((ScalarValue::Int32(25), true)),
+                        upper: Some((ScalarValue::Int32(1025), false)),
+                    },
+                    null_allowed: false,
+                })
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(40)
+                .with_prefetch_bytes(64 * 1024),
+        )
+        .unwrap();
     let expected_decline = evaluate_file(
         &file,
         &meta,
@@ -2370,22 +2371,20 @@ fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
     let file = write_par1_rgs(&[batch], props);
 
     // Default OpenOptions has PageIndexPolicy::Skip -> ParquetScan lazily loads PageIndex!
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     assert!(meta.page_index().is_none());
 
-    let k_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(0));
-    let v_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(1));
+    let k_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(0));
+    let v_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(1));
     let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
 
-    let mut dec = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new().with_filter(Filter::Pred {
+    let mut dec = meta
+        .scan(ScanOptions::new().with_filter(Filter::Pred {
             column: ColumnSelector::Name("k".into()),
             pred: Predicate::Eq(ScalarValue::Int32(75)),
             null_allowed: false,
-        }),
-    )
-    .unwrap();
+        }))
+        .unwrap();
     let (got, skips) = drive_batches(&mut dec, &source);
     assert!(got.is_empty());
     assert_eq!(skips, vec![(0, SkipReason::PageIndexPruned)]);
@@ -2408,7 +2407,7 @@ fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
     )
     .unwrap();
     source.clear();
-    let mut dec2 = ParquetScan::try_new(meta, ScanOptions::new().with_filter(f_page2)).unwrap();
+    let mut dec2 = meta.scan(ScanOptions::new().with_filter(f_page2)).unwrap();
     let (got2, skips2) = drive_batches(&mut dec2, &source);
     assert!(skips2.is_empty());
     assert_batches_eq_exact(&got2, &expected.batches, "lazy PageIndex single page");
@@ -2434,7 +2433,7 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
         .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(&[make_rg(0), make_rg(1000)], props);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let meta = ParquetReader::open_metadata(&file, open.clone()).unwrap();
+    let meta = ParquetFile::open(&file, open.clone()).unwrap();
 
     // Helper: drive `dec` through `poll_batch()` until at least `need_io_steps`
     // rounds of filter I/O have been answered and the decoder pauses at NeedIo
@@ -2469,17 +2468,17 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
     for (tighten_to, expected_rows, expect_limit_skip) in
         [(10, 10, false), (65, 65, false), (0, 0, true)]
     {
-        let mut dec = ParquetScan::try_new(
-            meta.clone(),
-            ScanOptions::new()
-                .with_projection(Projection::None)
-                .with_filter(filter_all_rg0.clone())
-                .with_fetch_policy(FetchPolicy::FilterFirst)
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_window_bytes(64)
-                .with_prefetch_bytes(0),
-        )
-        .unwrap();
+        let mut dec = meta
+            .scan(
+                ScanOptions::new()
+                    .with_projection(Projection::None)
+                    .with_filter(filter_all_rg0.clone())
+                    .with_fetch_policy(FetchPolicy::FilterFirst)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_window_bytes(64)
+                    .with_prefetch_bytes(0),
+            )
+            .unwrap();
         step_until_mid_rg(&mut dec, 1);
         dec.tighten_limit(tighten_to);
         let (batches, skips) = drive_batches(&mut dec, &file);
@@ -2506,18 +2505,18 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
         },
         null_allowed: false,
     };
-    let mut dec_skip = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_filter(filter_all.clone())
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_window_bytes(64)
-            .with_prefetch_bytes(0)
-            .with_offset(80)
-            .with_limit(20),
-    )
-    .unwrap();
+    let mut dec_skip = meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(filter_all.clone())
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_window_bytes(64)
+                .with_prefetch_bytes(0)
+                .with_offset(80)
+                .with_limit(20),
+        )
+        .unwrap();
     step_until_mid_rg(&mut dec_skip, 1);
     assert!(dec_skip.skip_row_group(0));
     let (got_skip, skips_skip) = drive_batches(&mut dec_skip, &file);
@@ -2542,19 +2541,19 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
 
     // C2) Mid-RG set_row_group_filter_enabled(0, false) on Projection::None + FilterFirst
     //     after window 0 deducted both offset_left and limit_left: both must be restored!
-    let mut dec_toggle = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_projection(Projection::None)
-            .with_filter(filter_all)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_window_bytes(64)
-            .with_prefetch_bytes(0)
-            .with_offset(10)
-            .with_limit(50),
-    )
-    .unwrap();
+    let mut dec_toggle = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::None)
+                .with_filter(filter_all)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_window_bytes(64)
+                .with_prefetch_bytes(0)
+                .with_offset(10)
+                .with_limit(50),
+        )
+        .unwrap();
     step_until_mid_rg(&mut dec_toggle, 1);
     assert!(dec_toggle.set_row_group_filter_enabled(0, false));
     let (got_toggle, _) = drive_batches(&mut dec_toggle, &file);
@@ -2577,7 +2576,7 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
         .with_data_page_rows(50)
         .with_max_row_group_rows(Some(n5));
     let file5 = write_par1_rgs(&[b5], props5);
-    let meta5 = ParquetReader::open_metadata(&file5, open).unwrap();
+    let meta5 = ParquetFile::open(&file5, open).unwrap();
     let oi_k5 = meta5.page_index().unwrap().offset_index(0, 0).unwrap();
     assert_eq!(oi_k5.page_locations().len(), 5);
 
@@ -2596,15 +2595,15 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
     )
     .unwrap();
     let src5 = RecordingSource::new(file5.clone(), IoHints::LOCAL);
-    let mut dec5 = ParquetScan::try_new(
-        meta5,
-        ScanOptions::new()
-            .with_filter(filter_p0_p4)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_window_bytes(64)
-            .with_prefetch_bytes(256 * 1024),
-    )
-    .unwrap();
+    let mut dec5 = meta5
+        .scan(
+            ScanOptions::new()
+                .with_filter(filter_p0_p4)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_window_bytes(64)
+                .with_prefetch_bytes(256 * 1024),
+        )
+        .unwrap();
     let (got5, skips5) = drive_batches(&mut dec5, &src5);
     assert!(skips5.is_empty());
     assert_batches_eq_exact(
@@ -2707,7 +2706,7 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
         .with_max_row_group_rows(Some(total_rows));
     let file = write_par1_rgs(&[batch], props);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let meta = ParquetReader::open_metadata(&file, open).unwrap();
+    let meta = ParquetFile::open(&file, open).unwrap();
     let pi = meta.page_index().expect("page index present");
 
     assert_eq!(
@@ -2819,7 +2818,7 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
             for f in filters {
                 opts = opts.with_filter(f.clone());
             }
-            let mut dec = ParquetScan::try_new(meta.clone(), opts).unwrap();
+            let mut dec = meta.scan(opts).unwrap();
             let (got, _) = drive_batches(&mut dec, &src);
             assert_batches_eq_exact(&got, &expected.batches, &format!("{label} ({policy:?})"));
         }
@@ -2829,18 +2828,21 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
     let oi_asc = pi.offset_index(0, 0).unwrap();
     assert_eq!(oi_asc.page_locations().len(), num_pages);
     let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
-    let mut dec = ParquetScan::try_new(
-        meta,
-        ScanOptions::new()
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("asc_i".into()),
-                pred: Predicate::In(Arc::from([ScalarValue::Int32(50), ScalarValue::Int32(815)])),
-                null_allowed: false,
-            })
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_prefetch_bytes(0),
-    )
-    .unwrap();
+    let mut dec = meta
+        .scan(
+            ScanOptions::new()
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("asc_i".into()),
+                    pred: Predicate::In(Arc::from([
+                        ScalarValue::Int32(50),
+                        ScalarValue::Int32(815),
+                    ])),
+                    null_allowed: false,
+                })
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_prefetch_bytes(0),
+        )
+        .unwrap();
     let _ = drive_batches(&mut dec, &src);
     // Pages 2..=6 cannot contain 50 (<= 130) or 815 (>= 700), and page 4 is all-null.
     for (offset_idx, loc) in oi_asc.page_locations()[2..=6].iter().enumerate() {
@@ -2941,7 +2943,7 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
         .with_statistics(StatisticsLevel::Chunk);
     let file = write_par1_rgs(&batches, props);
     let open = OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
-    let meta = ParquetReader::open_metadata(&file, open).unwrap();
+    let meta = ParquetFile::open(&file, open).unwrap();
 
     // Leaf indices: 0=id, 1=bbox.xmin, 2=bbox.ymin, 3=names.primary, 4=names.extra
     let queries: Vec<(&str, Projection, Vec<Filter>)> = vec![
@@ -3034,7 +3036,7 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
             for f in filters {
                 opts = opts.with_filter(f.clone());
             }
-            let mut dec = ParquetScan::try_new(meta.clone(), opts).unwrap();
+            let mut dec = meta.scan(opts).unwrap();
             let (got, _) = drive_batches(&mut dec, &src);
             assert_batches_eq_exact(&got, &expected.batches, &format!("{label} ({policy:?})"));
         }
@@ -3042,23 +3044,24 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
 
     // Verify zero-match RG 1 fetches only filter leaf `names.primary` (leaf 3)
     // and skips sibling leaf `names.extra` (leaf 4) completely under FilterFirst.
-    let rg1_primary_span = chunk_span(meta.parquet_metadata().row_groups()[1].column(3));
-    let rg1_extra_span = chunk_span(meta.parquet_metadata().row_groups()[1].column(4));
+    let rg1_primary_span =
+        chunk_span(meta.footer().materialize().unwrap().row_groups()[1].column(3));
+    let rg1_extra_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[1].column(4));
     let src = RecordingSource::new(file.clone(), IoHints::REMOTE);
-    let mut dec = ParquetScan::try_new(
-        meta,
-        ScanOptions::new()
-            .with_projection(Projection::names(["id", "names"]))
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Path(vec!["names".into(), "primary".into()]),
-                pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
-                null_allowed: false,
-            })
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_fetch_policy(FetchPolicy::FilterFirst)
-            .with_prefetch_bytes(0),
-    )
-    .unwrap();
+    let mut dec = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["id", "names"]))
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Path(vec!["names".into(), "primary".into()]),
+                    pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
+                    null_allowed: false,
+                })
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_prefetch_bytes(0),
+        )
+        .unwrap();
     let (got, skipped) = drive_batches(&mut dec, &src);
     assert_eq!(
         skipped,
@@ -3129,7 +3132,7 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
         .with_data_page_rows(128);
     let file = write_par1_rgs(&[batch], props);
     let open = OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
-    let meta = ParquetReader::open_metadata(&file, open).unwrap();
+    let meta = ParquetFile::open(&file, open).unwrap();
 
     let pred = Filter::Pred {
         column: ColumnSelector::Name("k".into()),
@@ -3157,16 +3160,16 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
         )
         .unwrap();
         let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
-        let mut dec = ParquetScan::try_new(
-            meta.clone(),
-            ScanOptions::new()
-                .with_projection(proj)
-                .with_filter(pred.clone())
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_batch_size(256)
-                .with_fetch_policy(FetchPolicy::RowGroup),
-        )
-        .unwrap();
+        let mut dec = meta
+            .scan(
+                ScanOptions::new()
+                    .with_projection(proj)
+                    .with_filter(pred.clone())
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_batch_size(256)
+                    .with_fetch_policy(FetchPolicy::RowGroup),
+            )
+            .unwrap();
         let (got, _) = drive_batches(&mut dec, &src);
         assert_batches_eq_exact(&got, &expected.batches, label);
         assert_eq!(
@@ -3189,16 +3192,16 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
     )
     .unwrap();
     let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
-    let mut dec = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_projection(Projection::names(["s", "l"]))
-            .with_filter(pred.clone())
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(4)
-            .with_fetch_policy(FetchPolicy::RowGroup),
-    )
-    .unwrap();
+    let mut dec = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["s", "l"]))
+                .with_filter(pred.clone())
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(4)
+                .with_fetch_policy(FetchPolicy::RowGroup),
+        )
+        .unwrap();
     let (got, _) = drive_batches(&mut dec, &src);
     assert_batches_eq_exact(&got, &expected_all.batches, "capped batch_size=4");
     assert!(got.iter().all(|b| b.num_rows() <= 4));
@@ -3217,18 +3220,18 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
     )
     .unwrap();
     let src = RecordingSource::new(file, IoHints::LOCAL);
-    let mut dec = ParquetScan::try_new(
-        meta,
-        ScanOptions::new()
-            .with_projection(Projection::names(["s", "l"]))
-            .with_filter(pred)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(256)
-            .with_offset(2)
-            .with_limit(5)
-            .with_fetch_policy(FetchPolicy::RowGroup),
-    )
-    .unwrap();
+    let mut dec = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["s", "l"]))
+                .with_filter(pred)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(256)
+                .with_offset(2)
+                .with_limit(5)
+                .with_fetch_policy(FetchPolicy::RowGroup),
+        )
+        .unwrap();
     let (got_slice, _) = drive_batches(&mut dec, &src);
     assert_batches_eq_exact(&got_slice, &expected_slice.batches, "offset+limit nested");
 }
@@ -3283,7 +3286,7 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
         )
         .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(std::slice::from_ref(&batch), props);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
     // 1. Decoupled dictionary-encoded `names.primary` LIKE filter + projected
     //    `names` struct: shared `primary` dict+data pages must decompress once.
@@ -3308,16 +3311,16 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
     .unwrap();
     for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
         let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
-        let mut dec = ParquetScan::try_new(
-            meta.clone(),
-            ScanOptions::new()
-                .with_projection(Projection::names(["names"]))
-                .with_filter(like_filter.clone())
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_verify_checksums(true)
-                .with_fetch_policy(policy),
-        )
-        .unwrap();
+        let mut dec = meta
+            .scan(
+                ScanOptions::new()
+                    .with_projection(Projection::names(["names"]))
+                    .with_filter(like_filter.clone())
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_verify_checksums(true)
+                    .with_fetch_policy(policy),
+            )
+            .unwrap();
         let (got, _) = drive_batches(&mut dec, &src);
         assert_batches_eq_exact(&got, &expected_names.batches, "shared dict struct filter");
         let metrics = dec.metrics();
@@ -3354,16 +3357,16 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
     .unwrap();
     for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
         let src = RecordingSource::new(file.clone(), IoHints::LOCAL);
-        let mut dec = ParquetScan::try_new(
-            meta.clone(),
-            ScanOptions::new()
-                .with_projection(Projection::names(["bbox"]))
-                .with_filter(range_filter.clone())
-                .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_verify_checksums(true)
-                .with_fetch_policy(policy),
-        )
-        .unwrap();
+        let mut dec = meta
+            .scan(
+                ScanOptions::new()
+                    .with_projection(Projection::names(["bbox"]))
+                    .with_filter(range_filter.clone())
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_verify_checksums(true)
+                    .with_fetch_policy(policy),
+            )
+            .unwrap();
         let (got, _) = drive_batches(&mut dec, &src);
         assert_batches_eq_exact(&got, &expected_bbox.batches, "shared plain struct filter");
         let metrics = dec.metrics();
@@ -3408,7 +3411,7 @@ fn filter_first_sparse_repeated_batched_mask_survives_multiple_windows() {
         .with_data_page_rows(24)
         .with_max_row_group_rows(Some(n));
     let file = write_par1_rgs(std::slice::from_ref(&batch), props);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
     let pred = Filter::Pred {
         column: ColumnSelector::Name("k".into()),
@@ -3427,16 +3430,16 @@ fn filter_first_sparse_repeated_batched_mask_survives_multiple_windows() {
     .unwrap();
 
     let src = RecordingSource::new(file.clone(), IoHints::REMOTE);
-    let mut dec = ParquetScan::try_new(
-        meta,
-        ScanOptions::new()
-            .with_projection(Projection::names(["l"]))
-            .with_filter(pred)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(64)
-            .with_fetch_policy(FetchPolicy::FilterFirst),
-    )
-    .unwrap();
+    let mut dec = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["l"]))
+                .with_filter(pred)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(64)
+                .with_fetch_policy(FetchPolicy::FilterFirst),
+        )
+        .unwrap();
     let (got, _) = drive_batches(&mut dec, &src);
     assert_batches_eq_exact(&got, &expected.batches, "filter_first sparse multi-window");
     let total_rows: usize = got.iter().map(RecordBatch::num_rows).sum();

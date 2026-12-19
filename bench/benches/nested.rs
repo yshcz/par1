@@ -1,5 +1,5 @@
 //! Synthetic nested-schema reader benchmark comparing `parquet`'s
-//! `ParquetRecordBatchReader` (`old`) and `par1_arrow::reader::ParquetScan`
+//! `ParquetRecordBatchReader` (`old`) and `par1_arrow::reader::ParquetReader`
 //! (`new`) across selectivity, clustering, intra-page heterogeneity, nesting
 //! fanout, and Parquet encodings (`PLAIN`, `RLE_DICTIONARY`, `DELTA_BYTE_ARRAY`,
 //! `BYTE_STREAM_SPLIT`, Data Page v2).
@@ -32,8 +32,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetReader, Predicate,
-    PreparedMetadata, Projection, ScalarValue, ScanOptions,
+    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate, Projection,
+    ScalarValue, ScanOptions,
 };
 use par1_arrow::writer::{
     ColumnOptions, ColumnPath, Compression, DataPageVersion, Encoding, ParquetWriter,
@@ -139,7 +139,7 @@ fn rand_utf8(rng: &mut StdRng, min_len: usize, max_len: usize) -> String {
 
 struct BuiltFixture {
     bytes: Bytes,
-    par1_meta: PreparedMetadata,
+    par1_meta: ParquetFile,
     pq_meta: ArrowReaderMetadata,
 }
 
@@ -151,7 +151,7 @@ fn write_fixture(batch: &RecordBatch, props: WriteOptions) -> BuiltFixture {
 
     let bytes = Bytes::from(buf);
     let options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
-    let par1_meta = ParquetReader::open_metadata(&bytes, options).unwrap();
+    let par1_meta = ParquetFile::open(&bytes, options).unwrap();
     let pq_meta = ArrowReaderMetadata::load(
         &bytes,
         ArrowReaderOptions::new().with_page_index_policy(ParquetPageIndexPolicy::Optional),
@@ -1003,8 +1003,11 @@ fn run_new(case: &Case, fix: &BuiltFixture, mut on_batch: impl FnMut(&RecordBatc
         .with_projection(Projection::names([col_name]))
         .with_filter(case.pred.to_par1(case.filter_col))
         .with_batch_size(BATCH_SIZE);
-    let reader =
-        ParquetReader::from_metadata(fix.bytes.clone(), fix.par1_meta.clone(), options).unwrap();
+    let reader = fix
+        .par1_meta
+        .scan(options)
+        .unwrap()
+        .into_reader(fix.bytes.clone());
 
     let mut rows = 0usize;
     for batch in reader {

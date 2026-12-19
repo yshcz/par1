@@ -1,43 +1,35 @@
 //! File byte ranges of column chunks and data pages for a row group's
 //! fetch plan. The chunk range itself ([`chunk_range`], [`pad_range`]) is
-//! computed in [`crate::metadata::validate`], which page-index pruning
-//! shares.
+//! computed in [`crate::file::validate`], which page-index pruning shares.
 
 use std::ops::Range;
 
-use crate::metadata::validate::{ValidatedOffsetIndex, ValidatedPage};
-pub(crate) use crate::metadata::validate::{chunk_range, pad_range};
+use crate::file::validate::{ValidatedOffsetIndex, ValidatedPage};
+pub(crate) use crate::file::validate::{chunk_range, pad_range};
 use crate::selection::{RowSelection, SelectionRepr};
 
 /// Optional byte range `[chunk_start, loc[0].offset)` holding any dictionary
 /// page (and skipped index/unknown pages) preceding data page 0.
-pub(crate) fn dict_prefix_range(chunk_start: u64, oi: &ValidatedOffsetIndex) -> Option<Range<u64>> {
+pub(super) fn dict_prefix_range(chunk_start: u64, oi: &ValidatedOffsetIndex) -> Option<Range<u64>> {
     let first = oi.pages.first()?;
     (first.offset > chunk_start).then_some(chunk_start..first.offset)
 }
 
 /// Exact file byte range of one validated data page (header + compressed body).
 #[inline]
-pub(crate) fn page_byte_range(page: &ValidatedPage) -> Range<u64> {
+pub(super) fn page_byte_range(page: &ValidatedPage) -> Range<u64> {
     page.offset..page.offset.saturating_add(page.compressed_page_size)
 }
 
 /// Returns ascending page ordinals in `oi` whose row span overlaps `rows`.
-pub(crate) fn pages_for_row_range(oi: &ValidatedOffsetIndex, rows: Range<usize>) -> Range<usize> {
-    if rows.start >= rows.end || oi.pages.is_empty() {
-        return 0..0;
-    }
-    // First page whose end (`first_row_index + row_count`) > `rows.start`.
-    let first = oi
-        .pages
-        .partition_point(|p| p.first_row_index.saturating_add(p.row_count) <= rows.start);
-    let end = first + oi.pages[first..].partition_point(|p| p.first_row_index < rows.end);
-    if first < end { first..end } else { 0..0 }
+#[inline]
+pub(super) fn pages_for_row_range(oi: &ValidatedOffsetIndex, rows: Range<usize>) -> Range<usize> {
+    oi.pages_for_row_range(rows)
 }
 
 /// Returns sorted, deduplicated page ordinals in `oi` overlapping any range in
 /// `ranges` (expected sorted and non-overlapping, e.g. from `WindowSelection`).
-pub(crate) fn pages_for_row_ranges(
+pub(super) fn pages_for_row_ranges(
     oi: &ValidatedOffsetIndex,
     ranges: &[Range<usize>],
 ) -> Vec<usize> {
@@ -123,7 +115,7 @@ pub(super) fn pages_for_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata::validate::ValidatedPage;
+    use crate::file::validate::ValidatedPage;
 
     fn sample_oi(boundaries: &[(u64, u64, usize, usize)], rg_rows: usize) -> ValidatedOffsetIndex {
         ValidatedOffsetIndex {

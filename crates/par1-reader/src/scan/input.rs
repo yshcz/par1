@@ -15,8 +15,8 @@ use crate::decode::{
     ChunkBytes, ChunkInput, ColumnUsage, DecodeState, DecodeStep, LeafDemand, ResidencySource,
     Resident, RowBudget, RowGroupDecoder,
 };
+use crate::file::validate::ValidatedOffsetIndex;
 use crate::io::{IoIntent, RequestId};
-use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::page::SparsePage;
 use crate::selection::RowSelection;
 
@@ -690,7 +690,7 @@ mod tests {
     use par1_format::types::CompressionCodec;
 
     use super::*;
-    use crate::metadata::validate::ValidatedPage;
+    use crate::file::validate::ValidatedPage;
     use crate::value::ChunkDecodeInfo;
 
     #[test]

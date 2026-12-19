@@ -8,9 +8,9 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 
 use super::*;
-use crate::driver::ParquetReader;
+use crate::file::ParquetFile;
 use crate::filter::{ColumnSelector, col};
-use crate::metadata::OpenOptions;
+use crate::settings::OpenOptions;
 
 /// A nested schema: the leaves are `a`, `s.x`, `s.y.z`,
 /// `s.y.w.list.item`, `l.list.item.p`, `l.list.item.q`,
@@ -77,7 +77,7 @@ fn nested_file() -> Bytes {
 fn projected_schemas_match_arrow_rs() {
     let file = nested_file();
     for embedded in [true, false] {
-        let mut meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+        let mut meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         if embedded {
             let hint = schema_from_arrow(nested_schema().as_ref()).unwrap();
             meta = meta.with_schema_hint(&hint).unwrap();
@@ -155,7 +155,7 @@ fn projected_schemas_match_arrow_rs() {
 #[test]
 fn projections_of_a_requested_schema() {
     let file = nested_file();
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let requested = Arc::new(Schema::new(vec![
         Field::new("b", DataType::Utf8View, true),
         par1_arrow::convert::field_to_arrow(&meta.schema().fields()[1])
@@ -206,7 +206,7 @@ fn projections_of_a_requested_schema() {
 #[test]
 fn mixed_selectors_dedup_map_keys_empty_and_errors() {
     let file = nested_file();
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let mapping = meta.leaf_mapping().mapping();
 
     // Mixed name, path, field_id, and leaf resolve in schema order.

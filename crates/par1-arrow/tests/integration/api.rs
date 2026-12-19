@@ -23,15 +23,15 @@ fn read_all(path: &Path) -> Result<usize> {
 /// Two columns, from row 1 on, at most 1000 rows.
 fn read_some(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default())?; // reads the footer; cacheable
-    let reader = ParquetReader::from_metadata(
-        file,
-        meta,
-        ScanOptions::new()
-            .with_projection(Projection::names(["id", "name"]))
-            .with_offset(1)
-            .with_limit(1000),
-    )?;
+    let meta = ParquetFile::open(&file, OpenOptions::default())?; // reads the footer; cacheable
+    let reader = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["id", "name"]))
+                .with_offset(1)
+                .with_limit(1000),
+        )?
+        .into_reader(file);
     let mut rows = 0;
     for batch in reader {
         rows += batch?.num_rows();
@@ -42,12 +42,10 @@ fn read_some(path: &Path) -> Result<usize> {
 /// The rows with `id > 100`.
 fn read_filtered(path: &Path) -> Result<usize> {
     let file = std::fs::File::open(path)?;
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default())?;
-    let reader = ParquetReader::from_metadata(
-        file,
-        meta,
-        ScanOptions::new().with_filter(col("id").gt(100i64)),
-    )?;
+    let meta = ParquetFile::open(&file, OpenOptions::default())?;
+    let reader = meta
+        .scan(ScanOptions::new().with_filter(col("id").gt(100i64)))?
+        .into_reader(file);
     let mut rows = 0;
     for batch in reader {
         rows += batch?.num_rows();
@@ -107,10 +105,10 @@ fn metadata_opens_through_any_source() {
     let bytes = Bytes::from(small_file());
     let shared: Arc<dyn ReadAt> = Arc::new(bytes.clone());
     for source in [&bytes as &dyn ReadAt, &shared] {
-        let meta = ParquetReader::open_metadata(source, OpenOptions::default()).unwrap();
+        let meta = ParquetFile::open(source, OpenOptions::default()).unwrap();
         assert_eq!(meta.arrow_schema().fields().len(), 2);
     }
-    let e = MetadataDecoder::from_suffix(3, bytes.slice(..4), OpenOptions::default()).unwrap_err();
+    let e = MetadataLoader::from_suffix(3, bytes.slice(..4), OpenOptions::default()).unwrap_err();
     assert!(
         matches!(
             e.kind(),
@@ -213,7 +211,7 @@ fn settings_values() {
         StatisticsTrustPolicy::default(),
         StatisticsTrustPolicy::SpecCompliant
     );
-    let page_index = ParquetPageIndex::default();
+    let page_index = SparsePageIndex::default();
     assert!(!page_index.has_column_indexes() && page_index.offset_index(0, 0).is_none());
 }
 
@@ -225,7 +223,7 @@ fn reader_module_paths_and_signatures() {
     use arrow_buffer::BooleanBuffer;
     use arrow_schema::{FieldRef, SchemaRef};
     use par1_arrow::reader::{
-        self, driver, filter, io, metadata, pruning, scan, selection, settings,
+        self, driver, file, filter, io, metadata, pruning, scan, selection, settings,
     };
 
     macro_rules! same_types {
@@ -250,6 +248,9 @@ fn reader_module_paths_and_signatures() {
         MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, SkipReason,
     );
     let _: Option<reader::ScanPoll<()>> = None::<scan::ScanPoll<()>>;
+    same_types!(reader, metadata;
+        BloomFilterLoader, MetadataLoader, PageIndexLoader,
+    );
     same_types!(reader, filter;
         ColumnCondition, ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue,
     );
@@ -262,12 +263,12 @@ fn reader_module_paths_and_signatures() {
     );
     same_traits!(reader, io; AsyncReadAt, ReadAt);
     let _: Option<reader::IoFuture<u64>> = None::<io::IoFuture<u64>>;
-    same_types!(reader, metadata;
-        BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenOptions,
-        PageIndexLoader, PageIndexPolicy, ParquetPageIndex, PreparedMetadata, SchemaOptions,
-        Utf8Mode,
+    same_types!(reader, file;
+        LeafMapping, PageIndexKind, ParquetFile, ParquetFooter, SparsePageIndex,
     );
-    same_traits!(reader, metadata; PageIndexProvider);
+    let _: Option<reader::ColumnChunk<'_>> = None::<file::ColumnChunk<'_>>;
+    same_traits!(reader, file; PageIndexProvider);
+    let _: Option<reader::SharedPageIndex<()>> = None::<file::SharedPageIndex<()>>;
     same_types!(reader, pruning; StatisticsTrustPolicy);
     let _: Option<reader::StatisticsConverter<'_>> = None::<pruning::StatisticsConverter<'_>>;
     type BloomProbe = fn(
@@ -278,7 +279,10 @@ fn reader_module_paths_and_signatures() {
     let _: BloomProbe = reader::check_bloom_filter;
     let _: BloomProbe = pruning::check_bloom_filter;
     same_types!(reader, selection; RowSelection, RowSelector);
-    same_types!(reader, settings; FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn);
+    same_types!(reader, settings;
+        FetchPolicy, FieldMatching, FooterOptions, OpenOptions, PageIndexPolicy, Projection,
+        PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
+    );
 
     type Reader = reader::ParquetReader<File>;
     type AsyncSource = Box<dyn reader::AsyncReadAt>;
@@ -290,11 +294,28 @@ fn reader_module_paths_and_signatures() {
     let _: fn(reader::ParquetScan, File) -> Reader = reader::ParquetScan::into_reader;
     let _: fn(reader::ParquetScan, AsyncSource) -> AsyncReader =
         reader::ParquetScan::into_async_reader;
-    let _: fn(&reader::PreparedMetadata) -> &SchemaRef = metadata::PreparedMetadata::arrow_schema;
-    let _: fn(&reader::PreparedMetadata, SchemaRef) -> reader::Result<reader::PreparedMetadata> =
-        metadata::PreparedMetadata::with_requested_schema;
+    let _: fn(&File, settings::FooterOptions) -> reader::Result<file::ParquetFooter> =
+        file::ParquetFooter::open;
+    let _: fn(file::ParquetFooter, settings::SchemaOptions) -> reader::Result<file::ParquetFile> =
+        file::ParquetFile::from_footer;
+    let _: fn(&file::ParquetFile) -> &file::ParquetFooter = file::ParquetFile::footer;
+    let _: fn(u64, settings::OpenOptions) -> reader::MetadataLoader =
+        file::ParquetFile::metadata_loader;
+    let _: fn(u64, Bytes, settings::OpenOptions) -> reader::Result<reader::MetadataLoader> =
+        file::ParquetFile::metadata_loader_from_suffix;
+    let _: fn(&file::ParquetFile) -> &par1_format::metadata::FileProperties =
+        file::ParquetFile::properties;
+    let _: fn(&file::ParquetFile) -> usize = file::ParquetFile::num_columns;
+    let _: fn(settings::OpenOptions, settings::FooterOptions) -> settings::OpenOptions =
+        settings::OpenOptions::with_footer;
+    let _: fn(&settings::OpenOptions) -> &settings::FooterOptions = settings::OpenOptions::footer;
+    let _: fn(&mut settings::OpenOptions) -> &mut settings::FooterOptions =
+        settings::OpenOptions::footer_mut;
+    let _: fn(&reader::ParquetFile) -> &SchemaRef = file::ParquetFile::arrow_schema;
+    let _: fn(&reader::ParquetFile, SchemaRef) -> reader::Result<reader::ParquetFile> =
+        file::ParquetFile::with_requested_schema;
     let _: fn(&reader::LeafMapping, usize) -> Option<&FieldRef> =
-        metadata::LeafMapping::arrow_field_for_leaf;
+        file::LeafMapping::arrow_field_for_leaf;
     let _: fn(BooleanBuffer) -> reader::RowSelection = selection::RowSelection::from_mask;
     let _: fn(&reader::RowSelection) -> BooleanBuffer = selection::RowSelection::to_mask;
 
@@ -304,10 +325,14 @@ fn reader_module_paths_and_signatures() {
     let _: BatchFn = |f, batch| f.filter(batch);
 
     type Targets<'a> = &'a [(usize, usize)];
+    let _: fn(&file::ParquetFile, Targets<'_>) -> reader::Result<metadata::BloomFilterLoader> =
+        metadata::BloomFilterLoader::new;
     let _: fn(
-        &metadata::PreparedMetadata,
+        &file::ParquetFile,
         Targets<'_>,
-    ) -> reader::Result<metadata::BloomFilterLoader> = metadata::BloomFilterLoader::new;
+        bool,
+        bool,
+    ) -> reader::Result<metadata::PageIndexLoader> = metadata::PageIndexLoader::new;
     let _: fn(&pruning::StatisticsConverter<'_>, &[usize]) -> reader::Result<ArrayRef> =
         |stats, row_groups| stats.row_group_mins(row_groups);
     let _: Option<reader::FieldMatching> = None::<par1_arrow::schema::FieldMatching>;

@@ -20,6 +20,7 @@ mod tests;
 
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
+use par1_format::metadata::{ColumnChunk, RowGroupView};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBuilder;
@@ -27,9 +28,9 @@ use par1_ir::column::IrBuf;
 use par1_ir::schema::{IrField, IrType};
 use par1_ir::{IrColumn, Validity};
 
+use crate::file::ParquetFile;
 use crate::filter::ScalarValue;
 use crate::filter::compile::unwrap_dictionary_value;
-use crate::metadata::PreparedMetadata;
 
 use self::stat_columns::stat_column;
 use self::trust::{
@@ -92,7 +93,7 @@ pub enum StatisticsTrustPolicy {
 /// columns use the dictionary's value type.
 #[derive(Debug, Clone, Copy)]
 pub struct StatisticsConverter<'a> {
-    metadata: &'a PreparedMetadata,
+    file: &'a ParquetFile,
     leaf: usize,
     field: &'a IrField,
     policy: StatisticsTrustPolicy,
@@ -100,10 +101,10 @@ pub struct StatisticsConverter<'a> {
 }
 
 impl<'a> StatisticsConverter<'a> {
-    /// A converter for leaf `leaf_index` of `metadata`. Fails if the leaf
+    /// A converter for leaf `leaf_index` of `file`. Fails if the leaf
     /// does not exist.
-    pub fn try_new(metadata: &'a PreparedMetadata, leaf_index: usize) -> Result<Self> {
-        let field = metadata
+    pub fn try_new(file: &'a ParquetFile, leaf_index: usize) -> Result<Self> {
+        let field = file
             .leaf_mapping()
             .field_for_leaf(leaf_index)
             .ok_or_else(|| {
@@ -112,7 +113,7 @@ impl<'a> StatisticsConverter<'a> {
                 ))
             })?;
         Ok(Self {
-            metadata,
+            file,
             leaf: leaf_index,
             field,
             policy: StatisticsTrustPolicy::default(),
@@ -122,13 +123,13 @@ impl<'a> StatisticsConverter<'a> {
 
     /// A converter for the flat top-level column `name` of the schema
     /// (see [`LeafMapping::leaf_for_name`](crate::LeafMapping::leaf_for_name)). Fails if there is none.
-    pub fn for_name(metadata: &'a PreparedMetadata, name: &str) -> Result<Self> {
-        let leaf = metadata.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
+    pub fn for_name(file: &'a ParquetFile, name: &str) -> Result<Self> {
+        let leaf = file.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
             ParquetError::invalid_input_fmt(format_args!(
                 "The file has no primitive column {name:?}"
             ))
         })?;
-        Self::try_new(metadata, leaf)
+        Self::try_new(file, leaf)
     }
 
     /// Which min/max statistics are trusted (default:
@@ -163,15 +164,9 @@ impl<'a> StatisticsConverter<'a> {
     /// Whether this column's min/max statistics are trusted under the
     /// policy; if not, the min/max columns are all NULL.
     pub fn min_max_trusted(&self) -> bool {
-        let parquet = self.metadata.parquet_metadata();
-        let descr = self.metadata.parquet_schema().column(self.leaf);
-        column_min_max_trusted(
-            parquet.properties(),
-            parquet.row_groups(),
-            self.leaf,
-            descr,
-            self.policy,
-        )
+        let parquet = self.file.footer_view();
+        let descr = self.file.parquet_schema().column(self.leaf);
+        column_min_max_trusted(parquet, self.leaf, descr, self.policy)
     }
 
     /// The minimum of each of `row_groups`, in that order; NULL where
@@ -193,11 +188,15 @@ impl<'a> StatisticsConverter<'a> {
         let mut counts = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
-            let count = rg_meta
-                .get_column(self.leaf)
-                .and_then(|c| c.statistics())
-                .and_then(|s| s.null_count())
-                .or_else(|| self.missing_null_counts_as_zero.then_some(0));
+            let count = if self.leaf < rg_meta.num_columns() {
+                rg_meta
+                    .try_column(self.leaf)?
+                    .statistics()
+                    .and_then(|s| s.null_count())
+            } else {
+                None
+            }
+            .or_else(|| self.missing_null_counts_as_zero.then_some(0));
             counts.push(count);
         }
         counts_column(counts)
@@ -209,10 +208,14 @@ impl<'a> StatisticsConverter<'a> {
         let mut counts = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
-            let count = rg_meta
-                .get_column(self.leaf)
-                .and_then(|c| c.statistics())
-                .and_then(|s| s.distinct_count());
+            let count = if self.leaf < rg_meta.num_columns() {
+                rg_meta
+                    .try_column(self.leaf)?
+                    .statistics()
+                    .and_then(|s| s.distinct_count())
+            } else {
+                None
+            };
             counts.push(count);
         }
         counts_column(counts)
@@ -255,7 +258,7 @@ impl<'a> StatisticsConverter<'a> {
     pub fn page_null_counts(&self, row_group: usize) -> Result<Option<IrColumn>> {
         let _ = self.row_group(row_group)?;
         let Some(ci) = self
-            .metadata
+            .file
             .page_index()
             .and_then(|pi| pi.column_index(row_group, self.leaf))
         else {
@@ -281,7 +284,7 @@ impl<'a> StatisticsConverter<'a> {
     pub fn page_row_counts(&self, row_group: usize) -> Result<Option<IrColumn>> {
         let rg_meta = self.row_group(row_group)?;
         let Some(oi) = self
-            .metadata
+            .file
             .page_index()
             .and_then(|pi| pi.offset_index(row_group, self.leaf))
         else {
@@ -305,23 +308,30 @@ impl<'a> StatisticsConverter<'a> {
         counts_column(counts).map(Some)
     }
 
-    fn row_group(&self, rg: usize) -> Result<&'a par1_format::metadata::RowGroupMetadata> {
-        let rgs = self.metadata.parquet_metadata().row_groups();
-        rgs.get(rg).ok_or_else(|| {
+    fn row_group(&self, rg: usize) -> Result<RowGroupView<'a>> {
+        let footer = self.file.footer_view();
+        footer.get_row_group(rg).ok_or_else(|| {
             ParquetError::invalid_input_fmt(format_args!(
                 "Row group {rg} out of range (file has {} row groups)",
-                rgs.len()
+                footer.num_row_groups()
             ))
         })
     }
 
     fn row_group_bounds(&self, row_groups: &[usize], is_min: bool) -> Result<IrColumn> {
-        let parquet = self.metadata.parquet_metadata();
-        let descr = self.metadata.parquet_schema().column(self.leaf);
-        let mut values = Vec::with_capacity(row_groups.len());
+        let parquet = self.file.footer();
+        let descr = self.file.parquet_schema().column(self.leaf);
+        let mut chunks: Vec<Option<ColumnChunk<'a>>> = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
-            let bound = rg_meta.get_column(self.leaf).and_then(|chunk| {
+            let chunk = (self.leaf < rg_meta.num_columns())
+                .then(|| rg_meta.try_column(self.leaf))
+                .transpose()?;
+            chunks.push(chunk);
+        }
+        let mut values = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            let bound = chunk.as_ref().and_then(|chunk| {
                 let resolved = resolve_row_group_stats(
                     parquet.properties(),
                     self.leaf,
@@ -341,13 +351,20 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     fn row_group_exactness(&self, row_groups: &[usize], is_min: bool) -> Result<IrColumn> {
-        let parquet = self.metadata.parquet_metadata();
-        let descr = self.metadata.parquet_schema().column(self.leaf);
-        let mut values = Vec::with_capacity(row_groups.len());
-        let mut meta_flags = Vec::with_capacity(row_groups.len());
+        let parquet = self.file.footer();
+        let descr = self.file.parquet_schema().column(self.leaf);
+        let mut chunks: Vec<Option<ColumnChunk<'a>>> = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
-            let Some(chunk) = rg_meta.get_column(self.leaf) else {
+            let chunk = (self.leaf < rg_meta.num_columns())
+                .then(|| rg_meta.try_column(self.leaf))
+                .transpose()?;
+            chunks.push(chunk);
+        }
+        let mut values = Vec::with_capacity(chunks.len());
+        let mut meta_flags = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            let Some(chunk) = chunk.as_ref() else {
                 values.push(None);
                 meta_flags.push((false, None));
                 continue;
@@ -388,14 +405,14 @@ impl<'a> StatisticsConverter<'a> {
     fn page_bounds(&self, row_group: usize, is_min: bool) -> Result<Option<IrColumn>> {
         let _ = self.row_group(row_group)?;
         let Some(ci) = self
-            .metadata
+            .file
             .page_index()
             .and_then(|pi| pi.column_index(row_group, self.leaf))
         else {
             return Ok(None);
         };
-        let parquet = self.metadata.parquet_metadata();
-        let descr = self.metadata.parquet_schema().column(self.leaf);
+        let parquet = self.file.footer();
+        let descr = self.file.parquet_schema().column(self.leaf);
         let n = ci.num_pages();
         let mut values = Vec::with_capacity(n);
         for i in 0..n {

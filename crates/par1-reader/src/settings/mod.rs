@@ -1,8 +1,12 @@
 //! Read configuration value types consumed by
-//! [`ScanOptions`](crate::ScanOptions): column selection ([`Projection`]),
-//! row-group plans ([`RowGroupSpec`]), fetch strategy ([`FetchPolicy`]),
-//! pruning toggles ([`PruningOptions`]), UTF-8 validation mode ([`Utf8Mode`]),
-//! and synthesized columns ([`VirtualColumn`]).
+//! [`ScanOptions`](crate::ScanOptions) and [`ParquetFile::open`](crate::ParquetFile::open):
+//! file-opening options ([`OpenOptions`], [`FooterOptions`],
+//! [`SchemaOptions`], [`PageIndexPolicy`], [`FieldMatching`]), column selection
+//! ([`Projection`]), row-group plans ([`RowGroupSpec`]), fetch strategy
+//! ([`FetchPolicy`]), pruning toggles ([`PruningOptions`]), UTF-8 validation
+//! mode ([`Utf8Mode`]), and synthesized columns ([`VirtualColumn`]).
+
+mod open;
 
 use std::sync::Arc;
 
@@ -11,6 +15,7 @@ use par1_ir::pred::ColumnSelector;
 use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrField, IrSchema, IrType};
 
+pub use self::open::{FieldMatching, FooterOptions, OpenOptions, PageIndexPolicy, SchemaOptions};
 use crate::selection::RowSelection;
 
 /// How strings are checked: the values of a column read as `Utf8`,
@@ -37,9 +42,9 @@ pub enum Utf8Mode {
 /// The columns of the file a read decodes.
 ///
 /// A *name* is the name of a top-level field of the read's
-/// [metadata schema](crate::PreparedMetadata::schema): the Parquet name,
+/// [file schema](crate::ParquetFile::schema): the Parquet name,
 /// unless a requested schema
-/// ([`PreparedMetadata::with_requested_schema`](crate::PreparedMetadata::with_requested_schema))
+/// ([`ParquetFile::with_requested_schema`](crate::ParquetFile::with_requested_schema))
 /// renamed the field, in which case only the new name selects it. A *path* is
 /// a Parquet column path, of Parquet names. These are the words of
 /// [`ColumnSelector`] and [`LeafMapping`](crate::LeafMapping) too.
@@ -51,10 +56,10 @@ pub enum Utf8Mode {
 /// map reads all of its key, and of its value the leaves named (all of the
 /// value when only leaves of the key are named): a map is not read without
 /// its keys. A name, path, id, or index that selects nothing the output schema
-/// reads causes [`ParquetScan::try_new`](crate::ParquetScan::try_new) (and
-/// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
-/// [`ParquetReader::from_metadata`](crate::ParquetReader::from_metadata), and
-/// their async counterparts) to return an error naming it.
+/// reads causes [`ParquetFile::scan`](crate::ParquetFile::scan) (and
+/// [`ParquetReader::open_with`](crate::ParquetReader::open_with) or
+/// [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with)) to
+/// return an error naming it.
 ///
 /// # Example
 ///

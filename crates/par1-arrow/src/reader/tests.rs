@@ -26,11 +26,11 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     writer.finish().unwrap();
     let file = Bytes::from(file);
 
-    let via_open = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut decoder =
-        MetadataDecoder::from_suffix(file.len() as u64, file.clone(), OpenOptions::default())
+    let via_open = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let mut loader =
+        MetadataLoader::from_suffix(file.len() as u64, file.clone(), OpenOptions::default())
             .unwrap();
-    let metadata = decoder.poll_metadata().unwrap().unwrap();
+    let metadata = loader.poll_metadata().unwrap().unwrap();
     assert_eq!(via_open.arrow_schema(), metadata.arrow_schema());
     assert_eq!(
         metadata.arrow_schema().field(0).data_type(),
@@ -63,14 +63,12 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     );
 
     let selected = BooleanBuffer::from(vec![false, false, true, false, true]).slice(1, 4);
-    let mut reader = ParquetReader::from_metadata(
-        file.clone(),
-        metadata.clone(),
-        ScanOptions::new().with_row_group_specs(vec![
+    let mut reader = metadata
+        .scan(ScanOptions::new().with_row_group_specs(vec![
             RowGroupSpec::all(0).with_selection(RowSelection::from_mask(selected.clone())),
-        ]),
-    )
-    .unwrap();
+        ]))
+        .unwrap()
+        .into_reader(file.clone());
     let output = reader.next().unwrap().unwrap();
     assert!(Arc::ptr_eq(output.schema_ref(), reader.schema()));
     let dictionary = output
@@ -116,11 +114,8 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     }
     let async_src = ReadyAsync(file);
     let async_dyn: &dyn AsyncReadAt = &async_src;
-    let async_meta = block_ready(AsyncParquetReader::open_metadata(
-        async_dyn,
-        OpenOptions::default(),
-    ))
-    .unwrap();
+    let async_meta =
+        block_ready(ParquetFile::open_async(async_dyn, OpenOptions::default())).unwrap();
     assert_eq!(async_meta.arrow_schema(), metadata.arrow_schema());
     let mut async_reader = block_ready(AsyncParquetReader::open_with(
         async_src,

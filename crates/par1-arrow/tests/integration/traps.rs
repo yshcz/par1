@@ -10,10 +10,10 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use par1_arrow::reader::{
-    OpenOptions, ParquetError, ParquetReader, PreparedMetadata, ScanOptions, SchemaOptions,
+use par1_arrow::reader::{OpenOptions, ParquetError, ParquetFile, ScanOptions, SchemaOptions};
+use par1_format::metadata::{
+    DecodedFooter, FileMetadata, MetadataOptions, decode_footer_body, encode_footer,
 };
-use par1_format::metadata::{DecodedFooter, MetadataOptions, decode_footer_body, encode_footer};
 use par1_format::page_header::{
     DataPageV1Header, PageHeaderOptions, PageKind, decode_page_header, encode_data_page_v1_header,
 };
@@ -77,8 +77,11 @@ fn edit_footer(file: &Bytes, edit: impl FnOnce(&mut DecodedFooter)) -> Bytes {
 
 /// Every batch of `file` by par1.
 fn ours(file: &Bytes) -> Result<Vec<RecordBatch>, ParquetError> {
-    let metadata = ParquetReader::open_metadata(file, OpenOptions::default())?;
-    ParquetReader::from_metadata(file.clone(), metadata, ScanOptions::default())?.collect()
+    let metadata = ParquetFile::open(file, OpenOptions::default())?;
+    metadata
+        .scan(ScanOptions::default())?
+        .into_reader(file.clone())
+        .collect()
 }
 
 /// Every batch of `file` by arrow-rs.
@@ -323,8 +326,9 @@ fn dictionary_and_plain_pages_in_one_chunk() {
         .set_data_page_size_limit(4096)
         .build();
     let file = arrow_rs_file(&batch, props);
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let chunk = metadata.parquet_metadata().row_groups()[0].column(0);
+    let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let footer = metadata.footer().materialize().unwrap();
+    let chunk = footer.row_groups()[0].column(0);
     let encodings: Vec<String> = chunk.encodings().map(|e| e.to_string()).collect();
     assert!(
         encodings.iter().any(|e| e == "PLAIN") && encodings.iter().any(|e| e == "RLE_DICTIONARY"),
@@ -503,7 +507,7 @@ fn logical_types_not_defined_on_the_physical_type_are_ignored() {
     edited.extend_from_slice(b"PAR1");
     let edited = Bytes::from(edited);
 
-    let metadata = ParquetReader::open_metadata(&edited, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&edited, OpenOptions::default()).unwrap();
     let leaf = metadata.parquet_schema().column(0);
     assert_eq!(
         leaf.logical_type(),
@@ -518,9 +522,9 @@ fn logical_types_not_defined_on_the_physical_type_are_ignored() {
     let e = theirs(&edited).unwrap_err();
     assert!(e.to_string().contains("Uuid"), "{e}");
 
-    // The same metadata given to `PreparedMetadata::try_new` maps the same.
-    let again = PreparedMetadata::try_new(
-        Arc::clone(metadata.parquet_metadata()),
+    // The same metadata given to `ParquetFile::from_metadata` maps the same.
+    let again = ParquetFile::from_metadata(
+        FileMetadata::from(metadata.footer().materialize().unwrap()),
         edited.len() as u64,
         SchemaOptions::default(),
     )

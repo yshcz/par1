@@ -30,9 +30,8 @@ use arrow_schema::{ArrowError, Field, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
-    Predicate as Par1Predicate, PreparedMetadata, Projection, ReadAt, ScalarValue, ScanMetrics,
-    ScanOptions,
+    ColumnSelector, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile,
+    Predicate as Par1Predicate, Projection, ReadAt, ScalarValue, ScanMetrics, ScanOptions,
 };
 use par1_arrow::writer::{
     ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel, WriteOptions,
@@ -532,7 +531,7 @@ fn data_batch(data: Data, rows: usize) -> RecordBatch {
 struct Fixture {
     input: RecordBatch,
     file: Bytes,
-    par1_meta: PreparedMetadata,
+    par1_meta: ParquetFile,
     pq_meta: ArrowReaderMetadata,
 }
 
@@ -613,7 +612,7 @@ fn build_fixture(data: Data, page_index: bool, rows: usize, codec: Compression) 
     }
     let file = Bytes::from(file);
     let open_options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
-    let par1_meta = ParquetReader::open_metadata(&file, open_options).unwrap();
+    let par1_meta = ParquetFile::open(&file, open_options).unwrap();
     let options =
         ArrowReaderOptions::new().with_page_index_policy(ParquetPageIndexPolicy::Optional);
     let pq_meta = ArrowReaderMetadata::load(&file, options).unwrap();
@@ -728,8 +727,7 @@ fn par1_read(
             options = options.with_limit(limit);
         }
     }
-    let mut reader =
-        ParquetReader::from_metadata(source, fixture.par1_meta.clone(), options).unwrap();
+    let mut reader = fixture.par1_meta.scan(options).unwrap().into_reader(source);
     let rows = plan.drain(&mut reader, push, visit);
     (rows, reader.metrics())
 }
@@ -978,7 +976,8 @@ fn verify(
 }
 
 fn report_fixture(fixture: &Fixture, name: &str, page_index: bool) {
-    let groups = fixture.par1_meta.parquet_metadata().row_groups();
+    let footer = fixture.par1_meta.footer().materialize().unwrap();
+    let groups = footer.row_groups();
     let mut min = i32::MAX;
     let mut max = 0;
     for column in groups.iter().flat_map(|g| g.chunks()) {

@@ -90,7 +90,7 @@ pub struct IoRequest {
 
 /// A state machine driven by a dispatcher (such as
 /// [`ParquetScan`](crate::ParquetScan) or
-/// [`MetadataDecoder`](crate::MetadataDecoder)) that emits [`IoRequest`]s and
+/// [`MetadataLoader`](crate::MetadataLoader)) that emits [`IoRequest`]s and
 /// receives their outcomes.
 ///
 /// The dispatcher drains newly emitted requests with [`Self::drain_requests`]

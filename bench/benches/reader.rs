@@ -37,7 +37,7 @@ use std::sync::{Mutex, PoisonError};
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
-use par1_arrow::reader::{OpenOptions, ParquetReader, ScanOptions};
+use par1_arrow::reader::{OpenOptions, ParquetFile, ParquetReader, ScanOptions};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Encoding;
 use parquet::file::properties::WriterProperties as OldProperties;
@@ -75,12 +75,10 @@ fn read_old(file: &Bytes) -> usize {
 
 /// The new reader of `file`.
 fn new_reader(file: &Bytes) -> Result<ParquetReader<Bytes>, par1::ParquetError> {
-    let metadata = ParquetReader::open_metadata(file, OpenOptions::default())?;
-    ParquetReader::from_metadata(
-        file.clone(),
-        metadata,
-        ScanOptions::new().with_batch_size(BATCH_SIZE),
-    )
+    let metadata = ParquetFile::open(file, OpenOptions::default())?;
+    Ok(metadata
+        .scan(ScanOptions::new().with_batch_size(BATCH_SIZE))?
+        .into_reader(file.clone()))
 }
 
 /// Reads every batch of `file` with the new reader; the rows read.

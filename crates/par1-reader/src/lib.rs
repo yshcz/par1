@@ -19,7 +19,7 @@
 //! # How a read works
 //!
 //! Opening a file reads the footer and resolves the schema ([`par1_ir::IrSchema`]).
-//! The resulting [`PreparedMetadata`] has no file handle or decode buffers.
+//! The resulting [`ParquetFile`] has no file handle or decode buffers.
 //! Clone it to run concurrent scans of the same file. Configure [`Projection`],
 //! [`Filter`] predicates, row groups ([`RowGroupSpec`]), offset, limit, and
 //! batch size independently for each scan with [`ScanOptions`].
@@ -28,8 +28,8 @@
 //! and [`AsyncParquetReader`] use [`IoScheduler`] to group these requests and
 //! issue reads through [`ReadAt`] or [`AsyncReadAt`]. To manage I/O yourself,
 //! drive [`ParquetScan`] directly via [`ParquetScan::poll_batch`]. To decode
-//! row groups in parallel across worker threads, clone [`PreparedMetadata`] and run
-//! independent decoders with disjoint row-group plans.
+//! row groups in parallel across worker threads, clone [`ParquetFile`] and run
+//! independent scans with disjoint row-group plans.
 //!
 //! Statistics, Bloom filters, and page indexes can rule out entire row groups
 //! or pages. [`StatisticsTrustPolicy::SpecCompliant`] ignores unreliable
@@ -52,7 +52,7 @@
 //!
 //! ```no_run
 //! use par1_ir::IrBatch;
-//! use par1_reader::{OpenOptions, ParquetReader, Projection, ScanOptions, Result};
+//! use par1_reader::{OpenOptions, ParquetFile, ParquetReader, Projection, ScanOptions, Result};
 //!
 //! # fn main() -> Result<()> {
 //! # let path = "data.parquet";
@@ -70,10 +70,10 @@
 //!     let batch: IrBatch = batch?;
 //! }
 //!
-//! // Open metadata once, then reuse across reads.
-//! let file = std::fs::File::open(path)?;
-//! let meta = ParquetReader::open_metadata(&file, OpenOptions::default())?;
-//! for batch in ParquetReader::from_metadata(&file, meta, options)? {
+//! // Open file metadata once, then reuse across reads.
+//! let source = std::fs::File::open(path)?;
+//! let file = ParquetFile::open(&source, OpenOptions::default())?;
+//! for batch in file.scan(options)?.into_reader(&source) {
 //!     let batch: IrBatch = batch?;
 //! }
 //! # Ok(())
@@ -86,6 +86,7 @@
 
 mod decode;
 pub mod driver;
+pub mod file;
 pub mod filter;
 pub mod io;
 mod leaf;
@@ -95,9 +96,6 @@ mod page;
 mod page_filter;
 pub mod pruning;
 pub mod scan;
-#[cfg(test)]
-#[path = "schema/tests.rs"]
-mod schema_tests;
 pub mod selection;
 pub mod settings;
 mod stat_bounds;
@@ -105,6 +103,10 @@ mod transform;
 mod value;
 
 pub use driver::{AsyncParquetReader, ParquetReader};
+pub use file::{
+    ColumnChunk, LeafMapping, PageIndexKind, PageIndexProvider, ParquetFile, ParquetFooter,
+    SharedPageIndex, SparsePageIndex,
+};
 pub use filter::{
     BatchFilter, ColumnCondition, ColumnFilter, ColumnSelector, DynamicFilter, Filter, FilterOrder,
     Predicate, ScalarValue, col,
@@ -113,15 +115,13 @@ pub use io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
     RangeKind, ReadAt, RequestId,
 };
-pub use metadata::{
-    BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenOptions, PageIndexLoader,
-    PageIndexPolicy, PageIndexProvider, ParquetPageIndex, PreparedMetadata, SchemaOptions,
-};
+pub use metadata::{BloomFilterLoader, MetadataLoader, PageIndexLoader};
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
 pub use scan::{MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason};
 pub use selection::{RowSelection, RowSelector};
 pub use settings::{
-    FetchPolicy, Projection, PruningOptions, RowGroupSpec, Utf8Mode, VirtualColumn,
+    FetchPolicy, FieldMatching, FooterOptions, OpenOptions, PageIndexPolicy, Projection,
+    PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
 };
 
 // The types of the format that the reader's API takes and returns, so that a
@@ -147,15 +147,24 @@ const _: () = {
     const fn send_static<T: Send + 'static>() {}
 
     send::<ParquetScan>();
-    clone::<PreparedMetadata>();
-    send::<PreparedMetadata>();
-    sync::<PreparedMetadata>();
+    clone::<ParquetFile>();
+    send::<ParquetFile>();
+    sync::<ParquetFile>();
+    clone::<ParquetFooter>();
+    send::<ParquetFooter>();
+    sync::<ParquetFooter>();
+    clone::<FooterOptions>();
+    send::<FooterOptions>();
     clone::<OpenOptions>();
     send::<OpenOptions>();
     clone::<SchemaOptions>();
     send::<SchemaOptions>();
     clone::<ScanOptions>();
     send::<ScanOptions>();
+    send::<MetadataLoader<ParquetFile>>();
+    send::<MetadataLoader<ParquetFooter>>();
+    send::<PageIndexLoader>();
+    send::<BloomFilterLoader>();
     send_sync_static::<Filter>();
     send_sync_static::<dyn ColumnFilter>();
     send_sync_static::<dyn BatchFilter>();

@@ -1,6 +1,4 @@
-//! Pull-driven Parquet scan state machine ([`ParquetScan`]), configuration
-//! ([`ScanOptions`]), polling outcomes ([`ScanPoll`]), and metrics
-//! ([`ScanMetrics`], [`MemoryUsage`], [`SkipReason`]).
+//! Pull-driven Parquet scan ([`ParquetScan`]).
 //!
 //! [`ParquetScan`] coordinates row-group plans, pruning stages (statistics,
 //! bloom filters, page indexes), global `OFFSET`/`LIMIT`, late-materialization
@@ -8,18 +6,19 @@
 //! storage handle or async runtime. Polling returns [`ScanPoll`]. Attach a
 //! storage driver via
 //! [`ParquetScan::into_reader`](crate::ParquetScan::into_reader) or
-//! [`ParquetScan::into_async_reader`](crate::ParquetScan::into_async_reader),
-//! or drive the [`IoRequest`] protocol directly.
+//! [`ParquetScan::into_async_reader`](crate::ParquetScan::into_async_reader), or drive
+//! the [`IoRequest`] protocol directly.
 //!
-//! # Streaming and parallel scans
+//! # Streaming and parallel reads
 //!
 //! - Call [`ParquetScan::poll_batch`] to decode on the current thread, or
 //!   [`ParquetScan::poll_batch_into`] to reuse batch buffers. With
 //!   [`FetchPolicy::FilterFirst`](crate::FetchPolicy::FilterFirst) or
-//!   [`FetchPolicy::Adaptive`](crate::FetchPolicy::Adaptive), the scan can skip
-//!   requests for payload pages ruled out by filters.
+//!   [`FetchPolicy::Adaptive`](crate::FetchPolicy::Adaptive), the reader can
+//!   skip requests for payload pages ruled out by filters.
 //! - To decode row groups in parallel across threads or async tasks, clone the
-//!   [`PreparedMetadata`] and create independent [`ParquetScan`]s with disjoint
+//!   [`ParquetFile`] (sharing its footer, schema mapping, and attached page
+//!   indexes) and create independent [`ParquetScan`]s with disjoint
 //!   [`ScanOptions::with_row_groups`] or [`ScanOptions::with_row_group_specs`]
 //!   plans.
 //!
@@ -38,6 +37,7 @@ mod builder;
 mod fetch;
 mod input;
 mod metrics;
+mod page_index;
 mod plan;
 mod prefetch;
 mod pruning;
@@ -60,15 +60,17 @@ use adaptive::AdaptiveFeedback;
 pub use builder::ScanOptions;
 use builder::{BuiltScan, build_scan};
 pub use metrics::{MemoryUsage, ScanMetrics, SkipReason};
+use page_index::LazyPageIndexCache;
 use requests::{ReqKey, RequestTracker};
 use row_group::{FetchPhase, ScanPhase};
 pub(crate) use state::ExecSettings;
 use state::ScanPlan;
 
 use crate::decode::{BoundColumn, FilterBinding, OutputPlan};
+use crate::file::footer::RowGroupChunkCache;
+use crate::file::{PageIndexProvider, ParquetFile};
 use crate::filter::compile::FilterPlan;
 use crate::io::{IoHints, IoIntent, IoRequest, RequestId, Requester};
-use crate::metadata::PreparedMetadata;
 use crate::page::PagePool;
 use crate::value::ChunkOptions;
 
@@ -97,43 +99,70 @@ pub enum ScanPoll<T> {
         /// Why.
         reason: SkipReason,
     },
-    /// The scan waits for required requests from
+    /// The reader waits for required requests from
     /// [`ParquetScan::drain_requests`].
     NeedIo,
-    /// The scan is complete.
+    /// The read is complete.
     Finished,
 }
 
-/// Pull-driven file-level Parquet scan state machine: coordinates row-group
-/// plans, pruning stages (statistics, bloom filters, page indexes),
-/// late-materialization fetch policies, `OFFSET` and `LIMIT`, and logical
-/// byte-range requests.
+impl ParquetFile {
+    /// Creates an independent pull-driven [`ParquetScan`] bound to this file
+    /// with `options`, sharing the file's footer, schema mapping, and attached
+    /// page indexes without performing storage I/O.
+    ///
+    /// Drive the returned reader directly via [`ParquetScan::poll_batch`] /
+    /// [`ParquetScan::poll_batch_into`], or attach a storage source via
+    /// [`ParquetScan::into_reader`] or [`ParquetScan::into_async_reader`].
+    ///
+    /// Fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// when `options` does not fit the file: a [`Projection`](crate::Projection)
+    /// selection or [`RowGroupSpec`](crate::RowGroupSpec) row group that does
+    /// not exist, an out-of-bounds row selection or mismatched length, an
+    /// invalid [`Filter`](crate::Filter) target or scalar, or a zero
+    /// [`ScanOptions::with_batch_size`], [`ScanOptions::with_batch_bytes`], or
+    /// [`ScanOptions::with_window_bytes`].
+    ///
+    /// Returns
+    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
+    /// naming it, for unimplemented features: a projected or filter column with
+    /// definition or repetition levels deeper than 255, or
+    /// [`ScanOptions::with_virtual_columns`].
+    pub fn scan(&self, options: ScanOptions) -> Result<ParquetScan> {
+        ParquetScan::try_new(self.clone(), options)
+    }
+}
+
+/// Pull-driven file-level Parquet reader: coordinates row-group plans, pruning
+/// stages (statistics, bloom filters, page indexes), late-materialization fetch
+/// policies, `OFFSET` and `LIMIT`, and logical byte-range requests.
 ///
-/// Construct one via [`ParquetScan::try_new`]. It emits [`IoRequest`]s through
+/// Construct one via [`ParquetFile::scan`]. It emits [`IoRequest`]s through
 /// [`Self::drain_requests`] and receives answers by [`RequestId`] through
 /// [`Self::complete`], [`Self::decline`], and [`Self::fail`]. Drive it
 /// directly via [`Self::poll_batch`] / [`Self::poll_batch_into`] (decoding
 /// [`IrBatch`]es in place, including
 /// [`FetchPolicy::FilterFirst`](crate::FetchPolicy::FilterFirst) late
 /// materialization), or hand I/O execution to a built-in driver with
-/// [`Self::into_reader`] or [`Self::into_async_reader`]. To scan row groups in
-/// parallel across threads or tasks, create independent [`ParquetScan`]s from
-/// the same cloned [`PreparedMetadata`] with disjoint
+/// [`Self::into_reader`] or [`Self::into_async_reader`]. To read row groups in
+/// parallel across threads or tasks, create independent [`ParquetScan`]s
+/// from the same cloned [`ParquetFile`] with disjoint
 /// [`ScanOptions::with_row_groups`] or [`ScanOptions::with_row_group_specs`]
-/// plans. The plan can change mid-scan through [`Self::skip_row_group`],
+/// plans. The plan can change mid-read through [`Self::skip_row_group`],
 /// [`Self::set_row_group_filter_enabled`], and [`Self::tighten_limit`] without
-/// rebuilding the scan.
+/// rebuilding the reader.
 ///
 /// # Example
 ///
 /// ```no_run
 /// # fn example(
 /// #     source: Box<dyn par1_reader::ReadAt>,
-/// #     metadata: par1_reader::PreparedMetadata,
+/// #     file: par1_reader::ParquetFile,
 /// # ) -> par1_reader::Result<()> {
-/// use par1_reader::{ParquetScan, ScanOptions, ScanPoll};
+/// use par1_reader::{ScanOptions, ScanPoll};
 ///
-/// let mut scan = ParquetScan::try_new(metadata, ScanOptions::new())?;
+/// let mut scan = file.scan(ScanOptions::new())?;
 /// let mut requests = Vec::new();
 /// loop {
 ///     match scan.poll_batch()? {
@@ -157,9 +186,38 @@ pub enum ScanPoll<T> {
 /// # }
 /// # let _ = example;
 /// ```
+///
+/// # The plan
+///
+/// Row groups are processed in plan order ([`ScanOptions::with_row_groups`] or
+/// [`ScanOptions::with_row_group_specs`]),
+/// producing a stream of batches per surviving row group. For unfiltered or
+/// statically proven row groups, [`ScanOptions::with_offset`] and
+/// [`ScanOptions::with_limit`] are applied directly from footer counts and
+/// selections without I/O; for row groups with residual filters, surviving
+/// rows are counted after filtering and global offset/limit advance strictly
+/// in plan order.
+///
+/// Chunk ranges are computed from page offsets and compressed sizes (never from
+/// `file_offset`) and checked against [`ParquetFile::file_size`]. For old
+/// `parquet-mr` files whose chunk sizes omit the dictionary page header
+/// (PARQUET-816), chunk ranges are padded by 100 bytes within the file. When a
+/// validated `OffsetIndex` is available and only a subset of pages is needed,
+/// only the dictionary prefix (if any) and selected data pages are fetched.
+///
+/// A read that projects no column ([`Projection::None`](crate::Projection::None))
+/// yields one batch of no columns per surviving row group (decoding only
+/// filter-referenced columns when filters are active):
+/// [`ScanOptions::with_batch_size`] does not split zero-column batches.
+///
+/// # Errors
+///
+/// An error returned by a poll (a corrupt row group, a failed required data
+/// request, or a declined required request) ends the read: every later poll
+/// fails.
 #[derive(Debug)]
 pub struct ParquetScan {
-    metadata: PreparedMetadata,
+    file: ParquetFile,
     output_plan: OutputPlan,
     exec: ExecSettings,
     /// Storage hints used when `exec.io_hints` is `None`.
@@ -185,49 +243,46 @@ pub struct ParquetScan {
     /// Cumulative counters of finished row groups and skips.
     metrics: ScanMetrics,
     /// Cached whole-SBBF bloom filters prefetched for upcoming row groups so
-    /// remote scans probe consecutive row groups in batched rounds.
-    bloom_cache: HashMap<(usize, usize), par1_format::bloom_filter::Sbbf>,
+    /// remote reads probe consecutive row groups in batched rounds.
+    bloom_cache: HashMap<usize, HashMap<usize, par1_format::bloom_filter::Sbbf>>,
+    /// Per-reader lazily loaded page indexes and settled attempt markers
+    /// grouped by physical row group, complementing `file.page_index()`.
+    lazy_page_index: LazyPageIndexCache,
     /// Reusable payload and validity buffer pool retained across row groups
     /// for [`Self::poll_batch_into`].
     pool: BufPool,
+    /// Per-row-group cache of lazily decoded column chunks, populated during
+    /// pruning and setup for the active front row group and cleared once setup
+    /// finishes or the row group is skipped/aborted. Always empty for eager
+    /// footers.
+    rg_chunks: RowGroupChunkCache,
+    /// Test-only counters for bloom lookahead and eager bitmap verification.
+    #[cfg(test)]
+    last_bloom_lookahead_inspected: usize,
+    #[cfg(test)]
+    total_bloom_lookahead_inspected: usize,
     #[cfg(test)]
     total_bitmap_verifications: usize,
 }
 
 impl ParquetScan {
-    /// Builds a pull-driven [`ParquetScan`] for `metadata`
-    /// ([`PreparedMetadata`]) with `options` ([`ScanOptions`]).
-    ///
-    /// Fails with
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// when `options` does not fit the file: a [`Projection`](crate::Projection)
-    /// column or [`RowGroupSpec`](crate::RowGroupSpec) row group that does not
-    /// exist, a [`RowSelection`](crate::RowSelection) whose length disagrees
-    /// with its row group, an invalid [`Filter`](crate::Filter) target or
-    /// scalar, or a zero [`ScanOptions::with_batch_size`],
-    /// [`ScanOptions::with_batch_bytes`], or [`ScanOptions::with_window_bytes`].
-    ///
-    /// Returns
-    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
-    /// naming it, for unimplemented features: a projected or filter column with
-    /// definition or repetition levels deeper than 255, or
-    /// [`ScanOptions::with_virtual_columns`].
-    pub fn try_new(metadata: PreparedMetadata, options: ScanOptions) -> Result<Self> {
+    /// Builds a pull-driven [`ParquetScan`] by moving `file` and `options`.
+    pub(crate) fn try_new(file: ParquetFile, options: ScanOptions) -> Result<Self> {
         let BuiltScan {
-            metadata,
+            file,
             output_plan,
             exec,
             columns,
             filter_plan,
             filter_bindings,
             plan,
-        } = build_scan(metadata, options)?;
+        } = build_scan(file, options)?;
 
-        let writer = metadata.parquet_metadata().properties().writer_version();
+        let writer = file.footer().properties().writer_version();
         let active_leaves: usize = columns.iter().map(|c| c.leaves.len().max(1)).sum();
         let chunk_options = ChunkOptions {
             verify_checksums: exec.verify_checksums,
-            utf8: metadata.schema_options().utf8_mode(),
+            utf8: file.schema_options().utf8_mode(),
             max_row_bytes: exec.max_row_bytes,
             v2_always_compressed: writer.marks_compressed_v2_pages_uncompressed(),
             page_pool: Some(PagePool::for_columns(active_leaves)),
@@ -236,7 +291,7 @@ impl ParquetScan {
         let pad_chunks = writer.omits_dictionary_header_from_chunk_size();
 
         Ok(Self {
-            metadata,
+            file,
             output_plan,
             exec,
             default_io_hints: IoHints::LOCAL,
@@ -251,7 +306,13 @@ impl ParquetScan {
             tracker: RequestTracker::new(),
             metrics: ScanMetrics::default(),
             bloom_cache: HashMap::new(),
+            lazy_page_index: LazyPageIndexCache::default(),
             pool: BufPool::new(),
+            rg_chunks: RowGroupChunkCache::new(),
+            #[cfg(test)]
+            last_bloom_lookahead_inspected: 0,
+            #[cfg(test)]
+            total_bloom_lookahead_inspected: 0,
             #[cfg(test)]
             total_bitmap_verifications: 0,
         })
@@ -264,14 +325,14 @@ impl ParquetScan {
         self.default_io_hints = hints;
     }
 
-    /// Effective storage hints for this scan.
+    /// Effective storage hints for this read.
     pub(super) fn effective_io_hints(&self) -> IoHints {
         self.exec.io_hints.unwrap_or(self.default_io_hints)
     }
 
-    /// The scalar execution settings this scan was built with.
+    /// The scalar execution settings this reader was built with.
     #[inline]
-    pub(crate) fn settings(&self) -> ExecSettings {
+    pub(crate) fn exec_settings(&self) -> ExecSettings {
         self.exec
     }
 
@@ -287,9 +348,9 @@ impl ParquetScan {
         self.output_plan.schema()
     }
 
-    /// The metadata of the file.
-    pub fn metadata(&self) -> &PreparedMetadata {
-        &self.metadata
+    /// The opened Parquet file being read.
+    pub fn file(&self) -> &ParquetFile {
+        &self.file
     }
 
     /// Appends to `out` the requests made since the last call.
@@ -300,15 +361,15 @@ impl ParquetScan {
     /// Answers request `id` with its bytes.
     ///
     /// Fails if `data` is not as long as the request's range, or if `id` is
-    /// not a request awaiting an answer. Bytes for a request the scan no
+    /// not a request awaiting an answer. Bytes for a request the reader no
     /// longer needs (its row group was skipped or cut by the limit, or the
-    /// scan failed) are dropped.
+    /// read failed) are dropped.
     ///
     /// Such an abandoned request needs no answer: a driver may answer it
     /// (with [`Self::complete`], [`Self::decline`] or [`Self::fail`], each
     /// accepted and dropped), cancel its read, or forget it. Until it is
     /// answered, [`MemoryUsage::in_flight_request_bytes`] counts it; once a
-    /// poll returns [`ScanPoll::Finished`], the scan forgets every abandoned
+    /// poll returns [`ScanPoll::Finished`], the reader forgets every abandoned
     /// request, and an answer to one is then an unknown id.
     pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
         if self.tracker.take_abandoned(id) {
@@ -363,10 +424,10 @@ impl ParquetScan {
         Ok(())
     }
 
-    /// Declines prefetch `id`; the scan does not immediately re-issue it as a
-    /// prefetch, and instead asks for its range once as [`IoIntent::Required`]
+    /// Declines prefetch `id`; the reader does not immediately re-issue it as
+    /// a prefetch, and instead asks for its range once as [`IoIntent::Required`]
     /// if it comes to need it. Fails if `id` is required (which also fails the
-    /// scan: the next poll returns the error) or not a request awaiting an
+    /// read: the next poll returns the error) or not a request awaiting an
     /// answer.
     pub fn decline(&mut self, id: RequestId) -> Result<()> {
         if self.tracker.take_abandoned(id) {
@@ -388,10 +449,10 @@ impl ParquetScan {
         }
     }
 
-    /// Reports that request `id` failed. A failed prefetch counts as declined;
-    /// a failed optional pruning request (bloom filter or page index) is
-    /// omitted leniently; a failed required data request fails the scan, and
-    /// the next poll returns the error as
+    /// Reports that request `id` failed. A failed prefetch counts as
+    /// declined; a failed optional pruning request (bloom filter or page index)
+    /// is omitted leniently; a failed required data request fails the read,
+    /// and the next poll returns the error as
     /// [`ParquetErrorKind::Io`](par1_format::errors::ParquetErrorKind::Io).
     ///
     /// Unlike [`Self::complete`] and [`Self::decline`], an `id` not awaiting
@@ -425,8 +486,8 @@ impl ParquetScan {
         }
     }
 
-    /// Returns uniquely owned allocations in `batch` to this scan's pool
-    /// immediately unless the scan has already failed.
+    /// Returns uniquely owned allocations in `batch` to this reader's pool
+    /// immediately unless the reader has already failed.
     pub(crate) fn recycle_batch(&mut self, batch: IrBatch) {
         if !matches!(self.active, ScanPhase::Failed(_)) {
             self.pool.recycle_batch(batch);
@@ -439,7 +500,7 @@ impl ParquetScan {
 
     /// The next row group index in the plan not yet started or reported, if
     /// any; it may still turn out to be skipped (by the offset or the limit).
-    pub fn next_row_group(&self) -> Option<usize> {
+    pub fn peek_row_group_index(&self) -> Option<usize> {
         self.plan.peek_row_group_index()
     }
 
@@ -494,8 +555,8 @@ impl ParquetScan {
         changed
     }
 
-    /// Limits the remaining rows still to be returned by this scan to at most
-    /// `remaining_rows`; an existing limit never grows.
+    /// Limits the remaining rows still to be returned by this reader to at
+    /// most `remaining_rows`; an existing limit never grows.
     ///
     /// Applies to the active row group decoded via [`Self::poll_batch`] and to
     /// upcoming row groups in the plan.
@@ -571,7 +632,7 @@ impl ParquetScan {
         );
     }
 
-    /// The memory the scan holds now: the decode state is an estimate, of a
+    /// The memory the reader holds now: the decode state is an estimate, of a
     /// batch of the row group [`Self::poll_batch`] decodes.
     pub fn memory_usage(&self) -> MemoryUsage {
         let buffered_compressed_bytes = match &self.active {
@@ -599,8 +660,11 @@ impl ParquetScan {
             {
                 active.decoder.estimated_decode_state_bytes() as u64
             }
+            ScanPhase::PageIndex(stage) => stage.loader.decoded_memory_size() as u64,
             _ => 0,
-        };
+        }
+        .saturating_add(self.rg_chunks.memory_size() as u64)
+        .saturating_add(self.lazy_page_index.memory_size() as u64);
         MemoryUsage {
             buffered_compressed_bytes,
             in_flight_request_bytes: self.tracker.in_flight_bytes(),
@@ -608,7 +672,7 @@ impl ParquetScan {
         }
     }
 
-    /// The counters of the scan so far, including the active row group and
+    /// The counters of the read so far, including the active row group and
     /// skips.
     pub fn metrics(&self) -> ScanMetrics {
         let mut metrics = self.metrics;
@@ -660,29 +724,31 @@ impl ParquetScan {
             }
         }
         self.abandon_plan_requests(plan_idx);
+        self.rg_chunks.clear();
     }
 
     /// Abandons the active loading stage (if any) and marks the front planned
     /// row group as [`SkipReason::LimitReached`].
     fn abandon_head_limit_reached(&mut self) {
         let prev = std::mem::replace(&mut self.active, ScanPhase::Idle);
+        self.rg_chunks.clear();
         if let Some(plan_idx) = prev.plan_idx() {
             self.abandon_plan_requests(plan_idx);
             self.plan.mark_front_limit_reached();
         }
     }
 
-    /// Fails if the scan failed: the error first, then a generic one.
+    /// Fails if the read failed: the error first, then a generic one.
     pub(super) fn check_failed(&mut self) -> Result<()> {
         if let ScanPhase::Failed(error) = &mut self.active {
             return Err(error
                 .take()
-                .unwrap_or_else(|| ParquetError::general("The scan failed already")));
+                .unwrap_or_else(|| ParquetError::general("The read failed already")));
         }
         Ok(())
     }
 
-    /// Ends the scan with the error of `result`, if it is one.
+    /// Ends the read with the error of `result`, if it is one.
     pub(super) fn guard<T>(&mut self, result: Result<T>) -> Result<T> {
         result.map_err(|e| {
             self.set_error(e);
@@ -690,14 +756,16 @@ impl ParquetScan {
         })
     }
 
-    /// Ends the scan with `error` (unless it ended already): the next poll
+    /// Ends the read with `error` (unless it ended already): the next poll
     /// returns it. The answers to requests in flight are dropped.
     fn set_error(&mut self, error: ParquetError) {
         if matches!(self.active, ScanPhase::Failed(_)) {
             return;
         }
         self.active = ScanPhase::Failed(Some(error));
-        self.bloom_cache.clear();
+        self.plan.clear();
+        self.clear_transient_caches();
+        self.pool.clear();
         self.tracker.abandon_all();
     }
 
@@ -732,13 +800,43 @@ impl ParquetScan {
         self.tracker.abandon_where(|key| key.plan_idx() == plan_idx);
     }
 
+    /// Releases per-row-group chunk cache and evicts parent-owned page-index
+    /// and bloom caches for `row_group` once no remaining planned occurrence
+    /// references it.
+    pub(super) fn release_finished_row_group_caches(&mut self, row_group: usize) {
+        self.maybe_evict_row_group_caches(row_group);
+        self.rg_chunks.clear();
+    }
+
+    /// Releases per-reader lazily loaded page indexes, attempted keys, and
+    /// cached bloom filters for `row_group` once no remaining planned
+    /// occurrence references it.
+    fn maybe_evict_row_group_caches(&mut self, row_group: usize) {
+        if self.plan.has_no_remaining_occurrences(row_group) {
+            self.lazy_page_index.evict_row_group(row_group);
+            self.bloom_cache.remove(&row_group);
+            if self.bloom_cache.is_empty() && self.bloom_cache.capacity() > 0 {
+                self.bloom_cache = HashMap::new();
+            }
+        }
+    }
+
+    /// Releases all parent-owned transient caches and their backing storage on
+    /// terminal completion or failure.
+    pub(super) fn clear_transient_caches(&mut self) {
+        if !self.bloom_cache.is_empty() || self.bloom_cache.capacity() > 0 {
+            self.bloom_cache = HashMap::new();
+        }
+        self.rg_chunks.clear();
+        self.lazy_page_index.clear();
+    }
+
     /// The number of rows of `row_group`, per the footer.
     pub(super) fn row_count(&self, row_group: usize) -> Result<usize> {
         let rows = self
-            .metadata
-            .parquet_metadata()
-            .row_groups()
-            .get(row_group)
+            .file
+            .footer_view()
+            .get_row_group(row_group)
             .map(|rg| rg.num_rows())
             .ok_or_else(|| {
                 ParquetError::general_fmt(format_args!("The file has no row group {row_group}"))
@@ -771,11 +869,11 @@ impl Requester for ParquetScan {
     }
 }
 
-/// The error of an answer to a request the scan did not make or no longer
+/// The error of an answer to a request the reader did not make or no longer
 /// awaits.
 fn unknown_request(id: RequestId) -> ParquetError {
     ParquetError::invalid_input_fmt(format_args!(
-        "I/O request {id:?} does not await an answer from the scan"
+        "I/O request {id:?} does not await an answer from the reader"
     ))
 }
 

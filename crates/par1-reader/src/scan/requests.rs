@@ -111,7 +111,7 @@ impl<K: Copy> RequestTracker<K> {
     /// Whether any active request has already been drained to an external
     /// caller and has not yet been completed, declined, or failed.
     ///
-    /// Drivers check this when attaching to a [`ParquetReader`](super::ParquetReader)
+    /// Drivers check this when attaching to a [`ParquetScan`](super::ParquetScan)
     /// so they fail cleanly instead of waiting indefinitely for responses no
     /// driver owns.
     #[inline]

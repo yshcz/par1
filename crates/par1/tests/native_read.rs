@@ -8,8 +8,8 @@ use bytes::Bytes;
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrBuf, IrColumn};
 use par1::{
-    ColumnSelector, Filter, ParquetReader, ParquetWriter, Predicate, Projection, Result,
-    ScalarValue, ScanOptions,
+    ColumnSelector, Filter, ParquetFile, ParquetReader, ParquetWriter, Predicate, Projection,
+    Result, ScalarValue, ScanOptions,
 };
 
 #[test]
@@ -327,7 +327,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
     assert_eq!(actual, expected);
 
     // Sparse Utf8View survival (< 25%) after chained predicates.
-    let meta = ParquetReader::open_metadata(
+    let meta = ParquetFile::open(
         &file,
         OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true)),
     )?;
@@ -350,7 +350,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
             null_allowed: false,
         });
     let mut view_rows = Vec::new();
-    for res in ParquetReader::from_metadata(file, meta, view_opts)? {
+    for res in meta.scan(view_opts)?.into_reader(file) {
         let b = res?;
         let IrData::Utf8View(views) = b.column(2).unwrap().data() else {
             panic!("expected Utf8View");

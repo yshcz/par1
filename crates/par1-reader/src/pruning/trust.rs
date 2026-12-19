@@ -8,14 +8,13 @@
 
 use std::cmp::Ordering;
 
-use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileProperties};
+use par1_format::metadata::{ColumnChunk, ColumnIndex, FileProperties, FooterView};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::{MinMaxEncoding, Statistics};
 use par1_format::types::{ColumnOrder, PhysicalType, SortOrder};
 
 use super::StatisticsTrustPolicy;
-use crate::metadata::value_types::is_float_column;
-use crate::stat_bounds::{FloatBound, cmp_non_float_bounds, has_undefined_order};
+use crate::stat_bounds::{FloatBound, cmp_non_float_bounds, has_undefined_order, is_float_column};
 pub(crate) use crate::stat_bounds::{StatValueRef, decode_stat_bytes};
 use par1_format::F16;
 
@@ -230,12 +229,12 @@ pub(crate) fn trusted_order_for_stats(
 /// be trusted under `policy` (guaranteeing that `row_group_mins`/`maxes` and
 /// `page_mins`/`maxes` are all NULL whenever this returns `false`).
 pub(crate) fn column_min_max_trusted(
-    file_meta: &FileProperties,
-    row_groups: &[par1_format::metadata::RowGroupMetadata],
+    footer: FooterView<'_>,
     leaf: usize,
     descr: &ColumnDescriptor,
     policy: StatisticsTrustPolicy,
 ) -> bool {
+    let file_meta = footer.properties();
     if has_undefined_order(descr) {
         return false;
     }
@@ -254,16 +253,18 @@ pub(crate) fn column_min_max_trusted(
         return true;
     }
     // Otherwise only PARQUET-1026 (`min == max`) on an existing RG can be trusted.
-    row_groups.iter().any(|rg| {
-        rg.get_column(leaf).is_some_and(|chunk| {
-            chunk.statistics().is_some_and(|s| {
-                s.min_max_encoding() == MinMaxEncoding::DeprecatedOnly
-                    && matches!(
-                        (s.min_bytes(), s.max_bytes()),
-                        (Some(min_b), Some(max_b)) if min_b == max_b
-                    )
+    (0..footer.num_row_groups()).any(|rg| {
+        let rg_view = footer.row_group(rg);
+        leaf < rg_view.num_columns()
+            && rg_view.try_column(leaf).is_ok_and(|chunk| {
+                chunk.statistics().is_some_and(|s| {
+                    s.min_max_encoding() == MinMaxEncoding::DeprecatedOnly
+                        && matches!(
+                            (s.min_bytes(), s.max_bytes()),
+                            (Some(min_b), Some(max_b)) if min_b == max_b
+                        )
+                })
             })
-        })
     })
 }
 
@@ -272,7 +273,7 @@ pub(crate) fn resolve_row_group_stats<'a>(
     file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
-    chunk: ColumnChunkRef<'a>,
+    chunk: &'a ColumnChunk<'_>,
     policy: StatisticsTrustPolicy,
 ) -> ResolvedStats<'a> {
     let is_float = is_float_column(descr);

@@ -34,9 +34,9 @@ use super::leaf::{
     LeafBatch, LeafLevels, LeafShape, LevelCost, Limit, NestedLeafDecoder, PAGE_BYTES, ROW_END_BITS,
 };
 use super::{BatchBudget, NestedDecoder, NestedField, plan_rows};
-use crate::driver::ParquetReader;
-use crate::metadata::{OpenOptions, PreparedMetadata};
+use crate::file::ParquetFile;
 use crate::scan::ScanOptions;
+use crate::settings::OpenOptions;
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
 /// The leaf of `optional group l (LIST) { repeated group list { optional
@@ -770,7 +770,7 @@ fn budgets_cut_reads_of_a_field_at_rows() {
         .column(0)
         .clone();
 
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     for target in [1, 20, 90, 1000] {
         let budget = BatchBudget::new(1, usize::MAX).with_target(target);
         let mut reader = nested_reader(&metadata, &file, 0, &budget);
@@ -809,14 +809,14 @@ fn arrow_rs_file(batch: &RecordBatch) -> Bytes {
 }
 
 /// The tree of field `index` of a read of `metadata`.
-fn nested_field(metadata: &PreparedMetadata, index: usize) -> NestedField {
+fn nested_field(metadata: &ParquetFile, index: usize) -> NestedField {
     NestedField::new(&metadata.leaf_mapping().mapping().fields()[index]).unwrap()
 }
 
 /// The reader of field `index` of `file`, row group 0, as the decoder
 /// makes it, with batches of `budget`.
 fn nested_reader(
-    metadata: &PreparedMetadata,
+    metadata: &ParquetFile,
     file: &Bytes,
     index: usize,
     budget: &BatchBudget,
@@ -854,22 +854,22 @@ fn nested_reader(
 
 /// The batches of a read of `file` by par1, as `metadata` reads it.
 fn read_par1(
-    metadata: PreparedMetadata,
+    metadata: ParquetFile,
     file: &Bytes,
     batch_size: usize,
     offset: usize,
     max_row_bytes: usize,
 ) -> Result<Vec<RecordBatch>> {
-    ParquetReader::from_metadata(
-        file.clone(),
-        metadata,
-        ScanOptions::new()
-            .with_batch_size(batch_size)
-            .with_offset(offset)
-            .with_max_row_bytes(max_row_bytes),
-    )?
-    .map(|batch| batch.and_then(par1_arrow::convert::batch_to_arrow))
-    .collect()
+    metadata
+        .scan(
+            ScanOptions::new()
+                .with_batch_size(batch_size)
+                .with_offset(offset)
+                .with_max_row_bytes(max_row_bytes),
+        )?
+        .into_reader(file.clone())
+        .map(|batch| batch.and_then(par1_arrow::convert::batch_to_arrow))
+        .collect()
 }
 
 /// Asserts that the first columns of `batches` hold `expected`, in order.
@@ -916,7 +916,7 @@ fn a_row_past_the_limit_is_an_error_and_a_skip_passes_it() {
     let batch = RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap();
     let file = arrow_rs_file(&batch);
     assert!(file.len() < 4096, "{} bytes", file.len());
-    let metadata = || ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let metadata = || ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let expected = batch.column(0).clone();
 
     for batch_size in [1, 8192] {
@@ -952,7 +952,7 @@ fn fixed_size_list_padding_is_budgeted() {
             DataType::FixedSizeList(item.clone(), size),
             true,
         )]));
-        ParquetReader::open_metadata(&file, OpenOptions::default())
+        ParquetFile::open(&file, OpenOptions::default())
             .unwrap()
             .with_requested_schema(&par1_arrow::schema_from_arrow(&schema).unwrap())
             .unwrap()
@@ -1034,7 +1034,7 @@ fn every_leaf_plans() {
     let s = StructArray::new(fields, vec![Arc::new(empty), Arc::new(full)], None);
     let batch = RecordBatch::try_from_iter([("s", Arc::new(s) as ArrayRef)]).unwrap();
     let file = arrow_rs_file(&batch);
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let target = 64 << 10;
     let budget = BatchBudget::new(1, 1 << 30).with_target(target);
     let mut reader = nested_reader(&metadata, &file, 0, &budget);
@@ -1105,7 +1105,7 @@ fn estimates_bound_the_arrays_at_any_depth_inner() {
         let batch = RecordBatch::try_from_iter([("l", Arc::clone(&column))]).unwrap();
         let file = arrow_rs_file(&batch);
         assert!(file.len() < 64 << 10, "{}", file.len());
-        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())
+        let metadata = ParquetFile::open(&file, OpenOptions::default())
             .unwrap()
             .with_schema_hint(&par1_arrow::schema_from_arrow(batch.schema_ref()).unwrap())
             .unwrap();
@@ -1167,7 +1167,7 @@ fn lopsided_leaves_share_the_target() {
     let s = StructArray::new(fields, vec![Arc::new(a), Arc::new(b)], None);
     let batch = RecordBatch::try_from_iter([("s", Arc::new(s) as ArrayRef)]).unwrap();
     let file = arrow_rs_file(&batch);
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let field = nested_field(&metadata, 0);
     let target = 32 << 10;
     let budget = BatchBudget::new(field.weight(), 1 << 30).with_target(target);
@@ -1214,7 +1214,7 @@ fn the_limit_on_one_row_is_shared_by_the_columns() {
     let batch = big_rows(2, 300_000);
     let file = arrow_rs_file(&batch);
     assert!(file.len() < 64 << 10, "{}", file.len());
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let max_row = 1 << 20;
     let budget = BatchBudget::new(6, max_row);
     let name = || "the row".to_string();
@@ -1270,7 +1270,7 @@ fn value_bytes_of_byte_arrays_shorten_batches() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let file = Bytes::from(out);
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let target = 64 << 10;
     let budget = BatchBudget::new(1, 1 << 30).with_target(target);
     let mut reader = nested_reader(&metadata, &file, 0, &budget);
@@ -1312,7 +1312,7 @@ fn estimates_of_dictionaries_and_fixed_size_lists() {
     let file = arrow_rs_file(&batch);
     let open = |data_type: DataType| {
         let schema = Arc::new(Schema::new(vec![Field::new("l", data_type, true)]));
-        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())
+        let metadata = ParquetFile::open(&file, OpenOptions::default())
             .unwrap()
             .with_requested_schema(&par1_arrow::schema_from_arrow(&schema).unwrap())
             .unwrap();
@@ -1386,7 +1386,7 @@ fn elements_for(shape: &LeafShape, bytes: u64) -> usize {
 fn the_limit_on_one_row_does_not_depend_on_the_batch_size() {
     let cap: u64 = 1 << 20;
     let probe = arrow_rs_file(&two_lists(1, 1, &[1]));
-    let metadata = ParquetReader::open_metadata(&probe, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&probe, OpenOptions::default()).unwrap();
     let field = nested_field(&metadata, 0);
     let elements = |leaf: usize, share: f64| {
         elements_for(&field.leaves[leaf].shape, (cap as f64 * share) as u64)
@@ -1400,7 +1400,7 @@ fn the_limit_on_one_row_does_not_depend_on_the_batch_size() {
         &[elements(1, 0.1), elements(1, 0.1), elements(1, 0.75)],
     );
     let file = arrow_rs_file(&fits);
-    let open = || ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let open = || ParquetFile::open(&file, OpenOptions::default()).unwrap();
     for batch_size in 1..=rows {
         let ours = read_par1(open(), &file, batch_size, 0, cap as usize)
             .unwrap_or_else(|e| panic!("batch size {batch_size}: {e}"));
@@ -1413,7 +1413,7 @@ fn the_limit_on_one_row_does_not_depend_on_the_batch_size() {
         &[elements(1, 0.1), elements(1, 0.1), elements(1, 0.85)],
     );
     let file = arrow_rs_file(&past);
-    let open = || ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let open = || ParquetFile::open(&file, OpenOptions::default()).unwrap();
     for batch_size in 1..=rows {
         let e = read_par1(open(), &file, batch_size, 0, cap as usize).unwrap_err();
         let message = e.to_string();
@@ -1446,7 +1446,7 @@ fn the_buffer_of_levels_ahead_is_drained_and_shrunk() {
     );
     let batch = RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap();
     let file = arrow_rs_file(&batch);
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let budget = BatchBudget::new(1, 1 << 30);
     let mut reader = nested_reader(&metadata, &file, 0, &budget);
     let expected = batch.column(0);
@@ -1504,7 +1504,7 @@ fn flat_struct_reads_across_all_valid_and_nullable_pages() {
     let s1 = StructArray::new(fields.clone(), vec![a1, b1], None);
     let batch1 = RecordBatch::try_from_iter([("s", Arc::new(s1) as ArrayRef)]).unwrap();
     let file1 = write_multi_page(&batch1);
-    let meta1 = ParquetReader::open_metadata(&file1, OpenOptions::default()).unwrap();
+    let meta1 = ParquetFile::open(&file1, OpenOptions::default()).unwrap();
     let budget = BatchBudget::new(1, 1 << 30);
     let mut reader1 = nested_reader(&meta1, &file1, 0, &budget);
     let got1 = reader1.read(rows).unwrap();
@@ -1531,7 +1531,7 @@ fn flat_struct_reads_across_all_valid_and_nullable_pages() {
     let s2 = StructArray::new(fields, vec![a2, b2], Some(struct_nulls));
     let batch2 = RecordBatch::try_from_iter([("s", Arc::new(s2) as ArrayRef)]).unwrap();
     let file2 = write_multi_page(&batch2);
-    let meta2 = ParquetReader::open_metadata(&file2, OpenOptions::default()).unwrap();
+    let meta2 = ParquetFile::open(&file2, OpenOptions::default()).unwrap();
     let mut reader2 = nested_reader(&meta2, &file2, 0, &budget);
     let got2 = reader2.read(rows).unwrap();
     assert_eq!(got2.as_ref(), batch2.column(0).as_ref());
@@ -1680,7 +1680,7 @@ fn read_selected_matches_reference_across_masks_schemas_and_tight_budgets() {
     ];
 
     for file in &files {
-        let metadata = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
+        let metadata = ParquetFile::open(file, OpenOptions::default()).unwrap();
 
         for col_idx in [0usize, 1] {
             for (name, bits) in &masks {
@@ -1782,7 +1782,7 @@ fn read_selected_enforces_max_row_bytes_only_on_surviving_rows() {
     ));
     let batch = RecordBatch::try_from_iter([("l", col)]).unwrap();
     let file = arrow_rs_file(&batch);
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
     // Limit smaller than row 1 (~4000 * 6B = 24 KB + page), large enough for rows 0 and 2.
     let tight_budget = BatchBudget::new(1, 8_192);
@@ -1833,7 +1833,7 @@ fn read_selected_batched_enforces_max_row_bytes_and_skips_huge_unselected_rows()
         ));
         let batch = RecordBatch::try_from_iter([("l", col)]).unwrap();
         let file = arrow_rs_file(&batch);
-        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+        let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let tight_budget = BatchBudget::new(1, 8_192);
 
         // 1. `[true, false, true]`: tiny row 0 taken first, then huge unselected
@@ -1904,7 +1904,7 @@ fn read_selected_splits_large_string_lists_under_tight_budget() {
     ));
     let batch = RecordBatch::try_from_iter([("big_strs", Arc::clone(&col))]).unwrap();
     let file = arrow_rs_file(&batch);
-    let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
     // Select 10 scattered rows (~80 KiB total string bytes) under a 16 KiB
     // soft target so `retained_bytes` must account for `value_bits` and split
@@ -2085,7 +2085,7 @@ fn read_selected_batched_mask_matches_reference_across_selectivities_and_budgets
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let file = Bytes::from(buf);
-        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+        let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
         for col_idx in 0..2 {
             for (name, bits) in &masks {

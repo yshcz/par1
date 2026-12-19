@@ -1,22 +1,20 @@
 //! Read Parquet files into Arrow record batches.
 //!
-//! Reuse [`PreparedMetadata`] across scans of the same file. Configure
-//! projection, [`Filter`] predicates, row selections, offsets, limits, and
+//! Reuse [`ParquetFile`] across scans of the same file. Configure
+//! [`Projection`], [`Filter`] predicates, row selections, offsets, limits, and
 //! batch size for each scan with [`ScanOptions`].
 //!
-//! - Pull-driven scanning: [`ParquetScan`] and [`IoScheduler`] let callers
-//!   schedule physical reads externally and decode batches in place via
-//!   [`ParquetScan::poll_batch`]. To decode row groups in parallel across
-//!   threads or tasks, clone [`PreparedMetadata`] and drive independent
-//!   [`ParquetScan`] instances with disjoint row-group plans.
+//! - Pull-driven scanning: [`ParquetFile::scan`] builds a [`ParquetScan`] that
+//!   emits [`IoRequest`] byte ranges for [`IoScheduler`] or custom drivers,
+//!   decoding batches in place via [`ParquetScan::poll_batch`]. To decode
+//!   row groups in parallel across threads or tasks, clone [`ParquetFile`] and
+//!   run independent [`ParquetScan`]s with disjoint row-group plans.
 //! - Synchronous reading: [`ParquetReader`] (built via
-//!   [`ParquetReader::open`], [`ParquetReader::open_with`],
-//!   [`ParquetReader::from_metadata`], or [`ParquetScan::into_reader`]) drives
-//!   I/O and yields Arrow `RecordBatch`es via [`Iterator`] over any [`ReadAt`]
-//!   source.
+//!   [`ParquetReader::open`], [`ParquetReader::open_with`], or
+//!   [`ParquetScan::into_reader`]) drives I/O and yields Arrow
+//!   `RecordBatch`es via [`Iterator`] over any [`ReadAt`] source.
 //! - Asynchronous reading: [`AsyncParquetReader`] (built via
-//!   [`AsyncParquetReader::open`], [`AsyncParquetReader::open_with`],
-//!   [`AsyncParquetReader::from_metadata`], or
+//!   [`AsyncParquetReader::open`], [`AsyncParquetReader::open_with`], or
 //!   [`ParquetScan::into_async_reader`]) pipelines I/O and yields Arrow
 //!   `RecordBatch`es via [`AsyncParquetReader::next_batch`] over any
 //!   [`AsyncReadAt`] source.
@@ -25,8 +23,8 @@
 //!
 //! All primary reader types are re-exported flat at `par1_arrow::reader::*`
 //! for convenience, and are also grouped into categorized submodules
-//! ([`driver`], [`scan`], [`metadata`], [`filter`], [`selection`],
-//! [`settings`], [`io`], and [`pruning`]).
+//! ([`driver`], [`scan`], [`metadata`], [`file`](mod@file), [`filter`],
+//! [`selection`], [`settings`], [`io`], and [`pruning`]).
 //!
 //! # Example
 //!
@@ -38,7 +36,7 @@
 //! use arrow_array::{Int64Array, RecordBatch, StringArray};
 //! use arrow_schema::{DataType, Field, Schema};
 //! use bytes::Bytes;
-//! use par1_arrow::reader::{OpenOptions, ParquetReader, Projection, ScanOptions, col};
+//! use par1_arrow::reader::{OpenOptions, ParquetFile, Projection, ScanOptions, col};
 //! use par1_arrow::writer::ParquetWriter;
 //!
 //! let schema = Arc::new(Schema::new(vec![
@@ -56,27 +54,26 @@
 //! let mut writer = ParquetWriter::try_new(&mut buf, schema)?;
 //! writer.write(&batch)?;
 //! writer.finish()?;
-//! let file = Bytes::from(buf);
+//! let bytes = Bytes::from(buf);
 //!
-//! // Open footer metadata once and reuse it across multiple reads.
-//! let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())?;
+//! // Open file metadata once and reuse it across multiple reads.
+//! let file = ParquetFile::open(&bytes, OpenOptions::default())?;
 //!
 //! let options = ScanOptions::new()
 //!     .with_projection(Projection::names(["name"]))
 //!     .with_filter(col("id").ge(3i64));
-//! let filtered: Vec<RecordBatch> =
-//!     ParquetReader::from_metadata(file.clone(), metadata.clone(), options)?
-//!         .collect::<Result<_, _>>()?;
+//! let filtered: Vec<RecordBatch> = file
+//!     .scan(options)?
+//!     .into_reader(bytes.clone())
+//!     .collect::<Result<_, _>>()?;
 //! let matched_rows: usize = filtered.iter().map(RecordBatch::num_rows).sum();
 //! assert_eq!(matched_rows, 2);
 //! assert_eq!(filtered[0].num_columns(), 1);
 //! assert_eq!(filtered[0].schema().field(0).name(), "name");
 //!
-//! let count_only = ParquetReader::from_metadata(
-//!     file,
-//!     metadata,
-//!     ScanOptions::new().with_projection(Projection::None),
-//! )?;
+//! let count_only = file
+//!     .scan(ScanOptions::new().with_projection(Projection::None))?
+//!     .into_reader(bytes);
 //! let all_rows: usize = count_only
 //!     .collect::<Result<Vec<_>, _>>()?
 //!     .iter()
@@ -96,7 +93,7 @@ pub mod pruning;
 mod settings_impl;
 
 pub use decode::{AsyncParquetReader, ParquetReader, ParquetScan, ScanOptions};
-pub use fields::{LeafMapping, MetadataDecoder, OpenOptions, PreparedMetadata, SchemaOptions};
+pub use fields::{LeafMapping, MetadataLoader, OpenOptions, ParquetFile, SchemaOptions};
 
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
 pub use settings_impl::{
@@ -104,6 +101,9 @@ pub use settings_impl::{
 };
 
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
+pub use par1_reader::file::{
+    ColumnChunk, PageIndexKind, PageIndexProvider, ParquetFooter, SharedPageIndex, SparsePageIndex,
+};
 pub use par1_reader::filter::{
     ColumnCondition, ColumnSelector, DynamicFilter, FilterOrder, Predicate, ScalarValue, col,
 };
@@ -112,13 +112,13 @@ pub use par1_reader::io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
     RangeKind, ReadAt, RequestId,
 };
-pub use par1_reader::metadata::{
-    BloomFilterLoader, FieldMatching, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
-    ParquetPageIndex, Utf8Mode,
-};
+pub use par1_reader::metadata::{BloomFilterLoader, PageIndexLoader};
 pub use par1_reader::scan::{MemoryUsage, ScanMetrics, ScanPoll, SkipReason};
 pub use par1_reader::selection::RowSelector;
-pub use par1_reader::settings::{FetchPolicy, Projection, PruningOptions};
+pub use par1_reader::settings::{
+    FetchPolicy, FieldMatching, FooterOptions, PageIndexPolicy, Projection, PruningOptions,
+    Utf8Mode,
+};
 
 /// Synchronous and asynchronous Arrow drivers.
 pub mod driver {
@@ -130,12 +130,16 @@ pub mod scan {
     pub use super::{MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason};
 }
 
-/// File metadata and pull-driven metadata loaders.
+/// Pull-driven metadata, page-index, and Bloom filter loaders.
 pub mod metadata {
+    pub use super::{BloomFilterLoader, MetadataLoader, PageIndexLoader};
+}
+
+/// Shared file metadata and page-index lookup.
+pub mod file {
     pub use super::{
-        BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenOptions,
-        PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, PreparedMetadata,
-        SchemaOptions, Utf8Mode,
+        ColumnChunk, LeafMapping, PageIndexKind, PageIndexProvider, ParquetFile, ParquetFooter,
+        SharedPageIndex, SparsePageIndex,
     };
 }
 
@@ -152,9 +156,12 @@ pub mod selection {
     pub use super::{RowSelection, RowSelector};
 }
 
-/// Read settings.
+/// Read and open settings.
 pub mod settings {
-    pub use super::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
+    pub use super::{
+        FetchPolicy, FieldMatching, FooterOptions, OpenOptions, PageIndexPolicy, Projection,
+        PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
+    };
 }
 
 // Keep the concurrency and sharing guarantees of the public Arrow API.
@@ -166,15 +173,20 @@ const _: () = {
     send_static::<ParquetScan>();
     send_static::<ParquetReader<std::fs::File>>();
     send_static::<AsyncParquetReader<Box<dyn AsyncReadAt>>>();
-    send_sync_static::<PreparedMetadata>();
+    send_sync_static::<ParquetFile>();
+    send_sync_static::<ParquetFooter>();
     send_sync_static::<OpenOptions>();
+    send_sync_static::<FooterOptions>();
     send_sync_static::<SchemaOptions>();
     send_static::<ScanOptions>();
+    send_static::<MetadataLoader>();
     send_sync_static::<Filter>();
     send_sync_static::<dyn ArrayFilter>();
     send_sync_static::<dyn BatchFilter>();
-    clone::<PreparedMetadata>();
+    clone::<ParquetFile>();
+    clone::<ParquetFooter>();
     clone::<OpenOptions>();
+    clone::<FooterOptions>();
     clone::<SchemaOptions>();
     clone::<ScanOptions>();
 };

@@ -44,8 +44,8 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetReader, Predicate,
-    PreparedMetadata, Projection, ScalarValue, ScanOptions, SchemaOptions,
+    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate, Projection,
+    ScalarValue, ScanOptions, SchemaOptions,
 };
 use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
@@ -474,14 +474,14 @@ fn load_parquet_metadata(bytes: &Bytes) -> ArrowReaderMetadata {
         .expect("parquet metadata schema remap failed")
 }
 
-fn load_par1_metadata(bytes: &Bytes) -> PreparedMetadata {
+fn load_par1_metadata(bytes: &Bytes) -> ParquetFile {
     let schema = SchemaOptions::new()
         .with_force_view_types(true)
         .with_binary_as_string(true);
     let options = OpenOptions::new()
         .with_page_index(PageIndexPolicy::Optional)
         .with_schema(schema);
-    ParquetReader::open_metadata(bytes, options).expect("par1 metadata loading failed")
+    ParquetFile::open(bytes, options).expect("par1 metadata loading failed")
 }
 
 fn column_index(schema: &SchemaDescriptor, name: &str) -> usize {
@@ -498,7 +498,7 @@ fn column_index(schema: &SchemaDescriptor, name: &str) -> usize {
 struct Fixture {
     bytes: Bytes,
     pq_meta: ArrowReaderMetadata,
-    par1_meta: PreparedMetadata,
+    par1_meta: ParquetFile,
     custom_file: bool,
 }
 
@@ -640,9 +640,11 @@ impl<'a> PreparedQuery<'a> {
         for filter in &self.par1_filters {
             options = options.with_filter(filter.clone());
         }
-        let reader =
-            ParquetReader::from_metadata(fixture.bytes.clone(), fixture.par1_meta.clone(), options)
-                .unwrap();
+        let reader = fixture
+            .par1_meta
+            .scan(options)
+            .unwrap()
+            .into_reader(fixture.bytes.clone());
         let mut rows = 0;
         for batch in reader {
             let batch = black_box(batch.unwrap());

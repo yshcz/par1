@@ -213,12 +213,12 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 
 #[test]
 fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
-    use crate::{ColumnSelector, Filter, ParquetReader, Projection, ScanOptions};
+    use crate::{ColumnSelector, Filter, ParquetFile, Projection, ScanOptions};
     use par1_ir::bitmap::BitBuilder;
     use par1_ir::schema::IrType;
 
     let (file, _) = two_rg_file();
-    let meta = ParquetReader::open_metadata(&file, Default::default()).unwrap();
+    let meta = ParquetFile::open(&file, Default::default()).unwrap();
     let evaluator = |column: &par1_ir::IrColumn, data_type: &IrType| {
         assert_eq!(*data_type, IrType::Int64);
         let values = column.as_scalar_slice::<i64>().expect("expected INT64");
@@ -228,18 +228,18 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
         }
         Ok(selected.finish_bit_buf())
     };
-    let mut reader = ParquetReader::from_metadata(
-        file,
-        meta,
-        ScanOptions::new()
-            .with_projection(Projection::names(["id"]))
-            .with_filter(Filter::Column {
-                column: ColumnSelector::Name("id".into()),
-                filter: Arc::new(evaluator),
-            })
-            .with_batch_size(7),
-    )
-    .unwrap();
+    let mut reader = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["id"]))
+                .with_filter(Filter::Column {
+                    column: ColumnSelector::Name("id".into()),
+                    filter: Arc::new(evaluator),
+                })
+                .with_batch_size(7),
+        )
+        .unwrap()
+        .into_reader(file);
     let schema = Arc::clone(reader.schema());
     let mut seen = Vec::new();
     for batch in reader.by_ref() {
@@ -262,14 +262,14 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
 #[test]
 fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
     use super::ScanPoll;
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
-    use crate::metadata::OpenOptions;
     use crate::scan::ScanOptions;
+    use crate::settings::OpenOptions;
     use crate::{FetchPolicy, ParquetScan, PruningOptions};
 
     let (file, _) = two_rg_file();
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
         for (limit, expected) in [(Some(1), None), (None, Some(0.5))] {
             let mut options = ScanOptions::new()
@@ -319,10 +319,10 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
 
     use super::row_group::FetchPhase;
     use super::{ScanPhase, ScanPoll};
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
-    use crate::metadata::{OpenOptions, PageIndexPolicy};
     use crate::scan::ScanOptions;
+    use crate::settings::{OpenOptions, PageIndexPolicy};
     use crate::{FetchPolicy, ParquetScan, Projection, PruningOptions};
 
     const ROWS: usize = 192;
@@ -348,7 +348,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     writer.finish().unwrap();
     let file = Bytes::from(out);
     let open = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let meta = ParquetReader::open_metadata(&file, open).unwrap();
+    let meta = ParquetFile::open(&file, open).unwrap();
     assert_eq!(
         meta.page_index()
             .unwrap()
@@ -480,12 +480,12 @@ fn filter_first_prefetch_options(filter_a: bool) -> super::ScanOptions {
 fn declined_prefetch_recovers_via_single_required_upgrade() {
     use super::ScanPoll;
     use crate::ParquetScan;
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::io::IoIntent;
-    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::settings::{OpenOptions, PageIndexPolicy};
 
     let (file, expected) = two_rg_indexed_file();
-    let meta = ParquetReader::open_metadata(
+    let meta = ParquetFile::open(
         &file,
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
@@ -606,13 +606,13 @@ fn failed_prefetch_recovers_like_decline_while_required_failures_end_read() {
 
     use super::ScanPoll;
     use crate::ParquetScan;
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::io::IoIntent;
-    use crate::metadata::{OpenOptions, PageIndexPolicy};
     use crate::scan::ScanOptions;
+    use crate::settings::{OpenOptions, PageIndexPolicy};
 
     let (file, expected) = two_rg_indexed_file();
-    let meta = ParquetReader::open_metadata(
+    let meta = ParquetFile::open(
         &file,
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
@@ -722,12 +722,12 @@ fn abandoned_prefetch_and_required_requests_preserve_memory_accounting() {
 
     use super::{ScanPoll, SkipReason};
     use crate::ParquetScan;
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::io::IoIntent;
-    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::settings::{OpenOptions, PageIndexPolicy};
 
     let (file, _) = two_rg_indexed_file();
-    let meta = ParquetReader::open_metadata(
+    let meta = ParquetFile::open(
         &file,
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
@@ -815,12 +815,12 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
 
     use super::{ScanPoll, SkipReason};
     use crate::ParquetScan;
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::io::IoIntent;
-    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::settings::{OpenOptions, PageIndexPolicy};
 
     let (file, expected) = two_rg_indexed_file();
-    let meta = ParquetReader::open_metadata(
+    let meta = ParquetFile::open(
         &file,
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
@@ -1017,12 +1017,12 @@ fn duplicate_row_group_plan_routes_strictly_by_plan_idx() {
 fn filter_first_request_ledger_counts_undrained_and_in_flight_bytes() {
     use super::ScanPoll;
     use crate::ParquetScan;
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::io::IoIntent;
-    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::settings::{OpenOptions, PageIndexPolicy};
 
     let (file, _) = two_rg_indexed_file();
-    let meta = ParquetReader::open_metadata(
+    let meta = ParquetFile::open(
         &file,
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
@@ -1073,11 +1073,11 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
     use super::row_group::FetchPhase;
     use super::{ScanPhase, ScanPoll};
     use crate::ParquetScan;
-    use crate::driver::ParquetReader;
-    use crate::metadata::{OpenOptions, PageIndexPolicy};
+    use crate::file::ParquetFile;
+    use crate::settings::{OpenOptions, PageIndexPolicy};
 
     let (file, _) = two_rg_indexed_file();
-    let meta = ParquetReader::open_metadata(
+    let meta = ParquetFile::open(
         &file,
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
@@ -1123,7 +1123,7 @@ fn sparse_buffered_bytes_drop_after_pages_are_consumed() {
         panic!("expected window 0 batch");
     };
     assert_eq!(batch.num_rows(), 10);
-    assert_eq!(decoder.next_row_group(), Some(1));
+    assert_eq!(decoder.peek_row_group_index(), Some(1));
     let ScanPhase::Reading(stage) = &decoder.active else {
         panic!("expected FilterFirst stage paused before window 1");
     };
@@ -1147,12 +1147,12 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use par1_ir::{BitBuf, IrBatch};
 
     use crate::decode::{AdaptiveFeedback, FilterMetrics, cold_filter_keys, rank_adaptive_filters};
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
         ColumnFilter, ColumnSelector, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue,
     };
-    use crate::metadata::OpenOptions;
+    use crate::settings::OpenOptions;
     use crate::settings::Projection;
 
     struct DummyArrayFilter;
@@ -1204,7 +1204,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     writer.write(&batch).unwrap();
     writer.finish().unwrap();
     let bytes = Bytes::from(out);
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
 
     // Synthesize controlled RowGroupMetadata sizes & encoding_stats to verify
     // every cold-start tier, compressed-size tie-break, and registration tie-break.
@@ -1301,7 +1301,19 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         utf8_replace: false,
     };
     let compiled = FilterPlan::compile(&ctl, &filters, FilterOrder::Adaptive).unwrap();
-    let keys = cold_filter_keys(&compiled, &rg_meta, meta.parquet_schema());
+    let synth_footer = par1_format::metadata::DecodedFooter::new(
+        meta.properties().clone(),
+        Arc::clone(meta.footer().schema_ptr()),
+        Arc::from([rg_meta]),
+    );
+    let mut rg_chunks = crate::file::footer::RowGroupChunkCache::new();
+    let keys = cold_filter_keys(
+        &compiled,
+        par1_format::metadata::FooterView::from_eager(&synth_footer),
+        0,
+        &mut rg_chunks,
+    )
+    .unwrap();
 
     // Expected cold-start order:
     // tier 0: id 7 (IsNull)
@@ -1430,17 +1442,17 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
     use arrow_array::{Int64Array, StringViewArray};
     use par1_ir::IrData;
 
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::{ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue};
-    use crate::metadata::{OpenOptions, SchemaOptions};
     use crate::scan::ScanOptions;
+    use crate::settings::{OpenOptions, SchemaOptions};
     use crate::{FetchPolicy, Projection, PruningOptions};
 
     const ROWS: i64 = 20_000;
     const BATCH: usize = 128;
     let file = sparse_filter_file(ROWS);
     let config = OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
-    let meta = ParquetReader::open_metadata(&file, config).unwrap();
+    let meta = ParquetFile::open(&file, config).unwrap();
     let want: Vec<i64> = (0..ROWS)
         .filter(|i| i % 37 == 0 && !(2000..5000).contains(i) && i % 2 == 0)
         .collect();
@@ -1464,8 +1476,7 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
             if let Some(limit) = limit {
                 options = options.with_limit(limit);
             }
-            let mut reader =
-                ParquetReader::from_metadata(file.clone(), meta.clone(), options).unwrap();
+            let mut reader = meta.scan(options).unwrap().into_reader(file.clone());
             let mut convert =
                 par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(reader.schema()))
                     .unwrap();
@@ -1513,12 +1524,12 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     use par1_arrow::writer::{ParquetWriter, WriteOptions};
     use par1_ir::IrData;
 
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::{
         ColumnFilter, ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue,
     };
-    use crate::metadata::{OpenOptions, SchemaOptions};
     use crate::scan::ScanOptions;
+    use crate::settings::{OpenOptions, SchemaOptions};
     use crate::{FetchPolicy, Projection, PruningOptions};
 
     struct ContainsMarker;
@@ -1598,7 +1609,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     let file = Bytes::from(out);
 
     let config = OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
-    let meta = ParquetReader::open_metadata(&file, config).unwrap();
+    let meta = ParquetFile::open(&file, config).unwrap();
 
     // Case 1: Materialized FilterAndOutput (`url` via Column hook) + FilterOnly
     // (`gate == 0` creating empty windows where `url` stays Undecoded) +
@@ -1609,30 +1620,30 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     assert!(want_case1.len() > 20 && want_case1.len() < BATCH);
     for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
         for batch_bytes in [64 << 20, 4096] {
-            let mut reader = ParquetReader::from_metadata(
-                file.clone(),
-                meta.clone(),
-                ScanOptions::new()
-                    .with_projection(Projection::names(["url", "id", "payload"]))
-                    .with_filters([
-                        Filter::Pred {
-                            column: ColumnSelector::Name("gate".into()),
-                            pred: Predicate::Eq(ScalarValue::Int32(0)),
-                            null_allowed: false,
-                        },
-                        Filter::Column {
-                            column: ColumnSelector::Name("url".into()),
-                            filter: Arc::new(ContainsMarker),
-                        },
-                    ])
-                    .with_filter_order(order)
-                    .with_fetch_policy(FetchPolicy::RowGroup)
-                    .with_pruning(PruningOptions::DECODE_ONLY)
-                    .with_batch_size(BATCH)
-                    .with_batch_bytes(batch_bytes)
-                    .with_window_bytes(2048),
-            )
-            .unwrap();
+            let mut reader = meta
+                .scan(
+                    ScanOptions::new()
+                        .with_projection(Projection::names(["url", "id", "payload"]))
+                        .with_filters([
+                            Filter::Pred {
+                                column: ColumnSelector::Name("gate".into()),
+                                pred: Predicate::Eq(ScalarValue::Int32(0)),
+                                null_allowed: false,
+                            },
+                            Filter::Column {
+                                column: ColumnSelector::Name("url".into()),
+                                filter: Arc::new(ContainsMarker),
+                            },
+                        ])
+                        .with_filter_order(order)
+                        .with_fetch_policy(FetchPolicy::RowGroup)
+                        .with_pruning(PruningOptions::DECODE_ONLY)
+                        .with_batch_size(BATCH)
+                        .with_batch_bytes(batch_bytes)
+                        .with_window_bytes(2048),
+                )
+                .unwrap()
+                .into_reader(file.clone());
             let mut convert =
                 par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(reader.schema()))
                     .unwrap();
@@ -1711,22 +1722,22 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     // OutputOnly (`id`, `payload`).
     let want_case2: Vec<i64> = (0..ROWS).filter(|i| i % 37 == 0).collect();
     assert!(want_case2.len() > 80 && want_case2.len() < BATCH);
-    let mut reader = ParquetReader::from_metadata(
-        file,
-        meta,
-        ScanOptions::new()
-            .with_projection(Projection::names(["phrase", "id", "payload"]))
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("phrase".into()),
-                pred: Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
-                null_allowed: false,
-            })
-            .with_fetch_policy(FetchPolicy::RowGroup)
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_batch_size(BATCH)
-            .with_window_bytes(4096),
-    )
-    .unwrap();
+    let mut reader = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["phrase", "id", "payload"]))
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("phrase".into()),
+                    pred: Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+                    null_allowed: false,
+                })
+                .with_fetch_policy(FetchPolicy::RowGroup)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_batch_size(BATCH)
+                .with_window_bytes(4096),
+        )
+        .unwrap()
+        .into_reader(file);
     let mut convert =
         par1_arrow::convert::ArrowBatchConverter::try_new(Arc::clone(reader.schema())).unwrap();
     let (mut got_phrases, mut got_ids, mut got_payloads) = (Vec::new(), Vec::new(), Vec::new());
@@ -1784,10 +1795,10 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
 #[test]
 fn remote_bloom_filters_are_batched_across_row_groups() {
     use super::{ParquetScan, ScanOptions, ScanPoll, SkipReason};
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::io::{IoHints, IoIntent};
-    use crate::metadata::OpenOptions;
+    use crate::settings::OpenOptions;
     use crate::settings::PruningOptions;
     use arrow_array::Int64Array;
 
@@ -1807,11 +1818,12 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     }
     writer.close().unwrap();
     let file = Bytes::from(out);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
-    assert_eq!(meta.parquet_metadata().num_row_groups(), 3);
+    let meta = ParquetFile::open(&file, OpenOptions::new()).unwrap();
+    assert_eq!(meta.num_row_groups(), 3);
+    let decoded = meta.footer().as_decoded().unwrap();
     assert!(
         (0..3).all(|rg| {
-            meta.parquet_metadata()
+            decoded
                 .row_group(rg)
                 .column(0)
                 .bloom_filter_length()
@@ -1993,9 +2005,9 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
     use super::{ParquetScan, ScanOptions, ScanPoll};
-    use crate::ParquetReader;
+    use crate::ParquetFile;
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
-    use crate::metadata::OpenOptions;
+    use crate::settings::OpenOptions;
     use crate::settings::{FetchPolicy, Projection, PruningOptions};
 
     let schema = Arc::new(Schema::new(vec![
@@ -2028,7 +2040,7 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
     }
     writer.finish().unwrap();
     let file = Bytes::from(out);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::new()).unwrap();
 
     let mut decoder = ParquetScan::try_new(
         meta,
@@ -2095,9 +2107,9 @@ fn limit_and_offset_preserve_pre_budget_rows_decoded_and_survival_ratio() {
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
     use super::{ParquetScan, ScanOptions, ScanPhase, ScanPoll, SkipReason};
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::{ColumnSelector, Filter};
-    use crate::metadata::OpenOptions;
+    use crate::settings::OpenOptions;
     use crate::settings::PruningOptions;
 
     const ROWS: usize = 1000;
@@ -2123,7 +2135,7 @@ fn limit_and_offset_preserve_pre_budget_rows_decoded_and_survival_ratio() {
     writer.write(&batch).unwrap();
     writer.finish().unwrap();
     let file = Bytes::from(out);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::new()).unwrap();
 
     let every_third = Arc::new(|col: &par1_ir::IrColumn, _ty: &par1_ir::schema::IrType| {
         let vals = col.as_scalar_slice::<i64>().unwrap();
@@ -2192,7 +2204,7 @@ fn limit_and_offset_preserve_pre_budget_rows_decoded_and_survival_ratio() {
     writer_paged.write(&batch).unwrap();
     writer_paged.finish().unwrap();
     let file_paged = Bytes::from(out_paged);
-    let meta_paged = ParquetReader::open_metadata(&file_paged, OpenOptions::new()).unwrap();
+    let meta_paged = ParquetFile::open(&file_paged, OpenOptions::new()).unwrap();
 
     let first_three_pages = Arc::new(|col: &par1_ir::IrColumn, _ty: &par1_ir::schema::IrType| {
         let vals = col.as_scalar_slice::<i64>().unwrap();
@@ -2360,10 +2372,10 @@ fn batch_releases_row_selection_cursor_storage_after_drain() {
     use par1_arrow::writer::{ParquetWriter, WriteOptions};
 
     use super::{MemoryUsage, ParquetScan, ScanOptions, ScanPhase, ScanPoll};
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
-    use crate::metadata::OpenOptions;
     use crate::selection::{RowSelection, RowSelector};
+    use crate::settings::OpenOptions;
     use crate::settings::{PruningOptions, RowGroupSpec};
 
     const ROWS: usize = 20_000;
@@ -2380,7 +2392,7 @@ fn batch_releases_row_selection_cursor_storage_after_drain() {
     writer.write(&batch).unwrap();
     writer.finish().unwrap();
     let file = Bytes::from(out);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::new()).unwrap();
 
     // Test both `Ranges` (from selectors) and `Bitmap` (from unverified sliced `BitBuf`).
     let selectors: Vec<RowSelector> = (0..ROWS)
@@ -2453,10 +2465,10 @@ fn bitmap_verification_is_deferred_past_limit_and_stats_pruning_and_cached() {
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
     use super::{ParquetScan, ScanOptions, ScanPoll, SkipReason};
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
-    use crate::metadata::OpenOptions;
     use crate::selection::RowSelection;
+    use crate::settings::OpenOptions;
     use crate::settings::RowGroupSpec;
 
     const RG_ROWS: usize = 64;
@@ -2485,7 +2497,7 @@ fn bitmap_verification_is_deferred_past_limit_and_stats_pruning_and_cached() {
     }
     writer.finish().unwrap();
     let file = Bytes::from(out);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::new()).unwrap();
 
     let make_unverified_bitmap = || {
         let mut b = par1_ir::bitmap::BitBuilder::new(RG_ROWS + 8);
@@ -2567,4 +2579,254 @@ fn bitmap_verification_is_deferred_past_limit_and_stats_pruning_and_cached() {
         vec![(0, SkipReason::LimitReached), (1, SkipReason::LimitReached)]
     );
     assert_eq!(scan_lim0.total_bitmap_verifications, 0);
+}
+
+#[test]
+fn lazy_caches_evict_across_repeated_groups_skip_error_and_finish() {
+    use arrow_array::Int64Array;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+
+    use super::{ScanOptions, ScanPoll};
+    use crate::file::{PageIndexKind, ParquetFile};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+    use crate::settings::{OpenOptions, PageIndexPolicy};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(16)
+            .with_max_row_group_rows(Some(32))
+            .with_statistics(StatisticsLevel::Page),
+    )
+    .unwrap();
+    for rg in 0..3i64 {
+        let base = rg * 100;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..32).map(|i| base + i))),
+                Arc::new(Int64Array::from_iter_values((0..32).map(|i| base + i * 10))),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let meta = ParquetFile::open(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Skip),
+    )
+    .unwrap();
+    assert!(meta.page_index().is_none());
+
+    let filter = || Filter::Pred {
+        column: ColumnSelector::Name("id".into()),
+        pred: Predicate::Range {
+            lower: Some((ScalarValue::Int64(10), true)),
+            upper: Some((ScalarValue::Int64(225), false)),
+        },
+        null_allowed: false,
+    };
+
+    let mut reader = meta
+        .scan(
+            ScanOptions::new()
+                .with_row_groups([2, 0, 2])
+                .with_filter(filter())
+                .with_batch_size(8),
+        )
+        .unwrap();
+
+    let answer_io = |r: &mut super::ParquetScan| -> Vec<crate::io::IoRequest> {
+        let mut reqs = Vec::new();
+        r.drain_requests(&mut reqs);
+        for req in &reqs {
+            r.complete(req.id, slice_for(&file, &req.range)).unwrap();
+        }
+        reqs
+    };
+
+    let drain_rows = |r: &mut super::ParquetScan, expected_rows: usize| -> Vec<i64> {
+        let mut ids = Vec::new();
+        while ids.len() < expected_rows {
+            match r.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap())
+                }
+                ScanPoll::NeedIo => {
+                    answer_io(r);
+                }
+                other => panic!("expected batch, got {other:?}"),
+            }
+        }
+        ids
+    };
+
+    assert_eq!(drain_rows(&mut reader, 25), (200..225).collect::<Vec<_>>());
+    assert!(matches!(reader.poll_batch().unwrap(), ScanPoll::NeedIo));
+    assert!(reader.lazy_page_index.contains_row_group(2));
+    assert!(reader.lazy_page_index.has_attempted_row_group(2));
+    assert!(
+        reader.memory_usage().decode_state_bytes > 0,
+        "parent memory_usage must reflect retained lazy page indexes"
+    );
+    answer_io(&mut reader);
+
+    assert_eq!(drain_rows(&mut reader, 22), (10..32).collect::<Vec<_>>());
+    assert!(matches!(reader.poll_batch().unwrap(), ScanPoll::NeedIo));
+    assert!(!reader.lazy_page_index.contains_row_group(0));
+    assert!(!reader.lazy_page_index.has_attempted_row_group(0));
+    assert!(reader.lazy_page_index.contains_row_group(2));
+    let rg2_second_reqs = answer_io(&mut reader);
+    assert!(
+        rg2_second_reqs
+            .iter()
+            .all(|r| r.kind != crate::io::RangeKind::ColumnIndex
+                && r.kind != crate::io::RangeKind::OffsetIndex),
+        "second occurrence of RG 2 should reuse cached lazy page indexes: {rg2_second_reqs:?}"
+    );
+
+    assert_eq!(drain_rows(&mut reader, 25), (200..225).collect::<Vec<_>>());
+    assert!(matches!(reader.poll_batch().unwrap(), ScanPoll::Finished));
+    assert!(!reader.lazy_page_index.contains_row_group(2));
+    assert!(!reader.lazy_page_index.has_attempted_any());
+    assert_eq!(reader.lazy_page_index.outer_capacity(), 0);
+    assert_eq!(reader.memory_usage().decode_state_bytes, 0);
+
+    let preloaded = ParquetFile::open(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let r_shared = preloaded
+        .scan(ScanOptions::new().with_filter(filter()))
+        .unwrap();
+    assert_eq!(r_shared.memory_usage().decode_state_bytes, 0);
+    assert!(preloaded.page_index().unwrap().column_index(0, 0).is_some());
+    let _ = PageIndexKind::Column;
+}
+
+#[test]
+fn lazy_cache_eviction_is_linear_in_repeated_row_groups() {
+    use arrow_array::Int64Array;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+
+    use super::{ScanOptions, ScanPoll};
+    use crate::file::ParquetFile;
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+    use crate::io::RangeKind;
+    use crate::settings::{OpenOptions, PageIndexPolicy};
+
+    let run_repeated_scan = |num_rgs: usize| -> (usize, usize, usize, usize) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let mut out = Vec::new();
+        let mut writer = ParquetWriter::try_new_with(
+            &mut out,
+            Arc::clone(&schema),
+            WriteOptions::new()
+                .with_dictionary(false)
+                .with_data_page_rows(8)
+                .with_max_row_group_rows(Some(16))
+                .with_statistics(StatisticsLevel::Page),
+        )
+        .unwrap();
+        for rg in 0..num_rgs as i64 {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..16)),
+                    Arc::new(Int64Array::from_iter_values((0..16).map(|i| rg * 100 + i))),
+                ],
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush_row_group().unwrap();
+        }
+        writer.finish().unwrap();
+        let file = Bytes::from(out);
+        let meta = ParquetFile::open(
+            &file,
+            OpenOptions::new().with_page_index(PageIndexPolicy::Skip),
+        )
+        .unwrap();
+
+        let filter = Filter::Pred {
+            column: ColumnSelector::Name("id".into()),
+            pred: Predicate::Range {
+                lower: Some((ScalarValue::Int64(4), true)),
+                upper: Some((ScalarValue::Int64(12), false)),
+            },
+            null_allowed: false,
+        };
+        let mut reader = meta
+            .scan(
+                ScanOptions::new()
+                    .with_row_groups((0..num_rgs).chain(0..num_rgs))
+                    .with_filter(filter),
+            )
+            .unwrap();
+
+        let mut reqs = Vec::new();
+        let mut rows_out = 0usize;
+        let mut first_pass_idx_reqs = 0usize;
+        let mut second_pass_idx_reqs = 0usize;
+        let expected_first_pass_rows = num_rgs * 8;
+        loop {
+            match reader.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => rows_out += b.num_rows(),
+                ScanPoll::NeedIo => {
+                    reader.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        if matches!(req.kind, RangeKind::ColumnIndex | RangeKind::OffsetIndex) {
+                            if rows_out < expected_first_pass_rows {
+                                first_pass_idx_reqs += 1;
+                            } else {
+                                second_pass_idx_reqs += 1;
+                            }
+                        }
+                        reader
+                            .complete(req.id, slice_for(&file, &req.range))
+                            .unwrap();
+                    }
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::Finished => break,
+            }
+        }
+        assert_eq!(rows_out, num_rgs * 8 * 2);
+        assert_eq!(reader.lazy_page_index.outer_capacity(), 0);
+        assert!(!reader.lazy_page_index.has_attempted_any());
+        assert_eq!(reader.memory_usage().decode_state_bytes, 0);
+        let (lookups, entries_dropped) = reader.lazy_page_index.eviction_work();
+        (
+            lookups,
+            entries_dropped,
+            first_pass_idx_reqs,
+            second_pass_idx_reqs,
+        )
+    };
+
+    let (l32, d32, fi32, si32) = run_repeated_scan(32);
+    let (l64, d64, fi64, si64) = run_repeated_scan(64);
+    let (l128, d128, fi128, si128) = run_repeated_scan(128);
+
+    assert_eq!((fi32, si32), (32 * 3, 0));
+    assert_eq!((fi64, si64), (64 * 3, 0));
+    assert_eq!((fi128, si128), (128 * 3, 0));
+
+    assert_eq!((l32, d32), (32, 32 * 3));
+    assert_eq!((l64, d64), (64, 64 * 3));
+    assert_eq!((l128, d128), (128, 128 * 3));
 }

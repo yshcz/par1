@@ -43,8 +43,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetReader, Predicate,
-    PreparedMetadata, Projection, ScalarValue, ScanOptions, SchemaOptions,
+    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate, Projection,
+    ScalarValue, ScanOptions, SchemaOptions,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -549,11 +549,11 @@ fn load_parquet_metadata(bytes: &Bytes, view_types: bool) -> ArrowReaderMetadata
         .expect("parquet metadata schema remap failed")
 }
 
-fn load_par1_metadata(bytes: &Bytes, view_types: bool) -> PreparedMetadata {
+fn load_par1_metadata(bytes: &Bytes, view_types: bool) -> ParquetFile {
     let options = OpenOptions::new()
         .with_page_index(PageIndexPolicy::Optional)
         .with_schema(SchemaOptions::new().with_force_view_types(view_types));
-    ParquetReader::open_metadata(bytes, options).expect("par1 metadata loading failed")
+    ParquetFile::open(bytes, options).expect("par1 metadata loading failed")
 }
 
 fn leaf_indices_for_path(schema: &SchemaDescriptor, path: &[&str]) -> Vec<usize> {
@@ -600,7 +600,7 @@ fn exact_leaf_index(schema: &SchemaDescriptor, path: &[&str]) -> usize {
 struct Fixture {
     bytes: Bytes,
     pq_meta: ArrowReaderMetadata,
-    par1_meta: PreparedMetadata,
+    par1_meta: ParquetFile,
     view_types: bool,
 }
 
@@ -744,9 +744,11 @@ impl<'a> PreparedQuery<'a> {
         for filter in &self.par1_filters {
             options = options.with_filter(filter.clone());
         }
-        let reader =
-            ParquetReader::from_metadata(fixture.bytes.clone(), fixture.par1_meta.clone(), options)
-                .unwrap();
+        let reader = fixture
+            .par1_meta
+            .scan(options)
+            .unwrap()
+            .into_reader(fixture.bytes.clone());
         let mut rows = 0;
         for batch in reader {
             let batch = black_box(batch.unwrap());

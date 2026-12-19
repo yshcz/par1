@@ -31,7 +31,7 @@ use par1_format::page_header::{
 use par1_format::types::CompressionCodec;
 use par1_ir::buffer::InitBuf;
 
-use crate::metadata::validate::ValidatedOffsetIndex;
+use crate::file::validate::ValidatedOffsetIndex;
 
 pub(crate) use decompressing::DecompressingPage;
 pub(crate) use pool::{PAGE_ALIGN, PageBuffer, PagePool};

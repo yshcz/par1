@@ -1,19 +1,36 @@
-//! Structural validation of Parquet [`OffsetIndex`] and [`ColumnIndex`]
-//! metadata before page-index pruning or page-range seeking.
+//! Structural validation of Parquet files, column-chunk byte ranges,
+//! [`OffsetIndex`], and [`ColumnIndex`] metadata before page-index pruning or
+//! page-range seeking.
 //!
-//! Validation runs uniformly on indexes loaded by
-//! [`PageIndexLoader`](super::PageIndexLoader) and on indexes returned by any
-//! external [`PageIndexProvider`](super::PageIndexProvider). Any invalid index
-//! is discarded for its column only so other columns continue pruning.
+//! Validation runs uniformly on indexes loaded internally and on indexes
+//! returned by any external [`PageIndexProvider`](super::PageIndexProvider).
+//! Any invalid index is discarded for its column only so other columns
+//! continue pruning.
 
 use std::ops::Range;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileProperties, OffsetIndex};
+use par1_format::metadata::{
+    ColumnChunk, ColumnIndex, FOOTER_TAIL_LEN, FileProperties, OffsetIndex, PARQUET_MAGIC,
+};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::ColumnOrder;
 
 use crate::stat_bounds::validate_stat_bounds;
+
+/// The shortest Parquet file: the leading magic, then the footer's length
+/// and the trailing magic.
+pub(crate) const MIN_FILE_LEN: u64 = (PARQUET_MAGIC.len() + FOOTER_TAIL_LEN) as u64;
+
+/// Fails if a file of `file_size` bytes is too short to be a Parquet file.
+pub(crate) fn check_file_size(file_size: u64) -> Result<()> {
+    if file_size < MIN_FILE_LEN {
+        return Err(ParquetError::general_fmt(format_args!(
+            "A Parquet file has at least {MIN_FILE_LEN} bytes (two magics and the footer length), this one has {file_size}"
+        )));
+    }
+    Ok(())
+}
 
 /// Validated metadata for one data page in an [`OffsetIndex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +56,7 @@ pub(crate) struct ValidatedOffsetIndex {
 
 impl ValidatedOffsetIndex {
     /// Returns `(first_row_index, row_count)` pairs for
-    /// [`RowSelection::from_page_mask`](crate::RowSelection::from_page_mask).
+    /// [`RowSelection::from_page_mask`](crate::selection::RowSelection::from_page_mask).
     pub(crate) fn page_row_ranges(&self) -> Vec<(usize, usize)> {
         self.pages
             .iter()
@@ -58,7 +75,7 @@ impl ValidatedOffsetIndex {
             .is_some_and(|p| p.first_row_index.saturating_add(p.row_count) <= gap.end)
     }
 
-    /// The contiguous range of page ordinals whose rows intersect `rows`.
+    /// Returns ascending page ordinals whose row span overlaps `rows`.
     pub(crate) fn pages_for_row_range(&self, rows: Range<usize>) -> Range<usize> {
         if rows.start >= rows.end || self.pages.is_empty() {
             return 0..0;
@@ -90,7 +107,11 @@ const PARQUET_816_PADDING: u64 = 100;
 /// overflows or lies past the end of the file, and a chunk in another file
 /// (`file_path`), which is
 /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
-pub(crate) fn chunk_range(meta: ColumnChunkRef<'_>, file_size: u64) -> Result<Range<u64>> {
+pub(crate) fn chunk_range<'a>(
+    meta: impl Into<ColumnChunk<'a>>,
+    file_size: u64,
+) -> Result<Range<u64>> {
+    let meta = meta.into();
     if meta.file_path().is_some_and(|p| !p.is_empty()) {
         return crate::nyi("Reading column chunks in other files (ColumnChunk.file_path)");
     }
@@ -141,17 +162,6 @@ pub(crate) fn pad_range(range: Range<u64>, file_size: u64) -> Range<u64> {
 /// Validates `offset_index` against its owning `chunk_range` and `rg_num_rows`,
 /// returning `None` if any structural invariant fails so the caller can
 /// gracefully discard only this column's index.
-///
-/// Rejects:
-/// - negative `rg_num_rows`
-/// - empty `page_locations` when `rg_num_rows > 0` (or non-empty when `0`)
-/// - `loc[0].first_row_index != 0`
-/// - `compressed_page_size <= 0`
-/// - any page overflowing or falling outside `[chunk_range.start, chunk_range.end]`
-/// - overlapping or non-monotonic byte offsets (`loc[i].offset < prev_end`)
-/// - non-strictly-increasing `first_row_index` (`loc[i].first_row_index <= loc[i - 1].first_row_index`,
-///   guarding against 0-row repeated continuation pages)
-/// - `loc[i].first_row_index >= rg_num_rows`
 pub(crate) fn validate_offset_index(
     offset_index: &OffsetIndex,
     chunk_range: Range<u64>,
@@ -220,15 +230,7 @@ pub(crate) fn validate_offset_index(
     })
 }
 
-/// Validates `column_index` paired with a validated `offset_index`, checking:
-/// - matching page counts
-/// - `null_counts` and `nan_counts` length alignment and non-negativity
-/// - `null_pages[i]` vs `null_counts[i] == Some(0)` contradiction (and
-///   `null_counts[i] > row_count` on non-repeated columns)
-/// - fixed-width and `FIXED_LEN_BYTE_ARRAY` byte widths on non-null pages
-///   (distinguishing all-null pages from valid empty `BYTE_ARRAY` values)
-/// - `min[i] <= max[i]` ordering consistency
-/// - `TYPE_DEFINED_ORDER` `NaN` pollution on floating-point columns
+/// Validates `column_index` paired with a validated `offset_index`.
 pub(crate) fn validate_column_index(
     column_index: &ColumnIndex,
     offset_index: &ValidatedOffsetIndex,
@@ -353,7 +355,6 @@ mod tests {
 
     #[test]
     fn offset_index_validation_rejects_corrupt_and_zero_row_repeated_pages() {
-        // Valid 3-page OffsetIndex within chunk [100..400) for 30 rows.
         let mut oib = OffsetIndexBuilder::new();
         oib.append(100, 80, 10, None);
         oib.append(180, 90, 12, None);
@@ -366,42 +367,35 @@ mod tests {
             vec![(0, 10), (10, 12), (22, 8)]
         );
 
-        // Empty page_locations with rg_num_rows > 0 -> rejected; rg_num_rows == 0 -> accepted.
         let empty = OffsetIndex::default();
         assert!(validate_offset_index(&empty, 100..400, 10).is_none());
         assert!(validate_offset_index(&empty, 100..400, 0).is_some());
 
-        // Arrow C++ 0-row repeated continuation page (duplicate first_row_index == 10) -> rejected!
         let repeated_zero = OffsetIndex::new(
             vec![
                 make_loc(100, 50, 0),
                 make_loc(150, 50, 10),
-                make_loc(200, 50, 10), // 0-row continuation page!
+                make_loc(200, 50, 10),
                 make_loc(250, 50, 20),
             ],
             None,
         );
         assert!(validate_offset_index(&repeated_zero, 100..400, 30).is_none());
 
-        // loc[0].first_row_index != 0 -> rejected.
         let bad_start = OffsetIndex::new(vec![make_loc(100, 50, 2)], None);
         assert!(validate_offset_index(&bad_start, 100..400, 10).is_none());
 
-        // compressed_page_size <= 0 -> rejected.
         let bad_size = OffsetIndex::new(vec![make_loc(100, 0, 0)], None);
         assert!(validate_offset_index(&bad_size, 100..400, 10).is_none());
 
-        // Outside chunk_range -> rejected.
         let out_of_chunk = OffsetIndex::new(vec![make_loc(99, 50, 0)], None);
         assert!(validate_offset_index(&out_of_chunk, 100..400, 10).is_none());
         let past_chunk = OffsetIndex::new(vec![make_loc(360, 50, 0)], None);
         assert!(validate_offset_index(&past_chunk, 100..400, 10).is_none());
 
-        // Overlapping byte offsets -> rejected.
         let overlap = OffsetIndex::new(vec![make_loc(100, 60, 0), make_loc(150, 50, 5)], None);
         assert!(validate_offset_index(&overlap, 100..400, 10).is_none());
 
-        // first_row_index >= rg_num_rows -> rejected.
         let past_rows = OffsetIndex::new(vec![make_loc(100, 50, 0), make_loc(150, 50, 10)], None);
         assert!(validate_offset_index(&past_rows, 100..400, 10).is_none());
     }
@@ -413,7 +407,6 @@ mod tests {
         oib.append(150, 50, 5, None);
         let voi = validate_offset_index(&oib.build(), 100..250, 10).unwrap();
 
-        // 1) null_pages[i] == true with null_counts[i] == 0 contradicts row_count == 5.
         let (int_meta, int_schema) = single_col_meta(
             PhysicalType::INT32,
             None,
@@ -438,8 +431,6 @@ mod tests {
             int_schema.column(0)
         ));
 
-        // 1b) Non-repeated null page with 0 < null_count < row_count is also contradictory,
-        //     whereas null_count == row_count (5) is valid.
         let mut cib_partial_null = ColumnIndexBuilder::new(PhysicalType::INT32);
         cib_partial_null.append(true, &[], &[], Some(2), None);
         cib_partial_null.append(
@@ -473,7 +464,6 @@ mod tests {
             int_schema.column(0)
         ));
 
-        // 2) Inverted min > max rejected.
         let mut cib_inv = ColumnIndexBuilder::new(PhysicalType::INT32);
         cib_inv.append(
             false,
@@ -497,7 +487,6 @@ mod tests {
             int_schema.column(0)
         ));
 
-        // 3) FLBA wrong width on non-null page rejected, while empty BYTE_ARRAY b"" on non-null page is valid!
         let (flba_meta, flba_schema) = single_col_meta(
             PhysicalType::FIXED_LEN_BYTE_ARRAY,
             None,
@@ -532,7 +521,6 @@ mod tests {
             ba_schema.column(0)
         ));
 
-        // 4) Float NaN pollution rejected under TYPE_DEFINED_ORDER, accepted under IEEE_754_TOTAL_ORDER.
         let (f_td_meta, f_td_schema) = single_col_meta(
             PhysicalType::FLOAT,
             None,
@@ -596,12 +584,10 @@ mod tests {
         let range = |rg: &par1_format::metadata::RowGroupMetadata| chunk_range(rg.column(0), size);
         assert_eq!(range(&chunk(100, None, 50)).unwrap(), 100..150);
         assert_eq!(range(&chunk(100, Some(40), 110)).unwrap(), 40..150);
-        // A dictionary offset of 0, or not before the data, is not used.
         assert_eq!(range(&chunk(100, Some(0), 50)).unwrap(), 100..150);
         assert_eq!(range(&chunk(100, Some(100), 50)).unwrap(), 100..150);
         assert_eq!(range(&chunk(100, Some(120), 50)).unwrap(), 100..150);
         assert_eq!(range(&chunk(100, Some(-5), 50)).unwrap(), 100..150);
-        // Padding, up to the end of the file.
         assert_eq!(pad_range(100..150, size), 100..250);
         assert_eq!(pad_range(900..950, size), 900..1000);
         assert_eq!(pad_range(900..1000, size), 900..1000);
@@ -611,7 +597,6 @@ mod tests {
             chunk(900, None, 101),
             chunk(i64::MAX, None, i64::MAX),
             chunk(1000, None, 1),
-            // Empty: checked before any padding would make it 100 bytes.
             chunk(0, None, 0),
             chunk(100, None, 0),
             chunk(100, Some(40), 0),

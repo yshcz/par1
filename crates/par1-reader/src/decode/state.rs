@@ -13,8 +13,8 @@ use par1_ir::{IrBatch, IrColumn};
 
 use super::output::{OutputBuffer, OutputPlan};
 use super::window::{RowWindow, SuspendedWindow};
+use crate::file::validate::ValidatedOffsetIndex;
 use crate::leaf::FlatLeafDecoder;
-use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::{BatchBudget, NestedDecoder, NestedField};
 use crate::page::{PageMetrics, SharedPageCache, SparsePage};
 use crate::selection::{SelectionCursor, WindowSelection};
@@ -750,7 +750,7 @@ pub(super) fn chunk_ended(column: &BoundColumn, row_group: usize) -> ParquetErro
 #[cfg(test)]
 mod tests {
     use super::PayloadPageTracker;
-    use crate::metadata::validate::{ValidatedOffsetIndex, ValidatedPage};
+    use crate::file::validate::{ValidatedOffsetIndex, ValidatedPage};
     use crate::selection::WindowSelection;
 
     #[test]

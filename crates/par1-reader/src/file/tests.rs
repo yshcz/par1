@@ -8,7 +8,7 @@ fn native_metadata_remaps_keep_the_footer_and_page_provider() {
 
     use par1_format::metadata::{DecodedFooter, FileProperties};
 
-    use crate::metadata::{ParquetPageIndex, PreparedMetadata};
+    use crate::file::{ParquetFile, ParquetFooter, SparsePageIndex};
 
     let props = FileProperties::new(2, 0, None, None, None);
     let parquet = Arc::new(DecodedFooter::new(
@@ -16,9 +16,12 @@ fn native_metadata_remaps_keep_the_footer_and_page_provider() {
         Arc::new(nested_schema()),
         Arc::from([]),
     ));
-    let metadata = PreparedMetadata::try_new(Arc::clone(&parquet), 100, Default::default())
-        .unwrap()
-        .with_page_index(Arc::new(ParquetPageIndex::default()));
+    let metadata = ParquetFile::from_footer(
+        ParquetFooter::from_decoded(Arc::clone(&parquet), 100),
+        Default::default(),
+    )
+    .unwrap()
+    .with_page_index(Arc::new(SparsePageIndex::default()));
     let requested = par1_ir::schema::IrSchema::new(vec![metadata.schema().fields()[1].clone()]);
     let remapped = metadata.with_requested_schema(&requested).unwrap();
     assert_eq!(remapped.schema().as_ref(), &requested);
@@ -28,7 +31,10 @@ fn native_metadata_remaps_keep_the_footer_and_page_provider() {
     let hinted = metadata.with_schema_hint(metadata.schema()).unwrap();
     assert_eq!(hinted.schema(), metadata.schema());
     for mapped in [remapped, hinted] {
-        assert!(Arc::ptr_eq(mapped.parquet_metadata(), &parquet));
+        assert!(Arc::ptr_eq(
+            &mapped.footer().materialize().unwrap(),
+            &parquet
+        ));
         assert!(Arc::ptr_eq(
             mapped.page_index().unwrap(),
             metadata.page_index().unwrap()
@@ -52,7 +58,7 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
 
     use par1_format::metadata::{DecodedFooter, FileProperties};
 
-    use crate::metadata::PreparedMetadata;
+    use crate::file::{ParquetFile, ParquetFooter};
 
     fn nested_structs(depth: usize, repetition: Repetition) -> SchemaDescriptor {
         let mut node = PrimitiveType::builder("leaf", Physical::INT32)
@@ -86,7 +92,11 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
                 Arc::clone(&schema),
                 Arc::from([]),
             ));
-            PreparedMetadata::try_new(parquet, 100, Default::default()).unwrap()
+            ParquetFile::from_footer(
+                ParquetFooter::from_decoded(parquet, 100),
+                Default::default(),
+            )
+            .unwrap()
         };
         let metadata = open(None);
         assert_eq!(

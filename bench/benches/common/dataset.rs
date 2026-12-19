@@ -38,8 +38,8 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetReader, Predicate,
-    PreparedMetadata, Projection, PruningOptions, ScalarValue, ScanOptions, SchemaOptions,
+    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate, Projection,
+    PruningOptions, ScalarValue, ScanOptions, SchemaOptions,
 };
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::{
@@ -268,7 +268,7 @@ fn verify_all_rg_encodings(meta: &ParquetMetaData, expected: &[(&str, Encoding)]
 struct Fixture {
     bytes: Bytes,
     pq_meta: ArrowReaderMetadata,
-    par1_meta: PreparedMetadata,
+    par1_meta: ParquetFile,
     custom_file: bool,
 }
 
@@ -424,11 +424,11 @@ fn load_parquet_metadata(bytes: &Bytes) -> ArrowReaderMetadata {
         .expect("parquet metadata schema remap")
 }
 
-fn load_par1_metadata(bytes: &Bytes) -> PreparedMetadata {
+fn load_par1_metadata(bytes: &Bytes) -> ParquetFile {
     let options = OpenOptions::new()
         .with_page_index(PageIndexPolicy::Optional)
         .with_schema(SchemaOptions::new().with_force_view_types(true));
-    ParquetReader::open_metadata(bytes, options).expect("par1 metadata load")
+    ParquetFile::open(bytes, options).expect("par1 metadata load")
 }
 
 fn column_index(schema: &SchemaDescriptor, name: &str) -> usize {
@@ -531,9 +531,11 @@ impl<'a> PreparedQuery<'a> {
         for filter in &self.par1_filters {
             options = options.with_filter(filter.clone());
         }
-        let mut reader =
-            ParquetReader::from_metadata(fixture.bytes.clone(), fixture.par1_meta.clone(), options)
-                .unwrap();
+        let mut reader = fixture
+            .par1_meta
+            .scan(options)
+            .unwrap()
+            .into_reader(fixture.bytes.clone());
         let mut rows = 0;
         for batch in &mut reader {
             let batch = black_box(batch.unwrap());
@@ -722,7 +724,7 @@ fn run_best(spec: &DatasetBench, reps: usize) {
             continue;
         }
         let fixture = fixtures.get(variant);
-        let meta = fixture.par1_meta.parquet_metadata();
+        let meta = fixture.par1_meta.footer();
         let total_rows = meta.num_rows() as f64;
         println!(
             "\n# suite {} ({} bytes, {} rows, {} rgs, {} cols; PruningOptions::DECODE_ONLY vs ParquetPushDecoder)",

@@ -13,11 +13,11 @@ use bytes::Bytes;
 use par1_arrow::writer::{ParquetWriter as ArrowWriter, StatisticsLevel, WriteOptions};
 
 use super::{AsyncParquetReader, ParquetReader};
+use crate::file::ParquetFile;
 use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
 use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
-use crate::metadata::{OpenOptions, PageIndexPolicy, SchemaOptions};
 use crate::scan::ScanOptions;
-use crate::settings::Projection;
+use crate::settings::{OpenOptions, PageIndexPolicy, Projection, SchemaOptions};
 
 fn make_two_rg_parquet() -> Bytes {
     let schema = Arc::new(Schema::new(vec![
@@ -222,7 +222,7 @@ fn async_open_metadata_uses_suffix_size_and_file_size_paths() {
 
     // 1. Suffix supported, file_size unknown: single suffix request, 0 size/read_at.
     let src_suffix = RecordingAsyncSource::new(data.clone(), true);
-    let meta = block_ready(AsyncParquetReader::open_metadata(
+    let meta = block_ready(ParquetFile::open_async(
         &src_suffix,
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     ))
@@ -236,7 +236,7 @@ fn async_open_metadata_uses_suffix_size_and_file_size_paths() {
     // 2. Suffix supported with tiny footer_size_hint (< 8): clamps suffix read to 8
     //    and fetches remaining footer + page index through AsyncDispatcher.
     let src_tiny = RecordingAsyncSource::new(data.clone(), true);
-    let meta_tiny = block_ready(AsyncParquetReader::open_metadata(
+    let meta_tiny = block_ready(ParquetFile::open_async(
         &src_tiny,
         OpenOptions::new()
             .with_footer_size_hint(4)
@@ -254,7 +254,7 @@ fn async_open_metadata_uses_suffix_size_and_file_size_paths() {
 
     // 3. Suffix unsupported, file_size unknown: falls back to size() + read_at().
     let src_no_suffix = RecordingAsyncSource::new(data.clone(), false);
-    let meta_no_suffix = block_ready(AsyncParquetReader::open_metadata(
+    let meta_no_suffix = block_ready(ParquetFile::open_async(
         &src_no_suffix,
         OpenOptions::default(),
     ))
@@ -269,7 +269,7 @@ fn async_open_metadata_uses_suffix_size_and_file_size_paths() {
 
     // 4. Known file_size skips both read_suffix() and size().
     let src_known = RecordingAsyncSource::new(data.clone(), true);
-    let meta_known = block_ready(AsyncParquetReader::open_metadata(
+    let meta_known = block_ready(ParquetFile::open_async(
         &src_known,
         OpenOptions::new().with_file_size(file_size),
     ))
@@ -281,13 +281,10 @@ fn async_open_metadata_uses_suffix_size_and_file_size_paths() {
 
     // 5. Trait object references (`&dyn ReadAt` / `&dyn AsyncReadAt`).
     let sync_dyn: &dyn ReadAt = &data;
-    let sync_meta = ParquetReader::open_metadata(sync_dyn, OpenOptions::default()).unwrap();
+    let sync_meta = ParquetFile::open(sync_dyn, OpenOptions::default()).unwrap();
     let async_dyn: &dyn AsyncReadAt = &src_suffix;
-    let async_meta = block_ready(AsyncParquetReader::open_metadata(
-        async_dyn,
-        OpenOptions::default(),
-    ))
-    .unwrap();
+    let async_meta =
+        block_ready(ParquetFile::open_async(async_dyn, OpenOptions::default())).unwrap();
     assert_eq!(sync_meta.file_size(), async_meta.file_size());
     assert_eq!(sync_meta.schema(), async_meta.schema());
 }
@@ -346,20 +343,18 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
         .collect();
     assert_eq!(sync_got, got);
 
-    // Cached PreparedMetadata reused across row groups without extra metadata I/O.
+    // Cached ParquetFile reused across row groups without extra metadata I/O.
     let shared = Arc::new(RecordingAsyncSource::new(data, true));
-    let meta = block_ready(AsyncParquetReader::open_metadata(
+    let meta = block_ready(ParquetFile::open_async(
         &shared,
         OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true)),
     ))
     .unwrap();
     let suffix_after_open = shared.counters.suffix_calls.load(Ordering::Relaxed);
-    let mut r1 = AsyncParquetReader::from_metadata(
-        Arc::clone(&shared),
-        meta.clone(),
-        ScanOptions::new().with_row_groups([1]),
-    )
-    .unwrap();
+    let mut r1 = meta
+        .scan(ScanOptions::new().with_row_groups([1]))
+        .unwrap()
+        .into_async_reader(Arc::clone(&shared));
     let mut rg1_ids = Vec::new();
     while let Some(batch) = block_ready(r1.next_batch()).unwrap() {
         rg1_ids.extend(collect_ids(&batch));
@@ -377,16 +372,14 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
 fn async_reader_ends_after_required_error() {
     let data = make_two_rg_parquet();
     let ok_src = RecordingAsyncSource::new(data.clone(), true);
-    let meta = block_ready(AsyncParquetReader::open_metadata(
-        &ok_src,
-        OpenOptions::default(),
-    ))
-    .unwrap();
+    let meta = block_ready(ParquetFile::open_async(&ok_src, OpenOptions::default())).unwrap();
     let bad_src = RecordingAsyncSource::new(data, true)
         .with_hints(IoHints::REMOTE.with_coalesce_gap(0))
         .with_fail_reads(true);
-    let mut reader =
-        AsyncParquetReader::from_metadata(bad_src, meta, ScanOptions::default()).unwrap();
+    let mut reader = meta
+        .scan(ScanOptions::default())
+        .unwrap()
+        .into_async_reader(bad_src);
     let err = block_ready(reader.next_batch()).unwrap_err();
     assert!(matches!(
         err.kind(),
@@ -399,16 +392,16 @@ fn async_reader_ends_after_required_error() {
 #[test]
 fn async_reader_next_batch_is_cancellation_safe() {
     let data = make_two_rg_parquet();
-    let meta = ParquetReader::open_metadata(&data, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
     let gated = GatedAsyncSource::new(data);
-    let mut reader = AsyncParquetReader::from_metadata(
-        gated.clone(),
-        meta,
-        ScanOptions::new()
-            .with_projection(Projection::names(["id"]))
-            .with_row_groups([0]),
-    )
-    .unwrap();
+    let mut reader = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["id"]))
+                .with_row_groups([0]),
+        )
+        .unwrap()
+        .into_async_reader(gated.clone());
     let mut cx = Context::from_waker(Waker::noop());
 
     // Poll once -> Pending, then drop the future mid-flight.
@@ -443,7 +436,7 @@ fn async_reader_futures_are_send() {
     let data = make_two_rg_parquet();
     let src = RecordingAsyncSource::new(data, true);
     {
-        let f_meta = AsyncParquetReader::open_metadata(&src, OpenOptions::default());
+        let f_meta = ParquetFile::open_async(&src, OpenOptions::default());
         assert_send(&f_meta);
     }
     let f_open = AsyncParquetReader::open(src.clone());
@@ -464,8 +457,8 @@ fn sync_dispatcher_recovers_when_budget_declines_every_prefetch() {
     use super::dispatch::SyncDispatcher;
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::io::{IoBudget, IoHints};
-    use crate::metadata::PageIndexPolicy;
     use crate::scan::{ParquetScan, ScanPoll};
+    use crate::settings::PageIndexPolicy;
     use crate::{FetchPolicy, Projection, PruningOptions};
 
     let schema = Arc::new(Schema::new(vec![
@@ -501,7 +494,7 @@ fn sync_dispatcher_recovers_when_budget_declines_every_prefetch() {
     }
     writer.finish().unwrap();
     let file = Bytes::from(out);
-    let meta = ParquetReader::open_metadata(
+    let meta = ParquetFile::open(
         &file,
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
@@ -545,4 +538,116 @@ fn sync_dispatcher_recovers_when_budget_declines_every_prefetch() {
     );
     assert_eq!(scan.memory_usage().in_flight_request_bytes, 0);
     assert_eq!(scan.memory_usage().buffered_compressed_bytes, 0);
+}
+
+#[test]
+fn open_and_footer_options_io_hints_override_source_hints() {
+    use crate::file::ParquetFooter;
+    use crate::metadata::MetadataLoader;
+    use crate::settings::FooterOptions;
+
+    #[derive(Clone)]
+    struct RecordingSyncSource {
+        data: Bytes,
+        hints: IoHints,
+        ranges: Arc<Mutex<Vec<Range<u64>>>>,
+    }
+
+    impl ReadAt for RecordingSyncSource {
+        fn size(&self) -> io::Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
+            self.ranges.lock().unwrap().push(range.clone());
+            ReadAt::read_at(&self.data, range)
+        }
+
+        fn hints(&self) -> IoHints {
+            self.hints
+        }
+    }
+
+    let data = make_two_rg_parquet();
+    let custom = IoHints::REMOTE.with_footer_prefetch(16).with_max_fetch(64);
+
+    // Sync ParquetFile::open honors OpenOptions::with_io_hints over source.hints().
+    let sync_src = RecordingSyncSource {
+        data: data.clone(),
+        hints: IoHints::LOCAL,
+        ranges: Arc::new(Mutex::new(Vec::new())),
+    };
+    let file = ParquetFile::open(&sync_src, OpenOptions::new().with_io_hints(custom)).unwrap();
+    assert_eq!(file.num_row_groups(), 2);
+    let sync_lens: Vec<u64> = sync_src
+        .ranges
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.end - r.start)
+        .collect();
+    assert_eq!(sync_lens.first().copied(), Some(16));
+    assert!(sync_lens.iter().all(|&n| n <= 64), "{sync_lens:?}");
+
+    // Sync ParquetFooter::open honors FooterOptions::with_io_hints identically.
+    let sync_footer_src = RecordingSyncSource {
+        data: data.clone(),
+        hints: IoHints::LOCAL,
+        ranges: Arc::new(Mutex::new(Vec::new())),
+    };
+    let footer =
+        ParquetFooter::open(&sync_footer_src, FooterOptions::new().with_io_hints(custom)).unwrap();
+    assert_eq!(footer.num_row_groups(), 2);
+    let footer_lens: Vec<u64> = sync_footer_src
+        .ranges
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.end - r.start)
+        .collect();
+    assert_eq!(footer_lens, sync_lens);
+
+    // Async ParquetFile::open_async and ParquetFooter::open_async honor with_io_hints.
+    let async_src = RecordingAsyncSource::new(data.clone(), false).with_hints(IoHints::LOCAL);
+    let async_file = block_ready(ParquetFile::open_async(
+        &async_src,
+        OpenOptions::new().with_io_hints(custom),
+    ))
+    .unwrap();
+    assert_eq!(async_file.num_row_groups(), 2);
+    let async_lens: Vec<u64> = async_src
+        .counters
+        .ranges
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.end - r.start)
+        .collect();
+    assert_eq!(async_lens, sync_lens);
+
+    let async_footer_src =
+        RecordingAsyncSource::new(data.clone(), false).with_hints(IoHints::LOCAL);
+    let async_footer = block_ready(ParquetFooter::open_async(
+        &async_footer_src,
+        FooterOptions::new().with_io_hints(custom),
+    ))
+    .unwrap();
+    assert_eq!(async_footer.num_row_groups(), 2);
+    let async_footer_lens: Vec<u64> = async_footer_src
+        .counters
+        .ranges
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.end - r.start)
+        .collect();
+    assert_eq!(async_footer_lens, sync_lens);
+
+    // MetadataLoader uses io_hints.footer_prefetch() when footer_size_hint is unset.
+    let mut loader =
+        MetadataLoader::new(data.len() as u64, OpenOptions::new().with_io_hints(custom));
+    let mut reqs = Vec::new();
+    loader.drain_requests(&mut reqs);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].range.end - reqs[0].range.start, 16);
 }

@@ -1,6 +1,6 @@
 //! Scan configuration ([`ScanOptions`]) and scan construction: resolves
 //! projections, validates column decoders, compiles filters, and builds
-//! row-group plans for [`ParquetScan::try_new`](super::ParquetScan::try_new).
+//! row-group plans for [`ParquetFile::scan`].
 
 use std::sync::Arc;
 
@@ -14,11 +14,11 @@ use super::metrics::SkipReason;
 use super::plan::PlannedRowGroup;
 use super::state::{ExecSettings, ScanPlan, ScanSettings};
 use crate::decode::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding, OutputPlan, RowBudget};
+use crate::file::ParquetFile;
 use crate::filter::compile::{CompileCtl, FilterPlan, FilterProg};
 use crate::filter::{Filter, FilterOrder};
 use crate::io::IoHints;
 use crate::leaf::FlatLeafDecoder;
-use crate::metadata::PreparedMetadata;
 use crate::nested::NestedField;
 use crate::nested::leaf::NestedLeafDecoder;
 use crate::nyi;
@@ -30,11 +30,9 @@ use crate::settings::{
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
 /// Declarative options for a Parquet scan, passed to
-/// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
-/// [`ParquetReader::from_metadata`](crate::ParquetReader::from_metadata),
-/// [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with),
-/// [`AsyncParquetReader::from_metadata`](crate::AsyncParquetReader::from_metadata),
-/// or [`ParquetScan::try_new`](super::ParquetScan::try_new).
+/// [`ParquetFile::scan`],
+/// [`ParquetReader::open_with`](crate::ParquetReader::open_with), or
+/// [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with).
 ///
 /// Options fall into five groups:
 /// - Columns: [`Self::with_projection`], [`Self::with_virtual_columns`].
@@ -77,7 +75,7 @@ impl ScanOptions {
 
     /// Appends `columns`, synthesized by the reader, after the file's columns.
     ///
-    /// Not implemented yet: passing any column causes [`ParquetScan::try_new`](super::ParquetScan::try_new)
+    /// Not implemented yet: passing any column causes [`ParquetFile::scan`]
     /// to return
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
@@ -142,7 +140,7 @@ impl ScanOptions {
     }
 
     /// The most rows per batch (default: 8192). Passing `0` fails
-    /// [`ParquetScan::try_new`](super::ParquetScan::try_new) with
+    /// [`ParquetFile::scan`] with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     /// Does not apply to a read of no columns ([`Projection::None`]), which
     /// yields one batch per row group.
@@ -154,7 +152,7 @@ impl ScanOptions {
     /// A soft limit on the decoded bytes of a batch (default: 16 MiB): wide
     /// rows and nested columns yield fewer rows per batch while still allowing
     /// at least one row (up to the 1 GiB per-row nested column limit). Passing
-    /// `0` fails [`ParquetScan::try_new`](super::ParquetScan::try_new) with
+    /// `0` fails [`ParquetFile::scan`] with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_batch_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.batch_bytes = max_bytes;
@@ -167,7 +165,7 @@ impl ScanOptions {
     /// capped by batch size and sized from footer byte estimates against this
     /// budget. Filter columns run on one window at a time so non-matching rows
     /// are eliminated before payload columns are decoded or fetched for that
-    /// window. Passing `0` fails [`ParquetScan::try_new`](super::ParquetScan::try_new) with
+    /// window. Passing `0` fails [`ParquetFile::scan`] with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_window_bytes(mut self, max_bytes: usize) -> Self {
         self.settings.window_bytes = max_bytes;
@@ -212,7 +210,7 @@ impl ScanOptions {
 }
 
 struct ScanBuilder {
-    metadata: PreparedMetadata,
+    file: ParquetFile,
     settings: ScanSettings,
 }
 
@@ -220,7 +218,7 @@ impl ScanBuilder {
     fn build(self) -> Result<BuiltScan> {
         let resolved;
         let projection = if matches!(self.settings.projection, Projection::All) {
-            self.metadata.leaf_mapping().mapping()
+            self.file.leaf_mapping().mapping()
         } else {
             resolved = self.resolve_projection()?;
             &resolved.mapping
@@ -247,9 +245,9 @@ impl ScanBuilder {
             None
         } else {
             let ctl = CompileCtl {
-                parquet_schema: self.metadata.parquet_schema(),
-                mapping: self.metadata.leaf_mapping().mapping(),
-                utf8_replace: self.metadata.schema_options().utf8_mode() == Utf8Mode::Replace,
+                parquet_schema: self.file.parquet_schema(),
+                mapping: self.file.leaf_mapping().mapping(),
+                utf8_replace: self.file.schema_options().utf8_mode() == Utf8Mode::Replace,
             };
             Some(Arc::new(FilterPlan::compile(
                 &ctl,
@@ -261,14 +259,14 @@ impl ScanBuilder {
         let (columns, output_columns, filter_bindings) =
             self.build_columns_and_bindings(projection, filter_plan.as_deref())?;
         let plan = self.plan()?;
-        let num_row_groups = self.metadata.parquet_metadata().row_groups().len();
+        let num_row_groups = self.file.num_row_groups();
         let budget = RowBudget {
             offset: self.settings.offset,
             limit: self.settings.limit,
         };
         let exec = ExecSettings::from_scan_settings(&self.settings);
         Ok(BuiltScan {
-            metadata: self.metadata,
+            file: self.file,
             output_plan: OutputPlan::new(ir_schema, output_columns),
             exec,
             columns: columns.into(),
@@ -306,7 +304,7 @@ impl ScanBuilder {
             return Ok((columns, output_columns, Vec::new()));
         };
 
-        let mapping = self.metadata.leaf_mapping().mapping();
+        let mapping = self.file.leaf_mapping().mapping();
         let mut bindings = Vec::with_capacity(plan.filters().len());
 
         for prog in plan.filters() {
@@ -438,10 +436,10 @@ impl ScanBuilder {
     /// Builds and probes a [`BoundColumn`] for `field` (checking that the
     /// reader can decode every leaf into its target type).
     fn bind_column(&self, field: &ParquetField, usage: ColumnUsage) -> Result<BoundColumn> {
-        let leaves = self.metadata.parquet_schema().columns();
+        let leaves = self.file.parquet_schema().columns();
         let options = ChunkOptions {
             verify_checksums: self.settings.verify_checksums,
-            utf8: self.metadata.schema_options().utf8_mode(),
+            utf8: self.file.schema_options().utf8_mode(),
             ..ChunkOptions::default()
         };
         // A decoder of no bytes: making it checks the column and its type.
@@ -513,14 +511,15 @@ impl ScanBuilder {
     /// The row groups to read, in order, with those known to produce
     /// nothing already marked.
     fn plan(&self) -> Result<Vec<PlannedRowGroup>> {
-        let row_groups = self.metadata.parquet_metadata().row_groups();
+        let footer = self.file.footer_view();
+        let num_row_groups = footer.num_row_groups();
         let Some(specs) = &self.settings.row_groups else {
-            return Ok((0..row_groups.len())
+            return Ok((0..num_row_groups)
                 .enumerate()
                 .map(|(plan_idx, row_group)| {
                     // Defer corrupt negative row counts to per-RG execution in
                     // `advance` so earlier valid row groups can still read.
-                    let rows = usize::try_from(row_groups[row_group].num_rows()).unwrap_or(0);
+                    let rows = usize::try_from(footer.row_group(row_group).num_rows()).unwrap_or(0);
                     PlannedRowGroup {
                         plan_idx,
                         row_group,
@@ -534,18 +533,17 @@ impl ScanBuilder {
         let mut plan = Vec::with_capacity(specs.len());
         for (plan_idx, spec) in specs.iter().enumerate() {
             let row_group = spec.row_group;
-            let Some(rg) = row_groups.get(row_group) else {
+            if row_group >= num_row_groups {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
-                    "The file has {} row groups, no row group {row_group}",
-                    row_groups.len()
+                    "The file has {num_row_groups} row groups, no row group {row_group}",
                 )));
-            };
+            }
+            let rg_num_rows = footer.row_group(row_group).num_rows();
             let (selection, skip) = match &spec.selection {
                 Some(sel) => {
-                    let rows = usize::try_from(rg.num_rows()).map_err(|_| {
+                    let rows = usize::try_from(rg_num_rows).map_err(|_| {
                         ParquetError::general_fmt(format_args!(
-                            "Row group {row_group} has {} rows",
-                            rg.num_rows()
+                            "Row group {row_group} has {rg_num_rows} rows",
                         ))
                     })?;
                     if sel.total_rows() != rows {
@@ -559,7 +557,7 @@ impl ScanBuilder {
                     (sel.clone(), skip)
                 }
                 None => {
-                    let rows = usize::try_from(rg.num_rows()).unwrap_or(0);
+                    let rows = usize::try_from(rg_num_rows).unwrap_or(0);
                     (RowSelection::all(rows), None)
                 }
             };
@@ -574,11 +572,11 @@ impl ScanBuilder {
         Ok(plan)
     }
 
-    /// The projection resolved against the metadata's mapped schema (see
+    /// The projection resolved against the file's mapped schema (see
     /// [`resolve_projection`]).
     fn resolve_projection(&self) -> Result<ResolvedProjection> {
         resolve_projection(
-            self.metadata.leaf_mapping().mapping(),
+            self.file.leaf_mapping().mapping(),
             &self.settings.projection,
         )
     }
@@ -616,7 +614,7 @@ fn field_leaves(field: &ParquetField) -> Vec<usize> {
 /// Validated, compiled components returned by [`build_scan`] to construct a
 /// [`ParquetScan`](super::ParquetScan).
 pub(super) struct BuiltScan {
-    pub(super) metadata: PreparedMetadata,
+    pub(super) file: ParquetFile,
     pub(super) output_plan: OutputPlan,
     pub(super) exec: ExecSettings,
     pub(super) columns: Arc<[BoundColumn]>,
@@ -625,9 +623,9 @@ pub(super) struct BuiltScan {
     pub(super) plan: ScanPlan,
 }
 
-pub(super) fn build_scan(metadata: PreparedMetadata, options: ScanOptions) -> Result<BuiltScan> {
+pub(super) fn build_scan(file: ParquetFile, options: ScanOptions) -> Result<BuiltScan> {
     ScanBuilder {
-        metadata,
+        file,
         settings: options.settings,
     }
     .build()
@@ -636,9 +634,9 @@ pub(super) fn build_scan(metadata: PreparedMetadata, options: ScanOptions) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::ParquetReader;
+    use crate::file::ParquetFile;
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
-    use crate::metadata::OpenOptions;
+    use crate::settings::OpenOptions;
     use arrow_array::{Float32Array, Int32Array, RecordBatch, StructArray};
     use arrow_schema::{DataType as ArrowType, Field as ArrowField, Fields as ArrowFields, Schema};
     use parquet::arrow::ArrowWriter;
@@ -673,7 +671,7 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let file = Bytes::from(buf);
-        let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+        let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
         let options = ScanOptions::new()
             .with_filter(Filter::Pred {
@@ -701,15 +699,15 @@ mod tests {
                 null_allowed: false,
             });
         let builder = ScanBuilder {
-            metadata: meta,
+            file: meta,
             settings: options.settings,
         };
 
         let proj = builder.resolve_projection().unwrap();
         let ctl = CompileCtl {
-            parquet_schema: builder.metadata.parquet_schema(),
-            mapping: builder.metadata.leaf_mapping().mapping(),
-            utf8_replace: builder.metadata.schema_options().utf8_mode() == Utf8Mode::Replace,
+            parquet_schema: builder.file.parquet_schema(),
+            mapping: builder.file.leaf_mapping().mapping(),
+            utf8_replace: builder.file.schema_options().utf8_mode() == Utf8Mode::Replace,
         };
         let plan = FilterPlan::compile(
             &ctl,
