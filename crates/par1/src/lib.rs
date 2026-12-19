@@ -219,14 +219,15 @@ pub use writer::{
 // The reader.
 #[cfg(feature = "reader")]
 pub use reader::{
-    AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk, ColumnFilter, DynamicFilter,
-    FetchId, FetchPolicy, Filter, FilterOrder, FooterMode, FooterOptions, IndexErrorPolicy,
-    IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader,
-    OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile,
-    ParquetFooter, ParquetReader, ParquetScan, Projection, PruningOptions, RangeKind, RequestId,
-    RowGroupSpec, RowSelection, RowSelector, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions,
-    SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy,
-    Utf8Mode, VirtualColumn, check_bloom_filter,
+    AsyncParquetReader, BatchFilter, BloomFilterLoader, Column, ColumnChunk, ColumnChunksIter,
+    ColumnFilter, ColumnsIter, DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder,
+    FooterMode, FooterOptions, IndexErrorPolicy, IoBudget, IoFetch, IoIntent, IoRequest,
+    IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind,
+    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader,
+    ParquetScan, Projection, PruningOptions, RangeKind, RequestId, RowGroup, RowGroupChunksIter,
+    RowGroupSpec, RowGroupsIter, RowSelection, RowSelector, ScanMetrics, ScanOptions, ScanPoll,
+    SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter,
+    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -367,6 +368,10 @@ mod reader_tests {
             ParquetFooter::metadata_loader;
         let _: fn(ParquetFooter, SchemaOptions) -> Result<ParquetFile> = ParquetFile::from_footer;
         let _: fn(&ParquetFile) -> &ParquetFooter = ParquetFile::footer;
+        let _: fn(&ParquetFile, ColumnSelector) -> Result<Column<'_>> = ParquetFile::column;
+        let _: fn(&ParquetFile) -> ColumnsIter<'_> = ParquetFile::columns;
+        let _: fn(&ParquetFile, usize) -> Result<RowGroup<'_>> = ParquetFile::row_group;
+        let _: fn(&ParquetFile) -> RowGroupsIter<'_> = ParquetFile::row_groups;
         let _: fn(&ParquetFile) -> &LeafMapping = ParquetFile::leaf_mapping;
         let _: fn(&ParquetFile) -> u64 = ParquetFile::file_size;
         let _: fn(_, u64, SchemaOptions) -> Result<ParquetFile> = ParquetFile::from_metadata;
@@ -384,7 +389,14 @@ mod reader_tests {
             IoHints::LOCAL,
             IoBudget::new(),
         );
-        let _: Option<(ColumnChunk<'_>, SharedPageIndex<()>)> = None;
+        let _: Option<(
+            Column<'_>,
+            ColumnChunk<'_>,
+            ColumnChunksIter<'_>,
+            ColumnsIter<'_>,
+        )> = None;
+        let _: Option<(RowGroup<'_>, RowGroupChunksIter<'_>, RowGroupsIter<'_>)> = None;
+        let _: Option<SharedPageIndex<()>> = None;
 
         // `ScanOptions`
         type O = ScanOptions;

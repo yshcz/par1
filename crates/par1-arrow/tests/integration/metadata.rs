@@ -3348,3 +3348,60 @@ fn lazy_footer_page_index_preloading_and_lengthless_bloom_filters() {
     );
     assert_eq!(lazy_bf.memory_size(), mem_after_first);
 }
+
+#[test]
+fn parquet_file_bidirectional_column_and_row_group_lookup() {
+    let batch = wide_batch(40);
+    let bytes = arrow_rs_file(&batch, 20, None);
+
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let file = ParquetFile::open(&bytes, OpenOptions::new().with_footer_mode(mode)).unwrap();
+        assert_eq!(file.num_row_groups(), 2);
+        assert_eq!(file.columns().count(), file.num_columns());
+        assert_eq!(file.row_groups().count(), file.num_row_groups());
+        assert_eq!(
+            file.footer().decoded_chunk_count(),
+            (mode == FooterMode::Lazy).then_some(0)
+        );
+
+        for name in ["id", "name", "large", "ts", "dict"] {
+            let col_handle = file.column(name).unwrap();
+            assert_eq!(col_handle.num_row_groups(), file.num_row_groups());
+            for rg in 0..file.num_row_groups() {
+                let via_column = col_handle.chunk(rg).unwrap();
+                let via_row_group = file.row_group(rg).unwrap().column(name).unwrap();
+                assert_eq!(via_column, via_row_group);
+                assert_eq!(
+                    via_column,
+                    file.footer().column(name).unwrap().chunk(rg).unwrap()
+                );
+                assert_eq!(
+                    via_row_group,
+                    file.footer().row_group(rg).unwrap().column(name).unwrap()
+                );
+            }
+        }
+
+        for rg in 0..file.num_row_groups() {
+            let rg_handle = file.row_group(rg).unwrap();
+            assert_eq!(rg_handle.index(), rg);
+            assert_eq!(rg_handle.num_columns(), file.num_columns());
+            for leaf in 0..file.num_columns() {
+                let sel = ColumnSelector::leaf(leaf);
+                assert_eq!(
+                    file.column(sel.clone()).unwrap().chunk(rg).unwrap(),
+                    rg_handle.column(sel).unwrap()
+                );
+            }
+            let nested = ColumnSelector::path(["st", "a"]);
+            assert_eq!(
+                file.column(nested.clone()).unwrap().chunk(rg).unwrap(),
+                rg_handle.column(nested).unwrap()
+            );
+        }
+
+        assert!(file.row_group(file.num_row_groups()).is_err());
+        assert!(file.column("missing_col").is_err());
+        assert!(file.row_group(0).unwrap().column("missing_col").is_err());
+    }
+}

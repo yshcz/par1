@@ -13,11 +13,13 @@ use bytes::Bytes;
 use par1_arrow::writer::{ParquetWriter as ArrowWriter, StatisticsLevel, WriteOptions};
 
 use super::{AsyncParquetReader, ParquetReader};
-use crate::file::ParquetFile;
+use crate::file::{ParquetFile, ParquetFooter};
 use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
 use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
 use crate::scan::ScanOptions;
-use crate::settings::{OpenOptions, PageIndexPolicy, Projection, SchemaOptions};
+use crate::settings::{
+    FooterMode, FooterOptions, OpenOptions, PageIndexPolicy, Projection, SchemaOptions,
+};
 
 fn make_two_rg_parquet() -> Bytes {
     let schema = Arc::new(Schema::new(vec![
@@ -287,6 +289,67 @@ fn async_open_metadata_uses_suffix_size_and_file_size_paths() {
         block_ready(ParquetFile::open_async(async_dyn, OpenOptions::default())).unwrap();
     assert_eq!(sync_meta.file_size(), async_meta.file_size());
     assert_eq!(sync_meta.schema(), async_meta.schema());
+
+    // 6. `ParquetFooter::open_async` across suffix, tiny-hint, no-suffix, known size,
+    //    and trait objects, followed by zero-I/O `ParquetFile::from_footer`.
+    let f_src_suffix = RecordingAsyncSource::new(data.clone(), true);
+    let f_suffix = block_ready(ParquetFooter::open_async(
+        &f_src_suffix,
+        FooterOptions::new().with_footer_mode(FooterMode::Lazy),
+    ))
+    .unwrap();
+    assert_eq!(f_suffix.file_size(), file_size);
+    assert!(f_suffix.is_lazy());
+    assert_eq!(f_suffix.decoded_chunk_count(), Some(0));
+    assert_eq!(
+        f_src_suffix.counters.suffix_calls.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(f_src_suffix.counters.size_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(f_src_suffix.counters.read_calls.load(Ordering::Relaxed), 0);
+
+    let f_src_no_suffix = RecordingAsyncSource::new(data.clone(), false);
+    let f_no_suffix = block_ready(ParquetFooter::open_async(
+        &f_src_no_suffix,
+        FooterOptions::new().with_footer_size_hint(4),
+    ))
+    .unwrap();
+    assert_eq!(f_no_suffix.file_size(), file_size);
+    assert!(!f_no_suffix.is_lazy());
+    assert_eq!(
+        f_src_no_suffix
+            .counters
+            .suffix_calls
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        f_src_no_suffix.counters.size_calls.load(Ordering::Relaxed),
+        1
+    );
+    assert!(f_src_no_suffix.counters.read_calls.load(Ordering::Relaxed) >= 1);
+
+    let f_dyn_sync = ParquetFooter::open(sync_dyn, FooterOptions::default()).unwrap();
+    let f_dyn_async = block_ready(ParquetFooter::open_async(
+        async_dyn,
+        FooterOptions::default(),
+    ))
+    .unwrap();
+    assert_eq!(f_dyn_sync.file_size(), f_dyn_async.file_size());
+    assert_eq!(f_dyn_sync.num_rows(), f_dyn_async.num_rows());
+
+    let f_src_known = RecordingAsyncSource::new(data, true);
+    let f_known = block_ready(ParquetFooter::open_async(
+        &f_src_known,
+        FooterOptions::new().with_file_size(file_size),
+    ))
+    .unwrap();
+    assert_eq!(f_src_known.counters.suffix_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(f_src_known.counters.size_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(f_src_known.counters.read_calls.load(Ordering::Relaxed), 1);
+    let promoted = ParquetFile::from_footer(f_known, SchemaOptions::default()).unwrap();
+    assert_eq!(promoted.schema(), sync_meta.schema());
+    assert_eq!(promoted.num_rows(), sync_meta.num_rows());
 }
 
 #[test]
@@ -439,6 +502,10 @@ fn async_reader_futures_are_send() {
         let f_meta = ParquetFile::open_async(&src, OpenOptions::default());
         assert_send(&f_meta);
     }
+    {
+        let f_footer = ParquetFooter::open_async(&src, FooterOptions::default());
+        assert_send(&f_footer);
+    }
     let f_open = AsyncParquetReader::open(src.clone());
     assert_send(&f_open);
     let f_open_with = AsyncParquetReader::open_with(src, ScanOptions::default());
@@ -449,57 +516,322 @@ fn async_reader_futures_are_send() {
 }
 
 #[test]
-fn sync_dispatcher_recovers_when_budget_declines_every_prefetch() {
-    use arrow_array::{Int64Array, RecordBatch};
-    use arrow_schema::{DataType, Field, Schema};
-    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+fn pull_driven_blocking_and_async_readers_match_batches_and_metrics() {
+    use crate::scan::ScanPoll;
 
+    let data = make_two_rg_parquet();
+    let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
+    let opts = ScanOptions::new()
+        .with_projection(Projection::names(["id", "name"]))
+        .with_filter(Filter::Pred {
+            column: ColumnSelector::Name("id".into()),
+            pred: Predicate::Range {
+                lower: Some((ScalarValue::Int64(4), true)),
+                upper: Some((ScalarValue::Int64(106), false)),
+            },
+            null_allowed: false,
+        })
+        .with_offset(1)
+        .with_limit(9)
+        .with_batch_size(3);
+
+    // 1. Direct pull-driven `ParquetScan` via `poll_batch_into`.
+    let mut direct = meta.scan(opts.clone()).unwrap();
+    let mut direct_ids = Vec::new();
+    let mut slot = None;
+    let mut reqs = Vec::new();
+    loop {
+        match direct.poll_batch_into(&mut slot).unwrap() {
+            ScanPoll::Ready(()) => {
+                let batch = slot.as_ref().unwrap();
+                direct_ids.extend(collect_ids(batch));
+            }
+            ScanPoll::NeedIo => {
+                direct.drain_requests(&mut reqs);
+                for req in std::mem::take(&mut reqs) {
+                    let bytes = ReadAt::read_at(&data, req.range).unwrap();
+                    direct.complete(req.id, bytes).unwrap();
+                }
+            }
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::Finished => break,
+        }
+    }
+    let direct_metrics = direct.metrics();
+
+    // 2. Sync reader attached via `into_reader` + `next_batch_into`.
+    let mut blocking = meta.scan(opts.clone()).unwrap().into_reader(data.clone());
+    let mut blocking_ids = Vec::new();
+    let mut b_slot = None;
+    while blocking.next_batch_into(&mut b_slot).unwrap() {
+        blocking_ids.extend(collect_ids(b_slot.as_ref().unwrap()));
+    }
+    let blocking_metrics = blocking.metrics();
+
+    // 3. Async reader attached via `into_async_reader` + `next_batch_into`.
+    let mut async_reader = meta
+        .scan(opts)
+        .unwrap()
+        .into_async_reader(RecordingAsyncSource::new(data, true));
+    let mut async_ids = Vec::new();
+    let mut a_slot = None;
+    while block_ready(async_reader.next_batch_into(&mut a_slot)).unwrap() {
+        async_ids.extend(collect_ids(a_slot.as_ref().unwrap()));
+    }
+    let async_metrics = async_reader.metrics();
+
+    let expected: Vec<i64> = (4..10).chain(100..106).skip(1).take(9).collect();
+    assert_eq!(direct_ids, expected);
+    assert_eq!(blocking_ids, expected);
+    assert_eq!(async_ids, expected);
+    assert_eq!(blocking_metrics.rows_emitted, direct_metrics.rows_emitted);
+    assert_eq!(blocking_metrics.rows_decoded, direct_metrics.rows_decoded);
+    assert_eq!(
+        blocking_metrics.row_groups_read,
+        direct_metrics.row_groups_read
+    );
+    assert_eq!(async_metrics.rows_emitted, direct_metrics.rows_emitted);
+    assert_eq!(async_metrics.rows_decoded, direct_metrics.rows_decoded);
+    assert_eq!(
+        async_metrics.row_groups_read,
+        direct_metrics.row_groups_read
+    );
+}
+
+#[test]
+fn driver_attach_guard_rejects_unanswered_drained_requests_and_allows_undrained() {
+    use par1_format::errors::ParquetErrorKind;
+
+    use crate::scan::ScanPoll;
+
+    let data = make_two_rg_parquet();
+    let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
+    let opts = ScanOptions::new().with_projection(Projection::names(["id"]));
+    let expected: Vec<i64> = (0..10).chain(100..110).collect();
+
+    // 1. Queued but undrained requests attach cleanly to both blocking & async drivers.
+    let mut undrained_b = meta.scan(opts.clone()).unwrap();
+    assert!(matches!(
+        undrained_b.poll_batch().unwrap(),
+        ScanPoll::NeedIo
+    ));
+    let blocking_ids: Vec<i64> = undrained_b
+        .into_reader(data.clone())
+        .flat_map(|b| collect_ids(&b.unwrap()))
+        .collect();
+    assert_eq!(blocking_ids, expected);
+
+    let mut undrained_a = meta.scan(opts.clone()).unwrap();
+    assert!(matches!(
+        undrained_a.poll_batch().unwrap(),
+        ScanPoll::NeedIo
+    ));
+    let mut async_r = undrained_a.into_async_reader(RecordingAsyncSource::new(data.clone(), true));
+    let mut async_ids = Vec::new();
+    while let Some(b) = block_ready(async_r.next_batch()).unwrap() {
+        async_ids.extend(collect_ids(&b));
+    }
+    assert_eq!(async_ids, expected);
+
+    // 2. Drained and unanswered requests fail cleanly on first poll (blocking Iterator + next_batch_into).
+    let mut drained_b1 = meta.scan(opts.clone()).unwrap();
+    assert!(matches!(drained_b1.poll_batch().unwrap(), ScanPoll::NeedIo));
+    let mut leaked = Vec::new();
+    drained_b1.drain_requests(&mut leaked);
+    assert!(!leaked.is_empty());
+    let mut attached_b1 = drained_b1.into_reader(data.clone());
+    let err = attached_b1.next().expect("expected error").unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+    assert!(attached_b1.next().is_none());
+
+    let mut drained_b2 = meta.scan(opts.clone()).unwrap();
+    assert!(matches!(drained_b2.poll_batch().unwrap(), ScanPoll::NeedIo));
+    leaked.clear();
+    drained_b2.drain_requests(&mut leaked);
+    let mut attached_b2 = drained_b2.into_reader(data.clone());
+    let mut slot = None;
+    let err = attached_b2.next_batch_into(&mut slot).unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+    assert!(!attached_b2.next_batch_into(&mut slot).unwrap());
+    assert!(slot.is_none());
+
+    // 3. Drained and unanswered requests fail cleanly on first poll (async next_batch + next_batch_into).
+    let mut drained_a1 = meta.scan(opts.clone()).unwrap();
+    assert!(matches!(drained_a1.poll_batch().unwrap(), ScanPoll::NeedIo));
+    leaked.clear();
+    drained_a1.drain_requests(&mut leaked);
+    let mut attached_a1 =
+        drained_a1.into_async_reader(RecordingAsyncSource::new(data.clone(), true));
+    let err = block_ready(attached_a1.next_batch()).unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+    assert!(block_ready(attached_a1.next_batch()).unwrap().is_none());
+
+    let mut drained_a2 = meta.scan(opts).unwrap();
+    assert!(matches!(drained_a2.poll_batch().unwrap(), ScanPoll::NeedIo));
+    leaked.clear();
+    drained_a2.drain_requests(&mut leaked);
+    let mut attached_a2 = drained_a2.into_async_reader(RecordingAsyncSource::new(data, true));
+    let mut a_slot = None;
+    let err = block_ready(attached_a2.next_batch_into(&mut a_slot)).unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+    assert!(!block_ready(attached_a2.next_batch_into(&mut a_slot)).unwrap());
+    assert!(a_slot.is_none());
+}
+
+#[test]
+fn async_reader_next_batch_into_is_cancellation_safe() {
+    let data = make_two_rg_parquet();
+    let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
+    let gated = GatedAsyncSource::new(data);
+    let mut reader = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["id"]))
+                .with_batch_size(4)
+                .with_row_groups([0]),
+        )
+        .unwrap()
+        .into_async_reader(gated.clone());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut slot = None;
+
+    {
+        let mut fut = pin!(reader.next_batch_into(&mut slot));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    let launched_before_drop = gated.launched.load(Ordering::Relaxed);
+    assert!(launched_before_drop >= 1);
+
+    let mut got = Vec::new();
+    loop {
+        while gated.release_one() {}
+        let polled = {
+            let mut fut = pin!(reader.next_batch_into(&mut slot));
+            fut.as_mut().poll(&mut cx)
+        };
+        match polled {
+            Poll::Ready(Ok(true)) => got.extend(collect_ids(slot.as_ref().unwrap())),
+            Poll::Ready(Ok(false)) => break,
+            Poll::Ready(Err(e)) => panic!("unexpected error: {e}"),
+            Poll::Pending => assert!(gated.release_one(), "stalled with no pending fetches"),
+        }
+    }
+    assert!(slot.is_none());
+    assert_eq!(got, (0..10).collect::<Vec<_>>());
+    assert_eq!(gated.launched.load(Ordering::Relaxed), launched_before_drop);
+}
+
+#[test]
+fn pull_driven_out_of_order_completion_and_independent_worker_reader() {
+    use crate::scan::ScanPoll;
+
+    let data = make_two_rg_parquet();
+    let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
+    let mut rg0_reader = meta
+        .scan(ScanOptions::new().with_row_groups([0]).with_batch_size(4))
+        .unwrap();
+    let mut rg1_reader = meta
+        .scan(ScanOptions::new().with_row_groups([1]).with_batch_size(4))
+        .unwrap();
+    // Both readers retain shared file metadata after the original ParquetFile is dropped.
+    drop(meta);
+
+    let data_worker = data.clone();
+    let worker = std::thread::spawn(move || {
+        let mut reqs = Vec::new();
+        let mut ids = Vec::new();
+        loop {
+            match rg1_reader.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => ids.extend(collect_ids(&b)),
+                ScanPoll::NeedIo => {
+                    rg1_reader.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs).into_iter().rev() {
+                        let slice = ReadAt::read_at(&data_worker, req.range).unwrap();
+                        rg1_reader.complete(req.id, slice).unwrap();
+                    }
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::Finished => break,
+            }
+        }
+        ids
+    });
+
+    // Deliver all responses in reverse order on the main thread too.
+    let mut reqs = Vec::new();
+    let mut ids = Vec::new();
+    loop {
+        match rg0_reader.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => ids.extend(collect_ids(&b)),
+            ScanPoll::NeedIo => {
+                rg0_reader.drain_requests(&mut reqs);
+                for req in std::mem::take(&mut reqs).into_iter().rev() {
+                    let slice = ReadAt::read_at(&data, req.range).unwrap();
+                    rg0_reader.complete(req.id, slice).unwrap();
+                }
+            }
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(ids, (0..10).collect::<Vec<_>>());
+    assert_eq!(worker.join().unwrap(), (100..110).collect::<Vec<_>>());
+}
+
+#[test]
+fn sync_dispatcher_recovers_when_budget_declines_all_prefetches() {
     use super::dispatch::SyncDispatcher;
-    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
-    use crate::io::{IoBudget, IoHints};
-    use crate::scan::{ParquetScan, ScanPoll};
-    use crate::settings::PageIndexPolicy;
-    use crate::{FetchPolicy, Projection, PruningOptions};
+    use crate::io::IoBudget;
+    use crate::scan::ScanPoll;
+    use crate::settings::{FetchPolicy, PruningOptions};
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("a", DataType::Int64, false),
-        Field::new("b", DataType::Int64, false),
+        Field::new("b", DataType::Utf8, false),
     ]));
+    let options = WriteOptions::new()
+        .with_dictionary(false)
+        .with_max_row_group_rows(Some(20))
+        .with_data_page_rows(10)
+        .with_statistics(StatisticsLevel::Page);
     let mut out = Vec::new();
-    let mut writer = ParquetWriter::try_new_with(
-        &mut out,
-        Arc::clone(&schema),
-        WriteOptions::new()
-            .with_dictionary(false)
-            .with_data_page_rows(10)
-            .with_max_row_group_rows(Some(20))
-            .with_statistics(StatisticsLevel::Page),
-    )
-    .unwrap();
+    let mut writer = ArrowWriter::try_new_with(&mut out, Arc::clone(&schema), options).unwrap();
     let mut expected = Vec::new();
     for rg in 0..2i64 {
         let base = rg * 100;
         let ids: Int64Array = (0..20).map(|i| base + i).collect();
-        let a: Int64Array = (0..20).map(|i| base + i * 10).collect();
-        let b: Int64Array = (0..20).map(|i| base + i * 100).collect();
+        let a: Int64Array = (0..20).map(|i| (base + i) * 3).collect();
+        let b: StringArray = (0..20).map(|i| Some(format!("rg{rg}-v{i}"))).collect();
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![Arc::new(ids), Arc::new(a), Arc::new(b)],
         )
         .unwrap();
         writer.write(&batch).unwrap();
-        writer.flush_row_group().unwrap();
         expected.push(batch);
     }
     writer.finish().unwrap();
     let file = Bytes::from(out);
+
     let meta = ParquetFile::open(
         &file,
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
     .unwrap();
-    let opts = ScanOptions::new()
+    let read_options = ScanOptions::new()
         .with_fetch_policy(FetchPolicy::FilterFirst)
         .with_pruning(PruningOptions::DECODE_ONLY)
         .with_io_hints(IoHints::LOCAL)
@@ -512,18 +844,19 @@ fn sync_dispatcher_recovers_when_budget_declines_every_prefetch() {
             pred: Predicate::NotEq(ScalarValue::Int64(-1)),
             null_allowed: false,
         });
-    let mut scan = ParquetScan::try_new(meta, opts).unwrap();
+
+    let mut decoder = meta.scan(read_options).unwrap();
     let mut dispatcher =
         SyncDispatcher::new(IoHints::LOCAL, IoBudget::new().with_max_buffered_bytes(0));
     let mut batches = Vec::new();
     loop {
-        match scan.poll_batch().unwrap() {
+        match decoder.poll_batch().unwrap() {
             ScanPoll::Ready(b) => {
                 dispatcher.progressed();
                 batches.push(par1_arrow::convert::batch_to_arrow(b).unwrap());
             }
             ScanPoll::RowGroupSkipped { .. } => dispatcher.progressed(),
-            ScanPoll::NeedIo => dispatcher.round(&file, &mut scan).unwrap(),
+            ScanPoll::NeedIo => dispatcher.round(&file, &mut decoder).unwrap(),
             ScanPoll::Finished => break,
         }
     }
@@ -536,8 +869,8 @@ fn sync_dispatcher_recovers_when_budget_declines_every_prefetch() {
             expected[1].slice(10, 10),
         ]
     );
-    assert_eq!(scan.memory_usage().in_flight_request_bytes, 0);
-    assert_eq!(scan.memory_usage().buffered_compressed_bytes, 0);
+    assert_eq!(decoder.memory_usage().in_flight_request_bytes, 0);
+    assert_eq!(decoder.memory_usage().buffered_compressed_bytes, 0);
 }
 
 #[test]
