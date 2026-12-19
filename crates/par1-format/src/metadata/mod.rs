@@ -174,22 +174,24 @@ mod writer_version;
 mod tests;
 
 pub use decode::{
-    ColumnChunkSkipper, FOOTER_TAIL_LEN, FileSummary, FooterLocation, MetadataOptions,
-    column_index_range, decode_column_index, decode_file_summary, decode_footer,
-    decode_footer_body, decode_leaf_column_index, decode_offset_index, decode_page_indexes,
+    ChunkIndexLocations, ColumnChunkSkipper, FOOTER_TAIL_LEN, FileSummary, FooterLocation,
+    MetadataOptions, RowGroupSummary, ThriftFooter, column_index_range, decode_column_index,
+    decode_file_summary, decode_footer, decode_footer_body, decode_lazy_footer,
+    decode_lazy_footer_body, decode_leaf_column_index, decode_offset_index, decode_page_indexes,
     locate_footer, offset_index_range, skip_column_chunk,
 };
 pub use encode::{
     PARQUET_MAGIC, encode_column_index, encode_footer, encode_footer_body, encode_offset_index,
     encode_statistics,
 };
-pub use footer::{DecodedFooter, FileMetadata, FileProperties};
+pub use footer::{DecodedFooter, FileMetadata, FileProperties, FooterView, RowGroupView};
 pub use page_index::{
     ColumnIndex, ColumnIndexBuilder, OffsetIndex, OffsetIndexBuilder, PageIndexSet, PageIndexTable,
     PageLocation,
 };
 pub use row_group::{
-    ColumnChunkMetadata, ColumnChunkMut, ColumnChunkRef, ColumnChunkRefs, RowGroupMetadata,
+    ColumnChunk, ColumnChunkMetadata, ColumnChunkMut, ColumnChunkRef, ColumnChunkRefs,
+    RowGroupMetadata,
 };
 pub use writer_version::WriterVersion;
 

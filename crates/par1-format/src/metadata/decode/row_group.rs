@@ -14,7 +14,10 @@ use crate::metadata::row_group::{
     FLAG_COLUMN_INDEX_OFFSET, FLAG_DICT_PAGE_OFFSET, FLAG_INDEX_PAGE_OFFSET,
     FLAG_OFFSET_INDEX_LENGTH, FLAG_OFFSET_INDEX_OFFSET, RowGroupPools,
 };
-use crate::metadata::{ColumnIndex, PageEncodingStats, RowGroupMetadata, SortingColumn};
+use crate::metadata::{
+    ColumnChunkMetadata, ColumnChunkRef, ColumnIndex, PageEncodingStats, RowGroupMetadata,
+    SortingColumn,
+};
 use crate::schema::{ColumnDescriptor, SchemaDescriptor};
 use crate::statistics::{MinMaxEncoding, StatValue, Statistics, fixed_width};
 use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
@@ -139,7 +142,7 @@ fn read_row_group(
     Ok(rg)
 }
 
-fn read_sorting_column(r: &mut Decoder<'_>) -> DecodeResult<SortingColumn> {
+pub(super) fn read_sorting_column(r: &mut Decoder<'_>) -> DecodeResult<SortingColumn> {
     const REQUIRED: [&str; 3] = [
         "SortingColumn.column_idx",
         "SortingColumn.descending",
@@ -226,6 +229,49 @@ fn read_column_chunks(
         }
     }
     *r = dec;
+    Ok(())
+}
+
+/// Decodes one `ColumnChunk` struct from `bytes` for `leaf` under `options`,
+/// reusing the same fast/slow paths as eager footer decoding.
+pub(super) fn decode_single_column_chunk(
+    bytes: &[u8],
+    leaf: &ColumnDescriptor,
+    options: &MetadataOptions,
+) -> DecodeResult<ColumnChunkMetadata> {
+    let mut dec = Decoder::new(bytes);
+    let mut core = ColumnChunkCore::default();
+    let mut pools = RowGroupPools::default();
+    read_column_chunk(
+        &mut dec,
+        &mut core,
+        &mut pools,
+        0,
+        1,
+        ChunkLeafFormat::from_descriptor(leaf),
+        options,
+    )?;
+    Ok(ColumnChunkRef::from_parts(&core, &pools, 0).to_owned())
+}
+
+/// Decodes `leaves.len()` contiguous `ColumnChunk` structs from `bytes` into
+/// `rg`, reusing the SoA storage layout of [`RowGroupMetadata`].
+pub(super) fn decode_column_chunks_slice(
+    bytes: &[u8],
+    rg: &mut RowGroupMetadata,
+    leaves: &[Arc<ColumnDescriptor>],
+    options: &MetadataOptions,
+) -> DecodeResult<()> {
+    let mut dec = Decoder::new(bytes);
+    let len = leaves.len();
+    let (columns, pools) = rg.decode_parts_mut();
+    *columns = vec![ColumnChunkCore::default(); len];
+    for (i, core) in columns.iter_mut().enumerate() {
+        let leaf_format = ChunkLeafFormat::from_descriptor(&leaves[i]);
+        if let Err(e) = read_column_chunk(&mut dec, core, pools, i, len, leaf_format, options) {
+            return Err(e.in_column(i));
+        }
+    }
     Ok(())
 }
 

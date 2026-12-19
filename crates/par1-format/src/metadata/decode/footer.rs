@@ -71,7 +71,7 @@ impl FooterLocation {
 
 /// Reads the footer length from the last [`FOOTER_TAIL_LEN`] bytes of `tail`
 /// and checks the magic.
-fn tail_metadata_len(tail: &[u8]) -> Result<usize> {
+pub(super) fn tail_metadata_len(tail: &[u8]) -> Result<usize> {
     let Some(&[l0, l1, l2, l3, m0, m1, m2, m3]) = tail.last_chunk::<FOOTER_TAIL_LEN>() else {
         return Err(ParquetError::eof_fmt(format_args!(
             "A Parquet file ends with {FOOTER_TAIL_LEN} bytes of footer length and magic, got {} bytes",
@@ -343,7 +343,7 @@ fn file_summary(r: &mut Decoder<'_>) -> DecodeResult<FileSummary> {
     Ok(summary)
 }
 
-fn read_key_values(r: &mut Decoder<'_>) -> DecodeResult<Vec<KeyValue>> {
+pub(super) fn read_key_values(r: &mut Decoder<'_>) -> DecodeResult<Vec<KeyValue>> {
     read_list(r, ElementType::Struct, MIN_KEY_VALUE_LEN, |r| {
         let (mut key, mut value) = (None, None);
         let mut fields = Fields::default();
@@ -362,7 +362,7 @@ fn read_key_values(r: &mut Decoder<'_>) -> DecodeResult<Vec<KeyValue>> {
 /// Reads a `ColumnOrder` union; the sort order of `TYPE_ORDER` is set later
 /// from the schema. The first member counts; an empty union or an unknown
 /// member is [`ColumnOrder::_Unknown`].
-fn read_column_order(r: &mut Decoder<'_>) -> DecodeResult<ColumnOrder> {
+pub(super) fn read_column_order(r: &mut Decoder<'_>) -> DecodeResult<ColumnOrder> {
     // Fast path for the standard `TypeDefinedOrder {}` union (`0x1c 0x00 0x00`).
     if r.as_slice().first_chunk::<3>() == Some(&[0x1c, 0x00, 0x00]) {
         let _ = r.take(3);
@@ -387,7 +387,7 @@ fn read_column_order(r: &mut Decoder<'_>) -> DecodeResult<ColumnOrder> {
 
 /// Checks that there is a column order per leaf and sets the sort order of
 /// each `TYPE_ORDER` from the leaf's types.
-fn resolve_column_orders(
+pub(super) fn resolve_column_orders(
     mut orders: Vec<ColumnOrder>,
     schema: &SchemaDescriptor,
 ) -> Result<Vec<ColumnOrder>> {

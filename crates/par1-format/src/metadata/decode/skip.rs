@@ -1076,6 +1076,108 @@ impl ColumnChunkSkipper {
         }
         Ok(())
     }
+
+    /// Skips `count` contiguous `ColumnChunk` structs from `decoder`, pushing
+    /// each chunk's end offset relative to a buffer of length `base_len` into
+    /// `ends`.
+    ///
+    /// Preserves the template-matching hot loop so lazy footer indexing keeps
+    /// the same skip throughput as summary scanning while recording exact
+    /// chunk slices.
+    pub(super) fn skip_chunks_recording(
+        &mut self,
+        decoder: &mut Decoder<'_>,
+        mut remaining: usize,
+        base_len: usize,
+        ends: &mut Vec<u32>,
+    ) -> ThriftResult<()> {
+        let depth = MAX_SKIP_DEPTH - 2;
+        while remaining > 0 {
+            match self.mode {
+                Mode::StraightOnly => {
+                    for _ in 0..remaining {
+                        skip_column_chunk_straight_depth(decoder, depth)?;
+                        ends.push((base_len - decoder.remaining()) as u32);
+                    }
+                    return Ok(());
+                }
+                Mode::Cooldown { remaining: cool } => {
+                    let take = remaining.min(cool);
+                    for _ in 0..take {
+                        skip_column_chunk_straight_depth(decoder, depth)?;
+                        ends.push((base_len - decoder.remaining()) as u32);
+                    }
+                    remaining -= take;
+                    if take == cool {
+                        self.template.len = 0;
+                        self.template.padded_len = 0;
+                        self.template.min_depth = 0;
+                        self.batch_count = 0;
+                        self.batch_hits = 0;
+                        self.miss_streak = 0;
+                        self.batch_relearns = 0;
+                        self.mode = Mode::Template;
+                    } else {
+                        self.mode = Mode::Cooldown {
+                            remaining: cool - take,
+                        };
+                    }
+                }
+                Mode::Template => {
+                    let room = BATCH_LEN - usize::from(self.batch_count);
+                    let take = remaining.min(room);
+                    let mut hits = self.batch_hits;
+                    let mut streak = self.miss_streak;
+                    let mut relearns = self.batch_relearns;
+
+                    for _ in 0..take {
+                        if depth >= self.template.min_depth
+                            && self.template.matches(decoder.as_slice())
+                        {
+                            let _ = decoder.take(self.template.len);
+                            hits += 1;
+                            streak = 0;
+                        } else {
+                            streak = streak.saturating_add(1);
+                            if (self.template.len == 0 || streak >= RELEARN_STREAK)
+                                && relearns < MAX_RELEARNS_PER_BATCH
+                            {
+                                relearns += 1;
+                                streak = 0;
+                                if let Some(new_t) = skip_and_record(decoder, depth)? {
+                                    self.template = new_t;
+                                }
+                            } else {
+                                skip_column_chunk_straight_depth(decoder, depth)?;
+                            }
+                        }
+                        ends.push((base_len - decoder.remaining()) as u32);
+                    }
+
+                    remaining -= take;
+                    self.batch_count += take as u16;
+                    self.batch_hits = hits;
+                    self.miss_streak = streak;
+                    self.batch_relearns = relearns;
+
+                    if usize::from(self.batch_count) == BATCH_LEN {
+                        if hits < MIN_BATCH_HITS {
+                            let wait = self.cooldown_len;
+                            self.cooldown_len = (wait * 2).min(MAX_COOLDOWN);
+                            self.mode = Mode::Cooldown { remaining: wait };
+                        } else {
+                            self.cooldown_len = INITIAL_COOLDOWN;
+                        }
+                        self.batch_count = 0;
+                        self.batch_hits = 0;
+                        self.miss_streak = 0;
+                        self.batch_relearns = 0;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
