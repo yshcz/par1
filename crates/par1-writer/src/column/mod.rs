@@ -774,7 +774,8 @@ fn value_encoder(
         (None, _) => primitive::try_new(data_type, descr, props).ok_or_else(nyi)?,
     };
 
-    if let Some(hashes) = ChunkHashes::try_new(props, descr.path())? {
+    let allow_bloom = descr.physical_type() != PhysicalType::BOOLEAN;
+    if let Some(hashes) = ChunkHashes::try_new(props, descr.path(), allow_bloom)? {
         encoder.set_hashes(hashes);
     }
 

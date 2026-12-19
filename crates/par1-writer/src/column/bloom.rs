@@ -115,11 +115,22 @@ impl ChunkHashes {
     /// The hashes the column at `path` keeps, or `None` if it has no bloom
     /// filter and counts no distinct values. Returns an error for an `fpp`
     /// that [`Sbbf::new_with_ndv_fpp`] rejects.
-    pub(crate) fn try_new(props: &WriteOptions, path: &ColumnPath) -> Result<Option<Box<Self>>> {
+    ///
+    /// Pass `allow_bloom = false` for `BOOLEAN` columns, which do not emit
+    /// Parquet Bloom filters (distinct counts still work when enabled).
+    pub(crate) fn try_new(
+        props: &WriteOptions,
+        path: &ColumnPath,
+        allow_bloom: bool,
+    ) -> Result<Option<Box<Self>>> {
         Self::validate(props, path)?;
-        let bloom = props
-            .column_bloom_filter(path)
-            .map(|p| (p.ndv().expect("column_bloom_filter resolves ndv"), p.fpp()));
+        let bloom = allow_bloom
+            .then(|| {
+                props
+                    .column_bloom_filter(path)
+                    .map(|p| (p.ndv().expect("column_bloom_filter resolves ndv"), p.fpp()))
+            })
+            .flatten();
 
         let distinct = props.row_group_distinct_counts();
 
@@ -411,7 +422,7 @@ mod tests {
             .with_bloom_filter(Some(BloomFilterOptions::new().with_ndv(ndv).with_fpp(fpp)))
             .with_row_group_distinct_counts(distinct);
 
-        *ChunkHashes::try_new(&props, &ColumnPath::from("c"))
+        *ChunkHashes::try_new(&props, &ColumnPath::from("c"), true)
             .unwrap()
             .unwrap()
     }
@@ -521,5 +532,27 @@ mod tests {
 
         want.fold_to_target_fpp(0.05);
         assert_eq!(bitset(&s.bloom_filter.unwrap()), reference_bitset(&want));
+    }
+
+    #[test]
+    fn disallow_bloom_omits_filter_but_keeps_distinct_count() {
+        let props_bloom_only =
+            WriteOptions::new().with_bloom_filter(Some(BloomFilterOptions::new()));
+        assert!(
+            ChunkHashes::try_new(&props_bloom_only, &ColumnPath::from("b"), false)
+                .unwrap()
+                .is_none()
+        );
+
+        let props_with_distinct = props_bloom_only.with_row_group_distinct_counts(true);
+        let mut h = ChunkHashes::try_new(&props_with_distinct, &ColumnPath::from("b"), false)
+            .unwrap()
+            .unwrap();
+        h.insert_bool(true).unwrap();
+        h.insert_bool(false).unwrap();
+        h.insert_bool(true).unwrap();
+        let summary = h.finish(true, None, |_| Ok(())).unwrap();
+        assert!(summary.bloom_filter.is_none());
+        assert_eq!(summary.distinct_count, Some(2));
     }
 }
