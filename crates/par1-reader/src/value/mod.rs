@@ -30,6 +30,7 @@ use par1_format::page_header::EncodingCode;
 use par1_format::types::Encoding;
 use par1_ir::bit::WordMask;
 use par1_ir::buffer::ColumnPool;
+use par1_ir::schema::IrType;
 use par1_ir::{BitBuilder, BitSlice, IrColumn, Validity};
 use par1_kernel::bitpack::{low_bits, read_u64_le};
 use par1_kernel::byte_stream_split::{BoundByteStreamSplit, ByteStreamSplitState};
@@ -41,7 +42,10 @@ use par1_kernel::levels::{BoundLevel, Checkpoint};
 use par1_kernel::rle::{BoundHybrid, BoundRleBool, HybridState, RleBoolState};
 
 use crate::page::{DataHeader, DecompressingPage, DictionaryHeader, Page, PageBuffer, Pages};
-use crate::selection::{MaskSlice, NullableChunkOp, NullableWord, for_each_nullable_chunk};
+use crate::selection::{
+    MaskSlice, NullableChunkOp, NullableWord, SelectionView, for_each_nullable_chunk,
+};
+use crate::transform::compact_column_view;
 use dict_filter::{DictFilterState, DictSelectCtl};
 use dict_scan::{DictMatchCtl, match_dict_extent};
 use extent::PageExtent;
@@ -2026,6 +2030,18 @@ pub(crate) trait DynValueDecoder: sealed::Sealed + Send + 'static {
     fn finish_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn>;
     fn finish_selected_ir(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
         self.finish_ir(nulls)
+    }
+    /// Finishes buffered slots compacted to `sel`. Decoders that intern values
+    /// into narrow dictionary keys override this to compact before interning so
+    /// unselected rows cannot overflow the target key width.
+    fn finish_compacted_ir(
+        &mut self,
+        nulls: Option<Validity>,
+        data_type: &IrType,
+        sel: SelectionView<'_>,
+    ) -> Result<IrColumn> {
+        let raw = self.finish_ir(nulls)?;
+        compact_column_view(raw, data_type, sel)
     }
     fn dictionary_column(
         &mut self,

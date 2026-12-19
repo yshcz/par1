@@ -520,10 +520,18 @@ pub(crate) fn compact_validity(
     validity: Validity,
     sel: &WindowSelection,
 ) -> Result<Option<Validity>> {
+    compact_validity_view(validity, sel.as_view())
+}
+
+/// Variant of [`compact_validity`] accepting a borrowed [`SelectionView`].
+pub(crate) fn compact_validity_view(
+    validity: Validity,
+    sel: SelectionView<'_>,
+) -> Result<Option<Validity>> {
     if validity.len() != sel.len() {
         return Err(invalid_layout());
     }
-    let keep = match sel.as_view() {
+    let keep = match sel {
         SelectionView::Empty(_) => return Ok(None),
         SelectionView::All(_) => return Ok(validity.into_normalized()),
         SelectionView::Mask(mask) => mask,

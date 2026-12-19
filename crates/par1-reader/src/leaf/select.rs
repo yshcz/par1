@@ -25,7 +25,6 @@ use super::row_aligned::{CLUSTERED_RUN_MIN, DefSink, RowAlignedLeaf, SkipMode};
 use super::slot::{LevelsPage, PageSlot, PageStage, ParsedPage};
 use super::sparse_dict::SparseDictHint;
 use crate::selection::{MaskSlice, MaskSliceRuns, SelectionView, WindowSelection};
-use crate::transform::compact::compact_column_view;
 use crate::value::bytes::page_supply;
 use crate::value::extent::{ExtentMask, PageExtent};
 use crate::value::{Batch, BufMode, DynValueDecoder, MAX_RESERVE, MaskedStep};
@@ -564,10 +563,9 @@ impl<S: DefSink> RowAlignedLeaf<S> {
                     consumed += got;
                     self.core.rows.advance(got);
                     self.core.retire_page_if_empty()?;
-                    let raw = self.core.finish_batch(false, true)?;
                     let active_sel =
                         SelectionView::from_mask_slice(page_mask.subslice(bounds.start, got));
-                    let compacted = compact_column_view(raw, data_type, active_sel)?;
+                    let compacted = self.core.finish_compacted_batch(data_type, active_sel)?;
                     if got == active_len {
                         let trail = demand.len - bounds.end;
                         if trail > 0 {

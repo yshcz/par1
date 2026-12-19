@@ -1045,12 +1045,15 @@ enum ReadMode {
 }
 
 /// Selects the [`ReadMode`] for `n` window rows of `sel` given whether any
-/// leaf is repeated (`max_rep > 0`) or backed by sparse `OffsetIndex` pages.
+/// leaf is repeated (`max_rep > 0`), backed by sparse `OffsetIndex` pages, or
+/// read into a dictionary target (where decoding unselected rows densely can
+/// overflow narrow dictionary keys before compaction).
 fn choose_read_mode(
     sel: &WindowSelection,
     n: usize,
     any_repeated: bool,
     any_sparse: bool,
+    any_dict: bool,
 ) -> ReadMode {
     let m = match sel {
         WindowSelection::All(_) => return ReadMode::Full,
@@ -1078,6 +1081,7 @@ fn choose_read_mode(
     //   and selective gather/compaction.
     let avg_run = sel.avg_run_len();
     let use_full_compact = !any_sparse
+        && !any_dict
         && n >= 64
         && if any_repeated {
             selected.saturating_mul(2) >= n && avg_run < 64.0
@@ -1282,7 +1286,12 @@ impl NestedDecoder {
 
         let any_repeated = self.leaves.iter().any(NestedLeafDecoder::is_repeated);
         let any_sparse = self.leaves.iter().any(NestedLeafDecoder::is_sparse);
-        let mode = choose_read_mode(sel, n, any_repeated, any_sparse);
+        let any_dict = self
+            .field
+            .leaves
+            .iter()
+            .any(|l| matches!(l.data_type, IrType::Dict { .. }));
+        let mode = choose_read_mode(sel, n, any_repeated, any_sparse, any_dict);
 
         match mode {
             ReadMode::Full => {

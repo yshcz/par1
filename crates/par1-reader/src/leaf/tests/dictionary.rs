@@ -807,3 +807,249 @@ fn keys_then_values_in_a_leaf_copy_no_value_per_slot() {
         }
     }
 }
+
+/// Selective reads into narrow-key dictionaries (`Dictionary(Int8, T)`) that
+/// fall back to dense page decoding (`MaskedStep::Fallback`) must compact
+/// values and validity before interning so unselected rows cannot overflow the
+/// 128-key `Int8` range or enter the batch dictionary.
+#[test]
+fn selective_dict_masked_fallback_compacts_before_interning() {
+    use arrow_array::{FixedSizeBinaryArray, Int32Array, StringArray};
+    use arrow_buffer::BooleanBuffer;
+    use par1_arrow::convert::column_to_arrow;
+    use parquet::basic::Encoding as PqEncoding;
+
+    use crate::selection::WindowSelection;
+
+    const ROWS: usize = 300;
+    let mut rng = StdRng::seed_from_u64(0xD1C7_F411);
+    let make_settings = |nullable: bool, dictionary: bool, encoding: Option<PqEncoding>| Settings {
+        v2: false,
+        dictionary,
+        dictionary_page_size: 1 << 20,
+        data_page_size: 1 << 20,
+        page_rows: ROWS,
+        write_batch: ROWS,
+        codec: "uncompressed",
+        row_group_rows: ROWS,
+        rle_booleans: false,
+        required: !nullable,
+        encoding,
+    };
+
+    let read_selected_all = |file: &Bytes,
+                             target: &DataType,
+                             mask: &[bool]|
+     -> par1_format::errors::Result<Vec<ArrayRef>> {
+        let chunk = chunks(file).pop().unwrap();
+        let mut dec = chunk.reader(target).unwrap();
+        let sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(mask.to_vec()));
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        while offset < mask.len() {
+            let sub = sel.slice(offset, mask.len() - offset);
+            let (col, consumed) = dec.read_selected_ir(&sub, false)?;
+            assert!(consumed > 0);
+            if !col.is_empty() {
+                out.push(column_to_arrow(col, target).unwrap());
+            }
+            offset += consumed;
+        }
+        Ok(out)
+    };
+
+    let concat_unpacked = |batches: &[ArrayRef]| -> ArrayRef {
+        let unpacked: Vec<ArrayRef> = batches.iter().map(unpack).collect();
+        let data: Vec<_> = unpacked.iter().map(|a| a.to_data()).collect();
+        let refs: Vec<_> = data.iter().collect();
+        let total: usize = unpacked.iter().map(|a| a.len()).sum();
+        let mut out = MutableArrayData::new(refs, false, total);
+        for (i, a) in unpacked.iter().enumerate() {
+            out.try_extend(i, 0, a.len()).unwrap();
+        }
+        make_array(out.freeze())
+    };
+
+    let mask_ends: Vec<bool> = (0..ROWS).map(|i| i == 0 || i == ROWS - 1).collect();
+    let mask_mod3: Vec<bool> = (0..ROWS).map(|i| i % 3 == 0).collect();
+    let mask_ten: Vec<bool> = (0..ROWS).map(|i| i % 30 == 0 || i == ROWS - 1).collect();
+    let mask_single_run: Vec<bool> = (0..ROWS).map(|i| (10..50).contains(&i)).collect();
+    let mask_overflow: Vec<bool> = (0..ROWS).map(|i| i % 2 == 0).collect(); // 150 > 128
+
+    // 1. FixedSizeBinary(16): DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT, PLAIN —
+    //    both required and nullable (with nulls inside and outside selection).
+    for nullable in [false, true] {
+        let raw_vals: Vec<Option<[u8; 16]>> = (0..ROWS)
+            .map(|i| {
+                if nullable && i % 5 == 0 {
+                    None
+                } else {
+                    let mut b = [0u8; 16];
+                    b[0..4].copy_from_slice(&(i as u32).to_be_bytes());
+                    b[15] = 0xAA;
+                    Some(b)
+                }
+            })
+            .collect();
+        let flba: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                raw_vals
+                    .iter()
+                    .map(|opt| opt.as_ref().map(|b| b.as_slice())),
+                16,
+            )
+            .unwrap(),
+        );
+        let target = dict_type(&DataType::Int8, &DataType::FixedSizeBinary(16));
+
+        for encoding in [
+            PqEncoding::DELTA_BYTE_ARRAY,
+            PqEncoding::BYTE_STREAM_SPLIT,
+            PqEncoding::PLAIN,
+        ] {
+            let settings = make_settings(nullable, false, Some(encoding));
+            let file = write_arrow_rs(&flba, &settings, &mut rng);
+
+            for (label, mask) in [
+                ("ends", &mask_ends),
+                ("mod3", &mask_mod3),
+                ("ten", &mask_ten),
+                ("single_run", &mask_single_run),
+            ] {
+                let batches = read_selected_all(&file, &target, mask).unwrap_or_else(|e| {
+                    panic!("FLBA {encoding:?} nullable={nullable} {label}: {e}")
+                });
+                let got = concat_unpacked(&batches);
+                let expected: ArrayRef = Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        raw_vals
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| mask[*i])
+                            .map(|(_, opt)| opt.as_ref().map(|b| b.as_slice())),
+                        16,
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(
+                    got.as_fixed_size_binary(),
+                    expected.as_fixed_size_binary(),
+                    "FLBA {encoding:?} nullable={nullable} {label}"
+                );
+                // Unselected values must never enter the batch dictionary.
+                let total_dict_entries: usize = batches
+                    .iter()
+                    .map(|b| b.as_any_dictionary().values().len())
+                    .sum();
+                let expected_valid = raw_vals
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, v)| mask[*i] && v.is_some())
+                    .count();
+                assert_eq!(
+                    total_dict_entries, expected_valid,
+                    "FLBA {encoding:?} nullable={nullable} {label} dict entries"
+                );
+            }
+
+            if nullable {
+                // Selecting ONLY null rows must produce all-null Dict with 0 entries.
+                let mask_all_null: Vec<bool> = (0..ROWS).map(|i| i % 5 == 0).collect();
+                let batches = read_selected_all(&file, &target, &mask_all_null).unwrap();
+                let got = concat_unpacked(&batches);
+                assert_eq!(got.len(), 60);
+                assert_eq!(got.null_count(), 60);
+
+                // Selecting 128 distinct valid values + 30 null rows (158 selected
+                // rows total) must still fit in Int8 keys.
+                let mut valid_seen = 0usize;
+                let mask_128_plus_nulls: Vec<bool> = (0..ROWS)
+                    .map(|i| {
+                        if raw_vals[i].is_none() {
+                            i < 150
+                        } else if valid_seen < 128 {
+                            valid_seen += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .collect();
+                let batches = read_selected_all(&file, &target, &mask_128_plus_nulls).unwrap();
+                let got = concat_unpacked(&batches);
+                assert_eq!(got.len(), 128 + 30);
+                assert_eq!(got.null_count(), 30);
+            } else {
+                // Selecting 150 genuinely distinct values must still overflow Int8.
+                let err = read_selected_all(&file, &target, &mask_overflow).unwrap_err();
+                assert!(
+                    err.to_string().contains("overflow the keys"),
+                    "FLBA {encoding:?} expected key overflow, got: {err}"
+                );
+            }
+        }
+    }
+
+    // 2. INT32 widened to Dictionary(Int8, Int64) (non-native Plain + Delta + BSS
+    //    hits MaskedStep::Fallback) and native Dictionary(Int8, Int32).
+    let ints: ArrayRef = Arc::new(Int32Array::from_iter_values(0..ROWS as i32));
+    for encoding in [
+        PqEncoding::PLAIN,
+        PqEncoding::DELTA_BINARY_PACKED,
+        PqEncoding::BYTE_STREAM_SPLIT,
+    ] {
+        let settings = make_settings(false, false, Some(encoding));
+        let file = write_arrow_rs(&ints, &settings, &mut rng);
+        for target_val in [DataType::Int32, DataType::Int64] {
+            let target = dict_type(&DataType::Int8, &target_val);
+            let batches = read_selected_all(&file, &target, &mask_mod3)
+                .unwrap_or_else(|e| panic!("INT32->{target_val:?} {encoding:?}: {e}"));
+            let got = concat_unpacked(&batches);
+            assert_eq!(got.len(), 100);
+            let err = read_selected_all(&file, &target, &mask_overflow).unwrap_err();
+            assert!(
+                err.to_string().contains("overflow the keys"),
+                "INT32->{target_val:?} {encoding:?} expected key overflow, got: {err}"
+            );
+        }
+    }
+
+    // 3. Utf8 (PLAIN and DELTA_LENGTH_BYTE_ARRAY) into Dictionary(Int8, Utf8).
+    let strs: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..ROWS).map(|i| format!("row-{i:04}")),
+    ));
+    let str_target = dict_type(&DataType::Int8, &DataType::Utf8);
+    for encoding in [PqEncoding::PLAIN, PqEncoding::DELTA_LENGTH_BYTE_ARRAY] {
+        let settings = make_settings(false, false, Some(encoding));
+        let file = write_arrow_rs(&strs, &settings, &mut rng);
+        let batches = read_selected_all(&file, &str_target, &mask_mod3)
+            .unwrap_or_else(|e| panic!("Utf8 {encoding:?}: {e}"));
+        let got = concat_unpacked(&batches);
+        let expected: Vec<String> = (0..ROWS)
+            .filter(|i| i % 3 == 0)
+            .map(|i| format!("row-{i:04}"))
+            .collect();
+        let expected = StringArray::from(expected);
+        assert_eq!(got.as_string::<i32>(), &expected);
+        let err = read_selected_all(&file, &str_target, &mask_overflow).unwrap_err();
+        assert!(
+            err.to_string().contains("overflow the keys"),
+            "Utf8 {encoding:?} expected key overflow, got: {err}"
+        );
+    }
+
+    // 4. RLE_DICTIONARY page with 300 distinct entries (> Int8::MAX+1) selected
+    //    into Dictionary(Int8, Int32) via ActiveSegment::Indices.
+    let dict_settings = make_settings(false, true, None);
+    let dict_file = write_arrow_rs(&ints, &dict_settings, &mut rng);
+    let i32_dict_target = dict_type(&DataType::Int8, &DataType::Int32);
+    let batches = read_selected_all(&dict_file, &i32_dict_target, &mask_mod3).unwrap();
+    let got = concat_unpacked(&batches);
+    let expected = Int32Array::from_iter_values((0..ROWS as i32).filter(|i| i % 3 == 0));
+    assert_eq!(got.as_primitive::<Int32Type>(), &expected);
+    let err = read_selected_all(&dict_file, &i32_dict_target, &mask_overflow).unwrap_err();
+    assert!(
+        err.to_string().contains("overflow the keys"),
+        "RLE_DICTIONARY expected key overflow, got: {err}"
+    );
+}
