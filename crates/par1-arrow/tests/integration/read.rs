@@ -810,8 +810,8 @@ fn settings_not_built_yet_are_nyi() {
     // Supported settings, including filters, partial row selections,
     // FilterFirst, and byte budgets, build.
     let filter = Filter::Pred {
-        target: ColumnTarget::Name("id".into()),
-        pred: ColumnPred::IsNotNull,
+        column: ColumnSelector::Name("id".into()),
+        pred: Predicate::IsNotNull,
         null_allowed: false,
     };
     let decoder = ParquetScan::try_new(
@@ -1408,8 +1408,8 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
 
     // (a)(iii) Filtered OFFSET/LIMIT merge at the consumer in plan order.
     let filter = Filter::Pred {
-        target: ColumnTarget::Name("group".into()),
-        pred: ColumnPred::In(Arc::from([ScalarValue::Int64(1), ScalarValue::Int64(4)])),
+        column: ColumnSelector::Name("group".into()),
+        pred: Predicate::In(Arc::from([ScalarValue::Int64(1), ScalarValue::Int64(4)])),
         null_allowed: false,
     };
     let offset = 7usize;

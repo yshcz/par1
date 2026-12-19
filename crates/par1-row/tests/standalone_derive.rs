@@ -5,8 +5,8 @@
 #![cfg(feature = "derive")]
 
 use par1_row::{
-    ColFilter, ColumnPred, ColumnTarget, ParquetRead, ParquetRow, ParquetSchema, ParquetWrite,
-    ScalarValue, iter_batch,
+    ColumnCondition, ColumnSelector, ParquetRead, ParquetRow, ParquetSchema, ParquetWrite,
+    Predicate, ScalarValue, col, iter_batch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
@@ -122,22 +122,26 @@ fn standalone_batch_roundtrip_and_cols() {
     assert_eq!(insert_batch.num_rows(), 1);
 
     assert_eq!(SchemaOnly::schema().fields().len(), 2);
+    assert_eq!(Record::fields().len(), 5);
     assert_eq!(Record::column_settings().len(), 1);
-    assert_eq!(Record::sort_specs().len(), 1);
+    assert_eq!(Record::sort_columns().len(), 1);
 
     let cols = Record::cols();
+    assert_eq!(cols.id.selector(), ColumnSelector::field_id(1));
+    assert_eq!(ColumnSelector::from(&cols.id), ColumnSelector::field_id(1));
+    assert_eq!(ColumnSelector::from(cols.name.clone()), col("name"));
     assert_eq!(
         cols.id.eq(42),
-        ColFilter::new(
-            ColumnTarget::FieldId(1),
-            ColumnPred::Eq(ScalarValue::Int64(42))
+        ColumnCondition::new(
+            ColumnSelector::FieldId(1),
+            Predicate::Eq(ScalarValue::Int64(42))
         )
     );
     assert_eq!(
         cols.status.eq(Status::Completed).or_null(),
-        ColFilter {
-            target: ColumnTarget::Name("status".to_string()),
-            pred: ColumnPred::Eq(ScalarValue::Bytes(bytes::Bytes::from_static(b"done"))),
+        ColumnCondition {
+            column: ColumnSelector::Name("status".to_string()),
+            pred: Predicate::Eq(ScalarValue::Bytes(bytes::Bytes::from_static(b"done"))),
             null_allowed: true,
         }
     );

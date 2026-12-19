@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::pred::ColumnSelector;
 use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrField, IrSchema, IrType};
 
@@ -41,8 +42,7 @@ pub enum Utf8Mode {
 /// ([`PreparedMetadata::with_requested_schema`](crate::PreparedMetadata::with_requested_schema))
 /// renamed the field, in which case only the new name selects it. A *path* is
 /// a Parquet column path, of Parquet names. These are the words of
-/// [`ColumnTarget`](crate::ColumnTarget) and
-/// [`LeafMapping`](crate::LeafMapping) too.
+/// [`ColumnSelector`] and [`LeafMapping`](crate::LeafMapping) too.
 ///
 /// A projection is a set: the fields come out in the order of the schema,
 /// whatever the order they are named in, and a field named twice, or named
@@ -59,14 +59,16 @@ pub enum Utf8Mode {
 /// # Example
 ///
 /// ```
-/// use par1_reader::Projection;
+/// use par1_reader::{ColumnSelector, Projection, col};
 ///
 /// let by_name = Projection::names(["id", "name"]);
 /// let by_path = Projection::paths([["user", "email"]]);
 /// let by_id = Projection::field_ids([1, 2]);
+/// let mixed = Projection::from([col("id"), ColumnSelector::path(["user", "email"])]);
 /// let row_count_only = Projection::none();
 /// # assert_ne!(by_name, row_count_only);
 /// # assert_ne!(by_path, by_id);
+/// # assert_ne!(mixed, row_count_only);
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -92,6 +94,9 @@ pub enum Projection {
     Leaves(Vec<usize>),
     /// Top-level fields of the output schema by index.
     Roots(Vec<usize>),
+    /// Mixed column selectors combining names, Parquet paths, field ids, and
+    /// leaf indices in one selection.
+    Selectors(Vec<ColumnSelector>),
 }
 
 impl Projection {
@@ -143,6 +148,33 @@ impl Projection {
     pub fn roots(roots: impl IntoIterator<Item = usize>) -> Self {
         Self::Roots(roots.into_iter().collect())
     }
+
+    /// [`Projection::Selectors`] of `selectors`.
+    pub fn selectors<I, S>(selectors: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<ColumnSelector>,
+    {
+        Self::Selectors(selectors.into_iter().map(Into::into).collect())
+    }
+}
+
+impl From<Vec<ColumnSelector>> for Projection {
+    fn from(selectors: Vec<ColumnSelector>) -> Self {
+        Self::Selectors(selectors)
+    }
+}
+
+impl<const N: usize> From<[ColumnSelector; N]> for Projection {
+    fn from(selectors: [ColumnSelector; N]) -> Self {
+        Self::Selectors(selectors.into())
+    }
+}
+
+impl From<&[ColumnSelector]> for Projection {
+    fn from(selectors: &[ColumnSelector]) -> Self {
+        Self::Selectors(selectors.to_vec())
+    }
 }
 
 /// A [`Projection`] resolved against the output schema of a file: the leaves
@@ -183,6 +215,8 @@ impl ResolvedProjection {
 ///   with the leaves under them that the output schema reads.
 /// - [`Projection::Leaves`] are Parquet leaf indices, and
 ///   [`Projection::Roots`] indices of top-level fields of the output schema.
+/// - [`Projection::Selectors`] combines [`ColumnSelector`] entries of any kind
+///   (names, paths, field ids, or leaf indices).
 ///
 /// Fails, naming it, on a name, path, id, leaf or root that does not exist
 /// or that selects no leaf the output schema reads.
@@ -239,6 +273,60 @@ pub(crate) fn resolve_projection(
         }
         Projection::Leaves(leaves) => mapping.project_leaves(leaves)?,
         Projection::Roots(roots) => mapping.project_roots(roots)?,
+        Projection::Selectors(selectors) => {
+            if selectors.is_empty() {
+                mapping.project_roots(&[])?
+            } else {
+                let mut leaves = Vec::with_capacity(selectors.len());
+                for selector in selectors {
+                    match selector {
+                        ColumnSelector::Name(name) => {
+                            let mut matched = false;
+                            for field in mapping.fields() {
+                                if field.field().name() == name {
+                                    matched = true;
+                                    field.leaves(&mut leaves);
+                                }
+                            }
+                            if !matched {
+                                return Err(ParquetError::invalid_input_fmt(format_args!(
+                                    "The schema has no field named {name:?}"
+                                )));
+                            }
+                        }
+                        ColumnSelector::Path(path) => {
+                            let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+                            if !read_leaves(mapping, mapping.leaves_for_path(&parts), &mut leaves) {
+                                return Err(ParquetError::invalid_input_fmt(format_args!(
+                                    "The schema has no column at path {path:?}"
+                                )));
+                            }
+                        }
+                        ColumnSelector::FieldId(id) => {
+                            if !read_leaves(mapping, mapping.leaves_for_field_id(*id), &mut leaves)
+                            {
+                                return Err(ParquetError::invalid_input_fmt(format_args!(
+                                    "The schema has no column with field id {id}"
+                                )));
+                            }
+                        }
+                        ColumnSelector::Leaf(leaf) => {
+                            if mapping.root_for_leaf(*leaf).is_none() {
+                                return Err(ParquetError::invalid_input_fmt(format_args!(
+                                    "Leaf column {leaf} is not in the schema (of {} leaves) being projected",
+                                    mapping.num_parquet_leaves()
+                                )));
+                            }
+                            leaves.push(*leaf);
+                        }
+                        _ => {
+                            return crate::nyi(format_args!("ColumnSelector variant {selector:?}"));
+                        }
+                    }
+                }
+                mapping.project_leaves(&leaves)?
+            }
+        }
     };
     Ok(ResolvedProjection {
         leaves: projected.leaves(),

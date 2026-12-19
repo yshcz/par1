@@ -6,7 +6,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{ConvertedType, PhysicalType, SortOrder};
 use par1_ir::schema::{IrType, ParquetField, ParquetFieldKind};
 
-use super::super::{ColumnPred, ColumnTarget};
+use super::super::{ColumnSelector, Predicate};
 use super::bind::bind_predicate;
 use super::{
     BytesPred, CmpPred, CompileCtl, CompiledPred, CompiledPredKind, PruneCaps, ResolvedTarget,
@@ -18,11 +18,11 @@ use super::{
 /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
 pub(crate) fn resolve_target(
     ctl: &CompileCtl<'_>,
-    target: &ColumnTarget,
+    target: &ColumnSelector,
 ) -> Result<ResolvedTarget> {
     let mapping = ctl.mapping;
     let leaf = match target {
-        ColumnTarget::Leaf(idx) => {
+        ColumnSelector::Leaf(idx) => {
             if mapping.field_for_leaf(*idx).is_none() {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
                     "Filter target leaf {idx} is not in the output schema (of {} Parquet leaves)",
@@ -31,7 +31,7 @@ pub(crate) fn resolve_target(
             }
             *idx
         }
-        ColumnTarget::Name(name) => {
+        ColumnSelector::Name(name) => {
             let mut flat_matches = Vec::new();
             let mut nested_match = false;
             for field in mapping.fields() {
@@ -46,7 +46,7 @@ pub(crate) fn resolve_target(
                 [leaf] => *leaf,
                 [] if nested_match => {
                     return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Filter target column {name:?} is a nested column; use ColumnTarget::Path \
+                        "Filter target column {name:?} is a nested column; use ColumnSelector::Path \
                          for struct leaves or Filter::Batch for List/Map columns"
                     )));
                 }
@@ -63,7 +63,7 @@ pub(crate) fn resolve_target(
                 }
             }
         }
-        ColumnTarget::Path(path) => {
+        ColumnSelector::Path(path) => {
             let parts: Vec<&str> = path.iter().map(String::as_str).collect();
             let candidates: Vec<usize> = mapping
                 .leaves_for_path(&parts)
@@ -95,7 +95,7 @@ pub(crate) fn resolve_target(
                 }
             }
         }
-        ColumnTarget::FieldId(id) => {
+        ColumnSelector::FieldId(id) => {
             let candidates: Vec<usize> = mapping
                 .leaves_for_field_id(*id)
                 .into_iter()
@@ -126,7 +126,7 @@ pub(crate) fn resolve_target(
                 }
             }
         }
-        _ => return crate::nyi(format_args!("ColumnTarget variant {target:?}")),
+        _ => return crate::nyi(format_args!("ColumnSelector variant {target:?}")),
     };
 
     let descriptor = ctl.parquet_schema.column(leaf);
@@ -190,7 +190,7 @@ pub(crate) fn compile_pred(
     target: &ResolvedTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
-    pred: &ColumnPred,
+    pred: &Predicate,
     null_allowed: bool,
 ) -> Result<CompiledPred> {
     let val_ty = target.value_type();
@@ -198,7 +198,7 @@ pub(crate) fn compile_pred(
 
     // Fast path for IsNull / IsNotNull (valid on every non-repeated leaf type).
     match pred {
-        ColumnPred::IsNull => {
+        Predicate::IsNull => {
             let kind = if matches!(val_ty, IrType::Null) {
                 CompiledPredKind::AlwaysTrue
             } else {
@@ -206,7 +206,7 @@ pub(crate) fn compile_pred(
             };
             return Ok(CompiledPred::terminal(target.clone(), kind));
         }
-        ColumnPred::IsNotNull => {
+        Predicate::IsNotNull => {
             let kind = if null_allowed {
                 CompiledPredKind::AlwaysTrue
             } else if matches!(val_ty, IrType::Null) {

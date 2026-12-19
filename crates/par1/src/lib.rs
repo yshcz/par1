@@ -188,6 +188,8 @@ pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 pub use par1_io as io;
 pub use par1_io::{AsyncReadAt, AsyncWriteSink, IoFuture, IoHints, ReadAt, WriteFuture};
 pub use par1_ir as ir;
+pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
+pub use par1_ir::schema::FieldMatching;
 #[cfg(feature = "kernel")]
 pub use par1_kernel as kernel;
 #[cfg(feature = "reader")]
@@ -217,14 +219,13 @@ pub use writer::{
 // The reader.
 #[cfg(feature = "reader")]
 pub use reader::{
-    AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnFilter, ColumnPred, ColumnTarget,
-    DynamicFilter, FetchId, FetchPolicy, FieldMatching, Filter, FilterOrder, IoBudget, IoFetch,
-    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions,
-    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetPageIndex, ParquetReader,
-    ParquetScan, PreparedMetadata, Projection, PruningOptions, RangeKind, RequestId, RowGroupSpec,
-    RowSelection, RowSelector, ScalarValue, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions,
-    SkipReason, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
-    check_bloom_filter,
+    AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnFilter, DynamicFilter, FetchId,
+    FetchPolicy, Filter, FilterOrder, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler,
+    LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy,
+    PageIndexProvider, ParquetPageIndex, ParquetReader, ParquetScan, PreparedMetadata, Projection,
+    PruningOptions, RangeKind, RequestId, RowGroupSpec, RowSelection, RowSelector, ScanMetrics,
+    ScanOptions, ScanPoll, SchemaOptions, SkipReason, StatisticsConverter, StatisticsTrustPolicy,
+    Utf8Mode, VirtualColumn, check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -386,6 +387,7 @@ mod reader_tests {
         let _: fn(O, Vec<VirtualColumn>) -> O = O::with_virtual_columns;
         let _: fn(O, Vec<RowGroupSpec>) -> O = O::with_row_group_specs;
         let _: fn(O, Filter) -> O = O::with_filter;
+        let _: fn(O, ColumnCondition) -> O = O::with_filter;
         let _: fn(O, FilterOrder) -> O = O::with_filter_order;
         let _: fn(O, PruningOptions) -> O = O::with_pruning;
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
@@ -411,7 +413,8 @@ mod reader_tests {
         let _: Option<IoFuture<u64>> = None;
 
         // Filters and pruning.
-        let _: Option<(ColumnTarget, ColumnPred, ScalarValue)> = None;
+        let _: Option<(ColumnSelector, Predicate, ColumnCondition, ScalarValue)> = None;
+        let _: fn(&'static str) -> ColumnSelector = col;
         let _: Option<(&dyn ColumnFilter, &dyn BatchFilter)> = None;
         let _: Option<(&dyn DynamicFilter, &dyn PageIndexProvider)> = None;
         type Targets<'a> = &'a [(usize, usize)];

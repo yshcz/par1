@@ -273,7 +273,7 @@ fn eval_filter(
 ) -> Result<Vec<bool>> {
     match filter {
         Filter::Pred {
-            target,
+            column: target,
             pred: predicate,
             null_allowed,
         } => {
@@ -286,7 +286,7 @@ fn eval_filter(
             )
         }
         Filter::Column {
-            target,
+            column: target,
             filter: evaluator,
         } => {
             let (array, ancestor_nulls) = resolve_target_array(metadata, full_batch, target)?;
@@ -310,7 +310,10 @@ fn eval_filter(
             }
             Ok(out)
         }
-        Filter::Dynamic { target, source } => match source.current() {
+        Filter::Dynamic {
+            column: target,
+            source,
+        } => match source.current() {
             None => Ok(vec![true; full_batch.num_rows()]),
             Some(predicate) => {
                 let (array, ancestor_nulls) = resolve_target_array(metadata, full_batch, target)?;
@@ -347,11 +350,11 @@ fn eval_filter(
 fn resolve_target_array(
     metadata: &PreparedMetadata,
     full_batch: &RecordBatch,
-    target: &ColumnTarget,
+    target: &ColumnSelector,
 ) -> Result<(ArrayRef, Option<NullBuffer>)> {
     let mapping = metadata.leaf_mapping();
     let leaf = match target {
-        ColumnTarget::Leaf(idx) => {
+        ColumnSelector::Leaf(idx) => {
             if mapping.arrow_field_for_leaf(*idx).is_none() {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
                     "leaf {idx} is not in the Arrow schema"
@@ -359,21 +362,21 @@ fn resolve_target_array(
             }
             *idx
         }
-        ColumnTarget::Name(name) => mapping.leaf_for_name(name).ok_or_else(|| {
+        ColumnSelector::Name(name) => mapping.leaf_for_name(name).ok_or_else(|| {
             ParquetError::invalid_input_fmt(format_args!("no flat column named {name:?}"))
         })?,
-        ColumnTarget::Path(path) => {
+        ColumnSelector::Path(path) => {
             let parts: Vec<&str> = path.iter().map(String::as_str).collect();
             mapping.leaf_for_path(&parts).ok_or_else(|| {
                 ParquetError::invalid_input_fmt(format_args!("no leaf column at path {path:?}"))
             })?
         }
-        ColumnTarget::FieldId(id) => mapping.leaf_for_field_id(*id).ok_or_else(|| {
+        ColumnSelector::FieldId(id) => mapping.leaf_for_field_id(*id).ok_or_else(|| {
             ParquetError::invalid_input_fmt(format_args!("no leaf column with field id {id}"))
         })?,
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ColumnTarget variant: {other:?}"
+                "unsupported ColumnSelector variant: {other:?}"
             )));
         }
     };
@@ -496,19 +499,19 @@ fn apply_ancestor_nulls(array: &ArrayRef, ancestor_nulls: Option<&NullBuffer>) -
 pub fn eval_predicate_on_array(
     array: &dyn Array,
     ancestor_nulls: Option<&NullBuffer>,
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
 ) -> Result<Vec<bool>> {
     let len = array.len();
 
     // Fast path for IsNull / IsNotNull (works uniformly for every DataType).
     match predicate {
-        ColumnPred::IsNull => {
+        Predicate::IsNull => {
             return Ok((0..len)
                 .map(|i| is_logically_null(array, ancestor_nulls, i))
                 .collect());
         }
-        ColumnPred::IsNotNull => {
+        Predicate::IsNotNull => {
             return Ok((0..len)
                 .map(|i| {
                     if is_logically_null(array, ancestor_nulls, i) {
@@ -847,7 +850,7 @@ pub fn eval_predicate_on_array(
             Ok(out)
         }
         other => Err(ParquetError::invalid_input_fmt(format_args!(
-            "reference evaluator does not support ColumnPred on DataType::{other:?}"
+            "reference evaluator does not support Predicate on DataType::{other:?}"
         ))),
     }
 }
@@ -855,7 +858,7 @@ pub fn eval_predicate_on_array(
 fn eval_dict<K: ArrowDictionaryKeyType>(
     array: &dyn Array,
     ancestor_nulls: Option<&NullBuffer>,
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
 ) -> Result<Vec<bool>> {
     let dict = array
@@ -879,7 +882,7 @@ fn eval_dict<K: ArrowDictionaryKeyType>(
 fn eval_int_prim<T: ArrowPrimitiveType>(
     array: &dyn Array,
     ancestor_nulls: Option<&NullBuffer>,
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     to_i128: fn(T::Native) -> i128,
 ) -> Result<Vec<bool>> {
@@ -902,7 +905,7 @@ fn eval_ord_col<V: Ord>(
     len: usize,
     ancestor_nulls: Option<&NullBuffer>,
     array: &dyn Array,
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     get: impl Fn(usize) -> V,
     parse_scalar: fn(&ScalarValue) -> Result<V>,
@@ -916,9 +919,9 @@ fn eval_ord_col<V: Ord>(
         NotIn(Vec<V>),
     }
     let parsed = match predicate {
-        ColumnPred::Eq(s) => Parsed::Eq(parse_scalar(s)?),
-        ColumnPred::NotEq(s) => Parsed::NotEq(parse_scalar(s)?),
-        ColumnPred::Range { lower, upper } => Parsed::Range(
+        Predicate::Eq(s) => Parsed::Eq(parse_scalar(s)?),
+        Predicate::NotEq(s) => Parsed::NotEq(parse_scalar(s)?),
+        Predicate::Range { lower, upper } => Parsed::Range(
             lower
                 .as_ref()
                 .map(|(s, inc)| Ok::<_, ParquetError>((parse_scalar(s)?, *inc)))
@@ -928,24 +931,24 @@ fn eval_ord_col<V: Ord>(
                 .map(|(s, inc)| Ok::<_, ParquetError>((parse_scalar(s)?, *inc)))
                 .transpose()?,
         ),
-        ColumnPred::In(vs) => Parsed::In(vs.iter().map(parse_scalar).collect::<Result<Vec<_>>>()?),
-        ColumnPred::NotIn(vs) => {
+        Predicate::In(vs) => Parsed::In(vs.iter().map(parse_scalar).collect::<Result<Vec<_>>>()?),
+        Predicate::NotIn(vs) => {
             Parsed::NotIn(vs.iter().map(parse_scalar).collect::<Result<Vec<_>>>()?)
         }
-        ColumnPred::StartsWith(_)
-        | ColumnPred::EndsWith(_)
-        | ColumnPred::Contains(_)
-        | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => {
+        Predicate::StartsWith(_)
+        | Predicate::EndsWith(_)
+        | Predicate::Contains(_)
+        | Predicate::NotContains(_)
+        | Predicate::Like { .. } => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ColumnPred: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     };
@@ -987,7 +990,7 @@ fn eval_float_col(
     len: usize,
     ancestor_nulls: Option<&NullBuffer>,
     array: &dyn Array,
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     get: impl Fn(usize) -> f64,
 ) -> Result<Vec<bool>> {
@@ -999,9 +1002,9 @@ fn eval_float_col(
         NotIn(Vec<f64>),
     }
     let parsed = match predicate {
-        ColumnPred::Eq(s) => ParsedFloat::Eq(scalar_as_f64(s)?),
-        ColumnPred::NotEq(s) => ParsedFloat::NotEq(scalar_as_f64(s)?),
-        ColumnPred::Range { lower, upper } => ParsedFloat::Range(
+        Predicate::Eq(s) => ParsedFloat::Eq(scalar_as_f64(s)?),
+        Predicate::NotEq(s) => ParsedFloat::NotEq(scalar_as_f64(s)?),
+        Predicate::Range { lower, upper } => ParsedFloat::Range(
             lower
                 .as_ref()
                 .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
@@ -1011,26 +1014,26 @@ fn eval_float_col(
                 .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
                 .transpose()?,
         ),
-        ColumnPred::In(vs) => {
+        Predicate::In(vs) => {
             ParsedFloat::In(vs.iter().map(scalar_as_f64).collect::<Result<Vec<_>>>()?)
         }
-        ColumnPred::NotIn(vs) => {
+        Predicate::NotIn(vs) => {
             ParsedFloat::NotIn(vs.iter().map(scalar_as_f64).collect::<Result<Vec<_>>>()?)
         }
-        ColumnPred::StartsWith(_)
-        | ColumnPred::EndsWith(_)
-        | ColumnPred::Contains(_)
-        | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => {
+        Predicate::StartsWith(_)
+        | Predicate::EndsWith(_)
+        | Predicate::Contains(_)
+        | Predicate::NotContains(_)
+        | Predicate::Like { .. } => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ColumnPred: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     };
@@ -1138,7 +1141,7 @@ fn eval_decimal_col(
     len: usize,
     ancestor_nulls: Option<&NullBuffer>,
     array: &dyn Array,
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     get: impl Fn(usize) -> i256,
 ) -> Result<Vec<bool>> {
@@ -1150,9 +1153,9 @@ fn eval_decimal_col(
         NotIn(Vec<DecimalScalar>),
     }
     let parsed = match predicate {
-        ColumnPred::Eq(s) => ParsedDec::Eq(scalar_as_decimal(s)?),
-        ColumnPred::NotEq(s) => ParsedDec::NotEq(scalar_as_decimal(s)?),
-        ColumnPred::Range { lower, upper } => ParsedDec::Range(
+        Predicate::Eq(s) => ParsedDec::Eq(scalar_as_decimal(s)?),
+        Predicate::NotEq(s) => ParsedDec::NotEq(scalar_as_decimal(s)?),
+        Predicate::Range { lower, upper } => ParsedDec::Range(
             lower
                 .as_ref()
                 .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_decimal(s)?, *inc)))
@@ -1162,30 +1165,30 @@ fn eval_decimal_col(
                 .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_decimal(s)?, *inc)))
                 .transpose()?,
         ),
-        ColumnPred::In(vs) => ParsedDec::In(
+        Predicate::In(vs) => ParsedDec::In(
             vs.iter()
                 .map(scalar_as_decimal)
                 .collect::<Result<Vec<_>>>()?,
         ),
-        ColumnPred::NotIn(vs) => ParsedDec::NotIn(
+        Predicate::NotIn(vs) => ParsedDec::NotIn(
             vs.iter()
                 .map(scalar_as_decimal)
                 .collect::<Result<Vec<_>>>()?,
         ),
-        ColumnPred::StartsWith(_)
-        | ColumnPred::EndsWith(_)
-        | ColumnPred::Contains(_)
-        | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => {
+        Predicate::StartsWith(_)
+        | Predicate::EndsWith(_)
+        | Predicate::Contains(_)
+        | Predicate::NotContains(_)
+        | Predicate::Like { .. } => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ColumnPred: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     };
@@ -1225,7 +1228,7 @@ fn eval_bytes_col<'a>(
     len: usize,
     ancestor_nulls: Option<&NullBuffer>,
     array: &'a dyn Array,
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     utf8: bool,
     get: impl Fn(usize) -> &'a [u8],
@@ -1243,12 +1246,12 @@ fn eval_bytes_col<'a>(
     Ok(out)
 }
 
-fn validate_bytes_pred(predicate: &ColumnPred, utf8: bool) -> Result<()> {
+fn validate_bytes_pred(predicate: &Predicate, utf8: bool) -> Result<()> {
     match predicate {
-        ColumnPred::Eq(s) | ColumnPred::NotEq(s) => {
+        Predicate::Eq(s) | Predicate::NotEq(s) => {
             scalar_as_bytes(s)?;
         }
-        ColumnPred::Range { lower, upper } => {
+        Predicate::Range { lower, upper } => {
             if let Some((s, _)) = lower {
                 scalar_as_bytes(s)?;
             }
@@ -1256,16 +1259,16 @@ fn validate_bytes_pred(predicate: &ColumnPred, utf8: bool) -> Result<()> {
                 scalar_as_bytes(s)?;
             }
         }
-        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
+        Predicate::In(vs) | Predicate::NotIn(vs) => {
             for s in vs.iter() {
                 scalar_as_bytes(s)?;
             }
         }
-        ColumnPred::StartsWith(_)
-        | ColumnPred::EndsWith(_)
-        | ColumnPred::Contains(_)
-        | ColumnPred::NotContains(_) => {}
-        ColumnPred::Like {
+        Predicate::StartsWith(_)
+        | Predicate::EndsWith(_)
+        | Predicate::Contains(_)
+        | Predicate::NotContains(_) => {}
+        Predicate::Like {
             pattern, escape, ..
         } => {
             if utf8 {
@@ -1281,21 +1284,21 @@ fn validate_bytes_pred(predicate: &ColumnPred, utf8: bool) -> Result<()> {
                 }
             }
         }
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ColumnPred: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     }
     Ok(())
 }
 
-fn eval_bytes_pred(val: &[u8], predicate: &ColumnPred, utf8: bool) -> Result<bool> {
+fn eval_bytes_pred(val: &[u8], predicate: &Predicate, utf8: bool) -> Result<bool> {
     Ok(match predicate {
-        ColumnPred::Eq(s) => val == scalar_as_bytes(s)?,
-        ColumnPred::NotEq(s) => val != scalar_as_bytes(s)?,
-        ColumnPred::Range { lower, upper } => {
+        Predicate::Eq(s) => val == scalar_as_bytes(s)?,
+        Predicate::NotEq(s) => val != scalar_as_bytes(s)?,
+        Predicate::Range { lower, upper } => {
             let lo_ok = match lower {
                 None => true,
                 Some((s, true)) => val >= scalar_as_bytes(s)?,
@@ -1308,7 +1311,7 @@ fn eval_bytes_pred(val: &[u8], predicate: &ColumnPred, utf8: bool) -> Result<boo
             };
             lo_ok && hi_ok
         }
-        ColumnPred::In(vs) => {
+        Predicate::In(vs) => {
             for s in vs.iter() {
                 if val == scalar_as_bytes(s)? {
                     return Ok(true);
@@ -1316,7 +1319,7 @@ fn eval_bytes_pred(val: &[u8], predicate: &ColumnPred, utf8: bool) -> Result<boo
             }
             false
         }
-        ColumnPred::NotIn(vs) => {
+        Predicate::NotIn(vs) => {
             for s in vs.iter() {
                 if val == scalar_as_bytes(s)? {
                     return Ok(false);
@@ -1324,19 +1327,19 @@ fn eval_bytes_pred(val: &[u8], predicate: &ColumnPred, utf8: bool) -> Result<boo
             }
             true
         }
-        ColumnPred::StartsWith(prefix) => val.starts_with(prefix.as_ref()),
-        ColumnPred::EndsWith(suffix) => val.ends_with(suffix.as_ref()),
-        ColumnPred::Contains(needle) => ref_contains(val, needle.as_ref()),
-        ColumnPred::NotContains(needle) => !ref_contains(val, needle.as_ref()),
-        ColumnPred::Like {
+        Predicate::StartsWith(prefix) => val.starts_with(prefix.as_ref()),
+        Predicate::EndsWith(suffix) => val.ends_with(suffix.as_ref()),
+        Predicate::Contains(needle) => ref_contains(val, needle.as_ref()),
+        Predicate::NotContains(needle) => !ref_contains(val, needle.as_ref()),
+        Predicate::Like {
             pattern,
             escape,
             negated,
         } => ref_like_matches(val, pattern.as_ref(), *escape, utf8) != *negated,
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ColumnPred: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     })

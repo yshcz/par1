@@ -12,7 +12,7 @@ pub(super) fn string_pred_invalid() -> ParquetError {
     )
 }
 
-/// A bound of a [`ColumnPred::Range`](super::super::ColumnPred::Range) with its
+/// A bound of a [`Predicate::Range`](super::super::Predicate::Range) with its
 /// scalar read by `scalar`.
 pub(super) fn bind_bound<T>(
     bound: Option<&(ScalarValue, bool)>,

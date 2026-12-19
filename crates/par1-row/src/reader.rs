@@ -24,7 +24,7 @@
 //! files when annotated with `#[parquet(default)]`.
 //!
 //! To push predicates down to metadata pruning and page decoding, pass typed
-//! [`ColFilter`](crate::ColFilter) expressions from `T::cols()` to
+//! [`ColumnCondition`](crate::ColumnCondition) expressions from `T::cols()` to
 //! [`ScanOptions::with_filter`].
 //!
 //! # Example
@@ -88,16 +88,17 @@ use crate::{ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, iter_bat
 pub fn resolve_projection<T: ParquetSchema>(metadata: &PreparedMetadata) -> Result<Projection> {
     let mapping = metadata.leaf_mapping();
     let mut leaves = Vec::new();
-    for spec in T::field_specs() {
-        let sub = if let Some(id) = spec.field_id {
+    for field in T::fields() {
+        let sub = if let Some(id) = field.field_id {
             Projection::FieldIds(vec![id])
         } else {
-            Projection::Paths(vec![spec.path.clone()])
+            Projection::Paths(vec![field.path.clone()])
         };
         match mapping.resolve_projection(&sub) {
             Ok(found) => leaves.extend(found),
             Err(err)
-                if spec.has_default && matches!(err.kind(), ParquetErrorKind::InvalidInput(_)) => {}
+                if field.has_default && matches!(err.kind(), ParquetErrorKind::InvalidInput(_)) => {
+            }
             Err(err) => return Err(err),
         }
     }

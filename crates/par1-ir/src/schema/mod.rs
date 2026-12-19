@@ -954,6 +954,7 @@ impl IrSchema {
 
 /// How the fields of a requested schema find their Parquet fields.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FieldMatching {
     /// By name.
     #[default]

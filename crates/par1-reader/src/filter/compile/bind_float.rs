@@ -4,7 +4,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 
-use super::super::{ColumnPred, ScalarValue};
+use super::super::{Predicate, ScalarValue};
 use super::bound::{bind_bound, string_pred_invalid};
 use super::{CompiledPredKind, F16, FloatPred, TypedPred};
 
@@ -156,14 +156,14 @@ enum BoundFloat {
 
 #[inline(never)]
 fn bind_float_f64(
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     exact: fn(f64) -> Option<f64>,
     lower_fn: fn(f64, bool) -> Option<(f64, bool)>,
     upper_fn: fn(f64, bool) -> Option<(f64, bool)>,
 ) -> Result<BoundFloat> {
     match predicate {
-        ColumnPred::Eq(s) => {
+        Predicate::Eq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
                 return Ok(BoundFloat::Folded(CompiledPredKind::fold_empty(
@@ -175,7 +175,7 @@ fn bind_float_f64(
                 None => BoundFloat::Folded(CompiledPredKind::fold_empty(null_allowed)),
             })
         }
-        ColumnPred::NotEq(s) => {
+        Predicate::NotEq(s) => {
             let x = scalar_as_f64(s)?;
             if x.is_nan() {
                 return Ok(BoundFloat::Folded(
@@ -187,7 +187,7 @@ fn bind_float_f64(
                 None => BoundFloat::Folded(CompiledPredKind::fold_non_null_tautology(null_allowed)),
             })
         }
-        ColumnPred::Range { lower, upper } => {
+        Predicate::Range { lower, upper } => {
             let lower_bound = bind_bound(lower.as_ref(), scalar_as_f64)?;
             let upper_bound = bind_bound(upper.as_ref(), scalar_as_f64)?;
             let lo = match lower_bound {
@@ -239,8 +239,8 @@ fn bind_float_f64(
                 upper: hi.filter(|&(v, inc)| !(v == f64::INFINITY && inc)),
             }))
         }
-        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPred::NotIn(_));
+        Predicate::In(vs) | Predicate::NotIn(vs) => {
+            let negated = matches!(predicate, Predicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let x = scalar_as_f64(s)?;
@@ -257,17 +257,17 @@ fn bind_float_f64(
                 BoundFloat::Pred,
             ))
         }
-        ColumnPred::StartsWith(_)
-        | ColumnPred::EndsWith(_)
-        | ColumnPred::Contains(_)
-        | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => Err(string_pred_invalid()),
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
+        Predicate::StartsWith(_)
+        | Predicate::EndsWith(_)
+        | Predicate::Contains(_)
+        | Predicate::NotContains(_)
+        | Predicate::Like { .. } => Err(string_pred_invalid()),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("Predicate variant {predicate:?}")),
     }
 }
 
-pub(super) fn bind_float16(predicate: &ColumnPred, null_allowed: bool) -> Result<CompiledPredKind> {
+pub(super) fn bind_float16(predicate: &Predicate, null_allowed: bool) -> Result<CompiledPredKind> {
     match bind_float_f64(
         predicate,
         null_allowed,
@@ -335,7 +335,7 @@ fn upper_f32_bound(x: f64, inclusive: bool) -> Option<(f32, bool)> {
     }
 }
 
-pub(super) fn bind_float32(predicate: &ColumnPred, null_allowed: bool) -> Result<CompiledPredKind> {
+pub(super) fn bind_float32(predicate: &Predicate, null_allowed: bool) -> Result<CompiledPredKind> {
     match bind_float_f64(
         predicate,
         null_allowed,
@@ -351,7 +351,7 @@ pub(super) fn bind_float32(predicate: &ColumnPred, null_allowed: bool) -> Result
     }
 }
 
-pub(super) fn bind_float64(predicate: &ColumnPred, null_allowed: bool) -> Result<CompiledPredKind> {
+pub(super) fn bind_float64(predicate: &Predicate, null_allowed: bool) -> Result<CompiledPredKind> {
     match bind_float_f64(
         predicate,
         null_allowed,

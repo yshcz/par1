@@ -145,7 +145,7 @@ pub use cols::{BytesColType, Col, IntoColScalar, OpaqueCol, ParquetEnumStr, Parq
 pub use par1_derive::{ParquetRead, ParquetRow, ParquetSchema, ParquetWrite};
 pub use par1_format::errors::{ParquetError, Result};
 pub use par1_ir::pred;
-pub use par1_ir::pred::{ColFilter, ColumnPred, ColumnTarget, ScalarValue};
+pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncRowReader, RowReader, for_each_row, open_batches, open_batches_async, read_file,
@@ -435,7 +435,7 @@ pub const DEFAULT_ROW_BATCH_SIZE: usize = 8192;
 /// and derived structs, transparent newtypes, and unit enums.
 ///
 /// `Option<T>` sets [`Self::NULLABLE`] to `true` and forwards
-/// [`Self::data_type`], [`Self::collect_field_specs`], and
+/// [`Self::data_type`], [`Self::collect_fields`], and
 /// [`Self::collect_column_settings`] to `T`. Derived named structs override
 /// the collection hooks so nested partial structs project only their declared
 /// sub-fields and nested storage attributes keep their full column paths.
@@ -452,18 +452,18 @@ pub trait ParquetType {
         IrField::new(name, Self::data_type(), Self::NULLABLE)
     }
 
-    /// Appends leaf or subtree projection specs rooted at `prefix` to `out`.
+    /// Appends leaf or subtree projection fields rooted at `prefix` to `out`.
     ///
-    /// Primitive, byte, list, and map types emit a single spec for `prefix`
-    /// itself. Derived structs override this to recurse into child fields so
-    /// partial nested structs project only the declared sub-fields.
-    fn collect_field_specs(
+    /// Primitive, byte, list, and map types emit a single [`RowField`] for
+    /// `prefix` itself. Derived structs override this to recurse into child
+    /// fields so partial nested structs project only the declared sub-fields.
+    fn collect_fields(
         prefix: &[&str],
         field_id: Option<i32>,
         has_default: bool,
-        out: &mut Vec<FieldSpec>,
+        out: &mut Vec<RowField>,
     ) {
-        out.push(FieldSpec {
+        out.push(RowField {
             path: prefix.iter().map(|s| (*s).to_string()).collect(),
             field_id,
             has_default,
@@ -493,7 +493,7 @@ pub trait ParquetListElement: ParquetType {}
 
 /// One field or subtree requested when resolving a struct's read projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FieldSpec {
+pub struct RowField {
     /// Parquet column path segments from the root schema.
     pub path: Vec<String>,
     /// Optional Parquet `field_id` (`#[parquet(field_id = ...)]`).
@@ -515,7 +515,7 @@ pub enum StatsMode {
 
 /// Bloom filter parameters declared via `#[parquet(bloom(...))]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BloomSpec {
+pub struct BloomSetting {
     /// Optional target false-positive probability.
     pub fpp: Option<f64>,
     /// Optional expected number of distinct values.
@@ -534,15 +534,15 @@ pub struct ColumnSetting {
     pub encoding: Option<Encoding>,
     /// Optional dictionary enable/disable override.
     pub dictionary: Option<bool>,
-    /// Optional bloom filter specification.
-    pub bloom: Option<BloomSpec>,
+    /// Optional bloom filter setting.
+    pub bloom: Option<BloomSetting>,
     /// Optional statistics level override.
     pub stats: Option<StatsMode>,
 }
 
-/// Sorting column specification declared via `#[parquet(sort_by(...))]`.
+/// Sorting column configuration declared via `#[parquet(sort_by(...))]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SortSpec {
+pub struct SortColumn {
     /// Parquet column path segments identifying the leaf column.
     pub path: &'static [&'static str],
     /// Whether values are sorted in descending order.
@@ -557,14 +557,14 @@ pub struct SortSpec {
 /// Typically derived via `#[derive(ParquetSchema)]` (or `ParquetRow`,
 /// `ParquetRead`, `ParquetWrite`) on a named struct. Drives schema creation
 /// when writing, automatic projection when reading (`resolve_projection`), and
-/// default [`ColumnSetting`] / [`SortSpec`] population in `write_options`.
+/// default [`ColumnSetting`] / [`SortColumn`] population in `write_options`.
 pub trait ParquetSchema {
     /// Logical IR schema containing every non-skipped field in declaration
     /// order.
     fn schema() -> IrSchema;
 
-    /// Collects field projection specs for every non-skipped field.
-    fn field_specs() -> Vec<FieldSpec>;
+    /// Collects projected fields for every non-skipped struct field.
+    fn fields() -> Vec<RowField>;
 
     /// Collects per-column writer settings declared on fields (including nested
     /// derived structs).
@@ -573,7 +573,7 @@ pub trait ParquetSchema {
     }
 
     /// Sorting columns declared on the container (`#[parquet(sort_by(...))]`).
-    fn sort_specs() -> &'static [SortSpec] {
+    fn sort_columns() -> &'static [SortColumn] {
         &[]
     }
 }

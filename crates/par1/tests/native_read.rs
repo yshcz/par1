@@ -8,7 +8,7 @@ use bytes::Bytes;
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrBuf, IrColumn};
 use par1::{
-    ColumnPred, ColumnTarget, Filter, ParquetReader, ParquetWriter, Projection, Result,
+    ColumnSelector, Filter, ParquetReader, ParquetWriter, Predicate, Projection, Result,
     ScalarValue, ScanOptions,
 };
 
@@ -47,8 +47,8 @@ fn native_facade_projects_and_filters() -> Result<()> {
     let options = ScanOptions::new()
         .with_projection(Projection::names(["payload"]))
         .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("id".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int32(1)),
+            column: ColumnSelector::Name("id".into()),
+            pred: Predicate::Eq(ScalarValue::Int32(1)),
             null_allowed: false,
         });
     let mut reader = ParquetReader::open_with(file, options)?;
@@ -278,20 +278,20 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
         .with_batch_size(64)
         .with_window_bytes(64 * 1024)
         .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("a".into()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("a".into()),
+            pred: Predicate::Range {
                 lower: Some((ScalarValue::Int64(100), true)),
                 upper: None,
             },
             null_allowed: false,
         })
         .with_filter(Filter::Column {
-            target: ColumnTarget::Name("b".into()),
+            column: ColumnSelector::Name("b".into()),
             filter: col_hook,
         })
         .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("a".into()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("a".into()),
+            pred: Predicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int64(2200), false)),
             },
@@ -334,16 +334,16 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
     let view_opts = ScanOptions::new()
         .with_filter_order(FilterOrder::Fixed)
         .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("a".into()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("a".into()),
+            pred: Predicate::Range {
                 lower: Some((ScalarValue::Int64(0), true)),
                 upper: None,
             },
             null_allowed: false,
         })
         .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("b".into()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("b".into()),
+            pred: Predicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int64(5), false)),
             },
