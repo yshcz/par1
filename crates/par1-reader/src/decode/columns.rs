@@ -793,9 +793,10 @@ impl DecodeState {
             self.cursor.take_window(max_len)
         } else {
             let indexes = &self.leaf_page_indexes;
-            self.cursor.take_window_stopping_at(max_len, |gap| {
-                indexes.iter().any(|oi| oi.has_page_within(&gap))
-            })
+            self.cursor
+                .take_window_stopping_at(max_len, self.min_page_rows, |gap| {
+                    indexes.iter().any(|oi| oi.has_page_within(&gap))
+                })
         };
         debug_assert_ne!(sel.len(), 0);
         let pre_filter_sel = (!self.payload_page_trackers.is_empty()).then(|| sel.clone());

@@ -26,8 +26,8 @@ pub(super) struct PlannedRowGroup {
     pub(super) plan_idx: usize,
     /// File row group index.
     pub(super) row_group: usize,
-    /// Optional RG-local row selection from [`RowGroupSpec::selection`](crate::RowGroupSpec::selection).
-    pub(super) selection: Option<RowSelection>,
+    /// RG-local row selection for this occurrence (`All(rg_rows)` when unfiltered).
+    pub(super) selection: RowSelection,
     /// Whether the read's row filters apply to this occurrence.
     pub(super) apply_filters: bool,
     /// Why it produces nothing, if that is known already.

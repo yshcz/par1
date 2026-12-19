@@ -190,6 +190,8 @@ pub struct ParquetScan {
     /// Reusable payload and validity buffer pool retained across row groups
     /// for [`Self::poll_batch_into`].
     pool: BufPool,
+    #[cfg(test)]
+    total_bitmap_verifications: usize,
 }
 
 impl ParquetScan {
@@ -250,6 +252,8 @@ impl ParquetScan {
             metrics: ScanMetrics::default(),
             bloom_cache: HashMap::new(),
             pool: BufPool::new(),
+            #[cfg(test)]
+            total_bitmap_verifications: 0,
         })
     }
 

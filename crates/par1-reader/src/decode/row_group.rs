@@ -237,7 +237,16 @@ impl RowGroupDecoder {
         let batch_budget =
             BatchBudget::with_batch_bytes(weight, init.batch_bytes, init.options.max_row_bytes);
         let rg_total_rows = init.selection.total_rows() as u64;
-        let initial_batch_rows = init.selection.selected_rows().min(init.batch_size);
+        let cursor = SelectionCursor::new(init.selection);
+        let initial_batch_rows = cursor.remaining_selected().min(init.batch_size);
+        let min_page_rows = init
+            .leaf_page_indexes
+            .iter()
+            .flat_map(|oi| oi.pages.iter())
+            .map(|p| p.row_count)
+            .min()
+            .unwrap_or(usize::MAX)
+            .max(1);
         let mut leaf_offset_indexes = HashMap::with_capacity(init.payload_page_indexes.len());
         let mut payload_page_trackers = Vec::with_capacity(init.payload_page_indexes.len());
         for (leaf, oi) in init.payload_page_indexes {
@@ -258,7 +267,7 @@ impl RowGroupDecoder {
                 initial_batch_rows,
                 orig_rg_cursor: 0,
                 selected_ordinal: 0,
-                cursor: SelectionCursor::new(init.selection),
+                cursor,
                 output_plan: init.output_plan,
                 estimated_decode_state_bytes: 0,
                 estimated_leaves: Vec::new(),
@@ -285,6 +294,7 @@ impl RowGroupDecoder {
                 output: OutputBuffer::new(is_zero_column),
                 chunk_bytes: 0,
                 leaf_page_indexes: init.leaf_page_indexes,
+                min_page_rows,
                 payload_page_trackers,
                 leaf_offset_indexes,
                 dictionary_pruning: init.dictionary_pruning,
@@ -343,12 +353,12 @@ impl RowGroupDecoder {
         decoder
     }
 
-    /// Capacity of the underlying selection cursor's selector vector (for tests
-    /// verifying storage release after `Drained`).
+    /// Whether the underlying selection cursor still retains heap-backed
+    /// selection storage (for tests verifying storage release after `Drained`).
     #[cfg(test)]
     #[inline]
-    pub(crate) fn cursor_selector_capacity(&self) -> usize {
-        self.state.cursor.selector_capacity()
+    pub(crate) fn cursor_retains_storage(&self) -> bool {
+        self.state.cursor.retains_storage()
     }
 
     /// Mutable access to underlying column and staging state for leaf delivery.
@@ -372,7 +382,9 @@ impl RowGroupDecoder {
     /// delivery.
     pub(crate) fn replace_unstarted_selection(&mut self, selection: &RowSelection) {
         debug_assert!(!self.state.started && self.active_window.is_none());
-        self.state.cursor = SelectionCursor::new(selection.clone());
+        let cursor = SelectionCursor::new(selection.clone());
+        self.state.initial_batch_rows = cursor.remaining_selected().min(self.state.batch_size);
+        self.state.cursor = cursor;
     }
 
     #[inline]
@@ -567,12 +579,14 @@ impl RowGroupDecoder {
         if self.state.leaf_page_indexes.is_empty() {
             self.state
                 .cursor
-                .peek_next_selected_range(max_len, |_| false)
+                .peek_next_selected_range(max_len, usize::MAX, |_| false)
         } else {
             let indexes = &self.state.leaf_page_indexes;
-            self.state.cursor.peek_next_selected_range(max_len, |gap| {
-                indexes.iter().any(|oi| oi.has_page_within(&gap))
-            })
+            self.state
+                .cursor
+                .peek_next_selected_range(max_len, self.state.min_page_rows, |gap| {
+                    indexes.iter().any(|oi| oi.has_page_within(&gap))
+                })
         }
     }
 
@@ -687,7 +701,7 @@ impl RowGroupDecoder {
                     || matches!(self.state.stage, DecodeStage::Drained)
                     || budget.limit == Some(0)
                 {
-                    self.state.cursor.release_selectors();
+                    self.state.cursor.release_storage();
                 }
                 Ok(RawStep::Batch(batch))
             }
@@ -696,14 +710,14 @@ impl RowGroupDecoder {
                     || matches!(self.state.stage, DecodeStage::Drained)
                     || budget.limit == Some(0)
                 {
-                    self.state.cursor.release_selectors();
+                    self.state.cursor.release_storage();
                 }
                 self.state.clear_shared_pages();
                 Ok(RawStep::Done)
             }
             Err(err) => {
                 self.state.stage = DecodeStage::Failed;
-                self.state.cursor.release_selectors();
+                self.state.cursor.release_storage();
                 self.active_window = None;
                 self.state.clear_shared_pages();
                 Err(err)

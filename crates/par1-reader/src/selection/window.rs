@@ -280,54 +280,142 @@ impl WindowSelection {
         )
     }
 
-    /// Builds a window from the logical bits of a borrowed mask.
+    /// Builds a window from the logical bits of a borrowed mask in a single
+    /// pass, avoiding allocation when the mask is all-zero or all-one.
     pub(crate) fn from_mask(mask: BitSlice<'_>) -> Self {
         let len = mask.len();
         if len == 0 {
             return Self::None(0);
         }
 
-        let selected = mask.valid_count();
-        if selected == 0 {
-            return Self::None(len);
-        }
-        if selected == len {
-            return Self::All(len);
+        match mask.known_valid_count() {
+            Some(0) => return Self::None(len),
+            Some(n) if n == len => return Self::All(len),
+            _ => {}
         }
 
         let chunks = BitChunks::new(mask.bytes(), mask.offset(), len);
-        let mut words = Vec::with_capacity(len.div_ceil(64));
+        let num_words = len.div_ceil(64);
+        let mut words: Option<Vec<u64>> = None;
+        let mut prefix_all_ones: Option<bool> = None;
+        let mut selected = 0usize;
         let mut first_set = usize::MAX;
         let mut last_set = 0usize;
+
         for (wi, w) in chunks.iter().enumerate() {
-            if w != 0 {
-                if first_set == usize::MAX {
-                    first_set = wi * 64 + w.trailing_zeros() as usize;
+            if let Some(vec) = &mut words {
+                if w != 0 {
+                    if first_set == usize::MAX {
+                        first_set = wi * 64 + w.trailing_zeros() as usize;
+                    }
+                    last_set = wi * 64 + (63 - w.leading_zeros() as usize);
+                    selected += w.count_ones() as usize;
                 }
-                last_set = wi * 64 + (63 - w.leading_zeros() as usize);
+                vec.push(w);
+                continue;
             }
-            words.push(w);
+            let uniform = if w == 0 {
+                Some(false)
+            } else if w == u64::MAX {
+                Some(true)
+            } else {
+                None
+            };
+            match (prefix_all_ones, uniform) {
+                (None, Some(is_one)) => {
+                    prefix_all_ones = Some(is_one);
+                    if is_one {
+                        selected += 64;
+                        first_set = 0;
+                        last_set = 63;
+                    }
+                }
+                (Some(prev), Some(is_one)) if prev == is_one => {
+                    if is_one {
+                        selected += 64;
+                        last_set = wi * 64 + 63;
+                    }
+                }
+                _ => {
+                    let mut vec = Vec::with_capacity(num_words);
+                    let fill = if prefix_all_ones == Some(true) {
+                        u64::MAX
+                    } else {
+                        0
+                    };
+                    vec.resize(wi, fill);
+                    if w != 0 {
+                        if first_set == usize::MAX {
+                            first_set = wi * 64 + w.trailing_zeros() as usize;
+                        }
+                        last_set = wi * 64 + (63 - w.leading_zeros() as usize);
+                        selected += w.count_ones() as usize;
+                    }
+                    vec.push(w);
+                    words = Some(vec);
+                }
+            }
         }
 
         let rem = chunks.remainder_len();
         if rem > 0 {
-            let w = chunks.remainder_bits() & tail_mask(rem);
-            if w != 0 {
-                let wi = words.len();
-                if first_set == usize::MAX {
-                    first_set = wi * 64 + w.trailing_zeros() as usize;
+            let full_rem = tail_mask(rem);
+            let w = chunks.remainder_bits() & full_rem;
+            let wi = num_words - 1;
+            if let Some(vec) = &mut words {
+                if w != 0 {
+                    if first_set == usize::MAX {
+                        first_set = wi * 64 + w.trailing_zeros() as usize;
+                    }
+                    last_set = wi * 64 + (63 - w.leading_zeros() as usize);
+                    selected += w.count_ones() as usize;
                 }
-                last_set = wi * 64 + (63 - w.leading_zeros() as usize);
+                vec.push(w);
+            } else {
+                let uniform = if w == 0 {
+                    Some(false)
+                } else if w == full_rem {
+                    Some(true)
+                } else {
+                    None
+                };
+                match (prefix_all_ones, uniform) {
+                    (None | Some(false), Some(false)) => return Self::None(len),
+                    (None | Some(true), Some(true)) => return Self::All(len),
+                    _ => {
+                        let mut vec = Vec::with_capacity(num_words);
+                        let fill = if prefix_all_ones == Some(true) {
+                            u64::MAX
+                        } else {
+                            0
+                        };
+                        vec.resize(wi, fill);
+                        if w != 0 {
+                            if first_set == usize::MAX {
+                                first_set = wi * 64 + w.trailing_zeros() as usize;
+                            }
+                            last_set = wi * 64 + (63 - w.leading_zeros() as usize);
+                            selected += w.count_ones() as usize;
+                        }
+                        vec.push(w);
+                        words = Some(vec);
+                    }
+                }
             }
-            words.push(w);
         }
 
-        Self::Mask {
-            words,
-            len,
-            selected,
-            first_set,
-            last_set,
+        match words {
+            None => match prefix_all_ones {
+                Some(true) => Self::All(len),
+                _ => Self::None(len),
+            },
+            Some(words) => Self::Mask {
+                words,
+                len,
+                selected,
+                first_set,
+                last_set,
+            },
         }
     }
 

@@ -22,6 +22,7 @@ use crate::metadata::PreparedMetadata;
 use crate::nested::NestedField;
 use crate::nested::leaf::NestedLeafDecoder;
 use crate::nyi;
+use crate::selection::RowSelection;
 use crate::settings::{
     FetchPolicy, Projection, PruningOptions, ResolvedProjection, RowGroupSpec, Utf8Mode,
     VirtualColumn, resolve_projection,
@@ -516,12 +517,17 @@ impl ScanBuilder {
         let Some(specs) = &self.settings.row_groups else {
             return Ok((0..row_groups.len())
                 .enumerate()
-                .map(|(plan_idx, row_group)| PlannedRowGroup {
-                    plan_idx,
-                    row_group,
-                    selection: None,
-                    apply_filters: true,
-                    skip: None,
+                .map(|(plan_idx, row_group)| {
+                    // Defer corrupt negative row counts to per-RG execution in
+                    // `advance` so earlier valid row groups can still read.
+                    let rows = usize::try_from(row_groups[row_group].num_rows()).unwrap_or(0);
+                    PlannedRowGroup {
+                        plan_idx,
+                        row_group,
+                        selection: RowSelection::all(rows),
+                        apply_filters: true,
+                        skip: None,
+                    }
                 })
                 .collect());
         };
@@ -534,28 +540,29 @@ impl ScanBuilder {
                     row_groups.len()
                 )));
             };
-            let mut skip = None;
-            let mut selection = None;
-            if let Some(sel) = &spec.selection {
-                let rows = usize::try_from(rg.num_rows()).map_err(|_| {
-                    ParquetError::general_fmt(format_args!(
-                        "Row group {row_group} has {} rows",
-                        rg.num_rows()
-                    ))
-                })?;
-                if sel.total_rows() != rows {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "The selection of row group {row_group} is of {} rows, the row group has \
-                         {rows}",
-                        sel.total_rows()
-                    )));
+            let (selection, skip) = match &spec.selection {
+                Some(sel) => {
+                    let rows = usize::try_from(rg.num_rows()).map_err(|_| {
+                        ParquetError::general_fmt(format_args!(
+                            "Row group {row_group} has {} rows",
+                            rg.num_rows()
+                        ))
+                    })?;
+                    if sel.total_rows() != rows {
+                        return Err(ParquetError::invalid_input_fmt(format_args!(
+                            "The selection of row group {row_group} is of {} rows, the row group \
+                             has {rows}",
+                            sel.total_rows()
+                        )));
+                    }
+                    let skip = (sel.selects_none() && rows > 0).then_some(SkipReason::Empty);
+                    (sel.clone(), skip)
                 }
-                if sel.selects_none() && rows > 0 {
-                    skip = Some(SkipReason::Empty);
-                } else if !sel.selects_all() {
-                    selection = Some(sel.clone());
+                None => {
+                    let rows = usize::try_from(rg.num_rows()).unwrap_or(0);
+                    (RowSelection::all(rows), None)
                 }
-            }
+            };
             plan.push(PlannedRowGroup {
                 plan_idx,
                 row_group,

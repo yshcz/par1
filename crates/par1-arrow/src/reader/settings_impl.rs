@@ -2,7 +2,7 @@
 
 use std::{fmt, ops::Range, sync::Arc};
 
-use crate::convert::bitmap_to_boolean_buffer;
+use crate::convert::{bitmap_to_boolean_buffer, boolean_buffer_to_bitmap};
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, FieldRef};
@@ -294,11 +294,11 @@ impl RowSelection {
         self.0.selectors()
     }
 
-    /// Selects the rows set in `mask`, including non-zero bit offsets.
+    /// Selects the rows set in `mask`, sharing its backing buffer and bit offset
+    /// without copying.
     pub fn from_mask(mask: BooleanBuffer) -> Self {
-        let mask = par1_ir::BitSlice::try_new(mask.values(), mask.offset(), mask.len())
-            .expect("Arrow bitmap bounds");
-        Self(par1_reader::RowSelection::from_mask(mask))
+        let bits = boolean_buffer_to_bitmap(&mask).expect("Arrow bitmap bounds");
+        Self(par1_reader::RowSelection::from_bit_buf(bits))
     }
 
     /// One bit per row, set where selected.

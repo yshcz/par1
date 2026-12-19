@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use crate::metadata::validate::{ValidatedOffsetIndex, ValidatedPage};
 pub(crate) use crate::metadata::validate::{chunk_range, pad_range};
-use crate::selection::RowSelection;
+use crate::selection::{RowSelection, SelectionRepr};
 
 /// Optional byte range `[chunk_start, loc[0].offset)` holding any dictionary
 /// page (and skipped index/unknown pages) preceding data page 0.
@@ -75,27 +75,49 @@ pub(crate) fn pages_for_row_ranges(
 }
 
 /// Returns ascending page ordinals in `oi` overlapping at least one selected
-/// row of `selection` in O(pages + runs).
-pub(crate) fn pages_for_selection(
+/// row of `selection` directly against its representation without expanding to
+/// run-length selectors.
+pub(super) fn pages_for_selection(
     oi: &ValidatedOffsetIndex,
     selection: &RowSelection,
 ) -> Vec<usize> {
-    if selection.selects_none() || oi.pages.is_empty() {
+    if oi.pages.is_empty() {
         return Vec::new();
     }
-    if selection.selects_all() && selection.total_rows() >= oi.rg_num_rows {
-        return (0..oi.pages.len()).collect();
-    }
-    let mut ranges = Vec::new();
-    let mut row = 0usize;
-    for sel in selection.selectors() {
-        let next = row.saturating_add(sel.count);
-        if !sel.skip && row < next {
-            ranges.push(row..next);
+    match selection.repr() {
+        SelectionRepr::None(_) => Vec::new(),
+        SelectionRepr::All(len) => {
+            if *len >= oi.rg_num_rows {
+                (0..oi.pages.len()).collect()
+            } else {
+                oi.pages_for_row_range(0..*len).collect()
+            }
         }
-        row = next;
+        SelectionRepr::Range { rows, .. } => oi.pages_for_row_range(rows.clone()).collect(),
+        SelectionRepr::Ranges { rows, .. } => pages_for_row_ranges(oi, rows),
+        SelectionRepr::Bitmap(buf) => {
+            if let Some(count) = buf.known_set_count() {
+                if count == 0 {
+                    return Vec::new();
+                }
+                if count == buf.len() && count >= oi.rg_num_rows {
+                    return (0..oi.pages.len()).collect();
+                }
+            }
+            let buf_len = buf.len();
+            let mut out = Vec::new();
+            for (ord, p) in oi.pages.iter().enumerate() {
+                if p.first_row_index >= buf_len {
+                    break;
+                }
+                let end = p.first_row_index.saturating_add(p.row_count);
+                if selection.any_selected_in(p.first_row_index..end) {
+                    out.push(ord);
+                }
+            }
+            out
+        }
     }
-    pages_for_row_ranges(oi, &ranges)
 }
 
 #[cfg(test)]
@@ -140,5 +162,30 @@ mod tests {
         // Discontinuous selection touching only rows 10..20 and 250..260 -> pages 0 and 2 only.
         let sel = RowSelection::from_ranges(300, [10..20, 250..260]);
         assert_eq!(pages_for_selection(&oi, &sel), vec![0, 2]);
+
+        // All / None / single Range / unverified offset Bitmap with dirty outer bits.
+        assert_eq!(
+            pages_for_selection(&oi, &RowSelection::all(300)),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            pages_for_selection(&oi, &RowSelection::none(300)),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            pages_for_selection(&oi, &RowSelection::from_range(300, 60..180)),
+            vec![1]
+        );
+        let mut builder = par1_ir::bitmap::BitBuilder::new(320);
+        builder.append_n(7, true); // dirty prefix outside slice
+        let mut bits = vec![false; 300];
+        bits[59] = true; // last row of page 0
+        bits[180] = true; // first row of page 2
+        builder.append_slice(&bits);
+        builder.append_n(13, true); // dirty suffix outside slice
+        let unverified = builder.finish_bit_buf().into_slice(7, 300).unwrap();
+        assert_eq!(unverified.known_set_count(), None);
+        let bmp_sel = RowSelection::from_bit_buf(unverified);
+        assert_eq!(pages_for_selection(&oi, &bmp_sel), vec![0, 2]);
     }
 }

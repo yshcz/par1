@@ -22,6 +22,9 @@ pub fn bitmap_to_boolean_array(bitmap: BitBuf) -> BooleanArray {
 
 /// Shares an Arrow boolean buffer with a packed bitmap, retaining its bit offset.
 pub fn boolean_buffer_to_bitmap(bits: &BooleanBuffer) -> Result<BitBuf> {
+    if bits.is_empty() {
+        return Ok(BitBuf::try_new(RawBuf::empty(), 0, 0)?);
+    }
     let inner = bits.inner();
     let values = if inner.is_empty() {
         RawBuf::empty()
@@ -65,6 +68,13 @@ mod tests {
         let empty = BooleanBuffer::new(arrow_buffer::Buffer::from_vec(Vec::<u8>::new()), 0, 0);
         let empty_bitmap = boolean_buffer_to_bitmap(&empty).unwrap();
         assert!(empty_bitmap.is_empty());
+
+        // An empty slice of a non-empty Arrow buffer must not retain the backing buffer.
+        let backing = BooleanBuffer::from(vec![true; 128]);
+        let empty_slice = backing.slice(64, 0);
+        let empty_slice_bitmap = boolean_buffer_to_bitmap(&empty_slice).unwrap();
+        assert!(empty_slice_bitmap.is_empty());
+        assert_eq!(empty_slice_bitmap.bits().len(), 0);
     }
 
     #[test]
