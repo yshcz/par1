@@ -107,8 +107,8 @@
 //! No features are enabled by default (`default = []`):
 //!
 //! - `reader`: enables the `reader` module (`RowReader`, `AsyncRowReader`,
-//!   `read_file`, `read_from_bytes`, `for_each_row`, `open_batches`,
-//!   `open_batches_async`, `resolve_columns`).
+//!   `read_file`, `read_from_bytes`, `resolve_columns`, and the `reader*` /
+//!   `async_reader*` methods on [`ParquetRowView`]).
 //! - `writer`: enables the `writer` module (`RowWriter`, `AsyncRowWriter`,
 //!   `write_file`, `write_to_vec`, `write_to_bytes`, `write_options`).
 //! - `derive` re-exports the `ParquetRow`, `ParquetRead`, `ParquetWrite`,
@@ -147,10 +147,7 @@ pub use par1_format::errors::{ParquetError, Result};
 pub use par1_ir::pred;
 pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
 #[cfg(feature = "reader")]
-pub use reader::{
-    AsyncRowReader, RowReader, for_each_row, open_batches, open_batches_async, read_file,
-    read_from_bytes, resolve_columns,
-};
+pub use reader::{AsyncRowReader, RowReader, read_file, read_from_bytes, resolve_columns};
 #[cfg(feature = "writer")]
 pub use writer::{
     AsyncRowWriter, RowWriter, write_file, write_options, write_to_bytes, write_to_vec,
@@ -556,7 +553,7 @@ pub struct SortColumn {
 ///
 /// Typically derived via `#[derive(ParquetSchema)]` (or `ParquetRow`,
 /// `ParquetRead`, `ParquetWrite`) on a named struct. Drives schema creation
-/// when writing, automatic projection when reading (`resolve_columns`), and
+/// when writing, automatic column selection when reading (`resolve_columns`), and
 /// default [`ColumnSetting`] / [`SortColumn`] population in `write_options`.
 pub trait ParquetSchema {
     /// Logical IR schema containing every non-skipped field in declaration
@@ -753,7 +750,8 @@ pub trait RowBatchReader<'a, T> {
 /// Owned row structs implement `for<'a> ParquetRead<'a>` and work with
 /// `read_file`, `read_from_bytes`, `RowReader`, and `AsyncRowReader`.
 /// Zero-copy borrowed views (`struct Row<'a> { s: &'a str }`) bind `'a` to the
-/// borrowed [`IrBatch`] and are read through [`iter_batch`] or `for_each_row`.
+/// borrowed [`IrBatch`] and are read through `RowReader::next_batch`,
+/// `AsyncRowReader::next_batch`, or [`iter_batch`].
 pub trait ParquetRead<'a>: ParquetSchema + Sized {
     /// Per-batch bound reader.
     type BatchReader: RowBatchReader<'a, Self>;
@@ -801,21 +799,103 @@ impl<'a, T: ParquetRead<'a>> Iterator for BatchRows<'a, T> {
     }
 }
 
+impl<'a, T: ParquetRead<'a>> BatchRows<'a, T> {
+    /// Whether no unread rows remain in this batch.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.index >= self.len
+    }
+}
+
 impl<'a, T: ParquetRead<'a>> ExactSizeIterator for BatchRows<'a, T> {}
+impl<'a, T: ParquetRead<'a>> std::iter::FusedIterator for BatchRows<'a, T> {}
 
 /// Associates a derived or hand-implemented row type (owned or borrowing a
 /// single lifetime) with its [`ParquetRead`](trait@ParquetRead) instantiation
 /// over any batch lifetime `'a`.
 ///
-/// Enables higher-ranked streaming helpers such as `for_each_row` to resolve a
-/// projection from `Self` once and then borrow each decoded batch as
-/// `Self::View<'a>` while recycling batch buffers between iterations.
+/// Enables batch-lending readers (`RowReader::next_batch`,
+/// `AsyncRowReader::next_batch`) to resolve a projection from `Self` once and
+/// then borrow each decoded batch as `Self::View<'a>` while recycling batch
+/// buffers between iterations. With the `reader` feature enabled, call
+/// `MyRow::reader(source)`, `MyRow::reader_with(source, options)`, or their
+/// async equivalents directly without turbofish annotations.
 /// Automatically derived on named structs with `#[derive(ParquetRow)]` or
 /// `#[derive(ParquetRead)]` (unless a `where` clause references the struct's
 /// lifetime parameter directly).
-pub trait ParquetRowView: ParquetSchema {
+pub trait ParquetRowView: ParquetSchema + Sized {
     /// Row representation borrowing directly from a batch with lifetime `'a`.
     type View<'a>: ParquetRead<'a>;
+
+    /// Opens `source` synchronously with default options and automatic
+    /// projection for `Self`.
+    #[cfg(feature = "reader")]
+    fn reader<R: par1_reader::ReadAt>(source: R) -> Result<RowReader<Self, R>> {
+        RowReader::open(source)
+    }
+
+    /// Opens `source` synchronously with `options`, replacing any
+    /// [`Columns`](par1_reader::Columns) set on `options` with
+    /// [`resolve_columns::<Self>`](resolve_columns).
+    #[cfg(feature = "reader")]
+    fn reader_with<R: par1_reader::ReadAt>(
+        source: R,
+        options: par1_reader::ScanOptions,
+    ) -> Result<RowReader<Self, R>> {
+        RowReader::open_with(source, options)
+    }
+
+    /// Builds a synchronous [`RowReader`] from an already opened
+    /// [`ParquetFile`](par1_reader::ParquetFile), replacing any
+    /// [`Columns`](par1_reader::Columns) set on `options` with
+    /// [`resolve_columns::<Self>`](resolve_columns).
+    #[cfg(feature = "reader")]
+    fn reader_from_file<R: par1_reader::ReadAt>(
+        file: par1_reader::ParquetFile,
+        source: R,
+        options: par1_reader::ScanOptions,
+    ) -> Result<RowReader<Self, R>> {
+        RowReader::from_file(file, source, options)
+    }
+
+    /// Opens `source` asynchronously with default options and automatic
+    /// projection for `Self`.
+    #[cfg(feature = "reader")]
+    fn async_reader<R: par1_reader::AsyncReadAt>(
+        source: R,
+    ) -> impl std::future::Future<Output = Result<AsyncRowReader<Self, R>>> + Send
+    where
+        Self: Send,
+    {
+        AsyncRowReader::open(source)
+    }
+
+    /// Opens `source` asynchronously with `options`, replacing any
+    /// [`Columns`](par1_reader::Columns) set on `options` with
+    /// [`resolve_columns::<Self>`](resolve_columns).
+    #[cfg(feature = "reader")]
+    fn async_reader_with<R: par1_reader::AsyncReadAt>(
+        source: R,
+        options: par1_reader::ScanOptions,
+    ) -> impl std::future::Future<Output = Result<AsyncRowReader<Self, R>>> + Send
+    where
+        Self: Send,
+    {
+        AsyncRowReader::open_with(source, options)
+    }
+
+    /// Builds an asynchronous [`AsyncRowReader`] from an already opened
+    /// [`ParquetFile`](par1_reader::ParquetFile), replacing any
+    /// [`Columns`](par1_reader::Columns) set on `options` with
+    /// [`resolve_columns::<Self>`](resolve_columns).
+    #[cfg(feature = "reader")]
+    fn async_reader_from_file<R: par1_reader::AsyncReadAt>(
+        file: par1_reader::ParquetFile,
+        source: R,
+        options: par1_reader::ScanOptions,
+    ) -> Result<AsyncRowReader<Self, R>> {
+        AsyncRowReader::from_file(file, source, options)
+    }
 }
 
 /// Binds `batch` once and returns an iterator over rows of type `T`.

@@ -17,11 +17,11 @@ use par1::format::types::{
 };
 use par1::ir::schema::{IrType, TimeUnit};
 use par1::row::{
-    AsyncRowReader, AsyncRowWriter, ParquetSchema, ParquetWrite, RowReader, RowWriter, iter_batch,
-    open_batches, read_from_bytes, write_file, write_options, write_to_bytes, write_to_vec,
+    AsyncRowWriter, ParquetRowView, ParquetSchema, ParquetWrite, RowWriter, read_from_bytes,
+    write_file, write_options, write_to_bytes, write_to_vec,
 };
 use par1::{
-    AsyncReadAt, IoFuture, OpenOptions, ParquetFile, ParquetRead, ParquetRow,
+    AsyncReadAt, ColumnSelector, IoFuture, OpenOptions, ParquetFile, ParquetRead, ParquetRow,
     ParquetWrite as DeriveParquetWrite, Result, ScanOptions, SchemaOptions, StatisticsLevel,
     read_file,
 };
@@ -222,8 +222,10 @@ fn full_types_and_nested_roundtrip() -> Result<()> {
 
     let view_open =
         OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
+    let view_file = ParquetFile::open(&bytes, view_open)?;
     let decoded_views: Vec<FullRecord> =
-        RowReader::open_with(bytes, view_open, ScanOptions::default())?.collect::<Result<_>>()?;
+        FullRecord::reader_from_file(view_file, bytes, ScanOptions::default())?
+            .collect::<Result<_>>()?;
     assert_eq!(decoded_views, rows);
     Ok(())
 }
@@ -419,8 +421,7 @@ fn storage_options_and_sort_by_are_applied() -> Result<()> {
 
     let bytes = write_to_bytes(&rows)?;
     let meta = ParquetFile::open(&bytes, OpenOptions::default())?;
-    let footer = meta.footer().materialize()?;
-    let rg = &footer.row_groups()[0];
+    let rg = meta.row_group(0)?;
     assert_eq!(
         rg.sorting_columns(),
         Some(
@@ -431,7 +432,11 @@ fn storage_options_and_sort_by_are_applied() -> Result<()> {
             .as_slice()
         )
     );
-    assert!(rg.column(2).bloom_filter_offset().is_some());
+    assert!(
+        rg.column(ColumnSelector::leaf(2))?
+            .bloom_filter_offset()
+            .is_some()
+    );
 
     let back: Vec<TunedLog> = read_from_bytes(bytes)?;
     assert_eq!(back, rows);
@@ -489,11 +494,7 @@ fn partial_projection_field_id_default_and_skip() -> Result<()> {
     let bytes = write_to_bytes(&rows)?;
 
     // Verify only 2 leaf columns are projected (`uid` and `bbox.xmin`).
-    let reader = open_batches::<PartialLog, _>(
-        bytes.clone(),
-        OpenOptions::default(),
-        ScanOptions::default(),
-    )?;
+    let reader = PartialLog::reader(bytes.clone())?;
     assert_eq!(reader.schema().fields().len(), 2);
     assert_eq!(reader.schema().field(0).unwrap().name(), "uid");
     assert_eq!(reader.schema().field(1).unwrap().name(), "bbox");
@@ -571,12 +572,12 @@ fn borrowed_zero_copy_read_and_write_across_offsets_and_views() -> Result<()> {
     for force_views in [false, true] {
         let open_opts =
             OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(force_views));
-        let reader =
-            open_batches::<BorrowedRead<'_>, _>(bytes.clone(), open_opts, ScanOptions::default())?;
+        let file = ParquetFile::open(&bytes, open_opts)?;
+        let mut reader =
+            BorrowedRead::reader_from_file(file, bytes.clone(), ScanOptions::default())?;
         let mut seen = Vec::new();
-        for batch in reader {
-            let batch = batch?;
-            for row in iter_batch::<BorrowedRead<'_>>(&batch)? {
+        while let Some(batch) = reader.next_batch()? {
+            for row in batch {
                 let row = row?;
                 seen.push((
                     row.id,
@@ -656,8 +657,7 @@ fn typed_column_handles_build_filters() -> Result<()> {
         .with_filter(c.user.city.eq("Seoul"))
         .with_filter(c.kind.eq(EventKind::Purchase));
 
-    let matched: Vec<FilterRow> =
-        RowReader::open_with(bytes, OpenOptions::default(), opts)?.collect::<Result<_>>()?;
+    let matched: Vec<FilterRow> = FilterRow::reader_with(bytes, opts)?.collect::<Result<_>>()?;
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0].id, 2);
     Ok(())
@@ -692,14 +692,49 @@ fn streaming_multi_batch_and_async_and_empty_roundtrip() -> Result<()> {
         AsyncRowWriter::<Address, Vec<u8>>::try_new(Vec::new())?.with_batch_size(32)?;
     block_ready(async_w.write_slice(&data))?;
     let (_, async_buf) = block_ready(async_w.finish_into_inner())?;
-    let mut async_r = block_ready(AsyncRowReader::<Address, _>::open(MemAsyncSource(
-        Bytes::from(async_buf),
-    )))?;
+    let mut async_r = block_ready(Address::async_reader(MemAsyncSource(Bytes::from(
+        async_buf.clone(),
+    ))))?;
     let mut async_back = Vec::new();
     while let Some(row) = block_ready(async_r.next())? {
         async_back.push(row);
     }
     assert_eq!(async_back, data);
+
+    // Async batch-lending borrowed views without turbofish.
+    #[derive(ParquetRead)]
+    struct AddressView<'a> {
+        city: &'a str,
+        zip: Option<&'a str>,
+        country_code: [u8; 2],
+    }
+    let mut async_view_r = block_ready(AddressView::async_reader_with(
+        MemAsyncSource(Bytes::from(async_buf)),
+        ScanOptions::new().with_batch_size(23),
+    ))?;
+    let mut view_back = Vec::new();
+    while let Some(batch) = block_ready(async_view_r.next_batch())? {
+        assert!(!batch.is_empty());
+        for row in batch {
+            let row = row?;
+            view_back.push(Address {
+                city: row.city.to_owned(),
+                zip: row.zip.map(str::to_owned),
+                country_code: row.country_code,
+            });
+        }
+    }
+    assert_eq!(view_back, data);
+
+    // Calling next_batch after partial Iterator::next fails instead of dropping rows.
+    let mut mixed = Address::reader_with(
+        Bytes::from(write_to_vec(&data[..10])?),
+        ScanOptions::new().with_batch_size(5),
+    )?;
+    let first = mixed.next().transpose()?.expect("first row");
+    assert_eq!(first, data[0]);
+    let err = mixed.next_batch().unwrap_err();
+    assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
 
     // Empty 0-row file roundtrip.
     let empty_buf = write_to_vec::<Address>(&[])?;
@@ -717,7 +752,6 @@ fn streaming_multi_batch_and_async_and_empty_roundtrip() -> Result<()> {
 
 #[derive(Debug, ParquetRead)]
 struct StrictNonNull {
-    #[expect(dead_code, reason = "negative test expects deserialization error")]
     opt_text: String,
 }
 
@@ -800,5 +834,158 @@ fn codec_attributes_write_and_read() -> Result<()> {
     let bytes = write_to_bytes(&rows)?;
     let back: Vec<CompressedRow> = read_from_bytes(bytes)?;
     assert_eq!(back, rows);
+    Ok(())
+}
+
+#[test]
+fn row_reader_and_async_row_reader_clear_buffered_rows_on_fatal_error() -> Result<()> {
+    // Batch with a valid row 0 followed by a NULL row 1 failing non-null decoding.
+    let failing = write_to_bytes(&[
+        NullableSrc {
+            opt_text: Some("first".into()),
+        },
+        NullableSrc { opt_text: None },
+    ])?;
+
+    let mut sync_reader = StrictNonNull::reader(failing.clone())?;
+    let err = sync_reader.next().expect("error row").unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+    assert!(sync_reader.next().is_none());
+    assert!(sync_reader.next_batch()?.is_none());
+
+    let mut async_reader = block_ready(StrictNonNull::async_reader(MemAsyncSource(failing)))?;
+    let err = block_ready(async_reader.next()).unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+    assert!(block_ready(async_reader.next())?.is_none());
+    assert!(block_ready(async_reader.next_batch())?.is_none());
+
+    // Calling next_batch while next() holds buffered rows is a recoverable
+    // InvalidInput error that does not end the reader.
+    let valid = write_to_bytes(&[
+        NullableSrc {
+            opt_text: Some("first".into()),
+        },
+        NullableSrc {
+            opt_text: Some("second".into()),
+        },
+    ])?;
+
+    let mut sync_ok = StrictNonNull::reader(valid.clone())?;
+    assert_eq!(sync_ok.next().unwrap()?.opt_text, "first");
+    let err = sync_ok.next_batch().unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+    assert_eq!(sync_ok.next().unwrap()?.opt_text, "second");
+    assert!(sync_ok.next().is_none());
+    assert!(sync_ok.next_batch()?.is_none());
+
+    let mut async_ok = block_ready(StrictNonNull::async_reader(MemAsyncSource(valid)))?;
+    assert_eq!(block_ready(async_ok.next())?.unwrap().opt_text, "first");
+    let err = block_ready(async_ok.next_batch()).unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+        "{err}"
+    );
+    assert_eq!(block_ready(async_ok.next())?.unwrap().opt_text, "second");
+    assert!(block_ready(async_ok.next())?.is_none());
+    assert!(block_ready(async_ok.next_batch())?.is_none());
+    Ok(())
+}
+
+#[test]
+fn row_reader_open_with_forwards_io_hints_to_footer_reads() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    use par1::{AsyncParquetReader, IoHints, ParquetReader, ReadAt};
+
+    #[derive(Clone)]
+    struct RecordingSource {
+        data: Bytes,
+        ranges: Arc<Mutex<Vec<Range<u64>>>>,
+    }
+
+    impl RecordingSource {
+        fn new(data: Bytes) -> Self {
+            Self {
+                data,
+                ranges: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn read_lens(&self) -> Vec<u64> {
+            self.ranges
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.end - r.start)
+                .collect()
+        }
+    }
+
+    impl ReadAt for RecordingSource {
+        fn size(&self) -> io::Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
+            self.ranges.lock().unwrap().push(range.clone());
+            ReadAt::read_at(&self.data, range)
+        }
+    }
+
+    impl AsyncReadAt for RecordingSource {
+        fn size(&self) -> IoFuture<u64> {
+            let len = self.data.len() as u64;
+            Box::pin(std::future::ready(Ok(len)))
+        }
+
+        fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+            self.ranges.lock().unwrap().push(range.clone());
+            let res = ReadAt::read_at(&self.data, range);
+            Box::pin(std::future::ready(res))
+        }
+    }
+
+    let rows = vec![
+        NullableSrc {
+            opt_text: Some("alpha".into()),
+        },
+        NullableSrc {
+            opt_text: Some("beta".into()),
+        },
+    ];
+    let bytes = write_to_bytes(&rows)?;
+    let custom = IoHints::REMOTE.with_footer_prefetch(16).with_max_fetch(64);
+    let opts = ScanOptions::new().with_io_hints(custom);
+
+    let native_sync_src = RecordingSource::new(bytes.clone());
+    let _native_sync = ParquetReader::open_with(native_sync_src.clone(), opts.clone())?;
+    let expected_sync = native_sync_src.read_lens();
+    assert_eq!(expected_sync.first().copied(), Some(16));
+    assert!(expected_sync.iter().all(|&n| n <= 64), "{expected_sync:?}");
+
+    let row_sync_src = RecordingSource::new(bytes.clone());
+    let _row_sync = NullableSrc::reader_with(row_sync_src.clone(), opts.clone())?;
+    assert_eq!(row_sync_src.read_lens(), expected_sync);
+
+    let native_async_src = RecordingSource::new(bytes.clone());
+    let _native_async = block_ready(AsyncParquetReader::open_with(
+        native_async_src.clone(),
+        opts.clone(),
+    ))?;
+    let expected_async = native_async_src.read_lens();
+    assert_eq!(expected_async, expected_sync);
+
+    let row_async_src = RecordingSource::new(bytes);
+    let _row_async = block_ready(NullableSrc::async_reader_with(row_async_src.clone(), opts))?;
+    assert_eq!(row_async_src.read_lens(), expected_async);
     Ok(())
 }

@@ -4,17 +4,18 @@
 //!
 //! - **Rust structs.** Derive [`ParquetRow`] for owned records or
 //!   [`ParquetRead`] for a view that borrows from a batch. Start with
-//!   [`write_file`] and [`read_file`], or use [`for_each_row`] to process
-//!   borrowed rows. [`RowWriter`], [`RowReader`], [`AsyncRowWriter`], and
-//!   [`AsyncRowReader`] support streaming.
+//!   [`write_file`] and [`read_file`], or stream batches through
+//!   [`ParquetRowView::reader_with`] and [`RowReader::next_batch`] (plus
+//!   [`RowWriter`], [`AsyncRowWriter`], and [`AsyncRowReader`]).
 //! - **Arrow record batches.** Use [`par1-arrow`] for `RecordBatch` readers,
 //!   writers, and schema conversion. The separate adapter lets you update
 //!   Arrow without changing the native Parquet API.
-//! - **Native columnar batches.** [`ParquetWriter`] and [`ParquetReader`]
-//!   work directly with [`ir::IrBatch`]. Use [`AsyncParquetWriter`] and
-//!   [`AsyncParquetReader`] for asynchronous I/O. Reuse [`ParquetFile`]
-//!   across scans and configure each scan with [`ScanOptions`]. For parallel
-//!   encoding, assign a [`ColumnEncoder`] to each leaf column.
+//! - **Native columnar batches.** [`ParquetWriter`] and [`ParquetReader`] work
+//!   directly with [`ir::IrBatch`]. Use [`AsyncParquetWriter`] and
+//!   [`AsyncParquetReader`] for asynchronous I/O. Reuse [`ParquetFile`] across
+//!   scans and configure [`Columns`], [`Rows`], and [`Filter`] predicates for
+//!   each scan with [`ScanOptions`]. For parallel encoding, assign a
+//!   [`ColumnEncoder`] to each leaf column.
 //!
 //! # I/O
 //!
@@ -23,8 +24,10 @@
 //! Async drivers use [`AsyncReadAt`] and [`AsyncWriteSink`] and work with
 //! any executor. For `object_store` backends, use [`par1-object-store`].
 //!
-//! To schedule reads yourself, drive [`ParquetScan`] directly. [`IoScheduler`]
-//! can group requests according to [`IoHints`] and [`IoBudget`].
+//! To schedule reads yourself, drive [`ParquetScan`] directly, or create
+//! independent [`ParquetScan`]s from a shared [`ParquetFile`] with disjoint
+//! [`Rows`] plans for parallel row-group reads. [`IoScheduler`] can group
+//! requests according to [`IoHints`] and [`IoBudget`].
 //!
 //! # Quick start
 //!
@@ -32,12 +35,12 @@
 //!
 //! Enable `reader`, `writer`, and `derive`, or use `full`. The two filters
 //! below select the third event. Copy the city name to keep it after the
-//! callback returns.
+//! batch advances.
 //!
 //! ```
 //! # #[cfg(all(feature = "reader", feature = "writer", feature = "derive"))]
 //! # fn main() -> par1::Result<()> {
-//! use par1::{OpenOptions, ParquetRead, ParquetRow, ScanOptions};
+//! use par1::{ParquetRead, ParquetRow, ParquetRowView, ScanOptions};
 //!
 //! #[derive(ParquetRow)]
 //! struct Event {
@@ -64,16 +67,14 @@
 //!     .with_filter(c.id.gt(1))
 //!     .with_filter(c.city.eq("Seoul"));
 //!
+//! let mut reader = EventView::reader_with(bytes, options)?;
 //! let mut matched = Vec::new();
-//! par1::for_each_row::<EventView<'_>, _, _>(
-//!     bytes,
-//!     OpenOptions::default(),
-//!     options,
-//!     |row| {
+//! while let Some(batch) = reader.next_batch()? {
+//!     for row in batch {
+//!         let row = row?;
 //!         matched.push((row.id, row.city.to_owned()));
-//!         Ok(())
-//!     },
-//! )?;
+//!     }
+//! }
 //! assert_eq!(matched, vec![(3, "Seoul".to_string())]);
 //! # Ok(())
 //! # }
@@ -161,7 +162,8 @@
 //!
 //! Enable the codecs your files use. Decoding or encoding a page with a
 //! disabled codec returns an error. Parquet Modular Encryption, `ALP`,
-//! virtual columns, and content-defined chunking are currently unsupported.
+//! Variant, Geometry, Geography, virtual columns, and content-defined chunking
+//! are currently unsupported.
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 //! [`par1-arrow`]: https://docs.rs/par1-arrow
@@ -199,7 +201,7 @@ pub use par1_row as row;
 #[cfg(all(feature = "row", any(feature = "reader", feature = "derive")))]
 pub use par1_row::ParquetRowView;
 #[cfg(all(feature = "row", feature = "reader"))]
-pub use par1_row::{AsyncRowReader, RowReader, for_each_row, read_file, read_from_bytes};
+pub use par1_row::{AsyncRowReader, RowReader, read_file, read_from_bytes};
 #[cfg(all(feature = "row", feature = "writer"))]
 pub use par1_row::{AsyncRowWriter, RowWriter, write_file, write_to_bytes, write_to_vec};
 #[cfg(feature = "derive")]
@@ -219,15 +221,14 @@ pub use writer::{
 // The reader.
 #[cfg(feature = "reader")]
 pub use reader::{
-    AsyncParquetReader, BatchFilter, BloomFilterLoader, Column, ColumnChunk, ColumnChunksIter,
-    ColumnFilter, Columns, ColumnsIter, DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder,
-    FooterMode, FooterOptions, GroupRows, IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch,
-    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
-    PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter,
-    ParquetReader, ParquetScan, PruningOptions, RangeKind, RequestId, RowGroup, RowGroupChunksIter,
-    RowGroupsIter, Rows, RowsBuilder, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions,
-    SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy,
-    Utf8Mode, VirtualColumn, check_bloom_filter,
+    AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk, ColumnFilter, Columns,
+    DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder, FooterMode, FooterOptions, GroupRows,
+    IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler,
+    LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader,
+    PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader, ParquetScan,
+    PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder, ScanMetrics, ScanOptions,
+    ScanPoll, SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter,
+    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -300,6 +301,7 @@ mod tests {
         let _: fn(ParquetWriter<Sink>) -> Result<FileMetadata> = ParquetWriter::finish;
         let _: fn(ParquetWriter<Sink>) -> Result<(FileMetadata, Sink)> =
             ParquetWriter::finish_into_inner;
+        let _: fn(&FileMetadata) -> &DecodedFooter = FileMetadata::footer;
 
         // `AsyncParquetWriter` & `AsyncWriteSink`
         type AsyncSink = Box<dyn AsyncWriteSink>;
@@ -368,10 +370,9 @@ mod reader_tests {
             ParquetFooter::metadata_loader;
         let _: fn(ParquetFooter, SchemaOptions) -> Result<ParquetFile> = ParquetFile::from_footer;
         let _: fn(&ParquetFile) -> &ParquetFooter = ParquetFile::footer;
-        let _: fn(&ParquetFile, ColumnSelector) -> Result<Column<'_>> = ParquetFile::column;
-        let _: fn(&ParquetFile) -> ColumnsIter<'_> = ParquetFile::columns;
         let _: fn(&ParquetFile, usize) -> Result<RowGroup<'_>> = ParquetFile::row_group;
-        let _: fn(&ParquetFile) -> RowGroupsIter<'_> = ParquetFile::row_groups;
+        let _: for<'a> fn(&'a RowGroup<'a>, &'static str) -> Result<ColumnChunk<'a>> =
+            |rg, sel| rg.column(sel);
         let _: fn(&ParquetFile) -> &LeafMapping = ParquetFile::leaf_mapping;
         let _: fn(&ParquetFile) -> u64 = ParquetFile::file_size;
         let _: fn(_, u64, SchemaOptions) -> Result<ParquetFile> = ParquetFile::from_metadata;
@@ -379,24 +380,18 @@ mod reader_tests {
         let _: fn(u64, OpenOptions) -> MetadataLoader = MetadataLoader::new;
         let _: fn(u64, OpenOptions) -> MetadataLoader = ParquetFile::metadata_loader;
         let _ = (
-            OpenOptions::new().with_footer(FooterOptions::new().with_footer_mode(FooterMode::Lazy)),
+            OpenOptions::new().with_footer(FooterOptions::new()),
             SchemaOptions::new(),
+            FooterMode::Eager,
             Utf8Mode::Strict,
             FieldMatching::Name,
             PageIndexPolicy::Skip,
+            IndexErrorPolicy::Fail,
             PageIndexKind::Column,
             SparsePageIndex::default(),
             IoHints::LOCAL,
             IoBudget::new(),
         );
-        let _: Option<(
-            Column<'_>,
-            ColumnChunk<'_>,
-            ColumnChunksIter<'_>,
-            ColumnsIter<'_>,
-        )> = None;
-        let _: Option<(RowGroup<'_>, RowGroupChunksIter<'_>, RowGroupsIter<'_>)> = None;
-        let _: Option<SharedPageIndex<()>> = None;
 
         // `ScanOptions`
         type O = ScanOptions;
@@ -417,11 +412,13 @@ mod reader_tests {
         assert_into_group_rows::<GroupRows>();
 
         // `ParquetScan`
-        type D = ParquetScan;
-        let _: fn(&mut D, &mut Vec<IoRequest>) = D::drain_requests;
-        let _: fn(&mut D, RequestId, _) -> Result<()> = D::complete;
-        let _: fn(&mut D) -> Result<ScanPoll<ir::IrBatch>> = D::poll_batch;
-        let _: fn(&D) -> MemoryUsage = D::memory_usage;
+        type S = ParquetScan;
+        let _: fn(&mut S, &mut Vec<IoRequest>) = S::drain_requests;
+        let _: fn(&mut S, RequestId, _) -> Result<()> = S::complete;
+        let _: fn(&mut S) -> Result<ScanPoll<ir::IrBatch>> = S::poll_batch;
+        let _: fn(&mut S, &mut Option<ir::IrBatch>) -> Result<ScanPoll<()>> = S::poll_batch_into;
+        let _: fn(&S) -> Option<usize> = S::peek_row_group_index;
+        let _: fn(&S) -> MemoryUsage = S::memory_usage;
         let _: fn() -> RequestId = RequestId::fresh;
         let _ = (
             IoIntent::Required,
@@ -438,17 +435,23 @@ mod reader_tests {
         let _: Option<(&dyn ColumnFilter, &dyn BatchFilter)> = None;
         let _: Option<(&dyn DynamicFilter, &dyn PageIndexProvider)> = None;
         type IndexTargets<'a> = &'a [(usize, usize, PageIndexKind)];
-        type BloomTargets<'a> = &'a [(usize, usize)];
-        let _: fn(&ParquetFile, IndexTargets<'_>, IndexErrorPolicy) -> Result<PageIndexLoader> =
+        let _: fn(&ParquetFile, IndexTargets, IndexErrorPolicy) -> Result<PageIndexLoader> =
             ParquetFile::page_index_loader;
-        let _: fn(&ParquetFile, BloomTargets<'_>) -> Result<BloomFilterLoader> =
+        type BloomTargets<'a> = &'a [(usize, usize)];
+        let _: fn(&ParquetFile, BloomTargets) -> Result<BloomFilterLoader> =
             ParquetFile::bloom_filter_loader;
-        let _ = IndexErrorPolicy::Fail;
         // These helpers are available through the `reader` module.
         let _: Option<(
             reader::BloomFilterLoader,
             reader::StatisticsConverter<'_>,
             reader::StatisticsTrustPolicy,
+        )> = None;
+        let _: Option<(
+            reader::Column<'_>,
+            reader::ColumnsIter<'_>,
+            reader::RowGroupsIter<'_>,
+            reader::ColumnChunksIter<'_>,
+            reader::RowGroupChunksIter<'_>,
         )> = None;
         let _ = reader::check_bloom_filter;
     }

@@ -233,7 +233,8 @@ pub fn derive_parquet_row(input: TokenStream) -> TokenStream {
 /// value and column-handle traits for use as fields.
 ///
 /// Useful for partial projections or zero-copy borrowed views carrying a
-/// single lifetime `'a` (read via `for_each_row` or `iter_batch`). See the
+/// single lifetime `'a` (read via `T::reader_with(...).next_batch()` or
+/// `iter_batch`). See the
 /// [crate-level attribute guide](crate#attributes) for all `#[parquet(...)]`
 /// options.
 ///

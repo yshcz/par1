@@ -4,22 +4,27 @@
 //!
 //! - Use [`read_file`] or [`read_from_bytes`] to collect owned rows into
 //!   a `Vec<T>`.
-//! - Iterate over [`RowReader`] or call `next().await` on [`AsyncRowReader`]
-//!   to process owned rows one at a time.
-//! - Use [`for_each_row`] to borrow values from the current batch. For
-//!   asynchronous reads or direct control over batch lifetimes, open a
-//!   reader with [`open_batches`] or [`open_batches_async`] and call
-//!   [`iter_batch`] on each batch.
+//! - Open a streaming [`RowReader`] or [`AsyncRowReader`] directly from the
+//!   struct type via [`ParquetRowView::reader`],
+//!   [`ParquetRowView::reader_with`], [`ParquetRowView::async_reader`], or
+//!   [`ParquetRowView::async_reader_with`].
+//! - For zero-copy views borrowing from the current batch (or to control batch
+//!   boundaries on owned structs), loop over [`RowReader::next_batch`] or
+//!   [`AsyncRowReader::next_batch`]. Each call recycles the previous batch's
+//!   buffers before decoding the next one.
+//! - For owned structs implementing `for<'a> `[`ParquetRead<'a>`], you can
+//!   also iterate [`RowReader`] directly or await [`AsyncRowReader::next`].
 //!
 //! # Automatic projection and filter pushdown
 //!
-//! [`read_file`], [`read_from_bytes`], [`for_each_row`], [`open_batches`],
-//! [`open_batches_async`], and the `open*` / `from_file` constructors on
-//! [`RowReader`] and [`AsyncRowReader`] call [`resolve_columns`] to project
-//! only the columns referenced by `T`. This replaces any [`Columns`]
-//! previously set on the caller's [`ScanOptions`].
+//! [`read_file`], [`read_from_bytes`], and the `open*` / `from_file`
+//! constructors on [`RowReader`] and [`AsyncRowReader`] call
+//! [`resolve_columns`] to select only the columns referenced by `T`. This
+//! replaces any [`Columns`] previously set on the caller's [`ScanOptions`],
+//! while preserving [`ScanOptions::with_rows`], [`ScanOptions::with_offset`],
+//! [`ScanOptions::with_limit`], and [`ScanOptions::with_filter`].
 //!
-//! Columns honors `#[parquet(field_id = ...)]`, projects only declared
+//! Projection honors `#[parquet(field_id = ...)]`, projects only declared
 //! sub-fields of nested partial structs, and omits columns absent from older
 //! files when annotated with `#[parquet(default)]`.
 //!
@@ -32,8 +37,8 @@
 //! ```
 //! # #[cfg(all(feature = "reader", feature = "writer", feature = "derive"))]
 //! # fn main() -> par1_row::Result<()> {
-//! use par1_reader::{OpenOptions, ScanOptions};
-//! use par1_row::{ParquetRead, ParquetRow, for_each_row, write_to_bytes};
+//! use par1_reader::ScanOptions;
+//! use par1_row::{ParquetRead, ParquetRow, ParquetRowView, write_to_bytes};
 //!
 //! #[derive(ParquetRow)]
 //! #[parquet(crate = "par1_row")]
@@ -56,11 +61,14 @@
 //!
 //! let c = EventView::cols();
 //! let opts = ScanOptions::new().with_filter(c.id.gt(1));
+//! let mut reader = EventView::reader_with(bytes, opts)?;
 //! let mut matched = Vec::new();
-//! for_each_row::<EventView<'_>, _, _>(bytes, OpenOptions::default(), opts, |row| {
-//!     matched.push((row.id, row.city.to_owned()));
-//!     Ok(())
-//! })?;
+//! while let Some(batch) = reader.next_batch()? {
+//!     for row in batch {
+//!         let row = row?;
+//!         matched.push((row.id, row.city.to_owned()));
+//!     }
+//! }
 //! assert_eq!(matched, vec![(2, "Tokyo".to_string())]);
 //! # Ok(())
 //! # }
@@ -72,15 +80,18 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use bytes::Bytes;
-use par1_format::errors::{ParquetErrorKind, Result};
+use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
+use par1_ir::IrBatch;
+use par1_ir::schema::IrSchema;
 use par1_reader::{
     AsyncParquetReader, AsyncReadAt, Columns, OpenOptions, ParquetFile, ParquetReader, ReadAt,
     ScanMetrics, ScanOptions,
 };
 
-use crate::{ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, iter_batch};
+use crate::{BatchRows, ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, iter_batch};
 
 /// Resolves the Parquet [`Columns`] required to read `T` from
 /// `file`, honoring `field_id`, nested partial struct paths, and
@@ -123,88 +134,31 @@ pub fn read_from_bytes<T: for<'a> ParquetRead<'a>>(bytes: impl Into<Bytes>) -> R
     RowReader::<T, Bytes>::open(bytes.into())?.collect()
 }
 
-/// Streams every row from `source` into `f`, automatically projecting `T`'s
-/// fields and reusing decoded batch buffers across iterations via
-/// [`ParquetReader::next_batch_into`].
+/// Synchronous streaming reader decoding rows of `T` from a [`ReadAt`] source.
 ///
-/// Works for both owned structs and zero-copy borrowed `#[derive(ParquetRead)]`
-/// views (`for_each_row::<RowView<'_>, _, _>(...)`). Each batch stays alive
-/// only across its callback invocations so the borrow checker forbids borrowed
-/// fields from outliving recycled buffers.
-pub fn for_each_row<T, R, F>(
-    source: R,
-    open_options: OpenOptions,
-    scan_options: ScanOptions,
-    mut f: F,
-) -> Result<()>
-where
-    T: ParquetRowView,
-    R: ReadAt,
-    F: for<'a> FnMut(T::View<'a>) -> Result<()>,
-{
-    let mut reader = open_batches::<T, R>(source, open_options, scan_options)?;
-    let mut slot = None;
-    while reader.next_batch_into(&mut slot)? {
-        let batch = slot.as_ref().expect("next_batch_into populated batch slot");
-        if batch.is_empty() {
-            continue;
-        }
-        for row in iter_batch::<T::View<'_>>(batch)? {
-            f(row?)?;
-        }
-    }
-    Ok(())
-}
-
-/// Opens `source` as a [`ParquetReader`] pre-projected for `T` (useful when
-/// iterating zero-copy borrowed structs via [`iter_batch`]).
+/// Construct directly from a derived row type via [`ParquetRowView::reader`],
+/// [`ParquetRowView::reader_with`], or [`ParquetRowView::reader_from_file`], or
+/// via [`Self::open`], [`Self::open_with`], [`Self::open_path`], and
+/// [`Self::from_file`]. All opening constructors compute
+/// [`resolve_columns::<T>`](resolve_columns) automatically, replacing any
+/// [`Columns`] set on `options`.
 ///
-/// Replaces any [`Columns`] already set on `scan_options` with
-/// [`resolve_columns::<T>`](resolve_columns).
-pub fn open_batches<T: ParquetSchema, R: ReadAt>(
-    source: R,
-    open_options: OpenOptions,
-    scan_options: ScanOptions,
-) -> Result<ParquetReader<R>> {
-    let file = ParquetFile::open(&source, open_options)?;
-    let projection = resolve_columns::<T>(&file)?;
-    Ok(file
-        .scan(scan_options.with_columns(projection))?
-        .into_reader(source))
-}
-
-/// Opens `source` asynchronously as an [`AsyncParquetReader`] pre-projected
-/// for `T` (useful when iterating zero-copy borrowed structs via
-/// [`iter_batch`]).
+/// - Call [`Self::next_batch`] to stream batches of zero-copy borrowed views
+///   (`T::View<'_>`) or owned rows while recycling batch buffers between
+///   iterations.
+/// - For owned structs (`T: for<'a> `[`ParquetRead<'a>`](trait@ParquetRead)),
+///   iterate directly via [`Iterator`].
 ///
-/// Replaces any [`Columns`] already set on `scan_options` with
-/// [`resolve_columns::<T>`](resolve_columns).
-pub async fn open_batches_async<T: ParquetSchema, R: AsyncReadAt>(
-    source: R,
-    open_options: OpenOptions,
-    scan_options: ScanOptions,
-) -> Result<AsyncParquetReader<R>> {
-    let file = ParquetFile::open_async(&source, open_options).await?;
-    let projection = resolve_columns::<T>(&file)?;
-    Ok(file
-        .scan(scan_options.with_columns(projection))?
-        .into_async_reader(source))
-}
-
-/// Synchronous streaming iterator decoding owned rows `T` from a [`ReadAt`]
-/// source.
-///
-/// Requires `T: for<'a> `[`ParquetRead<'a>`](trait@ParquetRead) because rows
-/// are decoded out of recycled internal batches; for zero-copy views that
-/// borrow from a batch, use [`for_each_row`] or [`open_batches`] with
-/// [`iter_batch`].
-///
-/// Constructors (`open_path`, `open`, `open_with`, `from_file`) compute
-/// [`resolve_columns::<T>`](resolve_columns) automatically, replacing
-/// any [`Columns`] set on `scan_options`. Error termination is sticky: once
-/// [`Iterator::next`] yields `Some(Err(_))`, all subsequent calls yield `None`.
+/// Error termination is sticky for I/O and decode failures: once
+/// [`Self::next_batch`] or [`Iterator::next`] returns a read or row-decoding
+/// error, any partially decoded rows from the failing batch are discarded and
+/// subsequent calls report end-of-stream (`Ok(None)` / `None`). Calling
+/// [`Self::next_batch`] while [`Iterator::next`] still holds unread buffered
+/// rows returns a recoverable [`ParquetErrorKind::InvalidInput`] error without
+/// ending the reader.
 pub struct RowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
+    slot: Option<IrBatch>,
     done: bool,
     reader: ParquetReader<R>,
 }
@@ -213,12 +167,30 @@ impl<T, R: ?Sized> fmt::Debug for RowReader<T, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RowReader")
             .field("buffered_rows", &self.buffered.len())
+            .field("has_slot", &self.slot.is_some())
             .field("done", &self.done)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: for<'a> ParquetRead<'a>> RowReader<T, File> {
+impl<T, R: ReadAt + ?Sized> RowReader<T, R> {
+    /// Projected native schema of the underlying reader.
+    pub fn schema(&self) -> &Arc<IrSchema> {
+        self.reader.schema()
+    }
+
+    /// Opened Parquet file of the underlying reader.
+    pub fn file(&self) -> &ParquetFile {
+        self.reader.file()
+    }
+
+    /// Scan metrics gathered so far.
+    pub fn metrics(&self) -> ScanMetrics {
+        self.reader.metrics()
+    }
+}
+
+impl<T: ParquetSchema> RowReader<T, File> {
     /// Opens the file at `path` with default options and automatic
     /// projection for `T`.
     pub fn open_path(path: impl AsRef<Path>) -> Result<Self> {
@@ -226,33 +198,7 @@ impl<T: for<'a> ParquetRead<'a>> RowReader<T, File> {
     }
 }
 
-impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
-    /// Opens `source` with default options and automatic projection for `T`.
-    pub fn open(source: R) -> Result<Self> {
-        Self::open_with(source, OpenOptions::default(), ScanOptions::default())
-    }
-
-    /// Opens `source` with custom `open_options` and `scan_options`, replacing
-    /// any projection on `scan_options` with `T`'s automatic projection.
-    pub fn open_with(
-        source: R,
-        open_options: OpenOptions,
-        scan_options: ScanOptions,
-    ) -> Result<Self> {
-        let file = ParquetFile::open(&source, open_options)?;
-        Self::from_file(file, source, scan_options)
-    }
-
-    /// Builds a typed row reader from an already opened `file`, replacing any
-    /// projection on `scan_options` with `T`'s automatic projection.
-    pub fn from_file(file: ParquetFile, source: R, scan_options: ScanOptions) -> Result<Self> {
-        let projection = resolve_columns::<T>(&file)?;
-        let reader = file
-            .scan(scan_options.with_columns(projection))?
-            .into_reader(source);
-        Ok(Self::from_reader(reader))
-    }
-
+impl<T, R: ReadAt> RowReader<T, R> {
     /// Wraps an already configured [`ParquetReader`] without applying
     /// automatic projection.
     ///
@@ -262,33 +208,114 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
     pub fn from_reader(reader: ParquetReader<R>) -> Self {
         Self {
             buffered: VecDeque::new(),
+            slot: None,
             done: false,
             reader,
         }
-    }
-
-    /// Opened file metadata of the underlying reader.
-    pub fn file(&self) -> &ParquetFile {
-        self.reader.file()
-    }
-
-    /// Scan metrics gathered so far.
-    pub fn metrics(&self) -> ScanMetrics {
-        self.reader.metrics()
     }
 
     /// Returns the underlying source.
     pub fn into_inner(self) -> R {
         self.reader.into_inner()
     }
+}
 
-    fn refill(&mut self) -> Result<bool> {
-        let mut slot = None;
+impl<T: ParquetSchema, R: ReadAt> RowReader<T, R> {
+    /// Opens `source` with default options and automatic projection for `T`.
+    pub fn open(source: R) -> Result<Self> {
+        Self::open_with(source, ScanOptions::default())
+    }
+
+    /// Opens `source` with default [`OpenOptions`] and custom `options`,
+    /// replacing any [`Columns`] set on `options` with
+    /// [`resolve_columns::<T>`](resolve_columns).
+    ///
+    /// If `options` sets [`ScanOptions::with_io_hints`], those hints also
+    /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
+    /// opened metadata across reads), open a [`ParquetFile`] first and call
+    /// [`Self::from_file`].
+    pub fn open_with(source: R, options: ScanOptions) -> Result<Self> {
+        let mut open_options = OpenOptions::default();
+        if let Some(hints) = options.io_hints() {
+            open_options = open_options.with_io_hints(hints);
+        }
+        let file = ParquetFile::open(&source, open_options)?;
+        Self::from_file(file, source, options)
+    }
+
+    /// Builds a typed row reader from an already opened `file`, replacing any
+    /// [`Columns`] set on `options` with
+    /// [`resolve_columns::<T>`](resolve_columns).
+    pub fn from_file(file: ParquetFile, source: R, options: ScanOptions) -> Result<Self> {
+        let columns = resolve_columns::<T>(&file)?;
+        let reader = file
+            .scan(options.with_columns(columns))?
+            .into_reader(source);
+        Ok(Self::from_reader(reader))
+    }
+}
+
+impl<T: ParquetRowView, R: ReadAt> RowReader<T, R> {
+    /// Decodes the next non-empty batch into this reader's internal buffer
+    /// slot (recycling the previous batch's uniquely owned buffers) and
+    /// returns an iterator over rows borrowing from that batch.
+    ///
+    /// Works for both zero-copy borrowed views (`struct RowView<'a>`) and owned
+    /// structs. Returns `Ok(None)` when finished (or after a prior error).
+    ///
+    /// Returns a recoverable [`ParquetErrorKind::InvalidInput`] if called while
+    /// [`Iterator::next`] still holds buffered rows from an earlier batch
+    /// (without terminating the reader).
+    pub fn next_batch(&mut self) -> Result<Option<BatchRows<'_, T::View<'_>>>> {
+        if self.done {
+            return Ok(None);
+        }
+        if !self.buffered.is_empty() {
+            return Err(ParquetError::invalid_input(
+                "Cannot call RowReader::next_batch while Iterator::next has unread buffered rows",
+            ));
+        }
         loop {
-            if !self.reader.next_batch_into(&mut slot)? {
+            match self.reader.next_batch_into(&mut self.slot) {
+                Ok(true) => {
+                    if self.slot.as_ref().is_some_and(|b| !b.is_empty()) {
+                        break;
+                    }
+                }
+                Ok(false) => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.done = true;
+                    return Err(err);
+                }
+            }
+        }
+        let batch = self
+            .slot
+            .as_ref()
+            .expect("next_batch_into populated non-empty batch slot");
+        match iter_batch::<T::View<'_>>(batch) {
+            Ok(rows) => Ok(Some(rows)),
+            Err(err) => {
+                self.done = true;
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
+    fn refill(&mut self) -> Result<bool> {
+        loop {
+            if !self.reader.next_batch_into(&mut self.slot)? {
                 return Ok(false);
             }
-            let batch = slot.take().expect("next_batch_into populated batch slot");
+            let batch = self
+                .slot
+                .take()
+                .expect("next_batch_into populated batch slot");
             if batch.is_empty() {
                 self.reader.recycle_batch(batch);
                 continue;
@@ -311,11 +338,11 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> Iterator for RowReader<T, R> {
     type Item = Result<T>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(row) = self.buffered.pop_front() {
-            return Some(Ok(row));
-        }
         if self.done {
             return None;
+        }
+        if let Some(row) = self.buffered.pop_front() {
+            return Some(Ok(row));
         }
         match self.refill() {
             Ok(true) => self.buffered.pop_front().map(Ok),
@@ -324,6 +351,7 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> Iterator for RowReader<T, R> {
                 None
             }
             Err(err) => {
+                self.buffered.clear();
                 self.done = true;
                 Some(Err(err))
             }
@@ -331,19 +359,31 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> Iterator for RowReader<T, R> {
     }
 }
 
-/// Asynchronous streaming reader decoding owned rows `T` from an
+/// Asynchronous streaming reader decoding rows of `T` from an
 /// [`AsyncReadAt`] source.
 ///
-/// Requires `T: for<'a> `[`ParquetRead<'a>`](trait@ParquetRead) because rows
-/// are buffered out of recycled internal batches; for zero-copy views that
-/// borrow from a batch, use [`open_batches_async`] with [`iter_batch`].
+/// Construct directly from a derived row type via
+/// [`ParquetRowView::async_reader`], [`ParquetRowView::async_reader_with`], or
+/// [`ParquetRowView::async_reader_from_file`], or via [`Self::open`],
+/// [`Self::open_with`], and [`Self::from_file`]. All opening constructors
+/// compute [`resolve_columns::<T>`](resolve_columns) automatically, replacing
+/// any [`Columns`] set on `options`.
 ///
-/// Constructors (`open`, `open_with`, `from_file`) compute
-/// [`resolve_columns::<T>`](resolve_columns) automatically, replacing
-/// any [`Columns`] set on `scan_options`. Error termination is sticky: once
-/// [`Self::next`] returns `Err(_)`, subsequent calls return `Ok(None)`.
+/// - Call [`Self::next_batch`] to stream batches of zero-copy borrowed views
+///   (`T::View<'_>`) or owned rows while recycling batch buffers between
+///   iterations.
+/// - For owned structs (`T: for<'a> `[`ParquetRead<'a>`](trait@ParquetRead)),
+///   call [`Self::next`] to pull one row at a time.
+///
+/// Error termination is sticky for I/O and decode failures: once
+/// [`Self::next_batch`] or [`Self::next`] returns a read or row-decoding
+/// error, any partially decoded rows from the failing batch are discarded and
+/// subsequent calls return `Ok(None)`. Calling [`Self::next_batch`] while
+/// [`Self::next`] still holds unread buffered rows returns a recoverable
+/// [`ParquetErrorKind::InvalidInput`] error without ending the reader.
 pub struct AsyncRowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
+    slot: Option<IrBatch>,
     done: bool,
     reader: AsyncParquetReader<R>,
 }
@@ -352,40 +392,30 @@ impl<T, R: ?Sized> fmt::Debug for AsyncRowReader<T, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncRowReader")
             .field("buffered_rows", &self.buffered.len())
+            .field("has_slot", &self.slot.is_some())
             .field("done", &self.done)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
-    /// Opens `source` asynchronously with default options and automatic
-    /// projection for `T`.
-    pub async fn open(source: R) -> Result<Self> {
-        Self::open_with(source, OpenOptions::default(), ScanOptions::default()).await
+impl<T, R: AsyncReadAt + ?Sized> AsyncRowReader<T, R> {
+    /// Projected native schema of the underlying reader.
+    pub fn schema(&self) -> &Arc<IrSchema> {
+        self.reader.schema()
     }
 
-    /// Opens `source` asynchronously with custom `open_options` and
-    /// `scan_options`, replacing any projection on `scan_options` with `T`'s
-    /// automatic projection.
-    pub async fn open_with(
-        source: R,
-        open_options: OpenOptions,
-        scan_options: ScanOptions,
-    ) -> Result<Self> {
-        let file = ParquetFile::open_async(&source, open_options).await?;
-        Self::from_file(file, source, scan_options)
+    /// Opened Parquet file of the underlying reader.
+    pub fn file(&self) -> &ParquetFile {
+        self.reader.file()
     }
 
-    /// Builds a typed async row reader from an already opened `file`, replacing
-    /// any projection on `scan_options` with `T`'s automatic projection.
-    pub fn from_file(file: ParquetFile, source: R, scan_options: ScanOptions) -> Result<Self> {
-        let projection = resolve_columns::<T>(&file)?;
-        let reader = file
-            .scan(scan_options.with_columns(projection))?
-            .into_async_reader(source);
-        Ok(Self::from_reader(reader))
+    /// Scan metrics gathered so far.
+    pub fn metrics(&self) -> ScanMetrics {
+        self.reader.metrics()
     }
+}
 
+impl<T, R: AsyncReadAt> AsyncRowReader<T, R> {
     /// Wraps an already configured [`AsyncParquetReader`] without applying
     /// automatic projection.
     ///
@@ -395,22 +425,116 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
     pub fn from_reader(reader: AsyncParquetReader<R>) -> Self {
         Self {
             buffered: VecDeque::new(),
+            slot: None,
             done: false,
             reader,
         }
     }
 
-    /// Returns the next decoded row, or `Ok(None)` when finished.
-    pub async fn next(&mut self) -> Result<Option<T>> {
-        if let Some(row) = self.buffered.pop_front() {
-            return Ok(Some(row));
+    /// Returns the underlying source.
+    pub fn into_inner(self) -> R {
+        self.reader.into_inner()
+    }
+}
+
+impl<T: ParquetSchema, R: AsyncReadAt> AsyncRowReader<T, R> {
+    /// Opens `source` asynchronously with default options and automatic
+    /// projection for `T`.
+    pub async fn open(source: R) -> Result<Self> {
+        Self::open_with(source, ScanOptions::default()).await
+    }
+
+    /// Opens `source` asynchronously with default [`OpenOptions`] and custom
+    /// `options`, replacing any [`Columns`] set on `options` with
+    /// [`resolve_columns::<T>`](resolve_columns).
+    ///
+    /// If `options` sets [`ScanOptions::with_io_hints`], those hints also
+    /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
+    /// opened metadata across reads), open a [`ParquetFile`] first and call
+    /// [`Self::from_file`].
+    pub async fn open_with(source: R, options: ScanOptions) -> Result<Self> {
+        let mut open_options = OpenOptions::default();
+        if let Some(hints) = options.io_hints() {
+            open_options = open_options.with_io_hints(hints);
         }
+        let file = ParquetFile::open_async(&source, open_options).await?;
+        Self::from_file(file, source, options)
+    }
+
+    /// Builds a typed async row reader from an already opened `file`, replacing
+    /// any [`Columns`] set on `options` with
+    /// [`resolve_columns::<T>`](resolve_columns).
+    pub fn from_file(file: ParquetFile, source: R, options: ScanOptions) -> Result<Self> {
+        let columns = resolve_columns::<T>(&file)?;
+        let reader = file
+            .scan(options.with_columns(columns))?
+            .into_async_reader(source);
+        Ok(Self::from_reader(reader))
+    }
+}
+
+impl<T: ParquetRowView, R: AsyncReadAt> AsyncRowReader<T, R> {
+    /// Asynchronously decodes the next non-empty batch into this reader's
+    /// internal buffer slot (recycling the previous batch's uniquely owned
+    /// buffers) and returns an iterator over rows borrowing from that batch.
+    ///
+    /// Works for both zero-copy borrowed views (`struct RowView<'a>`) and owned
+    /// structs. Returns `Ok(None)` when finished (or after a prior error).
+    ///
+    /// Returns a recoverable [`ParquetErrorKind::InvalidInput`] if called while
+    /// [`Self::next`] still holds buffered rows from an earlier batch (without
+    /// terminating the reader).
+    pub async fn next_batch(&mut self) -> Result<Option<BatchRows<'_, T::View<'_>>>> {
         if self.done {
             return Ok(None);
         }
-        let mut slot = None;
+        if !self.buffered.is_empty() {
+            return Err(ParquetError::invalid_input(
+                "Cannot call AsyncRowReader::next_batch while AsyncRowReader::next has unread buffered rows",
+            ));
+        }
         loop {
-            match self.reader.next_batch_into(&mut slot).await {
+            match self.reader.next_batch_into(&mut self.slot).await {
+                Ok(true) => {
+                    if self.slot.as_ref().is_some_and(|b| !b.is_empty()) {
+                        break;
+                    }
+                }
+                Ok(false) => {
+                    self.done = true;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    self.done = true;
+                    return Err(err);
+                }
+            }
+        }
+        let batch = self
+            .slot
+            .as_ref()
+            .expect("next_batch_into populated non-empty batch slot");
+        match iter_batch::<T::View<'_>>(batch) {
+            Ok(rows) => Ok(Some(rows)),
+            Err(err) => {
+                self.done = true;
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
+    /// Returns the next decoded owned row, or `Ok(None)` when finished.
+    pub async fn next(&mut self) -> Result<Option<T>> {
+        if self.done {
+            return Ok(None);
+        }
+        if let Some(row) = self.buffered.pop_front() {
+            return Ok(Some(row));
+        }
+        loop {
+            match self.reader.next_batch_into(&mut self.slot).await {
                 Ok(true) => {}
                 Ok(false) => {
                     self.done = true;
@@ -421,7 +545,10 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
                     return Err(err);
                 }
             }
-            let batch = slot.take().expect("next_batch_into populated batch slot");
+            let batch = self
+                .slot
+                .take()
+                .expect("next_batch_into populated batch slot");
             if batch.is_empty() {
                 self.reader.recycle_batch(batch);
                 continue;
@@ -439,25 +566,11 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
                     return Ok(self.buffered.pop_front());
                 }
                 Err(err) => {
+                    self.buffered.clear();
                     self.done = true;
                     return Err(err);
                 }
             }
         }
-    }
-
-    /// Opened file metadata of the underlying reader.
-    pub fn file(&self) -> &ParquetFile {
-        self.reader.file()
-    }
-
-    /// Scan metrics gathered so far.
-    pub fn metrics(&self) -> ScanMetrics {
-        self.reader.metrics()
-    }
-
-    /// Returns the underlying source.
-    pub fn into_inner(self) -> R {
-        self.reader.into_inner()
     }
 }
