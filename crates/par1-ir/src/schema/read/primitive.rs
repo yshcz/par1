@@ -192,7 +192,8 @@ fn arrow_time_unit(unit: TimeUnit) -> TargetTimeUnit {
 /// | `Int32` | `Timestamp(_, _)`, `Time32(Second)`, `Time32(Millisecond)` |
 /// | `Int64` | `Timestamp(_, _)`, `Time64(Microsecond)`, `Time64(Nanosecond)`, `Duration(_)`, `Date64` |
 /// | `Date32` | `Date64` |
-/// | `Timestamp(u, _)` | `Timestamp(u, Some(_))`; from `INT96`, `Timestamp(_, _)` (see [`lossy`]) |
+/// | `Timestamp(u, Some(_))` | `Timestamp(u, Some(tz))` with non-empty `tz` |
+/// | `Timestamp(u, None)` | `Timestamp(u, Some(""))`; from `INT96`, `Timestamp(_, _)` (see [`lossy`]) |
 /// | `Utf8` | `LargeUtf8`, `Utf8View` |
 /// | `Binary` | `LargeBinary`, `BinaryView`, `Utf8`, `LargeUtf8`, `Utf8View` |
 /// | `Uuid` | `FixedSizeBinary(16)` |
@@ -217,8 +218,15 @@ pub(crate) fn accepts(default: &IrType, physical: PhysicalType, target: &IrType)
         | (Binary, LargeBinary | BinaryView | Utf8 | LargeUtf8 | Utf8View)
         | (Uuid, FixedSizeBinary(16))
         | (Interval(_), Interval(_)) => true,
-        (Timestamp(unit, _), Timestamp(target_unit, tz)) => {
-            physical == PhysicalType::INT96 || (unit == target_unit && tz.is_some())
+        (Timestamp(unit, default_tz), Timestamp(target_unit, target_tz)) => {
+            // Per the Arrow spec (matching writer schema conversion and filter
+            // binding), `None` and `Some("")` are timezone-naive while non-empty
+            // `Some(tz)` is UTC-adjusted. Preserve Parquet's `isAdjustedToUTC`
+            // semantics for non-INT96 timestamps.
+            let is_utc =
+                |tz: &Option<std::sync::Arc<str>>| tz.as_deref().is_some_and(|s| !s.is_empty());
+            physical == PhysicalType::INT96
+                || (unit == target_unit && is_utc(default_tz) == is_utc(target_tz))
         }
         (Decimal128(p, s) | Decimal256(p, s), _) => match target {
             Decimal32(tp, ts) => (p, s) == (tp, ts) && *tp <= DECIMAL32_MAX_PRECISION,

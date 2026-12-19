@@ -1015,7 +1015,9 @@ fn embedded_schema_hints_types() {
         "message m {
             optional int96 i96;
             optional int64 ts (TIMESTAMP(NANOS,false));
+            optional int64 tsn (TIMESTAMP(MICROS,false));
             optional int64 tsu (TIMESTAMP(MICROS,true));
+            optional int64 tsu_bad (TIMESTAMP(MICROS,true));
             optional binary s (STRING);
             optional int32 d (DECIMAL(5,2));
         }",
@@ -1025,7 +1027,15 @@ fn embedded_schema_hints_types() {
         Field::new("i96", Timestamp(TimeUnit::Millisecond, tz()), true),
         // A unit change of an INT64 timestamp would misread the values.
         Field::new("ts", Timestamp(TimeUnit::Millisecond, None), true),
+        // A timezone hint on a timezone-naive INT64 timestamp is ignored.
+        Field::new("tsn", Timestamp(TimeUnit::Microsecond, tz()), true),
         Field::new("tsu", Timestamp(TimeUnit::Microsecond, tz()), true),
+        // A naive/empty timezone hint on a UTC-adjusted timestamp is ignored.
+        Field::new(
+            "tsu_bad",
+            Timestamp(TimeUnit::Microsecond, Some("".into())),
+            true,
+        ),
         Field::new("s", Dictionary(Box::new(Int8), Box::new(Utf8View)), true),
         // A decimal of another scale would misread the values.
         Field::new("d", Decimal32(5, 3), true),
@@ -1041,7 +1051,9 @@ fn embedded_schema_hints_types() {
         [
             Timestamp(TimeUnit::Millisecond, tz()),
             Timestamp(TimeUnit::Nanosecond, None),
+            Timestamp(TimeUnit::Microsecond, None),
             Timestamp(TimeUnit::Microsecond, tz()),
+            Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             Dictionary(Box::new(Int8), Box::new(Utf8View)),
             Decimal128(5, 2),
         ]
@@ -1341,10 +1353,31 @@ fn requested_types_follow_the_accepted_table() {
         ),
         (
             "required int64 f (TIMESTAMP(MILLIS,true));",
-            vec![Timestamp(TimeUnit::Millisecond, Some("Asia/Seoul".into()))],
+            vec![
+                Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                Timestamp(TimeUnit::Millisecond, Some("Asia/Seoul".into())),
+                dictionary(Timestamp(TimeUnit::Millisecond, Some("Asia/Seoul".into()))),
+            ],
             vec![
                 Timestamp(TimeUnit::Millisecond, None),
+                Timestamp(TimeUnit::Millisecond, Some("".into())),
+                dictionary(Timestamp(TimeUnit::Millisecond, Some("".into()))),
                 Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                Int64,
+            ],
+        ),
+        (
+            "required int64 f (TIMESTAMP(MICROS,false));",
+            vec![
+                Timestamp(TimeUnit::Microsecond, None),
+                Timestamp(TimeUnit::Microsecond, Some("".into())),
+                dictionary(Timestamp(TimeUnit::Microsecond, None)),
+            ],
+            vec![
+                Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                Timestamp(TimeUnit::Microsecond, Some("America/New_York".into())),
+                dictionary(Timestamp(TimeUnit::Microsecond, Some("UTC".into()))),
+                Timestamp(TimeUnit::Millisecond, None),
                 Int64,
             ],
         ),
@@ -1352,7 +1385,9 @@ fn requested_types_follow_the_accepted_table() {
             "required int96 f;",
             vec![
                 Timestamp(TimeUnit::Second, None),
+                Timestamp(TimeUnit::Millisecond, Some("".into())),
                 Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                Timestamp(TimeUnit::Nanosecond, Some("America/New_York".into())),
             ],
             vec![Int64, FixedSizeBinary(12)],
         ),

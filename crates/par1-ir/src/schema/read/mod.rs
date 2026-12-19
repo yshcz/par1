@@ -648,4 +648,142 @@ mod tests {
         assert_eq!((element.rep_level(), element.def_level()), (1, 3));
         assert!(element.field().is_nullable());
     }
+
+    #[test]
+    fn timestamp_timezone_retargeting_and_hints_preserve_utc_flag() {
+        use crate::schema::{DictKey, TimeUnit as IrTimeUnit};
+        use par1_format::types::{LogicalType, TimeUnit};
+
+        let ts_utc = PrimitiveType::builder("ts_utc", PhysicalType::INT64)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::timestamp(true, TimeUnit::MICROS))
+            .build()
+            .unwrap();
+        let ts_naive = PrimitiveType::builder("ts_naive", PhysicalType::INT64)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::timestamp(false, TimeUnit::MICROS))
+            .build()
+            .unwrap();
+        let ts_i96 = PrimitiveType::builder("ts_i96", PhysicalType::INT96)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let root = GroupType::builder("root")
+            .with_fields(vec![ts_utc.into(), ts_naive.into(), ts_i96.into()])
+            .build()
+            .unwrap();
+        let schema = SchemaDescriptor::new(root);
+
+        let def_utc = IrType::Timestamp(IrTimeUnit::Microsecond, Some("UTC".into()));
+        let def_naive = IrType::Timestamp(IrTimeUnit::Microsecond, None);
+        let def_i96 = IrType::Timestamp(IrTimeUnit::Nanosecond, None);
+        let empty_tz = IrType::Timestamp(IrTimeUnit::Microsecond, Some("".into()));
+        let ny_tz = IrType::Timestamp(IrTimeUnit::Microsecond, Some("America/New_York".into()));
+        let dict_of = |v: IrType| IrType::Dict {
+            key: DictKey::I8,
+            value: Box::new(v),
+            ordered: false,
+        };
+
+        // UTC-adjusted column accepts non-empty timezones of the same unit and
+        // rejects None and Some("").
+        assert!(primitive::accepts(&def_utc, PhysicalType::INT64, &def_utc));
+        assert!(primitive::accepts(&def_utc, PhysicalType::INT64, &ny_tz));
+        assert!(primitive::accepts(
+            &def_utc,
+            PhysicalType::INT64,
+            &dict_of(ny_tz.clone())
+        ));
+        assert!(!primitive::accepts(
+            &def_utc,
+            PhysicalType::INT64,
+            &def_naive
+        ));
+        assert!(!primitive::accepts(
+            &def_utc,
+            PhysicalType::INT64,
+            &empty_tz
+        ));
+        assert!(!primitive::accepts(
+            &def_utc,
+            PhysicalType::INT64,
+            &dict_of(empty_tz.clone())
+        ));
+
+        // Timezone-naive column accepts None and Some("") of the same unit and
+        // rejects any non-empty timezone.
+        assert!(primitive::accepts(
+            &def_naive,
+            PhysicalType::INT64,
+            &def_naive
+        ));
+        assert!(primitive::accepts(
+            &def_naive,
+            PhysicalType::INT64,
+            &empty_tz
+        ));
+        assert!(!primitive::accepts(
+            &def_naive,
+            PhysicalType::INT64,
+            &def_utc
+        ));
+        assert!(!primitive::accepts(&def_naive, PhysicalType::INT64, &ny_tz));
+        assert!(!primitive::accepts(
+            &def_naive,
+            PhysicalType::INT64,
+            &dict_of(ny_tz.clone())
+        ));
+
+        // INT96 has no isAdjustedToUTC flag and accepts any unit / timezone.
+        for target in [
+            IrType::Timestamp(IrTimeUnit::Second, None),
+            IrType::Timestamp(IrTimeUnit::Millisecond, Some("".into())),
+            IrType::Timestamp(IrTimeUnit::Microsecond, Some("UTC".into())),
+            IrType::Timestamp(IrTimeUnit::Nanosecond, Some("America/New_York".into())),
+        ] {
+            assert!(primitive::accepts(&def_i96, PhysicalType::INT96, &target));
+        }
+
+        // Direct IR HintSchema: incompatible hints fall back to defaults.
+        let bad_hint = HintSchema {
+            fields: vec![
+                HintField {
+                    name: "ts_utc".into(),
+                    data_type: HintType::Ir(empty_tz.clone()),
+                    metadata: BTreeMap::new(),
+                    dict_is_ordered: None,
+                },
+                HintField {
+                    name: "ts_naive".into(),
+                    data_type: HintType::Ir(ny_tz.clone()),
+                    metadata: BTreeMap::new(),
+                    dict_is_ordered: None,
+                },
+                HintField {
+                    name: "ts_i96".into(),
+                    data_type: HintType::Ir(ny_tz.clone()),
+                    metadata: BTreeMap::new(),
+                    dict_is_ordered: None,
+                },
+            ],
+            metadata: BTreeMap::new(),
+        };
+        let mapped = parquet_to_schema(
+            &schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&bad_hint),
+        )
+        .unwrap();
+        assert_eq!(mapped.schema().field(0).unwrap().data_type(), &def_utc);
+        assert_eq!(mapped.schema().field(1).unwrap().data_type(), &def_naive);
+        assert_eq!(mapped.schema().field(2).unwrap().data_type(), &ny_tz);
+
+        // Requested schema rejects contradictory UTC/naive retargets.
+        let req_bad_utc = IrSchema::new(vec![IrField::new("ts_utc", empty_tz, true)]);
+        assert!(parquet_to_requested(&schema, &req_bad_utc, FieldMatching::Name).is_err());
+
+        let req_bad_naive = IrSchema::new(vec![IrField::new("ts_naive", ny_tz, true)]);
+        assert!(parquet_to_requested(&schema, &req_bad_naive, FieldMatching::Name).is_err());
+    }
 }
