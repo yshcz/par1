@@ -12,7 +12,7 @@
 //!   Arrow without changing the native Parquet API.
 //! - **Native columnar batches.** [`ParquetWriter`] and [`ParquetReader`]
 //!   work directly with [`ir::IrBatch`]. Use [`AsyncParquetWriter`] and
-//!   [`AsyncParquetReader`] for asynchronous I/O. Reuse [`PreparedMetadata`]
+//!   [`AsyncParquetReader`] for asynchronous I/O. Reuse [`ParquetFile`]
 //!   across scans and configure each scan with [`ScanOptions`]. For parallel
 //!   encoding, assign a [`ColumnEncoder`] to each leaf column.
 //!
@@ -219,13 +219,14 @@ pub use writer::{
 // The reader.
 #[cfg(feature = "reader")]
 pub use reader::{
-    AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnFilter, DynamicFilter, FetchId,
-    FetchPolicy, Filter, FilterOrder, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler,
-    LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy,
-    PageIndexProvider, ParquetPageIndex, ParquetReader, ParquetScan, PreparedMetadata, Projection,
-    PruningOptions, RangeKind, RequestId, RowGroupSpec, RowSelection, RowSelector, ScanMetrics,
-    ScanOptions, ScanPoll, SchemaOptions, SkipReason, StatisticsConverter, StatisticsTrustPolicy,
-    Utf8Mode, VirtualColumn, check_bloom_filter,
+    AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk, ColumnFilter, DynamicFilter,
+    FetchId, FetchPolicy, Filter, FilterOrder, FooterOptions, IoBudget, IoFetch, IoIntent,
+    IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind,
+    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader,
+    ParquetScan, Projection, PruningOptions, RangeKind, RequestId, RowGroupSpec, RowSelection,
+    RowSelector, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex, SkipReason,
+    SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+    check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -346,39 +347,44 @@ mod reader_tests {
         // `ParquetReader` & `AsyncParquetReader`
         let _: fn(File) -> Result<Reader> = ParquetReader::open;
         let _: fn(File, ScanOptions) -> Result<Reader> = ParquetReader::open_with;
-        let _: fn(&File, OpenOptions) -> Result<PreparedMetadata> = ParquetReader::open_metadata;
-        let _: fn(&dyn ReadAt, OpenOptions) -> Result<PreparedMetadata> =
-            |source, options| ParquetReader::open_metadata(source, options);
-        let _: fn(File, PreparedMetadata, ScanOptions) -> Result<Reader> =
-            ParquetReader::from_metadata;
+        let _: fn(&File, OpenOptions) -> Result<ParquetFile> = ParquetFile::open;
+        let _: fn(&dyn ReadAt, OpenOptions) -> Result<ParquetFile> =
+            |source, options| ParquetFile::open(source, options);
         let _: fn(ParquetScan, File) -> Reader = ParquetScan::into_reader;
-        let _: fn(&Reader) -> &PreparedMetadata = ParquetReader::metadata;
+        let _: fn(&Reader) -> &ParquetFile = ParquetReader::file;
         let _: fn(&Reader) -> ScanMetrics = ParquetReader::metrics;
         let _: fn(Reader) -> File = ParquetReader::into_inner;
         type AsyncReader = AsyncParquetReader<Box<dyn AsyncReadAt>>;
-        let _: fn(Box<dyn AsyncReadAt>, PreparedMetadata, ScanOptions) -> Result<AsyncReader> =
-            AsyncParquetReader::from_metadata;
         let _: fn(ParquetScan, Box<dyn AsyncReadAt>) -> AsyncReader =
             ParquetScan::into_async_reader;
-        let _: fn(&AsyncReader) -> &PreparedMetadata = AsyncParquetReader::metadata;
+        let _: fn(&AsyncReader) -> &ParquetFile = AsyncParquetReader::file;
         let _: fn(&AsyncReader) -> ScanMetrics = AsyncParquetReader::metrics;
         let _: fn(AsyncReader) -> Box<dyn AsyncReadAt> = AsyncParquetReader::into_inner;
 
-        // `PreparedMetadata`
-        let _: fn(&PreparedMetadata) -> &LeafMapping = PreparedMetadata::leaf_mapping;
-        let _: fn(&PreparedMetadata) -> u64 = PreparedMetadata::file_size;
-        let _: fn(_, u64, SchemaOptions) -> Result<PreparedMetadata> = PreparedMetadata::try_new;
-        let _: fn(u64, OpenOptions) -> MetadataDecoder = MetadataDecoder::new;
+        // `ParquetFile` & `ParquetFooter`
+        let _: fn(&File, FooterOptions) -> Result<ParquetFooter> = ParquetFooter::open;
+        let _: fn(u64, FooterOptions) -> MetadataLoader<ParquetFooter> =
+            ParquetFooter::metadata_loader;
+        let _: fn(ParquetFooter, SchemaOptions) -> Result<ParquetFile> = ParquetFile::from_footer;
+        let _: fn(&ParquetFile) -> &ParquetFooter = ParquetFile::footer;
+        let _: fn(&ParquetFile) -> &LeafMapping = ParquetFile::leaf_mapping;
+        let _: fn(&ParquetFile) -> u64 = ParquetFile::file_size;
+        let _: fn(_, u64, SchemaOptions) -> Result<ParquetFile> = ParquetFile::from_metadata;
+        let _: fn(&ParquetFile, ScanOptions) -> Result<ParquetScan> = ParquetFile::scan;
+        let _: fn(u64, OpenOptions) -> MetadataLoader = MetadataLoader::new;
+        let _: fn(u64, OpenOptions) -> MetadataLoader = ParquetFile::metadata_loader;
         let _ = (
-            OpenOptions::new(),
+            OpenOptions::new().with_footer(FooterOptions::new()),
             SchemaOptions::new(),
             Utf8Mode::Strict,
             FieldMatching::Name,
             PageIndexPolicy::Skip,
-            ParquetPageIndex::default(),
+            PageIndexKind::Column,
+            SparsePageIndex::default(),
             IoHints::LOCAL,
             IoBudget::new(),
         );
+        let _: Option<(ColumnChunk<'_>, SharedPageIndex<()>)> = None;
 
         // `ScanOptions`
         type O = ScanOptions;
@@ -392,7 +398,6 @@ mod reader_tests {
         let _: fn(O, PruningOptions) -> O = O::with_pruning;
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
         let _: fn(O, IoHints) -> O = O::with_io_hints;
-        let _: fn(PreparedMetadata, O) -> Result<ParquetScan> = ParquetScan::try_new;
         let _: fn(usize) -> RowSelection = RowSelection::all;
         let _: fn(Vec<RowSelector>) -> RowSelection = RowSelection::from_selectors;
 
@@ -418,12 +423,13 @@ mod reader_tests {
         let _: Option<(&dyn ColumnFilter, &dyn BatchFilter)> = None;
         let _: Option<(&dyn DynamicFilter, &dyn PageIndexProvider)> = None;
         type Targets<'a> = &'a [(usize, usize)];
-        let _: fn(&PreparedMetadata, Targets, bool, bool) -> Result<PageIndexLoader> =
+        let _: fn(&ParquetFile, Targets, bool, bool) -> Result<PageIndexLoader> =
             PageIndexLoader::new;
+        let _: fn(&ParquetFile, Targets) -> Result<BloomFilterLoader> = BloomFilterLoader::new;
         // These helpers are available through the `reader` module.
         let _: Option<(
             reader::BloomFilterLoader,
-            reader::StatisticsConverter,
+            reader::StatisticsConverter<'_>,
             reader::StatisticsTrustPolicy,
         )> = None;
         let _ = reader::check_bloom_filter;

@@ -39,9 +39,10 @@ MODULE_RANK: dict[str, int] = {
     "stat_bounds": 0,
     # configuration: read configuration value types
     "settings": 1,
-    # metadata: footer decoding, leaf mappings, and page-index/bloom loaders
-    "metadata": 2,
-    # page and column primitives: page buffers/streaming, filter AST/matching, column transforms
+    # file: opened ParquetFile, leaf mappings, page-index lookup, and validation
+    "file": 2,
+    # metadata loaders and page/column primitives
+    "metadata": 3,
     "page": 3,
     "filter": 3,
     "transform": 3,
@@ -54,11 +55,11 @@ MODULE_RANK: dict[str, int] = {
     "nested": 6,
     # raw-page predicate offload
     "page_filter": 7,
-    # in-memory row-group decoding engine
+    # row-group decoding state machine
     "decode": 8,
-    # pull-driven file scan state machine
+    # pull-driven ParquetScan state machine
     "scan": 9,
-    # sync and async storage I/O drivers and dispatchers
+    # synchronous and asynchronous storage drivers and dispatchers
     "driver": 10,
 }
 

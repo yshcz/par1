@@ -51,9 +51,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1_arrow::reader::{
-    ColumnSelector, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetReader, Predicate,
-    PreparedMetadata, Projection, PruningOptions, ScalarValue, ScanMetrics, ScanOptions,
-    SchemaOptions,
+    ColumnSelector, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate,
+    Projection, PruningOptions, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions,
 };
 use par1_arrow::writer::{
     BloomFilterOptions, ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel,
@@ -162,7 +161,7 @@ struct RunTelemetry {
     io: IoCounters,
     /// Logical read rounds executed before the first non-empty batch arrived.
     first_batch_rounds: u64,
-    /// Scan counters reported by [`ParquetReader::metrics`].
+    /// Scan counters reported by `ParquetReader::metrics`.
     decode: ScanMetrics,
 }
 
@@ -359,8 +358,8 @@ struct Fixture {
     compression_name: &'static str,
     file_bytes: Bytes,
     meta_open_io: IoCounters,
-    par1_meta: PreparedMetadata,
-    par1_meta_view: PreparedMetadata,
+    par1_meta: ParquetFile,
+    par1_meta_view: ParquetFile,
     old_meta: ArrowReaderMetadata,
 }
 
@@ -749,13 +748,12 @@ fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
     let remote = CountingRemoteSource::new(file_bytes.clone());
 
     let open_opts = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
-    let par1_meta =
-        ParquetReader::open_metadata(&remote, open_opts.clone()).expect("open par1 metadata");
+    let par1_meta = ParquetFile::open(&remote, open_opts.clone()).expect("open par1 metadata");
     let meta_open_io = remote.snapshot();
 
     let view_opts = open_opts.with_schema(SchemaOptions::new().with_force_view_types(true));
     let par1_meta_view =
-        ParquetReader::open_metadata(&file_bytes, view_opts).expect("open par1 Utf8View metadata");
+        ParquetFile::open(&file_bytes, view_opts).expect("open par1 Utf8View metadata");
 
     let old_opts = ArrowReaderOptions::new().with_page_index_policy(OldPageIndexPolicy::Optional);
     let old_meta = ArrowReaderMetadata::load(&file_bytes, old_opts).expect("open parquet metadata");
@@ -794,8 +792,10 @@ fn run_par1(
         options = options.with_filter(f);
     }
 
-    let mut reader =
-        ParquetReader::from_metadata(&remote, meta, options).expect("build par1 reader");
+    let mut reader = meta
+        .scan(options)
+        .expect("build par1 reader")
+        .into_reader(&remote);
 
     let mut rows = 0usize;
     let mut first_batch_rounds = None;
@@ -949,7 +949,7 @@ fn encoding_cases(rows: usize) -> Vec<EncodingCase> {
 fn run_best_of(reps: usize) {
     let rows = bench_rows();
     let fixture = build_fixture(rows, false);
-    let num_rgs = fixture.par1_meta.parquet_metadata().num_row_groups();
+    let num_rgs = fixture.par1_meta.footer().num_row_groups();
     println!(
         "# pruning bench rows={rows} rgs={num_rgs} page_rows={PAGE_ROW_LIMIT} compression={} file_bytes={} meta_bytes={} meta_rounds={} reps={reps}",
         fixture.compression_name,

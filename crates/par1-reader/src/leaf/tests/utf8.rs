@@ -15,7 +15,7 @@ use super::dictionary::assert_unpacks_to;
 use super::differential::write_arrow_rs;
 use super::generate::Settings;
 use super::{ChunkOptions, TestChunk, chunks};
-use crate::metadata::Utf8Mode;
+use crate::settings::Utf8Mode;
 
 /// Pieces of values: ASCII, characters of 2, 3 and 4 bytes, and invalid
 /// sequences (a byte that starts nothing, characters cut short, a lone

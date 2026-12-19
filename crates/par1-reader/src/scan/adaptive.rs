@@ -156,7 +156,7 @@ mod tests {
 
     use super::*;
     use crate::decode::ColumnUsage;
-    use crate::metadata::validate::{ValidatedOffsetIndex, ValidatedPage};
+    use crate::file::validate::{ValidatedOffsetIndex, ValidatedPage};
     use crate::value::ChunkDecodeInfo;
 
     #[test]

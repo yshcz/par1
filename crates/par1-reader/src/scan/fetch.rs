@@ -20,9 +20,10 @@ use super::{ParquetScan, ScanPoll};
 use crate::decode::{
     ColumnUsage, DecodeStep, FilterRuntime, Resident, RowGroupDecoder, RowGroupInit,
 };
+use crate::file::PageIndexProvider;
+use crate::file::page_index::MergedPageIndex;
+use crate::file::validate::ValidatedOffsetIndex;
 use crate::io::IoIntent;
-use crate::metadata::PageIndexProvider;
-use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::selection::RowSelection;
 
 /// Upper bound (16 MiB) on retained dictionary filter state per column.
@@ -89,7 +90,6 @@ impl ParquetScan {
         (plan_idx, row_group): (usize, usize),
         selection: RowSelection,
         filters: Option<FilterRuntime>,
-        provider: Option<&dyn PageIndexProvider>,
         prevalidated_offset_indexes: Vec<(usize, ValidatedOffsetIndex)>,
         partial_selection: Option<RowSelection>,
     ) -> Result<FetchStartOutcome> {
@@ -98,7 +98,7 @@ impl ParquetScan {
             (selection, 0, 0)
         } else {
             // Static path: reserve global offset & limit in O(1) before
-            // issuing any data requests.
+            // decoding output-only column chunks.
             match self.plan.reserve_static(selection) {
                 Ok(reserved) => reserved,
                 Err(reason) => return Ok(FetchStartOutcome::Skipped(reason)),
@@ -106,13 +106,19 @@ impl ParquetScan {
         };
 
         let output_columns = self.output_plan.physical_columns();
+        let active_cols = if has_residual_filters {
+            &self.columns[..]
+        } else {
+            &self.columns[..output_columns]
+        };
         let no_leaves = if has_residual_filters {
-            !self.columns.iter().any(|c| !c.leaves.is_empty())
+            !active_cols.iter().any(|c| !c.leaves.is_empty())
         } else {
             output_columns == 0
         };
         let rg_rows = self.row_count(row_group)?;
         if no_leaves {
+            self.rg_chunks.clear();
             let eff_batch = if self.output_plan.is_zero_column() {
                 usize::MAX
             } else {
@@ -138,24 +144,31 @@ impl ParquetScan {
             return Ok(FetchStartOutcome::EnteredRowGroup);
         }
 
-        let rg_meta = self.metadata.parquet_metadata().row_group(row_group);
         let eff_batch = compute_footer_batch_rows(
-            rg_meta,
-            &self.columns,
-            output_columns,
+            self.file.footer_view(),
+            row_group,
+            &mut self.rg_chunks,
+            &self.columns[..output_columns],
             self.exec.batch_size,
             self.exec.batch_bytes,
-        );
-        let leaves = prepare_leaf_plans(
-            &self.metadata,
-            row_group,
-            &self.columns,
-            output_columns,
-            has_residual_filters,
-            self.pad_chunks,
-            provider,
-            prevalidated_offset_indexes,
         )?;
+        let leaves = {
+            let merged = MergedPageIndex::new(
+                self.file.page_index().map(Arc::as_ref),
+                self.lazy_page_index
+                    .has_any_index()
+                    .then_some(&self.lazy_page_index as &dyn PageIndexProvider),
+            );
+            prepare_leaf_plans(
+                &self.file,
+                row_group,
+                &mut self.rg_chunks,
+                active_cols,
+                self.pad_chunks,
+                (!merged.is_empty()).then_some(&merged as &dyn PageIndexProvider),
+                prevalidated_offset_indexes,
+            )?
+        };
         let strategy = resolve_fetch_strategy(
             self.exec.fetch_policy,
             has_residual_filters,
@@ -166,13 +179,18 @@ impl ParquetScan {
             &self.adaptive,
         );
         let win_rows = compute_window_rows(
-            rg_meta,
-            &self.columns,
+            self.file.footer_view(),
+            row_group,
+            &mut self.rg_chunks,
+            active_cols,
             output_columns,
             strategy == FetchStrategy::FilterFirst,
             self.exec.window_bytes,
             eff_batch,
-        );
+        )?;
+        // All required column-chunk metadata has been copied into LeafFetchPlan
+        // and RowGroupInit; release decoded chunks immediately.
+        self.rg_chunks.clear();
         let leaf_page_indexes: Vec<_> = leaves
             .iter()
             .filter_map(|l| l.validated_oi.clone())
@@ -415,7 +433,9 @@ impl ParquetScan {
         }
         if !active.plan_popped {
             self.plan.pop_front();
+            active.plan_popped = true;
         }
+        self.release_finished_row_group_caches(active.row_group);
         self.finalize_exhausted_decoder(&active.decoder)
     }
 }

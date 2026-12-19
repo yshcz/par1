@@ -24,9 +24,9 @@ use super::state::{
     RowBudget, RowGroupDecodeState, RowGroupMetrics, ScanMetrics,
 };
 use super::window::{RowWindow, SuspendedWindow, WindowColumn};
+use crate::file::validate::ValidatedOffsetIndex;
 #[cfg(test)]
 use crate::leaf::FlatLeafDecoder;
-use crate::metadata::validate::ValidatedOffsetIndex;
 use crate::nested::BatchBudget;
 use crate::page::SharedPageCache;
 use crate::selection::{RowSelection, SelectionCursor};

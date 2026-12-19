@@ -26,7 +26,7 @@ macro_rules! same_traits {
 
 macro_rules! check_module_paths {
     ($column_filter:ident, $batch_filter:ident) => {{
-    use reader::{driver, filter, io, metadata, pruning, scan, selection, settings};
+    use reader::{driver, file, filter, io, metadata, pruning, scan, selection, settings};
     let _: Option<reader::ParquetReader<File>> = None::<driver::ParquetReader<File>>;
     let _: Option<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>> =
         None::<driver::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
@@ -35,6 +35,12 @@ macro_rules! check_module_paths {
         MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, SkipReason,
     );
     let _: Option<reader::ScanPoll<()>> = None::<scan::ScanPoll<()>>;
+
+    same_types!(reader, metadata;
+        BloomFilterLoader, MetadataLoader, PageIndexLoader,
+    );
+    let _: Option<reader::MetadataLoader<reader::ParquetFooter>> =
+        None::<metadata::MetadataLoader<file::ParquetFooter>>;
 
     same_types!(reader, filter;
         ColumnCondition, ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue,
@@ -50,12 +56,12 @@ macro_rules! check_module_paths {
     same_traits!(reader, io; AsyncReadAt, ReadAt);
     let _: Option<reader::IoFuture<u64>> = None::<io::IoFuture<u64>>;
 
-    same_types!(reader, metadata;
-        BloomFilterLoader, FieldMatching, LeafMapping, MetadataDecoder, OpenOptions,
-        PageIndexLoader, PageIndexPolicy, ParquetPageIndex, PreparedMetadata, SchemaOptions,
-        Utf8Mode,
+    same_types!(reader, file;
+        LeafMapping, PageIndexKind, ParquetFile, ParquetFooter, SparsePageIndex,
     );
-    same_traits!(reader, metadata; PageIndexProvider);
+    let _: Option<reader::ColumnChunk<'_>> = None::<file::ColumnChunk<'_>>;
+    same_traits!(reader, file; PageIndexProvider);
+    let _: Option<reader::SharedPageIndex<()>> = None::<file::SharedPageIndex<()>>;
 
     same_types!(reader, pruning; StatisticsTrustPolicy);
     let _: Option<reader::StatisticsConverter<'_>> = None::<pruning::StatisticsConverter<'_>>;
@@ -68,7 +74,10 @@ macro_rules! check_module_paths {
     let _: BloomProbe = pruning::check_bloom_filter;
 
     same_types!(reader, selection; RowSelection, RowSelector);
-    same_types!(reader, settings; FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn);
+    same_types!(reader, settings;
+        FetchPolicy, FieldMatching, FooterOptions, OpenOptions, PageIndexPolicy, Projection,
+        PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
+    );
     }};
 }
 
@@ -81,12 +90,12 @@ fn native_reader_module_paths() {
 fn reader_root_paths() {
     same_types!(par1, reader;
         BloomFilterLoader, ColumnCondition, ColumnSelector, FetchId, FetchPolicy, FieldMatching,
-        Filter, FilterOrder, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler,
-        LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy,
-        ParquetError, ParquetPageIndex, ParquetScan, Predicate, PreparedMetadata, Projection,
-        PruningOptions, RangeKind, RequestId, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
-        ScanMetrics, ScanOptions, SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode,
-        VirtualColumn,
+        Filter, FilterOrder, FooterOptions, IoBudget, IoFetch, IoHints, IoIntent, IoRequest,
+        IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind,
+        PageIndexLoader, PageIndexPolicy, ParquetError, ParquetFile, ParquetFooter, ParquetScan,
+        Predicate, Projection, PruningOptions, RangeKind, RequestId, RowGroupSpec, RowSelection,
+        RowSelector, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions, SkipReason,
+        SparsePageIndex, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     );
     let _: fn(&'static str) -> par1::ColumnSelector = par1::col;
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
@@ -98,7 +107,11 @@ fn reader_root_paths() {
     let _: Option<par1::ParquetReader<File>> = None::<reader::ParquetReader<File>>;
     let _: Option<par1::AsyncParquetReader<Box<dyn par1::AsyncReadAt>>> =
         None::<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
+    let _: Option<par1::MetadataLoader<par1::ParquetFooter>> =
+        None::<reader::MetadataLoader<reader::ParquetFooter>>;
+    let _: Option<par1::ColumnChunk<'_>> = None::<reader::ColumnChunk<'_>>;
     let _: Option<par1::ScanPoll<()>> = None::<reader::ScanPoll<()>>;
+    let _: Option<par1::SharedPageIndex<()>> = None::<reader::SharedPageIndex<()>>;
     let _: Option<par1::StatisticsConverter<'_>> = None::<reader::StatisticsConverter<'_>>;
 }
 
@@ -111,8 +124,8 @@ fn reader_native_signatures() {
     type NextBatch = Option<par1::Result<IrBatch>>;
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
     let _: fn(&mut par1::ParquetScan) -> PollBatch = par1::ParquetScan::poll_batch;
-    let _: fn(&par1::PreparedMetadata, &IrSchema) -> par1::Result<par1::PreparedMetadata> =
-        par1::PreparedMetadata::with_requested_schema;
+    let _: fn(&par1::ParquetFile, &IrSchema) -> par1::Result<par1::ParquetFile> =
+        par1::ParquetFile::with_requested_schema;
     let _: fn(BitSlice<'_>) -> par1::RowSelection = par1::RowSelection::from_mask;
     let _: fn(&par1::RowSelection) -> BitBuf = par1::RowSelection::to_mask;
     let _: fn(&par1::StatisticsConverter<'_>, &[usize]) -> par1::Result<IrColumn> =

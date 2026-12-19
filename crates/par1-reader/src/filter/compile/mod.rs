@@ -2,8 +2,8 @@
 //! NULL-aware constant folding, and pruning-capability ([`PruneCaps`]) analysis.
 //!
 //! Lowers caller-supplied [`Filter`]s into [`FilterPlan`] / [`FilterProg`]
-//! using native schema mapping and `crate::metadata::value_types` (with zero
-//! dependencies on `pruning`, `page`, `value`, `leaf`, `nested`, or `decoder`).
+//! using native schema mapping and `crate::stat_bounds` (with zero
+//! dependencies on `pruning`, `page`, `value`, `leaf`, `nested`, or `scan`).
 
 mod bind;
 mod bind_float;

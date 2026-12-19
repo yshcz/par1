@@ -18,7 +18,7 @@ use par1::format::bloom_filter::Sbbf;
 use par1::format::types::{LogicalType, PhysicalType, TimeUnit as FormatTimeUnit};
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrColumn};
-use par1::reader::{OpenOptions, ParquetReader, ScanOptions, check_bloom_filter};
+use par1::reader::{OpenOptions, ParquetFile, ScanOptions, check_bloom_filter};
 use par1::row::{ParquetRead, ScalarValue};
 use par1::{ParquetRead as DeriveRead, ParquetRow, RowReader, read_from_bytes, write_to_bytes};
 use uuid::Uuid;
@@ -89,7 +89,7 @@ fn uuid_roundtrip_footer_logical_types_strictness_and_filters() {
     let bytes = write_to_bytes(&rows).unwrap();
 
     // Footer records LogicalType::Uuid on UUID fields and None on plain [u8; 16].
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
     let descr = meta.parquet_schema();
     let col_by_name = |name: &str| {
         (0..descr.num_columns())
@@ -187,7 +187,7 @@ fn jiff_and_chrono_defaults_floor_rounding_and_cross_interop() {
     ];
 
     let bytes = write_to_bytes(&jiff_rows).unwrap();
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
     let descr = meta.parquet_schema();
     assert_eq!(descr.column(0).logical_type(), Some(&LogicalType::Date));
     assert_eq!(
@@ -343,7 +343,7 @@ fn unit_overrides_cross_unit_reads_and_error_cases() {
     let bytes = write_to_bytes(&rows).unwrap();
 
     // Unit-overridden UTC timestamp still sets is_adjusted_to_utc = true when tz is omitted.
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
     let descr = meta.parquet_schema();
     assert_eq!(
         descr.column(2).logical_type(),
@@ -547,8 +547,9 @@ fn temporal_filters_apply_exact_euclidean_bounds_across_units() {
     assert!(err.is_err());
 
     // Standalone bloom probe helper agrees on exact vs sub-millisecond TimestampNanos.
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
-    let chunk = meta.parquet_metadata().row_group(0).column(1);
+    let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+    let footer = meta.footer().materialize().unwrap();
+    let chunk = footer.row_group(0).column(1);
     let offset = usize::try_from(chunk.bloom_filter_offset().unwrap()).unwrap();
     let length = usize::try_from(chunk.bloom_filter_length().unwrap()).unwrap();
     let rg_bloom = Sbbf::from_bytes(&bytes[offset..offset + length]).unwrap();

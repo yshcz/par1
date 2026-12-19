@@ -18,7 +18,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use par1_arrow::reader::*;
-use par1_format::metadata::{DecodedFooter, FileProperties, RowGroupMetadata};
+use par1_format::metadata::{DecodedFooter, FileMetadata, FileProperties, RowGroupMetadata};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
 use par1_format::types::{PhysicalType, Repetition};
 use parquet::arrow::ProjectionMask;
@@ -238,18 +238,18 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
             (None, 1),
         ] {
             let bytes = Counting::new(file.clone());
-            let ours = ParquetReader::open_metadata(&bytes, config(hint)).unwrap();
+            let ours = ParquetFile::open(&bytes, config(hint)).unwrap();
             assert_eq!(ours.arrow_schema(), &expected, "{writer} {hint:?}");
             assert_eq!(bytes.reads(), reads, "{writer}, Bytes, hint {hint:?}");
 
             let source = Counting::new(temp.open());
-            let ours = ParquetReader::open_metadata(&source, config(hint)).unwrap();
+            let ours = ParquetFile::open(&source, config(hint)).unwrap();
             assert_eq!(ours.arrow_schema(), &expected, "{writer} {hint:?}");
             assert_eq!(source.reads(), reads, "{writer}, File, hint {hint:?}");
             assert!(!source.past_end.load(Ordering::Relaxed));
         }
-        let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        assert_eq!(meta.parquet_metadata().num_rows(), 40);
+        let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+        assert_eq!(meta.num_rows(), 40);
         assert_eq!(meta.parquet_schema().num_columns(), 10);
         assert!(meta.page_index().is_none());
         assert!(
@@ -262,7 +262,7 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
         // metadata too, so only the fields compare.
         let no_hints = OpenOptions::new()
             .with_schema(SchemaOptions::new().with_use_embedded_arrow_schema(false));
-        let ours = ParquetReader::open_metadata(&file, no_hints).unwrap();
+        let ours = ParquetFile::open(&file, no_hints).unwrap();
         let expected = theirs(
             &file,
             ArrowReaderOptions::new().with_skip_arrow_metadata(true),
@@ -290,8 +290,8 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
         assert_eq!(ours.arrow_schema(), &expected, "{writer}");
         assert_eq!(ours.arrow_schema().as_ref(), requested.as_ref());
         assert!(Arc::ptr_eq(
-            ours.parquet_metadata(),
-            meta.parquet_metadata()
+            &ours.footer().materialize().unwrap(),
+            &meta.footer().materialize().unwrap()
         ));
     }
 }
@@ -300,7 +300,7 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
 fn a_requested_schema_reads_some_columns() {
     let batch = wide_batch(10);
     let file = arrow_rs_file(&batch, 100, None);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let requested = Schema::new(vec![
         Field::new("name", DataType::LargeUtf8, true),
         Field::new("id", DataType::Int64, true),
@@ -345,7 +345,7 @@ fn a_requested_schema_reads_some_columns() {
     // By position.
     let options = OpenOptions::new()
         .with_schema(SchemaOptions::new().with_field_matching(FieldMatching::Position));
-    let meta = ParquetReader::open_metadata(&file, options).unwrap();
+    let meta = ParquetFile::open(&file, options).unwrap();
     let renamed = Schema::new(vec![Field::new("first", DataType::Int64, false)]);
     let ours = meta
         .with_requested_schema(Arc::new(renamed.clone()))
@@ -380,7 +380,7 @@ fn a_requested_schema_reads_some_columns() {
 
 /// The leaf of `StatisticsConverter::for_name(meta, name)`, which is not
 /// built beyond its lookup.
-fn converter_leaf(meta: &PreparedMetadata, name: &str) -> Option<usize> {
+fn converter_leaf(meta: &ParquetFile, name: &str) -> Option<usize> {
     StatisticsConverter::for_name(meta, name)
         .ok()
         .map(|c| c.leaf_index())
@@ -412,7 +412,9 @@ fn schema_options_map_to_the_arrow_types() {
     ));
 
     let types = |options: SchemaOptions| {
-        let meta = PreparedMetadata::try_new(Arc::clone(&parquet), 1000, options).unwrap();
+        let meta =
+            ParquetFile::from_metadata(FileMetadata::from(Arc::clone(&parquet)), 1000, options)
+                .unwrap();
         let schema = meta.arrow_schema();
         (
             schema.field(0).data_type().clone(),
@@ -450,7 +452,7 @@ fn schema_options_map_to_the_arrow_types() {
 
 /// Drives `decoder` over `file` without a scheduler, checking each range
 /// against the file.
-fn drive(decoder: &mut MetadataDecoder, file: &[u8]) -> Result<PreparedMetadata> {
+fn drive(decoder: &mut MetadataLoader, file: &[u8]) -> Result<ParquetFile> {
     for _ in 0..100 {
         if let Some(meta) = decoder.poll_metadata()? {
             return Ok(meta);
@@ -476,7 +478,7 @@ fn the_decoder_reads_the_tail_then_the_footer() {
     let len = file.len() as u64;
     let footer = footer_len(&file);
 
-    let mut decoder = MetadataDecoder::new(len, config(Some(16)));
+    let mut decoder = MetadataLoader::new(len, config(Some(16)));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
     assert_eq!(requests.len(), 1);
@@ -496,15 +498,12 @@ fn the_decoder_reads_the_tail_then_the_footer() {
     let data = file.slice((len - footer) as usize..(len - 16) as usize);
     decoder.complete(second[0].id, data).unwrap();
     let meta = decoder.poll_metadata().unwrap().unwrap();
-    // Polling again gives the same metadata.
-    let again = decoder.poll_metadata().unwrap().unwrap();
-    assert!(Arc::ptr_eq(
-        meta.parquet_metadata(),
-        again.parquet_metadata()
-    ));
+    assert_eq!(meta.num_rows(), 5);
+    // Polling again after completion returns an error.
+    assert!(decoder.poll_metadata().is_err());
 
     // From a suffix that holds the footer: no request.
-    let mut decoder = MetadataDecoder::from_suffix(
+    let mut decoder = MetadataLoader::from_suffix(
         len,
         file.slice(file.len() - footer as usize..),
         config(None),
@@ -517,17 +516,17 @@ fn the_decoder_reads_the_tail_then_the_footer() {
 
     // From a suffix too short for the length: the tail is read again.
     let mut decoder =
-        MetadataDecoder::from_suffix(len, file.slice(file.len() - 3..), config(Some(4))).unwrap();
+        MetadataLoader::from_suffix(len, file.slice(file.len() - 3..), config(Some(4))).unwrap();
     assert!(drive(&mut decoder, &file).is_ok());
     // A suffix longer than the file, or a file too short.
-    assert!(MetadataDecoder::from_suffix(3, file.slice(..4), config(None)).is_err());
-    assert!(MetadataDecoder::from_suffix(11, file.slice(..4), config(None)).is_err());
+    assert!(MetadataLoader::from_suffix(3, file.slice(..4), config(None)).is_err());
+    assert!(MetadataLoader::from_suffix(11, file.slice(..4), config(None)).is_err());
 }
 
 #[test]
 fn a_failed_read_fails_the_open() {
     let file = arrow_rs_file(&wide_batch(5), 100, None);
-    let mut decoder = MetadataDecoder::new(file.len() as u64, config(None));
+    let mut decoder = MetadataLoader::new(file.len() as u64, config(None));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
     decoder.fail(RequestId::fresh(), std::io::Error::other("not mine"));
@@ -567,7 +566,7 @@ fn hostile_trailers_are_errors() {
     for (what, bytes) in cases {
         for hint in [Some(0), Some(16), None] {
             let source = Counting::new(bytes.clone());
-            let e = ParquetReader::open_metadata(&source, config(hint)).unwrap_err();
+            let e = ParquetFile::open(&source, config(hint)).unwrap_err();
             assert!(!source.past_end.load(Ordering::Relaxed), "{what}");
             // At most the tail and one footer read, never a huge one.
             assert!(source.reads() <= 2, "{what}: {} reads", source.reads());
@@ -580,7 +579,7 @@ fn hostile_trailers_are_errors() {
         }
         // A file shorter than a Parquet file is not even read.
         if bytes.len() < 12 {
-            let mut decoder = MetadataDecoder::new(bytes.len() as u64, config(None));
+            let mut decoder = MetadataLoader::new(bytes.len() as u64, config(None));
             let mut requests = Vec::new();
             decoder.drain_requests(&mut requests);
             assert!(requests.is_empty(), "{what}");
@@ -589,7 +588,7 @@ fn hostile_trailers_are_errors() {
     }
     // A file size larger than the source: the read fails, as I/O.
     let lying = OpenOptions::new().with_file_size(file.len() as u64 + 100);
-    let e = ParquetReader::open_metadata(&file, lying).unwrap_err();
+    let e = ParquetFile::open(&file, lying).unwrap_err();
     assert!(
         matches!(e.kind(), par1_arrow::reader::ParquetErrorKind::Io(_)),
         "{e}"
@@ -608,7 +607,7 @@ fn open_any_way(bytes: &Bytes) -> usize {
         for hint in [Some(16), None] {
             let options = config(hint).with_page_index(policy);
             let source = Counting::new(bytes.clone());
-            if let Ok(meta) = ParquetReader::open_metadata(&source, options) {
+            if let Ok(meta) = ParquetFile::open(&source, options) {
                 opened += 1;
                 let _ = meta.memory_size();
             }
@@ -672,9 +671,9 @@ fn the_page_index_matches_arrow_rs() {
         for (hint, reads) in [(None, 1), (Some(footer_len(&file)), 2)] {
             let options = config(hint).with_page_index(policy);
             let source = Counting::new(temp.open());
-            let meta = ParquetReader::open_metadata(&source, options.clone()).unwrap();
+            let meta = ParquetFile::open(&source, options.clone()).unwrap();
             assert_eq!(source.reads(), reads, "{policy:?} {hint:?}");
-            let bytes = ParquetReader::open_metadata(&file, options).unwrap();
+            let bytes = ParquetFile::open(&file, options).unwrap();
             assert_eq!(
                 bytes.page_index().unwrap().memory_size(),
                 meta.page_index().unwrap().memory_size()
@@ -737,10 +736,10 @@ fn a_file_without_a_page_index() {
         .build();
     let file = arrow_rs_file(&batch, 100, Some(props));
     let options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
-    let meta = ParquetReader::open_metadata(&file, options.clone()).unwrap();
+    let meta = ParquetFile::open(&file, options.clone()).unwrap();
     assert!(meta.page_index().is_none());
     let options = options.with_page_index(PageIndexPolicy::Required);
-    let e = ParquetReader::open_metadata(&file, options).unwrap_err();
+    let e = ParquetFile::open(&file, options).unwrap_err();
     assert!(e.to_string().contains("page index"), "{e}");
 }
 
@@ -753,7 +752,7 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
 
     let file = arrow_rs_file(&wide_batch(60), 25, None);
     let options = OpenOptions::new().with_page_index(PageIndexPolicy::Required);
-    let meta = ParquetReader::open_metadata(&file, options).unwrap();
+    let meta = ParquetFile::open(&file, options).unwrap();
     // `name`: optional, levels 0 and 1 of definition, 0 of repetition.
     let leaf = &meta.parquet_schema().columns()[1];
     assert_eq!((leaf.max_def_level(), leaf.max_rep_level()), (1, 0));
@@ -773,7 +772,7 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
     grown.extend_from_slice(&index);
     let grown = Bytes::from(grown);
 
-    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    let mut parquet = meta.footer().materialize().unwrap().as_ref().clone();
     let mut row_groups: Vec<RowGroupMetadata> = parquet.row_groups().to_vec();
     row_groups[0]
         .column_mut(1)
@@ -782,8 +781,8 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
         .column_mut(1)
         .set_column_index_length(Some(index.len() as i32));
     parquet.set_row_groups(row_groups.into());
-    let meta = PreparedMetadata::try_new(
-        Arc::new(parquet),
+    let meta = ParquetFile::from_metadata(
+        FileMetadata::from(Arc::new(parquet)),
         grown.len() as u64,
         SchemaOptions::default(),
     )
@@ -814,8 +813,8 @@ fn answer(loader: &mut PageIndexLoader, file: &[u8]) -> Vec<IoRequest> {
 #[test]
 fn the_loader_reads_only_its_targets() {
     let file = arrow_rs_file(&wide_batch(60), 25, None);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let parquet = meta.parquet_metadata();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let parquet = meta.footer().materialize().unwrap();
 
     let mut loader = PageIndexLoader::new(&meta, &[(1, 0), (2, 3), (1, 0)], false, true).unwrap();
     let requests = answer(&mut loader, &file);
@@ -838,7 +837,10 @@ fn the_loader_reads_only_its_targets() {
     assert!(index.offset_index(0, 0).is_none() && !index.has_column_indexes());
     let attached = meta.with_page_index(Arc::new(index));
     assert!(attached.page_index().unwrap().offset_index(1, 0).is_some());
-    assert!(Arc::ptr_eq(attached.parquet_metadata(), parquet));
+    assert!(Arc::ptr_eq(
+        &attached.footer().materialize().unwrap(),
+        &parquet
+    ));
 
     assert!(PageIndexLoader::new(&meta, &[(3, 0)], true, true).is_err());
     assert!(PageIndexLoader::new(&meta, &[(0, 10)], true, true).is_err());
@@ -880,8 +882,8 @@ fn the_loader_reads_only_its_targets() {
 #[test]
 fn hostile_index_locations_are_left_out() {
     let file = arrow_rs_file(&wide_batch(60), 25, None);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let mut parquet = meta.footer().materialize().unwrap().as_ref().clone();
     let mut row_groups: Vec<RowGroupMetadata> = parquet.row_groups().to_vec();
     // Column 1 claims the column index of column 0; column 2 a negative
     // offset; column 3 an empty range; column 4 a range past the end;
@@ -909,8 +911,8 @@ fn hostile_index_locations_are_left_out() {
         .set_column_index_length(Some(i32::MAX));
     // Column 6 is left alone.
     parquet.set_row_groups(row_groups.into());
-    let meta = PreparedMetadata::try_new(
-        Arc::new(parquet),
+    let meta = ParquetFile::from_metadata(
+        FileMetadata::from(Arc::new(parquet)),
         file.len() as u64,
         SchemaOptions::default(),
     )
@@ -996,14 +998,14 @@ fn nested_schema() -> SchemaRef {
     ]))
 }
 
-fn resolve(meta: &PreparedMetadata, projection: Projection) -> Result<Vec<usize>> {
+fn resolve(meta: &ParquetFile, projection: Projection) -> Result<Vec<usize>> {
     meta.leaf_mapping().resolve_projection(&projection)
 }
 
 #[test]
 fn projections_resolve_like_projection_masks() {
     let file = arrow_rs_file(&RecordBatch::new_empty(nested_schema()), 100, None);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let theirs = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()).unwrap();
     let descr = theirs.metadata().file_metadata().schema_descr();
     assert_eq!(descr.num_columns(), 9);
@@ -1115,7 +1117,8 @@ fn projections_resolve_like_projection_masks() {
         );
         assert!(e.to_string().contains(named), "{projection:?}: {e}");
         // The decoder checks the projection before anything else.
-        let e = ParquetScan::try_new(meta.clone(), ScanOptions::new().with_projection(projection))
+        let e = meta
+            .scan(ScanOptions::new().with_projection(projection))
             .unwrap_err();
         assert!(
             matches!(
@@ -1126,11 +1129,8 @@ fn projections_resolve_like_projection_masks() {
         );
     }
     // A nested projection builds.
-    ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new().with_projection(Projection::paths([["s", "x"]])),
-    )
-    .unwrap();
+    meta.scan(ScanOptions::new().with_projection(Projection::paths([["s", "x"]])))
+        .unwrap();
 }
 
 /// Writes a 2-row-group Parquet file with `par1-writer`:
@@ -1217,15 +1217,20 @@ fn drive_bloom_loader(
 
 /// Returns a copy of `meta` with `edit` applied to its cloned `DecodedFooter`.
 fn edit_metadata(
-    meta: &PreparedMetadata,
+    meta: &ParquetFile,
     file_size: u64,
     edit: impl FnOnce(&mut Vec<RowGroupMetadata>),
-) -> PreparedMetadata {
-    let mut parquet = meta.parquet_metadata().as_ref().clone();
+) -> ParquetFile {
+    let mut parquet = meta.footer().materialize().unwrap().as_ref().clone();
     let mut row_groups = parquet.row_groups().to_vec();
     edit(&mut row_groups);
     parquet.set_row_groups(row_groups.into());
-    PreparedMetadata::try_new(Arc::new(parquet), file_size, SchemaOptions::default()).unwrap()
+    ParquetFile::from_metadata(
+        FileMetadata::from(Arc::new(parquet)),
+        file_size,
+        SchemaOptions::default(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -1236,8 +1241,8 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
 
     for position in [BloomFilterPosition::AfterRowGroup, BloomFilterPosition::End] {
         let file = bloom_test_file(position);
-        let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        let parquet = meta.parquet_metadata();
+        let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+        let parquet = meta.footer().materialize().unwrap();
         assert_eq!(parquet.num_row_groups(), 2);
         // Sanity-check test setup: col 0 is > 256B, col 1 fits in <= 256B, col 2 has none.
         for rg in 0..2 {
@@ -1387,7 +1392,7 @@ fn bloom_loader_clamps_header_probe_near_eof() {
     use par1_kernel::bloom::hash_bytes;
 
     let base_file = bloom_test_file(par1_arrow::writer::BloomFilterPosition::End);
-    let base_meta = ParquetReader::open_metadata(&base_file, OpenOptions::default()).unwrap();
+    let base_meta = ParquetFile::open(&base_file, OpenOptions::default()).unwrap();
 
     // Place a 1-block filter (16B header + 32B bitset = 48B) 50 bytes before EOF.
     let mut sbbf = Sbbf::new_with_num_of_bytes(32);
@@ -1468,8 +1473,7 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
     writer.finish().unwrap();
 
     // Parse the real footer first, then append synthetic corrupt payloads.
-    let base_meta =
-        ParquetReader::open_metadata(&Bytes::from(out.clone()), OpenOptions::default()).unwrap();
+    let base_meta = ParquetFile::open(&Bytes::from(out.clone()), OpenOptions::default()).unwrap();
 
     let corrupt_header_offset = out.len() as i64;
     let corrupt_header_bytes = [0xffu8; 64];
@@ -1598,7 +1602,7 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
 #[test]
 fn bloom_loader_rejects_protocol_errors_and_handles_empty_targets() {
     let file = bloom_test_file(par1_arrow::writer::BloomFilterPosition::End);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
     // Out-of-bounds targets fail `new`.
     assert!(matches!(
@@ -1731,7 +1735,7 @@ fn check_bloom_filter_matches_par1_writer_across_types_and_signed_zero() {
     writer.finish().unwrap();
 
     let file = Bytes::from(out);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let targets: Vec<(usize, usize)> = (0..7).map(|c| (0, c)).collect();
     let mut loader = BloomFilterLoader::new(&meta, &targets).unwrap();
     let (_, loaded) = drive_bloom_loader(&mut loader, &file);
@@ -1798,4 +1802,549 @@ fn check_bloom_filter_matches_par1_writer_across_types_and_signed_zero() {
         )
         .unwrap()
     );
+}
+
+/// Writes a 2-row-group, multi-page Parquet file with page indexes using the
+/// native `par1_arrow::writer::ParquetWriter` and returns the encoded bytes
+/// together with the writer's `FileMetadata`.
+fn write_indexed_two_rg_file() -> (Bytes, FileMetadata) {
+    use par1_arrow::writer::{ParquetWriter as ArrowParquetWriter, StatisticsLevel, WriteOptions};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, false),
+    ]));
+    let opts = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_rows(32)
+        .with_max_row_group_rows(Some(128))
+        .with_statistics(StatisticsLevel::Page);
+
+    let mut buf = Vec::new();
+    let mut writer = ArrowParquetWriter::try_new_with(&mut buf, Arc::clone(&schema), opts).unwrap();
+    for rg in 0..2_i64 {
+        let base = rg * 1000;
+        let k: Int64Array = (0..128).map(|i| base + i).collect();
+        let v: StringArray = (0..128).map(|i| Some(format!("row-{rg}-{i}"))).collect();
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(v)]).unwrap();
+        writer.write(&batch).unwrap();
+    }
+    let meta = writer.finish().unwrap();
+    (Bytes::from(buf), meta)
+}
+
+#[derive(Clone)]
+struct ReadyAsync(Bytes);
+
+impl AsyncReadAt for ReadyAsync {
+    fn size(&self) -> IoFuture<u64> {
+        Box::pin(std::future::ready(ReadAt::size(&self.0)))
+    }
+    fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+        Box::pin(std::future::ready(ReadAt::read_at(&self.0, range)))
+    }
+    fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+        let size = self.0.len() as u64;
+        let start = size.saturating_sub(len);
+        Some(Box::pin(std::future::ready(
+            ReadAt::read_at(&self.0, start..size).map(|t| (size, t)),
+        )))
+    }
+}
+
+fn block_ready<F: std::future::Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(out) => out,
+        std::task::Poll::Pending => panic!("unexpected Pending"),
+    }
+}
+
+#[test]
+fn parquet_file_open_sync_async_and_pull_match() {
+    let (bytes, _) = write_indexed_two_rg_file();
+    for policy in [
+        PageIndexPolicy::Skip,
+        PageIndexPolicy::Optional,
+        PageIndexPolicy::Required,
+    ] {
+        let opts = OpenOptions::new().with_page_index(policy);
+        let sync_file = ParquetFile::open(&bytes, opts.clone()).unwrap();
+        let async_file = block_ready(ParquetFile::open_async(
+            &ReadyAsync(bytes.clone()),
+            opts.clone(),
+        ))
+        .unwrap();
+        let mut loader = MetadataLoader::new(bytes.len() as u64, opts);
+        let pull_file = drive(&mut loader, &bytes).unwrap();
+        // One-shot contract: polling again after Ok(Some(_)) returns Err.
+        assert!(loader.poll_metadata().is_err());
+
+        for other in [&async_file, &pull_file] {
+            assert_eq!(sync_file.arrow_schema(), other.arrow_schema());
+            assert_eq!(sync_file.num_rows(), other.num_rows());
+            assert_eq!(sync_file.num_row_groups(), other.num_row_groups());
+            assert_eq!(sync_file.file_size(), other.file_size());
+            assert_eq!(
+                sync_file.page_index().is_some(),
+                other.page_index().is_some()
+            );
+            if let (Some(a), Some(b)) = (sync_file.page_index(), other.page_index()) {
+                for rg in 0..sync_file.num_row_groups() {
+                    for leaf in 0..sync_file.parquet_schema().num_columns() {
+                        assert_eq!(a.column_index(rg, leaf), b.column_index(rg, leaf));
+                        assert_eq!(a.offset_index(rg, leaf), b.offset_index(rg, leaf));
+                    }
+                }
+            }
+        }
+    }
+
+    // Tail reuse in `MetadataLoader`: passing a suffix large enough to cover
+    // footer + all page indexes completes with 0 extra I/O requests.
+    let sync_required = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let materialized = sync_required.footer().materialize().unwrap();
+    let min_idx_start = materialized
+        .row_groups()
+        .iter()
+        .flat_map(|rg| rg.chunks())
+        .flat_map(|c| [c.column_index_offset(), c.offset_index_offset()])
+        .flatten()
+        .min()
+        .unwrap() as usize;
+    let mut meta_loader = MetadataLoader::from_suffix(
+        bytes.len() as u64,
+        bytes.slice(min_idx_start..),
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let mut tail_reqs = Vec::new();
+    meta_loader.drain_requests(&mut tail_reqs);
+    assert!(tail_reqs.is_empty());
+    let from_tail = meta_loader.poll_metadata().unwrap().unwrap();
+    meta_loader.drain_requests(&mut tail_reqs);
+    assert!(tail_reqs.is_empty());
+    let a = sync_required.page_index().unwrap();
+    let b = from_tail.page_index().unwrap();
+    for rg in 0..sync_required.num_row_groups() {
+        for leaf in 0..sync_required.num_columns() {
+            assert_eq!(a.column_index(rg, leaf), b.column_index(rg, leaf));
+            assert_eq!(a.offset_index(rg, leaf), b.offset_index(rg, leaf));
+        }
+    }
+}
+
+#[test]
+fn parquet_file_from_writer_metadata_avoids_footer_and_page_index_io() {
+    use std::sync::Mutex;
+
+    use par1_format::metadata::{PageIndexSet, PageIndexTable};
+
+    struct RecordingSource {
+        bytes: Bytes,
+        ranges: Arc<Mutex<Vec<Range<u64>>>>,
+    }
+    impl ReadAt for RecordingSource {
+        fn size(&self) -> std::io::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn read_at(&self, range: Range<u64>) -> std::io::Result<Bytes> {
+            self.ranges.lock().unwrap().push(range.clone());
+            self.bytes.read_at(range)
+        }
+    }
+
+    let (bytes, writer_meta) = write_indexed_two_rg_file();
+    assert!(!writer_meta.page_indexes().is_empty());
+
+    // Dimension mismatch validation on `from_metadata`.
+    let sample_ci = writer_meta
+        .page_indexes()
+        .column_indexes()
+        .unwrap()
+        .get(0, 0)
+        .unwrap()
+        .clone();
+    let sample_oi = writer_meta
+        .page_indexes()
+        .offset_indexes()
+        .unwrap()
+        .get(0, 0)
+        .unwrap()
+        .clone();
+    let bad_ci = PageIndexSet::new(
+        Some(Arc::new(
+            PageIndexTable::from_flat(2, vec![Some(sample_ci), None]).unwrap(),
+        )),
+        None,
+    );
+    let bad_meta = FileMetadata::new(Arc::clone(writer_meta.footer_ptr()), bad_ci);
+    let err = ParquetFile::from_metadata(bad_meta, bytes.len() as u64, SchemaOptions::default())
+        .unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        par1_arrow::reader::ParquetErrorKind::InvalidInput(_)
+    ));
+
+    let bad_oi = PageIndexSet::new(
+        None,
+        Some(Arc::new(
+            PageIndexTable::from_flat(1, vec![Some(sample_oi), None]).unwrap(),
+        )),
+    );
+    let bad_meta = FileMetadata::new(Arc::clone(writer_meta.footer_ptr()), bad_oi);
+    let err = ParquetFile::from_metadata(bad_meta, bytes.len() as u64, SchemaOptions::default())
+        .unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        par1_arrow::reader::ParquetErrorKind::InvalidInput(_)
+    ));
+
+    // Reuse writer `FileMetadata` directly without touching the file.
+    let reused = ParquetFile::from_metadata(
+        writer_meta.clone(),
+        bytes.len() as u64,
+        SchemaOptions::default(),
+    )
+    .unwrap();
+    assert!(reused.page_index().is_some());
+
+    // A `SharedPageIndex` handle remains valid after the `ParquetFile` and its
+    // provider are dropped.
+    let detached_ci = reused
+        .page_index()
+        .unwrap()
+        .column_index(0, 0)
+        .expect("writer wrote column index");
+    let detached_oi = reused
+        .page_index()
+        .unwrap()
+        .offset_index(1, 1)
+        .expect("writer wrote offset index");
+    let expected_pages = detached_ci.num_pages();
+    assert_eq!(expected_pages, 4);
+
+    // Compute exact forbidden footer and page-index byte ranges.
+    let footer_start = bytes.len() as u64 - footer_len(&bytes);
+    let mut index_ranges: Vec<Range<u64>> = Vec::new();
+    let materialized = reused.footer().materialize().unwrap();
+    for rg in materialized.row_groups() {
+        for col in rg.chunks() {
+            if let (Some(off), Some(len)) = (col.column_index_offset(), col.column_index_length()) {
+                index_ranges.push(off as u64..off as u64 + len as u64);
+            }
+            if let (Some(off), Some(len)) = (col.offset_index_offset(), col.offset_index_length()) {
+                index_ranges.push(off as u64..off as u64 + len as u64);
+            }
+        }
+    }
+    assert!(!index_ranges.is_empty());
+
+    let filter = Filter::Pred {
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Range {
+            lower: Some((ScalarValue::Int64(1040), true)),
+            upper: Some((ScalarValue::Int64(1070), true)),
+        },
+        null_allowed: false,
+    };
+    let scan_opts = ScanOptions::new()
+        .with_filter(filter)
+        .with_pruning(PruningOptions::ALL)
+        .with_fetch_policy(FetchPolicy::FilterFirst);
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let source = RecordingSource {
+        bytes: bytes.clone(),
+        ranges: Arc::clone(&recorded),
+    };
+    let reused_batches: Vec<RecordBatch> = reused
+        .scan(scan_opts.clone())
+        .unwrap()
+        .into_reader(source)
+        .collect::<Result<_>>()
+        .unwrap();
+
+    // Handles obtained earlier remain valid after `reused` was dropped.
+    assert_eq!(detached_ci.num_pages(), expected_pages);
+    assert_eq!(detached_oi.page_locations().len(), 4);
+
+    // No read may overlap the footer or any page-index byte range.
+    let seen = recorded.lock().unwrap();
+    assert!(!seen.is_empty());
+    for range in seen.iter() {
+        assert!(
+            range.end <= footer_start,
+            "unexpected footer read {range:?} (footer starts at {footer_start})"
+        );
+        for idx in &index_ranges {
+            let overlaps = range.start < idx.end && idx.start < range.end;
+            assert!(
+                !overlaps,
+                "unexpected page-index read {range:?} overlapping {idx:?}"
+            );
+        }
+    }
+
+    // Output matches a fresh open from disk bytes.
+    let fresh = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let fresh_batches: Vec<RecordBatch> = fresh
+        .scan(scan_opts)
+        .unwrap()
+        .into_reader(bytes)
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(reused_batches, fresh_batches);
+    let total_rows: usize = reused_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 31);
+}
+
+#[test]
+fn partial_page_index_provider_fetches_only_missing_kind_and_leaf_once() {
+    let (bytes, writer_meta) = write_indexed_two_rg_file();
+    let full =
+        ParquetFile::from_metadata(writer_meta, bytes.len() as u64, SchemaOptions::default())
+            .unwrap();
+    let full_idx = full.page_index().unwrap();
+
+    // Build a sparse external provider containing only (0, 0, ColumnIndex) and
+    // (0, 1, OffsetIndex), omitting (0, 0, OffsetIndex), (0, 1, ColumnIndex),
+    // and all of row group 1.
+    #[derive(Debug)]
+    struct SparseProvider {
+        ci: HashMap<(usize, usize), SharedPageIndex<par1_format::metadata::ColumnIndex>>,
+        oi: HashMap<(usize, usize), SharedPageIndex<par1_format::metadata::OffsetIndex>>,
+    }
+    impl PageIndexProvider for SparseProvider {
+        fn has_column_indexes(&self) -> bool {
+            !self.ci.is_empty()
+        }
+        fn has_offset_indexes(&self) -> bool {
+            !self.oi.is_empty()
+        }
+        fn column_index(
+            &self,
+            row_group: usize,
+            column: usize,
+        ) -> Option<SharedPageIndex<par1_format::metadata::ColumnIndex>> {
+            self.ci.get(&(row_group, column)).cloned()
+        }
+        fn offset_index(
+            &self,
+            row_group: usize,
+            column: usize,
+        ) -> Option<SharedPageIndex<par1_format::metadata::OffsetIndex>> {
+            self.oi.get(&(row_group, column)).cloned()
+        }
+        fn memory_size(&self) -> usize {
+            0
+        }
+    }
+    let partial = SparseProvider {
+        ci: HashMap::from([((0, 0), full_idx.column_index(0, 0).unwrap())]),
+        oi: HashMap::from([((0, 1), full_idx.offset_index(0, 1).unwrap())]),
+    };
+
+    let file = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Skip),
+    )
+    .unwrap()
+    .with_page_index(Arc::new(partial));
+
+    let opts = ScanOptions::new()
+        .with_row_groups([0, 0, 1])
+        .with_filter(Filter::Pred {
+            column: ColumnSelector::Name("k".into()),
+            pred: Predicate::Range {
+                lower: Some((ScalarValue::Int64(40), true)),
+                upper: Some((ScalarValue::Int64(1045), true)),
+            },
+            null_allowed: false,
+        })
+        .with_pruning(PruningOptions::ALL)
+        .with_fetch_policy(FetchPolicy::FilterFirst);
+
+    let mut scan = file.scan(opts.clone()).unwrap();
+    let mut idx_requests: Vec<(RangeKind, Option<u32>, Option<u32>)> = Vec::new();
+    let mut batches = Vec::new();
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(batch) => batches.push(batch),
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::NeedIo => {
+                let mut reqs = Vec::new();
+                scan.drain_requests(&mut reqs);
+                assert!(!reqs.is_empty());
+                for req in reqs {
+                    if matches!(req.kind, RangeKind::ColumnIndex | RangeKind::OffsetIndex) {
+                        idx_requests.push((req.kind, req.row_group, req.column));
+                    }
+                    let start = usize::try_from(req.range.start).unwrap();
+                    let end = usize::try_from(req.range.end).unwrap();
+                    scan.complete(req.id, bytes.slice(start..end)).unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+
+    // Already-cached keys must never be re-requested.
+    assert!(
+        !idx_requests.contains(&(RangeKind::ColumnIndex, Some(0), Some(0))),
+        "cached (0, 0, ColumnIndex) was re-requested: {idx_requests:?}"
+    );
+    assert!(
+        !idx_requests.contains(&(RangeKind::OffsetIndex, Some(0), Some(1))),
+        "cached (0, 1, OffsetIndex) was re-requested: {idx_requests:?}"
+    );
+    // Missing (0, 0, OffsetIndex) must be fetched once, not twice across the
+    // two visits to row group 0.
+    let rg0_c0_oi = idx_requests
+        .iter()
+        .filter(|&&k| k == (RangeKind::OffsetIndex, Some(0), Some(0)))
+        .count();
+    assert_eq!(
+        rg0_c0_oi, 1,
+        "expected 1 fetch of (0,0) OffsetIndex: {idx_requests:?}"
+    );
+    // Row group 1 had no cached entries, so both column and offset indexes for
+    // filter column 0 must be requested.
+    assert!(idx_requests.contains(&(RangeKind::ColumnIndex, Some(1), Some(0))));
+    assert!(idx_requests.contains(&(RangeKind::OffsetIndex, Some(1), Some(0))));
+
+    // Decoded rows match a full-index scan.
+    let expected: Vec<RecordBatch> = full
+        .scan(opts)
+        .unwrap()
+        .into_reader(bytes)
+        .collect::<Result<_>>()
+        .unwrap();
+    let got_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let exp_rows: usize = expected.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(got_rows, exp_rows);
+    assert_eq!(got_rows, (128 - 40) * 2 + 46);
+}
+
+#[test]
+fn reusing_parquet_file_on_replaced_or_truncated_source_fails() {
+    let (v1, _) = write_indexed_two_rg_file();
+    let file_v1 = ParquetFile::open(&v1, OpenOptions::default()).unwrap();
+
+    // Truncated source: reading chunk ranges fails cleanly with an I/O error.
+    let truncated = v1.slice(..v1.len() / 2);
+    let err = file_v1
+        .scan(ScanOptions::default())
+        .unwrap()
+        .into_reader(truncated)
+        .collect::<Result<Vec<_>>>()
+        .unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        par1_arrow::reader::ParquetErrorKind::Io(_)
+    ));
+
+    // Replaced same-length source with corrupted/different data bytes fails
+    // rather than silently returning garbage.
+    let mut replaced = vec![0xFFu8; v1.len()];
+    replaced[..4].copy_from_slice(b"PAR1");
+    let err = file_v1
+        .scan(ScanOptions::default())
+        .unwrap()
+        .into_reader(Bytes::from(replaced))
+        .collect::<Result<Vec<_>>>()
+        .unwrap_err();
+    assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn parquet_footer_open_and_from_footer_preserves_embedded_arrow_schema() {
+    let batch = wide_batch(40);
+    let bytes = arrow_rs_file(&batch, 20, None);
+
+    let footer = ParquetFooter::open(&bytes, FooterOptions::new()).unwrap();
+    let async_footer = block_ready(ParquetFooter::open_async(
+        &ReadyAsync(bytes.clone()),
+        FooterOptions::new(),
+    ))
+    .unwrap();
+    assert!(footer.as_decoded().is_some());
+    assert_eq!(footer.num_rows(), 40);
+    assert_eq!(footer.num_row_groups(), 2);
+    assert_eq!(footer.file_size(), bytes.len() as u64);
+    assert_eq!(async_footer.num_rows(), footer.num_rows());
+    assert_eq!(async_footer.num_row_groups(), footer.num_row_groups());
+    assert_eq!(async_footer.num_columns(), footer.num_columns());
+
+    let mut footer_loader = ParquetFooter::metadata_loader_from_suffix(
+        bytes.len() as u64,
+        bytes.clone(),
+        FooterOptions::new(),
+    )
+    .unwrap();
+    let loaded_footer = footer_loader.poll_metadata().unwrap().unwrap();
+    assert!(footer_loader.poll_metadata().is_err());
+    assert_eq!(loaded_footer.num_rows(), 40);
+
+    let via_open =
+        ParquetFile::open(&bytes, OpenOptions::new().with_footer(FooterOptions::new())).unwrap();
+    let via_footer = ParquetFile::from_footer(footer.clone(), SchemaOptions::default()).unwrap();
+
+    assert_eq!(via_footer.arrow_schema(), via_open.arrow_schema());
+    assert_eq!(via_footer.arrow_schema().fields(), batch.schema().fields());
+    assert_eq!(
+        via_footer.arrow_schema().field(2).data_type(),
+        &DataType::LargeUtf8
+    );
+    assert!(matches!(
+        via_footer.arrow_schema().field(4).data_type(),
+        DataType::Dictionary(_, _)
+    ));
+    assert_eq!(via_footer.num_rows(), 40);
+    assert_eq!(via_footer.num_row_groups(), 2);
+    assert_eq!(via_footer.num_columns(), footer.num_columns());
+    assert_eq!(via_footer.properties(), footer.properties());
+    assert!(Arc::ptr_eq(
+        &via_footer.footer().materialize().unwrap(),
+        &footer.materialize().unwrap()
+    ));
+
+    let no_hints = ParquetFile::from_footer(
+        footer,
+        SchemaOptions::new().with_use_embedded_arrow_schema(false),
+    )
+    .unwrap();
+    assert_eq!(
+        no_hints.arrow_schema().field(2).data_type(),
+        &DataType::Utf8
+    );
+
+    let read_batches: Vec<RecordBatch> = via_footer
+        .scan(ScanOptions::default())
+        .unwrap()
+        .into_reader(bytes.clone())
+        .collect::<Result<_>>()
+        .unwrap();
+    let total_rows: usize = read_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 40);
+    assert_eq!(read_batches[0].schema_ref(), via_footer.arrow_schema());
+
+    let mut file_loader = ParquetFile::metadata_loader_from_suffix(
+        bytes.len() as u64,
+        bytes,
+        OpenOptions::new().with_footer(FooterOptions::new()),
+    )
+    .unwrap();
+    let via_loader = file_loader.poll_metadata().unwrap().unwrap();
+    assert_eq!(via_loader.arrow_schema(), via_footer.arrow_schema());
 }

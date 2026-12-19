@@ -19,7 +19,7 @@
 //! use arrow_array::{Int64Array, RecordBatch};
 //! use arrow_schema::{DataType, Field, Schema};
 //! use bytes::Bytes;
-//! use par1_arrow::reader::{OpenOptions, ParquetReader, StatisticsConverter};
+//! use par1_arrow::reader::{OpenOptions, ParquetFile, StatisticsConverter};
 //! use par1_arrow::writer::{ParquetWriter, WriteOptions};
 //!
 //! let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
@@ -33,8 +33,8 @@
 //! writer.write(&batch)?;
 //! writer.finish()?;
 //!
-//! let metadata = ParquetReader::open_metadata(&Bytes::from(buf), OpenOptions::default())?;
-//! let conv = StatisticsConverter::for_name(&metadata, "id")?;
+//! let file = ParquetFile::open(&Bytes::from(buf), OpenOptions::default())?;
+//! let conv = StatisticsConverter::for_name(&file, "id")?;
 //! assert!(conv.min_max_trusted());
 //!
 //! let mins = conv.row_group_mins(&[0, 1])?;
@@ -54,7 +54,7 @@ use crate::convert::column_to_arrow;
 use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::{DataType, FieldRef};
 
-use super::{ParquetError, PreparedMetadata, Result};
+use super::{ParquetError, ParquetFile, Result};
 pub use par1_reader::pruning::{StatisticsTrustPolicy, check_bloom_filter};
 
 fn wrong_type() -> ParquetError {
@@ -76,10 +76,10 @@ pub struct StatisticsConverter<'a> {
 }
 
 impl<'a> StatisticsConverter<'a> {
-    /// A converter for leaf `leaf_index` of `metadata`. Fails if the leaf
-    /// does not exist.
-    pub fn try_new(metadata: &'a PreparedMetadata, leaf_index: usize) -> Result<Self> {
-        let field = metadata
+    /// A converter for leaf `leaf_index` of `file`. Fails if the leaf does not
+    /// exist.
+    pub fn try_new(file: &'a ParquetFile, leaf_index: usize) -> Result<Self> {
+        let field = file
             .leaf_mapping()
             .arrow_field_for_leaf(leaf_index)
             .ok_or_else(|| {
@@ -87,19 +87,19 @@ impl<'a> StatisticsConverter<'a> {
                     "The file has no leaf column {leaf_index}"
                 ))
             })?;
-        let inner = par1_reader::StatisticsConverter::try_new(&metadata.native, leaf_index)?;
+        let inner = par1_reader::StatisticsConverter::try_new(&file.native, leaf_index)?;
         Ok(Self { inner, field })
     }
 
     /// A converter for the flat top-level column `name` of the Arrow schema
     /// (see [`LeafMapping::leaf_for_name`](super::LeafMapping::leaf_for_name)). Fails if there is none.
-    pub fn for_name(metadata: &'a PreparedMetadata, name: &str) -> Result<Self> {
-        let leaf = metadata.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
+    pub fn for_name(file: &'a ParquetFile, name: &str) -> Result<Self> {
+        let leaf = file.leaf_mapping().leaf_for_name(name).ok_or_else(|| {
             ParquetError::invalid_input_fmt(format_args!(
                 "The file has no primitive column {name:?}"
             ))
         })?;
-        Self::try_new(metadata, leaf)
+        Self::try_new(file, leaf)
     }
 
     /// Which min/max statistics are trusted (default:

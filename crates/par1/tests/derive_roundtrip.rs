@@ -21,7 +21,7 @@ use par1::row::{
     open_batches, read_from_bytes, write_file, write_options, write_to_bytes, write_to_vec,
 };
 use par1::{
-    AsyncReadAt, IoFuture, OpenOptions, ParquetRead, ParquetReader, ParquetRow,
+    AsyncReadAt, IoFuture, OpenOptions, ParquetFile, ParquetRead, ParquetRow,
     ParquetWrite as DeriveParquetWrite, Result, ScanOptions, SchemaOptions, StatisticsLevel,
     read_file,
 };
@@ -202,7 +202,7 @@ fn full_types_and_nested_roundtrip() -> Result<()> {
     assert_eq!(digest_field.data_type(), &IrType::FixedSizeBinary(16));
 
     let bytes = write_to_bytes(&rows)?;
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default())?;
+    let meta = ParquetFile::open(&bytes, OpenOptions::default())?;
     let payload_leaf = meta.leaf_mapping().leaf_for_name("payload").unwrap();
     assert_eq!(
         meta.parquet_schema().column(payload_leaf).physical_type(),
@@ -318,7 +318,7 @@ fn logical_types_metadata_and_roundtrip() -> Result<()> {
     ];
 
     let bytes = write_to_bytes(&rows)?;
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default())?;
+    let meta = ParquetFile::open(&bytes, OpenOptions::default())?;
     let cols = meta.parquet_schema().columns();
     assert_eq!(cols[0].logical_type(), Some(&LogicalType::Date));
     assert_eq!(
@@ -418,8 +418,9 @@ fn storage_options_and_sort_by_are_applied() -> Result<()> {
     ];
 
     let bytes = write_to_bytes(&rows)?;
-    let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default())?;
-    let rg = &meta.parquet_metadata().row_groups()[0];
+    let meta = ParquetFile::open(&bytes, OpenOptions::default())?;
+    let footer = meta.footer().materialize()?;
+    let rg = &footer.row_groups()[0];
     assert_eq!(
         rg.sorting_columns(),
         Some(

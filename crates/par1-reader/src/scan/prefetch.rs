@@ -220,7 +220,7 @@ mod tests {
     use par1_format::types::CompressionCodec;
 
     use super::*;
-    use crate::metadata::validate::{ValidatedOffsetIndex, ValidatedPage};
+    use crate::file::validate::{ValidatedOffsetIndex, ValidatedPage};
     use crate::scan::plan::{FetchStrategy, LeafFetchPlan};
     use crate::selection::RowSelection;
     use crate::value::ChunkDecodeInfo;

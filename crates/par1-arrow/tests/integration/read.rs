@@ -14,6 +14,7 @@ use arrow_buffer::{Buffer, IntervalDayTime, NullBuffer, ScalarBuffer, i256};
 use arrow_schema::{DataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use par1_arrow::reader::*;
+use par1_format::metadata::FileMetadata;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
@@ -623,8 +624,8 @@ fn assert_batch_shapes(batches: &[RecordBatch], schema: &SchemaRef, read: &Read)
 
 /// Reads `file` as `read` with the par1 reader from `source`.
 fn ours<R: ReadAt>(source: R, read: &Read) -> (SchemaRef, Vec<RecordBatch>) {
-    let metadata = ParquetReader::open_metadata(&source, OpenOptions::default()).unwrap();
-    let reader = ParquetReader::from_metadata(source, metadata, read.options()).unwrap();
+    let metadata = ParquetFile::open(&source, OpenOptions::default()).unwrap();
+    let reader = metadata.scan(read.options()).unwrap().into_reader(source);
     let schema = Arc::clone(reader.schema());
     let batches = reader.map(Result::unwrap).collect();
     (schema, batches)
@@ -651,10 +652,10 @@ fn random_files_match_arrow_rs() {
     let mut rng = StdRng::seed_from_u64(0x5eed_0001);
     for case in 0..70 {
         let (file, settings) = random_file(&mut rng);
-        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+        let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let fields = metadata.arrow_schema().fields().len();
-        let row_groups = metadata.parquet_metadata().row_groups().len();
-        let rows = metadata.parquet_metadata().num_rows() as usize;
+        let row_groups = metadata.num_row_groups();
+        let rows = metadata.num_rows() as usize;
         compare(
             &file,
             &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
@@ -673,15 +674,15 @@ fn delta_and_split_files_match_arrow_rs() {
     let mut seen = std::collections::BTreeSet::new();
     for case in 0..50 {
         let (file, s) = random_file_in_other_encodings(&mut rng);
-        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        for rg in metadata.parquet_metadata().row_groups() {
+        let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+        for rg in metadata.footer().materialize().unwrap().row_groups() {
             for c in rg.chunks() {
                 seen.extend(c.encodings().map(|e| e.to_string()));
             }
         }
         let fields = metadata.arrow_schema().fields().len();
-        let row_groups = metadata.parquet_metadata().row_groups().len();
-        let rows = metadata.parquet_metadata().num_rows() as usize;
+        let row_groups = metadata.num_row_groups();
+        let rows = metadata.num_rows() as usize;
         compare(
             &file,
             &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
@@ -710,12 +711,12 @@ fn files_read_from_a_file_match_bytes() {
     for case in 0..8 {
         let (bytes, settings) = random_file(&mut rng);
         File::create(&path).unwrap().write_all(&bytes).unwrap();
-        let metadata = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
+        let metadata = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
         let read = Read::random(
             &mut rng,
             metadata.arrow_schema().fields().len(),
-            metadata.parquet_metadata().row_groups().len(),
-            metadata.parquet_metadata().num_rows() as usize,
+            metadata.num_row_groups(),
+            metadata.num_rows() as usize,
         );
         let (their_schema, theirs) = theirs(&bytes, &read);
         let (schema, batches) = ours(File::open(&path).unwrap(), &read);
@@ -724,7 +725,7 @@ fn files_read_from_a_file_match_bytes() {
 
         // `ParquetReader::open` reads everything.
         let reader = ParquetReader::open(File::open(&path).unwrap()).unwrap();
-        assert_eq!(reader.metadata().file_size(), bytes.len() as u64);
+        assert_eq!(reader.file().file_size(), bytes.len() as u64);
         let all: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
         let (_, expected) = theirs_all(&bytes);
         assert_same_rows(&all, &expected, &(case, &settings));
@@ -745,15 +746,13 @@ fn checksums_verify_on_good_files() {
         let s = Settings::random(&mut rng);
         let batch = random_batch(&mut rng, &par1_types());
         let file = write_par1(&batch, &s);
-        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
-            file.clone(),
-            metadata,
-            ScanOptions::new().with_verify_checksums(true),
-        )
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+        let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+        let batches: Vec<RecordBatch> = metadata
+            .scan(ScanOptions::new().with_verify_checksums(true))
+            .unwrap()
+            .into_reader(file.clone())
+            .map(Result::unwrap)
+            .collect();
         let (_, expected) = theirs_all(&file);
         assert_same_rows(&batches, &expected, &s);
     }
@@ -785,8 +784,8 @@ fn simple_file_with(rows: usize, row_group_rows: usize, dictionary: bool) -> Byt
     Bytes::from(out)
 }
 
-fn nyi_message(metadata: PreparedMetadata, options: ScanOptions) -> String {
-    match ParquetScan::try_new(metadata, options) {
+fn nyi_message(metadata: ParquetFile, options: ScanOptions) -> String {
+    match metadata.scan(options) {
         Err(e) => match e.into_kind() {
             par1_arrow::reader::ParquetErrorKind::NYI(m) => m.into_owned(),
             other => panic!("not NYI: {other:?}"),
@@ -797,7 +796,7 @@ fn nyi_message(metadata: PreparedMetadata, options: ScanOptions) -> String {
 
 #[test]
 fn settings_not_built_yet_are_nyi() {
-    let meta = ParquetReader::open_metadata(&simple_file(10, 4), OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&simple_file(10, 4), OpenOptions::default()).unwrap();
     let cases = [(
         ScanOptions::new().with_virtual_columns(vec![VirtualColumn::row_number("rn")]),
         "with_virtual_columns",
@@ -814,8 +813,7 @@ fn settings_not_built_yet_are_nyi() {
         pred: Predicate::IsNotNull,
         null_allowed: false,
     };
-    let decoder = ParquetScan::try_new(
-        meta.clone(),
+    let decoder = meta.scan(
         ScanOptions::new()
             .with_filter(filter.clone())
             .with_filters([filter])
@@ -843,7 +841,7 @@ fn settings_not_built_yet_are_nyi() {
             RowGroupSpec::all(0).with_selection(RowSelection::all(5)),
         ]),
     ] {
-        let e = ParquetScan::try_new(meta.clone(), options).unwrap_err();
+        let e = meta.scan(options).unwrap_err();
         assert!(
             matches!(
                 e.kind(),
@@ -896,7 +894,7 @@ fn dictionary_columns_match_arrow_rs() {
     for (name, values) in cases {
         for page_limit in [1 << 20, 2048] {
             let file = dictionary_file(30_000, Arc::clone(&values), 16, page_limit);
-            let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+            let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
             let field = metadata.arrow_schema().field(0).clone();
             assert!(
                 matches!(field.data_type(), DataType::Dictionary(_, _)),
@@ -1091,18 +1089,16 @@ fn corpus_files_with_invalid_utf8_are_replaced() {
         let file = Bytes::from(bytes);
         let config =
             OpenOptions::new().with_schema(SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace));
-        let metadata = ParquetReader::open_metadata(&file, config).unwrap();
-        let strict = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+        let metadata = ParquetFile::open(&file, config).unwrap();
+        let strict = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let schema = Arc::clone(metadata.arrow_schema());
         for batch_size in [1, 3, 8192] {
-            let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
-                file.clone(),
-                metadata.clone(),
-                ScanOptions::new().with_batch_size(batch_size),
-            )
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+            let batches: Vec<RecordBatch> = metadata
+                .scan(ScanOptions::new().with_batch_size(batch_size))
+                .unwrap()
+                .into_reader(file.clone())
+                .map(Result::unwrap)
+                .collect();
             let mut replaced = 0;
             for (c, field) in schema.fields().iter().enumerate() {
                 if !matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
@@ -1128,13 +1124,11 @@ fn corpus_files_with_invalid_utf8_are_replaced() {
             }
             assert!(replaced > 0, "{name}");
             // Strict: the invalid values are an error
-            let strict = ParquetReader::from_metadata(
-                file.clone(),
-                strict.clone(),
-                ScanOptions::new().with_batch_size(batch_size),
-            )
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>();
+            let strict = strict
+                .scan(ScanOptions::new().with_batch_size(batch_size))
+                .unwrap()
+                .into_reader(file.clone())
+                .collect::<Result<Vec<_>, _>>();
             assert!(strict.is_err(), "{name}");
         }
     }
@@ -1196,22 +1190,27 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
     let mut rng = StdRng::seed_from_u64(0x5eed_0004);
     for case in 0..25 {
         let (file, settings) = random_file(&mut rng);
-        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+        let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let read = Read::random(
             &mut rng,
             metadata.arrow_schema().fields().len(),
-            metadata.parquet_metadata().row_groups().len(),
-            metadata.parquet_metadata().num_rows() as usize,
+            metadata.num_row_groups(),
+            metadata.num_rows() as usize,
         );
         let plan_rgs: Vec<usize> = read
             .row_groups
             .clone()
-            .unwrap_or_else(|| (0..metadata.parquet_metadata().row_groups().len()).collect());
+            .unwrap_or_else(|| (0..metadata.num_row_groups()).collect());
         let mut rem_off = read.offset.unwrap_or(0);
         let mut rem_lim = read.limit;
         let mut worker_specs = Vec::new();
         for &rg in &plan_rgs {
-            let rg_rows = metadata.parquet_metadata().row_group(rg).num_rows() as usize;
+            let rg_rows = metadata
+                .footer()
+                .materialize()
+                .unwrap()
+                .row_group(rg)
+                .num_rows() as usize;
             if rem_off >= rg_rows {
                 rem_off -= rg_rows;
                 continue;
@@ -1230,11 +1229,7 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
             worker_specs.push((rg, local_off, take));
         }
 
-        let schema = Arc::clone(
-            ParquetScan::try_new(metadata.clone(), read.options())
-                .unwrap()
-                .schema(),
-        );
+        let schema = Arc::clone(metadata.scan(read.options()).unwrap().schema());
         let seeds: Vec<u64> = (0..worker_specs.len()).map(|_| rng.random()).collect();
 
         // Each row-group partition runs an independent ParquetScan on its own
@@ -1257,11 +1252,11 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
                     if let Some(roots) = roots {
                         opts = opts.with_projection(Projection::roots(roots));
                     }
-                    let mut decoder = ParquetScan::try_new(metadata, opts).unwrap();
+                    let mut decoder = metadata.scan(opts).unwrap();
                     let mut worker_rng = StdRng::seed_from_u64(seed);
                     let (batches, _, _) = all_batches(&mut decoder, &file, &mut worker_rng);
                     assert!(decoder.is_at_row_group_boundary());
-                    assert_eq!(decoder.next_row_group(), None);
+                    assert_eq!(decoder.peek_row_group_index(), None);
                     let emitted: usize = batches.iter().map(RecordBatch::num_rows).sum();
                     assert_eq!(decoder.metrics().rows_emitted, emitted as u64);
                     batches
@@ -1277,11 +1272,11 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
     }
 }
 
-/// Independent `ParquetScan`s and `ParquetReader`s sharing one `PreparedMetadata`
+/// Independent `ParquetScan`s and `ParquetReader`s sharing one `ParquetFile`
 /// across threads match single-reader results for unordered aggregation,
 /// ordered merge of repeated row groups (`[2, 0, 2]`), and filtered
 /// `OFFSET`/`LIMIT` merge, while early termination or I/O failure in one
-/// decoder never affects sibling decoders or shared `PreparedMetadata`.
+/// decoder never affects sibling decoders or shared `ParquetFile`.
 #[test]
 fn multi_reader_parallel_execution_and_fault_isolation() {
     use std::sync::Barrier;
@@ -1319,7 +1314,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     }
     writer.finish().unwrap();
     let bytes = Bytes::from(out);
-    let file = ParquetReader::open_metadata(
+    let file = ParquetFile::open(
         &bytes,
         OpenOptions::new().with_page_index(PageIndexPolicy::Optional),
     )
@@ -1337,28 +1332,24 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     };
 
     // (a)(i) Unordered aggregation across 4 threads sharing one ParquetFile.
-    let single_all: Vec<RecordBatch> = ParquetReader::from_metadata(
-        bytes.clone(),
-        file.clone(),
-        ScanOptions::new().with_batch_size(17),
-    )
-    .unwrap()
-    .map(Result::unwrap)
-    .collect();
+    let single_all: Vec<RecordBatch> = file
+        .scan(ScanOptions::new().with_batch_size(17))
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(Result::unwrap)
+        .collect();
     let expected_agg = sum_ids(&single_all);
     let agg_handles: Vec<_> = (0..4usize)
         .map(|rg| {
             let file = file.clone();
             let bytes = bytes.clone();
             std::thread::spawn(move || {
-                let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
-                    bytes,
-                    file,
-                    ScanOptions::new().with_row_groups([rg]).with_batch_size(17),
-                )
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
+                let batches: Vec<RecordBatch> = file
+                    .scan(ScanOptions::new().with_row_groups([rg]).with_batch_size(17))
+                    .unwrap()
+                    .into_reader(bytes)
+                    .map(Result::unwrap)
+                    .collect();
                 sum_ids(&batches)
             })
         })
@@ -1371,14 +1362,12 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
 
     // (a)(ii) Ordered merge across repeated plan `[2, 0, 2]`.
     let plan = [2usize, 0, 2];
-    let single_repeated: Vec<RecordBatch> = ParquetReader::from_metadata(
-        bytes.clone(),
-        file.clone(),
-        ScanOptions::new().with_row_groups(plan).with_batch_size(13),
-    )
-    .unwrap()
-    .map(Result::unwrap)
-    .collect();
+    let single_repeated: Vec<RecordBatch> = file
+        .scan(ScanOptions::new().with_row_groups(plan).with_batch_size(13))
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(Result::unwrap)
+        .collect();
     let rep_handles: Vec<_> = plan
         .iter()
         .copied()
@@ -1388,14 +1377,12 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
             let file = file.clone();
             let bytes = bytes.clone();
             std::thread::spawn(move || {
-                let batches: Vec<RecordBatch> = ParquetReader::from_metadata(
-                    bytes,
-                    file,
-                    ScanOptions::new().with_row_groups([rg]).with_batch_size(13),
-                )
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
+                let batches: Vec<RecordBatch> = file
+                    .scan(ScanOptions::new().with_row_groups([rg]).with_batch_size(13))
+                    .unwrap()
+                    .into_reader(bytes)
+                    .map(Result::unwrap)
+                    .collect();
                 (slot, batches)
             })
         })
@@ -1414,33 +1401,32 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     };
     let offset = 7usize;
     let limit = 19usize;
-    let single_filtered: Vec<RecordBatch> = ParquetReader::from_metadata(
-        bytes.clone(),
-        file.clone(),
-        ScanOptions::new()
-            .with_filter(filter.clone())
-            .with_offset(offset)
-            .with_limit(limit)
-            .with_batch_size(11),
-    )
-    .unwrap()
-    .map(Result::unwrap)
-    .collect();
+    let single_filtered: Vec<RecordBatch> = file
+        .scan(
+            ScanOptions::new()
+                .with_filter(filter.clone())
+                .with_offset(offset)
+                .with_limit(limit)
+                .with_batch_size(11),
+        )
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(Result::unwrap)
+        .collect();
     let filt_handles: Vec<_> = (0..4usize)
         .map(|rg| {
             let file = file.clone();
             let bytes = bytes.clone();
             let filter = filter.clone();
             std::thread::spawn(move || {
-                ParquetReader::from_metadata(
-                    bytes,
-                    file,
+                file.scan(
                     ScanOptions::new()
                         .with_row_groups([rg])
                         .with_filter(filter)
                         .with_batch_size(11),
                 )
                 .unwrap()
+                .into_reader(bytes)
                 .map(Result::unwrap)
                 .collect::<Vec<RecordBatch>>()
             })
@@ -1480,8 +1466,9 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         let file = file.clone();
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
-            let mut decoder =
-                ParquetScan::try_new(file, ScanOptions::new().with_row_groups([0, 1])).unwrap();
+            let mut decoder = file
+                .scan(ScanOptions::new().with_row_groups([0, 1]))
+                .unwrap();
             assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
             let mut reqs = Vec::new();
             decoder.drain_requests(&mut reqs);
@@ -1496,8 +1483,9 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         let file = file.clone();
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
-            let mut decoder =
-                ParquetScan::try_new(file, ScanOptions::new().with_row_groups([2, 3])).unwrap();
+            let mut decoder = file
+                .scan(ScanOptions::new().with_row_groups([2, 3]))
+                .unwrap();
             assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
             let mut reqs = Vec::new();
             decoder.drain_requests(&mut reqs);
@@ -1519,8 +1507,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         let bytes = bytes.clone();
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
-            let mut decoder =
-                ParquetScan::try_new(file, ScanOptions::new().with_batch_size(20)).unwrap();
+            let mut decoder = file.scan(ScanOptions::new().with_batch_size(20)).unwrap();
             let mut rng = StdRng::seed_from_u64(0x7777);
             let mut synced = false;
             let mut batches = Vec::new();
@@ -1548,11 +1535,12 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     assert_same_rows(&healthy_batches, &single_all, &"healthy sibling reader");
 
     // Subsequent reads from the shared ParquetFile stay completely unaffected.
-    let after_batches: Vec<RecordBatch> =
-        ParquetReader::from_metadata(bytes, file, ScanOptions::default())
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+    let after_batches: Vec<RecordBatch> = file
+        .scan(ScanOptions::default())
+        .unwrap()
+        .into_reader(bytes)
+        .map(Result::unwrap)
+        .collect();
     assert_same_rows(&after_batches, &single_all, &"post-fault ParquetFile read");
 }
 
@@ -1562,13 +1550,11 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
 fn offset_and_limit_skip_row_groups_without_io() {
     // Row groups of 10 rows: 0..10, 10..20, ..., 40..50.
     let file = simple_file(50, 10);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let mut rng = StdRng::seed_from_u64(6);
-    let mut decoder = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new().with_offset(15).with_limit(12),
-    )
-    .unwrap();
+    let mut decoder = meta
+        .scan(ScanOptions::new().with_offset(15).with_limit(12))
+        .unwrap();
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
     assert_eq!(fetched_rgs, [1, 2]);
     let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
@@ -1593,12 +1579,12 @@ fn offset_and_limit_skip_row_groups_without_io() {
     assert_eq!(decoder.metrics().row_groups_pruned, 3);
 
     // A limit of 0 reads nothing.
-    let mut decoder = ParquetScan::try_new(meta.clone(), ScanOptions::new().with_limit(0)).unwrap();
+    let mut decoder = meta.scan(ScanOptions::new().with_limit(0)).unwrap();
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
     assert!(batches.is_empty() && fetched_rgs.is_empty() && skips.len() == 5);
 
     // An offset past the end.
-    let mut decoder = ParquetScan::try_new(meta, ScanOptions::new().with_offset(500)).unwrap();
+    let mut decoder = meta.scan(ScanOptions::new().with_offset(500)).unwrap();
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
     assert!(batches.is_empty() && fetched_rgs.is_empty());
     assert!(skips.iter().all(|s| s.1 == SkipReason::OffsetSkipped));
@@ -1607,19 +1593,19 @@ fn offset_and_limit_skip_row_groups_without_io() {
 #[test]
 fn skip_row_group_and_tighten_limit() {
     let file = simple_file(50, 10);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let mut rng = StdRng::seed_from_u64(7);
 
     // Skipping the row group being fetched drops its requests; the limit
     // goes on to the next row groups.
-    let mut decoder = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_row_groups([3, 1, 4, 0])
-            .with_limit(15),
-    )
-    .unwrap();
-    assert_eq!(decoder.next_row_group(), Some(3));
+    let mut decoder = meta
+        .scan(
+            ScanOptions::new()
+                .with_row_groups([3, 1, 4, 0])
+                .with_limit(15),
+        )
+        .unwrap();
+    assert_eq!(decoder.peek_row_group_index(), Some(3));
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
@@ -1658,8 +1644,7 @@ fn skip_row_group_and_tighten_limit() {
     assert_eq!(skips, [(0, SkipReason::CallerSkipped)]);
 
     // Tightening the limit mid row group, in place.
-    let mut decoder =
-        ParquetScan::try_new(meta.clone(), ScanOptions::new().with_batch_size(4)).unwrap();
+    let mut decoder = meta.scan(ScanOptions::new().with_batch_size(4)).unwrap();
     let mut rows = 0;
     let mut skips = Vec::new();
     loop {
@@ -1694,7 +1679,7 @@ fn skip_row_group_and_tighten_limit() {
 
     // Tightening to 0 while a row group is fetched forgets its unanswered
     // requests once the read finishes, so late answers fail as unknown ids.
-    let mut decoder = ParquetScan::try_new(meta, ScanOptions::default()).unwrap();
+    let mut decoder = meta.scan(ScanOptions::default()).unwrap();
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut unanswered = Vec::new();
     decoder.drain_requests(&mut unanswered);
@@ -1716,11 +1701,10 @@ fn skip_row_group_and_tighten_limit() {
 #[test]
 fn duplicate_row_groups_in_a_plan() {
     let file = simple_file(30, 10);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let mut rng = StdRng::seed_from_u64(9);
     let plan = [1, 1, 2, 1, 0];
-    let mut decoder =
-        ParquetScan::try_new(meta.clone(), ScanOptions::new().with_row_groups(plan)).unwrap();
+    let mut decoder = meta.scan(ScanOptions::new().with_row_groups(plan)).unwrap();
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
     assert!(skips.is_empty());
     assert_eq!(fetched_rgs, [1, 2, 1, 0]);
@@ -1733,11 +1717,9 @@ fn duplicate_row_groups_in_a_plan() {
 
     // The first occurrence is fetched; skipping the row group skips it and
     // the later ones, once; the limit goes on to the others.
-    let mut decoder = ParquetScan::try_new(
-        meta,
-        ScanOptions::new().with_row_groups(plan).with_limit(15),
-    )
-    .unwrap();
+    let mut decoder = meta
+        .scan(ScanOptions::new().with_row_groups(plan).with_limit(15))
+        .unwrap();
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     assert!(decoder.skip_row_group(1));
     assert!(!decoder.skip_row_group(1));
@@ -1762,18 +1744,18 @@ fn duplicate_row_groups_in_a_plan() {
 #[test]
 fn skipping_every_row_group_of_a_long_plan() {
     let file = simple_file(10, 10);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let mut parquet = meta.footer().materialize().unwrap().as_ref().clone();
     let count = 50_000;
     let first = parquet.row_groups()[0].clone();
     parquet.set_row_groups(vec![first; count].into());
-    let meta = PreparedMetadata::try_new(
-        Arc::new(parquet),
+    let meta = ParquetFile::from_metadata(
+        FileMetadata::from(Arc::new(parquet)),
         file.len() as u64,
         SchemaOptions::default(),
     )
     .unwrap();
-    let mut decoder = ParquetScan::try_new(meta, ScanOptions::default()).unwrap();
+    let mut decoder = meta.scan(ScanOptions::default()).unwrap();
     for rg in 0..count {
         assert!(decoder.skip_row_group(rg));
     }
@@ -1794,9 +1776,9 @@ fn skipping_every_row_group_of_a_long_plan() {
 #[test]
 fn failed_and_declined_requests_end_the_read() {
     let file = simple_file(50, 10);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     for decline in [false, true] {
-        let mut decoder = ParquetScan::try_new(meta.clone(), ScanOptions::default()).unwrap();
+        let mut decoder = meta.scan(ScanOptions::default()).unwrap();
         assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
         let mut requests = Vec::new();
         decoder.drain_requests(&mut requests);
@@ -1821,7 +1803,7 @@ fn failed_and_declined_requests_end_the_read() {
     }
 
     // Answers that do not fit.
-    let mut decoder = ParquetScan::try_new(meta, ScanOptions::default()).unwrap();
+    let mut decoder = meta.scan(ScanOptions::default()).unwrap();
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     let mut requests = Vec::new();
     decoder.drain_requests(&mut requests);
@@ -1861,52 +1843,52 @@ fn batch_rows_without_io(decoder: &mut ParquetScan) -> Vec<usize> {
 #[test]
 fn no_columns_count_rows() {
     let file = simple_file(50, 10);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut decoder = ParquetScan::try_new(
-        meta.clone(),
-        ScanOptions::new()
-            .with_projection(Projection::none())
-            .with_batch_size(7)
-            .with_offset(3)
-            .with_limit(45),
-    )
-    .unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let mut decoder = meta
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::none())
+                .with_batch_size(7)
+                .with_offset(3)
+                .with_limit(45),
+        )
+        .unwrap();
     assert_eq!(batch_rows_without_io(&mut decoder), [7, 10, 10, 10, 8]);
     assert_eq!(decoder.metrics().rows_emitted, 45);
 
     // A footer that claims `i64::MAX` rows in each row group: one batch
     // each, at once.
-    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    let mut parquet = meta.footer().materialize().unwrap().as_ref().clone();
     let mut groups = parquet.row_groups().to_vec();
     for rg in &mut groups {
         rg.set_num_rows(i64::MAX);
     }
     parquet.set_row_groups(groups.into());
-    let huge = PreparedMetadata::try_new(
-        Arc::new(parquet),
+    let huge = ParquetFile::from_metadata(
+        FileMetadata::from(Arc::new(parquet)),
         file.len() as u64,
         SchemaOptions::default(),
     )
     .unwrap();
-    let mut decoder = ParquetScan::try_new(
-        huge.clone(),
-        ScanOptions::new()
-            .with_projection(Projection::none())
-            .with_batch_size(1),
-    )
-    .unwrap();
+    let mut decoder = huge
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::none())
+                .with_batch_size(1),
+        )
+        .unwrap();
     let max = i64::MAX as usize;
     assert_eq!(batch_rows_without_io(&mut decoder), [max; 5]);
     // The counters saturate.
     assert_eq!(decoder.metrics().rows_emitted, u64::MAX);
-    let mut decoder = ParquetScan::try_new(
-        huge,
-        ScanOptions::new()
-            .with_projection(Projection::none())
-            .with_offset(max - 5)
-            .with_limit(max),
-    )
-    .unwrap();
+    let mut decoder = huge
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::none())
+                .with_offset(max - 5)
+                .with_limit(max),
+        )
+        .unwrap();
     assert_eq!(batch_rows_without_io(&mut decoder), [5, max - 5]);
 }
 
@@ -1945,14 +1927,14 @@ fn the_reader_yields_an_error_once() {
 /// error. A panic fails the test, naming `context`.
 fn read_corrupt(file: Bytes, verify: bool, context: &dyn std::fmt::Debug) -> bool {
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        let metadata = ParquetReader::open_metadata(&file, OpenOptions::default())?;
-        let reader = ParquetReader::from_metadata(
-            file.clone(),
-            metadata,
-            ScanOptions::new()
-                .with_batch_size(100)
-                .with_verify_checksums(verify),
-        )?;
+        let metadata = ParquetFile::open(&file, OpenOptions::default())?;
+        let reader = metadata
+            .scan(
+                ScanOptions::new()
+                    .with_batch_size(100)
+                    .with_verify_checksums(verify),
+            )?
+            .into_reader(file.clone());
         for batch in reader {
             batch?;
         }
@@ -2013,18 +1995,18 @@ fn chunk_claims_are_checked() {
     use par1_format::metadata::{DecodedFooter, RowGroupMetadata};
 
     let file = simple_file(30, 10);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let patched = |patch: &dyn Fn(&mut DecodedFooter)| {
-        let mut parquet = meta.parquet_metadata().as_ref().clone();
+        let mut parquet = meta.footer().materialize().unwrap().as_ref().clone();
         patch(&mut parquet);
-        PreparedMetadata::try_new(
-            Arc::new(parquet),
+        ParquetFile::from_metadata(
+            FileMetadata::from(Arc::new(parquet)),
             file.len() as u64,
             SchemaOptions::default(),
         )
         .unwrap()
     };
-    let groups = meta.parquet_metadata().row_groups().to_vec();
+    let groups = meta.footer().materialize().unwrap().row_groups().to_vec();
     type Edit = fn(&mut RowGroupMetadata);
     let cases: [(&str, Edit); 6] = [
         ("past the end", |rg| {
@@ -2048,7 +2030,7 @@ fn chunk_claims_are_checked() {
         let mut edited = groups.clone();
         edit(&mut edited[1]);
         let metadata = patched(&|p| p.set_row_groups(edited.clone().into()));
-        let mut decoder = ParquetScan::try_new(metadata, ScanOptions::default()).unwrap();
+        let mut decoder = metadata.scan(ScanOptions::default()).unwrap();
         let mut rng = StdRng::seed_from_u64(8);
         let mut error = None;
         for _ in 0..20 {
@@ -2070,27 +2052,28 @@ fn chunk_claims_are_checked() {
 
     // A dictionary page offset of 0, or after the data, is not used.
     let file = simple_file_with(30, 10, false);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut groups = meta.parquet_metadata().row_groups().to_vec();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let mut groups = meta.footer().materialize().unwrap().row_groups().to_vec();
     groups[1].column_mut(0).set_dictionary_page_offset(Some(0));
     let off = groups[2].column(1).data_page_offset() + 3;
     groups[2]
         .column_mut(1)
         .set_dictionary_page_offset(Some(off));
-    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    let mut parquet = meta.footer().materialize().unwrap().as_ref().clone();
     parquet.set_row_groups(groups.into());
-    let metadata = PreparedMetadata::try_new(
-        Arc::new(parquet),
+    let metadata = ParquetFile::from_metadata(
+        FileMetadata::from(Arc::new(parquet)),
         file.len() as u64,
         SchemaOptions::default(),
     )
     .unwrap();
     assert_eq!(metadata.file_size(), file.len() as u64);
-    let batches: Vec<RecordBatch> =
-        ParquetReader::from_metadata(file.clone(), metadata, ScanOptions::default())
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+    let batches: Vec<RecordBatch> = metadata
+        .scan(ScanOptions::default())
+        .unwrap()
+        .into_reader(file.clone())
+        .map(Result::unwrap)
+        .collect();
     let (_, expected) = theirs(&file, &Read::all(8192));
     assert_same_rows(&batches, &expected, &"dictionary page offsets");
 }
@@ -2118,18 +2101,19 @@ fn overlapping_chunk_claims_are_rejected() {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let file = Bytes::from(out);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let rg = &meta.parquet_metadata().row_groups()[0];
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let footer = meta.footer().materialize().unwrap();
+    let rg = &footer.row_groups()[0];
     let data_end = rg
         .chunks()
         .map(|c| c.data_page_offset() + c.total_compressed_size())
         .max()
         .unwrap();
     let patched = |patch: &dyn Fn(&mut DecodedFooter)| {
-        let mut parquet = meta.parquet_metadata().as_ref().clone();
+        let mut parquet = meta.footer().materialize().unwrap().as_ref().clone();
         patch(&mut parquet);
-        PreparedMetadata::try_new(
-            Arc::new(parquet),
+        ParquetFile::from_metadata(
+            FileMetadata::from(Arc::new(parquet)),
             file.len() as u64,
             SchemaOptions::default(),
         )
@@ -2145,7 +2129,7 @@ fn overlapping_chunk_claims_are_rejected() {
         }
         p.set_row_groups(groups.into());
     });
-    let mut decoder = ParquetScan::try_new(overlapping.clone(), ScanOptions::default()).unwrap();
+    let mut decoder = overlapping.scan(ScanOptions::default()).unwrap();
     let e = decoder.poll_batch().unwrap_err();
     assert!(e.to_string().contains("claim more bytes"), "{e}");
     let mut requests = Vec::new();
@@ -2155,11 +2139,9 @@ fn overlapping_chunk_claims_are_rejected() {
 
     // Each chunk alone fits: a projection of one is requested (and fails
     // to decode, its claim being wrong).
-    let mut decoder = ParquetScan::try_new(
-        overlapping,
-        ScanOptions::new().with_projection(Projection::roots([3])),
-    )
-    .unwrap();
+    let mut decoder = overlapping
+        .scan(ScanOptions::new().with_projection(Projection::roots([3])))
+        .unwrap();
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     decoder.drain_requests(&mut requests);
     assert_eq!(requests.len(), 1);
@@ -2174,7 +2156,7 @@ fn overlapping_chunk_claims_are_rejected() {
         }
         p.set_row_groups(groups.into());
     });
-    let mut decoder = ParquetScan::try_new(huge, ScanOptions::default()).unwrap();
+    let mut decoder = huge.scan(ScanOptions::default()).unwrap();
     assert!(decoder.poll_batch().is_err());
 }
 
@@ -2182,19 +2164,19 @@ fn overlapping_chunk_claims_are_rejected() {
 #[test]
 fn old_parquet_mr_chunks_are_padded() {
     let file = simple_file(30, 10);
-    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let mut parquet = meta.parquet_metadata().as_ref().clone();
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let mut parquet = meta.footer().materialize().unwrap().as_ref().clone();
     parquet
         .properties_mut()
         .set_created_by(Some("parquet-mr version 1.2.8".into()));
-    let old = PreparedMetadata::try_new(
-        Arc::new(parquet),
+    let old = ParquetFile::from_metadata(
+        FileMetadata::from(Arc::new(parquet)),
         file.len() as u64,
         SchemaOptions::default(),
     )
     .unwrap();
-    let ranges = |metadata: PreparedMetadata| {
-        let mut decoder = ParquetScan::try_new(metadata, ScanOptions::default()).unwrap();
+    let ranges = |metadata: ParquetFile| {
+        let mut decoder = metadata.scan(ScanOptions::default()).unwrap();
         assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
         let mut requests = Vec::new();
         decoder.drain_requests(&mut requests);
@@ -2208,26 +2190,27 @@ fn old_parquet_mr_chunks_are_padded() {
             (e.start, (e.end + 100).min(file.len() as u64))
         );
     }
-    let batches: Vec<RecordBatch> =
-        ParquetReader::from_metadata(file.clone(), old.clone(), ScanOptions::default())
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+    let batches: Vec<RecordBatch> = old
+        .scan(ScanOptions::default())
+        .unwrap()
+        .into_reader(file.clone())
+        .map(Result::unwrap)
+        .collect();
     let (_, expected) = theirs(&file, &Read::all(8192));
     assert_same_rows(&batches, &expected, &"padded");
 
     // A chunk of no bytes is an error, not a 100-byte range of padding.
-    let mut parquet = old.parquet_metadata().as_ref().clone();
+    let mut parquet = old.footer().materialize().unwrap().as_ref().clone();
     let mut groups = parquet.row_groups().to_vec();
     groups[0].column_mut(1).set_total_compressed_size(0);
     parquet.set_row_groups(groups.into());
-    let empty = PreparedMetadata::try_new(
-        Arc::new(parquet),
+    let empty = ParquetFile::from_metadata(
+        FileMetadata::from(Arc::new(parquet)),
         file.len() as u64,
         SchemaOptions::default(),
     )
     .unwrap();
-    let mut decoder = ParquetScan::try_new(empty, ScanOptions::default()).unwrap();
+    let mut decoder = empty.scan(ScanOptions::default()).unwrap();
     let e = decoder.poll_batch().unwrap_err();
     assert!(e.to_string().contains("no bytes"), "{e}");
     let mut requests = Vec::new();
@@ -2291,13 +2274,11 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
     let m = reader.metrics();
     assert_eq!((m.pages_decompressed, m.pages_skipped), (0, 0));
 
-    let meta_uncomp = ParquetReader::open_metadata(&uncompressed, OpenOptions::default()).unwrap();
-    let mut skipped_reader = ParquetReader::from_metadata(
-        uncompressed,
-        meta_uncomp,
-        ScanOptions::new().with_offset(300),
-    )
-    .unwrap();
+    let meta_uncomp = ParquetFile::open(&uncompressed, OpenOptions::default()).unwrap();
+    let mut skipped_reader = meta_uncomp
+        .scan(ScanOptions::new().with_offset(300))
+        .unwrap()
+        .into_reader(uncompressed);
     let rows: usize = (&mut skipped_reader).map(|b| b.unwrap().num_rows()).sum();
     assert_eq!(rows, n - 300);
     let m_skip = skipped_reader.metrics();
@@ -2311,15 +2292,13 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
     //    (> 0, 0 skipped) and offset skip counts skipped pages and decompresses fewer.
     for version in [WVer::V1, WVer::V2] {
         let compressed = write_file(WCompression::SNAPPY, version);
-        let meta = ParquetReader::open_metadata(&compressed, OpenOptions::default()).unwrap();
+        let meta = ParquetFile::open(&compressed, OpenOptions::default()).unwrap();
 
         // Full read
-        let mut full_reader = ParquetReader::from_metadata(
-            compressed.clone(),
-            meta.clone(),
-            ScanOptions::new().with_batch_size(50),
-        )
-        .unwrap();
+        let mut full_reader = meta
+            .scan(ScanOptions::new().with_batch_size(50))
+            .unwrap()
+            .into_reader(compressed.clone());
         let full_rows: usize = (&mut full_reader).map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(full_rows, n);
         let full_m = full_reader.metrics();
@@ -2331,12 +2310,10 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
 
         // Offset skip over multiple whole pages (on flat column only for V1, and
         // both flat + nested V2 pages on V2)
-        let mut off_reader = ParquetReader::from_metadata(
-            compressed,
-            meta,
-            ScanOptions::new().with_offset(300).with_batch_size(50),
-        )
-        .unwrap();
+        let mut off_reader = meta
+            .scan(ScanOptions::new().with_offset(300).with_batch_size(50))
+            .unwrap()
+            .into_reader(compressed);
         let off_rows: usize = (&mut off_reader).map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(off_rows, n - 300);
         let off_m = off_reader.metrics();

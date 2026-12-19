@@ -1,16 +1,141 @@
-//! Asynchronous driver ([`AsyncParquetReader`]) over an [`AsyncReadAt`] source.
+//! Asynchronous [`AsyncReadAt`] driver: [`AsyncParquetReader`],
+//! [`ParquetFile::open_async`], [`ParquetFooter::open_async`], and
+//! [`ParquetScan::into_async_reader`].
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::FOOTER_TAIL_LEN;
 use par1_ir::IrBatch;
 use par1_ir::schema::IrSchema;
 
 use super::dispatch::AsyncDispatcher;
+use crate::file::{ParquetFile, ParquetFooter};
 use crate::io::{AsyncReadAt, IoBudget, IoHints};
-use crate::metadata::{MetadataDecoder, OpenOptions, PreparedMetadata};
+use crate::metadata::MetadataLoader;
 use crate::scan::{ParquetScan, ScanMetrics, ScanOptions, ScanPoll};
+use crate::settings::{FooterOptions, OpenOptions};
+
+async fn open_metadata_async<R: AsyncReadAt + ?Sized, O, T>(
+    source: &R,
+    file_size: Option<u64>,
+    footer_size_hint: Option<u64>,
+    hints: IoHints,
+    options: O,
+    build_new: fn(u64, O, u64) -> MetadataLoader<T>,
+    build_from_suffix: fn(u64, Bytes, O, u64) -> Result<MetadataLoader<T>>,
+) -> Result<T> {
+    let footer_size_hint = footer_size_hint.unwrap_or_else(|| hints.footer_prefetch());
+    let suffix_len = footer_size_hint.max(FOOTER_TAIL_LEN as u64);
+    let mut loader = if let Some(file_size) = file_size {
+        build_new(file_size, options, footer_size_hint)
+    } else if let Some(suffix) = source.read_suffix(suffix_len) {
+        let (file_size, tail) = suffix.await?;
+        build_from_suffix(file_size, tail, options, footer_size_hint)?
+    } else {
+        let file_size = source.size().await?;
+        build_new(file_size, options, footer_size_hint)
+    };
+    let mut dispatcher = AsyncDispatcher::new(hints, IoBudget::default());
+    loop {
+        if let Some(meta) = loader.poll_metadata()? {
+            return Ok(meta);
+        }
+        dispatcher.round(source, &mut loader).await?;
+    }
+}
+
+impl ParquetFooter {
+    /// Opens `source` asynchronously and parses only its Parquet footer without
+    /// mapping a native [`IrSchema`] or loading page indexes. Fails on an I/O
+    /// error or an invalid footer.
+    ///
+    /// When [`FooterOptions::file_size`] is unset and
+    /// [`AsyncReadAt::read_suffix`] is supported, the file length and initial
+    /// tail are fetched in a single suffix request; otherwise
+    /// [`AsyncReadAt::size`] is awaited first. Any follow-up read for the
+    /// remainder of a large footer runs through an
+    /// [`IoScheduler`](crate::IoScheduler) with [`FooterOptions::io_hints`]
+    /// (falling back to the source's [`AsyncReadAt::hints`]).
+    ///
+    /// Promote the returned footer into a [`ParquetFile`] with zero extra I/O
+    /// via [`ParquetFile::from_footer`].
+    pub async fn open_async<R: AsyncReadAt + ?Sized>(
+        source: &R,
+        options: FooterOptions,
+    ) -> Result<Self> {
+        let hints = options.io_hints().unwrap_or_else(|| source.hints());
+        let file_size = options.file_size();
+        let footer_size_hint = options.footer_size_hint();
+        open_metadata_async(
+            source,
+            file_size,
+            footer_size_hint,
+            hints,
+            options,
+            |size, opts, hint| MetadataLoader::for_footer(size, opts.with_footer_size_hint(hint)),
+            |size, tail, opts, hint| {
+                MetadataLoader::for_footer_from_suffix(size, tail, opts.with_footer_size_hint(hint))
+            },
+        )
+        .await
+    }
+}
+
+impl ParquetFile {
+    /// Opens `source` asynchronously: reads and parses its footer, and its
+    /// page index if `options` ask for it. Fails on an I/O error or an invalid
+    /// footer.
+    ///
+    /// When [`OpenOptions::file_size`] is unset and
+    /// [`AsyncReadAt::read_suffix`] is supported, the file length and initial
+    /// tail are fetched in a single suffix request; otherwise
+    /// [`AsyncReadAt::size`] is awaited first. Follow-up reads (remainder of a
+    /// large footer or out-of-tail page indexes) run through an
+    /// [`IoScheduler`](crate::IoScheduler) with [`OpenOptions::io_hints`]
+    /// (falling back to the source's [`AsyncReadAt::hints`]).
+    ///
+    /// Embedded `ARROW:schema` metadata is ignored. To apply a schema hint or
+    /// requested output schema, call [`Self::with_schema_hint`],
+    /// [`Self::with_hint_schema`], or [`Self::with_requested_schema`] on the
+    /// result.
+    pub async fn open_async<R: AsyncReadAt + ?Sized>(
+        source: &R,
+        options: OpenOptions,
+    ) -> Result<Self> {
+        let hints = options.io_hints().unwrap_or_else(|| source.hints());
+        let file_size = options.file_size();
+        let footer_size_hint = options.footer_size_hint();
+        open_metadata_async(
+            source,
+            file_size,
+            footer_size_hint,
+            hints,
+            options,
+            |size, opts, hint| MetadataLoader::new(size, opts.with_footer_size_hint(hint)),
+            |size, tail, opts, hint| {
+                MetadataLoader::from_suffix(size, tail, opts.with_footer_size_hint(hint))
+            },
+        )
+        .await
+    }
+}
+
+impl ParquetScan {
+    /// Attaches an asynchronous [`AsyncReadAt`] storage source to this scan,
+    /// returning an [`AsyncParquetReader`] that drives its I/O through
+    /// [`IoScheduler`](crate::IoScheduler).
+    ///
+    /// Synchronous and zero-I/O: does not re-read the footer or rebuild the
+    /// scan plan. If requests were already drained externally from this scan
+    /// via [`Self::drain_requests`] and remain unanswered, the returned reader
+    /// fails on its first read step rather than waiting indefinitely for
+    /// responses it does not own.
+    pub fn into_async_reader<R: AsyncReadAt>(self, source: R) -> AsyncParquetReader<R> {
+        AsyncParquetReader::from_scan(source, self)
+    }
+}
 
 /// Reads native [`IrBatch`]es asynchronously from any [`AsyncReadAt`] source
 /// (such as an object-store adapter, [`Arc<R>`], or [`Box<R>`]).
@@ -18,7 +143,7 @@ use crate::scan::{ParquetScan, ScanMetrics, ScanOptions, ScanPoll};
 /// Pull batches with `async fn` [`Self::next_batch`], or reuse uniquely owned
 /// column buffers across batches with [`Self::next_batch_into`] and
 /// [`Self::recycle_batch`]. Inspect the projected output schema via
-/// [`Self::schema`], or wrap a pre-built [`ParquetScan`] with
+/// [`Self::schema`], or attach an existing [`ParquetScan`] via
 /// [`ParquetScan::into_async_reader`].
 ///
 /// Requests are coalesced, split, budgeted, and pipelined across concurrent
@@ -59,61 +184,14 @@ pub struct AsyncParquetReader<R: ?Sized> {
 }
 
 impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
-    /// Opens `source` asynchronously: reads and parses its footer, and its
-    /// page index if `options` ask for it. Fails on an I/O error or an invalid
-    /// footer.
-    ///
-    /// When [`OpenOptions::file_size`] is unset and
-    /// [`AsyncReadAt::read_suffix`] is supported, the file length and initial
-    /// tail are fetched in a single suffix request; otherwise
-    /// [`AsyncReadAt::size`] is awaited first. Follow-up reads (remainder of a
-    /// large footer or out-of-tail page indexes) run through an
-    /// [`IoScheduler`](crate::IoScheduler) with the source's hints.
-    ///
-    /// Embedded `ARROW:schema` metadata is ignored. To apply a schema hint or
-    /// requested output schema, call [`PreparedMetadata::with_schema_hint`],
-    /// [`PreparedMetadata::with_hint_schema`], or
-    /// [`PreparedMetadata::with_requested_schema`] on the result.
-    pub async fn open_metadata(source: &R, options: OpenOptions) -> Result<PreparedMetadata> {
-        Self::open_metadata_with_hints(source, options, source.hints()).await
-    }
-
-    async fn open_metadata_with_hints(
-        source: &R,
-        options: OpenOptions,
-        hints: IoHints,
-    ) -> Result<PreparedMetadata> {
-        let footer_size_hint = options
-            .footer_size_hint()
-            .unwrap_or_else(|| hints.footer_prefetch());
-        let suffix_len = footer_size_hint.max(FOOTER_TAIL_LEN as u64);
-        let options = options.with_footer_size_hint(footer_size_hint);
-        let mut decoder = if let Some(file_size) = options.file_size() {
-            MetadataDecoder::new(file_size, options)
-        } else if let Some(suffix) = source.read_suffix(suffix_len) {
-            let (file_size, tail) = suffix.await?;
-            MetadataDecoder::from_suffix(file_size, tail, options)?
-        } else {
-            let file_size = source.size().await?;
-            MetadataDecoder::new(file_size, options)
-        };
-        let mut dispatcher = AsyncDispatcher::new(hints, IoBudget::default());
-        loop {
-            if let Some(metadata) = decoder.poll_metadata()? {
-                return Ok(metadata);
-            }
-            dispatcher.round(source, &mut decoder).await?;
-        }
-    }
-
     /// The projected output schema of the batches yielded by this reader.
     pub fn schema(&self) -> &Arc<IrSchema> {
         self.scan.schema()
     }
 
-    /// The metadata of the file.
-    pub fn metadata(&self) -> &PreparedMetadata {
-        self.scan.metadata()
+    /// The opened Parquet file being read.
+    pub fn file(&self) -> &ParquetFile {
+        self.scan.file()
     }
 
     /// The counters of the scan so far.
@@ -134,34 +212,23 @@ impl<R: AsyncReadAt> AsyncParquetReader<R> {
     ///
     /// If `options` sets [`ScanOptions::with_io_hints`], those hints also
     /// govern opening the footer. For custom [`OpenOptions`] (or to reuse
-    /// metadata across scans), call [`Self::open_metadata`] followed by
-    /// [`Self::from_metadata`].
+    /// opened metadata across scans), call [`ParquetFile::open_async`]
+    /// followed by [`ParquetFile::scan`] and [`ParquetScan::into_async_reader`].
     pub async fn open_with(source: R, options: ScanOptions) -> Result<Self> {
-        let hints = options.io_hints().unwrap_or_else(|| source.hints());
-        let metadata =
-            Self::open_metadata_with_hints(&source, OpenOptions::default(), hints).await?;
-        Self::from_metadata(source, metadata, options)
-    }
-
-    /// Configures an async reader over `source` using already opened
-    /// `metadata` and `options`, without performing metadata I/O.
-    pub fn from_metadata(
-        source: R,
-        metadata: PreparedMetadata,
-        options: ScanOptions,
-    ) -> Result<Self> {
-        Ok(Self::from_scan(
-            source,
-            ParquetScan::try_new(metadata, options)?,
-        ))
+        let mut open_options = OpenOptions::default();
+        if let Some(hints) = options.io_hints() {
+            open_options = open_options.with_io_hints(hints);
+        }
+        let file = ParquetFile::open_async(&source, open_options).await?;
+        Ok(ParquetScan::try_new(file, options)?.into_async_reader(source))
     }
 
     fn from_scan(source: R, mut scan: ParquetScan) -> Self {
         let source_hints = source.hints();
         scan.set_default_io_hints(source_hints);
-        let settings = scan.settings();
-        let hints = settings.io_hints.unwrap_or(source_hints);
-        let budget = IoBudget::new().with_max_buffered_bytes(settings.prefetch_bytes);
+        let exec = scan.exec_settings();
+        let hints = exec.io_hints.unwrap_or(source_hints);
+        let budget = IoBudget::new().with_max_buffered_bytes(exec.prefetch_bytes);
         let attach_error = scan.has_external_in_flight_requests().then(|| {
             ParquetError::invalid_input(
                 "Cannot attach an AsyncParquetReader to a ParquetScan with unanswered drained \
@@ -268,12 +335,5 @@ impl<R: AsyncReadAt> AsyncParquetReader<R> {
                 ScanPoll::Finished => return Ok(None),
             }
         }
-    }
-}
-
-impl ParquetScan {
-    /// Wraps this scan in an asynchronous [`AsyncParquetReader`] over `source`.
-    pub fn into_async_reader<R: AsyncReadAt>(self, source: R) -> AsyncParquetReader<R> {
-        AsyncParquetReader::from_scan(source, self)
     }
 }

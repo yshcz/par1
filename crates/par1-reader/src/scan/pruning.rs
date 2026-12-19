@@ -13,9 +13,12 @@ use super::requests::ReqKey;
 use super::row_group::{BloomStage, PageIndexStage, ScanPhase};
 use super::{ParquetScan, bloom_request_intent};
 use crate::decode::FilterRuntime;
+use crate::file::footer::RowGroupChunkCache;
+use crate::file::page_index::MergedPageIndex;
+use crate::file::validate::ValidatedOffsetIndex;
+use crate::file::{PageIndexKind, PageIndexProvider};
 use crate::filter::compile::FilterPlan;
-use crate::metadata::validate::ValidatedOffsetIndex;
-use crate::metadata::{BloomFilterLoader, PageIndexLoader, PageIndexProvider};
+use crate::metadata::{BloomFilterLoader, PageIndexLoader};
 use crate::pruning::StatisticsTrustPolicy;
 use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, probe_bloom};
 use crate::pruning::page_index::{PageIndexPruning, prune_pages};
@@ -30,6 +33,11 @@ const MAX_BATCHED_BLOOM_TARGETS: usize = 64;
 /// Maximum aggregate compressed bloom-filter bytes batched across upcoming row
 /// groups in one remote round (further capped by `ExecSettings::prefetch_bytes`).
 const MAX_BATCHED_BLOOM_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum upcoming plan entries inspected per bloom lookahead pass (including
+/// skipped, duplicate, unfiltered, stats-pruned, or length-less entries) so
+/// scanning stays O(N * K) in the worst case.
+pub(super) const MAX_BLOOM_LOOKAHEAD_ROW_GROUPS: usize = MAX_BATCHED_BLOOM_TARGETS;
 
 /// Outcome of row-group statistics pruning before entering bloom / page-index
 /// stages.
@@ -70,10 +78,12 @@ pub(super) enum PageIndexLoadOutcome {
     /// Lazy page-index requests were queued and `self.active` entered
     /// [`ScanPhase::PageIndex`].
     NeedIo,
-    /// No lazy page-index I/O was queued; proceed directly to data fetch.
+    /// All eligible page indexes are already available or settled; proceed to
+    /// page-index pruning and data fetch.
     Ready {
         base_selection: RowSelection,
         filters: Option<FilterRuntime>,
+        run_ci_pruning: bool,
     },
 }
 
@@ -99,53 +109,54 @@ impl ParquetScan {
     /// Runs row-group statistics pruning for `planned`: returns
     /// [`RgFilterPrune::Keep`] when the row group survives or
     /// [`RgFilterPrune::Skip`] when pruned.
-    pub(super) fn prune_rg_filters(&self, planned: &PlannedRowGroup) -> RgFilterPrune {
+    pub(super) fn prune_rg_filters(&mut self, planned: &PlannedRowGroup) -> Result<RgFilterPrune> {
         if !planned.apply_filters {
-            return RgFilterPrune::Keep(None);
+            return Ok(RgFilterPrune::Keep(None));
         }
         let Some(plan) = &self.filter_plan else {
-            return RgFilterPrune::Keep(None);
+            return Ok(RgFilterPrune::Keep(None));
         };
         if plan.is_statically_false() {
-            return RgFilterPrune::Skip(SkipReason::StatsPruned);
+            return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
         }
-        let parquet = self.metadata.parquet_metadata();
-        let rg_meta = parquet.row_group(planned.row_group);
-        let schema_descr = parquet.schema();
+        let parquet = self.file.footer_view();
+        let rg = planned.row_group;
         if !self.exec.pruning.row_group_stats {
             let rt = FilterRuntime::new(
                 Arc::clone(plan),
                 vec![false; plan.filters().len()],
                 Arc::clone(&self.filter_bindings),
-                rg_meta,
-                schema_descr,
+                parquet,
+                rg,
+                &mut self.rg_chunks,
                 &self.adaptive,
-            );
-            return RgFilterPrune::Keep(Some(rt));
+            )?;
+            return Ok(RgFilterPrune::Keep(Some(rt)));
         }
         let pruned = prune_row_group(
-            parquet.properties(),
-            schema_descr,
-            rg_meta,
+            parquet,
+            rg,
+            &mut self.rg_chunks,
             plan,
             StatisticsTrustPolicy::SpecCompliant,
-        );
+        )?;
         match pruned.outcome {
-            RowGroupStatsOutcome::Excluded => RgFilterPrune::Skip(SkipReason::StatsPruned),
+            RowGroupStatsOutcome::Excluded => Ok(RgFilterPrune::Skip(SkipReason::StatsPruned)),
             RowGroupStatsOutcome::DynamicExcluded => {
-                RgFilterPrune::Skip(SkipReason::DynamicFilterPruned)
+                Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned))
             }
-            RowGroupStatsOutcome::AllMatched => RgFilterPrune::Keep(None),
+            RowGroupStatsOutcome::AllMatched => Ok(RgFilterPrune::Keep(None)),
             RowGroupStatsOutcome::Partial => {
                 let rt = FilterRuntime::new(
                     Arc::clone(plan),
                     pruned.matched_filters,
                     Arc::clone(&self.filter_bindings),
-                    rg_meta,
-                    schema_descr,
+                    parquet,
+                    rg,
+                    &mut self.rg_chunks,
                     &self.adaptive,
-                );
-                RgFilterPrune::Keep(Some(rt))
+                )?;
+                Ok(RgFilterPrune::Keep(Some(rt)))
             }
         }
     }
@@ -157,59 +168,64 @@ impl ParquetScan {
         row_group: usize,
         by_leaf: &mut HashMap<usize, par1_format::bloom_filter::Sbbf>,
     ) {
-        if self.bloom_cache.is_empty() {
+        let Some(cached) = self.bloom_cache.remove(&row_group) else {
             return;
+        };
+        for (leaf, sbbf) in cached {
+            by_leaf.entry(leaf).or_insert(sbbf);
         }
-        let cached_leaves: Vec<usize> = self
-            .bloom_cache
-            .keys()
-            .filter_map(|&(rg, leaf)| (rg == row_group).then_some(leaf))
-            .collect();
-        for leaf in cached_leaves {
-            if let Some(sbbf) = self.bloom_cache.remove(&(row_group, leaf)) {
-                by_leaf.entry(leaf).or_insert(sbbf);
-            }
+        if self.bloom_cache.is_empty() && self.bloom_cache.capacity() > 0 {
+            self.bloom_cache = HashMap::new();
         }
     }
 
     /// Appends single-round (`bloom_filter_length > 0`) bloom targets from
     /// upcoming stats-surviving row groups when reading remotely without an
-    /// active row limit, bounded by target count and prefetch memory budget.
+    /// active row limit, bounded by lookahead entry count, target count, and
+    /// prefetch memory budget. Returns the number of upcoming plan entries
+    /// inspected.
     fn append_future_bloom_targets(
         &self,
         front_rg: usize,
         plan: &FilterPlan,
         targets: &mut Vec<(usize, usize)>,
-    ) {
+    ) -> usize {
         let hints = self.effective_io_hints();
         let target_limit = hints.concurrency().min(MAX_BATCHED_BLOOM_TARGETS);
         if hints.in_memory()
             || target_limit <= 1
+            || targets.len() >= target_limit
             || self.plan.budget.limit.is_some()
             || self.exec.prefetch_bytes == 0
             || plan.is_statically_false()
         {
-            return;
+            return 0;
         }
-        let parquet = self.metadata.parquet_metadata();
-        let props = parquet.properties();
-        let schema = parquet.schema();
+        let parquet = self.file.footer_view();
         let bloom_budget = self.exec.prefetch_bytes.min(MAX_BATCHED_BLOOM_BYTES);
         let mut est_bytes: u64 = targets
             .iter()
             .filter_map(|&(rg, leaf)| {
-                parquet
-                    .row_group(rg)
-                    .get_column(leaf)?
+                self.rg_chunks
+                    .get_cached(rg, leaf)
+                    .or_else(|| parquet.try_column(rg, leaf).ok())?
                     .bloom_filter_length()
             })
             .filter_map(|len| u64::try_from(len).ok())
             .fold(0, u64::saturating_add);
         let no_skips = vec![false; plan.filters().len()];
-        for future in self.plan.entries.iter().skip(1) {
+        let mut inspected = 0usize;
+        for future in self
+            .plan
+            .entries
+            .iter()
+            .skip(1)
+            .take(MAX_BLOOM_LOOKAHEAD_ROW_GROUPS)
+        {
             if targets.len() >= target_limit {
                 break;
             }
+            inspected += 1;
             let rg = future.row_group;
             if rg == front_rg
                 || !future.apply_filters
@@ -218,21 +234,24 @@ impl ParquetScan {
             {
                 continue;
             }
-            let Some(rg_meta) = parquet.row_groups().get(rg) else {
+            let Some(rg_meta) = parquet.get_row_group(rg) else {
                 continue;
             };
             if rg_meta.num_rows() <= 0 {
                 continue;
             }
+            let mut future_chunks = RowGroupChunkCache::new();
             let matched_storage;
             let skip_filter: &[bool] = if self.exec.pruning.row_group_stats {
-                let pruned = prune_row_group(
-                    props,
-                    schema,
-                    rg_meta,
+                let Ok(pruned) = prune_row_group(
+                    parquet,
+                    rg,
+                    &mut future_chunks,
                     plan,
                     StatisticsTrustPolicy::SpecCompliant,
-                );
+                ) else {
+                    continue;
+                };
                 if pruned.outcome != RowGroupStatsOutcome::Partial {
                     continue;
                 }
@@ -241,22 +260,30 @@ impl ParquetScan {
             } else {
                 &no_skips
             };
-            let leaves = bloom_probe_targets(
-                props,
-                schema,
-                rg_meta,
+            let Ok(leaves) = bloom_probe_targets(
+                parquet,
+                rg,
+                &mut future_chunks,
                 plan,
                 skip_filter,
                 StatisticsTrustPolicy::SpecCompliant,
-            );
+            ) else {
+                continue;
+            };
             for leaf in leaves {
-                if self.bloom_cache.contains_key(&(rg, leaf)) || targets.contains(&(rg, leaf)) {
+                if self
+                    .bloom_cache
+                    .get(&rg)
+                    .is_some_and(|m| m.contains_key(&leaf))
+                    || targets.contains(&(rg, leaf))
+                {
                     continue;
                 }
                 // Only batch future bloom filters with an explicit length so
                 // two-round legacy probes cannot delay advancing `front_rg`.
-                let Some(len) = rg_meta
-                    .get_column(leaf)
+                let Some(len) = future_chunks
+                    .get_or_decode(parquet, rg, leaf)
+                    .ok()
                     .and_then(|c| c.bloom_filter_length())
                     .and_then(|l| u64::try_from(l).ok())
                     .filter(|&l| l > 0)
@@ -264,12 +291,13 @@ impl ParquetScan {
                     continue;
                 };
                 if targets.len() >= target_limit || est_bytes.saturating_add(len) > bloom_budget {
-                    return;
+                    return inspected;
                 }
                 est_bytes = est_bytes.saturating_add(len);
                 targets.push((rg, leaf));
             }
         }
+        inspected
     }
 
     /// Runs whole-SBBF bloom pruning from cache when all targets are already
@@ -285,20 +313,24 @@ impl ParquetScan {
         if self.exec.pruning.bloom_filters
             && let Some(rt) = &filters
         {
-            let parquet = self.metadata.parquet_metadata();
-            let rg_meta = parquet.row_group(row_group);
+            let parquet = self.file.footer_view();
             let bloom_leaves = bloom_probe_targets(
-                parquet.properties(),
-                parquet.schema(),
-                rg_meta,
+                parquet,
+                row_group,
+                &mut self.rg_chunks,
                 &rt.chain.plan,
                 &rt.chain.skip_filter,
                 StatisticsTrustPolicy::SpecCompliant,
-            );
+            )?;
             if !bloom_leaves.is_empty() {
                 let mut targets: Vec<(usize, usize)> = bloom_leaves
                     .into_iter()
-                    .filter(|leaf| !self.bloom_cache.contains_key(&(row_group, *leaf)))
+                    .filter(|leaf| {
+                        !self
+                            .bloom_cache
+                            .get(&row_group)
+                            .is_some_and(|m| m.contains_key(leaf))
+                    })
                     .map(|leaf| (row_group, leaf))
                     .collect();
                 if targets.is_empty() {
@@ -306,7 +338,7 @@ impl ParquetScan {
                     let mut by_leaf = HashMap::new();
                     self.take_cached_blooms_for_rg(row_group, &mut by_leaf);
                     return Ok(
-                        match self.finish_bloom_probe(row_group, &filters, &by_leaf) {
+                        match self.finish_bloom_probe(row_group, &filters, &by_leaf)? {
                             Some(reason) => BloomStartOutcome::Skip(reason),
                             None => BloomStartOutcome::Continue {
                                 base_selection,
@@ -315,8 +347,16 @@ impl ParquetScan {
                         },
                     );
                 }
-                self.append_future_bloom_targets(row_group, &rt.chain.plan, &mut targets);
-                let mut loader = BloomFilterLoader::new(&self.metadata, &targets)?;
+                let inspected =
+                    self.append_future_bloom_targets(row_group, &rt.chain.plan, &mut targets);
+                #[cfg(test)]
+                {
+                    self.last_bloom_lookahead_inspected = inspected;
+                    self.total_bloom_lookahead_inspected += inspected;
+                }
+                #[cfg(not(test))]
+                let _ = inspected;
+                let mut loader = BloomFilterLoader::new(&self.file, &targets)?;
                 let mut reqs = Vec::new();
                 loader.drain_requests(&mut reqs);
                 if !reqs.is_empty() {
@@ -346,37 +386,39 @@ impl ParquetScan {
     /// Evaluates loaded bloom filters for `row_group`, returning `Some(reason)`
     /// when pruned or `None` when the row group survives.
     pub(super) fn finish_bloom_probe(
-        &self,
+        &mut self,
         row_group: usize,
         filters: &FilterRuntime,
         by_leaf: &HashMap<usize, par1_format::bloom_filter::Sbbf>,
-    ) -> Option<SkipReason> {
-        let parquet = self.metadata.parquet_metadata();
-        let rg_meta = parquet.row_group(row_group);
+    ) -> Result<Option<SkipReason>> {
+        let parquet = self.file.footer_view();
         match probe_bloom(
-            parquet.properties(),
-            parquet.schema(),
-            rg_meta,
+            parquet,
+            row_group,
+            &mut self.rg_chunks,
             &filters.chain.plan,
             &filters.chain.skip_filter,
             by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
-        ) {
-            BloomPruningResult::Excluded => Some(SkipReason::BloomPruned),
-            BloomPruningResult::DynamicExcluded => Some(SkipReason::DynamicFilterPruned),
-            BloomPruningResult::Keep => None,
+        )? {
+            BloomPruningResult::Excluded => Ok(Some(SkipReason::BloomPruned)),
+            BloomPruningResult::DynamicExcluded => Ok(Some(SkipReason::DynamicFilterPruned)),
+            BloomPruningResult::Keep => Ok(None),
         }
     }
 
-    /// Lazily runs [`PageIndexLoader`] when no page index is attached and
-    /// page-level pruning or sparse page fetching is worthwhile.
+    /// Consults already-loaded page indexes on
+    /// [`ParquetFile::page_index`](crate::ParquetFile::page_index) and
+    /// `self.lazy_page_index` per `(row_group, leaf, PageIndexKind)` key,
+    /// requesting only missing keys that the footer records and this reader
+    /// has not already settled.
     pub(super) fn try_start_page_index_stage(
         &mut self,
         plan_idx: usize,
         row_group: usize,
         base_selection: RowSelection,
         filters: Option<FilterRuntime>,
-    ) -> PageIndexLoadOutcome {
+    ) -> Result<PageIndexLoadOutcome> {
         let run_ci_pruning = self.exec.pruning.page_index && filters.is_some();
         let has_residual_filters = filters.is_some();
         let output_columns = self.output_plan.physical_columns();
@@ -399,9 +441,46 @@ impl ParquetScan {
             };
         let need_oi = !ci_leaves.is_empty() || partial_selection || wants_filter_first_oi;
 
-        if need_oi {
-            let mut loader =
-                PageIndexLoader::for_rg_leaves(&self.metadata, row_group, &ci_leaves, &all_leaves);
+        let attached = self.file.page_index();
+        let footer = self.file.footer();
+        let has_rg = row_group < footer.num_row_groups();
+        let mut targets = Vec::new();
+        if has_rg {
+            for leaf in ci_leaves {
+                let loaded = attached.is_some_and(|p| p.column_index(row_group, leaf).is_some())
+                    || self
+                        .lazy_page_index
+                        .has_entry(row_group, leaf, PageIndexKind::Column);
+                if !loaded
+                    && !self
+                        .lazy_page_index
+                        .has_attempted(row_group, leaf, PageIndexKind::Column)
+                {
+                    targets.push((row_group, leaf, PageIndexKind::Column));
+                }
+            }
+            if need_oi {
+                for leaf in all_leaves {
+                    let loaded = attached
+                        .is_some_and(|p| p.offset_index(row_group, leaf).is_some())
+                        || self
+                            .lazy_page_index
+                            .has_entry(row_group, leaf, PageIndexKind::Offset);
+                    if !loaded
+                        && !self.lazy_page_index.has_attempted(
+                            row_group,
+                            leaf,
+                            PageIndexKind::Offset,
+                        )
+                    {
+                        targets.push((row_group, leaf, PageIndexKind::Offset));
+                    }
+                }
+            }
+        }
+
+        if !targets.is_empty() {
+            let mut loader = PageIndexLoader::for_kind_targets(&self.file, &targets);
             if loader.has_pending() {
                 let mut reqs = Vec::new();
                 loader.drain_requests(&mut reqs);
@@ -414,17 +493,23 @@ impl ParquetScan {
                         base_selection,
                         filters,
                         loader,
+                        targets,
                         run_ci_pruning,
                     });
-                    return PageIndexLoadOutcome::NeedIo;
+                    return Ok(PageIndexLoadOutcome::NeedIo);
                 }
             }
+            // No pending I/O (all candidate indexes were absent or skipped as
+            // invalid): mark them attempted now so repeated row groups or
+            // cancel/resume do not re-scan them.
+            self.lazy_page_index.record_attempted(targets);
         }
 
-        PageIndexLoadOutcome::Ready {
+        Ok(PageIndexLoadOutcome::Ready {
             base_selection,
             filters,
-        }
+            run_ci_pruning,
+        })
     }
 
     /// Evaluates loaded column and offset page indexes against active filters
@@ -436,58 +521,68 @@ impl ParquetScan {
         row_group: usize,
         mut selection: RowSelection,
         mut filters: Option<FilterRuntime>,
-        provider: Option<&dyn PageIndexProvider>,
         run_ci_pruning: bool,
-    ) -> PagePruneOutcome {
+    ) -> Result<PagePruneOutcome> {
         let (prevalidated_offset_indexes, partial_selection) =
-            if run_ci_pruning && let (Some(prov), Some(rt)) = (provider, &filters) {
-                let pruned = prune_pages(
-                    &self.metadata,
-                    prov,
-                    row_group,
-                    &rt.chain.plan,
-                    &rt.chain.skip_filter,
-                    Some(&selection),
-                    self.pad_chunks,
+            if run_ci_pruning && let Some(rt) = &filters {
+                let merged = MergedPageIndex::new(
+                    self.file.page_index().map(Arc::as_ref),
+                    self.lazy_page_index
+                        .has_any_index()
+                        .then_some(&self.lazy_page_index as &dyn PageIndexProvider),
                 );
-                match pruned.outcome {
-                    PageIndexPruning::Unchanged => {}
-                    PageIndexPruning::AllExcluded { by_dynamic } => {
-                        self.metrics.pages_skipped = self
-                            .metrics
-                            .pages_skipped
-                            .saturating_add(pruned.validated_page_count());
-                        let reason = if by_dynamic {
-                            SkipReason::DynamicFilterPruned
-                        } else {
-                            SkipReason::PageIndexPruned
-                        };
-                        return PagePruneOutcome::Skip(reason);
-                    }
-                    PageIndexPruning::Selection {
-                        selection: pruned_sel,
-                        ..
-                    } => {
-                        selection = pruned_sel;
-                        if pruned
-                            .partial_selection
-                            .as_ref()
-                            .is_some_and(RowSelection::selects_none)
-                        {
-                            filters = None;
+                if merged.is_empty() {
+                    (Vec::new(), None)
+                } else {
+                    let pruned = prune_pages(
+                        &self.file,
+                        &merged,
+                        row_group,
+                        &mut self.rg_chunks,
+                        &rt.chain.plan,
+                        &rt.chain.skip_filter,
+                        Some(&selection),
+                        self.pad_chunks,
+                    )?;
+                    match pruned.outcome {
+                        PageIndexPruning::Unchanged => {}
+                        PageIndexPruning::AllExcluded { by_dynamic } => {
+                            self.metrics.pages_skipped = self
+                                .metrics
+                                .pages_skipped
+                                .saturating_add(pruned.validated_page_count());
+                            let reason = if by_dynamic {
+                                SkipReason::DynamicFilterPruned
+                            } else {
+                                SkipReason::PageIndexPruned
+                            };
+                            return Ok(PagePruneOutcome::Skip(reason));
+                        }
+                        PageIndexPruning::Selection {
+                            selection: pruned_sel,
+                            ..
+                        } => {
+                            selection = pruned_sel;
+                            if pruned
+                                .partial_selection
+                                .as_ref()
+                                .is_some_and(RowSelection::selects_none)
+                            {
+                                filters = None;
+                            }
                         }
                     }
+                    (pruned.validated_offset_indexes, pruned.partial_selection)
                 }
-                (pruned.validated_offset_indexes, pruned.partial_selection)
             } else {
                 (Vec::new(), None)
             };
 
-        PagePruneOutcome::Keep {
+        Ok(PagePruneOutcome::Keep {
             selection,
             filters,
             prevalidated_offset_indexes,
             partial_selection,
-        }
+        })
     }
 }

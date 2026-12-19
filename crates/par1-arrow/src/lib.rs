@@ -1,8 +1,9 @@
 //! Read and write Parquet files as Arrow record batches.
 //!
-//! - [`reader`] provides synchronous [`reader::ParquetReader`], asynchronous
-//!   [`reader::AsyncParquetReader`], and pull-driven [`reader::ParquetScan`]
-//!   APIs. Use [`reader::pruning`] to inspect statistics and Bloom filters.
+//! - [`reader`] provides pull-driven [`reader::ParquetScan`], synchronous
+//!   [`reader::ParquetReader`], and asynchronous
+//!   [`reader::AsyncParquetReader`] APIs over a reusable [`reader::ParquetFile`].
+//!   Use [`reader::pruning`] to inspect statistics and Bloom filters.
 //! - [`writer`] accepts Arrow batches directly. Use [`writer::ParquetWriter`]
 //!   or [`writer::AsyncParquetWriter`] for sequential writes, or distribute
 //!   [`LeafColumn`] values across [`writer::ColumnEncoder`] instances.

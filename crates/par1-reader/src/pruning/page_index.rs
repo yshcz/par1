@@ -1,17 +1,19 @@
 //! Linear Parquet page-index pruning (`ColumnIndex` + `OffsetIndex`).
 //!
 //! Validates each column's `OffsetIndex` and `ColumnIndex` via
-//! [`crate::metadata::validate`] and evaluates active static and dynamic
+//! [`crate::file::validate`] and evaluates active static and dynamic
 //! predicates linearly across pages via [`crate::pruning::stats::prune_stats_pred`].
 
+use par1_format::errors::Result;
 use par1_format::metadata::{ColumnIndex, FileProperties};
 use par1_format::schema::ColumnDescriptor;
 
-use crate::filter::compile::{CompiledPred, FilterPlan, FilterProg};
-use crate::metadata::validate::{
+use crate::file::footer::RowGroupChunkCache;
+use crate::file::validate::{
     ValidatedOffsetIndex, chunk_range, pad_range, validate_column_index, validate_offset_index,
 };
-use crate::metadata::{PageIndexProvider, PreparedMetadata};
+use crate::file::{PageIndexProvider, ParquetFile};
+use crate::filter::compile::{CompiledPred, FilterPlan, FilterProg};
 use crate::pruning::stats::{PruningResult, prune_stats_pred};
 use crate::pruning::trust::resolve_page_stats;
 use crate::selection::RowSelection;
@@ -70,48 +72,55 @@ impl PageIndexPruneResult {
     }
 }
 
-/// Prunes pages for `row_group` using the page index attached to `metadata`.
+/// Prunes pages for `row_group` using the page index attached to `file`.
 #[cfg(test)]
 pub(crate) fn prune_pages_attached(
-    metadata: &PreparedMetadata,
+    file: &ParquetFile,
     row_group: usize,
     plan: &FilterPlan,
     skip_filter: &[bool],
     initial_selection: Option<&RowSelection>,
     pad_parquet_816: bool,
 ) -> PageIndexPruning {
-    let Some(provider) = metadata.page_index() else {
+    let Some(provider) = file.page_index() else {
         return PageIndexPruning::Unchanged;
     };
+    let mut rg_chunks = RowGroupChunkCache::new();
     prune_pages(
-        metadata,
+        file,
         provider.as_ref(),
         row_group,
+        &mut rg_chunks,
         plan,
         skip_filter,
         initial_selection,
         pad_parquet_816,
     )
+    .expect("test page index pruning should not fail chunk decoding")
     .outcome
 }
 
 /// Prunes pages for `row_group` against active static and dynamic filters using
-/// `provider` (either attached to `PreparedMetadata` or lazily loaded by
-/// `PageIndexLoader`).
+/// `provider` (either attached to [`ParquetFile`] or lazily loaded).
 ///
 /// Missing or invalid page indexes on one column are ignored so other columns
 /// continue pruning. Any `OffsetIndex` that passes structural validation is
 /// returned in [`PageIndexPruneResult::validated_offset_indexes`] sorted by
 /// leaf index.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal page-index pruning entry point reusing per-RG chunk cache"
+)]
 pub(crate) fn prune_pages(
-    metadata: &PreparedMetadata,
+    file: &ParquetFile,
     provider: &dyn PageIndexProvider,
     row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
     compiled_filters: &FilterPlan,
     skip_filter: &[bool],
     initial_selection: Option<&RowSelection>,
     pad_parquet_816: bool,
-) -> PageIndexPruneResult {
+) -> Result<PageIndexPruneResult> {
     fn leaf_lt(a: &CompiledPred, b: &CompiledPred) -> bool {
         a.target.leaf < b.target.leaf
     }
@@ -121,15 +130,15 @@ pub(crate) fn prune_pages(
         &preds[start..end]
     }
 
-    let parquet = metadata.parquet_metadata();
-    let Some(rg_meta) = parquet.row_groups().get(row_group) else {
-        return PageIndexPruneResult::unchanged();
+    let parquet = file.footer_view();
+    let Some(rg_meta) = parquet.get_row_group(row_group) else {
+        return Ok(PageIndexPruneResult::unchanged());
     };
     let Ok(rg_rows) = usize::try_from(rg_meta.num_rows()) else {
-        return PageIndexPruneResult::unchanged();
+        return Ok(PageIndexPruneResult::unchanged());
     };
     if rg_rows == 0 {
-        return PageIndexPruneResult::unchanged();
+        return Ok(PageIndexPruneResult::unchanged());
     }
 
     // Group active predicates by Parquet leaf index via sorted Vec slices,
@@ -150,11 +159,12 @@ pub(crate) fn prune_pages(
     candidate_leaves.dedup();
 
     if candidate_leaves.is_empty() {
-        return PageIndexPruneResult::unchanged();
+        return Ok(PageIndexPruneResult::unchanged());
     }
 
     let schema = parquet.schema();
-    let file_size = metadata.file_size();
+    let file_size = file.file_size();
+    let num_cols = rg_meta.num_columns();
     let mut validated_offset_indexes: Vec<(usize, ValidatedOffsetIndex)> = Vec::new();
     let mut combined_sel: Option<RowSelection> = None;
     let mut static_sel: Option<RowSelection> = None;
@@ -169,10 +179,10 @@ pub(crate) fn prune_pages(
     let mut pages_skipped: u64 = 0;
 
     for leaf in candidate_leaves {
-        let Some(chunk) = rg_meta.get_column(leaf) else {
+        if leaf >= num_cols {
             all_partial = true;
             continue;
-        };
+        }
         let Some(descr) = schema.columns().get(leaf) else {
             all_partial = true;
             continue;
@@ -184,6 +194,7 @@ pub(crate) fn prune_pages(
             all_partial = true;
             continue;
         };
+        let chunk = rg_chunks.get_or_decode(parquet, row_group, leaf)?;
         let Ok(chunk_range) = chunk_range(chunk, file_size) else {
             all_partial = true;
             continue;
@@ -289,11 +300,11 @@ pub(crate) fn prune_pages(
         }
     };
 
-    PageIndexPruneResult {
+    Ok(PageIndexPruneResult {
         outcome,
         validated_offset_indexes,
         partial_selection,
-    }
+    })
 }
 
 /// Evaluates `static_preds` and `dynamic_preds` linearly across one validated

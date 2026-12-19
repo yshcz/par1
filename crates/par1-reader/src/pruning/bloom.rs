@@ -12,8 +12,8 @@ use std::collections::HashMap;
 
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ColumnChunkRef, FileProperties, RowGroupMetadata};
-use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
+use par1_format::metadata::{ColumnChunk, FileProperties, FooterView};
+use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{ConvertedType, LogicalType, PhysicalType, SortOrder, TimeUnit};
 use par1_ir::column::Int256;
 use par1_kernel::bloom::hash_bytes;
@@ -21,12 +21,13 @@ use par1_kernel::bloom::hash_bytes;
 use super::StatisticsTrustPolicy;
 use super::stats::stats_in_domain;
 use super::trust::resolve_row_group_stats;
+use crate::file::footer::RowGroupChunkCache;
 use crate::filter::ScalarValue;
 use crate::filter::compile::{
     CompiledPred, CompiledPredKind, FilterPlan, TypedPred, exact_f16, exact_scaled_tick,
     format_time_unit_nanos, scalar_as_time_scaled, scalar_as_timestamp_scaled, try_scalar_as_i128,
 };
-use crate::metadata::value_types::is_decimal_column;
+use crate::stat_bounds::is_decimal_column;
 use par1_format::F16;
 
 /// Maximum `IN (...)` set cardinality probed against a bloom filter.
@@ -258,105 +259,111 @@ fn scalar_int<T: TryFrom<i128>>(value: &ScalarValue, what: &str) -> Result<T> {
     })
 }
 
-/// Returns sorted, deduplicated Parquet leaf indices in `rg_meta` that have a
+/// Returns sorted, deduplicated Parquet leaf indices in `row_group` that have a
 /// bloom filter recorded and at least one Bloom-eligible active predicate.
 pub(crate) fn bloom_probe_targets(
-    file_meta: &FileProperties,
-    schema: &SchemaDescriptor,
-    rg_meta: &RowGroupMetadata,
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
     compiled_filters: &FilterPlan,
     skip_filter: &[bool],
     policy: StatisticsTrustPolicy,
-) -> Vec<usize> {
+) -> Result<Vec<usize>> {
+    let file_meta = footer.properties();
+    let schema = footer.schema();
+    let num_cols = footer.row_group(row_group).num_columns();
     let mut leaves = Vec::new();
-    let mut consider = |pred: &CompiledPred| {
+    let mut consider = |pred: &CompiledPred| -> Result<()> {
         let leaf = pred.target.leaf;
-        let Some(chunk) = rg_meta.get_column(leaf) else {
-            return;
-        };
-        if chunk.bloom_filter_offset().is_none() {
-            return;
+        if leaf >= num_cols {
+            return Ok(());
         }
         let Some(descr) = schema.columns().get(leaf) else {
-            return;
+            return Ok(());
         };
-        if is_bloom_eligible(pred, file_meta, leaf, descr, chunk, policy) {
+        let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
+        if chunk.bloom_filter_offset().is_none() {
+            return Ok(());
+        }
+        if is_bloom_eligible(pred, file_meta, leaf, descr, &chunk, policy) {
             leaves.push(leaf);
         }
+        Ok(())
     };
 
     // Merged same-leaf conjunctions (`x IN (1, 2) AND x IN (2, 3)`) need
     // fewer probes, and never revive a filter that `skip_filter` marks.
     for pred in compiled_filters.merged_static(skip_filter) {
-        consider(&pred);
+        consider(&pred)?;
     }
     for pred in compiled_filters.dynamic_snapshots(skip_filter) {
-        consider(&pred);
+        consider(&pred)?;
     }
 
     par1_ir::sort::sort_usize(&mut leaves);
     leaves.dedup();
-    leaves
+    Ok(leaves)
 }
 
 /// Evaluates loaded bloom filters (`filters_by_leaf`, keyed by Parquet leaf
-/// index) against active static and dynamic predicates for `rg_meta`.
+/// index) against active static and dynamic predicates for `row_group`.
 ///
 /// Uses AND-conjunct short-circuiting across filters: an `In(S)` predicate
 /// excludes the row group only when ALL candidates (and equivalent `±0.0`
 /// encodings) miss.
 pub(crate) fn probe_bloom(
-    file_meta: &FileProperties,
-    schema: &SchemaDescriptor,
-    rg_meta: &RowGroupMetadata,
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
     compiled_filters: &FilterPlan,
     skip_filter: &[bool],
     filters_by_leaf: &HashMap<usize, Sbbf>,
     policy: StatisticsTrustPolicy,
-) -> BloomPruningResult {
+) -> Result<BloomPruningResult> {
     if filters_by_leaf.is_empty() {
-        return BloomPruningResult::Keep;
+        return Ok(BloomPruningResult::Keep);
     }
 
     for pred in compiled_filters.merged_static(skip_filter) {
-        if probe_compiled_excluded(file_meta, schema, rg_meta, filters_by_leaf, &pred, policy) {
-            return BloomPruningResult::Excluded;
+        if probe_compiled_excluded(footer, row_group, rg_chunks, filters_by_leaf, &pred, policy)? {
+            return Ok(BloomPruningResult::Excluded);
         }
     }
     for pred in compiled_filters.dynamic_snapshots(skip_filter) {
-        if probe_compiled_excluded(file_meta, schema, rg_meta, filters_by_leaf, &pred, policy) {
-            return BloomPruningResult::DynamicExcluded;
+        if probe_compiled_excluded(footer, row_group, rg_chunks, filters_by_leaf, &pred, policy)? {
+            return Ok(BloomPruningResult::DynamicExcluded);
         }
     }
 
-    BloomPruningResult::Keep
+    Ok(BloomPruningResult::Keep)
 }
 
 fn probe_compiled_excluded(
-    file_meta: &FileProperties,
-    schema: &SchemaDescriptor,
-    rg_meta: &RowGroupMetadata,
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
     filters_by_leaf: &HashMap<usize, Sbbf>,
     pred: &CompiledPred,
     policy: StatisticsTrustPolicy,
-) -> bool {
+) -> Result<bool> {
     let leaf = pred.target.leaf;
     let Some(sbbf) = filters_by_leaf.get(&leaf) else {
-        return false;
+        return Ok(false);
     };
-    let Some(chunk) = rg_meta.get_column(leaf) else {
-        return false;
+    if leaf >= footer.row_group(row_group).num_columns() {
+        return Ok(false);
+    }
+    let Some(descr) = footer.schema().columns().get(leaf) else {
+        return Ok(false);
     };
-    let Some(descr) = schema.columns().get(leaf) else {
-        return false;
-    };
-    if !is_bloom_eligible(pred, file_meta, leaf, descr, chunk, policy) {
-        return false;
+    let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
+    if !is_bloom_eligible(pred, footer.properties(), leaf, descr, &chunk, policy) {
+        return Ok(false);
     }
     let CompiledPredKind::Value { pred: typed, .. } = &pred.kind else {
-        return false;
+        return Ok(false);
     };
-    !probe_bloom_any_hit(sbbf, descr, typed)
+    Ok(!probe_bloom_any_hit(sbbf, descr, typed))
 }
 
 /// Whether `pred` is eligible for bloom filter pruning given the chunk's
@@ -366,7 +373,7 @@ fn is_bloom_eligible(
     file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
-    chunk: ColumnChunkRef<'_>,
+    chunk: &ColumnChunk<'_>,
     policy: StatisticsTrustPolicy,
 ) -> bool {
     if !pred.caps.bloom {

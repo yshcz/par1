@@ -3,12 +3,13 @@
 
 use std::cmp::Ordering;
 
-use par1_format::metadata::{FileProperties, RowGroupMetadata};
-use par1_format::schema::SchemaDescriptor;
+use par1_format::errors::Result;
+use par1_format::metadata::FooterView;
 use par1_ir::column::Int256;
 
 use super::StatisticsTrustPolicy;
 use super::trust::{ResolvedStats, StatValueRef, resolve_row_group_stats};
+use crate::file::footer::RowGroupChunkCache;
 use crate::filter::compile::{
     BytesPred, CmpPred, CompiledPred, CompiledPredKind, FilterPlan, FilterProg, FloatPred, OrdPred,
     PruneCaps, TypedPred,
@@ -90,38 +91,43 @@ pub(crate) fn prune_stats_pred(
     }
 }
 
-/// Prunes `rg_meta` against footer statistics for every filter in `plan`.
+/// Prunes `row_group` against footer statistics for every filter in `plan`.
 pub(crate) fn prune_row_group(
-    file_meta: &FileProperties,
-    schema: &SchemaDescriptor,
-    rg_meta: &RowGroupMetadata,
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
     plan: &FilterPlan,
     policy: StatisticsTrustPolicy,
-) -> RowGroupStatsPrune {
+) -> Result<RowGroupStatsPrune> {
     let filter_count = plan.filters().len();
     let mut matched_filters = vec![false; filter_count];
 
     if plan.is_statically_false() {
-        return RowGroupStatsPrune {
+        return Ok(RowGroupStatsPrune {
             outcome: RowGroupStatsOutcome::Excluded,
             matched_filters,
-        };
+        });
     }
+
+    let file_meta = footer.properties();
+    let schema = footer.schema();
+    let num_cols = footer.row_group(row_group).num_columns();
 
     // Check merged same-leaf static predicates first so conjunctions like
     // `IsNull AND Eq(7, true)` or `x >= 10 AND x <= 20` can exclude the row group.
     for merged in plan.pruning_preds() {
         let leaf = merged.target.leaf;
-        let Some(chunk) = rg_meta.get_column(leaf) else {
+        if leaf >= num_cols {
             continue;
-        };
+        }
+        let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
         let descr = schema.column(leaf);
-        let resolved = resolve_row_group_stats(file_meta, leaf, descr, chunk, policy);
+        let resolved = resolve_row_group_stats(file_meta, leaf, descr, &chunk, policy);
         if prune_stats_pred(merged, &resolved) == PruningResult::AllExcluded {
-            return RowGroupStatsPrune {
+            return Ok(RowGroupStatsPrune {
                 outcome: RowGroupStatsOutcome::Excluded,
                 matched_filters,
-            };
+            });
         }
     }
 
@@ -130,18 +136,19 @@ pub(crate) fn prune_row_group(
         match filter {
             FilterProg::Pred { id, pred } => {
                 let leaf = pred.target.leaf;
-                let Some(chunk) = rg_meta.get_column(leaf) else {
+                if leaf >= num_cols {
                     all_matched = false;
                     continue;
-                };
+                }
+                let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
                 let descr = schema.column(leaf);
-                let resolved = resolve_row_group_stats(file_meta, leaf, descr, chunk, policy);
+                let resolved = resolve_row_group_stats(file_meta, leaf, descr, &chunk, policy);
                 match prune_stats_pred(pred, &resolved) {
                     PruningResult::AllExcluded => {
-                        return RowGroupStatsPrune {
+                        return Ok(RowGroupStatsPrune {
                             outcome: RowGroupStatsOutcome::Excluded,
                             matched_filters,
-                        };
+                        });
                     }
                     PruningResult::AllMatched => {
                         matched_filters[*id] = true;
@@ -157,16 +164,17 @@ pub(crate) fn prune_row_group(
                 // `AllExcluded` is sound because dynamic bounds only tighten.
                 all_matched = false;
                 if let Some(compiled) = filter.dynamic_snapshot()
-                    && let Some(chunk) = rg_meta.get_column(target.leaf)
+                    && target.leaf < num_cols
                 {
+                    let chunk = rg_chunks.get_or_decode(footer, row_group, target.leaf)?;
                     let descr = schema.column(target.leaf);
                     let resolved =
-                        resolve_row_group_stats(file_meta, target.leaf, descr, chunk, policy);
+                        resolve_row_group_stats(file_meta, target.leaf, descr, &chunk, policy);
                     if prune_stats_pred(&compiled, &resolved) == PruningResult::AllExcluded {
-                        return RowGroupStatsPrune {
+                        return Ok(RowGroupStatsPrune {
                             outcome: RowGroupStatsOutcome::DynamicExcluded,
                             matched_filters,
-                        };
+                        });
                     }
                 }
             }
@@ -182,10 +190,10 @@ pub(crate) fn prune_row_group(
         RowGroupStatsOutcome::Partial
     };
 
-    RowGroupStatsPrune {
+    Ok(RowGroupStatsPrune {
         outcome,
         matched_filters,
-    }
+    })
 }
 
 /// Returns `true` iff `stats` proves BOTH `min` and `max` are present and lie

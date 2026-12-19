@@ -15,7 +15,7 @@ use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
 
 /// The declarative settings [`ScanOptions`](super::ScanOptions) gathers before
-/// binding to a [`PreparedMetadata`](crate::PreparedMetadata).
+/// binding to a [`ParquetFile`](crate::ParquetFile).
 #[derive(Debug, Clone)]
 pub(super) struct ScanSettings {
     pub(super) projection: Projection,
@@ -157,6 +157,12 @@ impl ScanPlan {
         })
     }
 
+    /// Whether no remaining planned occurrences reference `row_group`.
+    #[inline]
+    pub(super) fn has_no_remaining_occurrences(&self, row_group: usize) -> bool {
+        self.to_come.get(row_group).copied() == Some(0)
+    }
+
     /// Marks `row_group` caller-skipped in O(1), returning `(changed, front_plan_idx_to_cancel)`.
     pub(super) fn mark_caller_skipped(&mut self, row_group: usize) -> (bool, Option<usize>) {
         let (Some(skipped), Some(&to_come)) = (
@@ -207,6 +213,21 @@ impl ScanPlan {
             }
         }
         (changed, cancel_plan_idx)
+    }
+
+    /// Drops all remaining planned entries and tracking vectors, releasing
+    /// backing allocations (including shared row-mask buffers) on terminal
+    /// completion or failure.
+    pub(super) fn clear(&mut self) {
+        if !self.entries.is_empty() || self.entries.capacity() > 0 {
+            self.entries = VecDeque::new();
+        }
+        if !self.to_come.is_empty() || self.to_come.capacity() > 0 {
+            self.to_come = Vec::new();
+        }
+        if !self.caller_skipped.is_empty() || self.caller_skipped.capacity() > 0 {
+            self.caller_skipped = Vec::new();
+        }
     }
 
     /// Marks the front planned row group as [`SkipReason::LimitReached`].
