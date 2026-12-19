@@ -817,4 +817,233 @@ mod tests {
             assert_eq!(has_arrow_key, embed);
         }
     }
+
+    #[test]
+    fn time_columns_honor_adjusted_to_utc_false_and_zero_on_wire() {
+        use std::collections::HashMap;
+
+        use arrow_array::{
+            ArrayRef, Time32MillisecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+        };
+        use arrow_schema::TimeUnit;
+        use par1_format::metadata::{MetadataOptions, decode_footer};
+        use par1_format::types::{LogicalType, TimeUnit as PqTimeUnit};
+
+        let meta_of = |v: Option<&str>| -> HashMap<String, String> {
+            v.map(|s| HashMap::from([("adjusted_to_utc".to_string(), s.to_string())]))
+                .unwrap_or_default()
+        };
+
+        let cases: &[(&str, Option<&str>, bool)] = &[
+            ("absent", None, false),
+            ("empty", Some(""), true),
+            ("true", Some("true"), true),
+            ("one", Some("1"), true),
+            ("false", Some("false"), false),
+            ("false_upper", Some("FALSE"), false),
+            ("false_ws", Some(" false "), false),
+            ("zero", Some("0"), false),
+        ];
+
+        let mut fields = Vec::new();
+        let mut columns: Vec<ArrayRef> = Vec::new();
+        let mut expected = Vec::new();
+
+        for &(name, raw, utc) in cases {
+            fields.push(
+                Field::new(
+                    format!("ms_{name}"),
+                    DataType::Time32(TimeUnit::Millisecond),
+                    true,
+                )
+                .with_metadata(meta_of(raw)),
+            );
+            columns.push(Arc::new(Time32MillisecondArray::from(vec![Some(
+                3_600_000,
+            )])));
+            expected.push(LogicalType::time(utc, PqTimeUnit::MILLIS));
+
+            fields.push(
+                Field::new(
+                    format!("us_{name}"),
+                    DataType::Time64(TimeUnit::Microsecond),
+                    true,
+                )
+                .with_metadata(meta_of(raw)),
+            );
+            columns.push(Arc::new(Time64MicrosecondArray::from(vec![Some(
+                3_600_000_000,
+            )])));
+            expected.push(LogicalType::time(utc, PqTimeUnit::MICROS));
+
+            fields.push(
+                Field::new(
+                    format!("ns_{name}"),
+                    DataType::Time64(TimeUnit::Nanosecond),
+                    true,
+                )
+                .with_metadata(meta_of(raw)),
+            );
+            columns.push(Arc::new(Time64NanosecondArray::from(vec![Some(
+                3_600_000_000_000,
+            )])));
+            expected.push(LogicalType::time(utc, PqTimeUnit::NANOS));
+        }
+
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+        let mut writer = ParquetWriter::try_new(Vec::new(), schema).unwrap();
+        writer.write(&batch).unwrap();
+        let (_, bytes) = writer.finish_into_inner().unwrap();
+
+        let footer = decode_footer(&bytes, &MetadataOptions::new()).unwrap();
+        let pq_schema = footer.schema();
+        assert_eq!(pq_schema.num_columns(), expected.len());
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(
+                pq_schema.column(i).logical_type(),
+                Some(want),
+                "col {i} ({})",
+                pq_schema.column(i).name()
+            );
+        }
+    }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn utc_time_roundtrips_through_reader_and_writer() {
+        use arrow_array::{
+            ArrayRef, Time32MillisecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+        };
+        use arrow_schema::TimeUnit;
+        use par1_format::metadata::{MetadataOptions, decode_footer};
+        use par1_format::types::{LogicalType, TimeUnit as PqTimeUnit};
+
+        let utc_meta = || {
+            std::collections::HashMap::from([("adjusted_to_utc".to_string(), "true".to_string())])
+        };
+        let orig_schema = Arc::new(Schema::new(vec![
+            Field::new("t_ms_utc", DataType::Time32(TimeUnit::Millisecond), true)
+                .with_metadata(utc_meta()),
+            Field::new("t_us_utc", DataType::Time64(TimeUnit::Microsecond), true)
+                .with_metadata(utc_meta()),
+            Field::new("t_ns_utc", DataType::Time64(TimeUnit::Nanosecond), true)
+                .with_metadata(utc_meta()),
+            Field::new("t_us_naive", DataType::Time64(TimeUnit::Microsecond), true),
+        ]));
+        let orig_batch = RecordBatch::try_new(
+            Arc::clone(&orig_schema),
+            vec![
+                Arc::new(Time32MillisecondArray::from(vec![
+                    Some(25_496_789),
+                    Some(0),
+                ])) as ArrayRef,
+                Arc::new(Time64MicrosecondArray::from(vec![
+                    Some(25_496_789_000),
+                    Some(0),
+                ])) as ArrayRef,
+                Arc::new(Time64NanosecondArray::from(vec![
+                    Some(25_496_789_000_000),
+                    Some(0),
+                ])) as ArrayRef,
+                Arc::new(Time64MicrosecondArray::from(vec![
+                    Some(25_496_789_000),
+                    Some(86_400_000_000),
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        // Write without ARROW:schema (matching DuckDB / external writers).
+        let mut w = ParquetWriter::try_new_with(
+            Vec::new(),
+            orig_schema,
+            WriteOptions::new().with_embed_arrow_schema(false),
+        )
+        .unwrap();
+        w.write(&orig_batch).unwrap();
+        let (_, duck_like_bytes) = w.finish_into_inner().unwrap();
+        let duck_like_bytes = bytes::Bytes::from(duck_like_bytes);
+
+        // Read back with par1-arrow reader: UTC TIME columns carry
+        // `"adjusted_to_utc": "true"`, while naive TIME carries no key.
+        let file = crate::reader::ParquetFile::open(
+            &duck_like_bytes,
+            crate::reader::OpenOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            file.arrow_schema()
+                .field(0)
+                .metadata()
+                .get("adjusted_to_utc")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            file.arrow_schema()
+                .field(1)
+                .metadata()
+                .get("adjusted_to_utc")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            file.arrow_schema()
+                .field(2)
+                .metadata()
+                .get("adjusted_to_utc")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            file.arrow_schema()
+                .field(3)
+                .metadata()
+                .get("adjusted_to_utc"),
+            None
+        );
+        let batches: Vec<RecordBatch> = file
+            .scan(crate::reader::ScanOptions::new())
+            .unwrap()
+            .into_reader(duck_like_bytes)
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(batches.len(), 1);
+
+        // Re-write through ParquetWriter (both with and without ARROW:schema)
+        // and verify wire LogicalType::Time preserves is_adjusted_to_utc.
+        for embed in [false, true] {
+            let mut rw = ParquetWriter::try_new_with(
+                Vec::new(),
+                batches[0].schema(),
+                WriteOptions::new().with_embed_arrow_schema(embed),
+            )
+            .unwrap();
+            rw.write(&batches[0]).unwrap();
+            let (_, out_bytes) = rw.finish_into_inner().unwrap();
+            let footer = decode_footer(&out_bytes, &MetadataOptions::new()).unwrap();
+            let pq = footer.schema();
+            assert_eq!(
+                pq.column(0).logical_type(),
+                Some(&LogicalType::time(true, PqTimeUnit::MILLIS)),
+                "embed={embed}"
+            );
+            assert_eq!(
+                pq.column(1).logical_type(),
+                Some(&LogicalType::time(true, PqTimeUnit::MICROS)),
+                "embed={embed}"
+            );
+            assert_eq!(
+                pq.column(2).logical_type(),
+                Some(&LogicalType::time(true, PqTimeUnit::NANOS)),
+                "embed={embed}"
+            );
+            assert_eq!(
+                pq.column(3).logical_type(),
+                Some(&LogicalType::time(false, PqTimeUnit::MICROS)),
+                "embed={embed}"
+            );
+        }
+    }
 }

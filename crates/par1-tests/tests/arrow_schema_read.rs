@@ -223,7 +223,13 @@ fn our_levels(mapping: &ArrowSchemaMapping) -> Levels {
 /// with `DayTime`), and a dictionary of values no writer writes as a
 /// dictionary (a dictionary) is its values.
 fn expected_type(data_type: &DataType, hinted: bool) -> DataType {
-    let field = |f: &FieldRef| Arc::new(expected_field(f, hinted));
+    let field = |f: &FieldRef| {
+        Arc::new(
+            f.as_ref()
+                .clone()
+                .with_data_type(expected_type(f.data_type(), hinted)),
+        )
+    };
     match data_type {
         DataType::Interval(IntervalUnit::DayTime) if !hinted => {
             DataType::Interval(IntervalUnit::MonthDayNano)
@@ -245,18 +251,128 @@ fn expected_type(data_type: &DataType, hinted: bool) -> DataType {
     }
 }
 
-fn expected_field(field: &Field, hinted: bool) -> Field {
-    field
-        .clone()
-        .with_data_type(expected_type(field.data_type(), hinted))
+/// Returns the UTC-adjustment flag (`Some(true)` / `Some(false)`) for valid
+/// Parquet `TIME` columns (including legacy `TIME_MILLIS` / `TIME_MICROS`),
+/// or `None` otherwise.
+fn parquet_time_utc_flag(leaf: &PrimitiveType) -> Option<bool> {
+    match (
+        leaf.physical_type(),
+        leaf.logical_type(),
+        leaf.converted_type(),
+    ) {
+        (PhysicalType::INT32, Some(LogicalType::Time(time)), _)
+            if time.unit == par1_format::types::TimeUnit::MILLIS =>
+        {
+            Some(time.is_adjusted_to_utc)
+        }
+        (PhysicalType::INT32, None, Some(ConvertedType::TIME_MILLIS)) => Some(true),
+        (PhysicalType::INT64, Some(LogicalType::Time(time)), _)
+            if matches!(
+                time.unit,
+                par1_format::types::TimeUnit::MICROS | par1_format::types::TimeUnit::NANOS
+            ) =>
+        {
+            Some(time.is_adjusted_to_utc)
+        }
+        (PhysicalType::INT64, None, Some(ConvertedType::TIME_MICROS)) => Some(true),
+        _ => None,
+    }
 }
 
-fn expected_schema(schema: &Schema, hinted: bool) -> Schema {
+fn expected_field(
+    field: &Field,
+    node: &ParquetField,
+    parquet: &SchemaDescriptor,
+    hinted: bool,
+) -> Field {
+    let data_type = match (field.data_type(), node.kind()) {
+        (DataType::Struct(fields), ParquetFieldKind::Struct { children })
+            if fields.len() == children.len() =>
+        {
+            DataType::Struct(
+                fields
+                    .iter()
+                    .zip(children)
+                    .map(|(f, n)| Arc::new(expected_field(f, n, parquet, hinted)))
+                    .collect(),
+            )
+        }
+        (DataType::List(f), ParquetFieldKind::List { element }) => {
+            DataType::List(Arc::new(expected_field(f, element, parquet, hinted)))
+        }
+        (DataType::LargeList(f), ParquetFieldKind::List { element }) => {
+            DataType::LargeList(Arc::new(expected_field(f, element, parquet, hinted)))
+        }
+        (DataType::ListView(f), ParquetFieldKind::List { element }) => {
+            DataType::ListView(Arc::new(expected_field(f, element, parquet, hinted)))
+        }
+        (DataType::LargeListView(f), ParquetFieldKind::List { element }) => {
+            DataType::LargeListView(Arc::new(expected_field(f, element, parquet, hinted)))
+        }
+        (DataType::FixedSizeList(f, n), ParquetFieldKind::List { element }) => {
+            DataType::FixedSizeList(Arc::new(expected_field(f, element, parquet, hinted)), *n)
+        }
+        (DataType::Map(entries, sorted), ParquetFieldKind::Map { key, value }) => {
+            if let DataType::Struct(kv) = entries.data_type()
+                && kv.len() == 2
+            {
+                let k = Arc::new(expected_field(&kv[0], key, parquet, hinted));
+                let v = Arc::new(expected_field(&kv[1], value, parquet, hinted));
+                DataType::Map(
+                    Arc::new(
+                        entries
+                            .as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(Fields::from(vec![k, v]))),
+                    ),
+                    *sorted,
+                )
+            } else {
+                expected_type(field.data_type(), hinted)
+            }
+        }
+        _ => expected_type(field.data_type(), hinted),
+    };
+    let mut out = field.clone().with_data_type(data_type);
+    if let ParquetFieldKind::Primitive { leaf } = node.kind() {
+        let meta_btree: std::collections::BTreeMap<String, String> = out
+            .metadata()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        match parquet_time_utc_flag(parquet.column(*leaf).primitive()) {
+            Some(true) if !par1_ir::schema::time_adjusted_to_utc(&meta_btree) => {
+                let mut meta = out.metadata().clone();
+                meta.insert(
+                    par1_ir::schema::ADJUSTED_TO_UTC_META_KEY.to_string(),
+                    "true".to_string(),
+                );
+                out = out.with_metadata(meta);
+            }
+            Some(false) if par1_ir::schema::time_adjusted_to_utc(&meta_btree) => {
+                let mut meta = out.metadata().clone();
+                meta.remove(par1_ir::schema::ADJUSTED_TO_UTC_META_KEY);
+                out = out.with_metadata(meta);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn expected_schema(
+    schema: &Schema,
+    hinted: bool,
+    parquet: &SchemaDescriptor,
+    nodes: &[ParquetField],
+) -> Schema {
+    assert_eq!(schema.fields().len(), nodes.len());
     Schema::new_with_metadata(
         schema
             .fields()
             .iter()
-            .map(|f| expected_field(f, hinted))
+            .zip(nodes)
+            .map(|(f, n)| expected_field(f, n, parquet, hinted))
             .collect::<Vec<_>>(),
         schema.metadata().clone(),
     )
@@ -268,7 +384,7 @@ fn assert_agrees(schema: &SchemaDescriptor, kv: Option<&[KeyValue]>, what: &str)
     let ours = parquet_to_arrow(schema, kv, &ArrowSchemaOptions::default());
     match (ours, theirs(schema, kv)) {
         (Ok(ours), Ok((theirs, levels))) => {
-            let expected = expected_schema(&theirs, kv.is_some());
+            let expected = expected_schema(&theirs, kv.is_some(), schema, ours.fields());
             assert_eq!(ours.schema().as_ref(), &expected, "{what}");
             assert_eq!(our_levels(&ours), levels, "levels of {what}");
             true
@@ -1578,7 +1694,7 @@ fn projections_keep_parents() {
         let theirs = parquet::arrow::parquet_to_arrow_schema_by_columns(&pq, mask, None).unwrap();
         assert_eq!(
             projected.schema().as_ref(),
-            &expected_schema(&theirs, false),
+            &expected_schema(&theirs, false, &parquet, projected.fields()),
             "{leaves:?}"
         );
         let mut sorted = expanded.clone();
@@ -1645,7 +1761,7 @@ fn projections_of_maps_keep_the_key_and_prune_the_value() {
         let theirs = parquet::arrow::parquet_to_arrow_schema_by_columns(&pq, mask, None).unwrap();
         assert_eq!(
             projected.schema().as_ref(),
-            &expected_schema(&theirs, false),
+            &expected_schema(&theirs, false, &parquet, projected.fields()),
             "{leaves:?}"
         );
         for leaf in 0..8 {
@@ -1891,7 +2007,7 @@ fn random_parquet_schemas_match_arrow_rs_or_differ_on_purpose() {
             (Ok(ours), Ok((theirs, levels))) => {
                 assert_eq!(
                     ours.schema().as_ref(),
-                    &expected_schema(&theirs, false),
+                    &expected_schema(&theirs, false, &schema, ours.fields()),
                     "#{i} {schema:?}"
                 );
                 assert_eq!(our_levels(&ours), levels, "#{i} {schema:?}");
@@ -2640,5 +2756,189 @@ fn wide_embedded_schemas_decode() {
     ] {
         let value = embedded(&schema).pop().unwrap().into_parts().1.unwrap();
         assert_eq!(decode_arrow_schema(&value).unwrap(), schema);
+    }
+}
+
+#[cfg(feature = "ipc")]
+#[test]
+fn utc_time_preserves_adjusted_to_utc_metadata_and_round_trips() {
+    use DataType::*;
+
+    let parquet = descriptor(
+        "message m {
+            optional int32 t_ms_utc (TIME(MILLIS,true));
+            optional int64 t_us_utc (TIME(MICROS,true));
+            optional int64 t_ns_utc (TIME(NANOS,true));
+            optional int32 t_ms_naive (TIME(MILLIS,false));
+            optional int64 t_us_naive (TIME(MICROS,false));
+            optional int64 t_ns_naive (TIME(NANOS,false));
+            optional int32 t_legacy_ms (TIME_MILLIS);
+            optional int64 t_legacy_us (TIME_MICROS);
+            optional group l (LIST) { repeated group list { optional int64 element (TIME(MICROS,true)); } }
+        }",
+    );
+    let mapping = convert(&parquet);
+    let key = par1_ir::schema::ADJUSTED_TO_UTC_META_KEY;
+    let meta_val = |idx: usize| {
+        mapping
+            .schema()
+            .field(idx)
+            .metadata()
+            .get(key)
+            .map(String::as_str)
+    };
+    assert_eq!(meta_val(0), Some("true"));
+    assert_eq!(meta_val(1), Some("true"));
+    assert_eq!(meta_val(2), Some("true"));
+    assert_eq!(meta_val(3), None);
+    assert_eq!(meta_val(4), None);
+    assert_eq!(meta_val(5), None);
+    assert_eq!(meta_val(6), Some("true"));
+    assert_eq!(meta_val(7), Some("true"));
+    let List(elem) = mapping.schema().field(8).data_type() else {
+        panic!("expected list");
+    };
+    assert_eq!(elem.metadata().get(key).map(String::as_str), Some("true"));
+
+    // Roundtrip back to Parquet schema preserves exact is_adjusted_to_utc flags.
+    let rewritten = arrow_to_parquet_schema(mapping.schema(), false, None).unwrap();
+    let expected = [true, true, true, false, false, false, true, true, true];
+    for (i, &want_utc) in expected.iter().enumerate() {
+        let Some(LogicalType::Time(t)) = rewritten.column(i).logical_type() else {
+            panic!("expected LogicalType::Time on col {i}");
+        };
+        assert_eq!(t.is_adjusted_to_utc, want_utc, "col {i}");
+    }
+
+    // Embedded ARROW:schema hints: preserve truthy `""`, fill missing or
+    // incompatible-type hints on UTC TIME (including dictionary-wrapped),
+    // strip contradictory truthy hints on naive TIME, and keep absent/falsy
+    // hints on naive TIME.
+    let hint_pq = descriptor(
+        "message h {
+            optional int64 keep_empty (TIME(MICROS,true));
+            optional int64 fill_missing (TIME(MICROS,true));
+            optional int64 dict_utc (TIME(MICROS,true));
+            optional int64 bad_type_utc (TIME(MICROS,true));
+            optional int64 naive_col (TIME(MICROS,false));
+            optional int64 naive_true (TIME(MICROS,false));
+            optional int64 naive_empty (TIME(MICROS,false));
+            optional int64 naive_false (TIME(MICROS,false));
+        }",
+    );
+    let hint_schema = Schema::new(vec![
+        Field::new("keep_empty", Time64(TimeUnit::Microsecond), true)
+            .with_metadata(HashMap::from([(key.to_string(), String::new())])),
+        Field::new("fill_missing", Time64(TimeUnit::Microsecond), true),
+        Field::new(
+            "dict_utc",
+            Dictionary(Box::new(Int8), Box::new(Time64(TimeUnit::Microsecond))),
+            true,
+        ),
+        Field::new("bad_type_utc", Utf8, true),
+        Field::new("naive_col", Time64(TimeUnit::Microsecond), true),
+        Field::new("naive_true", Time64(TimeUnit::Microsecond), true)
+            .with_metadata(HashMap::from([(key.to_string(), "true".to_string())])),
+        Field::new("naive_empty", Time64(TimeUnit::Microsecond), true)
+            .with_metadata(HashMap::from([(key.to_string(), String::new())])),
+        Field::new("naive_false", Time64(TimeUnit::Microsecond), true)
+            .with_metadata(HashMap::from([(key.to_string(), "false".to_string())])),
+    ]);
+    let hinted = parquet_to_arrow(
+        &hint_pq,
+        Some(&embedded(&hint_schema)),
+        &ArrowSchemaOptions::default(),
+    )
+    .unwrap();
+    let hinted_val = |idx: usize| {
+        hinted
+            .schema()
+            .field(idx)
+            .metadata()
+            .get(key)
+            .map(String::as_str)
+    };
+    assert_eq!(hinted_val(0), Some(""));
+    assert_eq!(hinted_val(1), Some("true"));
+    assert_eq!(hinted_val(2), Some("true"));
+    assert_eq!(
+        hinted.schema().field(3).data_type(),
+        &Time64(TimeUnit::Microsecond)
+    );
+    assert_eq!(hinted_val(3), Some("true"));
+    assert_eq!(hinted_val(4), None);
+    assert_eq!(hinted_val(5), None);
+    assert_eq!(hinted_val(6), None);
+    assert_eq!(hinted_val(7), Some("false"));
+
+    // Corrupt/fallback physical + TIME pairings decoded from Thrift
+    // SchemaElements fall back to plain physical Arrow types with no
+    // adjusted_to_utc metadata.
+    let make_elem = |name: &'static str,
+                     physical_type: PhysicalType,
+                     logical_type: Option<LogicalType>,
+                     converted_type: Option<ConvertedType>| {
+        par1_format::schema::SchemaElement {
+            physical_type: Some(physical_type),
+            type_length: None,
+            repetition: Some(par1_format::types::Repetition::OPTIONAL),
+            name,
+            num_children: None,
+            converted_type,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical_type,
+        }
+    };
+    let corrupt_root = par1_format::schema::schema_from_elements(vec![
+        par1_format::schema::SchemaElement {
+            physical_type: None,
+            type_length: None,
+            repetition: None,
+            name: "corrupt",
+            num_children: Some(3),
+            converted_type: None,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical_type: None,
+        },
+        make_elem(
+            "i32_micros",
+            PhysicalType::INT32,
+            Some(LogicalType::time(
+                true,
+                par1_format::types::TimeUnit::MICROS,
+            )),
+            None,
+        ),
+        make_elem(
+            "i64_millis",
+            PhysicalType::INT64,
+            Some(LogicalType::time(
+                true,
+                par1_format::types::TimeUnit::MILLIS,
+            )),
+            None,
+        ),
+        make_elem(
+            "bin_time_millis",
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::time(
+                true,
+                par1_format::types::TimeUnit::MILLIS,
+            )),
+            Some(ConvertedType::TIME_MILLIS),
+        ),
+    ])
+    .unwrap();
+    let corrupt_pq = SchemaDescriptor::new(corrupt_root);
+    let corrupt_mapped = convert(&corrupt_pq);
+    assert_eq!(corrupt_mapped.schema().field(0).data_type(), &Int32);
+    assert_eq!(corrupt_mapped.schema().field(1).data_type(), &Int64);
+    assert_eq!(corrupt_mapped.schema().field(2).data_type(), &Binary);
+    for i in 0..3 {
+        assert_eq!(corrupt_mapped.schema().field(i).metadata().get(key), None);
     }
 }

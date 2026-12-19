@@ -10,6 +10,34 @@ const DECIMAL64_MAX_PRECISION: u8 = 18;
 const DECIMAL128_MAX_PRECISION: u8 = 38;
 const DECIMAL256_MAX_PRECISION: u8 = 76;
 
+/// Returns the UTC-adjustment flag (`Some(true)` or `Some(false)`) when `leaf`
+/// is a valid Parquet `TIME` column, or `None` for non-`TIME` columns and
+/// invalid physical/`TIME` pairings.
+///
+/// Legacy `ConvertedType::TIME_MILLIS` (`INT32`) and `TIME_MICROS` (`INT64`)
+/// without a `LogicalType` return `Some(true)` per the Parquet specification.
+pub(crate) fn time_utc_flag(leaf: &PrimitiveType) -> Option<bool> {
+    match (
+        leaf.physical_type(),
+        leaf.logical_type(),
+        leaf.converted_type(),
+    ) {
+        (PhysicalType::INT32, Some(LogicalType::Time(time)), _)
+            if time.unit == TimeUnit::MILLIS =>
+        {
+            Some(time.is_adjusted_to_utc)
+        }
+        (PhysicalType::INT32, None, Some(ConvertedType::TIME_MILLIS)) => Some(true),
+        (PhysicalType::INT64, Some(LogicalType::Time(time)), _)
+            if matches!(time.unit, TimeUnit::MICROS | TimeUnit::NANOS) =>
+        {
+            Some(time.is_adjusted_to_utc)
+        }
+        (PhysicalType::INT64, None, Some(ConvertedType::TIME_MICROS)) => Some(true),
+        _ => None,
+    }
+}
+
 /// Returns the default [`IrType`] for `leaf` without options or hints: `INT96`
 /// maps to `Timestamp(Nanosecond, None)`, strings to `Utf8`, and byte arrays to
 /// `Binary`.
