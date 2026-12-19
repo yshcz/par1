@@ -536,3 +536,144 @@ fn logical_types_not_defined_on_the_physical_type_are_ignored() {
     .unwrap();
     assert_eq!(again.arrow_schema(), metadata.arrow_schema());
 }
+
+/// All-null `Encoding::RLE` `BOOLEAN` pages written by `par1-writer` (v1 and
+/// v2, flat and nested, uncompressed and ZSTD) carry the mandatory 4-byte
+/// little-endian length prefix `[0, 0, 0, 0]` and roundtrip through both
+/// `par1` and `arrow-rs`; stripping those 4 bytes from the v2 value section
+/// causes both readers to fail.
+#[test]
+fn rle_boolean_all_null_pages_require_length_prefix() {
+    use arrow_array::BooleanArray;
+    use arrow_array::builder::{BooleanBuilder, ListBuilder};
+    use par1_arrow::writer::{DataPageVersion, ParquetWriter, WriteOptions};
+    use par1_format::errors::ParquetErrorKind;
+    use par1_format::page_header::{DataPageV2Header, encode_data_page_v2_header};
+    use par1_format::types::{Compression as ParCompression, ZstdLevel};
+
+    let flat_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)]));
+    let flat_batch = RecordBatch::try_new(
+        Arc::clone(&flat_schema),
+        vec![Arc::new(BooleanArray::from(vec![None; 16])) as ArrayRef],
+    )
+    .unwrap();
+
+    let mut list_builder = ListBuilder::new(BooleanBuilder::new());
+    for _ in 0..4 {
+        list_builder.values().append_null();
+        list_builder.values().append_null();
+        list_builder.append(true);
+    }
+    list_builder.append_null();
+    let list_array: ArrayRef = Arc::new(list_builder.finish());
+    let list_schema = Arc::new(Schema::new(vec![Field::new(
+        "bs",
+        list_array.data_type().clone(),
+        true,
+    )]));
+    let list_batch = RecordBatch::try_new(Arc::clone(&list_schema), vec![list_array]).unwrap();
+
+    let mut uncompressed_v2_flat: Option<Bytes> = None;
+
+    for version in [DataPageVersion::V1, DataPageVersion::V2] {
+        for codec in [
+            ParCompression::UNCOMPRESSED,
+            ParCompression::ZSTD(ZstdLevel::default()),
+        ] {
+            for (label, batch) in [("flat", &flat_batch), ("list", &list_batch)] {
+                let opts = WriteOptions::new()
+                    .with_data_page_version(version)
+                    .with_encoding(ParEncoding::RLE)
+                    .with_compression(codec)
+                    .with_statistics(par1_arrow::writer::StatisticsLevel::None)
+                    .with_offset_index(false);
+                let mut out = Vec::new();
+                let mut writer =
+                    ParquetWriter::try_new_with(&mut out, batch.schema(), opts).unwrap();
+                writer.write(batch).unwrap();
+                writer.finish().unwrap();
+                let file = Bytes::from(out);
+
+                assert_rows(
+                    &ours(&file).unwrap(),
+                    batch,
+                    &format!("par1 {label} {version:?} {codec:?}"),
+                );
+                assert_rows(
+                    &theirs(&file).unwrap(),
+                    batch,
+                    &format!("arrow-rs {label} {version:?} {codec:?}"),
+                );
+
+                if version == DataPageVersion::V2
+                    && codec == ParCompression::UNCOMPRESSED
+                    && label == "flat"
+                {
+                    uncompressed_v2_flat = Some(file);
+                }
+            }
+        }
+    }
+
+    // Verify the raw uncompressed v2 page body ends with `[0, 0, 0, 0]`, then
+    // rewrite the page without that 4-byte length prefix and confirm both
+    // readers reject the truncated RLE boolean value section.
+    let file = uncompressed_v2_flat.expect("captured uncompressed v2 flat file");
+    let (footer_start, metadata) = footer(&file);
+    let chunk = metadata.row_groups()[0].column(0);
+    let page_offset = chunk.data_page_offset() as usize;
+    let (page_hdr, header_len) =
+        decode_page_header(&file[page_offset..], &PageHeaderOptions::new()).unwrap();
+    let body = &file[page_offset + header_len..page_offset + header_len + page_hdr.compressed_size];
+    let PageKind::DataPageV2(v2) = page_hdr.kind else {
+        panic!("expected DataPageV2, got {:?}", page_hdr.kind);
+    };
+    assert_eq!(v2.encoding.known(), Some(ParEncoding::RLE));
+    let levels_len = v2.rep_levels_byte_len as usize + v2.def_levels_byte_len as usize;
+    assert_eq!(&body[levels_len..], &[0, 0, 0, 0]);
+
+    let levels_only = &body[..levels_len];
+    let mut stripped_page = Vec::new();
+    encode_data_page_v2_header(
+        &mut stripped_page,
+        &DataPageV2Header {
+            uncompressed_size: levels_only.len(),
+            compressed_size: levels_only.len(),
+            crc: None,
+            num_values: v2.num_values,
+            num_nulls: v2.num_nulls.unwrap(),
+            num_rows: v2.num_rows,
+            encoding: ParEncoding::RLE,
+            def_levels_byte_len: v2.def_levels_byte_len,
+            rep_levels_byte_len: v2.rep_levels_byte_len,
+            is_compressed: false,
+            statistics: None,
+        },
+    )
+    .unwrap();
+    stripped_page.extend_from_slice(levels_only);
+
+    let mut data = file[..page_offset].to_vec();
+    data.extend_from_slice(&stripped_page);
+    let mut edited = metadata.clone();
+    let mut row_groups = edited.row_groups().to_vec();
+    row_groups[0]
+        .column_mut(0)
+        .set_total_compressed_size(stripped_page.len() as i64);
+    row_groups[0]
+        .column_mut(0)
+        .set_total_uncompressed_size(stripped_page.len() as i64);
+    edited.set_row_groups(row_groups.into());
+    assert_eq!(page_offset + header_len + body.len(), footer_start);
+    let truncated_file = with_footer(&data, &edited);
+
+    let err = ours(&truncated_file).unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::EOF(_)),
+        "expected EOF from par1 on 0-byte RLE boolean value section, got {err:?}"
+    );
+    assert!(
+        theirs(&truncated_file).is_err(),
+        "expected arrow-rs to reject 0-byte RLE boolean value section"
+    );
+}

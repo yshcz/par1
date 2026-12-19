@@ -1704,3 +1704,128 @@ fn truncated_plain_utf8_precedes_eof() {
         }
     }
 }
+
+/// Parquet requires the 4-byte little-endian length prefix on every
+/// `Encoding::RLE` boolean data page (v1 and v2), including all-null pages
+/// (`[0, 0, 0, 0]`).
+#[test]
+fn rle_boolean_pages_require_length_prefix() {
+    use arrow_schema::DataType as D;
+    use par1_format::errors::ParquetErrorKind;
+
+    let optional = column(PhysicalType::BOOLEAN, 1, 0);
+    let required = column(PhysicalType::BOOLEAN, 0, 0);
+    let none = CompressionCodec::UNCOMPRESSED;
+    let targets = [
+        D::Boolean,
+        D::Dictionary(Box::new(D::Int8), Box::new(D::Boolean)),
+    ];
+
+    let v1_optional = |values_section: &[u8]| {
+        let mut body = v1_levels(&rle_run(4, 0));
+        body.extend_from_slice(values_section);
+        plain_v1(4, Encoding::RLE, &body)
+    };
+    let v2_optional = |values_section: &[u8]| {
+        let levels = rle_run(4, 0);
+        let mut chunk = Vec::new();
+        encode_data_page_v2_header(
+            &mut chunk,
+            &DataPageV2Header {
+                uncompressed_size: levels.len() + values_section.len(),
+                compressed_size: levels.len() + values_section.len(),
+                crc: None,
+                num_values: 4,
+                num_nulls: 4,
+                num_rows: 4,
+                encoding: Encoding::RLE,
+                def_levels_byte_len: levels.len() as u32,
+                rep_levels_byte_len: 0,
+                is_compressed: false,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        chunk.extend_from_slice(&levels);
+        chunk.extend_from_slice(values_section);
+        chunk
+    };
+    let v2_required = |values_section: &[u8]| {
+        let mut chunk = Vec::new();
+        encode_data_page_v2_header(
+            &mut chunk,
+            &DataPageV2Header {
+                uncompressed_size: values_section.len(),
+                compressed_size: values_section.len(),
+                crc: None,
+                num_values: 4,
+                num_nulls: 0,
+                num_rows: 4,
+                encoding: Encoding::RLE,
+                def_levels_byte_len: 0,
+                rep_levels_byte_len: 0,
+                is_compressed: false,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        chunk.extend_from_slice(values_section);
+        chunk
+    };
+
+    // Truncated length prefix (0..=3 bytes) and overrun declared length must
+    // fail with EOF across both v1 and v2, optional all-null and required.
+    let invalid_sections: &[&[u8]] = &[&[], &[0], &[0, 0], &[0, 0, 0], &[5, 0, 0, 0, 0x02, 0x01]];
+    for &section in invalid_sections {
+        for target in &targets {
+            for (label, chunk, col) in [
+                ("v1 optional all-null", v1_optional(section), &optional),
+                ("v2 optional all-null", v2_optional(section), &optional),
+                (
+                    "v1 required",
+                    plain_v1(4, Encoding::RLE, section),
+                    &required,
+                ),
+                ("v2 required", v2_required(section), &required),
+            ] {
+                let mut r = reader(chunk, col, &meta(4, none), target).unwrap();
+                let err = r.read(4).unwrap_err();
+                assert!(
+                    matches!(err.kind(), ParquetErrorKind::EOF(_)),
+                    "{label} target={target:?} section={section:?}: expected EOF, got {err:?}"
+                );
+            }
+        }
+    }
+
+    // Valid 4-byte zero length prefix `[0, 0, 0, 0]` on all-null v1 and v2
+    // pages decodes 4 nulls cleanly.
+    for target in &targets {
+        for (label, chunk) in [
+            ("v1 optional all-null", v1_optional(&[0, 0, 0, 0])),
+            ("v2 optional all-null", v2_optional(&[0, 0, 0, 0])),
+        ] {
+            let mut r = reader(chunk, &optional, &meta(4, none), target).unwrap();
+            let array = r.read(4).unwrap();
+            assert_eq!(array.len(), 4, "{label} target={target:?}");
+            assert_eq!(array.null_count(), 4, "{label} target={target:?}");
+        }
+    }
+
+    // Valid non-null RLE boolean payload: 4-byte length = 2, bit-packed run
+    // of 1 group (header 0x03) with LSB-first bits 0b1101 = [T, F, T, T].
+    let valid_rle = &[2, 0, 0, 0, 0x03, 0b0000_1101];
+    for (label, chunk) in [
+        ("v1 required", plain_v1(4, Encoding::RLE, valid_rle)),
+        ("v2 required", v2_required(valid_rle)),
+    ] {
+        let mut r = reader(chunk, &required, &meta(4, none), &D::Boolean).unwrap();
+        let array = r.read(4).unwrap();
+        let bools: Vec<Option<bool>> = array.as_boolean().iter().collect();
+        assert_eq!(
+            bools,
+            vec![Some(true), Some(false), Some(true), Some(true)],
+            "{label}"
+        );
+    }
+}
