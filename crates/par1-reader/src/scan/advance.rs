@@ -14,7 +14,7 @@ use super::row_group::{BloomStage, PageIndexStage, ScanPhase};
 use super::{ParquetScan, ScanPoll};
 use crate::decode::FilterRuntime;
 use crate::metadata::PageIndexProvider;
-use crate::selection::RowSelection;
+use crate::selection::{RowSelection, SelectionRepr};
 
 /// Internal step result of [`ParquetScan::advance`].
 enum AdvanceStep {
@@ -187,13 +187,7 @@ impl ParquetScan {
         }
 
         let rg_rows = self.row_count(row_group)?;
-        if rg_rows == 0 {
-            self.plan.pop_front();
-            return Ok(self.skipped(row_group, SkipReason::Empty));
-        }
-        if let Some(sel) = &planned.selection
-            && sel.selected_rows() == 0
-        {
+        if rg_rows == 0 || matches!(planned.selection.repr(), SelectionRepr::None(_)) {
             self.plan.pop_front();
             return Ok(self.skipped(row_group, SkipReason::Empty));
         }
@@ -206,7 +200,8 @@ impl ParquetScan {
             self.adaptive.sync_dynamic_generations(plan);
         }
 
-        // Row-group statistics pruning (0 I/O).
+        // Row-group statistics pruning (0 I/O) runs before `verify_bitmap()` so
+        // stats-excluded row groups skip full bitmap popcounting.
         let filters = match self.prune_rg_filters(&planned) {
             RgFilterPrune::Keep(filters) => filters,
             RgFilterPrune::Skip(reason) => {
@@ -215,9 +210,18 @@ impl ParquetScan {
             }
         };
 
-        let base_selection = planned
-            .selection
-            .unwrap_or_else(|| RowSelection::all(rg_rows));
+        #[cfg(test)]
+        if planned.selection.is_unverified_bitmap() {
+            self.total_bitmap_verifications += 1;
+        }
+        let base_selection = planned.selection.clone().verify_bitmap();
+        if base_selection.selects_none() {
+            self.plan.pop_front();
+            return Ok(self.skipped(row_group, SkipReason::Empty));
+        }
+        if let Some(front) = self.plan.entries.front_mut() {
+            front.selection = base_selection.clone();
+        }
 
         // Whole-SBBF bloom filter pruning (when enabled and eligible).
         match self.try_start_bloom_stage(planned.plan_idx, row_group, base_selection, filters)? {

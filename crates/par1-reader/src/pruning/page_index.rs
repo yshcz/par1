@@ -264,7 +264,7 @@ pub(crate) fn prune_pages(
                     true
                 } else {
                     match (static_sel, initial_selection) {
-                        (Some(s), Some(init)) => init.intersect(&s).selects_none(),
+                        (Some(s), Some(init)) => !init.intersects(&s),
                         (Some(s), None) => s.selects_none(),
                         (None, Some(init)) => init.selects_none(),
                         (None, None) => false,

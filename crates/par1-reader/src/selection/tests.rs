@@ -84,18 +84,37 @@ fn native_masks_keep_bit_window_and_selection_ranks() {
 
 /// The invariants of the representation, and its counts against `model`.
 fn check(s: &RowSelection, model: &[bool]) {
+    match s.repr() {
+        SelectionRepr::All(len) => assert!(*len > 0 && *len == model.len()),
+        SelectionRepr::None(len) => assert_eq!(*len, model.len()),
+        SelectionRepr::Range { len, rows } => {
+            assert_eq!(*len, model.len());
+            assert!(rows.start < rows.end && rows.end <= *len);
+            assert!(!(rows.start == 0 && rows.end == *len));
+        }
+        SelectionRepr::Ranges { len, rows } => {
+            assert_eq!(*len, model.len());
+            assert!(rows.len() >= 2);
+            assert!(rows.iter().all(|r| r.start < r.end && r.end <= *len));
+            assert!(rows.windows(2).all(|w| w[0].end < w[1].start));
+        }
+        SelectionRepr::Bitmap(buf) => {
+            assert!(!buf.is_empty());
+            assert_eq!(buf.len(), model.len());
+        }
+    }
     assert_eq!(bools(s), model);
     assert_eq!(s.total_rows(), model.len());
     let selected = model.iter().filter(|&&b| b).count();
     assert_eq!(s.selected_rows(), selected);
     assert_eq!(s.selects_none(), selected == 0);
     assert_eq!(s.selects_all(), selected == model.len());
+    assert_eq!(s.to_mask().mask().known_valid_count(), Some(selected));
     let runs: Vec<RowSelector> = s.selectors().collect();
-    assert_eq!(runs, s.selectors);
+    assert!(runs.iter().all(|r| r.count > 0));
+    assert!(runs.windows(2).all(|w| w[0].skip != w[1].skip));
+    assert_eq!(runs.iter().map(|r| r.count).sum::<usize>(), s.total_rows());
     assert_eq!(RowSelection::from_selectors(runs), *s);
-    assert!(s.selectors.iter().all(|r| r.count > 0));
-    assert!(s.selectors.windows(2).all(|w| w[0].skip != w[1].skip));
-    assert_eq!(s.selectors.iter().map(|r| r.count).sum::<usize>(), s.total);
 }
 
 fn padded(mask: &[bool], len: usize) -> Vec<bool> {
@@ -134,7 +153,7 @@ fn basics() {
         },
     ]);
     check(&s, &[false, false, false, true, true, true]);
-    assert_eq!(s.selectors.len(), 2);
+    assert_eq!(s.selectors().len(), 2);
     let r = RowSelection::from_ranges(10, [7..20, 1..3, 2..4, 9..9, 12..15]);
     check(
         &r,
@@ -793,5 +812,515 @@ fn mask_slice_last_selected_and_truncate_model() {
                 }
             }
         }
+    }
+}
+
+/// Builds an unverified `BitBuf` sliced at `bit_offset` surrounded by dirty
+/// `outer_bit` bits outside the logical window.
+fn dirty_offset_bit_buf(bits: &[bool], bit_offset: usize, outer_bit: bool) -> BitBuf {
+    let suffix = 19usize;
+    let mut builder = BitBuilder::new(bit_offset + bits.len() + suffix);
+    builder.append_n(bit_offset, outer_bit);
+    builder.append_slice(bits);
+    builder.append_n(suffix, outer_bit);
+    let sliced = builder
+        .finish_bit_buf()
+        .into_slice(bit_offset, bits.len())
+        .unwrap();
+    if !bits.is_empty() {
+        assert_eq!(sliced.known_set_count(), None);
+    }
+    sliced
+}
+
+/// Converts a boolean model into its canonical non-bitmap `RowSelection`
+/// (`All` / `None` / `Range` / `Ranges`).
+fn canonical_ranges_selection(model: &[bool]) -> RowSelection {
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < model.len() {
+        if model[i] {
+            let start = i;
+            while i < model.len() && model[i] {
+                i += 1;
+            }
+            ranges.push(start..i);
+        } else {
+            i += 1;
+        }
+    }
+    RowSelection::from_ranges(model.len(), ranges)
+}
+
+fn ref_selected_bounds(model: &[bool]) -> Range<usize> {
+    let Some(first) = model.iter().position(|&b| b) else {
+        return 0..0;
+    };
+    let last = model.iter().rposition(|&b| b).unwrap();
+    first..last + 1
+}
+
+fn ref_any_selected_in(model: &[bool], range: Range<usize>) -> bool {
+    let s = range.start;
+    let e = range.end.min(model.len());
+    s < e && model[s..e].iter().any(|&b| b)
+}
+
+fn ref_is_remaining_contiguous(model: &[bool], cursor: usize) -> bool {
+    let rest = &model[cursor..];
+    let rem_sel = rest.iter().filter(|&&b| b).count();
+    rem_sel == 0 || rest[..rem_sel].iter().all(|&b| b)
+}
+
+fn ref_take_leading_skip(model: &[bool], cursor: usize) -> usize {
+    model[cursor..]
+        .iter()
+        .position(|&b| b)
+        .unwrap_or(model.len() - cursor)
+}
+
+/// Per-row reference implementation of `take_window_stopping_at` matching the
+/// maximal internal zero-run contract.
+fn ref_stop_cap(
+    model: &[bool],
+    cursor: usize,
+    max_len: usize,
+    min_gap_len: usize,
+    mut stop_at_skip: impl FnMut(Range<usize>) -> bool,
+) -> usize {
+    let cap = max_len.min(model.len() - cursor);
+    if cap == 0 {
+        return 0;
+    }
+    let min_gap = min_gap_len.max(1);
+    let win_end = cursor + cap;
+    let mut i = cursor;
+    // Leading skip run starting at pos == 0 is not an internal skip.
+    while i < win_end && !model[i] {
+        i += 1;
+    }
+    while i < win_end {
+        if model[i] {
+            i += 1;
+            continue;
+        }
+        let gap_start = i;
+        let mut gap_end = i;
+        while gap_end < model.len() && !model[gap_end] {
+            gap_end += 1;
+        }
+        if gap_end - gap_start >= min_gap && stop_at_skip(gap_start..gap_end) {
+            return gap_start - cursor;
+        }
+        i = gap_end;
+    }
+    cap
+}
+
+fn ref_peek_next_selected_range(
+    model: &[bool],
+    cursor: usize,
+    max_len: usize,
+    min_gap_len: usize,
+    stop_at_skip: impl FnMut(Range<usize>) -> bool,
+) -> Option<Range<usize>> {
+    if max_len == 0 || cursor >= model.len() {
+        return None;
+    }
+    let lead = ref_take_leading_skip(model, cursor);
+    let start = cursor + lead;
+    if start >= model.len() {
+        return None;
+    }
+    let eff_cap = ref_stop_cap(model, start, max_len, min_gap_len, stop_at_skip);
+    let last_rel = model[start..start + eff_cap].iter().rposition(|&b| b)?;
+    Some(start..start + last_rel + 1)
+}
+
+#[test]
+fn from_bit_buf_lazy_and_bitmap_ops_never_expand_to_ranges() {
+    // Unverified bitmap stays `Bitmap` without popcounting; verified 0/len collapse.
+    let model = vec![true; 65];
+    let unverified = dirty_offset_bit_buf(&model, 7, false);
+    let sel = RowSelection::from_bit_buf(unverified);
+    assert!(matches!(sel.repr(), SelectionRepr::Bitmap(_)));
+    assert!(sel.selects_all());
+    assert!(!sel.selects_none());
+    assert_eq!(sel, RowSelection::all(65));
+
+    let verified_all = dirty_offset_bit_buf(&model, 7, false).verify();
+    assert!(matches!(
+        RowSelection::from_bit_buf(verified_all).repr(),
+        SelectionRepr::All(65)
+    ));
+    let verified_none = dirty_offset_bit_buf(&[false; 65], 7, true).verify();
+    assert!(matches!(
+        RowSelection::from_bit_buf(verified_none).repr(),
+        SelectionRepr::None(65)
+    ));
+
+    // Alternating bitmap intersected with Range, Ranges, and Bitmap stays Bitmap (never Ranges).
+    let alt: Vec<bool> = (0..130).map(|i| i % 2 == 0).collect();
+    let bmp = RowSelection::from_bit_buf(dirty_offset_bit_buf(&alt, 63, true));
+    assert!(matches!(bmp.repr(), SelectionRepr::Bitmap(_)));
+
+    let r_inter = bmp.intersect(&RowSelection::from_range(130, 10..110));
+    assert!(matches!(r_inter.repr(), SelectionRepr::Bitmap(_)));
+    assert_eq!(r_inter.total_rows(), 130);
+
+    let rs_inter = bmp.intersect(&RowSelection::from_ranges(130, [5..40, 70..120]));
+    assert!(matches!(rs_inter.repr(), SelectionRepr::Bitmap(_)));
+    assert_eq!(rs_inter.total_rows(), 130);
+
+    let other_alt: Vec<bool> = (0..130).map(|i| i % 3 == 0).collect();
+    let bmp2 = RowSelection::from_bit_buf(dirty_offset_bit_buf(&other_alt, 1, false));
+    let bb_inter = bmp.intersect(&bmp2);
+    assert!(matches!(bb_inter.repr(), SelectionRepr::Bitmap(_)));
+    assert_eq!(bb_inter.total_rows(), 130);
+
+    // Disjoint Bitmap × Range and Bitmap × Ranges collapse to None(len).
+    let zero_half: Vec<bool> = (0..130).map(|i| i < 65 && i % 2 == 0).collect();
+    let bmp_half = RowSelection::from_bit_buf(dirty_offset_bit_buf(&zero_half, 7, true));
+    assert!(matches!(
+        bmp_half
+            .intersect(&RowSelection::from_range(130, 65..130))
+            .repr(),
+        SelectionRepr::None(130)
+    ));
+    assert!(matches!(
+        bmp_half
+            .intersect(&RowSelection::from_ranges(130, [65..90, 100..125]))
+            .repr(),
+        SelectionRepr::None(130)
+    ));
+}
+
+#[test]
+fn representation_equivalence_matrix_across_all_variants() {
+    // Build a catalog of representative models covering all 5 variants and edge lengths.
+    let mut models: Vec<Vec<bool>> = Vec::new();
+    for len in [0usize, 1, 63, 64, 65] {
+        models.push(vec![false; len]); // None
+        models.push(vec![true; len]); // All
+        if len >= 2 {
+            // Single partial Range
+            let mut m = vec![false; len];
+            m[len / 4..(len * 3 / 4).max(len / 4 + 1)].fill(true);
+            models.push(m);
+            // Multi-range Ranges / alternating
+            models.push((0..len).map(|i| i % 2 == 0).collect());
+            // Scattered across word boundaries
+            models.push((0..len).map(|i| i == 0 || i == len - 1).collect());
+        }
+    }
+    let mut rng = Rng(0x5a1e_c701);
+    for _ in 0..40 {
+        models.push(rng.mask(140));
+    }
+
+    let make_variants = |model: &[bool]| -> Vec<RowSelection> {
+        let mut out = vec![canonical_ranges_selection(model)];
+        for &off in &[0usize, 1, 7, 63] {
+            let outer = off % 2 == 1;
+            out.push(RowSelection::from_bit_buf(dirty_offset_bit_buf(
+                model, off, outer,
+            )));
+        }
+        out
+    };
+
+    // Unary queries, PartialEq across representations, any_selected_in, and slice_selected.
+    for model in &models {
+        let variants = make_variants(model);
+        let expected_bounds = ref_selected_bounds(model);
+        for (i, sel) in variants.iter().enumerate() {
+            check(sel, model);
+            assert_eq!(SelectionCursor::selected_bounds(sel), expected_bounds);
+            for other in &variants[i..] {
+                assert_eq!(sel, other);
+                assert_eq!(other, sel);
+            }
+            for &(s, e) in &[
+                (0, 0),
+                (0, model.len()),
+                (0, 1),
+                (1, 64),
+                (63, 65),
+                (64, 65),
+                (model.len().saturating_sub(1), model.len() + 5),
+                (model.len(), model.len() + 3),
+                (5, 2),
+            ] {
+                assert_eq!(
+                    sel.any_selected_in(s..e),
+                    ref_any_selected_in(model, s..e),
+                    "any_selected_in({s}..{e}) len={}",
+                    model.len()
+                );
+            }
+            let total_sel = model.iter().filter(|&&b| b).count();
+            for &(skip, take) in &[
+                (0, 0),
+                (0, total_sel),
+                (0, total_sel + 5),
+                (0, 1),
+                (1, 1),
+                (1, 3),
+                (total_sel / 2, 1),
+                (total_sel / 2, 64),
+                (total_sel.saturating_sub(1), 10),
+                (total_sel, 5),
+            ] {
+                let mut seen = 0usize;
+                let expected: Vec<bool> = model
+                    .iter()
+                    .map(|&b| {
+                        if !b {
+                            return false;
+                        }
+                        let ord = seen;
+                        seen += 1;
+                        ord >= skip && ord < skip.saturating_add(take)
+                    })
+                    .collect();
+                check(&sel.slice_selected(skip, take), &expected);
+            }
+        }
+    }
+
+    // Binary operations (intersects, intersect, union, and_then, slice) across all 5x5 variant pairs.
+    let pair_models: Vec<Vec<bool>> = vec![
+        vec![],
+        vec![false; 65],
+        vec![true; 65],
+        {
+            let mut v = vec![false; 65];
+            v[10..50].fill(true);
+            v
+        },
+        (0..65)
+            .map(|i| (5..15).contains(&i) || (40..60).contains(&i))
+            .collect(),
+        (0..65).map(|i| i % 2 == 0).collect(),
+        (0..130)
+            .map(|i| i % 5 == 0 || (60..70).contains(&i))
+            .collect(),
+        vec![true; 1],
+        vec![false; 1],
+        vec![true; 64],
+    ];
+
+    for ma in &pair_models {
+        let va = vec![
+            canonical_ranges_selection(ma),
+            RowSelection::from_bit_buf(dirty_offset_bit_buf(ma, 7, true)),
+            RowSelection::from_bit_buf(dirty_offset_bit_buf(ma, 63, false)),
+        ];
+        for mb in &pair_models {
+            let vb = vec![
+                canonical_ranges_selection(mb),
+                RowSelection::from_bit_buf(dirty_offset_bit_buf(mb, 1, true)),
+                RowSelection::from_bit_buf(dirty_offset_bit_buf(mb, 63, true)),
+            ];
+            let out_len = ma.len().max(mb.len());
+            let pa = padded(ma, out_len);
+            let pb = padded(mb, out_len);
+            let exp_and: Vec<bool> = pa.iter().zip(&pb).map(|(&x, &y)| x && y).collect();
+            let exp_or: Vec<bool> = pa.iter().zip(&pb).map(|(&x, &y)| x || y).collect();
+            let exp_intersects = exp_and.iter().any(|&b| b);
+
+            for sa in &va {
+                for sb in &vb {
+                    assert_eq!(sa.intersects(sb), exp_intersects);
+                    assert_eq!(sb.intersects(sa), exp_intersects);
+                    let inter = sa.intersect(sb);
+                    check(&inter, &exp_and);
+                    assert_eq!(inter, sb.intersect(sa));
+                    let uni = sa.union(sb);
+                    check(&uni, &exp_or);
+                    assert_eq!(uni, sb.union(sa));
+
+                    let mut rel_it = mb.iter();
+                    let exp_then: Vec<bool> = ma
+                        .iter()
+                        .map(|&x| x && rel_it.next().copied().unwrap_or(false))
+                        .collect();
+                    check(&sa.and_then(sb), &exp_then);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_cursor_equivalence_and_stop_at_skip_across_all_variants() {
+    // 1. Targeted word-boundary gap cases (62, 63, 64, 65, cross-word, straddling cap,
+    //    and bit-63 -> bit-0 boundary gap of exact length 63).
+    let mut edge_models: Vec<Vec<bool>> = Vec::new();
+    for gap_len in [1usize, 9, 10, 62, 63, 64, 65, 100] {
+        for lead in [0usize, 1, 7, 63, 64] {
+            let mut m = vec![false; lead];
+            m.extend(std::iter::repeat_n(true, 1 + (lead % 5)));
+            m.extend(std::iter::repeat_n(false, gap_len));
+            m.extend(std::iter::repeat_n(true, 5));
+            m.extend(std::iter::repeat_n(false, 70));
+            edge_models.push(m);
+        }
+    }
+    // Exact bit-63 = 1 followed by 63 zeros (bits 0..63 of next word) then bit 63 = 1.
+    let mut exact_63_at_word_start = vec![false; 140];
+    exact_63_at_word_start[0] = true;
+    exact_63_at_word_start[63] = true;
+    exact_63_at_word_start[127] = true;
+    edge_models.push(exact_63_at_word_start);
+
+    // Alternating 1010... bitmap over 256 rows: with min_gap_len = 64, stop_at_skip must NEVER fire.
+    let alt256: Vec<bool> = (0..256).map(|i| i % 2 == 0).collect();
+    let alt_bmp = RowSelection::from_bit_buf(dirty_offset_bit_buf(&alt256, 7, true));
+    let mut alt_cur = SelectionCursor::new(alt_bmp);
+    let mut callback_hits = 0usize;
+    let w = alt_cur.take_window_stopping_at(256, 64, |_| {
+        callback_hits += 1;
+        true
+    });
+    assert_eq!(callback_hits, 0);
+    check_window(&w, &alt256);
+
+    // Verify all edge models across canonical ranges + unverified bitmaps at offsets 0, 1, 7, 63.
+    let mut rng = Rng(0x7e57_c0de);
+    for _ in 0..80 {
+        edge_models.push(rng.mask(260));
+    }
+
+    for model in &edge_models {
+        let variants = [
+            canonical_ranges_selection(model),
+            RowSelection::from_bit_buf(dirty_offset_bit_buf(model, 0, true)),
+            RowSelection::from_bit_buf(dirty_offset_bit_buf(model, 1, false)),
+            RowSelection::from_bit_buf(dirty_offset_bit_buf(model, 7, true)),
+            RowSelection::from_bit_buf(dirty_offset_bit_buf(model, 63, true)),
+        ];
+        // Synthetic page boundaries spaced every 17, 63, or 80 rows.
+        let page_stride = match rng.below(3) {
+            0 => 17usize,
+            1 => 63,
+            _ => 80,
+        };
+        let has_page_within = |gap: &Range<usize>| {
+            let aligned_start = gap.start.div_ceil(page_stride) * page_stride;
+            aligned_start + page_stride <= gap.end
+        };
+
+        for &min_gap_len in &[1usize, 10, 63, 64, 100] {
+            for sel in &variants {
+                let mut cur = SelectionCursor::new(sel.clone());
+                let mut pos = 0usize;
+                let mut rebuilt = Vec::with_capacity(model.len());
+                let mut step = 0usize;
+
+                while !cur.is_finished() {
+                    assert_eq!(cur.remaining_rows(), model.len() - pos);
+                    assert_eq!(
+                        cur.remaining_selected(),
+                        model[pos..].iter().filter(|&&b| b).count()
+                    );
+                    assert_eq!(cur.next_row_selected(), model[pos]);
+                    assert_eq!(
+                        cur.is_remaining_contiguous(),
+                        ref_is_remaining_contiguous(model, pos),
+                        "is_remaining_contiguous pos={pos} len={}",
+                        model.len()
+                    );
+
+                    // Occasionally consume leading skip before peeking/taking.
+                    if step.is_multiple_of(3) {
+                        let expected_skip = ref_take_leading_skip(model, pos);
+                        let actual_skip = cur.take_leading_skip();
+                        assert_eq!(actual_skip, expected_skip);
+                        rebuilt.extend(std::iter::repeat_n(false, actual_skip));
+                        pos += actual_skip;
+                        if cur.is_finished() {
+                            break;
+                        }
+                    }
+
+                    let max_len = match step % 6 {
+                        0 => 1,
+                        1 => 13,
+                        2 => 63,
+                        3 => 64,
+                        4 => 65,
+                        _ => 150,
+                    };
+
+                    // Peek must match reference and never mutate cursor state.
+                    let before_rem_rows = cur.remaining_rows();
+                    let before_rem_sel = cur.remaining_selected();
+                    let peeked =
+                        cur.peek_next_selected_range(max_len, min_gap_len, |g| has_page_within(&g));
+                    let expected_peek =
+                        ref_peek_next_selected_range(model, pos, max_len, min_gap_len, |g| {
+                            has_page_within(&g)
+                        });
+                    assert_eq!(
+                        peeked, expected_peek,
+                        "peek pos={pos} max_len={max_len} min_gap={min_gap_len}"
+                    );
+                    assert_eq!(cur.remaining_rows(), before_rem_rows);
+                    assert_eq!(cur.remaining_selected(), before_rem_sel);
+
+                    let expected_cap =
+                        ref_stop_cap(model, pos, max_len, min_gap_len, |g| has_page_within(&g));
+                    let win =
+                        cur.take_window_stopping_at(max_len, min_gap_len, |g| has_page_within(&g));
+                    assert_eq!(
+                        win.len(),
+                        expected_cap,
+                        "stop cap pos={pos} max_len={max_len} min_gap={min_gap_len}"
+                    );
+                    check_window(&win, &model[pos..pos + expected_cap]);
+                    rebuilt.extend(win.to_boolean_buffer().iter());
+                    pos += expected_cap;
+                    step += 1;
+                }
+                assert_eq!(rebuilt, *model);
+                assert_eq!(cur.remaining_rows(), 0);
+                assert_eq!(cur.remaining_selected(), 0);
+                assert!(cur.is_remaining_contiguous());
+                assert!(!cur.next_row_selected());
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_cursor_release_storage_and_finish_preserve_counters() {
+    let model: Vec<bool> = (0..130).map(|i| i % 2 == 0).collect();
+    let ranges_sel = canonical_ranges_selection(&model);
+    let bitmap_sel = RowSelection::from_bit_buf(dirty_offset_bit_buf(&model, 7, true));
+
+    for sel in [ranges_sel, bitmap_sel] {
+        let mut cur = SelectionCursor::new(sel.clone());
+        assert!(cur.retains_storage());
+        let w = cur.take_window(20);
+        assert_eq!(w.len(), 20);
+        let rem_rows = cur.remaining_rows();
+        let rem_sel = cur.remaining_selected();
+        assert_eq!(rem_rows, 110);
+        assert_eq!(rem_sel, 55);
+
+        cur.release_storage();
+        assert!(!cur.retains_storage());
+        assert!(!cur.is_finished());
+        assert_eq!(cur.remaining_rows(), rem_rows);
+        assert_eq!(cur.remaining_selected(), rem_sel);
+
+        let mut cur2 = SelectionCursor::new(sel);
+        assert!(cur2.retains_storage());
+        cur2.finish();
+        assert!(!cur2.retains_storage());
+        assert!(cur2.is_finished());
+        assert_eq!(cur2.remaining_rows(), 0);
+        assert_eq!(cur2.remaining_selected(), 0);
     }
 }

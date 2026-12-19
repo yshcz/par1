@@ -2380,56 +2380,189 @@ fn batch_releases_row_selection_cursor_storage_after_drain() {
     let file = Bytes::from(out);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
 
-    // Alternating even-row selection: 20,000 individual RowSelectors.
+    // Test both `Ranges` (from selectors) and `Bitmap` (from unverified sliced `BitBuf`).
     let selectors: Vec<RowSelector> = (0..ROWS)
         .map(|i| RowSelector {
             count: 1,
             skip: i % 2 != 0,
         })
         .collect();
-    let selection = RowSelection::from_selectors(selectors);
+    let ranges_sel = RowSelection::from_selectors(selectors);
 
+    let mut bmp_builder = par1_ir::bitmap::BitBuilder::new(ROWS + 16);
+    bmp_builder.append_n(5, true);
+    for i in 0..ROWS {
+        bmp_builder.append(i % 2 == 0);
+    }
+    bmp_builder.append_n(11, true);
+    let bmp_buf = bmp_builder.finish_bit_buf().into_slice(5, ROWS).unwrap();
+    let bitmap_sel = RowSelection::from_bit_buf(bmp_buf);
+
+    for (label, selection) in [("ranges", ranges_sel), ("bitmap", bitmap_sel)] {
+        let mut scan = ParquetScan::try_new(
+            meta.clone(),
+            ScanOptions::new()
+                .with_row_group_specs(vec![RowGroupSpec::all(0).with_selection(selection)])
+                .with_filter(Filter::Pred {
+                    target: ColumnTarget::Name("id".into()),
+                    pred: ColumnPred::Range {
+                        lower: Some((ScalarValue::Int64(0), true)),
+                        upper: None,
+                    },
+                    null_allowed: false,
+                })
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_limit(4),
+        )
+        .unwrap();
+
+        let mut reqs = Vec::new();
+        let batch = loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => break b,
+                ScanPoll::NeedIo => {
+                    scan.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        scan.complete(req.id, slice_for(&file, &req.range)).unwrap();
+                    }
+                }
+                other => panic!("{label}: expected batch, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap(),
+            &[0, 2, 4, 6],
+            "{label}"
+        );
+        if let ScanPhase::Reading(stage) = &scan.active {
+            assert!(
+                !stage.decoder.cursor_retains_storage(),
+                "{label}: limit-exhausted decoder must release RowSelection backing allocation"
+            );
+        }
+        assert!(matches!(scan.poll_batch().unwrap(), ScanPoll::Finished));
+        assert_eq!(scan.memory_usage(), MemoryUsage::default(), "{label}");
+    }
+}
+
+#[test]
+fn bitmap_verification_is_deferred_past_limit_and_stats_pruning_and_cached() {
+    use arrow_array::Int64Array;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+
+    use super::{ParquetScan, ScanOptions, ScanPoll, SkipReason};
+    use crate::driver::ParquetReader;
+    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::metadata::OpenOptions;
+    use crate::selection::RowSelection;
+    use crate::settings::RowGroupSpec;
+
+    const RG_ROWS: usize = 64;
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_max_row_group_rows(Some(RG_ROWS))
+            .with_statistics(StatisticsLevel::Chunk),
+    )
+    .unwrap();
+    for rg in 0..3i64 {
+        let base = rg * 1000;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(
+                (0..RG_ROWS as i64).map(|i| base + i),
+            ))],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::new()).unwrap();
+
+    let make_unverified_bitmap = || {
+        let mut b = par1_ir::bitmap::BitBuilder::new(RG_ROWS + 8);
+        b.append_n(3, false);
+        for i in 0..RG_ROWS {
+            b.append(i % 2 == 0);
+        }
+        b.append_n(5, false);
+        RowSelection::from_bit_buf(b.finish_bit_buf().into_slice(3, RG_ROWS).unwrap())
+    };
+
+    // RG 0 & RG 1 excluded by stats (`id >= 2000`), RG 2 matches -> only RG 2 verifies bitmap.
+    let specs = vec![
+        RowGroupSpec::all(0).with_selection(make_unverified_bitmap()),
+        RowGroupSpec::all(1).with_selection(make_unverified_bitmap()),
+        RowGroupSpec::all(2).with_selection(make_unverified_bitmap()),
+    ];
     let mut scan = ParquetScan::try_new(
-        meta,
+        meta.clone(),
         ScanOptions::new()
-            .with_row_group_specs(vec![RowGroupSpec::all(0).with_selection(selection)])
+            .with_row_group_specs(specs)
             .with_filter(Filter::Pred {
                 target: ColumnTarget::Name("id".into()),
                 pred: ColumnPred::Range {
-                    lower: Some((ScalarValue::Int64(0), true)),
+                    lower: Some((ScalarValue::Int64(2000), true)),
                     upper: None,
                 },
                 null_allowed: false,
-            })
-            .with_pruning(PruningOptions::DECODE_ONLY)
-            .with_limit(4),
+            }),
     )
     .unwrap();
-
     let mut reqs = Vec::new();
-    let batch = loop {
+    let mut skips = Vec::new();
+    let mut rows = 0usize;
+    loop {
         match scan.poll_batch().unwrap() {
-            ScanPoll::Ready(b) => break b,
+            ScanPoll::Ready(b) => rows += b.num_rows(),
+            ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
             ScanPoll::NeedIo => {
                 scan.drain_requests(&mut reqs);
                 for req in std::mem::take(&mut reqs) {
                     scan.complete(req.id, slice_for(&file, &req.range)).unwrap();
                 }
             }
-            other => panic!("expected batch, got {other:?}"),
+            ScanPoll::Finished => break,
         }
-    };
-    assert_eq!(
-        batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap(),
-        &[0, 2, 4, 6],
-    );
-    if let ScanPhase::Reading(stage) = &scan.active {
-        assert_eq!(
-            stage.decoder.cursor_selector_capacity(),
-            0,
-            "limit-exhausted decoder must release RowSelection backing allocation"
-        );
     }
-    assert!(matches!(scan.poll_batch().unwrap(), ScanPoll::Finished));
-    assert_eq!(scan.memory_usage(), MemoryUsage::default());
+    assert_eq!(
+        skips,
+        vec![(0, SkipReason::StatsPruned), (1, SkipReason::StatsPruned)]
+    );
+    assert_eq!(rows, RG_ROWS / 2);
+    assert_eq!(scan.total_bitmap_verifications, 1);
+
+    // LIMIT 0 skips all row groups without verifying any bitmap.
+    let specs_lim0 = vec![
+        RowGroupSpec::all(0).with_selection(make_unverified_bitmap()),
+        RowGroupSpec::all(1).with_selection(make_unverified_bitmap()),
+    ];
+    let mut scan_lim0 = ParquetScan::try_new(
+        meta,
+        ScanOptions::new()
+            .with_row_group_specs(specs_lim0)
+            .with_limit(0),
+    )
+    .unwrap();
+    let mut lim0_skips = Vec::new();
+    loop {
+        match scan_lim0.poll_batch().unwrap() {
+            ScanPoll::RowGroupSkipped { row_group, reason } => {
+                lim0_skips.push((row_group, reason));
+            }
+            ScanPoll::Finished => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        lim0_skips,
+        vec![(0, SkipReason::LimitReached), (1, SkipReason::LimitReached)]
+    );
+    assert_eq!(scan_lim0.total_bitmap_verifications, 0);
 }

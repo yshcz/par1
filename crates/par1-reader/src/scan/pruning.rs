@@ -212,10 +212,7 @@ impl ParquetScan {
             if rg == front_rg
                 || !future.apply_filters
                 || self.plan.skip_of(future).is_some()
-                || future
-                    .selection
-                    .as_ref()
-                    .is_some_and(RowSelection::selects_none)
+                || future.selection.selects_none()
             {
                 continue;
             }

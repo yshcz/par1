@@ -598,6 +598,9 @@ pub(crate) struct DecodeState {
     /// Validated `OffsetIndex`es of active indexed leaves so window extraction
     /// stops before any skipped run that omits a sparse page.
     pub(super) leaf_page_indexes: Vec<ValidatedOffsetIndex>,
+    /// Minimum row count of any page across `leaf_page_indexes` (`usize::MAX`
+    /// when empty), so bitmap gap scanning skips sub-page zero runs in O(1).
+    pub(super) min_page_rows: usize,
     /// Per-leaf payload page survival trackers used for adaptive fetch
     /// scheduling.
     pub(super) payload_page_trackers: Vec<PayloadPageTracker>,
