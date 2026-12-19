@@ -2099,8 +2099,9 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
         "expected ChecksumMismatch when dictionary_pages=false, got {err:?}"
     );
 
-    // Data Page V2 optional column with num_nulls == 0 still skips whole pages
-    // even when `null_allowed == true` (because header proves zero nulls exist).
+    // Data Page V2 optional column with all-non-null definition levels still
+    // skips value-payload decompression when `null_allowed == true` by checking
+    // the uncompressed V2 definition levels instead of trusting `num_nulls`.
     let v2_cats: StringArray = (0..n)
         .map(|i| Some(format!("v2-cat-{:02}", i % 6)))
         .collect();
@@ -2122,28 +2123,75 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
     let v2_clean = write_par1_rgs_with_props(&[v2_batch], v2_props);
     let (v2_corrupt, v2_pages) = corrupt_column_data_pages(&v2_clean, 0, |_, _| true);
     assert!(v2_pages >= 4);
-    let v2_meta = ParquetFile::open(&v2_corrupt, OpenOptions::default()).unwrap();
-    let v2_dec = v2_meta
+    let absent_or_null = Filter::Pred {
+        column: ColumnSelector::Name("cat".into()),
+        pred: Predicate::Eq(sv_str("absent")),
+        null_allowed: true,
+    };
+
+    // Clean V2 file with checksums enabled: 0 rows, only dictionary page decompressed.
+    let v2_clean_meta = ParquetFile::open(&v2_clean, OpenOptions::default()).unwrap();
+    let v2_clean_dec = v2_clean_meta
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["payload"]))
                 .with_batch_size(200)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_verify_checksums(true)
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("cat".into()),
-                    pred: Predicate::Eq(sv_str("absent")),
-                    null_allowed: true,
-                }),
+                .with_filter(absent_or_null.clone()),
         )
         .unwrap();
-    let (v2_batches, _, v2_metrics) = run_poll_batch(v2_dec, &v2_corrupt);
+    let (v2_clean_batches, _, v2_clean_metrics) = run_poll_batch(v2_clean_dec, &v2_clean);
+    assert_eq!(
+        v2_clean_batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        0
+    );
+    assert!(v2_clean_metrics.pages_decompressed <= 1);
+
+    // Corrupt Snappy value payloads with verify_checksums=false still return 0
+    // rows without decompressing any data page's value payload.
+    let v2_corrupt_meta = ParquetFile::open(&v2_corrupt, OpenOptions::default()).unwrap();
+    let v2_corrupt_dec = v2_corrupt_meta
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["payload"]))
+                .with_batch_size(200)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_verify_checksums(false)
+                .with_filter(absent_or_null.clone()),
+        )
+        .unwrap();
+    let (v2_batches, _, v2_metrics) = run_poll_batch(v2_corrupt_dec, &v2_corrupt);
     assert_eq!(
         v2_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
         0
     );
-    assert!(v2_metrics.pages_skipped >= v2_pages as u64);
     assert!(v2_metrics.pages_decompressed <= 1);
+
+    // With verify_checksums=true, reading V2 definition levels enforces page CRC.
+    let v2_crc_err = v2_corrupt_meta
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["payload"]))
+                .with_batch_size(200)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_verify_checksums(true)
+                .with_filter(absent_or_null),
+        )
+        .map(|r| r.into_reader(v2_corrupt))
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap_err();
+    assert!(
+        matches!(
+            v2_crc_err.kind(),
+            par1_arrow::reader::ParquetErrorKind::ChecksumMismatch { .. }
+        ),
+        "expected ChecksumMismatch when verify_checksums=true on corrupt V2 page, got {v2_crc_err:?}"
+    );
 }
 
 #[test]
@@ -3146,9 +3194,12 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
     }
 
     // 2. Data Page V2 optional column with 3 distinct page patterns:
-    //    - Page 0 (rows 0..128): 0 nulls (num_nulls == 0) -> bypassed without decompression/CRC!
-    //    - Page 1 (rows 128..256): all nulls (num_nulls == 128) -> bypassed without decompression/CRC!
-    //    - Page 2 (rows 256..384): mixed nulls -> PageStage::LevelsOpened (0 value decompression!)
+    //    - Page 0 (rows 0..128): 0 nulls
+    //    - Page 1 (rows 128..256): all nulls
+    //    - Page 2 (rows 256..384): mixed nulls
+    //    All 3 evaluate uncompressed V2 definition levels via
+    //    PageStage::LevelsOpened (0 value-payload decompression) without
+    //    blindly trusting DataPageHeaderV2.num_nulls.
     let v2_n = 384usize;
     let opt_schema = schema_of(vec![
         Field::new("opt_col", DataType::Utf8, true),
@@ -3181,8 +3232,8 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
         .with_max_row_group_rows(Some(v2_n));
     let v2_clean = write_par1_rgs_with_props(std::slice::from_ref(&v2_batch), v2_props);
 
-    // Corrupt pages 0 (num_nulls == 0) and 1 (num_nulls == 128) of `opt_col`,
-    // leaving page 2 (mixed) intact.
+    // Corrupt the compressed Snappy value payloads of pages 0 and 2 (page 1 has
+    // 0 non-null values, so its page body ends with its definition levels).
     let (v2_corrupt, v2_corrupted_count) = corrupt_column_data_pages(&v2_clean, 0, |ord, hdr| {
         if let par1_format::page_header::PageKind::DataPageV2(v2) = hdr.kind {
             if ord == 0 {
@@ -3191,6 +3242,9 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
             }
             if ord == 1 {
                 assert_eq!(v2.num_nulls, Some(v2.num_values));
+                return false;
+            }
+            if ord == 2 {
                 return true;
             }
         }
@@ -3219,9 +3273,8 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
             },
         )
         .unwrap();
-        // Columns::None with opt_col as FilterOnly: opt_col MUST decompress 0
-        // pages (pages 0 & 1 skipped whole, page 2 reads V2 uncompressed levels only)!
-        let dec = v2_corrupt_meta
+        // Clean V2 file with checksums enabled: 0 value payloads decompressed!
+        let dec_clean = v2_clean_meta
             .scan(
                 ScanOptions::new()
                     .with_columns(Columns::None)
@@ -3231,15 +3284,53 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
                     .with_filter(filter.clone()),
             )
             .unwrap();
+        let (clean_batches, _, clean_metrics) = run_poll_batch(dec_clean, &v2_clean);
+        assert_batches_eq_exact(&clean_batches, &expected.batches, label);
+        assert_eq!(
+            clean_metrics.pages_decompressed, 0,
+            "{label}: V2 nulls-only fast path must decompress 0 pages (got {clean_metrics:?})"
+        );
+
+        // Corrupt compressed value payloads with verify_checksums=false still
+        // match reference with 0 pages decompressed (proving value payloads are
+        // never touched).
+        let dec = v2_corrupt_meta
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::None)
+                    .with_batch_size(70)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_verify_checksums(false)
+                    .with_filter(filter.clone()),
+            )
+            .unwrap();
         let (batches, _, metrics) = run_poll_batch(dec, &v2_corrupt);
         assert_batches_eq_exact(&batches, &expected.batches, label);
         assert_eq!(
             metrics.pages_decompressed, 0,
             "{label}: V2 nulls-only fast path must decompress 0 pages (got {metrics:?})"
         );
-        assert_eq!(
-            metrics.pages_skipped, 2,
-            "{label}: V2 pages 0 and 1 must be counted in pages_skipped (got {metrics:?})"
+
+        // With verify_checksums=true, reading V2 levels detects page corruption.
+        let crc_err = v2_corrupt_meta
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::None)
+                    .with_batch_size(70)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_verify_checksums(true)
+                    .with_filter(filter.clone()),
+            )
+            .map(|r| r.into_reader(v2_corrupt.clone()))
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap_err();
+        assert!(
+            matches!(
+                crc_err.kind(),
+                par1_arrow::reader::ParquetErrorKind::ChecksumMismatch { .. }
+            ),
+            "{label}: expected ChecksumMismatch with verify_checksums=true, got {crc_err:?}"
         );
 
         // Also check with Columns::names(["payload"]) across straddling windows.
@@ -3260,7 +3351,7 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
                         .with_columns(Columns::names(["payload"]))
                         .with_batch_size(bs)
                         .with_pruning(PruningOptions::DECODE_ONLY)
-                        .with_verify_checksums(true)
+                        .with_verify_checksums(false)
                         .with_filter(filter.clone()),
                 )
                 .unwrap();
@@ -3469,6 +3560,179 @@ fn interval_daytime_rejects_value_predicates_and_preserves_null_and_hook_filters
         .map(Result::unwrap)
         .collect();
     assert_eq!(collect_ids(ym_lt), vec![3]);
+}
+
+#[test]
+fn v2_header_num_nulls_mismatch_uses_actual_definition_levels() {
+    use par1_arrow::writer::{
+        ColumnOptions, Compression as WCompression, DataPageVersion as WVer,
+        StatisticsLevel as WStats, WriteOptions as WOpts,
+    };
+    use par1_format::page_header::{
+        DataPageV2Header, PageHeaderOptions, PageKind, decode_page_header,
+        encode_data_page_v2_header,
+    };
+    use par1_format::types::Encoding as FmtEncoding;
+
+    // Rewrite `DataPageHeaderV2.num_nulls` in-place on every V2 data page of
+    // every column chunk (requires equal varint-encoded header length).
+    fn patch_v2_num_nulls(base: &Bytes, claimed_nulls: u32) -> Bytes {
+        let meta = decode_footer(base, &MetadataOptions::new()).unwrap();
+        let mut raw = base.to_vec();
+        let mut patched = 0usize;
+        for rg in meta.row_groups() {
+            for col_idx in 0..rg.num_columns() {
+                let cc = rg.column(col_idx);
+                let chunk_start = cc
+                    .dictionary_page_offset()
+                    .map_or_else(|| cc.data_page_offset(), |d| d.min(cc.data_page_offset()))
+                    as usize;
+                let chunk_end = chunk_start + cc.total_compressed_size() as usize;
+                let mut pos = chunk_start;
+                while pos < chunk_end {
+                    let (hdr, hdr_len) =
+                        decode_page_header(&raw[pos..chunk_end], &PageHeaderOptions::new())
+                            .unwrap();
+                    let body_end = pos + hdr_len + hdr.compressed_size;
+                    if let PageKind::DataPageV2(v2) = hdr.kind {
+                        let mut encoded = Vec::with_capacity(hdr_len);
+                        encode_data_page_v2_header(
+                            &mut encoded,
+                            &DataPageV2Header {
+                                uncompressed_size: hdr.uncompressed_size,
+                                compressed_size: hdr.compressed_size,
+                                crc: hdr.crc,
+                                num_values: v2.num_values,
+                                num_nulls: claimed_nulls,
+                                num_rows: v2.num_rows,
+                                encoding: v2.encoding.known().unwrap(),
+                                def_levels_byte_len: v2.def_levels_byte_len,
+                                rep_levels_byte_len: v2.rep_levels_byte_len,
+                                is_compressed: v2.is_compressed,
+                                statistics: None,
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            encoded.len(),
+                            hdr_len,
+                            "patched V2 header must keep identical byte length"
+                        );
+                        raw[pos..pos + hdr_len].copy_from_slice(&encoded);
+                        patched += 1;
+                    }
+                    pos = body_end;
+                }
+            }
+        }
+        assert!(patched >= 2, "expected at least 2 V2 data pages patched");
+        Bytes::from(raw)
+    }
+
+    // 4 rows with true definition levels [1, 0, 1, 0]:
+    //   x = [10, NULL, 20, NULL] (PLAIN)
+    //   s = ["a", NULL, "b", NULL] (RLE_DICTIONARY)
+    let schema = schema_of(vec![
+        Field::new("x", DataType::Int32, true),
+        Field::new("s", DataType::Utf8, true),
+    ]);
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(10), None, Some(20), None])),
+            Arc::new(StringArray::from(vec![Some("a"), None, Some("b"), None])),
+        ],
+    )
+    .unwrap();
+    let opts = WOpts::new()
+        .with_data_page_version(WVer::V2)
+        .with_compression(WCompression::UNCOMPRESSED)
+        .with_statistics(WStats::None)
+        .with_column(
+            "x",
+            ColumnOptions::new()
+                .with_dictionary(false)
+                .with_encoding(FmtEncoding::PLAIN),
+        )
+        .with_column("s", ColumnOptions::new().with_dictionary(true));
+    let clean = write_par1_rgs_with_props(&[batch], opts);
+    let clean_meta = ParquetFile::open(&clean, OpenOptions::default()).unwrap();
+
+    for (tag, claimed_nulls) in [("num_nulls_zero", 0u32), ("num_nulls_all", 4u32)] {
+        let patched = patch_v2_num_nulls(&clean, claimed_nulls);
+        let patched_meta = ParquetFile::open(&patched, OpenOptions::default()).unwrap();
+
+        let queries = [
+            ("unfiltered", ReferenceQuery::new()),
+            (
+                "x_is_null_all",
+                ReferenceQuery::new().with_filter(col("x").is_null().into()),
+            ),
+            (
+                "x_is_not_null_all",
+                ReferenceQuery::new().with_filter(col("x").is_not_null().into()),
+            ),
+            (
+                "x_is_null_proj_s",
+                ReferenceQuery {
+                    columns: Columns::names(["s"]),
+                    filters: vec![col("x").is_null().into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "x_is_not_null_proj_s",
+                ReferenceQuery {
+                    columns: Columns::names(["s"]),
+                    filters: vec![col("x").is_not_null().into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "s_missing_or_null_all",
+                ReferenceQuery::new().with_filter(col("s").eq("missing").or_null().into()),
+            ),
+            (
+                "s_missing_or_null_proj_x",
+                ReferenceQuery {
+                    columns: Columns::names(["x"]),
+                    filters: vec![col("s").eq("missing").or_null().into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "s_eq_a",
+                ReferenceQuery::new().with_filter(col("s").eq("a").into()),
+            ),
+            (
+                "s_eq_a_or_null",
+                ReferenceQuery::new().with_filter(col("s").eq("a").or_null().into()),
+            ),
+        ];
+
+        for (qname, query) in &queries {
+            let expected = evaluate_file(&clean, &clean_meta, query).unwrap();
+            for bs in [1usize, 2, 4, 16] {
+                let mut opts = ScanOptions::new()
+                    .with_columns(query.columns.clone())
+                    .with_batch_size(bs);
+                for f in &query.filters {
+                    opts = opts.with_filter(f.clone());
+                }
+                let actual: Vec<RecordBatch> = patched_meta
+                    .scan(opts)
+                    .unwrap()
+                    .into_reader(patched.clone())
+                    .map(Result::unwrap)
+                    .collect();
+                assert_batches_eq_exact(
+                    &actual,
+                    &expected.batches,
+                    &format!("{tag}/{qname}/bs={bs}"),
+                );
+            }
+        }
+    }
 }
 
 #[test]

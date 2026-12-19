@@ -1274,3 +1274,259 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
             .is_some()
     );
 }
+
+#[test]
+fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values() {
+    use arrow_buffer::BooleanBuffer;
+    use par1_format::page_header::{DataPageV2Header, encode_data_page_v2_header};
+    use par1_kernel::rle::encode_hybrid;
+
+    // Dictionary ["a", "b"] stored as Int32 [10, 20] for compact key matching.
+    let dict_vals: [i32; 2] = [10, 20];
+    let dict_body: Vec<u8> = dict_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut comp = Compressor::try_new(Compression::SNAPPY).unwrap().unwrap();
+    let mut compressed_dict = Vec::new();
+    comp.compress(&dict_body, &mut compressed_dict).unwrap();
+
+    // Valid compressed RLE_DICTIONARY indices for 2 non-null values [0, 1].
+    let mut mixed_def = Vec::new();
+    encode_hybrid(&[1, 0, 1, 0], 1, &mut mixed_def).unwrap();
+    let mut mixed_keys = vec![1u8];
+    encode_hybrid(&[0, 1], 1, &mut mixed_keys).unwrap();
+    let mut compressed_mixed_keys = Vec::new();
+    comp.compress(&mixed_keys, &mut compressed_mixed_keys)
+        .unwrap();
+
+    // All-valid V2 def levels paired with corrupt Snappy value payload: proves
+    // zero-null V2 pages skip value decompression across every DictFilterMode.
+    let mut all_valid_def = Vec::new();
+    encode_hybrid(&[1, 1, 1, 1], 1, &mut all_valid_def).unwrap();
+    let corrupt_values = [0xFFu8, 0xFF, 0xFF, 0xFF];
+
+    let build_chunk = |pages: &[(&[u8], &[u8], usize, u32)]| -> Bytes {
+        let mut chunk = Vec::new();
+        encode_dictionary_page_header(
+            &mut chunk,
+            &DictionaryPageHeader {
+                uncompressed_size: dict_body.len(),
+                compressed_size: compressed_dict.len(),
+                crc: None,
+                num_values: 2,
+                encoding: Encoding::PLAIN,
+                is_sorted: false,
+            },
+        )
+        .unwrap();
+        chunk.extend_from_slice(&compressed_dict);
+        for &(def, vals, uncomp_vals_len, claimed_nulls) in pages {
+            let hdr = DataPageV2Header {
+                uncompressed_size: def.len() + uncomp_vals_len,
+                compressed_size: def.len() + vals.len(),
+                crc: None,
+                num_values: 4,
+                num_nulls: claimed_nulls,
+                num_rows: 4,
+                encoding: Encoding::RLE_DICTIONARY,
+                def_levels_byte_len: def.len() as u32,
+                rep_levels_byte_len: 0,
+                is_compressed: true,
+                statistics: None,
+            };
+            encode_data_page_v2_header(&mut chunk, &hdr).unwrap();
+            chunk.extend_from_slice(def);
+            chunk.extend_from_slice(vals);
+        }
+        Bytes::from(chunk)
+    };
+
+    let make_leaf = |chunk: Bytes, rows: u64| {
+        let pages = Pages::new(
+            chunk,
+            0,
+            rows,
+            Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
+            1 << 20,
+            false,
+        );
+        FlatLeaf::new(
+            pages,
+            rows,
+            1,
+            Fixed::new(Native::<i32>::new(), IrType::Int32, IrBuf::into_raw),
+        )
+    };
+
+    let key = DictCacheKey {
+        filter_id: 0,
+        target_type: IrType::Int32,
+    };
+    let mut no_entry_matches = |dict: &IrColumn| -> Result<BitBuf> {
+        let mut b = BitBuilder::new(dict.len());
+        b.append_n(dict.len(), false);
+        Ok(b.finish_bit_buf())
+    };
+
+    // 1. Bogus header num_nulls (0 or 4) on mixed def levels [1, 0, 1, 0]:
+    //    every DictFilterMode must observe the two NULL rows.
+    for claimed_nulls in [0u32, 4] {
+        let chunk = build_chunk(&[(
+            &mixed_def,
+            &compressed_mixed_keys,
+            mixed_keys.len(),
+            claimed_nulls,
+        )]);
+
+        // Consume mode (full window): evaluates IS NULL from uncompressed V2
+        // levels without decompressing the data page's compressed keys!
+        let mut leaf = make_leaf(chunk.clone(), 4);
+        let step = filter_dict_rows(
+            leaf.core_mut(),
+            &WindowSelection::All(4),
+            DictFilterMode::Consume,
+            &key,
+            true,
+            1 << 20,
+            None,
+            &mut no_entry_matches,
+        )
+        .unwrap();
+        let FilterStep::Consumed(mask) = step else {
+            panic!("claimed_nulls={claimed_nulls}: expected Consumed");
+        };
+        let got: Vec<bool> = (0..4).map(|i| mask.mask().is_valid(i)).collect();
+        assert_eq!(got, vec![false, true, false, true]);
+        // Only the dictionary page decompressed; data page stayed at LevelsOpened.
+        assert_eq!(leaf.take_page_metrics().pages_decompressed, 1);
+
+        // Consume mode with sparse mask selecting [0, 1, 2] (row 3 unselected):
+        // must keep row 1 and clear unselected row 3.
+        let mut leaf = make_leaf(chunk.clone(), 4);
+        let sparse_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(vec![
+            true, true, true, false,
+        ]));
+        let step = filter_dict_rows(
+            leaf.core_mut(),
+            &sparse_sel,
+            DictFilterMode::Consume,
+            &key,
+            true,
+            1 << 20,
+            None,
+            &mut no_entry_matches,
+        )
+        .unwrap();
+        let FilterStep::Consumed(mask) = step else {
+            panic!("claimed_nulls={claimed_nulls}: expected Consumed on sparse sel");
+        };
+        let got: Vec<bool> = (0..4).map(|i| mask.mask().is_valid(i)).collect();
+        assert_eq!(got, vec![false, true, false, false]);
+        assert_eq!(leaf.take_page_metrics().pages_decompressed, 1);
+
+        // Select mode: must return the 2 NULL rows (not skip the page).
+        let mut leaf = make_leaf(chunk.clone(), 4);
+        let step = filter_dict_rows(
+            leaf.core_mut(),
+            &WindowSelection::All(4),
+            DictFilterMode::Select,
+            &key,
+            true,
+            1 << 20,
+            None,
+            &mut no_entry_matches,
+        )
+        .unwrap();
+        let FilterStep::Selected { mask, values } = step else {
+            panic!("claimed_nulls={claimed_nulls}: expected Selected");
+        };
+        let got: Vec<bool> = (0..4).map(|i| mask.mask().is_valid(i)).collect();
+        assert_eq!(got, vec![false, true, false, true]);
+        assert_eq!(values.len(), 2);
+        assert_eq!(values.null_count(), 2);
+
+        // Peek mode: must peek the page and report [false, true, false, true].
+        let mut leaf = make_leaf(chunk.clone(), 4);
+        let step = filter_dict_rows(
+            leaf.core_mut(),
+            &WindowSelection::All(4),
+            DictFilterMode::Peek,
+            &key,
+            true,
+            1 << 20,
+            None,
+            &mut no_entry_matches,
+        )
+        .unwrap();
+        let FilterStep::Peeked(mask) = step else {
+            panic!("claimed_nulls={claimed_nulls}: expected Peeked");
+        };
+        let got: Vec<bool> = (0..4).map(|i| mask.mask().is_valid(i)).collect();
+        assert_eq!(got, vec![false, true, false, true]);
+
+        // PruneOnly mode: must NOT skip; falls back with cursor intact so
+        // ordinary read_rows still reads all 4 rows cleanly.
+        let mut leaf = make_leaf(chunk, 4);
+        let step = filter_dict_rows(
+            leaf.core_mut(),
+            &WindowSelection::All(4),
+            DictFilterMode::PruneOnly,
+            &key,
+            true,
+            1 << 20,
+            None,
+            &mut no_entry_matches,
+        )
+        .unwrap();
+        assert!(matches!(step, FilterStep::Fallback));
+        let col = leaf.read_rows(4).unwrap();
+        assert_eq!(col.len(), 4);
+        assert_eq!(col.null_count(), 2);
+    }
+
+    // 2. Truly all-non-null V2 page (even with bogus num_nulls = 4 and corrupt
+    //    compressed value bytes): every DictFilterMode skips without
+    //    decompressing the data page, including straddling 2-row windows.
+    let all_valid_chunk = build_chunk(&[(
+        &all_valid_def,
+        &corrupt_values,
+        mixed_keys.len(),
+        4, // bogus header claims all-null, actual def levels are [1, 1, 1, 1]
+    )]);
+    for mode in [
+        DictFilterMode::Consume,
+        DictFilterMode::Select,
+        DictFilterMode::Peek,
+        DictFilterMode::PruneOnly,
+    ] {
+        let mut leaf = make_leaf(all_valid_chunk.clone(), 4);
+        for _ in 0..2 {
+            let step = filter_dict_rows(
+                leaf.core_mut(),
+                &WindowSelection::All(2),
+                mode,
+                &key,
+                true,
+                1 << 20,
+                None,
+                &mut no_entry_matches,
+            )
+            .unwrap();
+            match (mode, step) {
+                (DictFilterMode::Select, FilterStep::Selected { mask, values }) => {
+                    assert_eq!(mask.len(), 2);
+                    assert_eq!(mask.count_set(), 0);
+                    assert_eq!(values.len(), 0);
+                }
+                (_, FilterStep::Consumed(mask)) => {
+                    assert_eq!(mask.len(), 2);
+                    assert_eq!(mask.count_set(), 0);
+                }
+                (_, _) => panic!("mode={mode:?}: unexpected step"),
+            }
+        }
+        assert_eq!(
+            leaf.take_page_metrics().pages_decompressed,
+            1,
+            "mode={mode:?}: only dictionary page may be decompressed"
+        );
+    }
+}

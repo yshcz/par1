@@ -819,15 +819,13 @@ fn v2_num_nulls_and_uncompressed_v2_decompression_metrics() {
     let chunk = Bytes::from([p_zero.as_slice(), p_seven.as_slice(), p_neg.as_slice()].concat());
 
     let check = |mut p: Pages| {
-        let mut nulls = Vec::new();
+        let mut seen = 0usize;
         while let Some(Page::Data(h)) = p.next().unwrap() {
-            let DataKind::V2 { num_nulls, .. } = h.kind else {
-                panic!("expected V2");
-            };
-            nulls.push(num_nulls);
+            assert!(matches!(h.kind, DataKind::V2 { .. }), "expected V2");
+            seen += 1;
             assert_eq!(p.body(&h.body).unwrap().as_slice(), raw.as_slice());
         }
-        assert_eq!(nulls, [Some(0), Some(7), None]);
+        assert_eq!(seen, 3);
         // Only p_zero and p_neg are compressed; p_seven has is_compressed=false.
         assert_eq!(p.take_metrics().pages_decompressed, 2);
     };
