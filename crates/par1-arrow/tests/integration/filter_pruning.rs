@@ -3300,3 +3300,139 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
         assert_matches_reference(&v1_bytes, &v1_meta, &query, &[47, 128, 300], label);
     }
 }
+
+#[test]
+fn timestamp_timezone_retargeting_matches_filter_semantics() {
+    use arrow_array::TimestampMicrosecondArray;
+    use arrow_schema::TimeUnit;
+    use par1_format::errors::ParquetErrorKind;
+
+    let schema = schema_of(vec![
+        Field::new(
+            "ts_utc",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+        Field::new(
+            "ts_naive",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ),
+    ]);
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![Some(1_000_000), Some(2_000_000)])
+                    .with_timezone("UTC"),
+            ) as ArrayRef,
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(1_000_000),
+                Some(2_000_000),
+            ])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    // Write without embedded Arrow schema so retargeting uses Parquet's
+    // `isAdjustedToUTC` logical types directly (like DuckDB / Spark files).
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    // Strip ARROW:schema metadata via rewrite_footer.
+    let bytes = rewrite_footer(&Bytes::from(buf), |props, _, _| {
+        props.set_key_value_metadata(None);
+    });
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    // 1. ts_utc (isAdjustedToUTC = true): non-empty TZ accepted & filters as UTC;
+    //    None and Some("") are rejected as InvalidInput.
+    let ny_schema = schema_of(vec![Field::new(
+        "ts_utc",
+        DataType::Timestamp(TimeUnit::Microsecond, Some("America/New_York".into())),
+        true,
+    )]);
+    let ny_file = file.with_requested_schema(ny_schema).unwrap();
+    let utc_rows: usize = ny_file
+        .scan(
+            ScanOptions::new().with_filter(col("ts_utc").gt(ScalarValue::TimestampNanos {
+                nanos: 1_500_000_000,
+                utc: true,
+            })),
+        )
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(|b| b.unwrap().num_rows())
+        .sum();
+    assert_eq!(utc_rows, 1);
+
+    for bad_tz in [None, Some("")] {
+        let bad_schema = schema_of(vec![Field::new(
+            "ts_utc",
+            DataType::Timestamp(TimeUnit::Microsecond, bad_tz.map(Into::into)),
+            true,
+        )]);
+        let err = file
+            .with_requested_schema(bad_schema)
+            .expect_err("ts_utc must reject naive/empty timezone");
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "bad_tz={bad_tz:?}: {err:?}"
+        );
+    }
+
+    // 2. ts_naive (isAdjustedToUTC = false): None and Some("") accepted & filter
+    //    consistently as timezone-naive; non-empty timezones are rejected.
+    for naive_tz in [None, Some("")] {
+        let naive_schema = schema_of(vec![Field::new(
+            "ts_naive",
+            DataType::Timestamp(TimeUnit::Microsecond, naive_tz.map(Into::into)),
+            true,
+        )]);
+        let naive_file = file.with_requested_schema(naive_schema).unwrap();
+        let naive_rows: usize = naive_file
+            .scan(
+                ScanOptions::new().with_filter(col("ts_naive").gt(ScalarValue::TimestampNanos {
+                    nanos: 1_500_000_000,
+                    utc: false,
+                })),
+            )
+            .unwrap()
+            .into_reader(bytes.clone())
+            .map(|b| b.unwrap().num_rows())
+            .sum();
+        assert_eq!(naive_rows, 1, "naive_tz={naive_tz:?}");
+
+        let err = naive_file
+            .scan(
+                ScanOptions::new().with_filter(col("ts_naive").gt(ScalarValue::TimestampNanos {
+                    nanos: 1_500_000_000,
+                    utc: true,
+                })),
+            )
+            .expect_err("naive timestamp column must reject UTC scalar");
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "naive_tz={naive_tz:?}: {err:?}"
+        );
+    }
+
+    for bad_tz in ["UTC", "America/New_York"] {
+        let bad_schema = schema_of(vec![Field::new(
+            "ts_naive",
+            DataType::Timestamp(TimeUnit::Microsecond, Some(bad_tz.into())),
+            true,
+        )]);
+        let err = file
+            .with_requested_schema(bad_schema)
+            .expect_err("ts_naive must reject non-empty timezone");
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "bad_tz={bad_tz}: {err:?}"
+        );
+    }
+}
