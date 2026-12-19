@@ -73,7 +73,7 @@ pub struct SchemaOptions {
     force_view_types: bool,
     binary_as_string: bool,
     utf8_mode: Utf8Mode,
-    int96_time_unit: TimeUnit,
+    int96_time_unit: Option<TimeUnit>,
     int96_timezone: Option<Arc<str>>,
     field_matching: FieldMatching,
 }
@@ -104,13 +104,16 @@ impl SchemaOptions {
         self
     }
 
-    /// Sets the unit of `INT96` timestamps (default: nanoseconds).
+    /// Overrides the unit of `INT96` timestamps (default when unset:
+    /// nanoseconds).
     ///
-    /// With this default and no [`Self::int96_timezone`], a schema hint may
-    /// choose the type of each `INT96` leaf. Other units or a timezone
-    /// override the hint.
+    /// When neither this nor [`Self::with_int96_timezone`] is called, a schema
+    /// hint may choose the unit and timezone of each `INT96` leaf, falling back
+    /// to `Timestamp(Nanosecond, None)`. Calling this with any unit (including
+    /// [`TimeUnit::Nanosecond`]) or setting a timezone overrides the hint for
+    /// every `INT96` leaf.
     pub fn with_int96_time_unit(mut self, int96_time_unit: TimeUnit) -> Self {
-        self.int96_time_unit = int96_time_unit;
+        self.int96_time_unit = Some(int96_time_unit);
         self
     }
 
@@ -143,8 +146,13 @@ impl SchemaOptions {
         self.utf8_mode
     }
 
-    /// The unit of `INT96` timestamps.
+    /// The unit of `INT96` timestamps (`TimeUnit::Nanosecond` when unset).
     pub fn int96_time_unit(&self) -> TimeUnit {
+        self.int96_time_unit.unwrap_or(TimeUnit::Nanosecond)
+    }
+
+    /// Explicit `INT96` time unit override, if set.
+    pub(crate) fn int96_time_unit_override(&self) -> Option<TimeUnit> {
         self.int96_time_unit
     }
 
@@ -170,7 +178,7 @@ impl Default for SchemaOptions {
             force_view_types: false,
             binary_as_string: false,
             utf8_mode: Utf8Mode::Strict,
-            int96_time_unit: TimeUnit::Nanosecond,
+            int96_time_unit: None,
             int96_timezone: None,
             field_matching: FieldMatching::Name,
         }
