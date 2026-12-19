@@ -381,7 +381,11 @@ fn is_bloom_eligible(
     }
     // If NULL passes the predicate, a Bloom miss on non-NULL values cannot
     // exclude the row group unless null_count is proven 0.
-    let null_count = chunk.statistics().and_then(|s| s.null_count());
+    let null_count = if descr.max_def_level() == 0 {
+        Some(0)
+    } else {
+        chunk.statistics().and_then(|s| s.null_count())
+    };
     if pred.passes_null() && null_count != Some(0) {
         return false;
     }

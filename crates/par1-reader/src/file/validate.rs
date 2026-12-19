@@ -244,6 +244,10 @@ pub(crate) fn validate_column_index(
     }
 
     let non_repeated = descr.max_rep_level() == 0;
+    let is_required = descr.max_def_level() == 0;
+    if is_required && (0..n).any(|i| column_index.is_null_page(i)) {
+        return false;
+    }
     let null_counts = column_index.null_counts();
     if let Some(null_counts) = null_counts {
         if null_counts.len() != n {
@@ -253,6 +257,9 @@ pub(crate) fn validate_column_index(
             let Ok(nc_usize) = usize::try_from(nc) else {
                 return false;
             };
+            if is_required && nc_usize > 0 {
+                return false;
+            }
             let row_count = offset_index.pages[i].row_count;
             if column_index.is_null_page(i)
                 && ((nc_usize == 0 && row_count > 0) || (non_repeated && nc_usize != row_count))
@@ -456,8 +463,9 @@ mod tests {
             Some(0),
             None,
         );
+        let ci_exact_null = cib_exact_null.build().unwrap();
         assert!(validate_column_index(
-            &cib_exact_null.build().unwrap(),
+            &ci_exact_null,
             &voi,
             &int_meta,
             0,
@@ -563,6 +571,125 @@ mod tests {
             &f_ieee_meta,
             0,
             f_ieee_schema.column(0)
+        ));
+
+        // REQUIRED column (max_def_level == 0) rejects null_pages or non-zero null_counts,
+        // while a REQUIRED leaf inside an OPTIONAL struct (max_def_level == 1) accepts them.
+        let req_root = SchemaType::group_builder("root")
+            .with_fields(vec![SchemaType::Primitive(Arc::new(
+                SchemaType::primitive_builder("r", PhysicalType::INT32)
+                    .with_repetition(Repetition::REQUIRED)
+                    .build()
+                    .unwrap(),
+            ))])
+            .build()
+            .unwrap();
+        let req_schema = Arc::new(SchemaDescriptor::new(req_root));
+        assert_eq!(req_schema.column(0).max_def_level(), 0);
+
+        let mut cib_req_null_page = ColumnIndexBuilder::new(PhysicalType::INT32);
+        cib_req_null_page.append(true, &[], &[], Some(5), None);
+        cib_req_null_page.append(
+            false,
+            &1i32.to_le_bytes(),
+            &5i32.to_le_bytes(),
+            Some(0),
+            None,
+        );
+        assert!(!validate_column_index(
+            &cib_req_null_page.build().unwrap(),
+            &voi,
+            &int_meta,
+            0,
+            req_schema.column(0)
+        ));
+
+        let mut cib_req_null_page_no_counts = ColumnIndexBuilder::new(PhysicalType::INT32);
+        cib_req_null_page_no_counts.append(true, &[], &[], None, None);
+        cib_req_null_page_no_counts.append(
+            false,
+            &1i32.to_le_bytes(),
+            &5i32.to_le_bytes(),
+            None,
+            None,
+        );
+        assert!(!validate_column_index(
+            &cib_req_null_page_no_counts.build().unwrap(),
+            &voi,
+            &int_meta,
+            0,
+            req_schema.column(0)
+        ));
+
+        let mut cib_req_partial_null = ColumnIndexBuilder::new(PhysicalType::INT32);
+        cib_req_partial_null.append(
+            false,
+            &1i32.to_le_bytes(),
+            &5i32.to_le_bytes(),
+            Some(1),
+            None,
+        );
+        cib_req_partial_null.append(
+            false,
+            &6i32.to_le_bytes(),
+            &10i32.to_le_bytes(),
+            Some(0),
+            None,
+        );
+        assert!(!validate_column_index(
+            &cib_req_partial_null.build().unwrap(),
+            &voi,
+            &int_meta,
+            0,
+            req_schema.column(0)
+        ));
+
+        let mut cib_req_valid = ColumnIndexBuilder::new(PhysicalType::INT32);
+        cib_req_valid.append(
+            false,
+            &1i32.to_le_bytes(),
+            &5i32.to_le_bytes(),
+            Some(0),
+            None,
+        );
+        cib_req_valid.append(
+            false,
+            &6i32.to_le_bytes(),
+            &10i32.to_le_bytes(),
+            Some(0),
+            None,
+        );
+        assert!(validate_column_index(
+            &cib_req_valid.build().unwrap(),
+            &voi,
+            &int_meta,
+            0,
+            req_schema.column(0)
+        ));
+
+        let opt_struct_root = SchemaType::group_builder("root")
+            .with_fields(vec![SchemaType::Group(
+                SchemaType::group_builder("s")
+                    .with_repetition(Repetition::OPTIONAL)
+                    .with_fields(vec![SchemaType::Primitive(Arc::new(
+                        SchemaType::primitive_builder("x", PhysicalType::INT32)
+                            .with_repetition(Repetition::REQUIRED)
+                            .build()
+                            .unwrap(),
+                    ))])
+                    .build()
+                    .unwrap(),
+            )])
+            .build()
+            .unwrap();
+        let opt_struct_schema = Arc::new(SchemaDescriptor::new(opt_struct_root));
+        assert_eq!(opt_struct_schema.column(0).max_def_level(), 1);
+        assert!(validate_column_index(
+            &ci_exact_null,
+            &voi,
+            &int_meta,
+            0,
+            opt_struct_schema.column(0)
         ));
     }
 

@@ -3736,6 +3736,294 @@ fn v2_header_num_nulls_mismatch_uses_actual_definition_levels() {
 }
 
 #[test]
+fn required_column_corrupt_null_count_and_column_index_do_not_corrupt_filters() {
+    use par1_format::metadata::{ColumnIndexBuilder, OffsetIndexBuilder};
+
+    let schema = schema_of(vec![Field::new("x", DataType::Int32, false)]);
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from((1..=10).collect::<Vec<_>>()))],
+    )
+    .unwrap();
+    let base = write_parquet_rgs(&[batch]);
+
+    let collect_x = |batches: Vec<RecordBatch>| -> Vec<i32> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect()
+    };
+
+    // 1. Corrupt row-group Statistics.null_count (both 10 == num_values and
+    //    partial 3) on a REQUIRED column (max_def_level == 0).
+    for (tag, bad_nulls, bogus_bounds) in [
+        ("null_count_all_with_real_bounds", 10u64, false),
+        ("null_count_all_with_bogus_bounds", 10u64, true),
+        ("null_count_partial_with_bogus_bounds", 3u64, true),
+    ] {
+        let corrupt = rewrite_footer(&base, |_, _, rgs| {
+            let mut col = rgs[0].column_mut(0);
+            let (lo, hi) = if bogus_bounds {
+                (50i32, 60i32)
+            } else {
+                (1, 10)
+            };
+            let stats = Statistics::new(Some(StatValue::from(lo)), Some(StatValue::from(hi)))
+                .with_null_count(Some(bad_nulls));
+            col.set_statistics(Some(stats));
+        });
+        let file = ParquetFile::open(&corrupt, OpenOptions::default()).unwrap();
+
+        let all = collect_x(
+            file.scan(ScanOptions::new())
+                .unwrap()
+                .into_reader(corrupt.clone())
+                .map(Result::unwrap)
+                .collect(),
+        );
+        assert_eq!(all, (1..=10).collect::<Vec<_>>(), "{tag}: unfiltered");
+
+        let eq1 = collect_x(
+            file.scan(ScanOptions::new().with_filter(col("x").eq(1i32)))
+                .unwrap()
+                .into_reader(corrupt.clone())
+                .map(Result::unwrap)
+                .collect(),
+        );
+        assert_eq!(eq1, vec![1], "{tag}: x = 1");
+
+        let eq99 = collect_x(
+            file.scan(ScanOptions::new().with_filter(col("x").eq(99i32)))
+                .unwrap()
+                .into_reader(corrupt.clone())
+                .map(Result::unwrap)
+                .collect(),
+        );
+        assert!(eq99.is_empty(), "{tag}: x = 99");
+
+        let is_null = collect_x(
+            file.scan(ScanOptions::new().with_filter(col("x").is_null()))
+                .unwrap()
+                .into_reader(corrupt.clone())
+                .map(Result::unwrap)
+                .collect(),
+        );
+        assert!(
+            is_null.is_empty(),
+            "{tag}: x IS NULL must return 0 rows, got {is_null:?}"
+        );
+
+        let is_not_null = collect_x(
+            file.scan(ScanOptions::new().with_filter(col("x").is_not_null()))
+                .unwrap()
+                .into_reader(corrupt.clone())
+                .map(Result::unwrap)
+                .collect(),
+        );
+        assert_eq!(
+            is_not_null,
+            (1..=10).collect::<Vec<_>>(),
+            "{tag}: x IS NOT NULL"
+        );
+
+        let eq1_or_null = collect_x(
+            file.scan(ScanOptions::new().with_filter(col("x").eq(1i32).or_null()))
+                .unwrap()
+                .into_reader(corrupt)
+                .map(Result::unwrap)
+                .collect(),
+        );
+        assert_eq!(eq1_or_null, vec![1], "{tag}: x = 1 OR x IS NULL");
+    }
+
+    // 2. Corrupt page-level ColumnIndex (`null_pages = [true]`, `null_counts = [10]`)
+    //    on the same REQUIRED column with row-group stats pruning disabled so
+    //    page-index pruning runs directly.
+    let base_meta = ParquetFile::open(&base, OpenOptions::default()).unwrap();
+    let decoded = decode_footer(&base, &MetadataOptions::new()).unwrap();
+    let cc = decoded.row_groups()[0].column(0);
+    let chunk_start = cc
+        .dictionary_page_offset()
+        .unwrap_or_else(|| cc.data_page_offset());
+    let data_page_size = (chunk_start + cc.total_compressed_size() - cc.data_page_offset()) as i32;
+    let mut oib = OffsetIndexBuilder::new();
+    oib.append(cc.data_page_offset(), data_page_size, 10, None);
+    let oi = Arc::new(oib.build());
+
+    #[derive(Debug)]
+    struct StaticPageIndex {
+        ci: Arc<par1_format::metadata::ColumnIndex>,
+        oi: Arc<par1_format::metadata::OffsetIndex>,
+    }
+    impl PageIndexProvider for StaticPageIndex {
+        fn has_column_indexes(&self) -> bool {
+            true
+        }
+        fn has_offset_indexes(&self) -> bool {
+            true
+        }
+        fn column_index(
+            &self,
+            rg: usize,
+            leaf: usize,
+        ) -> Option<SharedPageIndex<par1_format::metadata::ColumnIndex>> {
+            (rg == 0 && leaf == 0).then(|| SharedPageIndex::new(Arc::clone(&self.ci)))
+        }
+        fn offset_index(
+            &self,
+            rg: usize,
+            leaf: usize,
+        ) -> Option<SharedPageIndex<par1_format::metadata::OffsetIndex>> {
+            (rg == 0 && leaf == 0).then(|| SharedPageIndex::new(Arc::clone(&self.oi)))
+        }
+        fn memory_size(&self) -> usize {
+            0
+        }
+    }
+
+    let mut page_index_only = PruningOptions::DECODE_ONLY;
+    page_index_only.page_index = true;
+
+    // Sanity check: the OffsetIndex is valid and page-index pruning actually
+    // fires with a valid ColumnIndex (zero data-page bytes read for x = 99).
+    let mut valid_cib = ColumnIndexBuilder::new(PhysicalType::INT32);
+    valid_cib.append(
+        false,
+        &1i32.to_le_bytes(),
+        &10i32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    let file_valid_pi = base_meta.clone().with_page_index(Arc::new(StaticPageIndex {
+        ci: Arc::new(valid_cib.build().unwrap()),
+        oi: Arc::clone(&oi),
+    }));
+    let valid_plan = file_valid_pi
+        .scan(
+            ScanOptions::new()
+                .with_pruning(page_index_only)
+                .with_filter(col("x").eq(99i32)),
+        )
+        .unwrap();
+    let (valid_batches, _valid_skips, valid_metrics) = run_poll_batch(valid_plan, &base);
+    assert!(valid_batches.is_empty());
+    assert_eq!(
+        valid_metrics.pages_decompressed, 0,
+        "valid ColumnIndex should prune x = 99"
+    );
+    assert_eq!(
+        valid_metrics.compressed_bytes_consumed, 0,
+        "valid ColumnIndex should consume zero compressed bytes for x = 99"
+    );
+
+    let mut cib = ColumnIndexBuilder::new(PhysicalType::INT32);
+    cib.append(true, &[], &[], Some(10), None);
+    let file_pi = base_meta.with_page_index(Arc::new(StaticPageIndex {
+        ci: Arc::new(cib.build().unwrap()),
+        oi,
+    }));
+
+    let pi_eq1 = collect_x(
+        file_pi
+            .scan(
+                ScanOptions::new()
+                    .with_pruning(page_index_only)
+                    .with_filter(col("x").eq(1i32)),
+            )
+            .unwrap()
+            .into_reader(base.clone())
+            .map(Result::unwrap)
+            .collect(),
+    );
+    assert_eq!(pi_eq1, vec![1], "corrupt ColumnIndex must not prune x = 1");
+
+    let pi_is_null = collect_x(
+        file_pi
+            .scan(
+                ScanOptions::new()
+                    .with_pruning(page_index_only)
+                    .with_filter(col("x").is_null()),
+            )
+            .unwrap()
+            .into_reader(base.clone())
+            .map(Result::unwrap)
+            .collect(),
+    );
+    assert!(
+        pi_is_null.is_empty(),
+        "corrupt ColumnIndex must not match non-null rows on x IS NULL"
+    );
+
+    let pi_is_not_null = collect_x(
+        file_pi
+            .scan(
+                ScanOptions::new()
+                    .with_pruning(page_index_only)
+                    .with_filter(col("x").is_not_null()),
+            )
+            .unwrap()
+            .into_reader(base)
+            .map(Result::unwrap)
+            .collect(),
+    );
+    assert_eq!(pi_is_not_null, (1..=10).collect::<Vec<_>>());
+
+    // 3. Control: REQUIRED leaf inside an OPTIONAL struct (max_def_level == 1)
+    //    with all-NULL enclosing structs still prunes properly.
+    let struct_fields = Fields::from(vec![Field::new("x", DataType::Int32, false)]);
+    let nested_schema = schema_of(vec![Field::new(
+        "s",
+        DataType::Struct(struct_fields.clone()),
+        true,
+    )]);
+    let nested_arr = StructArray::new(
+        struct_fields,
+        vec![Arc::new(Int32Array::from(vec![0; 5])) as ArrayRef],
+        Some(NullBuffer::from(vec![false; 5])),
+    );
+    let nested_batch =
+        RecordBatch::try_new(nested_schema, vec![Arc::new(nested_arr) as ArrayRef]).unwrap();
+    let nested_bytes = write_parquet_rgs(&[nested_batch]);
+    let nested_file = ParquetFile::open(&nested_bytes, OpenOptions::default()).unwrap();
+    assert_eq!(nested_file.parquet_schema().column(0).max_def_level(), 1);
+
+    let nested_eq0 = nested_file
+        .scan(ScanOptions::new().with_filter(ColumnSelector::path(["s", "x"]).eq(0i32)))
+        .unwrap();
+    let (eq0_batches, eq0_skips, eq0_metrics) = run_poll_batch(nested_eq0, &nested_bytes);
+    assert_eq!(
+        eq0_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        0
+    );
+    assert!(
+        !eq0_skips.is_empty()
+            && eq0_metrics.row_groups_pruned == 1
+            && eq0_metrics.compressed_bytes_consumed == 0,
+        "REQUIRED leaf inside OPTIONAL struct (max_def_level == 1) should still prune via all-null stats"
+    );
+
+    let nested_null = nested_file
+        .scan(ScanOptions::new().with_filter(ColumnSelector::path(["s", "x"]).is_null()))
+        .unwrap();
+    let (null_batches, _, _) = run_poll_batch(nested_null, &nested_bytes);
+    assert_eq!(
+        null_batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        5
+    );
+}
+
+#[test]
 fn timestamp_timezone_retargeting_matches_filter_semantics() {
     use arrow_array::TimestampMicrosecondArray;
     use arrow_schema::TimeUnit;
