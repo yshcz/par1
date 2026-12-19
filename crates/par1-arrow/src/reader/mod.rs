@@ -1,34 +1,59 @@
-//! Read Parquet files into Arrow record batches.
+//! Read Parquet files into `arrow-rs` `RecordBatch` values.
 //!
-//! Reuse [`ParquetFile`] across scans of the same file (with
-//! [`FooterMode::Lazy`] available via [`OpenOptions::with_footer_mode`] for
-//! wide files). Configure [`Columns`], [`Rows`], [`Filter`] predicates,
-//! [`FetchPolicy`], offsets, limits, and batch size for each scan with
-//! [`ScanOptions`].
+//! This module mirrors `par1`'s native reader API and wraps decoded column
+//! buffers in Arrow arrays without copying payload bytes. When the `ipc`
+//! feature is enabled, embedded `ARROW:schema` footer metadata is decoded
+//! automatically so Arrow-specific types and field metadata round-trip cleanly;
+//! otherwise Arrow types are derived from the Parquet schema alone.
 //!
-//! - Pull-driven scanning: [`ParquetFile::scan`] builds a [`ParquetScan`] that
-//!   emits [`IoRequest`] byte ranges for [`IoScheduler`] or custom drivers,
-//!   decoding batches in place via [`ParquetScan::poll_batch`]. To decode
-//!   row groups in parallel across threads or tasks, clone [`ParquetFile`] and
-//!   run independent [`ParquetScan`]s with disjoint [`Rows`] plans.
-//! - Synchronous reading: [`ParquetReader`] (built via
-//!   [`ParquetReader::open`], [`ParquetReader::open_with`], or
-//!   [`ParquetScan::into_reader`]) drives I/O and yields Arrow
-//!   `RecordBatch`es via [`Iterator`] over any [`ReadAt`] source.
-//! - Asynchronous reading: [`AsyncParquetReader`] (built via
-//!   [`AsyncParquetReader::open`], [`AsyncParquetReader::open_with`], or
-//!   [`ParquetScan::into_async_reader`]) pipelines I/O and yields Arrow
-//!   `RecordBatch`es via [`AsyncParquetReader::next_batch`] over any
-//!   [`AsyncReadAt`] source.
-//! - Pruning helpers: [`pruning`] exposes Arrow-typed statistics and Bloom
-//!   filter checks ([`StatisticsConverter`], [`check_bloom_filter`]).
+//! # API overview
 //!
-//! All primary reader types are re-exported flat at `par1_arrow::reader::*`
-//! for convenience, and are also grouped into categorized submodules
-//! ([`driver`], [`scan`], [`metadata`], [`file`](mod@file), [`filter`],
-//! [`settings`], [`io`], and [`pruning`]).
+//! | Entry point | Role |
+//! |---|---|
+//! | [`ParquetReader`] | Synchronous `Iterator<Item = Result<RecordBatch>>` over any [`ReadAt`] source (`File`, `Bytes`) |
+//! | [`AsyncParquetReader`] | Runtime-agnostic async reader (`next_batch().await`) over any [`AsyncReadAt`] source |
+//! | [`ParquetFile`] | Parsed file metadata shared across scans (`Clone`, no file handle); supports [`FooterMode::Lazy`] |
+//! | [`ParquetScan`] | Pull-driven scan emitting byte-range [`IoRequest`]s for custom I/O loops |
+//! | [`pruning`] | Arrow-typed statistics ([`StatisticsConverter`]) and Bloom filters ([`check_bloom_filter`]) |
 //!
-//! # Example
+//! Configure column projection ([`Columns`]), row or row-group selection
+//! ([`Rows`]), pushdown predicates ([`col`], [`Filter`], [`ArrayFilter`],
+//! [`BatchFilter`]), fetch strategy ([`FetchPolicy`]), offset, limit, and
+//! batch sizing through [`ScanOptions`]. To decode row groups in parallel
+//! across threads or tasks, clone [`ParquetFile`] and run independent
+//! [`ParquetScan`]s with disjoint [`Rows::row_groups`] selections.
+//!
+//! All primary types are re-exported flat at `par1_arrow::reader::*` and also
+//! organized under [`driver`], [`scan`], [`metadata`], [`file`](mod@file),
+//! [`filter`], [`settings`], [`io`], and [`pruning`].
+//!
+//! # Examples
+//!
+//! ## Filtering and projecting a file
+//!
+//! ```no_run
+//! # #[cfg(feature = "reader")]
+//! # fn main() -> par1_arrow::reader::Result<()> {
+//! use std::fs::File;
+//!
+//! use arrow_array::RecordBatch;
+//! use par1_arrow::reader::{Columns, ParquetReader, ScanOptions, col};
+//!
+//! let options = ScanOptions::new()
+//!     .with_columns(Columns::names(["id", "name"]))
+//!     .with_filter(col("score").ge(90i64));
+//!
+//! for batch in ParquetReader::open_with(File::open("scores.parquet")?, options)? {
+//!     let batch: RecordBatch = batch?;
+//!     assert_eq!(batch.num_columns(), 2);
+//! }
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "reader"))]
+//! # fn main() {}
+//! ```
+//!
+//! ## Reusing `ParquetFile` metadata across scans
 //!
 //! ```
 //! # #[cfg(all(feature = "reader", feature = "writer"))]

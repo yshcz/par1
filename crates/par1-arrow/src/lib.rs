@@ -1,44 +1,53 @@
-//! Read and write Parquet files as Arrow record batches.
+//! Read and write [Apache Parquet] files as `arrow-rs` `RecordBatch` values.
 //!
-//! - [`reader`] provides pull-driven [`reader::ParquetScan`], synchronous
-//!   [`reader::ParquetReader`], and asynchronous
-//!   [`reader::AsyncParquetReader`] APIs over a reusable [`reader::ParquetFile`],
-//!   with [`reader::Columns`], [`reader::Rows`], and [`reader::Filter`]
-//!   selection. Use [`reader::pruning`] to inspect statistics and Bloom filters.
-//! - [`writer`] accepts Arrow batches directly. Use [`writer::ParquetWriter`]
-//!   or [`writer::AsyncParquetWriter`] for sequential writes, or distribute
-//!   [`LeafColumn`] values across [`writer::ColumnEncoder`] instances.
-//! - [`schema`] translates Arrow and Parquet schemas and handles embedded
-//!   `ARROW:schema` metadata. [`schema_from_arrow`] and
-//!   [`type_from_arrow_checked`] convert Arrow schemas and types to native
-//!   representations.
-//! - [`convert`] wraps native column buffers in Arrow arrays without copying
-//!   their contents. Stateful converters reuse shared buffers and dictionaries
-//!   across batches.
+//! `par1-arrow` adapts `par1`'s native reader and writer to Apache Arrow,
+//! wrapping decoded column buffers in Arrow arrays without copying column
+//! data. Reading, writing, compression codecs, and `ARROW:schema` IPC metadata
+//! are [opt-in](#feature-flags):
 //!
-//! # Feature flags
+//! ```toml
+//! [dependencies]
+//! par1-arrow = { version = "0.1.0", features = ["full"] }
+//! ```
 //!
-//! - `default = []`: enables only [`schema`] (without IPC embedding/decoding)
-//!   and [`convert`].
-//! - `full`: enables `ipc`, `reader`, `writer`, and `codecs`.
-//! - `ipc`: enables `arrow-ipc` and `flatbuffers` so the writer can embed
-//!   Arrow schemas under `ARROW:schema` and the reader can decode embedded
-//!   Arrow schema hints. When `ipc` is disabled,
-//!   [`schema::embed_arrow_schema`] and
-//!   [`writer::WriteOptions::with_embed_arrow_schema`] are no-ops,
-//!   [`schema::decode_arrow_schema`] returns an error, and the reader derives
-//!   Arrow types from the Parquet schema alone.
-//! - `reader`: enables [`reader`].
-//! - `writer`: enables [`writer`], [`LeafColumn`], and [`Levels`].
-//! - `codecs`: enables `snap`, `brotli`, `flate2-zlib-rs`, `lz4`, and `zstd`
-//!   on any enabled reader/writer backend.
-//! - `snap`, `zstd`, `lz4`, `brotli`, `flate2-zlib-rs`,
-//!   `flate2-rust_backend`: enable individual Parquet compression codecs on
-//!   whichever of `reader` and `writer` are active.
+//! # Reading Arrow record batches
+//!
+//! [`reader::ParquetReader`] yields `RecordBatch` values from any
+//! [`reader::ReadAt`] source (such as [`std::fs::File`] or `bytes::Bytes`).
+//!
+//! ```no_run
+//! # #[cfg(feature = "reader")]
+//! # fn main() -> par1_arrow::reader::Result<()> {
+//! use std::fs::File;
+//!
+//! use arrow_array::RecordBatch;
+//! use par1_arrow::reader::{Columns, ParquetReader, ScanOptions, col};
+//!
+//! let options = ScanOptions::new()
+//!     .with_columns(Columns::names(["id", "name"]))
+//!     .with_filter(col("score").ge(90i64));
+//!
+//! for batch in ParquetReader::open_with(File::open("scores.parquet")?, options)? {
+//!     let batch: RecordBatch = batch?;
+//!     assert_eq!(batch.num_columns(), 2);
+//! }
+//! # Ok(())
+//! # }
+//! # #[cfg(not(feature = "reader"))]
+//! # fn main() {}
+//! ```
+//!
+//! For asynchronous reads, use [`reader::AsyncParquetReader`]. To reuse the
+//! footer and schema across scans, open a [`reader::ParquetFile`] once and
+//! call [`reader::ParquetFile::scan`]; for parallel reads, assign disjoint row
+//! groups with [`reader::Rows::row_groups`].
 //!
 //! # Writing Arrow record batches
 //!
-//! This example uses `writer` and `snap` to write a Snappy-compressed file.
+//! [`writer::ParquetWriter`] encodes `RecordBatch` values to any
+//! [`std::io::Write`] sink, and [`writer::AsyncParquetWriter`] writes to any
+//! [`writer::AsyncWriteSink`]. This example writes a Snappy-compressed file in
+//! memory using `writer` and `snap`.
 //!
 //! ```
 //! # #[cfg(all(feature = "writer", feature = "snap"))]
@@ -76,11 +85,11 @@
 //! # fn main() {}
 //! ```
 //!
-//! # Encoding columns in parallel
+//! ## Encoding columns in parallel
 //!
-//! With `writer` enabled, each leaf column can be encoded independently.
-//! Here `batches` contains two copies of the batch above. Each batch becomes
-//! one row group. Recycle the chunks after writing to reuse their buffers.
+//! With `writer` enabled, leaf columns can be encoded independently across
+//! worker threads. Here `batches` contains two copies of the batch above, each
+//! becoming one row group. Recycling finished chunks reuses their buffers.
 //!
 //! ```
 //! # #[cfg(feature = "writer")]
@@ -146,50 +155,41 @@
 //! # fn main() {}
 //! ```
 //!
-//! # Reading Arrow record batches
+//! # Feature flags
 //!
-//! Enable `reader` to iterate over batches. This example also uses `writer`
-//! to create an uncompressed file in memory.
+//! No features are enabled by default (only [`schema`] without IPC metadata
+//! and [`convert`] are included). Enable `full` or individual features from
+//! the table below.
 //!
-//! ```
-//! # #[cfg(all(feature = "reader", feature = "writer"))]
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use std::sync::Arc;
+//! | Feature | Enables |
+//! |---|---|
+//! | `full` | `ipc`, `reader`, `writer`, and `codecs` |
+//! | `reader` | [`reader`] (sync, async, and pull-driven `RecordBatch` reading) |
+//! | `writer` | [`writer`], [`LeafColumn`], and [`Levels`] |
+//! | `ipc` | `arrow-ipc` and `flatbuffers` for embedded `ARROW:schema` metadata |
+//! | `codecs` | `snap`, `brotli`, `lz4`, `zstd`, and `flate2-zlib-rs` |
+//! | `snap` | `SNAPPY` |
+//! | `zstd` | `ZSTD` |
+//! | `lz4` | `LZ4_RAW` and `LZ4` |
+//! | `brotli` | `BROTLI` |
+//! | `flate2-zlib-rs` | `GZIP` with the `zlib-rs` backend |
+//! | `flate2-rust_backend` | `GZIP` with the pure-Rust backend |
 //!
-//! use arrow_array::{Int64Array, RecordBatch, StringArray};
-//! use arrow_schema::{DataType, Field, Schema};
-//! use bytes::Bytes;
-//! use par1_arrow::reader::ParquetReader;
-//! use par1_arrow::writer::ParquetWriter;
+//! When `ipc` is disabled, [`schema::embed_arrow_schema`] and
+//! [`writer::WriteOptions::with_embed_arrow_schema`] are no-ops,
+//! [`schema::decode_arrow_schema`] returns an error, and the reader derives
+//! Arrow types from the Parquet schema alone.
 //!
-//! let schema = Arc::new(Schema::new(vec![
-//!     Field::new("id", DataType::Int64, false),
-//!     Field::new("name", DataType::Utf8, true),
-//! ]));
-//! let input = RecordBatch::try_new(
-//!     Arc::clone(&schema),
-//!     vec![
-//!         Arc::new(Int64Array::from(vec![1, 2, 3])),
-//!         Arc::new(StringArray::from(vec![Some("alice"), None, Some("carol")])),
-//!     ],
-//! )?;
+//! # Modules
 //!
-//! let mut file = Vec::new();
-//! let mut writer = ParquetWriter::try_new(&mut file, schema)?;
-//! writer.write(&input)?;
-//! writer.finish()?;
+//! | Module | Feature | Contents |
+//! |---|---|---|
+//! | [`reader`] | `reader` | Sync, async, and pull-driven `RecordBatch` scans, pruning, and filters |
+//! | [`writer`] | `writer` | Sequential and column-parallel `RecordBatch` writers |
+//! | [`schema`] | default | Arrow/Parquet schema translation and `ARROW:schema` metadata (`ipc`) |
+//! | [`convert`] | default | Zero-copy conversion from native `IrBatch` buffers to Arrow arrays |
 //!
-//! let mut total_rows = 0;
-//! for batch in ParquetReader::open(Bytes::from(file))? {
-//!     let batch = batch?;
-//!     total_rows += batch.num_rows();
-//! }
-//! assert_eq!(total_rows, 3);
-//! # Ok(())
-//! # }
-//! # #[cfg(not(all(feature = "reader", feature = "writer")))]
-//! # fn main() {}
-//! ```
+//! [Apache Parquet]: https://parquet.apache.org/
 
 #![deny(unsafe_code)]
 #![cfg_attr(

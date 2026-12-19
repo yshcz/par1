@@ -497,15 +497,46 @@ impl ScanOptions {
     }
 }
 
-/// Synchronous Arrow Parquet reader over any [`ReadAt`] source (such as
-/// [`std::fs::File`] or [`Bytes`]).
+/// Synchronous Parquet reader yielding `arrow-rs` [`RecordBatch`] values from
+/// any [`ReadAt`] source (`std::fs::File`, [`Bytes`], `&R`, `Arc<R>`, or
+/// `Box<R>`).
 ///
-/// Implements [`Iterator`]`<Item = Result<RecordBatch>>`, stopping after the
-/// first error. Use [`Self::open`] or [`Self::open_with`] for one-shot reads;
-/// use [`ParquetFile::open`] followed by [`ParquetFile::scan`] and
-/// [`ParquetScan::into_reader`] to apply custom [`OpenOptions`] or reuse
-/// an opened [`ParquetFile`] across multiple reads without re-reading the
-/// footer.
+/// Decoded native buffers are wrapped in Arrow arrays without copying payload
+/// bytes, and [`ArrowBatchConverter`] reuses shared buffers and dictionary
+/// arrays across consecutive batches. When the `ipc` feature is enabled,
+/// embedded `ARROW:schema` metadata is decoded automatically.
+///
+/// [`Self::open`] and [`Self::open_with`] open the footer with default
+/// [`OpenOptions`] for a single scan. To customize [`OpenOptions`] (such as
+/// [`FooterMode::Lazy`](super::FooterMode::Lazy)), reuse a parsed footer
+/// across scans, or read row groups in parallel across threads, open a
+/// [`ParquetFile`] once and call `file.scan(options)?.into_reader(&source)`.
+///
+/// Implements [`Iterator`]`<Item = Result<RecordBatch>>`. After a required
+/// read or conversion error, the reader ends and subsequent calls yield
+/// `None`.
+///
+/// # Example
+///
+/// ```no_run
+/// # #[cfg(feature = "reader")]
+/// # fn main() -> par1_arrow::reader::Result<()> {
+/// use std::fs::File;
+///
+/// use par1_arrow::reader::{Columns, ParquetReader, ScanOptions, col};
+///
+/// let options = ScanOptions::new()
+///     .with_columns(Columns::names(["id"]))
+///     .with_filter(col("score").ge(90i64));
+/// for batch in ParquetReader::open_with(File::open("scores.parquet")?, options)? {
+///     let batch = batch?;
+///     let _rows = batch.num_rows();
+/// }
+/// # Ok(())
+/// # }
+/// # #[cfg(not(feature = "reader"))]
+/// # fn main() {}
+/// ```
 #[derive(Debug)]
 pub struct ParquetReader<R: ?Sized> {
     file: ParquetFile,
@@ -575,14 +606,43 @@ impl<R: ReadAt> Iterator for ParquetReader<R> {
     }
 }
 
-/// Asynchronous Arrow Parquet reader over any [`AsyncReadAt`] source.
+/// Asynchronous Parquet reader yielding `arrow-rs` [`RecordBatch`] values from
+/// any [`AsyncReadAt`] source (such as `par1-object-store`, `Arc<R>`, or
+/// `Box<R>`).
 ///
-/// Pipelines coalesced range reads and yields Arrow [`RecordBatch`]es via its
-/// cancellation-safe [`Self::next_batch`] method. Use [`Self::open`] or
-/// [`Self::open_with`] for one-shot reads; use [`ParquetFile::open_async`]
-/// followed by [`ParquetFile::scan`] and [`ParquetScan::into_async_reader`] to
-/// apply custom [`OpenOptions`] or reuse an opened [`ParquetFile`] across
-/// multiple reads without re-reading the footer.
+/// Runtime-agnostic counterpart to [`ParquetReader`]. Pipelines coalesced
+/// range reads and wraps decoded native buffers in Arrow arrays without
+/// copying payload bytes. [`Self::open`] and [`Self::open_with`] open the
+/// footer with default [`OpenOptions`] for a single scan; open a
+/// [`ParquetFile`] via [`ParquetFile::open_async`] to customize
+/// [`OpenOptions`], reuse metadata across scans, or read row groups
+/// concurrently across tasks.
+///
+/// [`Self::next_batch`] is cancellation-safe: active fetch futures live inside
+/// the reader, so dropping a pending call (for example inside a `select!`)
+/// keeps in-flight reads intact. After a required read or conversion error,
+/// subsequent calls return `Ok(None)`.
+///
+/// # Example
+///
+/// ```no_run
+/// # #[cfg(feature = "reader")]
+/// # {
+/// use par1_arrow::reader::{AsyncParquetReader, AsyncReadAt, Columns, Result, ScanOptions, col};
+///
+/// async fn read_scores(source: impl AsyncReadAt) -> Result<usize> {
+///     let options = ScanOptions::new()
+///         .with_columns(Columns::names(["id"]))
+///         .with_filter(col("score").ge(90i64));
+///     let mut reader = AsyncParquetReader::open_with(source, options).await?;
+///     let mut rows = 0;
+///     while let Some(batch) = reader.next_batch().await? {
+///         rows += batch.num_rows();
+///     }
+///     Ok(rows)
+/// }
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct AsyncParquetReader<R: ?Sized> {
     file: ParquetFile,

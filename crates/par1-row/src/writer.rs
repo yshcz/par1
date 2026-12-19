@@ -253,13 +253,50 @@ pub fn write_to_bytes<T: ParquetWrite>(rows: &[T]) -> Result<Bytes> {
     write_to_vec(rows).map(Bytes::from)
 }
 
-/// Synchronous typed Parquet writer staging rows into `T::BatchBuilder`
-/// before shredding and encoding through [`ParquetWriter`].
+/// Synchronous streaming writer encoding typed Rust structs to a Parquet file
+/// or [`std::io::Write`] sink.
 ///
-/// Stages up to [`DEFAULT_ROW_BATCH_SIZE`] rows per internal flush by default
-/// (override with [`Self::with_batch_size`]). Call [`Self::finish`] or
-/// [`Self::finish_into_inner`] to flush remaining rows and write the Parquet
-/// footer; dropping a `RowWriter` without finishing leaves an incomplete file.
+/// Rows are buffered into columnar batches before encoding, and row groups
+/// split automatically according to [`WriteOptions`]. The Parquet schema and
+/// field-level writer settings derived on `T` are applied automatically (start
+/// from [`write_options::<T>()`](write_options) when customizing file-level
+/// options to retain derived field settings).
+///
+/// Call [`Self::finish`] or [`Self::finish_into_inner`] to flush remaining
+/// rows and write the Parquet footer. Dropping a `RowWriter` without finishing
+/// leaves an incomplete file.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(all(feature = "writer", feature = "derive"))]
+/// # fn main() -> par1_row::Result<()> {
+/// use par1_row::{ParquetRow, RowWriter, write_options};
+///
+/// #[derive(ParquetRow)]
+/// #[parquet(crate = "par1_row")] // Omit when using the `par1` crate.
+/// struct Event {
+///     id: i64,
+///     city: String,
+/// }
+///
+/// let options = write_options::<Event>().with_max_row_group_rows(Some(1024));
+/// let mut writer = RowWriter::<Event, _>::try_new_with(Vec::new(), options)?;
+///
+/// writer.write_slice(&[
+///     Event { id: 1, city: "Seoul".into() },
+///     Event { id: 2, city: "Tokyo".into() },
+/// ])?;
+/// writer.write(&Event { id: 3, city: "Busan".into() })?;
+///
+/// let (metadata, bytes) = writer.finish_into_inner()?;
+/// assert_eq!(metadata.num_rows(), 3);
+/// assert!(!bytes.is_empty());
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "writer", feature = "derive")))]
+/// # fn main() {}
+/// ```
 pub struct RowWriter<T: ParquetWrite, W> {
     writer: ParquetWriter<W>,
     stage: RowStage<T>,
@@ -410,15 +447,41 @@ impl<T: ParquetWrite, W: Write> RowWriter<T, W> {
     }
 }
 
-/// Asynchronous typed Parquet writer staging rows into `T::BatchBuilder`
-/// before shredding and streaming through [`AsyncParquetWriter`].
+/// Asynchronous streaming writer encoding typed Rust structs to any
+/// [`AsyncWriteSink`].
 ///
-/// Stages up to [`DEFAULT_ROW_BATCH_SIZE`] rows per internal flush by default
-/// (override with [`Self::with_batch_size`]). Call [`Self::finish`] or
-/// [`Self::finish_into_inner`] to flush remaining rows, write the footer, and
-/// commit the sink, or [`Self::abort`] to discard an incomplete write. Both
-/// `finish` methods attempt a best-effort abort if flushing or finalizing
-/// fails.
+/// Runtime-agnostic counterpart to [`RowWriter`] for any async executor and
+/// sink (such as `par1-object-store`). Buffers rows into columnar batches and
+/// applies the schema and writer settings derived on `T`.
+///
+/// Call [`Self::finish`] or [`Self::finish_into_inner`] to flush remaining
+/// rows, write the Parquet footer, and commit the sink. Both methods attempt a
+/// best-effort abort on failure; call [`Self::abort`] to discard an incomplete
+/// write after an earlier error.
+///
+/// # Example
+///
+/// ```no_run
+/// # #[cfg(all(feature = "writer", feature = "derive"))]
+/// # {
+/// use par1_row::{AsyncRowWriter, ParquetWrite};
+/// use par1_writer::AsyncWriteSink;
+///
+/// #[derive(ParquetWrite)]
+/// #[parquet(crate = "par1_row")] // Omit when using the `par1` crate.
+/// struct Event {
+///     id: i64,
+///     city: String,
+/// }
+///
+/// async fn upload_events(sink: impl AsyncWriteSink, events: &[Event]) -> par1_row::Result<()> {
+///     let mut writer = AsyncRowWriter::<Event, _>::try_new(sink)?;
+///     writer.write_slice(events).await?;
+///     writer.finish().await?;
+///     Ok(())
+/// }
+/// # }
+/// ```
 pub struct AsyncRowWriter<T: ParquetWrite, W> {
     writer: AsyncParquetWriter<W>,
     stage: RowStage<T>,
