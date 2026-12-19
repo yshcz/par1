@@ -73,7 +73,9 @@ use par1_kernel::rle::{BoundHybrid, HybridState};
 use par1_kernel::spread::spread_in_place;
 
 use crate::page::{PageBuffer, Pages};
+use crate::selection::{MaskSlice, SelectionView};
 use crate::transform::gather::{Span, gather as gather_spans};
+use crate::transform::{compact_column_view, compact_validity_view};
 
 use super::dict_scan::{DictMatchCtl, match_dict_extent};
 use super::extent::PageExtent;
@@ -294,6 +296,23 @@ impl KeyBuf {
             v.extend(ids.iter().map(|&i| <K as Key>::from_index(i)));
         });
         Ok(())
+    }
+
+    /// Compacts buffered keys in place to the rows selected by `mask`.
+    #[inline(never)]
+    fn compact(&mut self, mask: MaskSlice<'_>) {
+        with_keys!(self, v: _K => {
+            debug_assert_eq!(v.len(), mask.len());
+            let mut write = 0usize;
+            for run in mask.iter_runs() {
+                let n = run.end - run.start;
+                if write != run.start {
+                    v.copy_within(run, write);
+                }
+                write += n;
+            }
+            v.truncate(write);
+        });
     }
 
     /// Moves checked keys into a dictionary column, clearing the key buffer.
@@ -681,8 +700,58 @@ impl DictFamily {
         Ok(olds)
     }
 
+    /// Clears any buffered segment state without emitting a column.
+    #[cold]
+    #[inline(never)]
+    fn reset_buffered(&mut self) {
+        self.keys.clear();
+        self.indices.clear();
+        if matches!(self.active, ActiveSegment::Values) {
+            let _ = self.inner.finish_ir(None);
+        }
+        self.active = ActiveSegment::LeadingNulls(0);
+        self.len = 0;
+        self.start = 0;
+        if let BatchBoundary::MultiSegment { segments, slots } = &mut self.boundary {
+            *segments = None;
+            *slots = LazyValidity::default();
+        }
+    }
+
+    /// Finalizes `self.keys` with `values` and `nulls`, resetting batch length
+    /// counters and handling `Null`-typed or required empty-dictionary corners.
+    #[inline(always)]
+    fn finish_dict_column(
+        &mut self,
+        len: usize,
+        nulls: Option<Validity>,
+        values: SharedDict,
+    ) -> Result<IrColumn> {
+        self.len = 0;
+        self.start = 0;
+
+        if self.value_type == IrType::Null {
+            // Every slot of a dictionary of nulls is logically null. When
+            // unmasked (`nulls.is_none()`), keep a 1-slot Null table so key 0
+            // stays valid without attaching a validity bitmap to a required node.
+            self.keys.clear();
+            self.keys.nulls(len)?;
+            let dict_len = usize::from(len > 0 && nulls.is_none());
+            let values = SharedDict::new(IrColumn::from_null(dict_len));
+            return self.keys.finish(len, nulls, values);
+        }
+        let values = if len > 0 && nulls.is_none() && values.is_empty() {
+            self.inner.nulls(1)?;
+            SharedDict::new(self.inner.finish_ir(None)?)
+        } else {
+            values
+        };
+        self.keys.finish(len, nulls, values)
+    }
+
     /// The dictionary column of the batch of `len` slots: see
     /// [`ValueDecoder::finish_ir`](super::ValueDecoder::finish_ir).
+    #[inline]
     fn finish_batch(&mut self, nulls: Option<Validity>) -> Result<IrColumn> {
         let len = self.len;
         check_nulls_len(len, nulls.as_ref())?;
@@ -750,26 +819,134 @@ impl DictFamily {
             let olds = self.keys_of(ids, distinct, held)?;
             SharedDict::new(gather(values, &olds, distinct, &self.value_type)?)
         };
-        self.len = 0;
-        self.start = 0;
+        self.finish_dict_column(len, nulls, values)
+    }
 
-        if self.value_type == IrType::Null {
-            // Every slot of a dictionary of nulls is logically null. When
-            // unmasked (`nulls.is_none()`), keep a 1-slot Null table so key 0
-            // stays valid without attaching a validity bitmap to a required node.
-            self.keys.clear();
-            self.keys.nulls(len)?;
-            let dict_len = usize::from(len > 0 && nulls.is_none());
-            let values = SharedDict::new(IrColumn::from_null(dict_len));
-            return self.keys.finish(len, nulls, values);
+    /// Like [`Self::finish_batch`], but compacts buffered values, indices, or
+    /// keys to `sel` before interning into the target key width so unselected
+    /// rows cannot overflow narrow dictionary keys or waste interner work.
+    #[inline(never)]
+    fn finish_compacted_batch(
+        &mut self,
+        nulls: Option<Validity>,
+        sel: SelectionView<'_>,
+    ) -> Result<IrColumn> {
+        let len = self.len;
+        check_nulls_len(len, nulls.as_ref())?;
+        if sel.len() != len {
+            return Err(ParquetError::general_fmt(format_args!(
+                "{}: selection length {} disagrees with {} buffered slots",
+                self.what,
+                sel.len(),
+                len
+            )));
         }
-        let values = if len > 0 && nulls.is_none() && values.is_empty() {
-            self.inner.nulls(1)?;
-            SharedDict::new(self.inner.finish_ir(None)?)
-        } else {
-            values
+        let mask = match sel {
+            SelectionView::All(_) => return self.finish_ir(nulls),
+            SelectionView::Empty(_) => {
+                self.reset_buffered();
+                return self.keys.finish(
+                    0,
+                    None,
+                    SharedDict::new(IrColumn::empty_for_type(&self.value_type)?),
+                );
+            }
+            SelectionView::Mask(mask) => mask,
         };
-        self.keys.finish(len, nulls, values)
+        let out_len = mask.selected();
+        if out_len == 0 {
+            self.reset_buffered();
+            return self.keys.finish(
+                0,
+                None,
+                SharedDict::new(IrColumn::empty_for_type(&self.value_type)?),
+            );
+        }
+        if out_len == len {
+            return self.finish_ir(nulls);
+        }
+        let record = match &mut self.boundary {
+            BatchBoundary::ShortReads => LazyValidity::default(),
+            BatchBoundary::MultiSegment { slots, .. } => std::mem::take(slots),
+        };
+        let nulls = match nulls {
+            Some(v) => compact_validity_view(v, sel)?,
+            None => None,
+        };
+        let held_owned = if nulls.is_none()
+            && let Some(m) = record.as_mixed_mask()
+            && let Some(v) = Validity::from_mask(m)?
+        {
+            compact_validity_view(v, sel)?
+        } else {
+            None
+        };
+        let held = nulls.as_ref().or(held_owned.as_ref()).map(Validity::mask);
+        let has_segments = matches!(
+            self.boundary,
+            BatchBoundary::MultiSegment {
+                segments: Some(_),
+                ..
+            }
+        );
+        let values = if !has_segments {
+            match std::mem::replace(&mut self.active, ActiveSegment::LeadingNulls(0)) {
+                ActiveSegment::LeadingNulls(_) => {
+                    self.keys.nulls(out_len)?;
+                    SharedDict::new(IrColumn::empty_for_type(&self.value_type)?)
+                }
+                ActiveSegment::Keys { values, .. } => {
+                    self.keys.compact(mask);
+                    values
+                }
+                ActiveSegment::Indices { page, values } => {
+                    let indices = std::mem::take(&mut self.indices);
+                    let compacted = compact_u32_mask(&indices, mask)?;
+                    let (ids, distinct) = self.interner.indices(&compacted, page.len)?;
+                    let olds = self.keys_of(ids, distinct, held)?;
+                    let mut entries = Vec::new();
+                    super::reserve(&mut entries, olds.len())?;
+                    entries.extend(olds.iter().map(|&o| self.interner.index(o)));
+                    self.indices = indices;
+                    self.indices.clear();
+                    SharedDict::new(take(values.values(), &entries, &self.value_type)?)
+                }
+                ActiveSegment::Values => {
+                    let raw_values = self.inner.finish_ir(None)?;
+                    let compacted = compact_column_view(raw_values, &self.value_type, sel)?;
+                    SharedDict::new(self.pack(&compacted, held)?)
+                }
+            }
+        } else {
+            self.close_segment()?;
+            let ActiveSegment::LeadingNulls(trailing_nulls) =
+                std::mem::replace(&mut self.active, ActiveSegment::LeadingNulls(0))
+            else {
+                unreachable!()
+            };
+            let BatchBoundary::MultiSegment { segments, .. } = &mut self.boundary else {
+                unreachable!()
+            };
+            let Segments {
+                mut ids,
+                values,
+                distinct,
+            } = segments.take().expect("checked open segments");
+            super::reserve(&mut ids, trailing_nulls)?;
+            ids.resize(ids.len() + trailing_nulls, 0);
+            if ids.len() != len {
+                return Err(lost_slots(&self.what, ids.len(), len));
+            }
+            let compacted = compact_u32_mask(&ids, mask)?;
+            let (compacted_ids, compacted_distinct) =
+                self.interner.indices(&compacted, distinct)?;
+            let olds = self.keys_of(compacted_ids, compacted_distinct, held)?;
+            let mut orig_olds = Vec::new();
+            super::reserve(&mut orig_olds, olds.len())?;
+            orig_olds.extend(olds.iter().map(|&o| self.interner.index(o) as u32));
+            SharedDict::new(gather(values, &orig_olds, distinct, &self.value_type)?)
+        };
+        self.finish_dict_column(out_len, nulls, values)
     }
 
     /// The keys of `values`, one per slot, and the dictionary of the
@@ -901,6 +1078,17 @@ fn gather(
         }
     }
     take_from(&values, &picks, data_type)
+}
+
+/// Copies the entries of `src` selected by `mask` into a new `Vec<u32>`.
+fn compact_u32_mask(src: &[u32], mask: MaskSlice<'_>) -> Result<Vec<u32>> {
+    debug_assert_eq!(src.len(), mask.len());
+    let mut out = Vec::new();
+    super::reserve(&mut out, mask.selected())?;
+    for run in mask.iter_runs() {
+        out.extend_from_slice(&src[run]);
+    }
+    Ok(out)
 }
 
 /// The error of a batch of the column `what` whose slots and ids disagree,
@@ -1429,6 +1617,15 @@ impl DynValueDecoder for DictFamily {
         self.finish_batch(nulls)
     }
 
+    fn finish_compacted_ir(
+        &mut self,
+        nulls: Option<Validity>,
+        _data_type: &IrType,
+        sel: SelectionView<'_>,
+    ) -> Result<IrColumn> {
+        self.finish_compacted_batch(nulls, sel)
+    }
+
     fn dictionary_column(
         &mut self,
         body: &PageBuffer,
@@ -1593,5 +1790,181 @@ impl DynValueDecoder for DictFamily {
             self.len += ctl.batch.len() - batch_before;
         }
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::selection::WindowSelection;
+    use crate::value::fixed::{Fixed, Native};
+    use arrow_buffer::BooleanBuffer;
+    use par1_ir::buffer::RawBuf;
+
+    fn i32_dict_family(short_reads: bool) -> DictFamily {
+        let inner = Box::new(Fixed::new(Native::<i32>::new(), IrType::Int32, |s| {
+            s.into_raw()
+        }));
+        DictFamily::new(
+            inner,
+            KeyBuf::from_dict_key(DictKey::I8),
+            IrType::Int32,
+            short_reads,
+            Arc::from("col as Dict(Int8, Int32)"),
+        )
+    }
+
+    fn dict_i8_i32_type() -> IrType {
+        IrType::Dict {
+            key: DictKey::I8,
+            value: Box::new(IrType::Int32),
+            ordered: false,
+        }
+    }
+
+    fn i32_ir_col(vals: &[i32]) -> IrColumn {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        IrColumn::from_fixed(&IrType::Int32, RawBuf::from_vec(bytes), 0, vals.len(), None).unwrap()
+    }
+
+    fn unpack_i32_dict(col: &IrColumn) -> Vec<Option<i32>> {
+        let IrData::Dict(d) = col.data() else {
+            panic!("expected Dict");
+        };
+        let par1_ir::column::DictKeysRef::I8(keys) = d.keys_ref() else {
+            panic!("expected I8 keys");
+        };
+        let (raw, width, _) = d.values().values().data().as_fixed_raw().unwrap();
+        assert_eq!(width, 4);
+        let bytes = raw.as_bytes();
+        let off = d.values().values().offset();
+        (0..col.len())
+            .map(|i| {
+                if col.mask().is_some_and(|m| !m.is_valid(i)) {
+                    None
+                } else {
+                    let k = keys[i] as usize;
+                    let start = (off + k) * 4;
+                    Some(i32::from_le_bytes(
+                        bytes[start..start + 4].try_into().unwrap(),
+                    ))
+                }
+            })
+            .collect()
+    }
+
+    fn make_sel(bits: &[bool]) -> WindowSelection {
+        WindowSelection::from_boolean_buffer(&BooleanBuffer::from(bits.to_vec()))
+    }
+
+    #[test]
+    fn finish_compacted_covers_all_active_segments_and_selection_views() {
+        let dict_ty = dict_i8_i32_type();
+
+        // 1. ActiveSegment::LeadingNulls with mixed mask and Empty selection.
+        let mut fam = i32_dict_family(true);
+        fam.nulls(6).unwrap();
+        let mut bits = par1_ir::BitBuilder::new(6);
+        bits.append_n(6, false);
+        let all_null = Validity::from_bit_buf(bits.finish_bit_buf());
+        let sel = make_sel(&[true, false, true, false, false, true]);
+        let col = fam
+            .finish_compacted_ir(all_null, &dict_ty, sel.as_view())
+            .unwrap();
+        assert_eq!(unpack_i32_dict(&col), vec![None, None, None]);
+
+        fam.nulls(4).unwrap();
+        let col = fam
+            .finish_compacted_ir(None, &dict_ty, SelectionView::Empty(4))
+            .unwrap();
+        assert!(col.is_empty());
+
+        // 2. ActiveSegment::Keys compacted in place via KeyBuf::compact.
+        let small_dict = Arc::new(DictPage {
+            body: PageBuffer::borrowed(bytes::Bytes::new()),
+            len: 4,
+            values: OnceLock::new(),
+        });
+        let small_shared = SharedDict::new(i32_ir_col(&[10, 20, 30, 40]));
+        fam.active = ActiveSegment::Keys {
+            page: small_dict,
+            values: small_shared,
+        };
+        fam.keys.set(&[0, 1, 2, 3, 2, 0]).unwrap();
+        fam.len = 6;
+        let sel = make_sel(&[false, true, false, true, true, false]);
+        let col = fam
+            .finish_compacted_ir(None, &dict_ty, sel.as_view())
+            .unwrap();
+        assert_eq!(unpack_i32_dict(&col), vec![Some(20), Some(40), Some(30)]);
+
+        // 3. ActiveSegment::Indices with 200 distinct entries (> Int8 max 128):
+        //    selecting 4 entries must succeed without overflowing Int8 keys.
+        let big_vals: Vec<i32> = (0..200).collect();
+        let big_dict = Arc::new(DictPage {
+            body: PageBuffer::borrowed(bytes::Bytes::new()),
+            len: 200,
+            values: OnceLock::new(),
+        });
+        let big_shared = SharedDict::new(i32_ir_col(&big_vals));
+        fam.active = ActiveSegment::Indices {
+            page: big_dict,
+            values: big_shared,
+        };
+        fam.indices = (0..200u32).collect();
+        fam.len = 200;
+        let bits: Vec<bool> = (0..200).map(|i| matches!(i, 0 | 50 | 150 | 199)).collect();
+        let sel = make_sel(&bits);
+        let col = fam
+            .finish_compacted_ir(None, &dict_ty, sel.as_view())
+            .unwrap();
+        assert_eq!(
+            unpack_i32_dict(&col),
+            vec![Some(0), Some(50), Some(150), Some(199)]
+        );
+
+        // 4. MultiSegment (short_reads = false) with 200 buffered ids across
+        //    segments compacted down to 3 surviving entries.
+        let mut multi = i32_dict_family(false);
+        let seg1 = Arc::new(DictPage {
+            body: PageBuffer::borrowed(bytes::Bytes::new()),
+            len: 100,
+            values: OnceLock::new(),
+        });
+        let seg1_shared = SharedDict::new(i32_ir_col(&(0..100).collect::<Vec<_>>()));
+        multi.active = ActiveSegment::Indices {
+            page: seg1,
+            values: seg1_shared,
+        };
+        multi.indices = (0..100u32).collect();
+        multi.len = 100;
+        multi.valid_slots(100);
+        multi.close_segment().unwrap();
+        let seg2 = Arc::new(DictPage {
+            body: PageBuffer::borrowed(bytes::Bytes::new()),
+            len: 100,
+            values: OnceLock::new(),
+        });
+        let seg2_shared = SharedDict::new(i32_ir_col(&(100..200).collect::<Vec<_>>()));
+        multi.active = ActiveSegment::Indices {
+            page: seg2,
+            values: seg2_shared,
+        };
+        multi.indices = (0..100u32).collect();
+        multi.len = 200;
+        multi.valid_slots(100);
+        let bits: Vec<bool> = (0..200).map(|i| matches!(i, 5 | 105 | 195)).collect();
+        let sel = make_sel(&bits);
+        let col = multi
+            .finish_compacted_ir(None, &dict_ty, sel.as_view())
+            .unwrap();
+        assert_eq!(unpack_i32_dict(&col), vec![Some(5), Some(105), Some(195)]);
+
+        // 5. Selection length mismatch returns an error cleanly.
+        fam.nulls(3).unwrap();
+        assert!(
+            fam.finish_compacted_ir(None, &dict_ty, SelectionView::All(2))
+                .is_err()
+        );
     }
 }

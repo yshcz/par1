@@ -2157,28 +2157,37 @@ fn choose_read_mode_and_pending_skip_cover_all_regimes() {
     assert!(pending.is_empty());
 
     assert_eq!(
-        choose_read_mode(&WindowSelection::All(1024), 1024, true, false),
+        choose_read_mode(&WindowSelection::All(1024), 1024, true, false, false),
         ReadMode::Full
     );
     assert_eq!(
-        choose_read_mode(&WindowSelection::None(1024), 1024, true, false),
+        choose_read_mode(&WindowSelection::None(1024), 1024, true, false, false),
         ReadMode::Empty
     );
 
     // 50% alternating scattered: FullCompact for both repeated and non-repeated
-    // when not backed by sparse OffsetIndex pages; WalkMasked when sparse.
+    // when not backed by sparse OffsetIndex pages or dictionary leaves;
+    // WalkMasked when sparse or containing a dictionary leaf.
     let alt: Vec<bool> = (0..1024).map(|i| i % 2 == 0).collect();
     let alt_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(alt));
     assert_eq!(
-        choose_read_mode(&alt_sel, 1024, true, false),
+        choose_read_mode(&alt_sel, 1024, true, false, false),
         ReadMode::FullCompact
     );
     assert_eq!(
-        choose_read_mode(&alt_sel, 1024, false, false),
+        choose_read_mode(&alt_sel, 1024, false, false, false),
         ReadMode::FullCompact
     );
     assert_eq!(
-        choose_read_mode(&alt_sel, 1024, true, true),
+        choose_read_mode(&alt_sel, 1024, true, true, false),
+        ReadMode::WalkMasked
+    );
+    assert_eq!(
+        choose_read_mode(&alt_sel, 1024, false, false, true),
+        ReadMode::WalkMasked
+    );
+    assert_eq!(
+        choose_read_mode(&alt_sel, 1024, true, false, true),
         ReadMode::WalkMasked
     );
 
@@ -2186,11 +2195,11 @@ fn choose_read_mode_and_pending_skip_cover_all_regimes() {
     let qtr: Vec<bool> = (0..1024).map(|i| i % 4 == 0).collect();
     let qtr_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(qtr));
     assert_eq!(
-        choose_read_mode(&qtr_sel, 1024, false, false),
+        choose_read_mode(&qtr_sel, 1024, false, false, false),
         ReadMode::FullCompact
     );
     assert_eq!(
-        choose_read_mode(&qtr_sel, 1024, true, false),
+        choose_read_mode(&qtr_sel, 1024, true, false, false),
         ReadMode::WalkMasked
     );
 
@@ -2198,11 +2207,11 @@ fn choose_read_mode_and_pending_skip_cover_all_regimes() {
     let ten: Vec<bool> = (0..1024).map(|i| i % 10 == 0).collect();
     let ten_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(ten));
     assert_eq!(
-        choose_read_mode(&ten_sel, 1024, true, false),
+        choose_read_mode(&ten_sel, 1024, true, false, false),
         ReadMode::WalkMasked
     );
     assert_eq!(
-        choose_read_mode(&ten_sel, 1024, false, false),
+        choose_read_mode(&ten_sel, 1024, false, false, false),
         ReadMode::WalkMasked
     );
 
@@ -2210,11 +2219,11 @@ fn choose_read_mode_and_pending_skip_cover_all_regimes() {
     let ultra: Vec<bool> = (0..2000).map(|i| i % 100 == 0).collect();
     let ultra_sel = WindowSelection::from_boolean_buffer(&BooleanBuffer::from(ultra));
     assert_eq!(
-        choose_read_mode(&ultra_sel, 2000, true, false),
+        choose_read_mode(&ultra_sel, 2000, true, false, false),
         ReadMode::SparseJump
     );
     assert_eq!(
-        choose_read_mode(&ultra_sel, 2000, false, false),
+        choose_read_mode(&ultra_sel, 2000, false, false, false),
         ReadMode::WalkMasked
     );
 }

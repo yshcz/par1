@@ -1223,15 +1223,18 @@ impl DecodeState {
         select_denom: usize,
         mut pool: Option<&mut BufPool>,
     ) -> Result<bool> {
-        if allow_selected
-            && !win.sel.is_all()
-            && win.sel.selected_count().saturating_mul(select_denom) <= win.sel.len()
-        {
+        if allow_selected && !win.sel.is_all() {
+            let dense_threshold_met =
+                win.sel.selected_count().saturating_mul(select_denom) <= win.sel.len();
             let cur_pos = win
                 .next_filter_pos()
                 .expect("running filter has active position");
             for &c in cols {
-                if win.columns[c].is_undecoded() && self.columns[c].nested.is_none() {
+                if win.columns[c].is_undecoded()
+                    && self.columns[c].nested.is_none()
+                    && (dense_threshold_met
+                        || matches!(self.columns[c].ir_type, IrType::Dict { .. }))
+                {
                     let compact_views = !self.is_exclusive_filter_only(c, chain, cur_pos);
                     self.decode_filter_column_selected(win, c, compact_views, pool.as_deref_mut())?;
                     if win.sel.is_empty() {

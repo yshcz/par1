@@ -7,6 +7,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::ColumnPool;
+use par1_ir::schema::IrType;
 
 use super::header::{
     ChunkRows, GapOutcome, PageHeaderStream, no_row_read, validate_sparse_location,
@@ -19,7 +20,7 @@ use super::slot::{
 };
 use super::sparse_dict::{SparseDictHint, flush_pending_dict};
 use crate::page::{DataHeader, PageBuffer, PageMetrics, Pages, SparsePage};
-use crate::selection::MaskSlice;
+use crate::selection::{MaskSlice, SelectionView};
 use crate::value::bytes::Views;
 use crate::value::extent::PageExtent;
 use crate::value::{Batch, BufMode, DynValueDecoder, MAX_RESERVE, PendingSparseDict};
@@ -612,6 +613,18 @@ impl LeafCore {
             self.values.finish_ir(nulls)?
         };
         debug_assert_eq!(col.len(), len);
+        Ok(col)
+    }
+
+    pub(super) fn finish_compacted_batch(
+        &mut self,
+        data_type: &IrType,
+        sel: SelectionView<'_>,
+    ) -> Result<IrColumn> {
+        let (len, nulls) = self.batch.take_ir();
+        debug_assert_eq!(len, sel.len());
+        let col = self.values.finish_compacted_ir(nulls, data_type, sel)?;
+        debug_assert_eq!(col.len(), sel.selected_count());
         Ok(col)
     }
 

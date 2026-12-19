@@ -2641,3 +2641,283 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
         "sparse 2% dict selection must compact instead of pinning ~280 KiB dict: got {sparse_buf_bytes}B"
     );
 }
+
+#[test]
+fn filtered_dict_int8_compacts_before_interning_across_encodings_and_nesting() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int8Type;
+    use arrow_schema::Fields;
+
+    const ROWS: usize = 300;
+    let ids = Int32Array::from_iter_values(0..ROWS as i32);
+    let flba_bytes: Vec<[u8; 16]> = (0..ROWS)
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[0..4].copy_from_slice(&(i as u32).to_be_bytes());
+            b[15] = 0xAA;
+            b
+        })
+        .collect();
+    let flba_req =
+        FixedSizeBinaryArray::try_from_iter(flba_bytes.iter().map(|b| b.as_slice())).unwrap();
+    let flba_opt = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        flba_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i % 5 != 0).then_some(b.as_slice())),
+        16,
+    )
+    .unwrap();
+    let strs = StringArray::from_iter_values((0..ROWS).map(|i| format!("v-{i:04}")));
+    let ints = Int32Array::from_iter_values((0..ROWS).map(|i| i as i32 * 7));
+    let decs = Decimal128Array::from_iter_values((0..ROWS).map(|i| (i as i128) * 100 + 1))
+        .with_precision_and_scale(38, 2)
+        .unwrap();
+    let struct_fields: Fields =
+        vec![Field::new("inner", DataType::FixedSizeBinary(16), false)].into();
+    let nested_struct = StructArray::try_new(
+        struct_fields.clone(),
+        vec![Arc::new(flba_req.clone()) as ArrayRef],
+        None,
+    )
+    .unwrap();
+
+    let write_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("flba_req", DataType::FixedSizeBinary(16), false),
+        Field::new("flba_opt", DataType::FixedSizeBinary(16), true),
+        Field::new("s", DataType::Utf8, false),
+        Field::new("n", DataType::Int32, false),
+        Field::new("dec", DataType::Decimal128(38, 2), false),
+        Field::new("st", DataType::Struct(struct_fields), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&write_schema),
+        vec![
+            Arc::new(ids),
+            Arc::new(flba_req),
+            Arc::new(flba_opt),
+            Arc::new(strs),
+            Arc::new(ints),
+            Arc::new(decs),
+            Arc::new(nested_struct),
+        ],
+    )
+    .unwrap();
+
+    let dict_i8 = |v: DataType| DataType::Dictionary(Box::new(DataType::Int8), Box::new(v));
+    let requested = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("flba_req", dict_i8(DataType::FixedSizeBinary(16)), false),
+        Field::new("flba_opt", dict_i8(DataType::FixedSizeBinary(16)), true),
+        Field::new("s", dict_i8(DataType::Utf8), false),
+        Field::new("n", dict_i8(DataType::Int32), false),
+        Field::new("dec", dict_i8(DataType::Decimal128(38, 2)), false),
+        Field::new(
+            "st",
+            DataType::Struct(
+                vec![Field::new(
+                    "inner",
+                    dict_i8(DataType::FixedSizeBinary(16)),
+                    false,
+                )]
+                .into(),
+            ),
+            false,
+        ),
+    ]));
+
+    let mod3_ids: Vec<i32> = (0..ROWS as i32).filter(|i| i % 3 == 0).collect();
+    let ends_ids = vec![0i32, (ROWS - 1) as i32];
+    let ten_ids: Vec<i32> = (0..ROWS as i32)
+        .filter(|i| i % 30 == 0 || *i == (ROWS - 1) as i32)
+        .collect();
+
+    for flba_enc in [
+        Encoding::DELTA_BYTE_ARRAY,
+        Encoding::BYTE_STREAM_SPLIT,
+        Encoding::PLAIN,
+    ] {
+        let opts = WriteOptions::new()
+            .with_dictionary(false)
+            .with_column(
+                "flba_req",
+                ColumnOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(flba_enc),
+            )
+            .with_column(
+                "flba_opt",
+                ColumnOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(flba_enc),
+            )
+            .with_column(
+                "s",
+                ColumnOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(Encoding::PLAIN),
+            )
+            .with_column(
+                "n",
+                ColumnOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(Encoding::DELTA_BINARY_PACKED),
+            )
+            .with_column(
+                "dec",
+                ColumnOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(flba_enc),
+            )
+            .with_column(
+                "st.inner",
+                ColumnOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(flba_enc),
+            );
+        let file = write_par1(std::slice::from_ref(&batch), opts);
+        let pf = ParquetFile::open(&file, OpenOptions::default())
+            .unwrap()
+            .with_requested_schema(Arc::clone(&requested))
+            .unwrap();
+
+        for (label, keep_ids) in [("ends", &ends_ids), ("mod3", &mod3_ids), ("ten", &ten_ids)] {
+            let filter = col("id").is_in(keep_ids.iter().copied());
+            let batches: Vec<RecordBatch> = pf
+                .scan(
+                    ScanOptions::new()
+                        .with_batch_size(ROWS)
+                        .with_filter(filter)
+                        .with_pruning(PruningOptions::DECODE_ONLY),
+                )
+                .unwrap()
+                .into_reader(file.clone())
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|e| panic!("{flba_enc:?} {label}: {e}"));
+
+            let got_ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_primitive::<types::Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(&got_ids, keep_ids, "{flba_enc:?} {label} ids");
+
+            // Verify every dictionary column matches the expected surviving values.
+            let mut cursor = 0usize;
+            for b in &batches {
+                let d_req = b.column(1).as_dictionary::<Int8Type>();
+                let v_req = d_req.values().as_fixed_size_binary();
+                let d_opt = b.column(2).as_dictionary::<Int8Type>();
+                let v_opt = d_opt.values().as_fixed_size_binary();
+                let d_str = b.column(3).as_dictionary::<Int8Type>();
+                let v_str = d_str.values().as_string::<i32>();
+                let d_num = b.column(4).as_dictionary::<Int8Type>();
+                let v_num = d_num.values().as_primitive::<types::Int32Type>();
+                let d_dec = b.column(5).as_dictionary::<Int8Type>();
+                let v_dec = d_dec.values().as_primitive::<types::Decimal128Type>();
+                let d_nested = b
+                    .column(6)
+                    .as_struct()
+                    .column(0)
+                    .as_dictionary::<Int8Type>();
+                let v_nested = d_nested.values().as_fixed_size_binary();
+
+                for row in 0..b.num_rows() {
+                    let orig = keep_ids[cursor] as usize;
+                    cursor += 1;
+                    assert_eq!(
+                        v_req.value(d_req.keys().value(row) as usize),
+                        flba_bytes[orig].as_slice()
+                    );
+                    if orig.is_multiple_of(5) {
+                        assert!(d_opt.is_null(row));
+                    } else {
+                        assert!(d_opt.is_valid(row));
+                        assert_eq!(
+                            v_opt.value(d_opt.keys().value(row) as usize),
+                            flba_bytes[orig].as_slice()
+                        );
+                    }
+                    assert_eq!(
+                        v_str.value(d_str.keys().value(row) as usize),
+                        format!("v-{orig:04}")
+                    );
+                    assert_eq!(
+                        v_num.value(d_num.keys().value(row) as usize),
+                        (orig as i32) * 7
+                    );
+                    assert_eq!(
+                        v_dec.value(d_dec.keys().value(row) as usize),
+                        (orig as i128) * 100 + 1
+                    );
+                    assert_eq!(
+                        v_nested.value(d_nested.keys().value(row) as usize),
+                        flba_bytes[orig].as_slice()
+                    );
+                }
+            }
+            assert_eq!(cursor, keep_ids.len());
+        }
+
+        // Control: selecting 129 genuinely distinct rows must still error with key overflow.
+        let overflow: Result<Vec<RecordBatch>, _> = pf
+            .scan(
+                ScanOptions::new()
+                    .with_batch_size(ROWS)
+                    .with_filter(col("id").lt(129i32))
+                    .with_pruning(PruningOptions::DECODE_ONLY),
+            )
+            .unwrap()
+            .into_reader(file.clone())
+            .collect();
+        let err = overflow.unwrap_err();
+        assert!(
+            err.to_string().contains("overflow the keys"),
+            "{flba_enc:?} expected key overflow for 129 distinct rows, got: {err}"
+        );
+
+        // Multi-filter chain at > 50% scattered selectivity (120/200 rows,
+        // 60% > 1/select_denom) where the second filter touches a
+        // Dictionary(Int8, FixedSizeBinary(16)) column.
+        let pf_two = ParquetFile::open(&file, OpenOptions::default())
+            .unwrap()
+            .with_requested_schema(Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("flba_opt", dict_i8(DataType::FixedSizeBinary(16)), true),
+            ])))
+            .unwrap();
+        let scattered_120: Vec<i32> = (0..200i32).filter(|i| i % 5 < 3).collect();
+        assert_eq!(scattered_120.len(), 120);
+        let batches: Vec<RecordBatch> = pf_two
+            .scan(
+                ScanOptions::new()
+                    .with_batch_size(200)
+                    .with_filter_order(FilterOrder::Fixed)
+                    .with_filter(col("id").is_in(scattered_120.iter().copied()))
+                    .with_filter(col("flba_opt").is_not_null())
+                    .with_pruning(PruningOptions::DECODE_ONLY),
+            )
+            .unwrap()
+            .into_reader(file)
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| panic!("{flba_enc:?} multi-filter >50%: {e}"));
+        let got_ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<types::Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        let want_ids: Vec<i32> = scattered_120.into_iter().filter(|i| i % 5 != 0).collect();
+        assert_eq!(got_ids, want_ids, "{flba_enc:?} multi-filter ids");
+    }
+}
