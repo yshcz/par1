@@ -624,3 +624,107 @@ fn returned_file_metadata_matches_decoded_footer_and_page_indexes() {
         }
     }
 }
+
+#[test]
+fn uuid_never_truncates_statistics_or_column_index() {
+    use par1_format::metadata::{MetadataOptions, decode_footer, decode_page_indexes};
+    use par1_format::page_header::{PageHeaderOptions, decode_page_header};
+    use par1_format::types::LogicalType;
+    use par1_ir::buffer::RawBuf;
+
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("u", IrType::Uuid, false),
+        IrField::new("f80", IrType::FixedSizeBinary(80), false),
+    ]));
+    let u0 = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0x01,
+    ];
+    let u1 = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xfe,
+    ];
+    let mut u_bytes = Vec::with_capacity(32);
+    u_bytes.extend_from_slice(&u0);
+    u_bytes.extend_from_slice(&u1);
+
+    let mut f0 = [0x10u8; 80];
+    f0[79] = 0x01;
+    let mut f1 = [0x10u8; 80];
+    f1[79] = 0xFE;
+    let mut f_bytes = Vec::with_capacity(160);
+    f_bytes.extend_from_slice(&f0);
+    f_bytes.extend_from_slice(&f1);
+
+    let batch = IrBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            IrColumn::from_fixed(&IrType::Uuid, RawBuf::from_vec(u_bytes), 0, 2, None).unwrap(),
+            IrColumn::from_fixed(
+                &IrType::FixedSizeBinary(80),
+                RawBuf::from_vec(f_bytes),
+                0,
+                2,
+                None,
+            )
+            .unwrap(),
+        ],
+        2,
+    )
+    .unwrap();
+
+    let opts = WriteOptions::new()
+        .with_dictionary(false)
+        .with_statistics(crate::StatisticsLevel::Page)
+        .with_page_header_statistics(true)
+        .with_statistics_truncate_length(Some(8))
+        .with_column_index_truncate_length(Some(8));
+
+    let mut writer = ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+    writer.write(&batch).unwrap();
+    let (_, bytes) = writer.finish_into_inner().unwrap();
+
+    let footer = decode_footer(&bytes, &MetadataOptions::new()).unwrap();
+    let indexes = decode_page_indexes(&footer, &bytes, 0).unwrap();
+
+    // UUID column (leaf 0): LogicalType::Uuid keeps exact 16-byte bounds in
+    // row-group Statistics, ColumnIndex, and page-header Statistics.
+    assert_eq!(
+        footer.schema().column(0).logical_type(),
+        Some(&LogicalType::Uuid)
+    );
+    let u_chunk = footer.row_group(0).column(0);
+    let u_stats = u_chunk.statistics().expect("uuid statistics");
+    assert_eq!(u_stats.min_bytes(), Some(u0.as_slice()));
+    assert_eq!(u_stats.max_bytes(), Some(u1.as_slice()));
+    assert_eq!(u_stats.raw_min_is_exact(), Some(true));
+    assert_eq!(u_stats.raw_max_is_exact(), Some(true));
+
+    let u_ci = indexes.column_index(0, 0).expect("uuid column index");
+    assert_eq!(u_ci.min_value(0), Some(u0.as_slice()));
+    assert_eq!(u_ci.max_value(0), Some(u1.as_slice()));
+
+    let data_off = usize::try_from(u_chunk.data_page_offset()).unwrap();
+    let (hdr, _) = decode_page_header(
+        &bytes[data_off..],
+        &PageHeaderOptions::new().with_statistics(true),
+    )
+    .unwrap();
+    let page_stats = hdr.statistics().expect("uuid page header stats");
+    assert_eq!(page_stats.min_value(), Some(u0.as_slice()));
+    assert_eq!(page_stats.max_value(), Some(u1.as_slice()));
+
+    // Plain FixedSizeBinary(80) (leaf 1): truncated to 8 bytes with inexact flags.
+    let f_stats = footer
+        .row_group(0)
+        .column(1)
+        .statistics()
+        .expect("f80 statistics");
+    assert_eq!(f_stats.min_bytes().map(<[u8]>::len), Some(8));
+    assert_eq!(f_stats.max_bytes().map(<[u8]>::len), Some(8));
+    assert_eq!(f_stats.raw_min_is_exact(), Some(false));
+    assert_eq!(f_stats.raw_max_is_exact(), Some(false));
+    let f_ci = indexes.column_index(0, 1).expect("f80 column index");
+    assert_eq!(f_ci.min_value(0).map(<[u8]>::len), Some(8));
+    assert_eq!(f_ci.max_value(0).map(<[u8]>::len), Some(8));
+}

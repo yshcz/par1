@@ -14,7 +14,10 @@ use par1_format::statistics::{MinMaxEncoding, Statistics};
 use par1_format::types::{ColumnOrder, PhysicalType, SortOrder};
 
 use super::StatisticsTrustPolicy;
-use crate::stat_bounds::{FloatBound, cmp_non_float_bounds, has_undefined_order, is_float_column};
+use crate::stat_bounds::{
+    FloatBound, cmp_non_float_bounds, flba_bounds_consistent, has_undefined_order, is_float_column,
+    is_plain_flba,
+};
 pub(crate) use crate::stat_bounds::{StatValueRef, decode_stat_bytes};
 use par1_format::F16;
 
@@ -55,11 +58,13 @@ pub(crate) struct ResolvedStats<'a> {
     pub(crate) converter_min: Option<StatValueRef<'a>>,
     /// Raw upper bound for [`StatisticsConverter`](super::StatisticsConverter).
     pub(crate) converter_max: Option<StatValueRef<'a>>,
-    /// `true` when `min` was widened synthetically from `+0.0` to `-0.0` under
-    /// `TYPE_DEFINED_ORDER`.
+    /// `true` when `min` is guaranteed inexact (widened from `+0.0` to `-0.0`
+    /// under `TYPE_DEFINED_ORDER`, or prefix-truncated below `type_length` on
+    /// plain `FIXED_LEN_BYTE_ARRAY`).
     pub(crate) min_synthesized: bool,
-    /// `true` when `max` was widened synthetically from `-0.0` to `+0.0` under
-    /// `TYPE_DEFINED_ORDER`.
+    /// `true` when `max` is guaranteed inexact (widened from `-0.0` to `+0.0`
+    /// under `TYPE_DEFINED_ORDER`, or prefix-truncated below `type_length` on
+    /// plain `FIXED_LEN_BYTE_ARRAY`).
     pub(crate) max_synthesized: bool,
 }
 
@@ -392,11 +397,26 @@ fn apply_bounds<'a>(
         return;
     }
 
+    if !flba_bounds_consistent(descr, raw_min, raw_max) {
+        return;
+    }
+
     // Non-float `min <= max` check.
     if let (Some(mn), Some(mx)) = (min_val, max_val)
         && cmp_non_float_bounds(mn, mx) == Ordering::Greater
     {
         return;
+    }
+
+    if is_plain_flba(descr)
+        && let Some(expected_len) = descr.type_length().and_then(|l| usize::try_from(l).ok())
+    {
+        if raw_min.is_some_and(|b| b.len() < expected_len) {
+            out.min_synthesized = true;
+        }
+        if raw_max.is_some_and(|b| b.len() < expected_len) {
+            out.max_synthesized = true;
+        }
     }
 
     out.min = min_val;

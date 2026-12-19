@@ -88,9 +88,12 @@ pub enum StatisticsTrustPolicy {
 /// per row group or page, for custom pruning or metadata inspection.
 ///
 /// Min and max values are returned as NULL wherever the file omits them,
-/// records them with an untrusted or undefined column order, or fails the
-/// configured [`StatisticsTrustPolicy`]. For [`IrType::Dict`] columns, min/max
-/// columns use the dictionary's value type.
+/// records them with an untrusted or undefined column order, fails the
+/// configured [`StatisticsTrustPolicy`], or stores a prefix-truncated bound
+/// shorter than `N` for [`IrType::FixedSizeBinary(N)`](IrType::FixedSizeBinary)
+/// (internal row-group and page pruning still uses truncated plain FLBA
+/// bounds). For [`IrType::Dict`] columns, min/max columns use the dictionary's
+/// value type.
 #[derive(Debug, Clone, Copy)]
 pub struct StatisticsConverter<'a> {
     file: &'a ParquetFile,
@@ -170,13 +173,13 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     /// The minimum of each of `row_groups`, in that order; NULL where
-    /// unknown or untrusted.
+    /// unknown, untrusted, or shorter than `N` for `FixedSizeBinary(N)`.
     pub fn row_group_mins(&self, row_groups: &[usize]) -> Result<IrColumn> {
         self.row_group_bounds(row_groups, true)
     }
 
     /// The maximum of each of `row_groups`, in that order; NULL where
-    /// unknown or untrusted.
+    /// unknown, untrusted, or shorter than `N` for `FixedSizeBinary(N)`.
     pub fn row_group_maxes(&self, row_groups: &[usize]) -> Result<IrColumn> {
         self.row_group_bounds(row_groups, false)
     }
@@ -242,7 +245,8 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     /// The minimum of each page of `row_group`, from the loaded page index;
-    /// `None` without one.
+    /// `None` without one. Entries are NULL where unknown, untrusted, or
+    /// shorter than `N` for `FixedSizeBinary(N)`.
     ///
     /// Page-level bounds always follow the footer's modern `column_orders`
     /// rather than [`StatisticsTrustPolicy`].
@@ -251,7 +255,8 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     /// The maximum of each page of `row_group`, from the loaded page index;
-    /// `None` without one.
+    /// `None` without one. Entries are NULL where unknown, untrusted, or
+    /// shorter than `N` for `FixedSizeBinary(N)`.
     ///
     /// Page-level bounds always follow the footer's modern `column_orders`
     /// rather than [`StatisticsTrustPolicy`].

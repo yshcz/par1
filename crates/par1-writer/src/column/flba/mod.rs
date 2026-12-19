@@ -30,7 +30,7 @@ mod stats;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, ColumnPath};
 use par1_format::statistics::Statistics;
-use par1_format::types::{Encoding, LogicalType};
+use par1_format::types::Encoding;
 use par1_ir::schema::IrType;
 use par1_kernel::byte_stream_split::ByteStreamSplitEncoder;
 use par1_kernel::delta::DeltaByteArrayEncoder;
@@ -49,7 +49,7 @@ use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
 use dict::{FlbaDictionary, max_probe_len};
 use input::{FlbaInput, fsb_width};
-use stats::{MinMaxFn, is_decimal};
+use stats::MinMaxFn;
 
 type Fallback = FallbackEncoding<DeltaByteArrayEncoder>;
 
@@ -172,7 +172,10 @@ impl FlbaObserver {
         props: &WriteOptions,
     ) -> Self {
         let statistics = props.column_statistics(path);
-        let truncate = !is_decimal(descr) && descr.logical_type() != Some(&LogicalType::Float16);
+        // Only plain unannotated FIXED_LEN_BYTE_ARRAY columns truncate bounds;
+        // annotated types (Decimal, Float16, UUID, etc.) keep exact fixed-width
+        // statistics per parquet-java's BinaryTruncator.
+        let truncate = descr.logical_type().is_none() && descr.converted_type().is_none();
         Self {
             width,
             min_max: order.map(|o| (o.kernel(width), o)),

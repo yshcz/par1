@@ -650,25 +650,64 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
 fn invalid_flba_length_and_inverted_min_max_are_discarded() {
     let schema = schema_with_fields(vec![
         prim_field(
-            "flba",
+            "flba_over",
             PhysicalType::FIXED_LEN_BYTE_ARRAY,
             None,
             None,
             Some(4),
             None,
         ),
+        prim_field(
+            "flba_eq_trunc",
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            None,
+            None,
+            Some(4),
+            None,
+        ),
+        prim_field(
+            "flba_zero_max",
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            None,
+            None,
+            Some(4),
+            None,
+        ),
+        prim_field(
+            "uuid_trunc",
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            Some(LogicalType::Uuid),
+            None,
+            Some(16),
+            None,
+        ),
         prim_field("x", PhysicalType::INT32, None, None, None, None),
     ]);
-    let bad_flba = Statistics::new(
-        Some(StatValue::new(b"abc")), // 3 bytes != 4
+    let over_flba = Statistics::new(
+        Some(StatValue::new(b"abcde")), // 5 bytes > 4
         Some(StatValue::new(b"abcd")),
+    )
+    .with_null_count(Some(0));
+    let eq_trunc_flba = Statistics::new(
+        Some(StatValue::new(b"abc")), // truncated min == max is impossible for FLBA(4)
+        Some(StatValue::new(b"abc")),
+    )
+    .with_null_count(Some(0));
+    let zero_max_flba =
+        Statistics::new(None, Some(StatValue::new(b"\x00\x00"))).with_null_count(Some(0));
+    let trunc_uuid = Statistics::new(
+        Some(StatValue::new(&[1u8; 8])), // 8 bytes != 16 on UUID
+        Some(StatValue::new(&[2u8; 8])),
     )
     .with_null_count(Some(0));
     let inverted_int = Statistics::new(Some(StatValue::from(50i32)), Some(StatValue::from(10i32)))
         .with_null_count(Some(0));
 
     let mut rg = RowGroupMetadata::from_columns([
-        chunk_with_stats(3, Some(bad_flba)),
+        chunk_with_stats(3, Some(over_flba)),
+        chunk_with_stats(3, Some(eq_trunc_flba)),
+        chunk_with_stats(3, Some(zero_max_flba)),
+        chunk_with_stats(3, Some(trunc_uuid)),
         chunk_with_stats(3, Some(inverted_int)),
     ]);
     rg.set_num_rows(3);
@@ -681,13 +720,219 @@ fn invalid_flba_length_and_inverted_min_max_are_discarded() {
         SchemaOptions::default(),
     );
 
-    let flba_conv = StatisticsConverter::for_name(&meta, "flba").unwrap();
-    assert_eq!(flba_conv.row_group_mins(&[0]).unwrap().null_count(), 1);
-    assert_eq!(flba_conv.row_group_maxes(&[0]).unwrap().null_count(), 1);
+    for col in [
+        "flba_over",
+        "flba_eq_trunc",
+        "flba_zero_max",
+        "uuid_trunc",
+        "x",
+    ] {
+        let conv = StatisticsConverter::for_name(&meta, col).unwrap();
+        assert_eq!(
+            conv.row_group_mins(&[0]).unwrap().null_count(),
+            1,
+            "{col} min"
+        );
+        assert_eq!(
+            conv.row_group_maxes(&[0]).unwrap().null_count(),
+            1,
+            "{col} max"
+        );
+    }
+}
 
-    let x_conv = StatisticsConverter::for_name(&meta, "x").unwrap();
-    assert_eq!(x_conv.row_group_mins(&[0]).unwrap().null_count(), 1);
-    assert_eq!(x_conv.row_group_maxes(&[0]).unwrap().null_count(), 1);
+#[test]
+fn truncated_plain_flba_bounds_prune_soundly_and_expose_exactness() {
+    use crate::stat_bounds::StatValueRef;
+
+    let schema = schema_with_fields(vec![prim_field(
+        "f",
+        PhysicalType::FIXED_LEN_BYTE_ARRAY,
+        None,
+        None,
+        Some(4),
+        None,
+    )]);
+    // RG 0: values in [0x10_00_00_01 .. 0x10_00_FF_FF], truncated to 2B:
+    // min = [0x10, 0x00], max = [0x10, 0x01]. Also set bogus is_exact = true
+    // to verify truncated FLBA bounds are always forced inexact.
+    let rg0_stats = Statistics::new(
+        Some(StatValue::new(&[0x10, 0x00])),
+        Some(StatValue::new(&[0x10, 0x01])),
+    )
+    .with_null_count(Some(0))
+    .with_min_is_exact(true)
+    .with_max_is_exact(true);
+    // RG 1: truncated min = [0xFF, 0xFF], untruncated max = [0xFF; 4]
+    // (cannot increment 0xFF prefix).
+    let rg1_stats = Statistics::new(
+        Some(StatValue::new(&[0xFF, 0xFF])),
+        Some(StatValue::new(&[0xFF, 0xFF, 0xFF, 0xFF])),
+    )
+    .with_null_count(Some(0))
+    .with_min_is_exact(false)
+    .with_max_is_exact(true);
+
+    let mut rg0 = RowGroupMetadata::from_columns([chunk_with_stats(5, Some(rg0_stats))]);
+    rg0.set_num_rows(5);
+    let mut rg1 = RowGroupMetadata::from_columns([chunk_with_stats(5, Some(rg1_stats))]);
+    rg1.set_num_rows(5);
+    let orders = FileProperties::column_orders_for(&schema);
+    let meta = make_reader_metadata(
+        schema,
+        Some("par1"),
+        Some(orders),
+        vec![rg0, rg1],
+        SchemaOptions::default(),
+    );
+
+    let parquet = meta.footer_view();
+    let descr = meta.parquet_schema().column(0);
+    let chunk0 = parquet.try_column(0, 0).unwrap();
+    let chunk1 = parquet.try_column(1, 0).unwrap();
+    let r0 = resolve_row_group_stats(
+        parquet.properties(),
+        0,
+        descr,
+        &chunk0,
+        StatisticsTrustPolicy::SpecCompliant,
+    );
+    let r1 = resolve_row_group_stats(
+        parquet.properties(),
+        0,
+        descr,
+        &chunk1,
+        StatisticsTrustPolicy::SpecCompliant,
+    );
+    assert_eq!(r0.min, Some(StatValueRef::Bytes(&[0x10, 0x00])));
+    assert_eq!(r0.max, Some(StatValueRef::Bytes(&[0x10, 0x01])));
+    assert!(r0.min_synthesized);
+    assert!(r0.max_synthesized);
+    assert_eq!(r1.min, Some(StatValueRef::Bytes(&[0xFF, 0xFF])));
+    assert_eq!(r1.max, Some(StatValueRef::Bytes(&[0xFF; 4])));
+    assert!(r1.min_synthesized);
+    assert!(!r1.max_synthesized);
+
+    let eval_rg0 = |pred: Predicate| {
+        let filter = Filter::Pred {
+            column: ColumnSelector::Name("f".into()),
+            pred,
+            null_allowed: false,
+        };
+        let compiled = compile_for_meta(&meta, &[filter], false);
+        let FilterProg::Pred { pred: compiled, .. } = &compiled.filters()[0] else {
+            panic!("expected compiled column filter");
+        };
+        prune_stats_pred(compiled, &r0)
+    };
+
+    // Boundary checks on RG 0 (min = [0x10, 0x00], max = [0x10, 0x01]):
+    // Strictly below min prefix -> excluded.
+    assert_eq!(
+        eval_rg0(Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(&[
+            0x0F, 0xFF, 0xFF, 0xFF
+        ])))),
+        PruningResult::AllExcluded
+    );
+    // Shares min prefix with trailing zeros -> strictly > [0x10, 0x00], must NOT be excluded!
+    assert_eq!(
+        eval_rg0(Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(&[
+            0x10, 0x00, 0x00, 0x00
+        ])))),
+        PruningResult::Partial
+    );
+    // Interior value -> Partial (never AllMatched on truncated bounds).
+    assert_eq!(
+        eval_rg0(Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(&[
+            0x10, 0x00, 0xFF, 0xFF
+        ])))),
+        PruningResult::Partial
+    );
+    // Shares max prefix with trailing zeros -> strictly > [0x10, 0x01] -> excluded!
+    assert_eq!(
+        eval_rg0(Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(&[
+            0x10, 0x01, 0x00, 0x00
+        ])))),
+        PruningResult::AllExcluded
+    );
+    // Range: >= [0x10, 0x01, 0x00, 0x00] -> excluded; < [0x10, 0x01, 0x00, 0x00] -> AllMatched!
+    assert_eq!(
+        eval_rg0(Predicate::Range {
+            lower: Some((
+                ScalarValue::Bytes(Bytes::from_static(&[0x10, 0x01, 0x00, 0x00])),
+                true,
+            )),
+            upper: None,
+        }),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval_rg0(Predicate::Range {
+            lower: None,
+            upper: Some((
+                ScalarValue::Bytes(Bytes::from_static(&[0x10, 0x01, 0x00, 0x00])),
+                false,
+            )),
+        }),
+        PruningResult::AllMatched
+    );
+    // Range: >= [0x10, 0x00, 0x00, 0x00] -> Partial (not falsely AllMatched because min is [0x10, 0x00]).
+    assert_eq!(
+        eval_rg0(Predicate::Range {
+            lower: Some((
+                ScalarValue::Bytes(Bytes::from_static(&[0x10, 0x00, 0x00, 0x00])),
+                true,
+            )),
+            upper: None,
+        }),
+        PruningResult::Partial
+    );
+    // Range: > [0x0F, 0xFF, 0xFF, 0xFF] -> AllMatched!
+    assert_eq!(
+        eval_rg0(Predicate::Range {
+            lower: Some((
+                ScalarValue::Bytes(Bytes::from_static(&[0x0F, 0xFF, 0xFF, 0xFF])),
+                false,
+            )),
+            upper: None,
+        }),
+        PruningResult::AllMatched
+    );
+    // StartsWith([0x10, 0x00]) -> Partial (not falsely AllMatched), StartsWith([0x10, 0x02]) -> AllExcluded.
+    assert_eq!(
+        eval_rg0(Predicate::StartsWith(Bytes::from_static(&[0x10, 0x00]))),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval_rg0(Predicate::StartsWith(Bytes::from_static(&[0x10, 0x02]))),
+        PruningResult::AllExcluded
+    );
+
+    // StatisticsConverter as FixedSizeBinary(4): truncated bounds cannot fit
+    // 4-byte storage -> NULL, while RG 1's untruncated 4-byte max materializes!
+    let fsb_conv = StatisticsConverter::for_name(&meta, "f").unwrap();
+    let mins = fsb_conv.row_group_mins(&[0, 1]).unwrap();
+    let maxes = fsb_conv.row_group_maxes(&[0, 1]).unwrap();
+    assert_eq!(mins.null_count(), 2);
+    assert_eq!(maxes.null_count(), 1);
+    assert!(maxes.mask().unwrap().is_valid(1));
+    assert_eq!(
+        fsb_conv
+            .row_group_is_min_exact(&[0, 1])
+            .unwrap()
+            .null_count(),
+        2
+    );
+    let max_exact = fsb_conv.row_group_is_max_exact(&[0, 1]).unwrap();
+    assert_eq!(max_exact.null_count(), 1);
+    assert!(max_exact.mask().unwrap().is_valid(1));
+    let IrData::Boolean {
+        values: max_bits, ..
+    } = max_exact.data()
+    else {
+        panic!("expected boolean");
+    };
+    assert!(par1_ir::bit::get_bit(max_bits.as_slice(), 1));
 }
 
 #[test]
