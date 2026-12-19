@@ -2113,4 +2113,179 @@ mod tests {
             );
         }
     }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn boolean_columns_omit_bloom_filters_across_shapes_while_preserving_other_columns() {
+        use arrow_array::types::{Int8Type, Int16Type};
+        use arrow_array::{
+            ArrayRef, BooleanArray, DictionaryArray, Int8Array, Int16Array, Int32Array, ListArray,
+            RunArray, StructArray,
+        };
+        use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+        use arrow_schema::Fields;
+        use par1_format::metadata::{MetadataOptions, decode_footer};
+        use par1_format::schema::ColumnPath;
+        use par1_format::types::PhysicalType;
+        use par1_writer::ColumnOptions;
+
+        let id: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30, 40]));
+        let flag_req: ArrayRef = Arc::new(BooleanArray::from(vec![true, false, true, true]));
+        let flag_opt: ArrayRef = Arc::new(BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+        ]));
+        let dict_bool: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![Some(0), Some(1), None, Some(0)]),
+                Arc::new(BooleanArray::from(vec![true, false])),
+            )
+            .unwrap(),
+        );
+        let ree_bool: ArrayRef = Arc::new(
+            RunArray::<Int16Type>::try_new(
+                &Int16Array::from(vec![2, 4]),
+                &BooleanArray::from(vec![Some(true), None]),
+            )
+            .unwrap(),
+        );
+        let st_fields = Fields::from(vec![
+            Field::new("b", DataType::Boolean, true),
+            Field::new("n", DataType::Int32, false),
+        ]);
+        let st: ArrayRef = Arc::new(
+            StructArray::try_new(
+                st_fields.clone(),
+                vec![Arc::clone(&flag_opt), Arc::clone(&id)],
+                None,
+            )
+            .unwrap(),
+        );
+        let list_elem = Arc::new(Field::new("element", DataType::Boolean, true));
+        let list_bool: ArrayRef = Arc::new(
+            ListArray::try_new(
+                Arc::clone(&list_elem),
+                OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2, 3, 4])),
+                Arc::clone(&flag_opt),
+                None,
+            )
+            .unwrap(),
+        );
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("flag_req", DataType::Boolean, false),
+            Field::new("flag_opt", DataType::Boolean, true),
+            Field::new("dict_bool", dict_bool.data_type().clone(), true),
+            Field::new("ree_bool", ree_bool.data_type().clone(), true),
+            Field::new("st", DataType::Struct(st_fields), false),
+            Field::new("list_bool", DataType::List(list_elem), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![id, flag_req, flag_opt, dict_bool, ree_bool, st, list_bool],
+        )
+        .unwrap();
+
+        let bloom = Some(crate::writer::BloomFilterOptions::default());
+        for (label, opts) in [
+            (
+                "file_wide_bloom_and_distinct",
+                WriteOptions::new()
+                    .with_bloom_filter(bloom)
+                    .with_bloom_filter_for_dictionary(true)
+                    .with_row_group_distinct_counts(true),
+            ),
+            (
+                "per_column_explicit_bool_bloom",
+                WriteOptions::new()
+                    .with_column(
+                        ColumnPath::from("id"),
+                        ColumnOptions::new().with_bloom_filter(bloom),
+                    )
+                    .with_column(
+                        ColumnPath::from("flag_req"),
+                        ColumnOptions::new().with_bloom_filter(bloom),
+                    )
+                    .with_column(
+                        ColumnPath::from("flag_opt"),
+                        ColumnOptions::new().with_bloom_filter(bloom),
+                    )
+                    .with_column(
+                        ColumnPath::from("dict_bool"),
+                        ColumnOptions::new().with_bloom_filter(bloom),
+                    )
+                    .with_column(
+                        ColumnPath::from("ree_bool"),
+                        ColumnOptions::new().with_bloom_filter(bloom),
+                    )
+                    .with_column(
+                        ColumnPath::from(vec!["st".into(), "b".into()]),
+                        ColumnOptions::new().with_bloom_filter(bloom),
+                    )
+                    .with_column(
+                        ColumnPath::from(vec!["st".into(), "n".into()]),
+                        ColumnOptions::new().with_bloom_filter(bloom),
+                    )
+                    .with_column(
+                        ColumnPath::from(vec!["list_bool".into(), "list".into(), "element".into()]),
+                        ColumnOptions::new().with_bloom_filter(bloom),
+                    )
+                    .with_bloom_filter_for_dictionary(true),
+            ),
+        ] {
+            let mut w = ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+            w.write(&batch).unwrap();
+            let (_, bytes) = w.finish_into_inner().unwrap();
+
+            let footer = decode_footer(&bytes, &MetadataOptions::new()).unwrap();
+            let rg = footer.row_group(0);
+            for col_idx in 0..footer.schema().num_columns() {
+                let descr = footer.schema().column(col_idx);
+                let chunk = rg.column(col_idx);
+                if descr.physical_type() == PhysicalType::BOOLEAN {
+                    assert!(
+                        chunk.bloom_filter_offset().is_none(),
+                        "{label}: BOOLEAN col {} unexpectedly wrote bloom_filter_offset",
+                        descr.path()
+                    );
+                    assert!(
+                        chunk.bloom_filter_length().is_none(),
+                        "{label}: BOOLEAN col {} unexpectedly wrote bloom_filter_length",
+                        descr.path()
+                    );
+                } else {
+                    assert!(
+                        chunk.bloom_filter_offset().is_some(),
+                        "{label}: non-BOOLEAN col {} missing bloom_filter_offset",
+                        descr.path()
+                    );
+                    assert!(
+                        chunk.bloom_filter_length().is_some(),
+                        "{label}: non-BOOLEAN col {} missing bloom_filter_length",
+                        descr.path()
+                    );
+                }
+            }
+            if label == "file_wide_bloom_and_distinct" {
+                assert_eq!(rg.column(1).statistics().unwrap().distinct_count(), Some(2));
+            }
+
+            // Read back cleanly via par1-arrow.
+            let bytes = bytes::Bytes::from(bytes);
+            let file =
+                crate::reader::ParquetFile::open(&bytes, crate::reader::OpenOptions::default())
+                    .unwrap();
+            let got: Vec<RecordBatch> = file
+                .scan(crate::reader::ScanOptions::new())
+                .unwrap()
+                .into_reader(bytes)
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].num_rows(), 4);
+        }
+    }
 }

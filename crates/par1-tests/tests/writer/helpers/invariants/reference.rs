@@ -204,9 +204,18 @@ pub fn compare_bloom_filters(old: &Bytes, new: &Bytes, props: &WriteOptions) -> 
         return vec!["INFO bloom filters of other row groups not compared".to_string()];
     }
 
+    let new_meta = super::read_metadata(new);
     let mut errs = vec![];
     for (rg, (a, b)) in fo.iter().zip(&fnew).enumerate() {
         for (c, (x, y)) in a.iter().zip(b).enumerate() {
+            if new_meta.row_group(rg).column(c).column_type() == parquet::basic::Type::BOOLEAN {
+                if y.is_some() {
+                    errs.push(format!(
+                        "rg {rg} col {c}: unexpected bloom filter on BOOLEAN column"
+                    ));
+                }
+                continue;
+            }
             match (x, y) {
                 (Some(x), Some(y)) if super::bitset(x) != super::bitset(y) => errs.push(format!(
                     "rg {rg} col {c}: bloom filter bitsets differ, {} vs {} blocks",

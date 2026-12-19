@@ -512,19 +512,26 @@ fn null_and_empty_chunks() {
                     "{data_type} {for_dictionary_chunks}: {errs:?}"
                 );
 
-                assert_eq!(
-                    filters(&old)
-                        .iter()
-                        .flatten()
-                        .map(Option::is_some)
-                        .collect::<Vec<_>>(),
-                    filters(&new)
-                        .iter()
-                        .flatten()
-                        .map(Option::is_some)
-                        .collect::<Vec<_>>(),
-                    "{data_type} {for_dictionary_chunks}"
-                );
+                if data_type == DataType::Boolean {
+                    assert!(
+                        filters(&new).iter().flatten().all(Option::is_none),
+                        "{data_type} {for_dictionary_chunks}: BOOLEAN must not emit Bloom filters"
+                    );
+                } else {
+                    assert_eq!(
+                        filters(&old)
+                            .iter()
+                            .flatten()
+                            .map(Option::is_some)
+                            .collect::<Vec<_>>(),
+                        filters(&new)
+                            .iter()
+                            .flatten()
+                            .map(Option::is_some)
+                            .collect::<Vec<_>>(),
+                        "{data_type} {for_dictionary_chunks}"
+                    );
+                }
             }
         }
     }

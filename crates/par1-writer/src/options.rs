@@ -380,6 +380,10 @@ impl ColumnOptions {
 
     /// Explicitly enables (`Some(opts)`) or disables (`None`) Bloom filters for
     /// this column, overriding any file-wide default.
+    ///
+    /// `BOOLEAN` columns never emit Bloom filters because Parquet's Bloom
+    /// filter specification is defined only over byte-encoded `PLAIN` values,
+    /// not bit-packed booleans.
     pub fn with_bloom_filter(mut self, filter: Option<BloomFilterOptions>) -> Self {
         self.bloom_filter = Some(filter);
         self
@@ -824,6 +828,10 @@ impl WriteOptions {
     }
 
     /// Sets the default Bloom filter setting for all columns.
+    ///
+    /// `BOOLEAN` columns never emit Bloom filters because Parquet's Bloom
+    /// filter specification is defined only over byte-encoded `PLAIN` values,
+    /// not bit-packed booleans.
     pub fn with_bloom_filter(mut self, filter: Option<BloomFilterOptions>) -> Self {
         self.default_column = self.default_column.with_bloom_filter(filter);
         self

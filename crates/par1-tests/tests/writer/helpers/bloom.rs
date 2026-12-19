@@ -130,8 +130,10 @@ pub fn compare(
         }
 
         for c in 0..omd.row_group(rg).num_columns() {
-            let path = ColumnPath::new(nmd.row_group(rg).column(c).column_path().parts().to_vec());
-            let bloom_on = props.column_bloom_filter(&path).is_some();
+            let col_meta = nmd.row_group(rg).column(c);
+            let path = ColumnPath::new(col_meta.column_path().parts().to_vec());
+            let is_bool = col_meta.column_type() == parquet::basic::Type::BOOLEAN;
+            let bloom_on = !is_bool && props.column_bloom_filter(&path).is_some();
             let need = bloom_on
                 && (props.bloom_filter_for_dictionary()
                     || has_non_dict_page(&nmd, rg, c).unwrap_or(true));

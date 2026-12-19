@@ -232,9 +232,10 @@ impl ValueEncoder for BoolEncoder {
         self.hashes.as_deref()
     }
 
-    fn take_summary(&mut self, bloom: bool) -> Result<ChunkSummary> {
+    fn take_summary(&mut self, _bloom: bool) -> Result<ChunkSummary> {
         match &mut self.hashes {
-            Some(hashes) => hashes.finish(bloom, None, |_| Ok(())),
+            // Parquet Bloom filters are not defined for bit-packed BOOLEAN columns.
+            Some(hashes) => hashes.finish(false, None, |_| Ok(())),
             None => Ok(ChunkSummary::default()),
         }
     }

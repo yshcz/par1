@@ -475,7 +475,9 @@ fn check_bloom_filter(
         )
     });
 
-    let expected = expected_bloom_filter(props, path, values)
+    let expected = (col.column_type() != PhysicalType::BOOLEAN)
+        .then(|| expected_bloom_filter(props, path, values))
+        .flatten()
         .filter(|_| props.bloom_filter_for_dictionary() || !dictionary_only);
 
     match (&filter, expected) {
