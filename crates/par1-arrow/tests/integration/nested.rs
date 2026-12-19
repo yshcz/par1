@@ -601,7 +601,7 @@ fn delta_and_split_leaves_match_arrow_rs() {
         let file = write_arrow_rs(&batch, &settings, &mut rng);
         let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         for rg in metadata.parquet_metadata().row_groups() {
-            for c in rg.columns() {
+            for c in rg.chunks() {
                 seen.extend(c.encodings().map(|e| e.to_string()));
             }
         }
@@ -1089,7 +1089,7 @@ fn v1_levels(levels: &[i16], max: i16, out: &mut Vec<u8>) {
 fn repaged(file: &Bytes, rng: &mut StdRng, max_levels: usize) -> (Bytes, usize) {
     let meta = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
     let parquet = meta.parquet_metadata();
-    let schema = parquet.file_metadata().schema_descr();
+    let schema = parquet.schema();
     let mut out = b"PAR1".to_vec();
     let mut row_groups = parquet.row_groups().to_vec();
     let mut cut_mid_row = 0;
@@ -1165,7 +1165,14 @@ fn repaged(file: &Bytes, rng: &mut StdRng, max_levels: usize) -> (Bytes, usize) 
             chunk.set_column_index_length(None);
         }
     }
-    encode_footer(&mut out, parquet.file_metadata(), &row_groups, true).unwrap();
+    encode_footer(
+        &mut out,
+        parquet.properties(),
+        parquet.schema(),
+        &row_groups,
+        true,
+    )
+    .unwrap();
     (Bytes::from(out), cut_mid_row)
 }
 
@@ -1244,7 +1251,7 @@ fn chunk_ranges(file: &Bytes) -> Vec<std::ops::Range<usize>> {
     let meta = ParquetReader::open_metadata(file, OpenOptions::default()).unwrap();
     let mut out = Vec::new();
     for rg in meta.parquet_metadata().row_groups() {
-        for c in rg.columns() {
+        for c in rg.chunks() {
             let start = c
                 .dictionary_page_offset()
                 .filter(|&d| d > 0)
@@ -1386,7 +1393,7 @@ fn leaves_that_disagree_are_an_error() {
 /// chunk with more rows than its row group, are errors.
 #[test]
 fn row_counts_of_leaves_are_checked() {
-    use par1_format::metadata::ParquetMetaData;
+    use par1_format::metadata::DecodedFooter;
     let mut rng = StdRng::seed_from_u64(0x5eed_0106);
     let data_type = list_of(DataType::Int32, true);
     let column = array(&mut rng, &data_type, 100, true, 0.2);
@@ -1402,7 +1409,7 @@ fn row_counts_of_leaves_are_checked() {
     };
     let file = write_arrow_rs(&batch, &settings, &mut rng);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let patched = |edit: &dyn Fn(&mut ParquetMetaData)| {
+    let patched = |edit: &dyn Fn(&mut DecodedFooter)| {
         let mut parquet = meta.parquet_metadata().as_ref().clone();
         edit(&mut parquet);
         PreparedMetadata::try_new(

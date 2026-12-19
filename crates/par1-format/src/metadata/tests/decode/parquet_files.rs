@@ -19,6 +19,7 @@ use crate::metadata::tests::fixtures::{
 };
 use crate::metadata::*;
 use crate::schema::ColumnDescriptor;
+use crate::statistics::Statistics;
 use crate::types::PhysicalType;
 
 fn arrow_schema() -> Arc<Schema> {
@@ -200,30 +201,37 @@ fn compare_with_parquet(file: &[u8]) -> (usize, usize) {
         .parse_and_finish(&Bytes::copy_from_slice(file))
         .unwrap();
 
-    let (n, d) = (&ours.file_metadata, theirs.file_metadata());
-    assert_eq!(n.version, d.version());
-    assert_eq!(n.num_rows, d.num_rows());
-    assert_eq!(n.created_by.as_deref(), d.created_by());
+    let footer = ours.footer();
+    let (n, d) = (footer.properties(), theirs.file_metadata());
+    assert_eq!(n.version(), d.version());
+    assert_eq!(n.num_rows(), d.num_rows());
+    assert_eq!(n.created_by(), d.created_by());
     assert_eq!(
-        n.key_value_metadata.as_ref().map(|kv| kv
-            .iter()
-            .map(|p| (p.key.clone(), p.value.clone()))
-            .collect::<Vec<_>>()),
+        n.key_value_metadata()
+            .map(|kv| kv.iter().map(|p| (p.key(), p.value())).collect::<Vec<_>>()),
         d.key_value_metadata().map(|kv| kv
             .iter()
-            .map(|p| (p.key.clone(), p.value.clone()))
+            .map(|p| (p.key.as_str(), p.value.as_deref()))
             .collect())
     );
-    assert_eq!(*n.schema_descr.root(), native_root_from_parquet(d.schema()));
     assert_eq!(
-        n.column_orders.as_ref().map(|o| format!("{o:?}")),
+        *footer.schema().root(),
+        native_root_from_parquet(d.schema())
+    );
+    assert_eq!(
+        n.column_orders().map(|o| format!("{o:?}")),
         d.column_orders().map(|o| format!("{o:?}"))
     );
 
-    assert_eq!(ours.num_row_groups(), theirs.num_row_groups());
+    assert_eq!(footer.num_row_groups(), theirs.num_row_groups());
     let (mut column_indexes, mut offset_indexes) = (0, 0);
     let page_index = theirs.page_index();
-    for (rg, (n, d)) in ours.row_groups.iter().zip(theirs.row_groups()).enumerate() {
+    for (rg, (n, d)) in footer
+        .row_groups()
+        .iter()
+        .zip(theirs.row_groups())
+        .enumerate()
+    {
         assert_eq!(n.num_rows(), d.num_rows());
         assert_eq!(n.total_byte_size(), d.total_byte_size());
         assert_eq!(n.compressed_size(), d.compressed_size());
@@ -240,10 +248,10 @@ fn compare_with_parquet(file: &[u8]) -> (usize, usize) {
                 .collect())
         );
         assert_eq!(n.num_columns(), d.num_columns());
-        for (col, (nc, dc)) in n.columns().zip(d.columns()).enumerate() {
-            compare_chunk(nc, dc, ours.file_metadata.schema_descr.column(col));
+        for (col, (nc, dc)) in n.chunks().zip(d.columns()).enumerate() {
+            compare_chunk(nc, dc, footer.schema().column(col));
 
-            let ci = ours.column_index(rg, col);
+            let ci = ours.page_indexes().column_index(rg, col);
             let theirs_ci = page_index.and_then(|p| p.column_index(rg, col));
             match (ci, theirs_ci) {
                 (Some(n), Some(d)) => {
@@ -254,7 +262,7 @@ fn compare_with_parquet(file: &[u8]) -> (usize, usize) {
                 (n, d) => panic!("row group {rg}, column {col}: {n:?} != {d:?}"),
             }
 
-            let oi = ours.offset_index(rg, col);
+            let oi = ours.page_indexes().offset_index(rg, col);
             let theirs_oi = page_index.and_then(|p| p.offset_index(rg, col));
             match (oi, theirs_oi) {
                 (Some(n), Some(d)) => {

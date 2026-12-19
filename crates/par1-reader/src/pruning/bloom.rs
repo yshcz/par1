@@ -12,8 +12,8 @@ use std::collections::HashMap;
 
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ColumnChunkRef, FileMetaData, RowGroupMetaData};
-use par1_format::schema::ColumnDescriptor;
+use par1_format::metadata::{ColumnChunkRef, FileProperties, RowGroupMetadata};
+use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::types::{ConvertedType, LogicalType, PhysicalType, SortOrder, TimeUnit};
 use par1_ir::column::Int256;
 use par1_kernel::bloom::hash_bytes;
@@ -261,13 +261,13 @@ fn scalar_int<T: TryFrom<i128>>(value: &ScalarValue, what: &str) -> Result<T> {
 /// Returns sorted, deduplicated Parquet leaf indices in `rg_meta` that have a
 /// bloom filter recorded and at least one Bloom-eligible active predicate.
 pub(crate) fn bloom_probe_targets(
-    file_meta: &FileMetaData,
-    rg_meta: &RowGroupMetaData,
+    file_meta: &FileProperties,
+    schema: &SchemaDescriptor,
+    rg_meta: &RowGroupMetadata,
     compiled_filters: &FilterPlan,
     skip_filter: &[bool],
     policy: StatisticsTrustPolicy,
 ) -> Vec<usize> {
-    let schema = file_meta.schema_descr();
     let mut leaves = Vec::new();
     let mut consider = |pred: &CompiledPred| {
         let leaf = pred.target.leaf;
@@ -306,8 +306,9 @@ pub(crate) fn bloom_probe_targets(
 /// excludes the row group only when ALL candidates (and equivalent `±0.0`
 /// encodings) miss.
 pub(crate) fn probe_bloom(
-    file_meta: &FileMetaData,
-    rg_meta: &RowGroupMetaData,
+    file_meta: &FileProperties,
+    schema: &SchemaDescriptor,
+    rg_meta: &RowGroupMetadata,
     compiled_filters: &FilterPlan,
     skip_filter: &[bool],
     filters_by_leaf: &HashMap<usize, Sbbf>,
@@ -318,12 +319,12 @@ pub(crate) fn probe_bloom(
     }
 
     for pred in compiled_filters.merged_static(skip_filter) {
-        if probe_compiled_excluded(file_meta, rg_meta, filters_by_leaf, &pred, policy) {
+        if probe_compiled_excluded(file_meta, schema, rg_meta, filters_by_leaf, &pred, policy) {
             return BloomPruningResult::Excluded;
         }
     }
     for pred in compiled_filters.dynamic_snapshots(skip_filter) {
-        if probe_compiled_excluded(file_meta, rg_meta, filters_by_leaf, &pred, policy) {
+        if probe_compiled_excluded(file_meta, schema, rg_meta, filters_by_leaf, &pred, policy) {
             return BloomPruningResult::DynamicExcluded;
         }
     }
@@ -332,8 +333,9 @@ pub(crate) fn probe_bloom(
 }
 
 fn probe_compiled_excluded(
-    file_meta: &FileMetaData,
-    rg_meta: &RowGroupMetaData,
+    file_meta: &FileProperties,
+    schema: &SchemaDescriptor,
+    rg_meta: &RowGroupMetadata,
     filters_by_leaf: &HashMap<usize, Sbbf>,
     pred: &CompiledPred,
     policy: StatisticsTrustPolicy,
@@ -345,7 +347,7 @@ fn probe_compiled_excluded(
     let Some(chunk) = rg_meta.get_column(leaf) else {
         return false;
     };
-    let Some(descr) = file_meta.schema_descr().columns().get(leaf) else {
+    let Some(descr) = schema.columns().get(leaf) else {
         return false;
     };
     if !is_bloom_eligible(pred, file_meta, leaf, descr, chunk, policy) {
@@ -361,7 +363,7 @@ fn probe_compiled_excluded(
 /// metadata and trusted row-group statistics.
 fn is_bloom_eligible(
     pred: &CompiledPred,
-    file_meta: &FileMetaData,
+    file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
     chunk: ColumnChunkRef<'_>,

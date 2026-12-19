@@ -24,9 +24,9 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use par1_format::metadata::{
-    ColumnChunkSkipper, MetadataOptions, ParquetMetaData as Par1Metadata, column_index_range,
-    decode_file_metadata, decode_file_summary, decode_footer, decode_leaf_column_index,
-    decode_offset_index, decode_page_indexes, offset_index_range,
+    ColumnChunkSkipper, DecodedFooter as Par1Footer, MetadataOptions, RowGroupMetadata as Par1Rg,
+    column_index_range, decode_file_summary, decode_footer, decode_footer_body,
+    decode_leaf_column_index, decode_offset_index, decode_page_indexes, offset_index_range,
 };
 use par1_format::thrift::{Decoder, ElementType, FieldType};
 use parquet::arrow::ArrowWriter;
@@ -227,8 +227,8 @@ fn encoded_meta(
     black_box(buf).into()
 }
 
-fn read_reduced_page_indexes(meta: &Par1Metadata, data: &[u8]) {
-    let leaves = meta.file_metadata().schema_descr().columns();
+fn read_reduced_page_indexes(meta: &Par1Footer, data: &[u8]) {
+    let leaves = meta.schema().columns();
     let mut ci = Vec::with_capacity(meta.num_row_groups() * REDUCED_CI_COLS.len());
     let mut oi = Vec::with_capacity(meta.num_row_groups() * REDUCED_OI_COLS.len());
     for rg in meta.row_groups() {
@@ -249,15 +249,15 @@ fn read_reduced_page_indexes(meta: &Par1Metadata, data: &[u8]) {
     black_box((ci, oi));
 }
 
-fn assert_parity(name: &str, old: &ParquetMetaData, new: &Par1Metadata) {
+fn assert_parity(name: &str, old: &ParquetMetaData, new: &Par1Footer) {
     assert_eq!(
         old.file_metadata().version(),
-        new.file_metadata().version(),
+        new.properties().version(),
         "{name}: version"
     );
     assert_eq!(
         old.file_metadata().num_rows(),
-        new.file_metadata().num_rows(),
+        new.num_rows(),
         "{name}: num_rows"
     );
     assert_eq!(
@@ -267,13 +267,13 @@ fn assert_parity(name: &str, old: &ParquetMetaData, new: &Par1Metadata) {
     );
     assert_eq!(
         old.file_metadata().schema_descr().num_columns(),
-        new.file_metadata().schema_descr().num_columns(),
+        new.schema().num_columns(),
         "{name}: columns"
     );
     let mut sum = (0i64, 0i64, 0i64, 0i64, 0usize, 0usize, 0usize, 0usize);
     for (org, nrg) in old.row_groups().iter().zip(new.row_groups().iter()) {
         assert_eq!(org.num_rows(), nrg.num_rows(), "{name}: rg num_rows");
-        for (oc, nc) in org.columns().iter().zip(nrg.columns()) {
+        for (oc, nc) in org.columns().iter().zip(nrg.chunks()) {
             sum.0 = sum.0.wrapping_add(oc.num_values());
             sum.1 = sum.1.wrapping_add(nc.num_values());
             sum.2 = sum.2.wrapping_add(oc.compressed_size());
@@ -323,10 +323,10 @@ fn bench_decode(
     });
     if let Some(new_opts) = new_opts {
         let o = ParquetMetaDataReader::decode_metadata_with_options(buf, Some(old_opts)).unwrap();
-        let n = decode_file_metadata(buf, new_opts).unwrap();
+        let n = decode_footer_body(buf, new_opts).unwrap();
         assert_parity(name, &o, &n);
         g.bench_function("new", |b| {
-            b.iter(|| black_box(decode_file_metadata(buf, new_opts).unwrap()));
+            b.iter(|| black_box(decode_footer_body(buf, new_opts).unwrap()));
         });
     }
     g.finish();
@@ -458,7 +458,7 @@ fn bench(c: &mut Criterion) {
         .with_page_index_policy(PageIndexPolicy::Skip)
         .parse_and_finish(&data)
         .unwrap();
-    let mut new_meta = decode_footer(&data, &MetadataOptions::new()).unwrap();
+    let new_meta = decode_footer(&data, &MetadataOptions::new()).unwrap();
     eprintln!("small {src}: file={}B footer={}B", data.len(), footer.len());
 
     bench_pair(
@@ -487,9 +487,9 @@ fn bench(c: &mut Criterion) {
             black_box(SerializedFileReader::new_with_options(data.clone(), opts).unwrap());
         },
         || {
-            let mut m = decode_footer(&data, &MetadataOptions::new()).unwrap();
-            decode_page_indexes(&mut m, &data, 0).unwrap();
-            black_box(m);
+            let m = decode_footer(&data, &MetadataOptions::new()).unwrap();
+            let indexes = decode_page_indexes(&m, &data, 0).unwrap();
+            black_box((m, indexes));
         },
     );
 
@@ -498,7 +498,7 @@ fn bench(c: &mut Criterion) {
     let idx_bytes = new_meta
         .row_groups()
         .iter()
-        .flat_map(par1_format::metadata::RowGroupMetaData::columns)
+        .flat_map(Par1Rg::chunks)
         .map(|col| {
             (col.column_index_length().unwrap_or(0) + col.offset_index_length().unwrap_or(0))
                 as usize
@@ -513,8 +513,8 @@ fn bench(c: &mut Criterion) {
             black_box(&old_idx);
         },
         || {
-            decode_page_indexes(&mut new_meta, &data, 0).unwrap();
-            black_box(&new_meta);
+            let indexes = decode_page_indexes(&new_meta, &data, 0).unwrap();
+            black_box(indexes);
         },
     );
 

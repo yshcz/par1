@@ -823,7 +823,7 @@ fn nested_reader(
 ) -> NestedDecoder {
     let field = nested_field(metadata, index);
     let footer = decode_footer(file, &MetadataOptions::new()).unwrap();
-    let schema = footer.file_metadata().schema_descr_ptr().clone();
+    let schema = footer.schema_ptr().clone();
     let rg = &footer.row_groups()[0];
     let options = ChunkOptions::default();
     let leaves = field

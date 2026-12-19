@@ -654,7 +654,7 @@ fn random_files_match_arrow_rs() {
         let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         let fields = metadata.arrow_schema().fields().len();
         let row_groups = metadata.parquet_metadata().row_groups().len();
-        let rows = metadata.parquet_metadata().file_metadata().num_rows() as usize;
+        let rows = metadata.parquet_metadata().num_rows() as usize;
         compare(
             &file,
             &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
@@ -675,13 +675,13 @@ fn delta_and_split_files_match_arrow_rs() {
         let (file, s) = random_file_in_other_encodings(&mut rng);
         let metadata = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
         for rg in metadata.parquet_metadata().row_groups() {
-            for c in rg.columns() {
+            for c in rg.chunks() {
                 seen.extend(c.encodings().map(|e| e.to_string()));
             }
         }
         let fields = metadata.arrow_schema().fields().len();
         let row_groups = metadata.parquet_metadata().row_groups().len();
-        let rows = metadata.parquet_metadata().file_metadata().num_rows() as usize;
+        let rows = metadata.parquet_metadata().num_rows() as usize;
         compare(
             &file,
             &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
@@ -715,7 +715,7 @@ fn files_read_from_a_file_match_bytes() {
             &mut rng,
             metadata.arrow_schema().fields().len(),
             metadata.parquet_metadata().row_groups().len(),
-            metadata.parquet_metadata().file_metadata().num_rows() as usize,
+            metadata.parquet_metadata().num_rows() as usize,
         );
         let (their_schema, theirs) = theirs(&bytes, &read);
         let (schema, batches) = ours(File::open(&path).unwrap(), &read);
@@ -1201,7 +1201,7 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
             &mut rng,
             metadata.arrow_schema().fields().len(),
             metadata.parquet_metadata().row_groups().len(),
-            metadata.parquet_metadata().file_metadata().num_rows() as usize,
+            metadata.parquet_metadata().num_rows() as usize,
         );
         let plan_rgs: Vec<usize> = read
             .row_groups
@@ -2010,11 +2010,11 @@ fn corrupted_files_fail_without_panics() {
 /// wrong number of values, are errors before any I/O.
 #[test]
 fn chunk_claims_are_checked() {
-    use par1_format::metadata::{ParquetMetaData, RowGroupMetaData};
+    use par1_format::metadata::{DecodedFooter, RowGroupMetadata};
 
     let file = simple_file(30, 10);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let patched = |patch: &dyn Fn(&mut ParquetMetaData)| {
+    let patched = |patch: &dyn Fn(&mut DecodedFooter)| {
         let mut parquet = meta.parquet_metadata().as_ref().clone();
         patch(&mut parquet);
         PreparedMetadata::try_new(
@@ -2025,7 +2025,7 @@ fn chunk_claims_are_checked() {
         .unwrap()
     };
     let groups = meta.parquet_metadata().row_groups().to_vec();
-    type Edit = fn(&mut RowGroupMetaData);
+    type Edit = fn(&mut RowGroupMetadata);
     let cases: [(&str, Edit); 6] = [
         ("past the end", |rg| {
             rg.column_mut(0).set_total_compressed_size(1 << 40);
@@ -2100,7 +2100,7 @@ fn chunk_claims_are_checked() {
 /// shared) fail before anything is requested.
 #[test]
 fn overlapping_chunk_claims_are_rejected() {
-    use par1_format::metadata::ParquetMetaData;
+    use par1_format::metadata::DecodedFooter;
 
     let columns = 16;
     let rows = 2000;
@@ -2121,11 +2121,11 @@ fn overlapping_chunk_claims_are_rejected() {
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let rg = &meta.parquet_metadata().row_groups()[0];
     let data_end = rg
-        .columns()
+        .chunks()
         .map(|c| c.data_page_offset() + c.total_compressed_size())
         .max()
         .unwrap();
-    let patched = |patch: &dyn Fn(&mut ParquetMetaData)| {
+    let patched = |patch: &dyn Fn(&mut DecodedFooter)| {
         let mut parquet = meta.parquet_metadata().as_ref().clone();
         patch(&mut parquet);
         PreparedMetadata::try_new(
@@ -2185,7 +2185,7 @@ fn old_parquet_mr_chunks_are_padded() {
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let mut parquet = meta.parquet_metadata().as_ref().clone();
     parquet
-        .file_metadata_mut()
+        .properties_mut()
         .set_created_by(Some("parquet-mr version 1.2.8".into()));
     let old = PreparedMetadata::try_new(
         Arc::new(parquet),

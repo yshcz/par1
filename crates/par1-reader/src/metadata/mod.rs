@@ -5,7 +5,7 @@
 //! [`AsyncParquetReader::open_metadata`](crate::AsyncParquetReader::open_metadata),
 //! or [`MetadataDecoder`] parses its footer under [`OpenOptions`] and
 //! [`SchemaOptions`] into an immutable [`PreparedMetadata`] holding the
-//! [`ParquetMetaData`], mapped native [`IrSchema`], [`LeafMapping`], file size
+//! [`DecodedFooter`], mapped native [`IrSchema`], [`LeafMapping`], file size
 //! bound, and optional [`PageIndexProvider`]. [`PreparedMetadata`] holds no
 //! I/O handle and clones cheaply across reads, with remapping helpers for
 //! requested schemas and type hints.
@@ -27,8 +27,8 @@ use bytes::Bytes;
 use par1_format::bloom_filter::{BITSET_MAX_LENGTH, BloomFilterHeader, Sbbf};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
-    ColumnIndex, FOOTER_TAIL_LEN, FooterLocation, MetadataOptions, OffsetIndex, PARQUET_MAGIC,
-    ParquetMetaData, column_index_range, decode_file_metadata, decode_leaf_column_index,
+    ColumnIndex, DecodedFooter, FOOTER_TAIL_LEN, FooterLocation, MetadataOptions, OffsetIndex,
+    PARQUET_MAGIC, column_index_range, decode_footer_body, decode_leaf_column_index,
     decode_offset_index, locate_footer, offset_index_range,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
@@ -395,7 +395,7 @@ impl OpenOptions {
 /// Lookup interface for Parquet page indexes (`ColumnIndex` and `OffsetIndex`)
 /// keyed by `(row_group, leaf_column)`.
 ///
-/// [`PreparedMetadata`] keeps the page index separate from [`ParquetMetaData`]
+/// [`PreparedMetadata`] keeps the page index separate from [`DecodedFooter`]
 /// so a cached footer can be paired with lazily loaded indexes via
 /// [`PreparedMetadata::with_page_index`] without copying the footer. Lookups
 /// return [`Arc`] handles so implementations backed by a shared or locked cache
@@ -450,7 +450,7 @@ impl PageIndexProvider for ParquetPageIndex {
 }
 
 /// Prepared metadata of an opened Parquet file: its parsed footer
-/// ([`ParquetMetaData`]), mapped native [`IrSchema`], [`LeafMapping`], file
+/// ([`DecodedFooter`]), mapped native [`IrSchema`], [`LeafMapping`], file
 /// size boundary, and optional [`PageIndexProvider`].
 ///
 /// Holds no I/O handle and clones cheaply via reference counts, so it can live
@@ -475,7 +475,7 @@ impl PageIndexProvider for ParquetPageIndex {
 ///   keeping hints on sibling fields.
 #[derive(Debug, Clone)]
 pub struct PreparedMetadata {
-    parquet: Arc<ParquetMetaData>,
+    parquet: Arc<DecodedFooter>,
     leaf_mapping: Arc<LeafMapping>,
     page_index: Option<Arc<dyn PageIndexProvider>>,
     schema_options: Arc<SchemaOptions>,
@@ -495,24 +495,18 @@ impl PreparedMetadata {
     /// read checks every byte range it asks for against it (see
     /// [`Self::file_size`]), so a wrong size makes valid reads fail rather
     /// than reading past the end.
-    ///
-    /// A page index inside `parquet` itself
-    /// ([`ParquetMetaData::column_index`]) is not used: attach a
-    /// [`PageIndexProvider`] with [`Self::with_page_index`].
     pub fn try_new(
-        parquet: Arc<ParquetMetaData>,
+        parquet: Arc<DecodedFooter>,
         file_size: u64,
         options: SchemaOptions,
     ) -> Result<Self> {
-        let file = parquet.file_metadata();
-        let key_values = file.key_value_metadata();
-        let mapping =
-            parquet_to_schema(file.schema_descr(), key_values, &ir_options(&options), None)?;
+        let key_values = parquet.properties().key_value_metadata();
+        let mapping = parquet_to_schema(parquet.schema(), key_values, &ir_options(&options), None)?;
         Self::from_mapping(parquet, file_size, mapping, None, Arc::new(options))
     }
 
     fn from_mapping(
-        parquet: Arc<ParquetMetaData>,
+        parquet: Arc<DecodedFooter>,
         file_size: u64,
         mapping: SchemaMapping,
         page_index: Option<Arc<dyn PageIndexProvider>>,
@@ -527,14 +521,14 @@ impl PreparedMetadata {
         })
     }
 
-    /// The Parquet metadata.
-    pub fn parquet_metadata(&self) -> &Arc<ParquetMetaData> {
+    /// The Parquet footer.
+    pub fn parquet_metadata(&self) -> &Arc<DecodedFooter> {
         &self.parquet
     }
 
     /// The Parquet schema.
     pub fn parquet_schema(&self) -> &SchemaDescriptor {
-        self.parquet.file_metadata().schema_descr()
+        self.parquet.schema()
     }
 
     /// The native schema of a read of every mapped column.
@@ -585,11 +579,10 @@ impl PreparedMetadata {
     /// type hint, ignoring incompatible hints and retaining the footer, page
     /// indexes, and [`SchemaOptions`].
     pub fn with_schema_hint(&self, hint: &IrSchema) -> Result<Self> {
-        let file = self.parquet.file_metadata();
         let hint = HintSchema::from(hint);
         self.remap(parquet_to_schema(
-            file.schema_descr(),
-            file.key_value_metadata(),
+            self.parquet.schema(),
+            self.parquet.properties().key_value_metadata(),
             &ir_options(&self.schema_options),
             Some(&hint),
         )?)
@@ -599,10 +592,9 @@ impl PreparedMetadata {
     /// ignoring unsupported subtrees while retaining hints on sibling fields,
     /// along with the footer, page indexes, and [`SchemaOptions`].
     pub fn with_hint_schema(&self, hint: &HintSchema) -> Result<Self> {
-        let file = self.parquet.file_metadata();
         self.remap(parquet_to_schema(
-            file.schema_descr(),
-            file.key_value_metadata(),
+            self.parquet.schema(),
+            self.parquet.properties().key_value_metadata(),
             &ir_options(&self.schema_options),
             Some(hint),
         )?)
@@ -641,7 +633,7 @@ impl PreparedMetadata {
     /// Everything it refers to counts, shared with clones or not.
     pub fn memory_size(&self) -> usize {
         let page_index = self.page_index.as_ref().map_or(0, |p| p.memory_size());
-        size_of::<ParquetMetaData>()
+        size_of::<DecodedFooter>()
             + self.parquet.heap_size()
             + self.leaf_mapping.mapping.heap_size()
             + self.leaf_mapping.lookup_heap_size()
@@ -993,7 +985,7 @@ impl MetadataDecoder {
     /// Parses the footer `footer`, and starts the page index if the options
     /// ask for it.
     fn parse(&self, footer: &[u8]) -> Result<Step> {
-        let parquet = decode_file_metadata(footer, &self.options.metadata)?;
+        let parquet = decode_footer_body(footer, &self.options.metadata)?;
         let metadata = PreparedMetadata::try_new(
             Arc::new(parquet),
             self.file_size,
@@ -1065,9 +1057,9 @@ impl Requester for MetadataDecoder {
 }
 
 /// Checks that each `(row group, leaf column)` target exists in `metadata`.
-fn check_targets(metadata: &ParquetMetaData, targets: &[(usize, usize)]) -> Result<()> {
+fn check_targets(metadata: &DecodedFooter, targets: &[(usize, usize)]) -> Result<()> {
     let num_row_groups = metadata.num_row_groups();
-    let num_columns = metadata.file_metadata().schema_descr().columns().len();
+    let num_columns = metadata.schema().columns().len();
     match targets
         .iter()
         .find(|&&(rg, col)| rg >= num_row_groups || col >= num_columns)
@@ -1256,7 +1248,7 @@ impl PageIndexLoader {
     ) -> Self {
         let metadata = reader_metadata.parquet.as_ref();
         let file_size = reader_metadata.file_size;
-        let leaves = metadata.file_metadata().schema_descr().columns();
+        let leaves = metadata.schema().columns();
         let mut entries = Vec::new();
         for (row_group, column, load_column_index, load_offset_index) in targets {
             let chunk = metadata
@@ -1502,7 +1494,7 @@ struct BloomEntry {
 /// Sorted, deduplicated positive structure offsets in `metadata` within
 /// `file_size`, used to bound header probes when `bloom_filter_length` is
 /// omitted without reading into the next chunk, bloom filter, or index.
-fn collect_sorted_offsets(metadata: &ParquetMetaData, file_size: u64) -> Vec<u64> {
+fn collect_sorted_offsets(metadata: &DecodedFooter, file_size: u64) -> Vec<u64> {
     let mut offsets = Vec::new();
     let mut push = |raw: i64| {
         if let Ok(o) = u64::try_from(raw)
@@ -1513,7 +1505,7 @@ fn collect_sorted_offsets(metadata: &ParquetMetaData, file_size: u64) -> Vec<u64
         }
     };
     for rg in metadata.row_groups() {
-        for chunk in rg.columns() {
+        for chunk in rg.chunks() {
             push(chunk.data_page_offset());
             if let Some(o) = chunk.dictionary_page_offset() {
                 push(o);
@@ -1782,7 +1774,7 @@ impl BloomFilterLoader {
 mod tests {
     use par1_format::errors::ParquetErrorKind;
     use par1_format::metadata::{
-        ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData,
+        ColumnChunkMetadata, DecodedFooter, FileProperties, RowGroupMetadata,
     };
     use par1_format::schema::{GroupType, PrimitiveType};
     use par1_format::types::{PhysicalType, Repetition};
@@ -1806,9 +1798,9 @@ mod tests {
             .build()
             .unwrap();
         let schema = Arc::new(SchemaDescriptor::new(root));
-        let file = FileMetaData::new(2, 1, None, None, schema, None);
-        let rg = RowGroupMetaData::from_columns([ColumnChunkMetaData::default()]);
-        let parquet = Arc::new(ParquetMetaData::new(file, Arc::from(vec![rg])));
+        let props = FileProperties::new(2, 1, None, None, None);
+        let rg = RowGroupMetadata::from_columns([ColumnChunkMetadata::default()]);
+        let parquet = Arc::new(DecodedFooter::new(props, schema, Arc::from(vec![rg])));
         let metadata = PreparedMetadata::try_new(parquet, 100, SchemaOptions::default()).unwrap();
 
         let err = BloomFilterLoader::new(&metadata, &[(0, 1)]).unwrap_err();

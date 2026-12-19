@@ -18,7 +18,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use par1_arrow::reader::*;
-use par1_format::metadata::{FileMetaData, ParquetMetaData, RowGroupMetaData};
+use par1_format::metadata::{DecodedFooter, FileProperties, RowGroupMetadata};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
 use par1_format::types::{PhysicalType, Repetition};
 use parquet::arrow::ProjectionMask;
@@ -249,7 +249,7 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
             assert!(!source.past_end.load(Ordering::Relaxed));
         }
         let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-        assert_eq!(meta.parquet_metadata().file_metadata().num_rows(), 40);
+        assert_eq!(meta.parquet_metadata().num_rows(), 40);
         assert_eq!(meta.parquet_schema().num_columns(), 10);
         assert!(meta.page_index().is_none());
         assert!(
@@ -404,10 +404,11 @@ fn schema_options_map_to_the_arrow_types() {
         .build()
         .unwrap();
     let schema = Arc::new(SchemaDescriptor::new(root));
-    let file = FileMetaData::new(1, 0, None, None, schema, None);
-    let parquet = Arc::new(ParquetMetaData::new(
-        file,
-        Arc::from(Vec::<RowGroupMetaData>::new()),
+    let props = FileProperties::new(1, 0, None, None, None);
+    let parquet = Arc::new(DecodedFooter::new(
+        props,
+        schema,
+        Arc::from(Vec::<RowGroupMetadata>::new()),
     ));
 
     let types = |options: SchemaOptions| {
@@ -773,7 +774,7 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
     let grown = Bytes::from(grown);
 
     let mut parquet = meta.parquet_metadata().as_ref().clone();
-    let mut row_groups: Vec<RowGroupMetaData> = parquet.row_groups().to_vec();
+    let mut row_groups: Vec<RowGroupMetadata> = parquet.row_groups().to_vec();
     row_groups[0]
         .column_mut(1)
         .set_column_index_offset(Some(file.len() as i64));
@@ -881,7 +882,7 @@ fn hostile_index_locations_are_left_out() {
     let file = arrow_rs_file(&wide_batch(60), 25, None);
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
     let mut parquet = meta.parquet_metadata().as_ref().clone();
-    let mut row_groups: Vec<RowGroupMetaData> = parquet.row_groups().to_vec();
+    let mut row_groups: Vec<RowGroupMetadata> = parquet.row_groups().to_vec();
     // Column 1 claims the column index of column 0; column 2 a negative
     // offset; column 3 an empty range; column 4 a range past the end;
     // column 5 a range far past it, of a length that would be 2 GiB.
@@ -1214,11 +1215,11 @@ fn drive_bloom_loader(
     }
 }
 
-/// Returns a copy of `meta` with `edit` applied to its cloned `ParquetMetaData`.
+/// Returns a copy of `meta` with `edit` applied to its cloned `DecodedFooter`.
 fn edit_metadata(
     meta: &PreparedMetadata,
     file_size: u64,
-    edit: impl FnOnce(&mut Vec<RowGroupMetaData>),
+    edit: impl FnOnce(&mut Vec<RowGroupMetadata>),
 ) -> PreparedMetadata {
     let mut parquet = meta.parquet_metadata().as_ref().clone();
     let mut row_groups = parquet.row_groups().to_vec();

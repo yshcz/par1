@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use crate::metadata::*;
-use crate::schema::{GroupType, PrimitiveType, SchemaType};
-use crate::statistics::StatValue;
+use crate::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
+use crate::statistics::{StatValue, Statistics};
 use crate::thrift::{Decoder, ElementType, FieldType};
-use crate::types::{LogicalType, PhysicalType, Repetition, TimeUnit};
+use crate::types::{EncodingMask, LogicalType, PhysicalType, Repetition, TimeUnit};
 
 #[derive(Debug, Clone)]
 pub(super) enum V {
@@ -263,7 +263,7 @@ pub(super) fn column_meta_data(tree: &mut [(i16, V)], rg: usize, col: usize) -> 
 
 /// A file of three columns, `a` (string), `b` (timestamp) and `c` (int8),
 /// and one row group.
-pub(super) fn small_file() -> (FileMetaData, Vec<RowGroupMetaData>) {
+pub(super) fn small_file() -> (FileProperties, Arc<SchemaDescriptor>, Vec<RowGroupMetadata>) {
     let leaf = |name: &str, t, logical| -> SchemaType {
         PrimitiveType::builder(name, t)
             .with_repetition(Repetition::OPTIONAL)
@@ -285,21 +285,25 @@ pub(super) fn small_file() -> (FileMetaData, Vec<RowGroupMetaData>) {
         .build()
         .unwrap();
     let schema = Arc::new(SchemaDescriptor::new(root));
-    let chunk = |min: StatValue, max: StatValue| ColumnChunkMetaData {
-        encodings: EncodingMask::new_from_encodings([Encoding::PLAIN, Encoding::RLE].iter()),
-        num_values: 10,
-        total_uncompressed_size: 100,
-        total_compressed_size: 80,
-        data_page_offset: 4,
-        statistics: Some(Statistics::new(Some(min), Some(max)).with_null_count(Some(1))),
-        encoding_stats: Some(vec![PageEncodingStats {
-            page_type: PageType::DATA_PAGE,
-            encoding: Encoding::PLAIN,
-            count: 1,
-        }]),
-        ..Default::default()
+    let chunk = |min: StatValue, max: StatValue| {
+        ColumnChunkMetadata::new()
+            .with_encodings(EncodingMask::new_from_encodings(
+                [Encoding::PLAIN, Encoding::RLE].iter(),
+            ))
+            .with_num_values(10)
+            .with_total_uncompressed_size(100)
+            .with_total_compressed_size(80)
+            .with_data_page_offset(4)
+            .with_statistics(Some(
+                Statistics::new(Some(min), Some(max)).with_null_count(Some(1)),
+            ))
+            .with_encoding_stats(Some(vec![PageEncodingStats::new(
+                PageType::DATA_PAGE,
+                Encoding::PLAIN,
+                1,
+            )]))
     };
-    let row_group = RowGroupMetaData::from_columns([
+    let row_group = RowGroupMetadata::from_columns([
         chunk(StatValue::new(b"abc"), StatValue::new(b"xyz")),
         chunk(StatValue::from(-5i64), StatValue::from(7i64)),
         chunk(StatValue::from(-3i32), StatValue::from(9i32)),
@@ -307,19 +311,19 @@ pub(super) fn small_file() -> (FileMetaData, Vec<RowGroupMetaData>) {
     .with_total_byte_size(300)
     .with_num_rows(10)
     .with_ordinal(Some(0));
-    let orders = FileMetaData::column_orders_for(&schema);
-    let metadata = FileMetaData::new(2, 10, None, None, schema, Some(orders));
-    (metadata, vec![row_group])
+    let orders = FileProperties::column_orders_for(&schema);
+    let props = FileProperties::new(2, 10, None, None, Some(orders));
+    (props, schema, vec![row_group])
 }
 
-pub(super) fn small_tree() -> (ParquetMetaData, Vec<(i16, V)>) {
-    let (metadata, row_groups) = small_file();
+pub(super) fn small_tree() -> (DecodedFooter, Vec<(i16, V)>) {
+    let (props, schema, row_groups) = small_file();
     let mut bytes = Vec::new();
-    encode_file_metadata(&mut bytes, &metadata, &row_groups, true).unwrap();
-    let md = decode_file_metadata(&bytes, &MetadataOptions::new()).unwrap();
-    (md, parse(&bytes))
+    encode_footer_body(&mut bytes, &props, &schema, &row_groups, true).unwrap();
+    let footer = decode_footer_body(&bytes, &MetadataOptions::new()).unwrap();
+    (footer, parse(&bytes))
 }
 
-pub(super) fn decode_tree(tree: &[(i16, V)]) -> Result<ParquetMetaData> {
-    decode_file_metadata(&emit(tree, Quirks::default()), &MetadataOptions::new())
+pub(super) fn decode_tree(tree: &[(i16, V)]) -> Result<DecodedFooter> {
+    decode_footer_body(&emit(tree, Quirks::default()), &MetadataOptions::new())
 }

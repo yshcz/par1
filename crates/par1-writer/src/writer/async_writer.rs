@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use par1_format::errors::Result;
-use par1_format::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
+use par1_format::metadata::{FileMetadata, KeyValue, RowGroupMetadata};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
 use par1_ir::schema::IrSchema;
@@ -58,7 +58,7 @@ use super::{EncoderState, SplitDecision, WriteMetrics, check_row_group_columns, 
 ///     let mut writer = AsyncParquetWriter::try_new(Vec::new(), schema)?;
 ///     writer.write(&batch).await?;
 ///     let (metadata, bytes) = writer.finish_into_inner().await?;
-///     assert_eq!(metadata.file_metadata().num_rows(), 3);
+///     assert_eq!(metadata.footer().properties().num_rows(), 3);
 ///     assert!(bytes.starts_with(b"PAR1"));
 ///     Ok(())
 /// }
@@ -150,7 +150,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     }
 
     /// Metadata of completed row groups written so far.
-    pub fn row_groups(&self) -> &[RowGroupMetaData] {
+    pub fn row_groups(&self) -> &[RowGroupMetadata] {
         self.framer.flushed_row_groups()
     }
 
@@ -291,7 +291,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// Returns an error if the writer has failed or if finalizing/committing
     /// fails.
-    pub async fn finish(self) -> Result<ParquetMetaData> {
+    pub async fn finish(self) -> Result<FileMetadata> {
         self.finish_into_inner().await.map(|(metadata, _)| metadata)
     }
 
@@ -305,7 +305,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// Returns an error if the writer has failed or if finalizing/committing
     /// fails.
-    pub async fn finish_into_inner(mut self) -> Result<(ParquetMetaData, W)> {
+    pub async fn finish_into_inner(mut self) -> Result<(FileMetadata, W)> {
         let result = match self.check_usable() {
             Ok(()) => match self.flush_row_group_inner().await {
                 Ok(()) => self.framer.finish().await,

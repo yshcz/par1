@@ -13,9 +13,7 @@ use bytes::Bytes;
 use par1_arrow::reader::{
     OpenOptions, ParquetError, ParquetReader, PreparedMetadata, ScanOptions, SchemaOptions,
 };
-use par1_format::metadata::{
-    MetadataOptions, ParquetMetaData, decode_file_metadata, encode_footer,
-};
+use par1_format::metadata::{DecodedFooter, MetadataOptions, decode_footer_body, encode_footer};
 use par1_format::page_header::{
     DataPageV1Header, PageHeaderOptions, PageKind, decode_page_header, encode_data_page_v1_header,
 };
@@ -48,20 +46,21 @@ fn plain_props() -> parquet::file::properties::WriterPropertiesBuilder {
 }
 
 /// Where the footer of `file` starts, and the metadata it holds.
-fn footer(file: &[u8]) -> (usize, ParquetMetaData) {
+fn footer(file: &[u8]) -> (usize, DecodedFooter) {
     let at = file.len() - 8;
     let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
     let start = at - len;
-    let metadata = decode_file_metadata(&file[start..at], &MetadataOptions::new()).unwrap();
+    let metadata = decode_footer_body(&file[start..at], &MetadataOptions::new()).unwrap();
     (start, metadata)
 }
 
 /// `data` (a file up to its footer) with the footer of `metadata`.
-fn with_footer(data: &[u8], metadata: &ParquetMetaData) -> Bytes {
+fn with_footer(data: &[u8], metadata: &DecodedFooter) -> Bytes {
     let mut out = data.to_vec();
     encode_footer(
         &mut out,
-        metadata.file_metadata(),
+        metadata.properties(),
+        metadata.schema(),
         metadata.row_groups(),
         true,
     )
@@ -70,7 +69,7 @@ fn with_footer(data: &[u8], metadata: &ParquetMetaData) -> Bytes {
 }
 
 /// `file` with its footer metadata edited by `edit`.
-fn edit_footer(file: &Bytes, edit: impl FnOnce(&mut ParquetMetaData)) -> Bytes {
+fn edit_footer(file: &Bytes, edit: impl FnOnce(&mut DecodedFooter)) -> Bytes {
     let (start, mut metadata) = footer(file);
     edit(&mut metadata);
     with_footer(&file[..start], &metadata)
@@ -211,7 +210,7 @@ fn old_parquet_mr_chunk_sizes_leave_out_the_dictionary_header() {
                 chunk.set_total_compressed_size(new_size);
             }
             m.set_row_groups(row_groups.into());
-            m.file_metadata_mut()
+            m.properties_mut()
                 .set_created_by(Some(created_by.to_string()));
         })
     };
@@ -452,7 +451,7 @@ fn v2_pages_of_old_parquet_cpp_are_compressed_whatever_they_say() {
     let flipped = with_footer(&data, &metadata);
     let by = |created_by: &str| {
         edit_footer(&flipped, |m| {
-            m.file_metadata_mut()
+            m.properties_mut()
                 .set_created_by(Some(created_by.to_string()));
         })
     };

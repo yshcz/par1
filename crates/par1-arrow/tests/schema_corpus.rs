@@ -156,17 +156,15 @@ fn ours(path: &Path) -> Result<Schemas, String> {
         .map_err(|e| e.to_string())?;
     let metadata =
         decode_footer(&footer, &MetadataOptions::new()).map_err(|e| format!("footer: {e}"))?;
-    let file_metadata = metadata.file_metadata();
     let convert = |kv| {
-        parquet_to_arrow(
-            file_metadata.schema_descr(),
-            kv,
-            &ArrowSchemaOptions::default(),
-        )
-        .map(|mapping| mapping.schema().as_ref().clone())
-        .map_err(|e| format!("conversion: {e}"))
+        parquet_to_arrow(metadata.schema(), kv, &ArrowSchemaOptions::default())
+            .map(|mapping| mapping.schema().as_ref().clone())
+            .map_err(|e| format!("conversion: {e}"))
     };
-    Ok((convert(file_metadata.key_value_metadata())?, convert(None)?))
+    Ok((
+        convert(metadata.properties().key_value_metadata())?,
+        convert(None)?,
+    ))
 }
 
 /// arrow-rs's schemas; a panic is an error.

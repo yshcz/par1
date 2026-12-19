@@ -8,8 +8,8 @@ use super::{DecodeResult, Fields, capacity, invalid, read_i64_list, require};
 use crate::errors::{ParquetError, Result};
 use crate::metadata::fields::*;
 use crate::metadata::{
-    ColumnChunkRef, ColumnIndex, OffsetIndex, PageIndexes, PageLocation, ParquetMetaData,
-    RowGroupMetaData,
+    ColumnChunkRef, ColumnIndex, DecodedFooter, OffsetIndex, PageIndexSet, PageIndexTable,
+    PageLocation, RowGroupMetadata,
 };
 use crate::schema::ColumnDescriptor;
 use crate::statistics::{cut_to_width, fixed_width};
@@ -500,11 +500,11 @@ fn slice_at<'a>(buf: &'a [u8], buf_offset: u64, range: &Range<u64>) -> Option<&'
 /// Writers lay the column indexes out in the order of the chunks, and the
 /// offset indexes too, which one pass over both checks; other layouts are
 /// sorted.
-fn check_disjoint_indexes(row_groups: &[RowGroupMetaData]) -> Result<()> {
+fn check_disjoint_indexes(row_groups: &[RowGroupMetadata]) -> Result<()> {
     let ranges = |range: fn(ColumnChunkRef<'_>) -> Result<Option<Range<u64>>>| {
         row_groups
             .iter()
-            .flat_map(RowGroupMetaData::columns)
+            .flat_map(RowGroupMetadata::chunks)
             // A negative location is reported when it is decoded.
             .filter_map(move |c| range(c).ok().flatten())
     };
@@ -563,24 +563,24 @@ fn check_disjoint_indexes(row_groups: &[RowGroupMetaData]) -> Result<()> {
     }
 }
 
-/// Decodes the column and offset indexes of every chunk of `metadata` from
-/// `buf`, the bytes of the file from offset `buf_offset`, and sets
-/// [`ParquetMetaData::column_index`] and [`ParquetMetaData::offset_index`]
-/// (each `None` if no chunk has one).
+/// Decodes the column and offset indexes of every chunk in `footer` from
+/// `buf`, the bytes of the file from offset `buf_offset`, and returns them as a
+/// [`PageIndexSet`] (each table is `None` if no chunk declares that index).
 ///
-/// Errors if two indexes overlap (of any kind), or an index is not
-/// entirely in `buf` or does not decode. A level histogram list of a column
-/// index whose length is not the number of levels of its leaf times the
-/// pages is dropped.
+/// Errors without returning partial results if two indexes overlap (of any
+/// kind), a row group's column count does not match the schema, or an index is
+/// not entirely in `buf` or does not decode. A level histogram list of a column
+/// index whose length is not the number of levels of its leaf times the pages
+/// is dropped.
 pub fn decode_page_indexes(
-    metadata: &mut ParquetMetaData,
+    footer: &DecodedFooter,
     buf: &[u8],
     buf_offset: u64,
-) -> Result<()> {
-    check_disjoint_indexes(&metadata.row_groups)?;
-    let leaves = metadata.file_metadata.schema_descr.columns();
+) -> Result<PageIndexSet> {
+    check_disjoint_indexes(footer.row_groups())?;
+    let leaves = footer.schema().columns();
     let num_columns = leaves.len();
-    for (rg, row_group) in metadata.row_groups.iter().enumerate() {
+    for (rg, row_group) in footer.row_groups().iter().enumerate() {
         if row_group.num_columns() != num_columns {
             return Err(ParquetError::general_fmt(format_args!(
                 "Row group {rg} has {} columns, the schema {num_columns} columns",
@@ -588,7 +588,7 @@ pub fn decode_page_indexes(
             )));
         }
     }
-    let total = metadata.row_groups.len().saturating_mul(num_columns);
+    let total = footer.num_row_groups().saturating_mul(num_columns);
     let mut column_indexes = Vec::with_capacity(total);
     let mut offset_indexes = Vec::with_capacity(total);
     let outside = |rg: usize, col: usize, what: &str, range: &Range<u64>| {
@@ -598,8 +598,8 @@ pub fn decode_page_indexes(
         ))
     };
 
-    for (rg, row_group) in metadata.row_groups.iter().enumerate() {
-        for (col, (chunk, leaf)) in row_group.columns().zip(leaves).enumerate() {
+    for (rg, row_group) in footer.row_groups().iter().enumerate() {
+        for (col, (chunk, leaf)) in row_group.chunks().zip(leaves).enumerate() {
             let column_index = match column_index_range(chunk)? {
                 Some(range) => {
                     let bytes = slice_at(buf, buf_offset, &range)
@@ -629,7 +629,8 @@ pub fn decode_page_indexes(
         }
     }
 
-    metadata.column_index = PageIndexes::from_flat(num_columns, column_indexes).map(Arc::new);
-    metadata.offset_index = PageIndexes::from_flat(num_columns, offset_indexes).map(Arc::new);
-    Ok(())
+    Ok(PageIndexSet::new(
+        PageIndexTable::from_flat(num_columns, column_indexes).map(Arc::new),
+        PageIndexTable::from_flat(num_columns, offset_indexes).map(Arc::new),
+    ))
 }

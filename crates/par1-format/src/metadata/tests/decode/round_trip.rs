@@ -2,14 +2,14 @@
 
 use super::*;
 use crate::metadata::tests::fixtures::{
-    File, Rng, StatsSpec, footer_of, native_bytes, random_file,
+    File, Rng, TestStats, footer_of, native_bytes, random_file,
 };
 use crate::metadata::*;
-use crate::statistics::MinMaxEncoding;
+use crate::statistics::{MinMaxEncoding, Statistics};
 
 /// What the decoded statistics must be, from what `encode_statistics` writes
 /// for `spec`.
-fn check_statistics(spec: &StatsSpec, got: &Statistics, what: &str) {
+fn check_statistics(spec: &TestStats, got: &Statistics, what: &str) {
     let fits = |v: Option<u64>| v.filter(|&v| i64::try_from(v).is_ok());
     let written = |v: &Option<Vec<u8>>| v.clone().filter(|_| !spec.deprecated || spec.compatible);
     let (min, max) = (written(&spec.min), written(&spec.max));
@@ -41,32 +41,46 @@ fn check_statistics(spec: &StatsSpec, got: &Statistics, what: &str) {
     assert_eq!(got.min_max_encoding(), expected, "{what}");
 }
 
-/// Checks `md`, decoded from the native bytes of `file`, against the
+/// Checks `footer`, decoded from the native bytes of `file`, against the
 /// metadata it was written from (`row_groups`, with the index locations).
-fn check_decoded(file: &File, md: &ParquetMetaData, row_groups: &[RowGroupMetaData], case: usize) {
-    let fm = &md.file_metadata;
-    assert_eq!(fm.version, file.native.version, "case {case}");
-    assert_eq!(fm.num_rows, file.native.num_rows, "case {case}");
-    assert_eq!(fm.created_by, file.native.created_by, "case {case}");
+fn check_decoded(
+    file: &File,
+    footer: &DecodedFooter,
+    row_groups: &[RowGroupMetadata],
+    case: usize,
+) {
+    let props = footer.properties();
+    assert_eq!(props.version(), file.properties.version(), "case {case}");
+    assert_eq!(props.num_rows(), file.properties.num_rows(), "case {case}");
     assert_eq!(
-        fm.key_value_metadata, file.native.key_value_metadata,
+        props.created_by(),
+        file.properties.created_by(),
+        "case {case}"
+    );
+    assert_eq!(
+        props.key_value_metadata(),
+        file.properties.key_value_metadata(),
         "case {case}"
     );
     assert!(
-        *fm.schema_descr == *file.native.schema_descr,
+        *footer.schema() == *file.schemas.native,
         "case {case}: {:?} != {:?}",
-        fm.schema_descr,
-        file.native.schema_descr
+        footer.schema(),
+        file.schemas.native
     );
-    assert_eq!(fm.column_orders, file.native.column_orders, "case {case}");
+    assert_eq!(
+        props.column_orders(),
+        file.properties.column_orders(),
+        "case {case}"
+    );
 
-    assert_eq!(md.row_groups.len(), row_groups.len(), "case {case}");
+    assert_eq!(footer.row_groups().len(), row_groups.len(), "case {case}");
     let ordinals = i16::try_from(row_groups.len()).is_ok();
-    for (rg, (got, want)) in md.row_groups.iter().zip(row_groups).enumerate() {
+    for (rg, (got, want)) in footer.row_groups().iter().zip(row_groups).enumerate() {
         let (mut got, mut want) = (got.clone(), want.clone());
         let ord = want.ordinal().filter(|_| ordinals);
         want.set_ordinal(ord);
-        for (col, (expected, chunk)) in file.chunks[rg].iter().zip(got.columns()).enumerate() {
+        for (col, (expected, chunk)) in file.chunks[rg].iter().zip(got.chunks()).enumerate() {
             let what = format!("case {case}, row group {rg}, column {col}");
             match (&expected.stats, chunk.statistics()) {
                 (Some(spec), Some(stats)) => check_statistics(spec, stats, &what),
@@ -92,16 +106,16 @@ fn random_metadata_round_trips() {
         let file = random_file(&mut rng);
         let (bytes, written) = native_bytes(&file);
         let metadata = footer_of(&bytes);
-        let mut md = decode_footer(&bytes, &MetadataOptions::new())
+        let footer = decode_footer(&bytes, &MetadataOptions::new())
             .unwrap_or_else(|e| panic!("case {case}: {e}"));
-        let leaves = file.native.schema_descr.columns();
+        let leaves = file.schemas.native.columns();
         let mut row_groups = written.clone();
         for rg in &mut row_groups {
             for (col, leaf) in leaves.iter().enumerate() {
                 fit_histograms(&mut rg.column_mut(col), leaf);
             }
         }
-        check_decoded(&file, &md, &row_groups, case);
+        check_decoded(&file, &footer, &row_groups, case);
 
         // Writing the decoded metadata again gives the same bytes as
         // writing what it should decode to, unless statistics without their
@@ -114,19 +128,21 @@ fn random_metadata_round_trips() {
         let mut expected = metadata.to_vec();
         if row_groups != written {
             expected.clear();
-            encode_file_metadata(
+            encode_footer_body(
                 &mut expected,
-                &file.native,
+                &file.properties,
+                &file.schemas.native,
                 &row_groups,
                 file.write_path_in_schema,
             )
             .unwrap();
         }
         let mut again = Vec::new();
-        encode_file_metadata(
+        encode_footer_body(
             &mut again,
-            &md.file_metadata,
-            &md.row_groups,
+            footer.properties(),
+            footer.schema(),
+            footer.row_groups(),
             file.write_path_in_schema,
         )
         .unwrap();
@@ -136,18 +152,21 @@ fn random_metadata_round_trips() {
         assert_eq!(
             summary,
             FileSummary::new(
-                file.native.version(),
-                file.native.num_rows(),
+                file.properties.version(),
+                file.properties.num_rows(),
                 row_groups.len(),
-                file.native.created_by().map(str::to_owned),
-                file.native.key_value_metadata().map(<[KeyValue]>::to_vec),
+                file.properties.created_by().map(str::to_owned),
+                file.properties
+                    .key_value_metadata()
+                    .map(<[KeyValue]>::to_vec),
             ),
             "case {case}"
         );
 
-        let skipped = decode_file_metadata(metadata, &skip_all).unwrap();
-        assert_eq!(skipped.file_metadata, md.file_metadata, "case {case}");
-        for (s, full) in skipped.row_groups.iter().zip(md.row_groups.iter()) {
+        let skipped = decode_footer_body(metadata, &skip_all).unwrap();
+        assert_eq!(skipped.properties(), footer.properties(), "case {case}");
+        assert_eq!(skipped.schema(), footer.schema(), "case {case}");
+        for (s, full) in skipped.row_groups().iter().zip(footer.row_groups().iter()) {
             let mut want = full.clone();
             want.clear_statistics();
             want.clear_encoding_stats();
@@ -156,16 +175,17 @@ fn random_metadata_round_trips() {
         }
 
         if file.page_index {
-            decode_page_indexes(&mut md, &bytes, 0).unwrap_or_else(|e| panic!("case {case}: {e}"));
+            let decoded_indexes = decode_page_indexes(&footer, &bytes, 0)
+                .unwrap_or_else(|e| panic!("case {case}: {e}"));
             for (rg, columns) in file.indexes.iter().enumerate() {
                 for (col, indexes) in columns.iter().enumerate() {
-                    let ci = md.column_index(rg, col);
+                    let ci = decoded_indexes.column_index(rg, col);
                     let want = indexes
                         .column
                         .as_ref()
                         .map(|(n, _)| fitted_column_index(n, &leaves[col]));
                     assert_eq!(ci, want.as_ref(), "case {case}");
-                    let oi = md.offset_index(rg, col);
+                    let oi = decoded_indexes.offset_index(rg, col);
                     assert_eq!(oi, indexes.offset.as_ref().map(|(n, _)| n), "case {case}");
                     column_indexes += usize::from(ci.is_some());
                     offset_indexes += usize::from(oi.is_some());
@@ -174,7 +194,7 @@ fn random_metadata_round_trips() {
         }
         chunks += row_groups
             .iter()
-            .map(RowGroupMetaData::num_columns)
+            .map(RowGroupMetadata::num_columns)
             .sum::<usize>();
     }
     assert!(

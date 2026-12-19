@@ -13,7 +13,7 @@ use arrow::array::{Array, FixedSizeBinaryArray, Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_compress::{Compressor, Decompressor, MAX_PAGE_LEN, SegmentBuf};
-use par1_format::metadata::ColumnChunkMetaData;
+use par1_format::metadata::ColumnChunkMetadata;
 use par1_format::page_header::{DataPageV1Header, encode_data_page_v1_header};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor as NativeSchemaDescriptor};
 use par1_format::types::{
@@ -499,7 +499,7 @@ fn read_with_parquet(codec: CompressionCodec, pages: &[(Vec<u8>, usize)]) -> Opt
         num_values += *len as i64;
     }
 
-    let metadata = ColumnChunkMetaData::new()
+    let metadata = ColumnChunkMetadata::new()
         .with_compression(codec)
         .with_encodings(EncodingMask::new_from_encodings([Encoding::PLAIN].iter()))
         .with_total_compressed_size(bytes.len() as i64)

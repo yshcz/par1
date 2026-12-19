@@ -570,7 +570,7 @@ fn build_fixture(data: Data, page_index: bool, rows: usize, codec: Compression) 
     writer.write(&input).unwrap();
     let meta = writer.finish().unwrap();
     for group in meta.row_groups() {
-        for (leaf, column) in group.columns().enumerate() {
+        for (leaf, column) in group.chunks().enumerate() {
             let pages = column
                 .encoding_stats()
                 .expect("page encodings")
@@ -980,7 +980,7 @@ fn report_fixture(fixture: &Fixture, name: &str, page_index: bool) {
     let groups = fixture.par1_meta.parquet_metadata().row_groups();
     let mut min = i32::MAX;
     let mut max = 0;
-    for column in groups.iter().flat_map(|g| g.columns()) {
+    for column in groups.iter().flat_map(|g| g.chunks()) {
         let pages = column
             .encoding_stats()
             .expect("page encodings")

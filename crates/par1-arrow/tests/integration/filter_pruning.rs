@@ -16,7 +16,7 @@ use bytes::Bytes;
 use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file, schema_of};
 use par1_arrow::reader::*;
 use par1_format::metadata::{
-    FileMetaData, MetadataOptions, RowGroupMetaData, decode_footer, encode_footer,
+    FileProperties, MetadataOptions, RowGroupMetadata, decode_footer, encode_footer,
 };
 use par1_format::schema::{SchemaDescriptor, SchemaType};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
@@ -95,14 +95,15 @@ fn write_parquet_rgs_with_props(batches: &[RecordBatch], props: WriterProperties
 /// pages at their original byte offsets.
 fn rewrite_footer(
     bytes: &Bytes,
-    mutate: impl FnOnce(&mut FileMetaData, &mut [RowGroupMetaData]),
+    mutate: impl FnOnce(&mut FileProperties, &mut Arc<SchemaDescriptor>, &mut [RowGroupMetadata]),
 ) -> Bytes {
     let meta = decode_footer(bytes, &MetadataOptions::new()).unwrap();
-    let mut file_meta = meta.file_metadata().clone();
+    let mut properties = meta.properties().clone();
+    let mut schema = Arc::clone(meta.schema_ptr());
     let mut row_groups = meta.row_groups().to_vec();
-    mutate(&mut file_meta, &mut row_groups);
+    mutate(&mut properties, &mut schema, &mut row_groups);
     let mut out = bytes.to_vec();
-    encode_footer(&mut out, &file_meta, &row_groups, false).unwrap();
+    encode_footer(&mut out, &properties, &schema, &row_groups, false).unwrap();
     Bytes::from(out)
 }
 
@@ -680,7 +681,7 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
     .unwrap();
 
     let raw_type_defined = write_parquet_rgs(&[rg0.clone(), rg2.clone()]);
-    let td_bytes = rewrite_footer(&raw_type_defined, |file_meta, row_groups| {
+    let td_bytes = rewrite_footer(&raw_type_defined, |file_meta, _, row_groups| {
         file_meta.set_column_orders(Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(
             SortOrder::SIGNED,
         )]));
@@ -724,7 +725,7 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
 
     // IEEE_754_TOTAL_ORDER -0.0-only RG + Eq(+0.0) -> preserves -0.0 sign bits!
     let raw_ieee = write_parquet_rgs(&[rg1]);
-    let ieee_bytes = rewrite_footer(&raw_ieee, |file_meta, row_groups| {
+    let ieee_bytes = rewrite_footer(&raw_ieee, |file_meta, _, row_groups| {
         file_meta.set_column_orders(Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]));
         row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(
@@ -799,7 +800,7 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     )
     .unwrap();
     let dec_raw = write_parquet_rgs(&[fsb_batch]);
-    let dec_bytes = rewrite_footer(&dec_raw, |file_meta, row_groups| {
+    let dec_bytes = rewrite_footer(&dec_raw, |file_meta, schema, row_groups| {
         let leaf = SchemaType::primitive_builder("d", PhysicalType::FIXED_LEN_BYTE_ARRAY)
             .with_repetition(Repetition::REQUIRED)
             .with_length(2)
@@ -816,8 +817,7 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
             .with_fields(vec![SchemaType::Primitive(Arc::new(leaf))])
             .build()
             .unwrap();
-        let sd = Arc::new(SchemaDescriptor::new(root));
-        file_meta.set_schema_descr(sd);
+        *schema = Arc::new(SchemaDescriptor::new(root));
         file_meta.set_column_orders(None);
         file_meta.set_key_value_metadata(None);
         file_meta.set_created_by(Some("parquet-mr version 1.8.0".to_owned()));
@@ -856,7 +856,7 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     let str_raw = write_parquet_rgs(&[str_batch]);
 
     // 1.5.0 with bogus corrupted min==max="bogus" must NOT prune when querying "target".
-    let mr150_bytes = rewrite_footer(&str_raw, |file_meta, row_groups| {
+    let mr150_bytes = rewrite_footer(&str_raw, |file_meta, _, row_groups| {
         file_meta.set_column_orders(None);
         file_meta.set_created_by(Some("parquet-mr version 1.5.0".to_owned()));
         row_groups[0].column_mut(0).set_statistics(Some(
@@ -882,7 +882,7 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     );
 
     // 1.5.0-cdh5.5.0 with valid min==max="target" DOES prune "other" with 0 data bytes read!
-    let cdh_bytes = rewrite_footer(&str_raw, |file_meta, row_groups| {
+    let cdh_bytes = rewrite_footer(&str_raw, |file_meta, _, row_groups| {
         file_meta.set_column_orders(None);
         file_meta.set_created_by(Some("parquet-mr version 1.5.0-cdh5.5.0".to_owned()));
         row_groups[0].column_mut(0).set_statistics(Some(
@@ -919,7 +919,7 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     )
     .unwrap();
     let bin_raw = write_parquet_rgs(&[bin_batch]);
-    let empty_dec_bytes = rewrite_footer(&bin_raw, |file_meta, row_groups| {
+    let empty_dec_bytes = rewrite_footer(&bin_raw, |file_meta, schema, row_groups| {
         let leaf = SchemaType::primitive_builder("dec", PhysicalType::BYTE_ARRAY)
             .with_repetition(Repetition::REQUIRED)
             .with_logical_type(Some(LogicalType::Decimal(DecimalType {
@@ -936,8 +936,8 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
             .build()
             .unwrap();
         let sd = Arc::new(SchemaDescriptor::new(root));
-        file_meta.set_column_orders(Some(FileMetaData::column_orders_for(&sd)));
-        file_meta.set_schema_descr(sd);
+        file_meta.set_column_orders(Some(FileProperties::column_orders_for(&sd)));
+        *schema = sd;
         file_meta.set_key_value_metadata(None);
         row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(Some(StatValue::new(&[])), Some(StatValue::new(&[0x05])))
@@ -994,7 +994,7 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     )
     .unwrap();
     let i32_raw = write_parquet_rgs(&[i32_batch]);
-    let u8_wrap_bytes = rewrite_footer(&i32_raw, |file_meta, row_groups| {
+    let u8_wrap_bytes = rewrite_footer(&i32_raw, |file_meta, schema, row_groups| {
         let leaf = SchemaType::primitive_builder("u", PhysicalType::INT32)
             .with_repetition(Repetition::REQUIRED)
             .with_logical_type(Some(LogicalType::Integer(IntType {
@@ -1009,8 +1009,8 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
             .build()
             .unwrap();
         let sd = Arc::new(SchemaDescriptor::new(root));
-        file_meta.set_column_orders(Some(FileMetaData::column_orders_for(&sd)));
-        file_meta.set_schema_descr(sd);
+        file_meta.set_column_orders(Some(FileProperties::column_orders_for(&sd)));
+        *schema = sd;
         file_meta.set_key_value_metadata(None);
         row_groups[0].column_mut(0).set_statistics(Some(
             Statistics::new(Some(StatValue::from(1u32)), Some(StatValue::from(256u32)))
@@ -2488,8 +2488,8 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         .build();
     let bin_bytes = write_parquet_rgs_with_props(std::slice::from_ref(&bin_batch), bin_props);
     // Mark `txt` as LogicalType::String in the footer so Utf8Mode::Replace runs.
-    let utf8_bad_bytes = rewrite_footer(&bin_bytes, |file_meta, _| {
-        let mut fields = file_meta.schema_descr().root().fields().to_vec();
+    let utf8_bad_bytes = rewrite_footer(&bin_bytes, |_, schema, _| {
+        let mut fields = schema.root().fields().to_vec();
         fields[0] = SchemaType::Primitive(Arc::new(
             PrimitiveType::builder("txt", PhysicalType::BYTE_ARRAY)
                 .with_repetition(Repetition::OPTIONAL)
@@ -2498,11 +2498,11 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
                 .build()
                 .unwrap(),
         ));
-        let root = GroupType::builder(file_meta.schema_descr().root().name())
+        let root = GroupType::builder(schema.root().name())
             .with_fields(fields)
             .build()
             .unwrap();
-        file_meta.set_schema_descr(Arc::new(SchemaDescriptor::new(root)));
+        *schema = Arc::new(SchemaDescriptor::new(root));
     });
     let replace_cfg =
         OpenOptions::new().with_schema(SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace));
@@ -2535,8 +2535,8 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         .set_statistics_enabled(EnabledStatistics::None)
         .build();
     let plain_bin_bytes = write_parquet_rgs_with_props(&[bin_batch], plain_bin_props);
-    let utf8_bad_plain_bytes = rewrite_footer(&plain_bin_bytes, |file_meta, _| {
-        let mut fields = file_meta.schema_descr().root().fields().to_vec();
+    let utf8_bad_plain_bytes = rewrite_footer(&plain_bin_bytes, |_, schema, _| {
+        let mut fields = schema.root().fields().to_vec();
         fields[0] = SchemaType::Primitive(Arc::new(
             PrimitiveType::builder("txt", PhysicalType::BYTE_ARRAY)
                 .with_repetition(Repetition::OPTIONAL)
@@ -2545,11 +2545,11 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
                 .build()
                 .unwrap(),
         ));
-        let root = GroupType::builder(file_meta.schema_descr().root().name())
+        let root = GroupType::builder(schema.root().name())
             .with_fields(fields)
             .build()
             .unwrap();
-        file_meta.set_schema_descr(Arc::new(SchemaDescriptor::new(root)));
+        *schema = Arc::new(SchemaDescriptor::new(root));
     });
     let plain_replace_meta =
         ParquetReader::open_metadata(&utf8_bad_plain_bytes, replace_cfg).unwrap();
@@ -2756,8 +2756,8 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
     let raw_bytes = write_parquet_rgs_with_props(&[batch], props);
 
     // Annotate physical INT64 column `dec` as DECIMAL(9, 2).
-    let dec_bytes = rewrite_footer(&raw_bytes, |file_meta, _| {
-        let mut fields = file_meta.schema_descr().root().fields().to_vec();
+    let dec_bytes = rewrite_footer(&raw_bytes, |_, schema, _| {
+        let mut fields = schema.root().fields().to_vec();
         fields[0] = SchemaType::Primitive(Arc::new(
             PrimitiveType::builder("dec", PhysicalType::INT64)
                 .with_repetition(Repetition::OPTIONAL)
@@ -2771,11 +2771,11 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
                 .build()
                 .unwrap(),
         ));
-        let root = GroupType::builder(file_meta.schema_descr().root().name())
+        let root = GroupType::builder(schema.root().name())
             .with_fields(fields)
             .build()
             .unwrap();
-        file_meta.set_schema_descr(Arc::new(SchemaDescriptor::new(root)));
+        *schema = Arc::new(SchemaDescriptor::new(root));
     });
 
     let base_meta = ParquetReader::open_metadata(&dec_bytes, OpenOptions::default()).unwrap();

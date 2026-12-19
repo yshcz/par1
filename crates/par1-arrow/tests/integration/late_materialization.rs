@@ -23,7 +23,7 @@ use par1_arrow::writer::{
     StatisticsLevel, WriteOptions,
 };
 use par1_format::metadata::{
-    ColumnIndex, FileMetaData, MetadataOptions, OffsetIndex, PageLocation, RowGroupMetaData,
+    ColumnIndex, FileProperties, MetadataOptions, OffsetIndex, PageLocation, RowGroupMetadata,
     decode_footer, encode_footer,
 };
 use par1_format::page_header::{
@@ -135,14 +135,14 @@ fn write_par1_rgs(batches: &[RecordBatch], options: WriteOptions) -> Bytes {
 
 fn rewrite_footer(
     bytes: &Bytes,
-    mutate: impl FnOnce(&mut FileMetaData, &mut [RowGroupMetaData]),
+    mutate: impl FnOnce(&mut FileProperties, &mut [RowGroupMetadata]),
 ) -> Bytes {
     let meta = decode_footer(bytes, &MetadataOptions::new()).unwrap();
-    let mut file_meta = meta.file_metadata().clone();
+    let mut properties = meta.properties().clone();
     let mut row_groups = meta.row_groups().to_vec();
-    mutate(&mut file_meta, &mut row_groups);
+    mutate(&mut properties, &mut row_groups);
     let mut out = bytes.to_vec();
-    encode_footer(&mut out, &file_meta, &row_groups, false).unwrap();
+    encode_footer(&mut out, &properties, meta.schema(), &row_groups, false).unwrap();
     Bytes::from(out)
 }
 
@@ -215,7 +215,7 @@ fn adaptive_unindexed_fetch_uses_complete_row_group_hits_before_offset() {
     assert!(row_groups.iter().all(|rg| {
         rg.column(1).total_compressed_size() as u64 == payload_size
             && rg
-                .columns()
+                .chunks()
                 .all(|c| c.column_index_offset().is_none() && c.offset_index_offset().is_none())
     }));
     let hints = IoHints::REMOTE.with_coalesce_gap(2 * payload_size / 3);

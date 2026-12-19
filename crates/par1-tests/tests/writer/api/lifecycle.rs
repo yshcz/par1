@@ -13,7 +13,7 @@ use arrow::datatypes::*;
 use bytes::Bytes;
 use par1_arrow::schema::arrow_to_parquet_schema;
 use par1_arrow::writer::{
-    BloomFilterOptions, BloomFilterPosition, Encoding, ParquetWriter, RowGroupMetaData,
+    BloomFilterOptions, BloomFilterPosition, Encoding, ParquetWriter, RowGroupMetadata,
     SchemaDescriptor, WriteOptions,
 };
 use par1_format::schema::{GroupType, PrimitiveType, SchemaType};
@@ -184,7 +184,7 @@ fn accessors_follow_the_reference() {
         assert!(m.bytes_written as usize >= new.inner().len());
     }
 
-    let new_rows = |r: &[RowGroupMetaData]| r.iter().map(|r| r.num_rows()).collect::<Vec<_>>();
+    let new_rows = |r: &[RowGroupMetadata]| r.iter().map(|r| r.num_rows()).collect::<Vec<_>>();
     let old_rows = |r: &[parquet::file::metadata::RowGroupMetaData]| {
         r.iter().map(|r| r.num_rows()).collect::<Vec<_>>()
     };

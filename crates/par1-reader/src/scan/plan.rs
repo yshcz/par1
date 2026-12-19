@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::RowGroupMetaData;
+use par1_format::metadata::RowGroupMetadata;
 
 use super::metrics::SkipReason;
 use super::ranges::{chunk_range, dict_prefix_range, pad_range};
@@ -201,7 +201,7 @@ pub(super) fn prepare_leaf_plans(
 /// `columns` selected by `include`, returning `0` when `row_group` is empty or
 /// has no selected column chunks.
 fn estimate_footer_row_bytes(
-    rg: &RowGroupMetaData,
+    rg: &RowGroupMetadata,
     columns: &[BoundColumn],
     include: impl Fn(usize, &BoundColumn) -> bool,
 ) -> u64 {
@@ -237,7 +237,7 @@ fn estimate_footer_row_bytes(
 /// Computes `RowWindow` row span from `window_bytes` and `batch_size`, using
 /// footer byte estimates across relevant columns (clamped to `[1, batch_size]`).
 pub(super) fn compute_window_rows(
-    rg: &RowGroupMetaData,
+    rg: &RowGroupMetadata,
     columns: &[BoundColumn],
     output_columns: usize,
     filter_only_estimate: bool,
@@ -269,7 +269,7 @@ pub(super) fn compute_window_rows(
 /// Computes effective output batch row cap from `batch_size` and `batch_bytes`
 /// using footer byte estimates across output leaves.
 pub(super) fn compute_footer_batch_rows(
-    rg: &RowGroupMetaData,
+    rg: &RowGroupMetadata,
     columns: &[BoundColumn],
     output_columns: usize,
     batch_size: usize,

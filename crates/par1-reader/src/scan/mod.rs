@@ -223,7 +223,7 @@ impl ParquetScan {
             plan,
         } = build_scan(metadata, options)?;
 
-        let writer = metadata.parquet_metadata().file_metadata().writer_version();
+        let writer = metadata.parquet_metadata().properties().writer_version();
         let active_leaves: usize = columns.iter().map(|c| c.leaves.len().max(1)).sum();
         let chunk_options = ChunkOptions {
             verify_checksums: exec.verify_checksums,
