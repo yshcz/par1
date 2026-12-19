@@ -992,3 +992,347 @@ fn open_and_footer_options_io_hints_override_source_hints() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].range.end - reqs[0].range.start, 16);
 }
+
+#[test]
+fn async_reader_declined_tail_prefetches_with_in_flight_coalesced_fetches() {
+    use arrow_array::{FixedSizeBinaryArray, Int32Array};
+    use par1_ir::IrData;
+
+    use crate::filter::col;
+    use crate::settings::FetchPolicy;
+
+    // 16 pages x 256 rows = 4,096 rows:
+    // - `k`: 1 on row 0 of pages 0, 2..16; page 1 has 2 on row 0 so ColumnIndex
+    //   min/max 0..2 keeps the filter window contiguous while k == 1 matches 15 rows.
+    // - `a`: ~2 KiB/page; pages 1..16 create a ~31 KiB gap between a[0] and big[0].
+    // - `big`: FixedSizeBinary(1024) (~256 KiB/page); a[0] and big[0] coalesce under
+    //   IoHints::REMOTE into a ~295 KiB read exceeding prefetch_bytes (285 KiB).
+    // - `c`: ~2 KiB/page placed after `big` so tail prefetches fall outside a[0]..big[0].
+    let n_pages = 16usize;
+    let rows_per_page = 256usize;
+    let n_rows = n_pages * rows_per_page;
+    let mut k = Vec::with_capacity(n_rows);
+    let mut a = Vec::with_capacity(n_rows);
+    let mut big_vals: Vec<[u8; 1024]> = Vec::with_capacity(n_rows);
+    let mut c = Vec::with_capacity(n_rows);
+    for p in 0..n_pages {
+        for r in 0..rows_per_page {
+            let row_idx = p * rows_per_page + r;
+            k.push(if p == 1 {
+                if r == 0 { 2i32 } else { 0i32 }
+            } else {
+                i32::from(r == 0)
+            });
+            a.push(row_idx as i64);
+            let mut buf = [0u8; 1024];
+            buf[0..8].copy_from_slice(&(row_idx as u64).to_le_bytes());
+            big_vals.push(buf);
+            c.push((row_idx as i64) * 3);
+        }
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("a", DataType::Int64, false),
+        Field::new("big", DataType::FixedSizeBinary(1024), false),
+        Field::new("c", DataType::Int64, false),
+    ]));
+    let big_arr = FixedSizeBinaryArray::try_from_iter(big_vals.iter().map(|b| &b[..])).unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(Int64Array::from(a)),
+            Arc::new(big_arr),
+            Arc::new(Int64Array::from(c)),
+        ],
+    )
+    .unwrap();
+    let write_opts = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_rows(rows_per_page)
+        .with_offset_index(true);
+    let mut raw = Vec::new();
+    let mut writer = ArrowWriter::try_new_with(&mut raw, schema, write_opts).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let data = Bytes::from(raw);
+
+    let extract_rows = |batches: &[par1_ir::IrBatch]| -> Vec<(i64, u64, i64)> {
+        let mut out = Vec::new();
+        for b in batches {
+            let a_vals = b.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
+            let c_vals = b.column(2).unwrap().as_scalar_slice::<i64>().unwrap();
+            let IrData::Fixed {
+                width,
+                values,
+                offset,
+                len,
+                ..
+            } = b.column(1).unwrap().data()
+            else {
+                panic!("expected FixedSizeBinary column");
+            };
+            let w = *width as usize;
+            assert_eq!(w, 1024);
+            assert_eq!(*len, a_vals.len());
+            let bytes = values.as_bytes();
+            for i in 0..*len {
+                let start = (*offset + i) * w;
+                let head = u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap());
+                out.push((a_vals[i], head, c_vals[i]));
+            }
+        }
+        out
+    };
+
+    struct RemoteSync(Bytes);
+    impl ReadAt for RemoteSync {
+        fn size(&self) -> io::Result<u64> {
+            Ok(self.0.len() as u64)
+        }
+        fn read_at(&self, range: Range<u64>) -> io::Result<Bytes> {
+            ReadAt::read_at(&self.0, range)
+        }
+        fn hints(&self) -> IoHints {
+            IoHints::REMOTE
+        }
+    }
+
+    struct PendingPollsFuture<T> {
+        remaining: usize,
+        val: Option<T>,
+    }
+    impl<T: Unpin> Future for PendingPollsFuture<T> {
+        type Output = T;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(self.val.take().expect("polled after ready"))
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct DelayedRemoteAsync {
+        data: Bytes,
+        pending_polls: usize,
+        max_fetch_len: Arc<AtomicUsize>,
+    }
+    impl AsyncReadAt for DelayedRemoteAsync {
+        fn size(&self) -> IoFuture<u64> {
+            let len = self.data.len() as u64;
+            Box::pin(std::future::ready(Ok(len)))
+        }
+        fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+            let len = (range.end - range.start) as usize;
+            self.max_fetch_len.fetch_max(len, Ordering::Relaxed);
+            let res = ReadAt::read_at(&self.data, range);
+            Box::pin(PendingPollsFuture {
+                remaining: self.pending_polls,
+                val: Some(res),
+            })
+        }
+        fn hints(&self) -> IoHints {
+            IoHints::REMOTE
+        }
+    }
+
+    #[derive(Clone)]
+    struct GatedRemoteAsync {
+        data: Bytes,
+        pending: Arc<Mutex<VecDeque<PendingRead>>>,
+        max_fetch_len: Arc<AtomicUsize>,
+    }
+    impl GatedRemoteAsync {
+        fn new(data: Bytes) -> Self {
+            Self {
+                data,
+                pending: Arc::new(Mutex::new(VecDeque::new())),
+                max_fetch_len: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+        fn release_back(&self) -> bool {
+            let Some((range, slot)) = self.pending.lock().unwrap().pop_back() else {
+                return false;
+            };
+            let bytes = ReadAt::read_at(&self.data, range);
+            let waker = {
+                let mut guard = slot.lock().unwrap();
+                guard.result = Some(bytes);
+                guard.waker.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+            true
+        }
+    }
+    impl AsyncReadAt for GatedRemoteAsync {
+        fn size(&self) -> IoFuture<u64> {
+            Box::pin(std::future::ready(Ok(self.data.len() as u64)))
+        }
+        fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+            let len = (range.end - range.start) as usize;
+            self.max_fetch_len.fetch_max(len, Ordering::Relaxed);
+            let slot = Arc::new(Mutex::new(GateSlot {
+                result: None,
+                waker: None,
+            }));
+            self.pending
+                .lock()
+                .unwrap()
+                .push_back((range, Arc::clone(&slot)));
+            Box::pin(GateFuture(slot))
+        }
+        fn hints(&self) -> IoHints {
+            IoHints::REMOTE
+        }
+    }
+
+    fn poll_until_ready<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+    }
+
+    let prefetch_budget: u64 = 285 * 1024;
+    let expected: Vec<(i64, u64, i64)> = (0..n_pages)
+        .filter(|&p| p != 1)
+        .map(|p| {
+            let r = (p * rows_per_page) as i64;
+            (r, r as u64, r * 3)
+        })
+        .collect();
+    assert_eq!(expected.len(), 15);
+
+    for policy in [FetchPolicy::Adaptive, FetchPolicy::FilterFirst] {
+        let options = ScanOptions::new()
+            .with_columns(Columns::names(["a", "big", "c"]))
+            .with_filter(col("k").eq(1i32))
+            .with_fetch_policy(policy)
+            .with_prefetch_bytes(prefetch_budget);
+
+        // Baseline: sync ParquetReader under IoHints::REMOTE.
+        let sync_src = RemoteSync(data.clone());
+        let file = ParquetFile::open(&sync_src, OpenOptions::default()).unwrap();
+        let sync_batches: Vec<_> = file
+            .scan(options.clone())
+            .unwrap()
+            .into_reader(&sync_src)
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(extract_rows(&sync_batches), expected, "{policy:?} sync");
+
+        // 1) AsyncParquetReader::next_batch with PendingPolls(3).
+        let src = DelayedRemoteAsync {
+            data: data.clone(),
+            pending_polls: 3,
+            max_fetch_len: Arc::new(AtomicUsize::new(0)),
+        };
+        let async_batches = poll_until_ready(async {
+            let mut reader = AsyncParquetReader::open_with(src.clone(), options.clone())
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            while let Some(b) = reader.next_batch().await.unwrap() {
+                out.push(b);
+            }
+            out
+        });
+        assert!(
+            src.max_fetch_len.load(Ordering::Relaxed) as u64 > prefetch_budget,
+            "{policy:?} expected coalesced fetch > prefetch_budget"
+        );
+        assert_eq!(
+            extract_rows(&async_batches),
+            expected,
+            "{policy:?} async next_batch PendingPolls(3)"
+        );
+
+        // 2) AsyncParquetReader::next_batch_into with PendingPolls(3).
+        let src_into = DelayedRemoteAsync {
+            data: data.clone(),
+            pending_polls: 3,
+            max_fetch_len: Arc::new(AtomicUsize::new(0)),
+        };
+        let async_into_batches = poll_until_ready(async {
+            let mut reader = AsyncParquetReader::open_with(src_into.clone(), options.clone())
+                .await
+                .unwrap();
+            let mut slot = None;
+            let mut out = Vec::new();
+            while reader.next_batch_into(&mut slot).await.unwrap() {
+                out.push(slot.take().unwrap());
+            }
+            out
+        });
+        assert_eq!(
+            extract_rows(&async_into_batches),
+            expected,
+            "{policy:?} async next_batch_into PendingPolls(3)"
+        );
+
+        // 3) Gated reverse-order completions (c[0] finishes before coalesced
+        //    a[0]..big[0]) + mid-flight future cancellation across polls.
+        let gated = GatedRemoteAsync::new(data.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut reader = {
+            let mut fut = pin!(AsyncParquetReader::open_with(
+                gated.clone(),
+                options.clone()
+            ));
+            loop {
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(r) => break r.unwrap(),
+                    Poll::Pending => assert!(gated.release_back()),
+                }
+            }
+        };
+        let mut gated_batches = Vec::new();
+        let mut cancelled_once = false;
+        loop {
+            let next = {
+                let mut fut = pin!(reader.next_batch());
+                loop {
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(res) => break Some(res.unwrap()),
+                        Poll::Pending => {
+                            if !cancelled_once
+                                && gated.max_fetch_len.load(Ordering::Relaxed) as u64
+                                    > prefetch_budget
+                            {
+                                // Drop the pending `next_batch()` future mid-flight
+                                // while coalesced fetch is pending and tail prefetches
+                                // have been declined; next iteration must resume cleanly.
+                                cancelled_once = true;
+                                break None;
+                            }
+                            assert!(gated.release_back());
+                        }
+                    }
+                }
+            };
+            match next {
+                None => {}
+                Some(Some(b)) => gated_batches.push(b),
+                Some(None) => break,
+            }
+        }
+        assert!(
+            cancelled_once,
+            "{policy:?} expected to exercise mid-flight cancel during coalesced fetch"
+        );
+        assert_eq!(
+            extract_rows(&gated_batches),
+            expected,
+            "{policy:?} async gated reverse-order + cancel"
+        );
+    }
+}

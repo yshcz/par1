@@ -57,21 +57,18 @@ impl DispatchCore {
     }
 
     /// Pulls the next batch of fetches from the scheduler and forwards any
-    /// declined prefetch ids to `decoder`. Returns whether at least one
-    /// prefetch was declined.
+    /// declined prefetch ids to `decoder`.
     ///
     /// If `decoder.decline` fails, any fetches already handed out by the
     /// scheduler are aborted so `fetches` stays empty and scheduler in-flight
     /// accounting remains consistent.
-    fn plan_fetches<D: Requester>(&mut self, decoder: &mut D) -> Result<bool> {
+    fn plan_fetches<D: Requester>(&mut self, decoder: &mut D) -> Result<()> {
         debug_assert!(self.fetches.is_empty());
 
         self.scheduler
             .next_fetches(decoder.buffered_bytes(), &mut self.fetches);
 
         self.scheduler.drain_declined(&mut self.declined);
-
-        let any_declined = !self.declined.is_empty();
 
         let mut decline_err = None;
         for id in self.declined.drain(..) {
@@ -86,7 +83,7 @@ impl DispatchCore {
             return Err(e);
         }
 
-        Ok(any_declined)
+        Ok(())
     }
 
     /// Copies the byte ranges of `fetches` into `ranges`.
@@ -262,11 +259,13 @@ impl AsyncDispatcher {
     /// `cx.waker()`.
     ///
     /// Returns [`Poll::Ready(Ok(()))`](Poll::Ready) once at least one request
-    /// has been completed, failed, or declined (so the decoder can advance or
-    /// re-issue a declined prefetch as required), or once nothing is in flight.
-    /// Returns [`Poll::Pending`] while fetches remain in flight and none
-    /// produced a decoder callback on this poll; pending polls never trigger
-    /// idle-spin detection.
+    /// has been completed or failed, or once nothing is in flight (allowing one
+    /// idle round so a decoder whose prefetches were declined can re-issue them
+    /// as required before failing on two consecutive idle rounds). Returns
+    /// [`Poll::Pending`] while fetches remain in flight and none completed or
+    /// failed a decoder request on this poll; pending polls and declined
+    /// prefetches while fetches remain in flight never trigger idle-spin
+    /// detection.
     pub(crate) fn poll_round<S, D>(
         &mut self,
         cx: &mut Context<'_>,
@@ -280,7 +279,6 @@ impl AsyncDispatcher {
         let mut settled = false;
         let mut answered = false;
         let mut launched = false;
-        let mut declined = false;
 
         let (s, a) = match self.poll_in_flight(cx, 0, decoder) {
             Ok(outcome) => outcome,
@@ -294,9 +292,8 @@ impl AsyncDispatcher {
         }
 
         loop {
-            match self.core.plan_fetches(decoder) {
-                Ok(d) => declined |= d,
-                Err(e) => return Poll::Ready(Err(e)),
+            if let Err(e) = self.core.plan_fetches(decoder) {
+                return Poll::Ready(Err(e));
             }
             if self.core.fetches.is_empty() {
                 break;
@@ -318,26 +315,22 @@ impl AsyncDispatcher {
             }
         }
 
-        if settled || launched {
+        if answered {
             self.core.idle_rounds = 0;
-        }
-
-        if answered || declined {
-            if !settled
-                && !launched
-                && let Err(e) = self.core.record_idle()
-            {
-                return Poll::Ready(Err(e));
-            }
             return Poll::Ready(Ok(()));
         }
 
-        if self.in_flight.is_empty() {
-            return Poll::Ready(self.core.record_idle());
+        if !self.in_flight.is_empty() {
+            self.core.idle_rounds = 0;
+            return Poll::Pending;
         }
 
-        self.core.idle_rounds = 0;
-        Poll::Pending
+        if settled || launched {
+            self.core.idle_rounds = 0;
+            return Poll::Ready(Ok(()));
+        }
+
+        Poll::Ready(self.core.record_idle())
     }
 
     /// Starts futures for every planned entry in `core.fetches` and moves them

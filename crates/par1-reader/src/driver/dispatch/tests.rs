@@ -641,10 +641,16 @@ fn async_reissued_declined_prefetches_do_not_spin() {
     ));
     assert_eq!(fake.declined.len(), 2);
 
-    // Also while an unrelated required fetch stays pending in flight.
-    let manual = ManualSource::new(1000);
+    // While an unrelated required fetch stays pending in flight, declined
+    // prefetches stay Pending instead of spinning or falsely tripping the
+    // idle-round error; once in-flight I/O completes and leaves nothing in
+    // flight, consecutive declined-prefetch rounds still trip the error.
+    let bytes = data();
+    let manual = ManualSource::new(bytes.len() as u64);
+    let req = request(0..50, IoIntent::Required);
+    let req_id = req.id;
     let mut fake = Fake {
-        to_request: vec![request(0..50, IoIntent::Required)],
+        to_request: vec![req],
         reissue_declined: Some(100..200),
         ..Fake::default()
     };
@@ -654,24 +660,46 @@ fn async_reissued_declined_prefetches_do_not_spin() {
         Poll::Pending
     ));
     fake.to_request.push(request(100..200, IoIntent::Prefetch));
+    for expected_declines in 1..=3 {
+        assert!(matches!(
+            dispatcher.poll_round(&mut cx, &manual, &mut fake),
+            Poll::Pending
+        ));
+        assert_eq!(fake.declined.len(), expected_declines);
+        assert_eq!(dispatcher.core.idle_rounds, 0);
+    }
+
+    // Complete the required fetch: delivers it cleanly, draining in_flight.
+    manual.resolve(0, Ok(bytes.slice(0..50)));
     assert!(matches!(
         dispatcher.poll_round(&mut cx, &manual, &mut fake),
         Poll::Ready(Ok(()))
     ));
-    assert_eq!(fake.declined.len(), 1);
+    assert_eq!(fake.completed[&req_id], bytes.slice(0..50));
+    assert!(dispatcher.in_flight.is_empty());
+
+    // Now nothing is in flight: two consecutive declined-prefetch rounds fail.
+    let before = fake.declined.len();
+    assert!(matches!(
+        dispatcher.poll_round(&mut cx, &manual, &mut fake),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(fake.declined.len(), before + 1);
     assert!(matches!(
         dispatcher.poll_round(&mut cx, &manual, &mut fake),
         Poll::Ready(Err(_))
     ));
-    assert_eq!(fake.declined.len(), 2);
+    assert_eq!(fake.declined.len(), before + 2);
     assert_dispatcher_consistent(&dispatcher);
 }
 
 #[test]
-fn async_declined_prefetch_while_in_flight_allows_immediate_upgrade() {
-    let source = ManualSource::new(1000);
+fn async_declined_prefetch_while_in_flight_waits_for_completion_then_upgrades() {
+    let bytes = data();
+    let source = ManualSource::new(bytes.len() as u64);
     let budget = IoBudget::new().with_max_buffered_bytes(0);
     let req = request(0..50, IoIntent::Required);
+    let req_id = req.id;
     let pref = request(100..150, IoIntent::Prefetch);
     let pref_id = pref.id;
     let mut fake = Fake {
@@ -682,25 +710,44 @@ fn async_declined_prefetch_while_in_flight_allows_immediate_upgrade() {
     let (_wakes, waker) = CountingWaker::new();
     let mut cx = Context::from_waker(&waker);
 
-    // Launches the required fetch and declines the prefetch, returning Ready so
-    // the decoder can upgrade the declined range to Required without waiting.
+    // Launches the required fetch, forwards the declined prefetch to the
+    // decoder, and stays Pending until the in-flight required fetch answers.
     assert!(matches!(
         dispatcher.poll_round(&mut cx, &source, &mut fake),
-        Poll::Ready(Ok(()))
+        Poll::Pending
     ));
     assert_eq!(fake.declined, [pref_id]);
     assert_eq!(source.len(), 1);
     assert_eq!(dispatcher.in_flight.len(), 1);
+    assert_eq!(dispatcher.core.idle_rounds, 0);
 
-    // Decoder upgrades 100..150 to Required: dispatched alongside 0..50.
-    fake.to_request.push(request(100..150, IoIntent::Required));
+    // Once the required fetch completes, poll_round returns Ready so the
+    // decoder can upgrade the declined range to Required.
+    source.resolve(0, Ok(bytes.slice(0..50)));
+    assert!(matches!(
+        dispatcher.poll_round(&mut cx, &source, &mut fake),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(fake.completed[&req_id], bytes.slice(0..50));
+    assert!(dispatcher.in_flight.is_empty());
+
+    let upgraded = request(100..150, IoIntent::Required);
+    let upgraded_id = upgraded.id;
+    fake.to_request.push(upgraded);
     assert!(matches!(
         dispatcher.poll_round(&mut cx, &source, &mut fake),
         Poll::Pending
     ));
     assert_eq!(source.len(), 2);
     assert_eq!(source.range(1), 100..150);
-    assert_eq!(dispatcher.in_flight.len(), 2);
+    assert_eq!(dispatcher.in_flight.len(), 1);
+
+    source.resolve(1, Ok(bytes.slice(100..150)));
+    assert!(matches!(
+        dispatcher.poll_round(&mut cx, &source, &mut fake),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(fake.completed[&upgraded_id], bytes.slice(100..150));
     assert_dispatcher_consistent(&dispatcher);
 }
 
