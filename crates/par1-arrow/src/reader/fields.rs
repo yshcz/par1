@@ -11,9 +11,10 @@ use par1_format::metadata::{FileMetadata, FileProperties, MetadataOptions};
 use par1_format::schema::SchemaDescriptor;
 
 use super::{
-    AsyncReadAt, BloomFilterLoader, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy,
-    IoHints, IoRequest, PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider,
-    ParquetError, ParquetFooter, Projection, ReadAt, RequestId, Result, Utf8Mode,
+    AsyncReadAt, BloomFilterLoader, Column, ColumnSelector, ColumnsIter, FieldMatching, FooterMode,
+    FooterOptions, IndexErrorPolicy, IoHints, IoRequest, PageIndexKind, PageIndexLoader,
+    PageIndexPolicy, PageIndexProvider, ParquetError, ParquetFooter, Projection, ReadAt, RequestId,
+    Result, RowGroup, RowGroupsIter, Utf8Mode,
 };
 
 /// How Parquet types map to Arrow types.
@@ -367,7 +368,9 @@ impl LeafMapping {
 /// [`Self::metadata_loader`] or [`Self::metadata_loader_from_suffix`], wrap an
 /// existing [`ParquetFooter`] with [`Self::from_footer`], or build from an
 /// existing [`FileMetadata`] (such as the value returned by a writer) via
-/// [`Self::from_metadata`].
+/// [`Self::from_metadata`]. Inspect column and row-group metadata
+/// bidirectionally via [`Self::column`], [`Self::columns`],
+/// [`Self::row_group`], and [`Self::row_groups`].
 #[derive(Debug, Clone)]
 pub struct ParquetFile {
     pub(super) native: par1_reader::ParquetFile,
@@ -518,6 +521,30 @@ impl ParquetFile {
     /// Number of leaf columns in the Parquet schema.
     pub fn num_columns(&self) -> usize {
         self.native.num_columns()
+    }
+
+    /// Resolves `selector` unambiguously to a single Parquet leaf column and
+    /// returns a [`Column`] view across all row groups.
+    pub fn column(&self, selector: impl Into<ColumnSelector>) -> Result<Column<'_>> {
+        self.native.column(selector)
+    }
+
+    /// Iterates over all leaf columns in Parquet schema order without decoding
+    /// any column chunks.
+    pub fn columns(&self) -> ColumnsIter<'_> {
+        self.native.columns()
+    }
+
+    /// Returns a [`RowGroup`] view for row group `index`, or an error if
+    /// `index` is out of range.
+    pub fn row_group(&self, index: usize) -> Result<RowGroup<'_>> {
+        self.native.row_group(index)
+    }
+
+    /// Iterates over all row groups in file order without decoding any column
+    /// chunks.
+    pub fn row_groups(&self) -> RowGroupsIter<'_> {
+        self.native.row_groups()
     }
 
     /// The Parquet schema.

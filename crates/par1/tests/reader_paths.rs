@@ -59,7 +59,13 @@ macro_rules! check_module_paths {
     same_types!(reader, file;
         LeafMapping, PageIndexKind, ParquetFile, ParquetFooter, SparsePageIndex,
     );
+    let _: Option<reader::Column<'_>> = None::<file::Column<'_>>;
     let _: Option<reader::ColumnChunk<'_>> = None::<file::ColumnChunk<'_>>;
+    let _: Option<reader::ColumnChunksIter<'_>> = None::<file::ColumnChunksIter<'_>>;
+    let _: Option<reader::ColumnsIter<'_>> = None::<file::ColumnsIter<'_>>;
+    let _: Option<reader::RowGroup<'_>> = None::<file::RowGroup<'_>>;
+    let _: Option<reader::RowGroupChunksIter<'_>> = None::<file::RowGroupChunksIter<'_>>;
+    let _: Option<reader::RowGroupsIter<'_>> = None::<file::RowGroupsIter<'_>>;
     same_traits!(reader, file; PageIndexProvider);
     let _: Option<reader::SharedPageIndex<()>> = None::<file::SharedPageIndex<()>>;
 
@@ -110,7 +116,13 @@ fn reader_root_paths() {
         None::<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
     let _: Option<par1::MetadataLoader<par1::ParquetFooter>> =
         None::<reader::MetadataLoader<reader::ParquetFooter>>;
+    let _: Option<par1::Column<'_>> = None::<reader::Column<'_>>;
     let _: Option<par1::ColumnChunk<'_>> = None::<reader::ColumnChunk<'_>>;
+    let _: Option<par1::ColumnChunksIter<'_>> = None::<reader::ColumnChunksIter<'_>>;
+    let _: Option<par1::ColumnsIter<'_>> = None::<reader::ColumnsIter<'_>>;
+    let _: Option<par1::RowGroup<'_>> = None::<reader::RowGroup<'_>>;
+    let _: Option<par1::RowGroupChunksIter<'_>> = None::<reader::RowGroupChunksIter<'_>>;
+    let _: Option<par1::RowGroupsIter<'_>> = None::<reader::RowGroupsIter<'_>>;
     let _: Option<par1::ScanPoll<()>> = None::<reader::ScanPoll<()>>;
     let _: Option<par1::SharedPageIndex<()>> = None::<reader::SharedPageIndex<()>>;
     let _: Option<par1::StatisticsConverter<'_>> = None::<reader::StatisticsConverter<'_>>;

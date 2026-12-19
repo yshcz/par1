@@ -104,7 +104,8 @@ mod value;
 
 pub use driver::{AsyncParquetReader, ParquetReader};
 pub use file::{
-    ColumnChunk, LeafMapping, PageIndexKind, PageIndexProvider, ParquetFile, ParquetFooter,
+    Column, ColumnChunk, ColumnChunksIter, ColumnsIter, LeafMapping, PageIndexKind,
+    PageIndexProvider, ParquetFile, ParquetFooter, RowGroup, RowGroupChunksIter, RowGroupsIter,
     SharedPageIndex, SparsePageIndex,
 };
 pub use filter::{

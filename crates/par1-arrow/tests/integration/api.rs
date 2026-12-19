@@ -282,7 +282,13 @@ fn reader_module_paths_and_signatures() {
     same_types!(reader, file;
         LeafMapping, PageIndexKind, ParquetFile, ParquetFooter, SparsePageIndex,
     );
+    let _: Option<reader::Column<'_>> = None::<file::Column<'_>>;
+    let _: Option<reader::RowGroup<'_>> = None::<file::RowGroup<'_>>;
     let _: Option<reader::ColumnChunk<'_>> = None::<file::ColumnChunk<'_>>;
+    let _: Option<reader::ColumnsIter<'_>> = None::<file::ColumnsIter<'_>>;
+    let _: Option<reader::RowGroupsIter<'_>> = None::<file::RowGroupsIter<'_>>;
+    let _: Option<reader::ColumnChunksIter<'_>> = None::<file::ColumnChunksIter<'_>>;
+    let _: Option<reader::RowGroupChunksIter<'_>> = None::<file::RowGroupChunksIter<'_>>;
     same_traits!(reader, file; PageIndexProvider);
     let _: Option<reader::SharedPageIndex<()>> = None::<file::SharedPageIndex<()>>;
     same_types!(reader, pruning; StatisticsTrustPolicy);
@@ -323,6 +329,12 @@ fn reader_module_paths_and_signatures() {
     let _: fn(&file::ParquetFile) -> &par1_format::metadata::FileProperties =
         file::ParquetFile::properties;
     let _: fn(&file::ParquetFile) -> usize = file::ParquetFile::num_columns;
+    let _: for<'a> fn(&'a file::ParquetFile, &'static str) -> reader::Result<file::Column<'a>> =
+        file::ParquetFile::column;
+    let _: fn(&file::ParquetFile) -> file::ColumnsIter<'_> = file::ParquetFile::columns;
+    let _: fn(&file::ParquetFile, usize) -> reader::Result<file::RowGroup<'_>> =
+        file::ParquetFile::row_group;
+    let _: fn(&file::ParquetFile) -> file::RowGroupsIter<'_> = file::ParquetFile::row_groups;
     let _: fn(settings::OpenOptions, settings::FooterOptions) -> settings::OpenOptions =
         settings::OpenOptions::with_footer;
     let _: fn(&settings::OpenOptions) -> &settings::FooterOptions = settings::OpenOptions::footer;

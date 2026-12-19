@@ -13,8 +13,9 @@
 //! Callers that want only the Parquet footer without native [`IrSchema`]
 //! mapping or page-index loading can open a [`ParquetFooter`] via
 //! [`ParquetFooter::open`], [`ParquetFooter::open_async`], or
-//! [`ParquetFooter::metadata_loader`], and promote it into a [`ParquetFile`]
-//! with zero extra I/O via [`ParquetFile::from_footer`].
+//! [`ParquetFooter::metadata_loader`], inspect its [`Column`] and [`RowGroup`]
+//! views directly, and promote it into a [`ParquetFile`] with zero extra I/O
+//! via [`ParquetFile::from_footer`].
 //!
 //! Callers that already hold a [`FileMetadata`] (for example from a writer's
 //! `finish` / `finish_into_inner` or a metadata cache) can construct a
@@ -32,10 +33,14 @@ use par1_format::errors::{ParquetError, Result};
 pub use par1_format::metadata::ColumnChunk;
 use par1_format::metadata::{FileMetadata, FileProperties, FooterView};
 use par1_format::schema::SchemaDescriptor;
+use par1_ir::pred::ColumnSelector;
 use par1_ir::schema::IrSchema;
 use par1_ir::schema::read::{HintSchema, SchemaMapping, parquet_to_requested, parquet_to_schema};
 
-pub use self::footer::ParquetFooter;
+pub use self::footer::{
+    Column, ColumnChunksIter, ColumnsIter, ParquetFooter, RowGroup, RowGroupChunksIter,
+    RowGroupsIter,
+};
 pub use self::page_index::{PageIndexKind, PageIndexProvider, SharedPageIndex, SparsePageIndex};
 pub use self::schema::LeafMapping;
 use self::schema::ir_options;
@@ -254,6 +259,33 @@ impl ParquetFile {
         self.footer.num_columns()
     }
 
+    /// Resolves `selector` unambiguously to a single Parquet leaf column and
+    /// returns a [`Column`] view across all row groups.
+    #[inline]
+    pub fn column(&self, selector: impl Into<ColumnSelector>) -> Result<Column<'_>> {
+        self.footer.column(selector)
+    }
+
+    /// Iterates over every Parquet leaf column in schema order without decoding
+    /// any column chunks.
+    #[inline]
+    pub fn columns(&self) -> ColumnsIter<'_> {
+        self.footer.columns()
+    }
+
+    /// Returns a [`RowGroup`] view of row group `index`.
+    #[inline]
+    pub fn row_group(&self, index: usize) -> Result<RowGroup<'_>> {
+        self.footer.row_group(index)
+    }
+
+    /// Iterates over every row group in file order without decoding any column
+    /// chunks.
+    #[inline]
+    pub fn row_groups(&self) -> RowGroupsIter<'_> {
+        self.footer.row_groups()
+    }
+
     /// The Parquet schema.
     #[inline]
     pub fn parquet_schema(&self) -> &SchemaDescriptor {
@@ -294,7 +326,7 @@ impl ParquetFile {
     /// [`SchemaOptions::field_matching`]. Fields omitted from `schema` are not
     /// read, and renamed fields take the names from `schema` for
     /// [`Projection::Names`](crate::Projection::Names) and
-    /// [`ColumnSelector::Name`](crate::ColumnSelector::Name).
+    /// [`ColumnSelector::Name`].
     pub fn with_requested_schema(&self, schema: &IrSchema) -> Result<Self> {
         self.remap(parquet_to_requested(
             self.parquet_schema(),

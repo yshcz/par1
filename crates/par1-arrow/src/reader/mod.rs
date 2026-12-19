@@ -104,7 +104,8 @@ pub use settings_impl::{
 
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 pub use par1_reader::file::{
-    ColumnChunk, PageIndexKind, PageIndexProvider, ParquetFooter, SharedPageIndex, SparsePageIndex,
+    Column, ColumnChunk, ColumnChunksIter, ColumnsIter, PageIndexKind, PageIndexProvider,
+    ParquetFooter, RowGroup, RowGroupChunksIter, RowGroupsIter, SharedPageIndex, SparsePageIndex,
 };
 pub use par1_reader::filter::{
     ColumnCondition, ColumnSelector, DynamicFilter, FilterOrder, Predicate, ScalarValue, col,
@@ -137,10 +138,11 @@ pub mod metadata {
     pub use super::{BloomFilterLoader, MetadataLoader, PageIndexLoader};
 }
 
-/// Shared file metadata and page-index lookup.
+/// Shared file metadata, column and row-group views, and page-index lookup.
 pub mod file {
     pub use super::{
-        ColumnChunk, LeafMapping, PageIndexKind, PageIndexProvider, ParquetFile, ParquetFooter,
+        Column, ColumnChunk, ColumnChunksIter, ColumnsIter, LeafMapping, PageIndexKind,
+        PageIndexProvider, ParquetFile, ParquetFooter, RowGroup, RowGroupChunksIter, RowGroupsIter,
         SharedPageIndex, SparsePageIndex,
     };
 }

@@ -1,14 +1,18 @@
-//! Shared Parquet footer metadata ([`ParquetFooter`]) and the per-row-group
-//! column-chunk decoding cache ([`RowGroupChunkCache`]).
+//! Shared Parquet footer metadata ([`ParquetFooter`]), column- and
+//! row-group-oriented navigation views ([`Column`], [`RowGroup`]), lazy
+//! chunk iterators, and the per-row-group column-chunk decoding cache.
 
 use std::collections::HashMap;
+use std::iter::FusedIterator;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
-    ColumnChunk, ColumnChunkMetadata, DecodedFooter, FileProperties, FooterView, ThriftFooter,
+    ColumnChunk, ColumnChunkMetadata, DecodedFooter, FileProperties, FooterView, RowGroupMetadata,
+    SortingColumn, ThriftFooter,
 };
-use par1_format::schema::SchemaDescriptor;
+use par1_format::schema::{ColumnDescriptor, GroupType, SchemaDescriptor, SchemaType};
+use par1_ir::pred::ColumnSelector;
 
 #[derive(Debug)]
 enum FooterStorage {
@@ -29,9 +33,11 @@ struct FooterInner {
 /// Holds no I/O handle and clones cheaply via reference counting. Open one
 /// directly with [`ParquetFooter::open`], [`ParquetFooter::open_async`], or
 /// [`ParquetFooter::metadata_loader`] without mapping a native
-/// [`IrSchema`](par1_ir::schema::IrSchema) or loading page indexes, or promote
-/// it into a [`ParquetFile`](super::ParquetFile) with zero extra I/O via
-/// [`ParquetFile::from_footer`](super::ParquetFile::from_footer).
+/// [`IrSchema`](par1_ir::schema::IrSchema) or loading page indexes, inspect
+/// columns and row groups bidirectionally through [`Self::column`],
+/// [`Self::columns`], [`Self::row_group`], and [`Self::row_groups`], or
+/// promote it into a [`ParquetFile`](super::ParquetFile) with zero extra I/O
+/// via [`ParquetFile::from_footer`](super::ParquetFile::from_footer).
 #[derive(Debug, Clone)]
 pub struct ParquetFooter {
     inner: Arc<FooterInner>,
@@ -145,6 +151,63 @@ impl ParquetFooter {
         size_of::<FooterInner>() + storage_size
     }
 
+    /// Resolves `selector` unambiguously to a single Parquet leaf column and
+    /// returns a [`Column`] view across all row groups.
+    ///
+    /// Fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// if `selector` matches no leaf, matches a group instead of a leaf, is
+    /// ambiguous, or is out of bounds.
+    pub fn column(&self, selector: impl Into<ColumnSelector>) -> Result<Column<'_>> {
+        let selector = selector.into();
+        let leaf_index = resolve_leaf(self.schema(), &selector)?;
+        Ok(Column {
+            footer: self,
+            leaf_index,
+        })
+    }
+
+    /// Iterates over every Parquet leaf column in schema order without decoding
+    /// any column chunks.
+    #[inline]
+    pub fn columns(&self) -> ColumnsIter<'_> {
+        ColumnsIter {
+            footer: self,
+            front: 0,
+            back: self.num_columns(),
+        }
+    }
+
+    /// Returns a [`RowGroup`] view of row group `index`.
+    ///
+    /// Fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// if `index >= self.num_row_groups()`.
+    #[inline]
+    pub fn row_group(&self, index: usize) -> Result<RowGroup<'_>> {
+        let num_row_groups = self.num_row_groups();
+        if index >= num_row_groups {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Row group {index} is out of bounds for {num_row_groups} row groups"
+            )));
+        }
+        Ok(RowGroup {
+            footer: self,
+            index,
+        })
+    }
+
+    /// Iterates over every row group in file order without decoding any column
+    /// chunks.
+    #[inline]
+    pub fn row_groups(&self) -> RowGroupsIter<'_> {
+        RowGroupsIter {
+            footer: self,
+            front: 0,
+            back: self.num_row_groups(),
+        }
+    }
+
     /// Returns a shared handle to the complete [`DecodedFooter`], cloning the
     /// reference when already materialized or decoding every column chunk on
     /// demand in lazy mode without performing any storage I/O.
@@ -174,6 +237,668 @@ impl ParquetFooter {
             FooterStorage::Thrift(footer) => FooterView::from_lazy(footer),
         }
     }
+
+    /// Accesses column chunk `(row_group, leaf)`, borrowing directly when
+    /// materialized or decoding only that chunk on demand in lazy mode.
+    pub(crate) fn try_chunk(&self, row_group: usize, leaf: usize) -> Result<ColumnChunk<'_>> {
+        let num_row_groups = self.num_row_groups();
+        if row_group >= num_row_groups {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Row group {row_group} is out of bounds for {num_row_groups} row groups"
+            )));
+        }
+        let num_columns = self.num_columns();
+        if leaf >= num_columns {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Leaf column index {leaf} is out of bounds for schema with {num_columns} leaf columns"
+            )));
+        }
+        match &self.inner.storage {
+            FooterStorage::Materialized(footer) => {
+                let rg = footer.row_group(row_group);
+                rg.get_column(leaf)
+                    .map(ColumnChunk::from_ref)
+                    .ok_or_else(|| {
+                        ParquetError::general_fmt(format_args!(
+                            "Row group {row_group} has {} column chunks, the schema {num_columns} leaves",
+                            rg.num_columns(),
+                        ))
+                    })
+            }
+            FooterStorage::Thrift(footer) => footer
+                .decode_column(row_group, leaf)
+                .map(ColumnChunk::from_owned),
+        }
+    }
+}
+
+/// Column-oriented view of one Parquet leaf column across every row group of a
+/// [`ParquetFooter`].
+#[derive(Debug, Clone, Copy)]
+pub struct Column<'a> {
+    footer: &'a ParquetFooter,
+    leaf_index: usize,
+}
+
+impl<'a> Column<'a> {
+    /// Zero-based Parquet leaf index of this column in the schema.
+    #[inline]
+    pub fn leaf_index(&self) -> usize {
+        self.leaf_index
+    }
+
+    /// Schema descriptor of this Parquet leaf column.
+    #[inline]
+    pub fn descriptor(&self) -> &'a ColumnDescriptor {
+        self.footer.schema().column(self.leaf_index).as_ref()
+    }
+
+    /// Number of row groups in the file.
+    #[inline]
+    pub fn num_row_groups(&self) -> usize {
+        self.footer.num_row_groups()
+    }
+
+    /// Accesses this column's chunk in `row_group`.
+    ///
+    /// Fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// if `row_group >= self.num_row_groups()`. In
+    /// [`FooterMode::Lazy`](crate::FooterMode::Lazy), decodes only
+    /// `(row_group, self.leaf_index())`.
+    #[inline]
+    pub fn chunk(&self, row_group: usize) -> Result<ColumnChunk<'a>> {
+        self.footer.try_chunk(row_group, self.leaf_index)
+    }
+
+    /// Lazily iterates over this column's chunks across all row groups in file
+    /// order.
+    ///
+    /// In [`FooterMode::Lazy`](crate::FooterMode::Lazy), each chunk is decoded
+    /// only when yielded by the iterator.
+    #[inline]
+    pub fn chunks(&self) -> ColumnChunksIter<'a> {
+        ColumnChunksIter {
+            footer: self.footer,
+            leaf_index: self.leaf_index,
+            front: 0,
+            back: self.footer.num_row_groups(),
+        }
+    }
+}
+
+/// Row-group-oriented view of one row group inside a [`ParquetFooter`].
+#[derive(Debug, Clone, Copy)]
+pub struct RowGroup<'a> {
+    footer: &'a ParquetFooter,
+    index: usize,
+}
+
+impl<'a> RowGroup<'a> {
+    /// Zero-based index of this row group in the file.
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Number of rows in this row group.
+    #[inline]
+    pub fn num_rows(&self) -> i64 {
+        match &self.footer.inner.storage {
+            FooterStorage::Materialized(footer) => footer.row_group(self.index).num_rows(),
+            FooterStorage::Thrift(footer) => footer.row_group_summary(self.index).num_rows(),
+        }
+    }
+
+    /// Total uncompressed byte size of this row group.
+    #[inline]
+    pub fn total_byte_size(&self) -> i64 {
+        match &self.footer.inner.storage {
+            FooterStorage::Materialized(footer) => footer.row_group(self.index).total_byte_size(),
+            FooterStorage::Thrift(footer) => footer.row_group_summary(self.index).total_byte_size(),
+        }
+    }
+
+    /// Optional file byte offset of this row group.
+    #[inline]
+    pub fn file_offset(&self) -> Option<i64> {
+        match &self.footer.inner.storage {
+            FooterStorage::Materialized(footer) => footer.row_group(self.index).file_offset(),
+            FooterStorage::Thrift(footer) => footer.row_group_summary(self.index).file_offset(),
+        }
+    }
+
+    /// Optional ordinal of this row group.
+    #[inline]
+    pub fn ordinal(&self) -> Option<i16> {
+        match &self.footer.inner.storage {
+            FooterStorage::Materialized(footer) => footer.row_group(self.index).ordinal(),
+            FooterStorage::Thrift(footer) => footer.row_group_summary(self.index).ordinal(),
+        }
+    }
+
+    /// Optional sorting columns recorded on this row group.
+    #[inline]
+    pub fn sorting_columns(&self) -> Option<&'a [SortingColumn]> {
+        match &self.footer.inner.storage {
+            FooterStorage::Materialized(footer) => footer.row_group(self.index).sorting_columns(),
+            FooterStorage::Thrift(footer) => footer.row_group_summary(self.index).sorting_columns(),
+        }
+    }
+
+    /// Number of column chunks in this row group.
+    #[inline]
+    pub fn num_columns(&self) -> usize {
+        match &self.footer.inner.storage {
+            FooterStorage::Materialized(footer) => footer.row_group(self.index).num_columns(),
+            FooterStorage::Thrift(footer) => footer.schema().num_columns(),
+        }
+    }
+
+    /// Resolves `selector` unambiguously to a single Parquet leaf column and
+    /// returns its [`ColumnChunk`] in this row group.
+    ///
+    /// In [`FooterMode::Lazy`](crate::FooterMode::Lazy), decodes only the
+    /// requested chunk.
+    pub fn column(&self, selector: impl Into<ColumnSelector>) -> Result<ColumnChunk<'a>> {
+        let selector = selector.into();
+        let leaf = resolve_leaf(self.footer.schema(), &selector)?;
+        self.footer.try_chunk(self.index, leaf)
+    }
+
+    /// Lazily iterates over every column chunk of this row group in schema
+    /// order.
+    ///
+    /// In [`FooterMode::Lazy`](crate::FooterMode::Lazy), each chunk is decoded
+    /// only when yielded by the iterator.
+    #[inline]
+    pub fn chunks(&self) -> RowGroupChunksIter<'a> {
+        RowGroupChunksIter {
+            footer: self.footer,
+            row_group: self.index,
+            front: 0,
+            back: self.num_columns(),
+        }
+    }
+
+    /// Materializes this row group into an owned [`RowGroupMetadata`], cloning
+    /// when already decoded or decoding every column chunk of this row group
+    /// in lazy mode.
+    #[inline]
+    pub fn materialize(&self) -> Result<RowGroupMetadata> {
+        match &self.footer.inner.storage {
+            FooterStorage::Materialized(footer) => Ok(footer.row_group(self.index).clone()),
+            FooterStorage::Thrift(footer) => footer.decode_row_group(self.index),
+        }
+    }
+
+    /// Returns the underlying [`RowGroupMetadata`] if the footer is already
+    /// materialized, or `None` in lazy mode.
+    #[inline]
+    pub fn as_decoded(&self) -> Option<&'a RowGroupMetadata> {
+        match &self.footer.inner.storage {
+            FooterStorage::Materialized(footer) => Some(footer.row_group(self.index)),
+            FooterStorage::Thrift(_) => None,
+        }
+    }
+}
+
+/// Iterator over every [`Column`] of a [`ParquetFooter`] in schema order.
+#[derive(Debug, Clone)]
+pub struct ColumnsIter<'a> {
+    footer: &'a ParquetFooter,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for ColumnsIter<'a> {
+    type Item = Column<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front == self.back {
+            return None;
+        }
+        let leaf_index = self.front;
+        self.front += 1;
+        Some(Column {
+            footer: self.footer,
+            leaf_index,
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.back - self.front;
+        (len, Some(len))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let rem = self.back - self.front;
+        if n >= rem {
+            self.front = self.back;
+            return None;
+        }
+        let leaf_index = self.front + n;
+        self.front = leaf_index + 1;
+        Some(Column {
+            footer: self.footer,
+            leaf_index,
+        })
+    }
+}
+
+impl DoubleEndedIterator for ColumnsIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front == self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(Column {
+            footer: self.footer,
+            leaf_index: self.back,
+        })
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let rem = self.back - self.front;
+        if n >= rem {
+            self.front = self.back;
+            return None;
+        }
+        let leaf_index = self.back - 1 - n;
+        self.back = leaf_index;
+        Some(Column {
+            footer: self.footer,
+            leaf_index,
+        })
+    }
+}
+
+impl ExactSizeIterator for ColumnsIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.back - self.front
+    }
+}
+
+impl FusedIterator for ColumnsIter<'_> {}
+
+/// Iterator over every [`RowGroup`] of a [`ParquetFooter`] in file order.
+#[derive(Debug, Clone)]
+pub struct RowGroupsIter<'a> {
+    footer: &'a ParquetFooter,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for RowGroupsIter<'a> {
+    type Item = RowGroup<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front == self.back {
+            return None;
+        }
+        let index = self.front;
+        self.front += 1;
+        Some(RowGroup {
+            footer: self.footer,
+            index,
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.back - self.front;
+        (len, Some(len))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let rem = self.back - self.front;
+        if n >= rem {
+            self.front = self.back;
+            return None;
+        }
+        let index = self.front + n;
+        self.front = index + 1;
+        Some(RowGroup {
+            footer: self.footer,
+            index,
+        })
+    }
+}
+
+impl DoubleEndedIterator for RowGroupsIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front == self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(RowGroup {
+            footer: self.footer,
+            index: self.back,
+        })
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let rem = self.back - self.front;
+        if n >= rem {
+            self.front = self.back;
+            return None;
+        }
+        let index = self.back - 1 - n;
+        self.back = index;
+        Some(RowGroup {
+            footer: self.footer,
+            index,
+        })
+    }
+}
+
+impl ExactSizeIterator for RowGroupsIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.back - self.front
+    }
+}
+
+impl FusedIterator for RowGroupsIter<'_> {}
+
+/// Lazy iterator over a [`Column`]'s chunks across every row group in file
+/// order.
+#[derive(Debug, Clone)]
+pub struct ColumnChunksIter<'a> {
+    footer: &'a ParquetFooter,
+    leaf_index: usize,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for ColumnChunksIter<'a> {
+    type Item = Result<ColumnChunk<'a>>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front == self.back {
+            return None;
+        }
+        let row_group = self.front;
+        self.front += 1;
+        Some(self.footer.try_chunk(row_group, self.leaf_index))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.back - self.front;
+        (len, Some(len))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let rem = self.back - self.front;
+        if n >= rem {
+            self.front = self.back;
+            return None;
+        }
+        let row_group = self.front + n;
+        self.front = row_group + 1;
+        Some(self.footer.try_chunk(row_group, self.leaf_index))
+    }
+}
+
+impl DoubleEndedIterator for ColumnChunksIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front == self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(self.footer.try_chunk(self.back, self.leaf_index))
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let rem = self.back - self.front;
+        if n >= rem {
+            self.front = self.back;
+            return None;
+        }
+        let row_group = self.back - 1 - n;
+        self.back = row_group;
+        Some(self.footer.try_chunk(row_group, self.leaf_index))
+    }
+}
+
+impl ExactSizeIterator for ColumnChunksIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.back - self.front
+    }
+}
+
+impl FusedIterator for ColumnChunksIter<'_> {}
+
+/// Lazy iterator over a [`RowGroup`]'s column chunks in schema order.
+#[derive(Debug, Clone)]
+pub struct RowGroupChunksIter<'a> {
+    footer: &'a ParquetFooter,
+    row_group: usize,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for RowGroupChunksIter<'a> {
+    type Item = Result<ColumnChunk<'a>>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front == self.back {
+            return None;
+        }
+        let leaf = self.front;
+        self.front += 1;
+        Some(self.footer.try_chunk(self.row_group, leaf))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.back - self.front;
+        (len, Some(len))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let rem = self.back - self.front;
+        if n >= rem {
+            self.front = self.back;
+            return None;
+        }
+        let leaf = self.front + n;
+        self.front = leaf + 1;
+        Some(self.footer.try_chunk(self.row_group, leaf))
+    }
+}
+
+impl DoubleEndedIterator for RowGroupChunksIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front == self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(self.footer.try_chunk(self.row_group, self.back))
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let rem = self.back - self.front;
+        if n >= rem {
+            self.front = self.back;
+            return None;
+        }
+        let leaf = self.back - 1 - n;
+        self.back = leaf;
+        Some(self.footer.try_chunk(self.row_group, leaf))
+    }
+}
+
+impl ExactSizeIterator for RowGroupChunksIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.back - self.front
+    }
+}
+
+impl FusedIterator for RowGroupChunksIter<'_> {}
+
+/// Resolves `selector` unambiguously to a single leaf column index in `schema`.
+fn resolve_leaf(schema: &SchemaDescriptor, selector: &ColumnSelector) -> Result<usize> {
+    match selector {
+        ColumnSelector::Leaf(idx) => {
+            if *idx < schema.num_columns() {
+                Ok(*idx)
+            } else {
+                Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Leaf column index {idx} is out of bounds for schema with {} leaf columns",
+                    schema.num_columns()
+                )))
+            }
+        }
+        ColumnSelector::Name(name) => {
+            let mut primitive_matches = 0usize;
+            let mut group_matches = 0usize;
+            for field in schema.root().fields() {
+                if field.name() == name {
+                    match field {
+                        SchemaType::Primitive(_) => primitive_matches += 1,
+                        SchemaType::Group(_) => group_matches += 1,
+                    }
+                }
+            }
+            match (primitive_matches, group_matches) {
+                (1, 0) => {
+                    let leaf = schema
+                        .columns()
+                        .iter()
+                        .position(|col| col.path().parts() == std::slice::from_ref(name))
+                        .expect("validated top-level primitive exists in schema leaves");
+                    Ok(leaf)
+                }
+                (0, 0) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "No top-level column named {name:?} exists in the schema"
+                ))),
+                (0, _) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Column {name:?} is a group, not a leaf column; use ColumnSelector::path to select a nested leaf"
+                ))),
+                (p, g) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Column name {name:?} is ambiguous: matches {} top-level fields ({p} primitive, {g} group)",
+                    p + g
+                ))),
+            }
+        }
+        ColumnSelector::Path(path) => {
+            if path.is_empty() {
+                return Err(ParquetError::invalid_input("Column path cannot be empty"));
+            }
+            let mut matched = None;
+            let mut leaf_matches = 0usize;
+            for (idx, col) in schema.columns().iter().enumerate() {
+                if col.path().parts() == path.as_slice() {
+                    matched = Some(idx);
+                    leaf_matches += 1;
+                }
+            }
+            let group_matches = count_group_paths(schema.root(), path);
+            match (leaf_matches, group_matches) {
+                (1, 0) => Ok(matched.expect("leaf_matches is 1")),
+                (0, 0) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "No column at path {path:?} exists in the schema"
+                ))),
+                (0, _) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Column path {path:?} refers to a group, not a leaf column"
+                ))),
+                (l, g) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Column path {path:?} is ambiguous: matches {} schema nodes ({l} leaf, {g} group)",
+                    l + g
+                ))),
+            }
+        }
+        ColumnSelector::FieldId(id) => {
+            let mut matched = None;
+            let mut leaf_matches = 0usize;
+            for (idx, col) in schema.columns().iter().enumerate() {
+                if col.primitive().field_id() == Some(*id) {
+                    matched = Some(idx);
+                    leaf_matches += 1;
+                }
+            }
+            let group_matches = count_group_field_ids(schema.root(), *id);
+            match (leaf_matches, group_matches) {
+                (1, 0) => Ok(matched.expect("leaf_matches is 1")),
+                (0, 0) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "No column with field id {id} exists in the schema"
+                ))),
+                (0, _) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Field id {id} refers to a group, not a leaf column"
+                ))),
+                (l, g) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Field id {id} is ambiguous: matches {} schema nodes ({l} leaf, {g} group)",
+                    l + g
+                ))),
+            }
+        }
+        _ => crate::nyi(format_args!("ColumnSelector variant {selector:?}")),
+    }
+}
+
+/// Counts group nodes (including empty groups) matching `path` under `root`.
+fn count_group_paths(root: &GroupType, path: &[String]) -> usize {
+    let mut current = vec![root];
+    for (i, segment) in path.iter().enumerate() {
+        let is_last = i + 1 == path.len();
+        let mut next = Vec::new();
+        for group in current {
+            for field in group.fields() {
+                if let SchemaType::Group(child) = field
+                    && child.name() == segment
+                {
+                    next.push(child);
+                }
+            }
+        }
+        if is_last {
+            return next.len();
+        }
+        if next.is_empty() {
+            return 0;
+        }
+        current = next;
+    }
+    0
+}
+
+/// Counts group nodes under `root` (including empty groups) carrying `id`.
+fn count_group_field_ids(root: &GroupType, id: i32) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(group) = stack.pop() {
+        for field in group.fields() {
+            if let SchemaType::Group(child) = field {
+                if child.field_id() == Some(id) {
+                    count += 1;
+                }
+                stack.push(child);
+            }
+        }
+    }
+    count
 }
 
 /// Per-row-group cache of lazily decoded [`ColumnChunkMetadata`] entries owned
