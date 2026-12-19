@@ -757,22 +757,35 @@ fn intervals_as_month_day_nano() {
             .unwrap();
         ColumnDescriptor::new(Arc::new(primitive), 0, 0, ColumnPath::from("c"))
     };
-    let body = [int32s(&[14, 3, 1500]), int32s(&[-1, 0, -2])].concat();
-    let chunk = plain_v1(2, Encoding::PLAIN, &body);
+    let body: Vec<u8> = [
+        (14i32, 3i32, 1_500u32),
+        (-1i32, 0i32, 2_520_000_000u32),
+        (0i32, 0i32, u32::MAX - 1),
+        (0i32, 0i32, u32::MAX),
+    ]
+    .into_iter()
+    .flat_map(|(m, d, ms)| [m.to_le_bytes(), d.to_le_bytes(), ms.to_le_bytes()].concat())
+    .collect();
+    let chunk = plain_v1(4, Encoding::PLAIN, &body);
     let target = DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano);
     let mut r = reader(
         chunk,
         &fixed,
-        &meta(2, CompressionCodec::UNCOMPRESSED),
+        &meta(4, CompressionCodec::UNCOMPRESSED),
         &target,
     )
     .unwrap();
-    let a = r.read(2).unwrap();
+    let a = r.read(4).unwrap();
     let a = a.as_primitive::<arrow_array::types::IntervalMonthDayNanoType>();
     use arrow_buffer::IntervalMonthDayNano as I;
     assert_eq!(
         a.values(),
-        &[I::new(14, 3, 1_500_000_000), I::new(-1, 0, -2_000_000)]
+        &[
+            I::new(14, 3, 1_500_000_000),
+            I::new(-1, 0, 2_520_000_000_000_000),
+            I::new(0, 0, i64::from(u32::MAX - 1) * 1_000_000),
+            I::new(0, 0, i64::from(u32::MAX) * 1_000_000),
+        ]
     );
 }
 

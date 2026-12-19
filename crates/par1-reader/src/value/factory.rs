@@ -26,7 +26,7 @@ use super::bytes::{ByteOffset, Offsets, Utf8Policy, Views};
 use super::dict::{DictFamily, KeyBuf};
 use super::fixed::{
     Bool, ByteDecimal, Cast, DayTime, Fixed, FixedBinary, FixedMap, FlbaDecimal, Int96, NarrowI32,
-    NarrowI64, NarrowInterval, Native, YearMonth, interval_parts,
+    NarrowI64, NarrowInterval, Native, YearMonth, interval_words,
 };
 use super::{DynValueDecoder, NullValues};
 
@@ -457,9 +457,13 @@ pub(crate) fn build_decoder(
         (P::FIXED_LEN_BYTE_ARRAY, D::Decimal256(_, _)) => {
             fixed!(FlbaDecimal::<Int256>::new(decimal_width()?, what()))
         }
-        // Months, days and milliseconds, little-endian, as arrow-rs reads
-        // them (as `i32`); `YearMonth` and `DayTime` fail on a value whose
-        // other parts are not zero
+        // Months, days and milliseconds, little-endian. Per the Parquet spec,
+        // `INTERVAL` stores three unsigned 32-bit integers: `MonthDayNano`
+        // widens `milliseconds` as unsigned `u32` so durations in
+        // `2^31..=u32::MAX` ms remain positive nanoseconds (`u32::MAX * 1e6 <
+        // i64::MAX`), while explicit `YearMonth` and `DayTime` targets keep
+        // the 32-bit signed Arrow layout (as arrow-rs reads them) and fail on
+        // a value whose dropped parts are not zero.
         (P::FIXED_LEN_BYTE_ARRAY, D::Interval(unit)) if width()?.get() == 12 => match unit {
             IntervalUnit::YearMonth => fixed!(NarrowInterval::<YearMonth>::new(what())),
             IntervalUnit::DayTime => Ok(Some(Box::new(Fixed::new(
@@ -477,11 +481,9 @@ pub(crate) fn build_decoder(
             )))),
             IntervalUnit::MonthDayNano => Ok(Some(Box::new(Fixed::new(
                 FixedMap::<12, _>(|b: [u8; 12]| {
-                    let (months, days, millis) = interval_parts(b);
-                    let nanos = (i64::from(millis) * 1_000_000).cast_unsigned();
-                    (u128::from(months.cast_unsigned())
-                        | (u128::from(days.cast_unsigned()) << 32)
-                        | (u128::from(nanos) << 64))
+                    let (months, days, millis) = interval_words(b);
+                    let nanos = u64::from(millis) * 1_000_000;
+                    (u128::from(months) | (u128::from(days) << 32) | (u128::from(nanos) << 64))
                         .cast_signed()
                 }),
                 target.clone(),
