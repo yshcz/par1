@@ -1149,3 +1149,54 @@ fn footer_open_metadata_loader_materialize_and_from_footer_round_trip() {
         assert_eq!(got_ids, expected_ids);
     }
 }
+
+#[test]
+fn explicit_int96_nanosecond_override_is_distinct_from_default() {
+    use par1_ir::schema::TimeUnit;
+    use par1_ir::schema::read::Int96Timestamp;
+
+    use crate::file::schema::ir_options;
+    use crate::settings::SchemaOptions;
+
+    let default_opts = SchemaOptions::default();
+    assert_eq!(default_opts.int96_time_unit(), TimeUnit::Nanosecond);
+    assert_eq!(default_opts.int96_timezone(), None);
+    assert!(ir_options(&default_opts).int96.is_none());
+
+    for unit in [
+        TimeUnit::Second,
+        TimeUnit::Millisecond,
+        TimeUnit::Microsecond,
+        TimeUnit::Nanosecond,
+    ] {
+        let opts = SchemaOptions::new().with_int96_time_unit(unit);
+        assert_eq!(opts.int96_time_unit(), unit);
+        assert_eq!(
+            ir_options(&opts).int96,
+            Some(Int96Timestamp {
+                unit,
+                timezone: None,
+            })
+        );
+    }
+
+    let tz_only = SchemaOptions::new().with_int96_timezone("America/New_York");
+    assert_eq!(
+        ir_options(&tz_only).int96,
+        Some(Int96Timestamp {
+            unit: TimeUnit::Nanosecond,
+            timezone: Some("America/New_York".into()),
+        })
+    );
+
+    let ns_with_tz = SchemaOptions::new()
+        .with_int96_time_unit(TimeUnit::Nanosecond)
+        .with_int96_timezone("America/New_York");
+    assert_eq!(
+        ir_options(&ns_with_tz).int96,
+        Some(Int96Timestamp {
+            unit: TimeUnit::Nanosecond,
+            timezone: Some("America/New_York".into()),
+        })
+    );
+}

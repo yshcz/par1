@@ -439,6 +439,231 @@ fn schema_options_map_to_the_arrow_types() {
     );
 }
 
+#[test]
+fn explicit_int96_time_unit_overrides_embedded_arrow_schema_including_nanosecond() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{
+        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+        TimestampSecondType,
+    };
+    use arrow_schema::{Field, Fields, Schema};
+    use parquet::arrow::ARROW_SCHEMA_META_KEY;
+    use parquet::data_type::{Int96, Int96Type};
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    // 2025-01-01T12:00:00Z: 20_089 days since Unix epoch (Julian day 2_460_677), 12h = 43_200e9 ns.
+    let epoch_secs: i64 = 1_735_732_800;
+    let julian_day: u32 = 2_440_588 + 20_089;
+    let nanos_of_day: u64 = 12 * 3_600 * 1_000_000_000;
+    let mut int96_val = Int96::new();
+    int96_val.set_data(nanos_of_day as u32, (nanos_of_day >> 32) as u32, julian_day);
+
+    // Embedded ARROW:schema declares Timestamp(Microsecond, Some("UTC")) on flat, struct, and list INT96 leaves.
+    let hint_ts = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+    let embedded_arrow_schema = Schema::new(vec![
+        Field::new("ts", hint_ts.clone(), true),
+        Field::new(
+            "st",
+            DataType::Struct(Fields::from(vec![Field::new("t", hint_ts.clone(), true)])),
+            true,
+        ),
+        Field::new(
+            "xs",
+            DataType::List(Arc::new(Field::new("element", hint_ts.clone(), true))),
+            true,
+        ),
+    ]);
+    let mut ipc_writer =
+        arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &embedded_arrow_schema).unwrap();
+    ipc_writer.finish().unwrap();
+    let ipc_bytes = ipc_writer.into_inner().unwrap();
+    let encoded_arrow_schema = base64_encode_std(&ipc_bytes);
+
+    let parquet_schema = Arc::new(
+        parse_message_type(
+            "message root {
+                OPTIONAL INT96 ts;
+                OPTIONAL GROUP st { OPTIONAL INT96 t; }
+                OPTIONAL GROUP xs (LIST) {
+                    REPEATED GROUP list {
+                        OPTIONAL INT96 element;
+                    }
+                }
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                ARROW_SCHEMA_META_KEY.to_string(),
+                encoded_arrow_schema,
+            )]))
+            .build(),
+    );
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, parquet_schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    // Column 0: flat ts
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int96Type>()
+            .write_batch(&[int96_val], Some(&[1]), None)
+            .unwrap();
+        col.close().unwrap();
+    }
+    // Column 1: st.t
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int96Type>()
+            .write_batch(&[int96_val], Some(&[2]), None)
+            .unwrap();
+        col.close().unwrap();
+    }
+    // Column 2: xs.list.element
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int96Type>()
+            .write_batch(&[int96_val], Some(&[3]), Some(&[0]))
+            .unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+    let file_bytes = Bytes::from(buf);
+
+    let read_with = |schema_opts: SchemaOptions| -> (SchemaRef, Vec<RecordBatch>) {
+        let open_opts = OpenOptions::new().with_schema(schema_opts);
+        let file = ParquetFile::open(&file_bytes, open_opts).unwrap();
+        let schema = Arc::clone(file.arrow_schema());
+        let batches: Vec<RecordBatch> = file
+            .scan(ScanOptions::new())
+            .unwrap()
+            .into_reader(file_bytes.clone())
+            .map(Result::unwrap)
+            .collect();
+        (schema, batches)
+    };
+
+    let assert_all_types = |schema: &Schema, expected: &DataType, label: &str| {
+        assert_eq!(schema.field(0).data_type(), expected, "{label}: flat ts");
+        let DataType::Struct(st_fields) = schema.field(1).data_type() else {
+            panic!("{label}: expected Struct");
+        };
+        assert_eq!(st_fields[0].data_type(), expected, "{label}: struct st.t");
+        let DataType::List(list_elem) = schema.field(2).data_type() else {
+            panic!("{label}: expected List");
+        };
+        assert_eq!(list_elem.data_type(), expected, "{label}: list xs.element");
+    };
+
+    let extract_ts_i64 = |batch: &RecordBatch, unit: TimeUnit| -> (i64, i64, i64) {
+        let read_arr = |arr: &dyn arrow_array::Array| -> i64 {
+            match unit {
+                TimeUnit::Second => arr.as_primitive::<TimestampSecondType>().value(0),
+                TimeUnit::Millisecond => arr.as_primitive::<TimestampMillisecondType>().value(0),
+                TimeUnit::Microsecond => arr.as_primitive::<TimestampMicrosecondType>().value(0),
+                TimeUnit::Nanosecond => arr.as_primitive::<TimestampNanosecondType>().value(0),
+            }
+        };
+        let flat = read_arr(batch.column(0).as_ref());
+        let nested_st = read_arr(batch.column(1).as_struct().column(0).as_ref());
+        let list_val = batch.column(2).as_list::<i32>().value(0);
+        let nested_list = read_arr(list_val.as_ref());
+        (flat, nested_st, nested_list)
+    };
+
+    // 1. Default (unset): ARROW:schema hint wins -> Timestamp(Microsecond, Some("UTC")).
+    let (schema, batches) = read_with(SchemaOptions::new());
+    assert_all_types(&schema, &hint_ts, "default");
+    assert_eq!(
+        extract_ts_i64(&batches[0], TimeUnit::Microsecond),
+        (
+            epoch_secs * 1_000_000,
+            epoch_secs * 1_000_000,
+            epoch_secs * 1_000_000
+        )
+    );
+
+    // 2. Explicit with_int96_time_unit for ALL four units overrides ARROW:schema consistently.
+    for (unit, scale) in [
+        (TimeUnit::Second, 1_i64),
+        (TimeUnit::Millisecond, 1_000),
+        (TimeUnit::Microsecond, 1_000_000),
+        (TimeUnit::Nanosecond, 1_000_000_000),
+    ] {
+        let (schema, batches) = read_with(SchemaOptions::new().with_int96_time_unit(unit));
+        let expected_ty = DataType::Timestamp(unit, None);
+        assert_all_types(&schema, &expected_ty, &format!("explicit {unit:?}"));
+        let tick = epoch_secs * scale;
+        assert_eq!(
+            extract_ts_i64(&batches[0], unit),
+            (tick, tick, tick),
+            "explicit {unit:?} ticks"
+        );
+    }
+
+    // 3. Explicit Nanosecond + timezone override, and timezone-only override.
+    for (label, opts) in [
+        (
+            "explicit ns + tz",
+            SchemaOptions::new()
+                .with_int96_time_unit(TimeUnit::Nanosecond)
+                .with_int96_timezone("America/New_York"),
+        ),
+        (
+            "explicit tz only",
+            SchemaOptions::new().with_int96_timezone("America/New_York"),
+        ),
+    ] {
+        let (schema, batches) = read_with(opts);
+        let expected_ty =
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("America/New_York".into()));
+        assert_all_types(&schema, &expected_ty, label);
+        let tick = epoch_secs * 1_000_000_000;
+        assert_eq!(
+            extract_ts_i64(&batches[0], TimeUnit::Nanosecond),
+            (tick, tick, tick),
+            "{label} ticks"
+        );
+    }
+}
+
+fn base64_encode_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Drives `decoder` over `file` without a scheduler, checking each range
 /// against the file.
 fn drive(decoder: &mut MetadataLoader, file: &[u8]) -> Result<ParquetFile> {

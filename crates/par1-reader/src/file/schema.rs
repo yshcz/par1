@@ -2,7 +2,7 @@
 
 use par1_format::errors::Result;
 use par1_ir::schema::read::{Int96Timestamp, ReadSchemaOptions, SchemaMapping};
-use par1_ir::schema::{self as ir, IrField, TimeUnit};
+use par1_ir::schema::{self as ir, IrField};
 
 use crate::settings::{Columns, SchemaOptions, resolve_columns};
 
@@ -107,7 +107,7 @@ impl LeafMapping {
 }
 
 pub(crate) fn ir_options(options: &SchemaOptions) -> ReadSchemaOptions {
-    let int96 = (options.int96_time_unit() != TimeUnit::Nanosecond
+    let int96 = (options.int96_time_unit_override().is_some()
         || options.int96_timezone().is_some())
     .then(|| Int96Timestamp {
         unit: options.int96_time_unit(),

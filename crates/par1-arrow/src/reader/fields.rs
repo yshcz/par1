@@ -31,7 +31,7 @@ pub struct SchemaOptions {
     force_view_types: bool,
     binary_as_string: bool,
     utf8_mode: Utf8Mode,
-    int96_time_unit: TimeUnit,
+    int96_time_unit: Option<TimeUnit>,
     int96_timezone: Option<Arc<str>>,
     field_matching: FieldMatching,
 }
@@ -72,15 +72,16 @@ impl SchemaOptions {
         self
     }
 
-    /// Sets the unit of `INT96` timestamps (default: nanoseconds).
+    /// Overrides the unit of `INT96` timestamps (default when unset:
+    /// nanoseconds).
     ///
-    /// With this default and no [`Self::int96_timezone`], an embedded Arrow
-    /// schema determines the unit and timezone of each `INT96` leaf when
-    /// present, falling back to `Timestamp(Nanosecond, None)`. Setting any
-    /// other unit or a timezone overrides the embedded schema for every
-    /// `INT96` leaf.
+    /// When neither this nor [`Self::with_int96_timezone`] is called, an
+    /// embedded Arrow schema determines the unit and timezone of each `INT96`
+    /// leaf when present, falling back to `Timestamp(Nanosecond, None)`.
+    /// Calling this with any unit (including [`TimeUnit::Nanosecond`]) or
+    /// setting a timezone overrides the embedded schema for every `INT96` leaf.
     pub fn with_int96_time_unit(mut self, int96_time_unit: TimeUnit) -> Self {
-        self.int96_time_unit = int96_time_unit;
+        self.int96_time_unit = Some(int96_time_unit);
         self
     }
 
@@ -118,9 +119,9 @@ impl SchemaOptions {
         self.utf8_mode
     }
 
-    /// The unit of `INT96` timestamps.
+    /// The unit of `INT96` timestamps (`TimeUnit::Nanosecond` when unset).
     pub fn int96_time_unit(&self) -> TimeUnit {
-        self.int96_time_unit
+        self.int96_time_unit.unwrap_or(TimeUnit::Nanosecond)
     }
 
     /// The timezone of `INT96` timestamps, if set.
@@ -141,7 +142,7 @@ impl Default for SchemaOptions {
             force_view_types: false,
             binary_as_string: false,
             utf8_mode: Utf8Mode::Strict,
-            int96_time_unit: TimeUnit::Nanosecond,
+            int96_time_unit: None,
             int96_timezone: None,
             field_matching: FieldMatching::Name,
         }
@@ -283,8 +284,10 @@ impl From<SchemaOptions> for par1_reader::SchemaOptions {
             .with_force_view_types(options.force_view_types)
             .with_binary_as_string(options.binary_as_string)
             .with_utf8_mode(options.utf8_mode)
-            .with_int96_time_unit(crate::schema::arrow_to_ir::ir_time(options.int96_time_unit))
             .with_field_matching(options.field_matching);
+        if let Some(unit) = options.int96_time_unit {
+            native = native.with_int96_time_unit(crate::schema::arrow_to_ir::ir_time(unit));
+        }
         if let Some(timezone) = options.int96_timezone {
             native = native.with_int96_timezone(timezone);
         }
