@@ -1615,3 +1615,113 @@ fn rows_of_many_elements_cut_batches() {
     }
     assert_same_rows(&ours, &theirs(&file, &read), &"many elements");
 }
+
+#[test]
+fn fixed_size_list_rejects_non_null_empty_lists_via_requested_schema() {
+    let item = field("item", DataType::Int32, true);
+    let make_file = |rows: &[Option<&[i32]>]| -> Bytes {
+        let mut offsets = vec![0i32];
+        let mut vals = Vec::new();
+        let mut valid = Vec::with_capacity(rows.len());
+        for row in rows {
+            match row {
+                Some(elems) => {
+                    vals.extend_from_slice(elems);
+                    valid.push(true);
+                }
+                None => valid.push(false),
+            }
+            offsets.push(vals.len() as i32);
+        }
+        let nulls = valid.iter().any(|&v| !v).then(|| NullBuffer::from(valid));
+        let list = ListArray::new(
+            item.clone(),
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(Int32Array::from(vals)),
+            nulls,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "arr",
+                list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(list) as ArrayRef],
+        )
+        .unwrap();
+        write_default(&batch)
+    };
+
+    // [[1, 2, 3], [], NULL] read as FixedSizeList(Int32, 3) must error on row 1.
+    let bad = make_file(&[Some(&[1, 2, 3][..]), Some(&[][..]), None]);
+    let fsl3 = Arc::new(Schema::new(vec![Field::new(
+        "arr",
+        DataType::FixedSizeList(item.clone(), 3),
+        true,
+    )]));
+    let meta = ParquetFile::open(&bad, OpenOptions::default())
+        .unwrap()
+        .with_requested_schema(fsl3.clone())
+        .unwrap();
+    let err = meta
+        .scan(ScanOptions::new())
+        .unwrap()
+        .into_reader(bad)
+        .collect::<Result<Vec<_>>>()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("has 0 elements, not 3"), "{err}");
+
+    // [[1, 2, 3], NULL] read as FixedSizeList(Int32, 3) succeeds.
+    let ok = make_file(&[Some(&[1, 2, 3][..]), None]);
+    let meta = ParquetFile::open(&ok, OpenOptions::default())
+        .unwrap()
+        .with_requested_schema(fsl3)
+        .unwrap();
+    let batches: Vec<RecordBatch> = meta
+        .scan(ScanOptions::new())
+        .unwrap()
+        .into_reader(ok)
+        .collect::<Result<_>>()
+        .unwrap();
+    let fsl = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .unwrap();
+    assert_eq!(fsl.len(), 2);
+    assert!(fsl.is_valid(0) && fsl.is_null(1));
+    assert_eq!(
+        fsl.value(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values(),
+        &[1, 2, 3]
+    );
+
+    // [[], NULL, []] read as FixedSizeList(Int32, 0) succeeds.
+    let zero = make_file(&[Some(&[][..]), None, Some(&[][..])]);
+    let fsl0 = Arc::new(Schema::new(vec![Field::new(
+        "arr",
+        DataType::FixedSizeList(item, 0),
+        true,
+    )]));
+    let meta = ParquetFile::open(&zero, OpenOptions::default())
+        .unwrap()
+        .with_requested_schema(fsl0)
+        .unwrap();
+    let batches: Vec<RecordBatch> = meta
+        .scan(ScanOptions::new())
+        .unwrap()
+        .into_reader(zero)
+        .collect::<Result<_>>()
+        .unwrap();
+    let fsl = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .unwrap();
+    assert_eq!(fsl.len(), 3);
+    assert!(fsl.is_valid(0) && fsl.is_null(1) && fsl.is_valid(2));
+}

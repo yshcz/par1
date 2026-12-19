@@ -6,8 +6,8 @@
 //! Only a nullable node (an optional Parquet field) has a validity, from its
 //! own definition level. A node that is not nullable has none: its slots
 //! under a null struct above hold the default value (zero, empty) or an
-//! empty list, and those a null or empty fixed-size list above is padded
-//! with too. The arrays are valid for the checked constructors.
+//! empty list, and those a null fixed-size list above is padded with too.
+//! The arrays are valid for the checked constructors.
 
 use par1_ir::bit::BitChunks;
 use par1_ir::column::{IrBuf, IrColumn};
@@ -29,9 +29,9 @@ pub(super) struct Scratch {
     bits: BitBuilder,
     offsets: Vec<i32>,
     large_offsets: Vec<i64>,
-    /// The most estimated bytes the null elements that pad the null and
-    /// empty lists of a fixed-size list may take: the limit on one row,
-    /// which bounds a planned batch.
+    /// The most estimated bytes the null elements that pad the null lists of a
+    /// fixed-size list may take: the limit on one row, which bounds a planned
+    /// batch.
     max_padding: u64,
 }
 
@@ -419,8 +419,8 @@ fn check_elements<O: Offset>(node: &Node, offsets: &[O], values: &IrColumn) -> R
 }
 
 /// The list array of `layout` of the list node `node` of `element`, whose
-/// null or empty lists `pad` estimated bytes each if it is a fixed-size
-/// list; the offsets come out of the levels in the width of the array.
+/// null lists `pad` estimated bytes each if it is a fixed-size list; the
+/// offsets come out of the levels in the width of the array.
 #[expect(
     clippy::too_many_arguments,
     reason = "the node, its levels and batches, and the scratch"
@@ -480,13 +480,15 @@ fn list_array(
                 pad,
                 max_padding: scratch.max_padding,
             };
-            fixed_size_list(node, element, fixed, &offsets, nulls, values)
+            fixed_size_list(
+                node, element, fixed, &offsets, nulls, values, leaves, levels,
+            )
         }
     }
 }
 
-/// The size of a fixed-size list, the estimated bytes each null or empty
-/// list of it is padded with, and the most all of those may take.
+/// The size of a fixed-size list, the estimated bytes each null list of it is
+/// padded with, and the most all of those may take.
 struct Fixed {
     size: u32,
     pad: u64,
@@ -494,14 +496,19 @@ struct Fixed {
 }
 
 /// The fixed-size lists of `fixed.size` of the lists `offsets` of `values`
-/// (of the node `element`), as arrow-rs reads them: a list with elements
-/// must have `size`, and a list without (null, or empty) gets `size` null
-/// elements, or elements of the default value if the element is not
+/// (of the node `element`): every non-null list must have `size` elements
+/// (including non-null empty lists when `size > 0`, which fail as misaligned),
+/// while null lists (and slots masked by a null ancestor struct) get `size`
+/// null elements, or elements of the default value if the element is not
 /// nullable.
 ///
 /// The padding is bounded before anything is allocated for it: its
 /// estimate must be within the limit on one row, which a planned batch,
 /// whose estimate counts it, never passes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "node, element, padding config, offsets/nulls/values, and leaf levels"
+)]
 fn fixed_size_list(
     node: &Node,
     element: &Node,
@@ -509,6 +516,8 @@ fn fixed_size_list(
     offsets: &[i32],
     nulls: Option<Validity>,
     values: IrColumn,
+    leaves: &[NestedLeafPlan],
+    levels: &[LeafLevels<'_>],
 ) -> Result<IrColumn> {
     if node.field.data_type().list_element().is_none() {
         return Err(disagree(node, "type"));
@@ -527,11 +536,21 @@ fn fixed_size_list(
         ))
     };
     let mut padded = 0usize;
-    for w in offsets.windows(2) {
+    for (i, w) in offsets.windows(2).enumerate() {
         // Ascending offsets: no overflow
         match w[1] - w[0] {
-            0 => padded += usize::from(size > 0),
             l if l == size_i32 => {}
+            0 => {
+                // `size > 0` here because `size == 0` matched `l == size_i32`.
+                if let Some(nulls) = nulls.as_ref() {
+                    if nulls.is_valid(i) {
+                        return Err(misaligned(0));
+                    }
+                } else if node.nullable || node.def <= node.slot_def + 1 {
+                    return Err(misaligned(0));
+                }
+                padded += 1;
+            }
             l => return Err(misaligned(l)),
         }
     }
@@ -541,10 +560,28 @@ fn fixed_size_list(
         return Ok(IrColumn::from_fixed_list(size, values, 0, lists, nulls)?);
     }
 
+    // A required FixedSizeList under an optional struct has `nulls == None`
+    // even for slots masked by a null ancestor struct (`d < node.def - 1`);
+    // distinguish those from present empty lists (`d == node.def - 1`).
+    if !node.nullable && node.def > node.slot_def + 1 {
+        let ((_, batch), _) = leaves_of(node, leaves, levels)?;
+        let present_def = node.def - 1;
+        let has_empty = match batch.def() {
+            None => true,
+            Some(def) => def
+                .iter()
+                .zip(batch.rep)
+                .any(|(&d, &r)| d == present_def && r < node.rep),
+        };
+        if has_empty {
+            return Err(misaligned(0));
+        }
+    }
+
     let bytes = (padded as u64).checked_mul(fixed.pad);
     if bytes.is_none_or(|b| b > fixed.max_padding) {
         return Err(ParquetError::general_fmt(format_args!(
-            "The {padded} null or empty lists of the fixed-size list {:?} of size {size} are \
+            "The {padded} null lists of the fixed-size list {:?} of size {size} are \
              padded with an estimated {} bytes or more of null elements, past the limit of {} \
              bytes on one row",
             node.field.name(),
