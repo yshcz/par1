@@ -245,7 +245,7 @@ fn compute_caps(
     let val_ty = target.value_type();
     let physical = descriptor.physical_type();
 
-    // Lossy targets (INT96 sub-unit truncation, INTERVAL -> YearMonth/DayTime),
+    // Lossy targets (INT96 sub-unit truncation, INTERVAL narrowing),
     // INT96 (even Nanosecond), and SortOrder::UNDEFINED (GEOMETRY, GEOGRAPHY,
     // VARIANT, INTERVAL, UNKNOWN) disable all value-based stats and Bloom pruning.
     let is_lossy_or_undefined = target.lossy.is_some()

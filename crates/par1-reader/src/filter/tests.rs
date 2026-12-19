@@ -2368,3 +2368,215 @@ fn column_condition_converts_to_filter() {
         other => panic!("expected Filter::Pred, got {other:?}"),
     }
 }
+
+#[test]
+fn interval_filter_compilation_and_evaluation() {
+    use par1_format::errors::ParquetErrorKind;
+    use par1_ir::column::DayTime;
+    use par1_ir::schema::IntervalUnit;
+
+    let descr = SchemaDescriptor::new(
+        SchemaType::group_builder("schema")
+            .with_fields(vec![
+                prim(
+                    "iv_dt",
+                    Repetition::OPTIONAL,
+                    PhysicalType::FIXED_LEN_BYTE_ARRAY,
+                    None,
+                    Some(ConvertedType::INTERVAL),
+                    Some(12),
+                    None,
+                ),
+                prim(
+                    "iv_dt_dict",
+                    Repetition::OPTIONAL,
+                    PhysicalType::FIXED_LEN_BYTE_ARRAY,
+                    None,
+                    Some(ConvertedType::INTERVAL),
+                    Some(12),
+                    None,
+                ),
+                prim(
+                    "iv_mdn",
+                    Repetition::OPTIONAL,
+                    PhysicalType::FIXED_LEN_BYTE_ARRAY,
+                    None,
+                    Some(ConvertedType::INTERVAL),
+                    Some(12),
+                    None,
+                ),
+                prim(
+                    "iv_ym",
+                    Repetition::OPTIONAL,
+                    PhysicalType::FIXED_LEN_BYTE_ARRAY,
+                    None,
+                    Some(ConvertedType::INTERVAL),
+                    Some(12),
+                    None,
+                ),
+            ])
+            .build()
+            .unwrap(),
+    );
+    let req = IrSchema::new(vec![
+        IrField::new("iv_dt", IrType::Interval(IntervalUnit::DayTime), true),
+        IrField::new(
+            "iv_dt_dict",
+            IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Interval(IntervalUnit::DayTime)),
+                ordered: false,
+            },
+            true,
+        ),
+        IrField::new("iv_mdn", IrType::Interval(IntervalUnit::MonthDayNano), true),
+        IrField::new("iv_ym", IrType::Interval(IntervalUnit::YearMonth), true),
+    ]);
+    let mapping = requested_mapping(&descr, &req);
+    let ctx = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        utf8_replace: false,
+    };
+
+    let one_day_le = Bytes::copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+    let two_days_le = Bytes::copy_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
+    let value_preds = [
+        Predicate::Eq(ScalarValue::Bytes(one_day_le.clone())),
+        Predicate::NotEq(ScalarValue::Bytes(one_day_le.clone())),
+        Predicate::Range {
+            lower: Some((ScalarValue::Bytes(one_day_le.clone()), false)),
+            upper: None,
+        },
+        Predicate::Range {
+            lower: Some((ScalarValue::Bytes(one_day_le.clone()), true)),
+            upper: Some((ScalarValue::Bytes(two_days_le.clone()), true)),
+        },
+        Predicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Bytes(one_day_le.clone()), false)),
+        },
+        Predicate::In(Arc::from([ScalarValue::Bytes(one_day_le.clone())])),
+        Predicate::NotIn(Arc::from([ScalarValue::Bytes(one_day_le.clone())])),
+        Predicate::StartsWith(Bytes::from_static(&[1, 0])),
+        Predicate::EndsWith(Bytes::from_static(&[0, 0])),
+        Predicate::Contains(Bytes::from_static(&[1])),
+        Predicate::NotContains(Bytes::from_static(&[1])),
+        Predicate::Like {
+            pattern: Bytes::from_static(b"%"),
+            escape: None,
+            negated: false,
+        },
+    ];
+
+    // Both DayTime (plain and dictionary) and MonthDayNano reject every value
+    // predicate with InvalidInput while continuing to support IsNull / IsNotNull.
+    for (col_name, leaf_idx) in [("iv_dt", 0usize), ("iv_dt_dict", 1), ("iv_mdn", 2)] {
+        let target = resolve_target(&ctx, &ColumnSelector::Name(col_name.into())).unwrap();
+        for pred in &value_preds {
+            for null_allowed in [false, true] {
+                let err = compile_pred(&target, descr.column(leaf_idx), false, pred, null_allowed)
+                    .unwrap_err();
+                assert!(
+                    matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+                    "{col_name} should reject {pred:?} (null_allowed={null_allowed}) with InvalidInput, got {err}"
+                );
+            }
+        }
+        let is_null = compile_pred(
+            &target,
+            descr.column(leaf_idx),
+            false,
+            &Predicate::IsNull,
+            false,
+        )
+        .unwrap();
+        assert_eq!(is_null.kind, CompiledPredKind::IsNull);
+        let is_not_null = compile_pred(
+            &target,
+            descr.column(leaf_idx),
+            false,
+            &Predicate::IsNotNull,
+            false,
+        )
+        .unwrap();
+        assert_eq!(is_not_null.kind, CompiledPredKind::IsNotNull);
+    }
+
+    // Nullability predicates and opaque ColumnFilter hooks work on DayTime.
+    let dt_col = lanes(
+        &[
+            Some(DayTime {
+                days: 1,
+                milliseconds: 0,
+            }),
+            Some(DayTime {
+                days: 256,
+                milliseconds: 0,
+            }),
+            Some(DayTime {
+                days: 0,
+                milliseconds: 500,
+            }),
+            Some(DayTime {
+                days: -2,
+                milliseconds: -100,
+            }),
+            None,
+        ],
+        IrType::Interval(IntervalUnit::DayTime),
+    );
+    let t_dt = resolve_target(&ctx, &ColumnSelector::Name("iv_dt".into())).unwrap();
+    let dt_null = compile_pred(&t_dt, descr.column(0), false, &Predicate::IsNull, false).unwrap();
+    let dt_not_null =
+        compile_pred(&t_dt, descr.column(0), false, &Predicate::IsNotNull, false).unwrap();
+    assert_eq!(
+        bools(&filter_column(&dt_col, None, &dt_null).unwrap()),
+        vec![false, false, false, false, true]
+    );
+    assert_eq!(
+        bools(&filter_column(&dt_col, None, &dt_not_null).unwrap()),
+        vec![true, true, true, true, false]
+    );
+
+    let gt_one_day = |col: &IrColumn, ty: &IrType| -> Result<BitBuf> {
+        assert_eq!(*ty, IrType::Interval(IntervalUnit::DayTime));
+        let vals = col.as_scalar_slice::<DayTime>().unwrap();
+        Ok(bits(vals.iter().map(|v| (v.days, v.milliseconds) > (1, 0))))
+    };
+    assert_eq!(
+        bools(
+            &run_column_filter(
+                &dt_col,
+                &IrType::Interval(IntervalUnit::DayTime),
+                None,
+                &gt_one_day
+            )
+            .unwrap()
+        ),
+        vec![false, true, false, false, false]
+    );
+
+    // YearMonth binds as signed i32 months with all value pruning disabled.
+    let t_ym = resolve_target(&ctx, &ColumnSelector::Name("iv_ym".into())).unwrap();
+    let ym_gt1 = compile_pred(
+        &t_ym,
+        descr.column(3),
+        false,
+        &Predicate::Range {
+            lower: Some((ScalarValue::Int32(1), false)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(ym_gt1.caps, PruneCaps::NONE);
+    let ym_col = lanes(
+        &[Some(-12i32), Some(0), Some(1), Some(256), None],
+        IrType::Interval(IntervalUnit::YearMonth),
+    );
+    assert_eq!(
+        bools(&filter_column(&ym_col, None, &ym_gt1).unwrap()),
+        vec![false, false, false, true, false]
+    );
+}

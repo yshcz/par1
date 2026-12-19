@@ -20,7 +20,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_ir::column::Int256;
 use par1_ir::schema::read::SchemaMapping;
-use par1_ir::schema::{IntervalUnit, IrType, LossyTarget};
+use par1_ir::schema::{IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
 use super::{BatchFilter, ColumnFilter, DynamicFilter, Filter, FilterOrder, Predicate};
@@ -86,7 +86,6 @@ pub(super) fn fixed_byte_width(val_ty: &IrType) -> Option<usize> {
     match val_ty {
         IrType::FixedSizeBinary(width) => usize::try_from(*width).ok(),
         IrType::Uuid => Some(16),
-        IrType::Interval(IntervalUnit::DayTime) => Some(8),
         _ => None,
     }
 }
@@ -395,7 +394,7 @@ pub(crate) enum TypedPred {
     Decimal128(OrdPred<i128>),
     /// Unscaled `Decimal256`.
     Decimal256(OrdPred<Int256>),
-    /// Unsigned byte-order predicate (`Utf8*`, `Binary*`, `FixedSizeBinary`, `Interval(DayTime)`).
+    /// Unsigned byte-order predicate (`Utf8*`, `Binary*`, `FixedSizeBinary`, `Uuid`).
     Bytes(BytesPred),
 }
 

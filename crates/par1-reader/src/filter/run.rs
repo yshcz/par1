@@ -8,7 +8,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::bit::{BitChunks, get_bit};
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::RawBuf;
-use par1_ir::column::{DayTime, DictKeysRef, Dictionary, Int256, Scalar};
+use par1_ir::column::{DictKeysRef, Dictionary, Int256, Scalar};
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, IrData};
 use par1_kernel::bitops::pack_flags64;
@@ -634,42 +634,6 @@ fn match_views(
     }
 }
 
-#[inline(never)]
-fn match_daytime(
-    values: &[par1_ir::column::DayTime],
-    valid: Validity<'_>,
-    pred: &BytesPred,
-) -> Result<BitBuf> {
-    let len = values.len();
-    let mut builder = BitBuilder::new(len);
-    let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
-    let mut bufs = [[0u8; 8]; 64];
-    for (base, valid_w) in (0..len).step_by(64).zip(valid.words()) {
-        let count = (len - base).min(64);
-        let bits = u64::MAX >> (64 - count);
-        let active = valid_w & bits;
-        let word = if active == 0 {
-            0
-        } else {
-            let mut m = active;
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let v = values[base + i];
-                bufs[i][..4].copy_from_slice(&v.days.to_le_bytes());
-                bufs[i][4..].copy_from_slice(&v.milliseconds.to_le_bytes());
-            }
-            let mut slices: [&[u8]; 64] = [&[]; 64];
-            for (s, b) in slices.iter_mut().zip(bufs.iter()) {
-                *s = b.as_slice();
-            }
-            match_bytes_chunk(&slices, active, pred)
-        };
-        builder.append_word(word | (!active & null_fill), count);
-    }
-    Ok(builder.finish_bit_buf())
-}
-
 fn match_predicate(
     column: &IrColumn,
     ancestor: Option<BitSlice<'_>>,
@@ -817,11 +781,6 @@ fn match_predicate(
                                         )?
                                     }
                                 }
-                                IrData::Fixed { .. } => match_daytime(
-                                    column.as_scalar_slice::<DayTime>().ok_or_else(layout_error)?,
-                                    valid,
-                                    p,
-                                )?,
                                 _ => return Err(layout_error()),
                             },
                         }

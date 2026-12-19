@@ -907,26 +907,6 @@ pub fn eval_predicate_on_array(
             null_allowed,
             i128::from,
         ),
-        DataType::Interval(IntervalUnit::DayTime) => {
-            validate_bytes_pred(predicate, false)?;
-            let a = array
-                .as_any()
-                .downcast_ref::<IntervalDayTimeArray>()
-                .unwrap();
-            let mut out = Vec::with_capacity(len);
-            for i in 0..len {
-                if a.is_null(i) || ancestor_nulls.is_some_and(|n| n.is_null(i)) {
-                    out.push(null_allowed);
-                } else {
-                    let v = a.value(i);
-                    let mut b = [0u8; 8];
-                    b[..4].copy_from_slice(&v.days.to_le_bytes());
-                    b[4..].copy_from_slice(&v.milliseconds.to_le_bytes());
-                    out.push(eval_bytes_pred(&b, predicate, false)?);
-                }
-            }
-            Ok(out)
-        }
         other => Err(ParquetError::invalid_input_fmt(format_args!(
             "reference evaluator does not support Predicate on DataType::{other:?}"
         ))),
