@@ -1,14 +1,17 @@
-//! Scan configuration ([`ScanOptions`]) and scan construction: resolves
-//! projections, validates column decoders, compiles filters, and builds
-//! row-group plans for [`ParquetFile::scan`].
+//! Read configuration ([`ScanOptions`]) and reader construction: resolves
+//! column selections, validates column decoders, compiles filters, and binds
+//! [`Rows`](crate::Rows) requests into [`ScanPlan`] for [`ParquetFile::scan`].
 
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
+use par1_format::metadata::FooterView;
 use par1_format::types::CompressionCodec;
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::schema::read::SchemaMapping;
-use par1_ir::schema::{ParquetField, ParquetFieldKind};
+use par1_ir::schema::{IrSchema, ParquetField, ParquetFieldKind};
 
 use super::metrics::SkipReason;
 use super::plan::PlannedRowGroup;
@@ -24,21 +27,20 @@ use crate::nested::leaf::NestedLeafDecoder;
 use crate::nyi;
 use crate::selection::RowSelection;
 use crate::settings::{
-    FetchPolicy, Projection, PruningOptions, ResolvedProjection, RowGroupSpec, Utf8Mode,
-    VirtualColumn, resolve_projection,
+    Columns, FetchPolicy, GroupRowsRepr, PruningOptions, ResolvedColumns, Rows, RowsRepr, Utf8Mode,
+    VirtualColumn, resolve_columns,
 };
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
-/// Declarative options for a Parquet scan, passed to
+/// Declarative options for a Parquet read, passed to
 /// [`ParquetFile::scan`],
-/// [`ParquetReader::open_with`](crate::ParquetReader::open_with), or
-/// [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with).
+/// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
+/// or [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with).
 ///
 /// Options fall into five groups:
-/// - Columns: [`Self::with_projection`], [`Self::with_virtual_columns`].
-/// - Row selection and slicing: [`Self::with_row_groups`],
-///   [`Self::with_row_group_specs`], [`Self::with_offset`],
-///   [`Self::with_limit`].
+/// - Columns: [`Self::with_columns`], [`Self::with_virtual_columns`].
+/// - Row selection and slicing: [`Self::with_rows`],
+///   [`Self::with_offset`], [`Self::with_limit`].
 /// - Pushdown filtering and pruning: [`Self::with_filter`],
 ///   [`Self::with_filters`], [`Self::with_filter_order`],
 ///   [`Self::with_pruning`].
@@ -51,6 +53,18 @@ use crate::value::{ChunkDecodeInfo, ChunkOptions};
 /// Setting a scalar field twice keeps the last value; filters added with
 /// [`Self::with_filter`] or [`Self::with_filters`] accumulate conjunctively
 /// (a row must pass every filter). Clone and reuse across files or row groups.
+///
+/// # Example
+///
+/// ```
+/// use par1_reader::{Columns, ScanOptions, Rows};
+///
+/// let _options = ScanOptions::new()
+///     .with_columns(Columns::names(["id", "name"]))
+///     .with_rows(Rows::range(800..1200))
+///     .with_offset(10)
+///     .with_limit(50);
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
     settings: ScanSettings,
@@ -67,9 +81,10 @@ impl ScanOptions {
         self.settings.io_hints
     }
 
-    /// Decodes the columns of `projection` (default: all).
-    pub fn with_projection(mut self, projection: Projection) -> Self {
-        self.settings.projection = projection;
+    /// Selects the file columns included in output batches (default: [`Columns::All`]);
+    /// columns referenced only by [`Filter`]s are fetched automatically when needed.
+    pub fn with_columns(mut self, columns: Columns) -> Self {
+        self.settings.columns = columns;
         self
     }
 
@@ -83,17 +98,10 @@ impl ScanOptions {
         self
     }
 
-    /// Reads these row groups, every row, in this order.
-    pub fn with_row_groups(mut self, row_groups: impl IntoIterator<Item = usize>) -> Self {
-        self.settings.row_groups = Some(row_groups.into_iter().map(RowGroupSpec::all).collect());
-        self
-    }
-
-    /// Reads the plan `specs`: row groups in this order, each with its own
-    /// row selection and filter switch. A selection of no rows reports the row
-    /// group as [`SkipReason::Empty`].
-    pub fn with_row_group_specs(mut self, specs: Vec<RowGroupSpec>) -> Self {
-        self.settings.row_groups = Some(specs);
+    /// Selects which rows or row groups to read before filters, `offset`, and
+    /// `limit` are applied (default: [`Rows::all()`]).
+    pub fn with_rows(mut self, rows: Rows) -> Self {
+        self.settings.rows = rows;
         self
     }
 
@@ -142,8 +150,8 @@ impl ScanOptions {
     /// The most rows per batch (default: 8192). Passing `0` fails
     /// [`ParquetFile::scan`] with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
-    /// Does not apply to a read of no columns ([`Projection::None`]), which
-    /// yields one batch per row group.
+    /// Does not apply to a read of no columns ([`Columns::None`]), which
+    /// yields one batch per surviving row group.
     pub fn with_batch_size(mut self, rows: usize) -> Self {
         self.settings.batch_size = rows;
         self
@@ -209,21 +217,42 @@ impl ScanOptions {
     }
 }
 
+/// Validated, file-bound reader components assembled by [`build_scan`].
+pub(super) struct BuiltScan {
+    pub(super) file: ParquetFile,
+    pub(super) output_plan: OutputPlan,
+    pub(super) exec: ExecSettings,
+    pub(super) columns: Arc<[BoundColumn]>,
+    pub(super) filter_plan: Option<Arc<FilterPlan>>,
+    pub(super) filter_bindings: Arc<[FilterBinding]>,
+    pub(super) plan: ScanPlan,
+}
+
+/// Binds `options` to `file`, moving row-group selections into [`ScanPlan`] and
+/// discarding the declarative option collections once compiled.
+pub(super) fn build_scan(file: ParquetFile, options: ScanOptions) -> Result<BuiltScan> {
+    ScanBuilder {
+        file,
+        settings: options.settings,
+    }
+    .build()
+}
+
 struct ScanBuilder {
     file: ParquetFile,
     settings: ScanSettings,
 }
 
 impl ScanBuilder {
-    fn build(self) -> Result<BuiltScan> {
+    fn build(mut self) -> Result<BuiltScan> {
         let resolved;
-        let projection = if matches!(self.settings.projection, Projection::All) {
+        let projection = if matches!(self.settings.columns, Columns::All) {
             self.file.leaf_mapping().mapping()
         } else {
-            resolved = self.resolve_projection()?;
+            resolved = self.resolve_columns()?;
             &resolved.mapping
         };
-        let ir_schema = Arc::clone(projection.schema());
+        let ir_schema: Arc<IrSchema> = Arc::clone(projection.schema());
         self.check_supported()?;
         if self.settings.batch_size == 0 {
             return Err(ParquetError::invalid_input(
@@ -258,13 +287,13 @@ impl ScanBuilder {
 
         let (columns, output_columns, filter_bindings) =
             self.build_columns_and_bindings(projection, filter_plan.as_deref())?;
-        let plan = self.plan()?;
-        let num_row_groups = self.file.num_row_groups();
+        let planned = self.plan()?;
+        let exec = ExecSettings::from_scan_settings(&self.settings);
         let budget = RowBudget {
             offset: self.settings.offset,
             limit: self.settings.limit,
         };
-        let exec = ExecSettings::from_scan_settings(&self.settings);
+        let plan = ScanPlan::new(self.file.num_row_groups(), planned, budget);
         Ok(BuiltScan {
             file: self.file,
             output_plan: OutputPlan::new(ir_schema, output_columns),
@@ -272,7 +301,7 @@ impl ScanBuilder {
             columns: columns.into(),
             filter_plan,
             filter_bindings: filter_bindings.into(),
-            plan: ScanPlan::new(num_row_groups, plan, budget),
+            plan,
         })
     }
 
@@ -324,11 +353,11 @@ impl ScanBuilder {
                     bindings.push(binding);
                 }
                 FilterProg::Batch {
-                    projection: batch_proj,
+                    columns: batch_cols,
                     ..
                 } => {
-                    let schema = Arc::clone(batch_proj.schema());
-                    let batch_proj = &batch_proj.mapping;
+                    let schema = Arc::clone(batch_cols.schema());
+                    let batch_proj = &batch_cols.mapping;
                     let mut col_indices = Vec::with_capacity(batch_proj.fields().len());
                     for bf in batch_proj.fields() {
                         let bf_leaves = field_leaves(bf);
@@ -508,13 +537,15 @@ impl ScanBuilder {
         })
     }
 
-    /// The row groups to read, in order, with those known to produce
-    /// nothing already marked.
-    fn plan(&self) -> Result<Vec<PlannedRowGroup>> {
+    /// Consumes `self.settings.rows` into the ordered row-group plan, reading
+    /// only row-group row counts from the footer (never decoding lazy column
+    /// chunks).
+    fn plan(&mut self) -> Result<Vec<PlannedRowGroup>> {
         let footer = self.file.footer_view();
         let num_row_groups = footer.num_row_groups();
-        let Some(specs) = &self.settings.row_groups else {
-            return Ok((0..num_row_groups)
+        let rows_req = std::mem::take(&mut self.settings.rows);
+        match rows_req.into_repr() {
+            RowsRepr::All => Ok((0..num_row_groups)
                 .enumerate()
                 .map(|(plan_idx, row_group)| {
                     // Defer corrupt negative row counts to per-RG execution in
@@ -528,57 +559,434 @@ impl ScanBuilder {
                         skip: None,
                     }
                 })
-                .collect());
-        };
-        let mut plan = Vec::with_capacity(specs.len());
-        for (plan_idx, spec) in specs.iter().enumerate() {
-            let row_group = spec.row_group;
-            if row_group >= num_row_groups {
-                return Err(ParquetError::invalid_input_fmt(format_args!(
-                    "The file has {num_row_groups} row groups, no row group {row_group}",
-                )));
+                .collect()),
+            RowsRepr::None => Ok(Vec::new()),
+            RowsRepr::Range(start, end) => {
+                let (spans, file_rows) = collect_rg_spans(footer)?;
+                let Some(clamped) = resolve_u64_bounds(start, end, file_rows) else {
+                    return Ok(Vec::new());
+                };
+                let mut plan = Vec::new();
+                for span in spans {
+                    if span.rows == 0 {
+                        continue;
+                    }
+                    let rg_end = span.start + span.rows as u64;
+                    let s = clamped.start.max(span.start);
+                    let e = clamped.end.min(rg_end);
+                    if s < e {
+                        let local = (s - span.start) as usize..(e - span.start) as usize;
+                        plan.push(PlannedRowGroup {
+                            plan_idx: plan.len(),
+                            row_group: span.row_group,
+                            selection: RowSelection::from_range(span.rows, local),
+                            apply_filters: true,
+                            skip: None,
+                        });
+                    }
+                }
+                Ok(plan)
             }
-            let rg_num_rows = footer.row_group(row_group).num_rows();
-            let (selection, skip) = match &spec.selection {
-                Some(sel) => {
-                    let rows = usize::try_from(rg_num_rows).map_err(|_| {
-                        ParquetError::general_fmt(format_args!(
-                            "Row group {row_group} has {rg_num_rows} rows",
-                        ))
-                    })?;
-                    if sel.total_rows() != rows {
+            RowsRepr::Ranges(ranges) => {
+                let (spans, file_rows) = collect_rg_spans(footer)?;
+                let merged = merge_file_ranges(ranges, file_rows);
+                if merged.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Ok(split_file_ranges_into_plan(&spans, &merged))
+            }
+            RowsRepr::Indices(mut indices) => {
+                let (spans, file_rows) = collect_rg_spans(footer)?;
+                for &idx in &indices {
+                    if idx >= file_rows {
                         return Err(ParquetError::invalid_input_fmt(format_args!(
-                            "The selection of row group {row_group} is of {} rows, the row group \
-                             has {rows}",
-                            sel.total_rows()
+                            "Row index {idx} is out of bounds for file with {file_rows} rows"
                         )));
                     }
-                    let skip = (sel.selects_none() && rows > 0).then_some(SkipReason::Empty);
-                    (sel.clone(), skip)
                 }
-                None => {
-                    let rows = usize::try_from(rg_num_rows).unwrap_or(0);
-                    (RowSelection::all(rows), None)
+                if indices.is_empty() {
+                    return Ok(Vec::new());
                 }
-            };
-            plan.push(PlannedRowGroup {
-                plan_idx,
-                row_group,
-                selection,
-                apply_filters: spec.apply_filters,
-                skip,
-            });
+                indices.sort_unstable();
+                indices.dedup();
+                let mut plan = Vec::new();
+                let mut cursor = 0usize;
+                for span in spans {
+                    if cursor >= indices.len() {
+                        break;
+                    }
+                    if span.rows == 0 {
+                        continue;
+                    }
+                    let rg_end = span.start + span.rows as u64;
+                    let start_idx = cursor;
+                    while cursor < indices.len() && indices[cursor] < rg_end {
+                        cursor += 1;
+                    }
+                    if start_idx == cursor {
+                        continue;
+                    }
+                    let sel = selection_from_sorted_local_indices(
+                        span.rows,
+                        indices[start_idx..cursor]
+                            .iter()
+                            .map(|&i| (i - span.start) as usize),
+                    );
+                    plan.push(PlannedRowGroup {
+                        plan_idx: plan.len(),
+                        row_group: span.row_group,
+                        selection: sel,
+                        apply_filters: true,
+                        skip: None,
+                    });
+                }
+                Ok(plan)
+            }
+            RowsRepr::Mask(mask) => {
+                let (spans, file_rows) = collect_rg_spans(footer)?;
+                if mask.len() as u64 != file_rows {
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "File row mask has {} rows, expected {file_rows}",
+                        mask.len()
+                    )));
+                }
+                let mut plan = Vec::new();
+                for span in spans {
+                    if span.rows == 0 {
+                        continue;
+                    }
+                    let start_usize = usize::try_from(span.start).map_err(|_| {
+                        ParquetError::general_fmt(format_args!(
+                            "Row group {} starts at row {}, exceeding usize",
+                            span.row_group, span.start
+                        ))
+                    })?;
+                    let rg_mask = mask.slice(start_usize, span.rows)?;
+                    let sel = RowSelection::from_bit_buf(rg_mask);
+                    if sel.any_selected_in(0..span.rows) {
+                        plan.push(PlannedRowGroup {
+                            plan_idx: plan.len(),
+                            row_group: span.row_group,
+                            selection: sel,
+                            apply_filters: true,
+                            skip: None,
+                        });
+                    }
+                }
+                Ok(plan)
+            }
+            RowsRepr::RowGroups(row_groups) => {
+                let mut plan = Vec::with_capacity(row_groups.len());
+                for (plan_idx, row_group) in row_groups.into_iter().enumerate() {
+                    let Some(rg) = footer.get_row_group(row_group) else {
+                        return Err(ParquetError::invalid_input_fmt(format_args!(
+                            "The file has {num_row_groups} row groups, no row group {row_group}"
+                        )));
+                    };
+                    let rows = usize::try_from(rg.num_rows()).unwrap_or(0);
+                    plan.push(PlannedRowGroup {
+                        plan_idx,
+                        row_group,
+                        selection: RowSelection::all(rows),
+                        apply_filters: true,
+                        skip: None,
+                    });
+                }
+                Ok(plan)
+            }
+            RowsRepr::Entries(entries) => {
+                let mut plan = Vec::with_capacity(entries.len());
+                for (plan_idx, entry) in entries.into_iter().enumerate() {
+                    let row_group = entry.row_group;
+                    let Some(rg) = footer.get_row_group(row_group) else {
+                        return Err(ParquetError::invalid_input_fmt(format_args!(
+                            "The file has {num_row_groups} row groups, no row group {row_group}"
+                        )));
+                    };
+                    let (selection, skip) = match entry.rows.into_repr() {
+                        GroupRowsRepr::All => {
+                            let rows = usize::try_from(rg.num_rows()).unwrap_or(0);
+                            (RowSelection::all(rows), None)
+                        }
+                        other => {
+                            let rows = rg_row_count(row_group, rg.num_rows())?;
+                            let sel = bind_group_rows(row_group, rows, other)?;
+                            let skip =
+                                (sel.selects_none() && rows > 0).then_some(SkipReason::Empty);
+                            (sel, skip)
+                        }
+                    };
+                    plan.push(PlannedRowGroup {
+                        plan_idx,
+                        row_group,
+                        selection,
+                        apply_filters: entry.apply_filters,
+                        skip,
+                    });
+                }
+                Ok(plan)
+            }
         }
-        Ok(plan)
     }
 
-    /// The projection resolved against the file's mapped schema (see
-    /// [`resolve_projection`]).
-    fn resolve_projection(&self) -> Result<ResolvedProjection> {
-        resolve_projection(
-            self.file.leaf_mapping().mapping(),
-            &self.settings.projection,
-        )
+    /// The column selection resolved against the metadata's mapped schema (see
+    /// [`resolve_columns`]).
+    fn resolve_columns(&self) -> Result<ResolvedColumns> {
+        resolve_columns(self.file.leaf_mapping().mapping(), &self.settings.columns)
+    }
+}
+
+fn rg_row_count(row_group: usize, raw: i64) -> Result<usize> {
+    usize::try_from(raw).map_err(|_| {
+        ParquetError::general_fmt(format_args!("Row group {row_group} has {raw} rows"))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct RgSpan {
+    row_group: usize,
+    start: u64,
+    rows: usize,
+}
+
+/// Collects per-row-group file spans and total `file_rows` from footer metadata
+/// alone without touching lazy column chunks.
+fn collect_rg_spans(footer: FooterView<'_>) -> Result<(Vec<RgSpan>, u64)> {
+    let num_rgs = footer.num_row_groups();
+    let mut spans = Vec::with_capacity(num_rgs);
+    let mut file_rows = 0u64;
+    for row_group in 0..num_rgs {
+        let rows = rg_row_count(row_group, footer.row_group(row_group).num_rows())?;
+        let rows_u64 = u64::try_from(rows).map_err(|_| {
+            ParquetError::general_fmt(format_args!(
+                "Row group {row_group} row count {rows} overflows u64"
+            ))
+        })?;
+        let end = file_rows
+            .checked_add(rows_u64)
+            .ok_or_else(|| ParquetError::general("Total file row count overflows u64"))?;
+        spans.push(RgSpan {
+            row_group,
+            start: file_rows,
+            rows,
+        });
+        file_rows = end;
+    }
+    Ok((spans, file_rows))
+}
+
+fn resolve_u64_bounds(start: Bound<u64>, end: Bound<u64>, total: u64) -> Option<Range<u64>> {
+    let s = match start {
+        Bound::Included(v) => v,
+        Bound::Excluded(v) => v.checked_add(1)?,
+        Bound::Unbounded => 0,
+    };
+    let e = match end {
+        Bound::Included(v) => {
+            if v >= total {
+                total
+            } else {
+                v + 1
+            }
+        }
+        Bound::Excluded(v) => v.min(total),
+        Bound::Unbounded => total,
+    };
+    (s < e).then_some(s..e)
+}
+
+fn resolve_usize_bounds(
+    start: Bound<usize>,
+    end: Bound<usize>,
+    total: usize,
+) -> Option<Range<usize>> {
+    let s = match start {
+        Bound::Included(v) => v,
+        Bound::Excluded(v) => v.checked_add(1)?,
+        Bound::Unbounded => 0,
+    };
+    let e = match end {
+        Bound::Included(v) => {
+            if v >= total {
+                total
+            } else {
+                v + 1
+            }
+        }
+        Bound::Excluded(v) => v.min(total),
+        Bound::Unbounded => total,
+    };
+    (s < e).then_some(s..e)
+}
+
+fn merge_file_ranges(ranges: Vec<Range<u64>>, file_rows: u64) -> Vec<Range<u64>> {
+    let mut clamped: Vec<Range<u64>> = ranges
+        .into_iter()
+        .map(|r| r.start..r.end.min(file_rows))
+        .filter(|r| r.start < r.end)
+        .collect();
+    if clamped.len() <= 1 {
+        return clamped;
+    }
+    clamped.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(clamped.len());
+    for r in clamped {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
+}
+
+fn split_file_ranges_into_plan(spans: &[RgSpan], merged: &[Range<u64>]) -> Vec<PlannedRowGroup> {
+    let mut plan = Vec::new();
+    let mut ri = 0usize;
+    for &span in spans {
+        if ri >= merged.len() {
+            break;
+        }
+        if span.rows == 0 {
+            continue;
+        }
+        let rg_end = span.start + span.rows as u64;
+        while ri < merged.len() && merged[ri].end <= span.start {
+            ri += 1;
+        }
+        let mut local = Vec::new();
+        let mut cur = ri;
+        while cur < merged.len() && merged[cur].start < rg_end {
+            let s = (merged[cur].start.max(span.start) - span.start) as usize;
+            let e = (merged[cur].end.min(rg_end) - span.start) as usize;
+            if s < e {
+                local.push(s..e);
+            }
+            if merged[cur].end <= rg_end {
+                cur += 1;
+            } else {
+                break;
+            }
+        }
+        ri = cur;
+        if !local.is_empty() {
+            plan.push(PlannedRowGroup {
+                plan_idx: plan.len(),
+                row_group: span.row_group,
+                selection: RowSelection::from_normalized_ranges(span.rows, local),
+                apply_filters: true,
+                skip: None,
+            });
+        }
+    }
+    plan
+}
+
+/// Coalesces strictly ascending RG-local indices into a `RowSelection`,
+/// switching directly to a `Bitmap` once the run count crosses the
+/// 16-byte-per-range vs 1-bit-per-row break-even (`runs > 1 && runs * 128 > rg_rows`).
+fn selection_from_sorted_local_indices(
+    rg_rows: usize,
+    indices: impl Iterator<Item = usize>,
+) -> RowSelection {
+    selection_from_sorted_local_indices_with_cap(rg_rows, indices).0
+}
+
+/// Streaming implementation of [`selection_from_sorted_local_indices`] that
+/// also returns the peak temporary `Vec<Range<usize>>` capacity for tests.
+pub(super) fn selection_from_sorted_local_indices_with_cap(
+    rg_rows: usize,
+    mut indices: impl Iterator<Item = usize>,
+) -> (RowSelection, usize) {
+    // Equivalent to keeping `runs <= 1 || runs * 128 <= rg_rows`: adding a new
+    // disjoint run when `ranges.len() == max_ranges` yields
+    // `runs = max_ranges + 1 > 1` with `runs * 128 > rg_rows`.
+    let max_ranges = (rg_rows / 128).max(1);
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    while let Some(idx) = indices.next() {
+        if let Some(last) = ranges.last_mut()
+            && last.end == idx
+        {
+            last.end = idx + 1;
+            continue;
+        }
+        if ranges.len() == max_ranges {
+            let max_ranges_cap = ranges.capacity();
+            let mut builder = BitBuilder::new(rg_rows);
+            let mut at = 0usize;
+            for r in ranges {
+                builder.append_n(r.start - at, false);
+                builder.append_n(r.len(), true);
+                at = r.end;
+            }
+            let mut run_start = idx;
+            let mut run_end = idx + 1;
+            for next_idx in indices {
+                if next_idx != run_end {
+                    builder.append_n(run_start - at, false);
+                    builder.append_n(run_end - run_start, true);
+                    at = run_end;
+                    run_start = next_idx;
+                }
+                run_end = next_idx + 1;
+            }
+            builder.append_n(run_start - at, false);
+            builder.append_n(run_end - run_start, true);
+            at = run_end;
+            builder.append_n(rg_rows - at, false);
+            return (
+                RowSelection::from_bit_buf(builder.finish_bit_buf()),
+                max_ranges_cap,
+            );
+        }
+        ranges.push(idx..idx + 1);
+    }
+    let max_ranges_cap = ranges.capacity();
+    (
+        RowSelection::from_normalized_ranges(rg_rows, ranges),
+        max_ranges_cap,
+    )
+}
+
+fn bind_group_rows(row_group: usize, rg_rows: usize, repr: GroupRowsRepr) -> Result<RowSelection> {
+    match repr {
+        GroupRowsRepr::All => Ok(RowSelection::all(rg_rows)),
+        GroupRowsRepr::None => Ok(RowSelection::none(rg_rows)),
+        GroupRowsRepr::Range(s, e) => Ok(resolve_usize_bounds(s, e, rg_rows).map_or_else(
+            || RowSelection::none(rg_rows),
+            |r| RowSelection::from_range(rg_rows, r),
+        )),
+        GroupRowsRepr::Ranges(ranges) => Ok(RowSelection::from_ranges(rg_rows, ranges)),
+        GroupRowsRepr::Indices(mut indices) => {
+            for &idx in &indices {
+                if idx >= rg_rows {
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "Row index {idx} is out of bounds for row group {row_group} with \
+                         {rg_rows} rows"
+                    )));
+                }
+            }
+            if indices.is_empty() {
+                return Ok(RowSelection::none(rg_rows));
+            }
+            indices.sort_unstable();
+            indices.dedup();
+            Ok(selection_from_sorted_local_indices(
+                rg_rows,
+                indices.into_iter(),
+            ))
+        }
+        GroupRowsRepr::Mask(mask) => {
+            if mask.len() != rg_rows {
+                return Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Row mask for row group {row_group} has {} rows, expected {rg_rows}",
+                    mask.len()
+                )));
+            }
+            Ok(RowSelection::from_bit_buf(mask))
+        }
     }
 }
 
@@ -609,26 +1017,6 @@ fn field_leaves(field: &ParquetField) -> Vec<usize> {
     let mut leaves = Vec::new();
     field.leaves(&mut leaves);
     leaves
-}
-
-/// Validated, compiled components returned by [`build_scan`] to construct a
-/// [`ParquetScan`](super::ParquetScan).
-pub(super) struct BuiltScan {
-    pub(super) file: ParquetFile,
-    pub(super) output_plan: OutputPlan,
-    pub(super) exec: ExecSettings,
-    pub(super) columns: Arc<[BoundColumn]>,
-    pub(super) filter_plan: Option<Arc<FilterPlan>>,
-    pub(super) filter_bindings: Arc<[FilterBinding]>,
-    pub(super) plan: ScanPlan,
-}
-
-pub(super) fn build_scan(file: ParquetFile, options: ScanOptions) -> Result<BuiltScan> {
-    ScanBuilder {
-        file,
-        settings: options.settings,
-    }
-    .build()
 }
 
 #[cfg(test)]
@@ -703,7 +1091,7 @@ mod tests {
             settings: options.settings,
         };
 
-        let proj = builder.resolve_projection().unwrap();
+        let proj = builder.resolve_columns().unwrap();
         let ctl = CompileCtl {
             parquet_schema: builder.file.parquet_schema(),
             mapping: builder.file.leaf_mapping().mapping(),

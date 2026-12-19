@@ -108,7 +108,7 @@
 //!
 //! - `reader`: enables the `reader` module (`RowReader`, `AsyncRowReader`,
 //!   `read_file`, `read_from_bytes`, `for_each_row`, `open_batches`,
-//!   `open_batches_async`, `resolve_projection`).
+//!   `open_batches_async`, `resolve_columns`).
 //! - `writer`: enables the `writer` module (`RowWriter`, `AsyncRowWriter`,
 //!   `write_file`, `write_to_vec`, `write_to_bytes`, `write_options`).
 //! - `derive` re-exports the `ParquetRow`, `ParquetRead`, `ParquetWrite`,
@@ -149,7 +149,7 @@ pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue,
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncRowReader, RowReader, for_each_row, open_batches, open_batches_async, read_file,
-    read_from_bytes, resolve_projection,
+    read_from_bytes, resolve_columns,
 };
 #[cfg(feature = "writer")]
 pub use writer::{
@@ -556,7 +556,7 @@ pub struct SortColumn {
 ///
 /// Typically derived via `#[derive(ParquetSchema)]` (or `ParquetRow`,
 /// `ParquetRead`, `ParquetWrite`) on a named struct. Drives schema creation
-/// when writing, automatic projection when reading (`resolve_projection`), and
+/// when writing, automatic projection when reading (`resolve_columns`), and
 /// default [`ColumnSetting`] / [`SortColumn`] population in `write_options`.
 pub trait ParquetSchema {
     /// Logical IR schema containing every non-skipped field in declaration

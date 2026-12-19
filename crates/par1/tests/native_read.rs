@@ -8,8 +8,8 @@ use bytes::Bytes;
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrBuf, IrColumn};
 use par1::{
-    ColumnSelector, Filter, ParquetFile, ParquetReader, ParquetWriter, Predicate, Projection,
-    Result, ScalarValue, ScanOptions,
+    ColumnSelector, Columns, Filter, ParquetFile, ParquetReader, ParquetWriter, Predicate, Result,
+    ScalarValue, ScanOptions,
 };
 
 #[test]
@@ -45,7 +45,7 @@ fn native_facade_projects_and_filters() -> Result<()> {
 
     let file = Bytes::from(file);
     let options = ScanOptions::new()
-        .with_projection(Projection::names(["payload"]))
+        .with_columns(Columns::names(["payload"]))
         .with_filter(Filter::Pred {
             column: ColumnSelector::Name("id".into()),
             pred: Predicate::Eq(ScalarValue::Int32(1)),
@@ -298,7 +298,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
             null_allowed: false,
         })
         .with_filter(Filter::Batch {
-            projection: Projection::names(["a", "s"]),
+            columns: Columns::names(["a", "s"]),
             filter: batch_hook,
         })
         .with_offset(5)

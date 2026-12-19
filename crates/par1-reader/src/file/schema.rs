@@ -4,13 +4,13 @@ use par1_format::errors::Result;
 use par1_ir::schema::read::{Int96Timestamp, ReadSchemaOptions, SchemaMapping};
 use par1_ir::schema::{self as ir, IrField, TimeUnit};
 
-use crate::settings::{Projection, SchemaOptions, resolve_projection};
+use crate::settings::{Columns, SchemaOptions, resolve_columns};
 
 /// Maps names, paths and Parquet `field_id`s to Parquet leaf column
 /// indices, and leaves to their native fields, for one file.
 ///
 /// The words mean what they mean everywhere in this crate
-/// ([`Projection`], [`ColumnSelector`](crate::ColumnSelector)):
+/// ([`Columns`], [`ColumnSelector`](crate::ColumnSelector)):
 ///
 /// - a *name* is the name of a top-level field of the file schema
 ///   ([`ParquetFile::schema`](super::ParquetFile::schema)), which is the
@@ -94,15 +94,15 @@ impl LeafMapping {
         self.mapping.field_for_leaf(leaf)
     }
 
-    /// The leaves `projection` selects, sorted and without repeats, for
-    /// [`Projection::Leaves`]. Fails if it names a field, a path, a field id
+    /// The leaves `columns` selects, sorted and without repeats, for
+    /// [`Columns::Leaves`]. Fails if it names a field, a path, a field id
     /// or a leaf that does not exist or that the schema does not read.
     ///
     /// The leaves are those the read decodes: selecting a leaf of a map
     /// also selects its whole key, and its whole value if no leaf of the
     /// value is selected.
-    pub fn resolve_projection(&self, projection: &Projection) -> Result<Vec<usize>> {
-        Ok(resolve_projection(self.mapping(), projection)?.leaves)
+    pub fn resolve_columns(&self, columns: &Columns) -> Result<Vec<usize>> {
+        Ok(resolve_columns(self.mapping(), columns)?.leaves)
     }
 }
 

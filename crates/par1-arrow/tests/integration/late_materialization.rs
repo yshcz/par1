@@ -16,7 +16,9 @@ use arrow_array::*;
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
-use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file};
+use common::reference_eval::{
+    RefGroupEntry, ReferenceQuery, assert_batches_eq_exact, evaluate_file,
+};
 use par1_arrow::reader::*;
 use par1_arrow::writer::{
     BloomFilterOptions, BloomFilterPosition, ColumnOptions, DataPageVersion, ParquetWriter,
@@ -115,7 +117,7 @@ impl ReadAt for FaultingSource {
     }
 }
 
-fn chunk_span(chunk: par1_format::metadata::ColumnChunkRef<'_>) -> Range<u64> {
+fn chunk_span(chunk: ColumnChunk<'_>) -> Range<u64> {
     let start = match chunk.dictionary_page_offset() {
         Some(d) if d > 0 && d < chunk.data_page_offset() => d as u64,
         _ => chunk.data_page_offset() as u64,
@@ -226,7 +228,7 @@ fn adaptive_unindexed_fetch_uses_complete_row_group_hits_before_offset() {
     let mut decoder = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::Names(vec!["id".into()]))
+                .with_columns(Columns::Names(vec!["id".into()]))
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Name("keep".into()),
                     pred: Predicate::Eq(ScalarValue::Bool(true)),
@@ -394,8 +396,8 @@ fn failed_adjacent_filter_prefetch_does_not_fail_the_first_batch() {
                     null_allowed: false,
                 }),
         )
-        .unwrap()
-        .into_reader(&source);
+        .map(|r| r.into_reader(&source))
+        .unwrap();
 
     let first = reader.next().unwrap().unwrap();
     let values = first
@@ -452,7 +454,7 @@ fn remote_filter_first_bounds_physical_overread_and_keeps_dense_reads_coalesced(
         let read = |hints, filter: Option<Filter>, batch_size| {
             let source = RecordingSource::new(bytes.clone(), hints);
             let mut options = ScanOptions::new()
-                .with_projection(Projection::names(["left", "right"]))
+                .with_columns(Columns::names(["left", "right"]))
                 .with_batch_size(batch_size)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_pruning(PruningOptions::DECODE_ONLY);
@@ -461,8 +463,8 @@ fn remote_filter_first_bounds_physical_overread_and_keeps_dense_reads_coalesced(
             }
             let batches = metadata
                 .scan(options)
+                .map(|r| r.into_reader(&source))
                 .unwrap()
-                .into_reader(&source)
                 .collect::<Result<Vec<_>>>()
                 .unwrap();
             let ranges = source.ranges.into_inner().unwrap();
@@ -561,7 +563,7 @@ fn filter_first_limits_required_payload_to_last_needed_survivor() {
                         .with_fetch_policy(policy)
                         .with_io_hints(hints)
                         .with_pruning(PruningOptions::DECODE_ONLY)
-                        .with_projection(Projection::names(["id"]))
+                        .with_columns(Columns::names(["id"]))
                         .with_filter(Filter::Pred {
                             column: ColumnSelector::Name("keep".into()),
                             pred: Predicate::Eq(ScalarValue::Bool(true)),
@@ -668,7 +670,7 @@ fn limit_payload_prefix_survives_byte_budget_short_reads() {
                     .with_prefetch_bytes(0)
                     .with_fetch_policy(policy)
                     .with_pruning(PruningOptions::DECODE_ONLY)
-                    .with_projection(Projection::names(["id", "payload"]))
+                    .with_columns(Columns::names(["id", "payload"]))
                     .with_filter(Filter::Pred {
                         column: ColumnSelector::Name("keep".into()),
                         pred: Predicate::Eq(ScalarValue::Bool(true)),
@@ -749,7 +751,7 @@ fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_io_hints(IoHints::REMOTE)
                     .with_prefetch_bytes(budget)
-                    .with_projection(Projection::names(["payload"]))
+                    .with_columns(Columns::names(["payload"]))
                     .with_offset(offset)
                     .with_limit(limit)
                     .with_filter(Filter::Pred {
@@ -884,7 +886,7 @@ fn payload_lookahead_bounds_duplicate_runs_and_long_rejected_gaps() {
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_io_hints(IoHints::REMOTE)
-                .with_projection(Projection::names(["payload"]))
+                .with_columns(Columns::names(["payload"]))
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Name("keep".into()),
                     pred: Predicate::Eq(ScalarValue::Bool(true)),
@@ -953,7 +955,7 @@ fn payload_lookahead_reduces_total_rounds_without_delaying_first_batch() {
             let mut reader = metadata
                 .scan(
                     ScanOptions::new()
-                        .with_projection(Projection::names(["payload"]))
+                        .with_columns(Columns::names(["payload"]))
                         .with_batch_size(ROWS)
                         .with_prefetch_bytes(budget)
                         .with_fetch_policy(FetchPolicy::FilterFirst)
@@ -964,8 +966,8 @@ fn payload_lookahead_reduces_total_rounds_without_delaying_first_batch() {
                             null_allowed: false,
                         }),
                 )
-                .unwrap()
-                .into_reader(&source);
+                .map(|r| r.into_reader(&source))
+                .unwrap();
             let first = reader.next().unwrap().unwrap();
             let first_round = source.rounds.load(Ordering::Relaxed);
             let mut batches = vec![first];
@@ -1040,7 +1042,7 @@ fn prefetched_nested_pages_are_reused_across_batches() {
         .scan(
             ScanOptions::new()
                 .with_io_hints(IoHints::REMOTE)
-                .with_projection(Projection::names(["items"]))
+                .with_columns(Columns::names(["items"]))
                 .with_batch_size(ROWS)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
@@ -1230,8 +1232,18 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     assert!(metrics.pages_decompressed > 0);
 
     // B) 0-survivor filter under FilterFirst -> ZERO payload bytes read!
-    let payload_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(1));
-    let s_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(2));
+    let payload_span = chunk_span(
+        meta.row_group(0)
+            .unwrap()
+            .column(ColumnSelector::leaf(1))
+            .unwrap(),
+    );
+    let s_span = chunk_span(
+        meta.row_group(0)
+            .unwrap()
+            .column(ColumnSelector::leaf(2))
+            .unwrap(),
+    );
     let zero_filter = Filter::Pred {
         column: ColumnSelector::Name("k".into()),
         pred: Predicate::Eq(ScalarValue::Int32(999_999)),
@@ -1468,8 +1480,11 @@ fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
     let orig_pi = base_meta.page_index().unwrap().clone();
 
     // Corrupt OffsetIndex on column 1 (`b`): duplicate first_row_index = 0 (0-row continuation).
-    let base_offset = base_meta.footer().materialize().unwrap().row_groups()[0]
-        .column(1)
+    let base_offset = base_meta
+        .row_group(0)
+        .unwrap()
+        .column(ColumnSelector::leaf(1))
+        .unwrap()
         .data_page_offset();
     let l0 = PageLocation::new(base_offset, 16, 0);
     let l1 = PageLocation::new(base_offset + 16, 16, 0);
@@ -1609,8 +1624,8 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
         let corrupt = Bytes::from(corrupt);
         let err = meta
             .scan(ScanOptions::new().with_verify_checksums(true))
+            .map(|r| r.into_reader(corrupt.clone()))
             .unwrap()
-            .into_reader(corrupt.clone())
             .collect::<Result<Vec<_>>>()
             .unwrap_err();
         assert!(matches!(
@@ -1639,7 +1654,12 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
                 .with_offset(1)
                 .with_limit(4)
         };
-        let payload = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(3));
+        let payload = chunk_span(
+            meta.row_group(0)
+                .unwrap()
+                .column(ColumnSelector::leaf(3))
+                .unwrap(),
+        );
         for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
             let src = RecordingSource::new(corrupt.clone(), IoHints::IN_MEMORY);
             let mut reader = meta.scan(options(policy)).unwrap().into_reader(&src);
@@ -1692,8 +1712,8 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
                     .with_batch_size(64)
                     .with_limit(1),
             )
+            .map(|r| r.into_reader(clean.clone()))
             .unwrap()
-            .into_reader(clean.clone())
             .collect::<Result<Vec<_>>>()
             .unwrap();
         assert_batches_eq_exact(
@@ -1717,8 +1737,8 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
             }));
             let got = fallback
                 .scan(options(FetchPolicy::RowGroup))
+                .map(|r| r.into_reader(clean.clone()))
                 .unwrap()
-                .into_reader(clean.clone())
                 .collect::<Result<Vec<_>>>()
                 .unwrap();
             assert_batches_eq_exact(&got, &expected.batches, "unusable List index falls back");
@@ -1977,10 +1997,18 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
 
     for (label, file) in [("1-RTT", file_1rtt), ("2-RTT", file_2rtt)] {
         let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-        let rg0_data_span =
-            chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(0));
-        let rg1_data_span =
-            chunk_span(meta.footer().materialize().unwrap().row_groups()[1].column(0));
+        let rg0_data_span = chunk_span(
+            meta.row_group(0)
+                .unwrap()
+                .column(ColumnSelector::leaf(0))
+                .unwrap(),
+        );
+        let rg1_data_span = chunk_span(
+            meta.row_group(1)
+                .unwrap()
+                .column(ColumnSelector::leaf(0))
+                .unwrap(),
+        );
         let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
 
         // A) Missing value prunes BOTH RGs with SkipReason::BloomPruned & 0 data chunk I/O.
@@ -2169,7 +2197,7 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     );
     assert_eq!(dyn_skips, vec![(1, SkipReason::DynamicFilterPruned)]);
 
-    // C) Projection::None + FilterFirst -> 0 payload I/O and exact count!
+    // C) Columns::None + FilterFirst -> 0 payload I/O and exact count!
     let filter_range = Filter::Pred {
         column: ColumnSelector::Name("k".into()),
         pred: Predicate::Range {
@@ -2182,7 +2210,7 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
         &file,
         &meta,
         &ReferenceQuery {
-            projection: Projection::None,
+            columns: Columns::None,
             filters: vec![filter_range.clone()],
             ..Default::default()
         },
@@ -2192,7 +2220,7 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     let mut dec_none = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::None)
+                .with_columns(Columns::None)
                 .with_filter(filter_range)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_batch_size(40),
@@ -2202,7 +2230,7 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     assert_batches_eq_exact(
         &got_none,
         &expected_none.batches,
-        "Projection::None + FilterFirst",
+        "Columns::None + FilterFirst",
     );
     assert_eq!(
         got_none.len(),
@@ -2211,7 +2239,10 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     );
     assert_eq!(
         src_none.bytes_overlapping(chunk_span(
-            meta.footer().materialize().unwrap().row_groups()[0].column(1)
+            meta.row_group(0)
+                .unwrap()
+                .column(ColumnSelector::leaf(1))
+                .unwrap()
         )),
         0
     );
@@ -2219,7 +2250,12 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     // D) FetchPolicy::Adaptive: IN_MEMORY uses 1-RTT RowGroup (reads payload),
     //    whereas REMOTE with small coalesce_gap and <= 25% filter share uses
     //    FilterFirst (0 payload bytes read on 0-survivor RG!).
-    let payload_rg0 = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(1));
+    let payload_rg0 = chunk_span(
+        meta.row_group(0)
+            .unwrap()
+            .column(ColumnSelector::leaf(1))
+            .unwrap(),
+    );
     let zero_filter = Filter::Pred {
         column: ColumnSelector::Name("k".into()),
         pred: Predicate::Eq(ScalarValue::Int32(-1)),
@@ -2374,8 +2410,18 @@ fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     assert!(meta.page_index().is_none());
 
-    let k_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(0));
-    let v_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[0].column(1));
+    let k_span = chunk_span(
+        meta.row_group(0)
+            .unwrap()
+            .column(ColumnSelector::leaf(0))
+            .unwrap(),
+    );
+    let v_span = chunk_span(
+        meta.row_group(0)
+            .unwrap()
+            .column(ColumnSelector::leaf(1))
+            .unwrap(),
+    );
     let source = RecordingSource::new(file.clone(), IoHints::LOCAL);
 
     let mut dec = meta
@@ -2453,7 +2499,7 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
         );
     };
 
-    // Projection::None + FilterFirst mid-RG tighten_limit:
+    // Columns::None + FilterFirst mid-RG tighten_limit:
     //    (i) tighten below accumulated proj_none_rows -> exact tightened count,
     //    (ii) tighten above accumulated proj_none_rows -> total capped at tighten arg,
     //    (iii) tighten to 0 -> 0 rows and LimitReached.
@@ -2471,7 +2517,7 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
         let mut dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(Projection::None)
+                    .with_columns(Columns::None)
                     .with_filter(filter_all_rg0.clone())
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_pruning(PruningOptions::DECODE_ONLY)
@@ -2485,7 +2531,7 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
         let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(
             total, expected_rows,
-            "Projection::None tighten_limit({tighten_to}) must cap total emitted rows"
+            "Columns::None tighten_limit({tighten_to}) must cap total emitted rows"
         );
         if expect_limit_skip {
             assert_eq!(
@@ -2524,7 +2570,7 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
         &file,
         &meta,
         &ReferenceQuery {
-            row_groups: Some(vec![RowGroupSpec::all(1)]),
+            row_groups: Some(vec![RefGroupEntry::all(1)]),
             filters: vec![filter_all.clone()],
             offset: 80,
             limit: Some(20),
@@ -2539,12 +2585,12 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
         "skip_row_group restores FilterFirst offset_left",
     );
 
-    // C2) Mid-RG set_row_group_filter_enabled(0, false) on Projection::None + FilterFirst
+    // C2) Mid-RG set_row_group_filter_enabled(0, false) on Columns::None + FilterFirst
     //     after window 0 deducted both offset_left and limit_left: both must be restored!
     let mut dec_toggle = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::None)
+                .with_columns(Columns::None)
                 .with_filter(filter_all)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_pruning(PruningOptions::DECODE_ONLY)
@@ -2946,10 +2992,10 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
     let meta = ParquetFile::open(&file, open).unwrap();
 
     // Leaf indices: 0=id, 1=bbox.xmin, 2=bbox.ymin, 3=names.primary, 4=names.extra
-    let queries: Vec<(&str, Projection, Vec<Filter>)> = vec![
+    let queries: Vec<(&str, Columns, Vec<Filter>)> = vec![
         (
             "same-leaf range + sibling on unprojected bbox",
-            Projection::names(["id"]),
+            Columns::names(["id"]),
             vec![
                 Filter::Pred {
                     column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
@@ -2979,7 +3025,7 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
         ),
         (
             "IS NULL on optional struct leaf includes struct-null and leaf-null",
-            Projection::names(["id", "bbox"]),
+            Columns::names(["id", "bbox"]),
             vec![Filter::Pred {
                 column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
                 pred: Predicate::IsNull,
@@ -2988,7 +3034,7 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
         ),
         (
             "IS NOT NULL on optional struct leaf excludes struct-null and leaf-null",
-            Projection::names(["id", "bbox"]),
+            Columns::names(["id", "bbox"]),
             vec![Filter::Pred {
                 column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
                 pred: Predicate::IsNotNull,
@@ -2997,7 +3043,7 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
         ),
         (
             "projected struct filtered on primary leaf",
-            Projection::names(["id", "names"]),
+            Columns::names(["id", "names"]),
             vec![Filter::Pred {
                 column: ColumnSelector::Path(vec!["names".into(), "primary".into()]),
                 pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
@@ -3006,7 +3052,7 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
         ),
         (
             "null_allowed=true comparison on optional struct leaf",
-            Projection::names(["id", "names"]),
+            Columns::names(["id", "names"]),
             vec![Filter::Pred {
                 column: ColumnSelector::Path(vec!["names".into(), "primary".into()]),
                 pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
@@ -3020,7 +3066,7 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
             &file,
             &meta,
             &ReferenceQuery {
-                projection: projection.clone(),
+                columns: projection.clone(),
                 filters: filters.clone(),
                 ..Default::default()
             },
@@ -3030,7 +3076,7 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
         for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
             let src = RecordingSource::new(file.clone(), IoHints::REMOTE);
             let mut opts = ScanOptions::new()
-                .with_projection(projection.clone())
+                .with_columns(projection.clone())
                 .with_fetch_policy(policy)
                 .with_prefetch_bytes(0);
             for f in filters {
@@ -3044,14 +3090,23 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
 
     // Verify zero-match RG 1 fetches only filter leaf `names.primary` (leaf 3)
     // and skips sibling leaf `names.extra` (leaf 4) completely under FilterFirst.
-    let rg1_primary_span =
-        chunk_span(meta.footer().materialize().unwrap().row_groups()[1].column(3));
-    let rg1_extra_span = chunk_span(meta.footer().materialize().unwrap().row_groups()[1].column(4));
+    let rg1_primary_span = chunk_span(
+        meta.row_group(1)
+            .unwrap()
+            .column(ColumnSelector::leaf(3))
+            .unwrap(),
+    );
+    let rg1_extra_span = chunk_span(
+        meta.row_group(1)
+            .unwrap()
+            .column(ColumnSelector::leaf(4))
+            .unwrap(),
+    );
     let src = RecordingSource::new(file.clone(), IoHints::REMOTE);
     let mut dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["id", "names"]))
+                .with_columns(Columns::names(["id", "names"]))
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Path(vec!["names".into(), "primary".into()]),
                     pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
@@ -3143,17 +3198,14 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
     // 1. Both FilterOnly (k not projected) and FilterAndOutput (k projected)
     //    coalesce all 10 sparse hits across the 2000-row RG into a single batch.
     for (label, proj) in [
-        ("output_only_nested", Projection::names(["s", "l"])),
-        (
-            "flat_filter_plus_nested",
-            Projection::names(["k", "s", "l"]),
-        ),
+        ("output_only_nested", Columns::names(["s", "l"])),
+        ("flat_filter_plus_nested", Columns::names(["k", "s", "l"])),
     ] {
         let expected = evaluate_file(
             &file,
             &meta,
             &ReferenceQuery {
-                projection: proj.clone(),
+                columns: proj.clone(),
                 filters: vec![pred.clone()],
                 ..Default::default()
             },
@@ -3163,7 +3215,7 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
         let mut dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(proj)
+                    .with_columns(proj)
                     .with_filter(pred.clone())
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_batch_size(256)
@@ -3185,7 +3237,7 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
         &file,
         &meta,
         &ReferenceQuery {
-            projection: Projection::names(["s", "l"]),
+            columns: Columns::names(["s", "l"]),
             filters: vec![pred.clone()],
             ..Default::default()
         },
@@ -3195,7 +3247,7 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
     let mut dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["s", "l"]))
+                .with_columns(Columns::names(["s", "l"]))
                 .with_filter(pred.clone())
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_size(4)
@@ -3211,7 +3263,7 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
         &file,
         &meta,
         &ReferenceQuery {
-            projection: Projection::names(["s", "l"]),
+            columns: Columns::names(["s", "l"]),
             filters: vec![pred.clone()],
             offset: 2,
             limit: Some(5),
@@ -3223,7 +3275,7 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
     let mut dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["s", "l"]))
+                .with_columns(Columns::names(["s", "l"]))
                 .with_filter(pred)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_size(256)
@@ -3303,7 +3355,7 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
         &file,
         &meta,
         &ReferenceQuery {
-            projection: Projection::names(["names"]),
+            columns: Columns::names(["names"]),
             filters: vec![like_filter.clone()],
             ..Default::default()
         },
@@ -3314,7 +3366,7 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
         let mut dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(Projection::names(["names"]))
+                    .with_columns(Columns::names(["names"]))
                     .with_filter(like_filter.clone())
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_verify_checksums(true)
@@ -3349,7 +3401,7 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
         &file,
         &meta,
         &ReferenceQuery {
-            projection: Projection::names(["bbox"]),
+            columns: Columns::names(["bbox"]),
             filters: vec![range_filter.clone()],
             ..Default::default()
         },
@@ -3360,7 +3412,7 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
         let mut dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(Projection::names(["bbox"]))
+                    .with_columns(Columns::names(["bbox"]))
                     .with_filter(range_filter.clone())
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_verify_checksums(true)
@@ -3422,7 +3474,7 @@ fn filter_first_sparse_repeated_batched_mask_survives_multiple_windows() {
         &file,
         &meta,
         &ReferenceQuery {
-            projection: Projection::names(["l"]),
+            columns: Columns::names(["l"]),
             filters: vec![pred.clone()],
             ..Default::default()
         },
@@ -3433,7 +3485,7 @@ fn filter_first_sparse_repeated_batched_mask_survives_multiple_windows() {
     let mut dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["l"]))
+                .with_columns(Columns::names(["l"]))
                 .with_filter(pred)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_size(64)

@@ -51,8 +51,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1_arrow::reader::{
-    ColumnSelector, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate,
-    Projection, PruningOptions, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions,
+    ColumnSelector, Columns, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile,
+    Predicate, PruningOptions, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions,
 };
 use par1_arrow::writer::{
     BloomFilterOptions, ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel,
@@ -161,7 +161,7 @@ struct RunTelemetry {
     io: IoCounters,
     /// Logical read rounds executed before the first non-empty batch arrived.
     first_batch_rounds: u64,
-    /// Scan counters reported by `ParquetReader::metrics`.
+    /// Reader counters reported by `ParquetReader::metrics`.
     decode: ScanMetrics,
 }
 
@@ -773,7 +773,7 @@ fn build_fixture(rows: usize, extra_payloads: bool) -> Fixture {
 fn run_par1(
     fixture: &Fixture,
     use_view_schema: bool,
-    projection: Projection,
+    columns: Columns,
     filter: Option<Filter>,
     policy: FetchPolicy,
 ) -> RunTelemetry {
@@ -784,7 +784,7 @@ fn run_par1(
         fixture.par1_meta.clone()
     };
     let mut options = ScanOptions::new()
-        .with_projection(projection)
+        .with_columns(columns)
         .with_batch_size(BATCH_SIZE)
         .with_fetch_policy(policy)
         .with_pruning(PruningOptions::ALL);
@@ -960,13 +960,7 @@ fn run_best_of(reps: usize) {
 
     // 1. Unfiltered full-read baseline.
     let (base_par1_ms, base_old_ms) = if case_selected("baseline_full") {
-        let par1_check = run_par1(
-            &fixture,
-            false,
-            Projection::All,
-            None,
-            FetchPolicy::RowGroup,
-        );
+        let par1_check = run_par1(&fixture, false, Columns::All, None, FetchPolicy::RowGroup);
         let old_check = run_parquet(&fixture, None, None);
         if par1_check.rows != old_check || par1_check.rows != rows {
             record_failure(
@@ -979,13 +973,7 @@ fn run_best_of(reps: usize) {
             (f64::NAN, f64::NAN)
         } else {
             let (par1_ms, tel) = best_ms(reps, || {
-                run_par1(
-                    &fixture,
-                    false,
-                    Projection::All,
-                    None,
-                    FetchPolicy::RowGroup,
-                )
+                run_par1(&fixture, false, Columns::All, None, FetchPolicy::RowGroup)
             });
             let (old_ms, _) = best_ms(reps, || run_parquet(&fixture, None, None));
             println!();
@@ -1048,13 +1036,7 @@ fn run_best_of(reps: usize) {
             });
 
             for (policy_name, policy) in policies {
-                let check = run_par1(
-                    &fixture,
-                    false,
-                    Projection::All,
-                    Some(filter.clone()),
-                    policy,
-                );
+                let check = run_par1(&fixture, false, Columns::All, Some(filter.clone()), policy);
                 if check.rows != old_rows {
                     record_failure(
                         &format!("{}/{policy_name}", case.name),
@@ -1064,13 +1046,7 @@ fn run_best_of(reps: usize) {
                 }
 
                 let (wall_ms, tel) = best_ms(reps, || {
-                    run_par1(
-                        &fixture,
-                        false,
-                        Projection::All,
-                        Some(filter.clone()),
-                        policy,
-                    )
+                    run_par1(&fixture, false, Columns::All, Some(filter.clone()), policy)
                 });
                 let sim20 = sim_rtt_ms(wall_ms, tel.io.read_rounds, 20.0);
                 let sim50 = sim_rtt_ms(wall_ms, tel.io.read_rounds, 50.0);
@@ -1129,7 +1105,7 @@ fn run_best_of(reps: usize) {
                 &fixture
             };
             let filter_col = case.pattern.column_name();
-            let proj = Projection::names([filter_col, case.payload_col]);
+            let proj = Columns::names([filter_col, case.payload_col]);
             let roots = [case.pattern.root_index(), case.payload_root];
             let filter = case.pred.to_par1_filter(filter_col);
 
@@ -1222,15 +1198,7 @@ fn bench_criterion(c: &mut Criterion) {
         let mut group = c.benchmark_group("baseline_full");
         group.throughput(Throughput::Elements(rows as u64));
         group.bench_function("par1_unfiltered", |b| {
-            b.iter(|| {
-                run_par1(
-                    &fixture,
-                    false,
-                    Projection::All,
-                    None,
-                    FetchPolicy::RowGroup,
-                )
-            });
+            b.iter(|| run_par1(&fixture, false, Columns::All, None, FetchPolicy::RowGroup));
         });
         group.bench_function("parquet_unfiltered", |b| {
             b.iter(|| run_parquet(&fixture, None, None));
@@ -1244,7 +1212,7 @@ fn bench_criterion(c: &mut Criterion) {
         let par1_rows = run_par1(
             &fixture,
             false,
-            Projection::All,
+            Columns::All,
             Some(filter.clone()),
             FetchPolicy::Adaptive,
         )
@@ -1266,7 +1234,7 @@ fn bench_criterion(c: &mut Criterion) {
         ] {
             let f = filter.clone();
             group.bench_function(policy_name, |b| {
-                b.iter(|| run_par1(&fixture, false, Projection::All, Some(f.clone()), policy));
+                b.iter(|| run_par1(&fixture, false, Columns::All, Some(f.clone()), policy));
             });
         }
         group.bench_function("parquet_row_filter", |b| {
@@ -1283,7 +1251,7 @@ fn bench_criterion(c: &mut Criterion) {
             &fixture
         };
         let filter_col = case.pattern.column_name();
-        let proj = Projection::names([filter_col, case.payload_col]);
+        let proj = Columns::names([filter_col, case.payload_col]);
         let roots = [case.pattern.root_index(), case.payload_root];
         let filter = case.pred.to_par1_filter(filter_col);
 

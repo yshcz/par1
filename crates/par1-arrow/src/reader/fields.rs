@@ -11,10 +11,10 @@ use par1_format::metadata::{FileMetadata, FileProperties, MetadataOptions};
 use par1_format::schema::SchemaDescriptor;
 
 use super::{
-    AsyncReadAt, BloomFilterLoader, Column, ColumnSelector, ColumnsIter, FieldMatching, FooterMode,
-    FooterOptions, IndexErrorPolicy, IoHints, IoRequest, PageIndexKind, PageIndexLoader,
-    PageIndexPolicy, PageIndexProvider, ParquetError, ParquetFooter, Projection, ReadAt, RequestId,
-    Result, RowGroup, RowGroupsIter, Utf8Mode,
+    AsyncReadAt, BloomFilterLoader, Column, ColumnSelector, Columns, ColumnsIter, FieldMatching,
+    FooterMode, FooterOptions, IndexErrorPolicy, IoHints, IoRequest, PageIndexKind,
+    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetError, ParquetFooter, ReadAt,
+    RequestId, Result, RowGroup, RowGroupsIter, Utf8Mode,
 };
 
 /// How Parquet types map to Arrow types.
@@ -150,20 +150,11 @@ impl Default for SchemaOptions {
 
 /// How a file's metadata is opened.
 ///
-/// Embeds [`FooterOptions`] (configurable wholesale via [`Self::with_footer`]
-/// or field by field via [`Self::with_file_size`],
-/// [`Self::with_footer_size_hint`], [`Self::with_footer_mode`], and
-/// [`Self::with_metadata`]), eager page-index loading
-/// ([`Self::with_page_index`]), and Arrow schema mapping
-/// ([`Self::with_schema`]).
-///
 /// Start from [`Self::new`] (or [`Default::default`]) and override fields:
 ///
 /// ```
-/// # use par1_arrow::reader::{FooterMode, OpenOptions, PageIndexPolicy};
-/// let options = OpenOptions::new()
-///     .with_footer_mode(FooterMode::Lazy)
-///     .with_page_index(PageIndexPolicy::Optional);
+/// # use par1_arrow::reader::{OpenOptions, PageIndexPolicy};
+/// let options = OpenOptions::new().with_page_index(PageIndexPolicy::Optional);
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct OpenOptions {
@@ -314,7 +305,7 @@ impl From<OpenOptions> for par1_reader::OpenOptions {
 /// Parquet leaf column indices, and resolves leaves back to output Arrow
 /// fields.
 ///
-/// Lookup keys follow the same conventions as [`Projection`] and
+/// Lookup keys follow the same conventions as [`Columns`] and
 /// [`ColumnSelector`](super::ColumnSelector):
 ///
 /// - A name refers to a flat top-level field of [`ParquetFile::arrow_schema`]
@@ -351,9 +342,9 @@ impl LeafMapping {
         self.fields.get(leaf)?.as_ref()
     }
 
-    /// Resolves a projection into Parquet leaf indices in schema order.
-    pub fn resolve_projection(&self, projection: &Projection) -> Result<Vec<usize>> {
-        self.file.leaf_mapping().resolve_projection(projection)
+    /// Resolves a column selection into Parquet leaf indices in schema order.
+    pub fn resolve_columns(&self, columns: &Columns) -> Result<Vec<usize>> {
+        self.file.leaf_mapping().resolve_columns(columns)
     }
 }
 
@@ -368,9 +359,7 @@ impl LeafMapping {
 /// [`Self::metadata_loader`] or [`Self::metadata_loader_from_suffix`], wrap an
 /// existing [`ParquetFooter`] with [`Self::from_footer`], or build from an
 /// existing [`FileMetadata`] (such as the value returned by a writer) via
-/// [`Self::from_metadata`]. Inspect column and row-group metadata
-/// bidirectionally via [`Self::column`], [`Self::columns`],
-/// [`Self::row_group`], and [`Self::row_groups`].
+/// [`Self::from_metadata`].
 #[derive(Debug, Clone)]
 pub struct ParquetFile {
     pub(super) native: par1_reader::ParquetFile,
@@ -523,26 +512,24 @@ impl ParquetFile {
         self.native.num_columns()
     }
 
-    /// Resolves `selector` unambiguously to a single Parquet leaf column and
-    /// returns a [`Column`] view across all row groups.
+    /// Resolves `selector` and returns a handle for inspecting its column
+    /// chunks across row groups.
     pub fn column(&self, selector: impl Into<ColumnSelector>) -> Result<Column<'_>> {
         self.native.column(selector)
     }
 
-    /// Iterates over all leaf columns in Parquet schema order without decoding
-    /// any column chunks.
+    /// Iterates over all leaf columns in Parquet schema order.
     pub fn columns(&self) -> ColumnsIter<'_> {
         self.native.columns()
     }
 
-    /// Returns a [`RowGroup`] view for row group `index`, or an error if
-    /// `index` is out of range.
+    /// Returns a handle for row group `index`, or an error if `index` is out
+    /// of range.
     pub fn row_group(&self, index: usize) -> Result<RowGroup<'_>> {
         self.native.row_group(index)
     }
 
-    /// Iterates over all row groups in file order without decoding any column
-    /// chunks.
+    /// Iterates over all row groups in file order.
     pub fn row_groups(&self) -> RowGroupsIter<'_> {
         self.native.row_groups()
     }
@@ -609,12 +596,6 @@ impl ParquetFile {
 
     /// Creates a pull-driven [`PageIndexLoader`] for the requested
     /// `(row_group, leaf, kind)` targets under `policy`.
-    ///
-    /// Fails with
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// if any target references a non-existent row group or leaf column.
-    /// Duplicate targets are requested once, and targets without a recorded
-    /// location in the footer are skipped.
     pub fn page_index_loader(
         &self,
         targets: &[(usize, usize, PageIndexKind)],
@@ -625,12 +606,6 @@ impl ParquetFile {
 
     /// Creates a pull-driven [`BloomFilterLoader`] for the requested
     /// `(row_group, leaf)` targets.
-    ///
-    /// Fails with
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// if any target references a non-existent row group or leaf column.
-    /// Duplicate targets are requested once, and targets without a recorded
-    /// bloom filter in the footer are skipped.
     pub fn bloom_filter_loader(&self, targets: &[(usize, usize)]) -> Result<BloomFilterLoader> {
         self.native.bloom_filter_loader(targets)
     }

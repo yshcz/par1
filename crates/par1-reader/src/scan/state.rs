@@ -1,4 +1,4 @@
-//! Scan configuration settings ([`ScanSettings`], [`ExecSettings`]),
+//! Read configuration settings ([`ScanSettings`], [`ExecSettings`]),
 //! remaining row-group plan and global `OFFSET`/`LIMIT` budget ([`ScanPlan`]),
 //! and byte-budget helpers.
 
@@ -12,16 +12,15 @@ use crate::decode::RowBudget;
 use crate::filter::{Filter, FilterOrder};
 use crate::io::IoHints;
 use crate::selection::RowSelection;
-use crate::settings::{FetchPolicy, Projection, PruningOptions, RowGroupSpec, VirtualColumn};
+use crate::settings::{Columns, FetchPolicy, PruningOptions, Rows, VirtualColumn};
 
 /// The declarative settings [`ScanOptions`](super::ScanOptions) gathers before
 /// binding to a [`ParquetFile`](crate::ParquetFile).
 #[derive(Debug, Clone)]
 pub(super) struct ScanSettings {
-    pub(super) projection: Projection,
+    pub(super) columns: Columns,
     pub(super) virtual_columns: Vec<VirtualColumn>,
-    /// `None` reads every row group in file order.
-    pub(super) row_groups: Option<Vec<RowGroupSpec>>,
+    pub(super) rows: Rows,
     pub(super) filters: Vec<Filter>,
     pub(super) filter_order: FilterOrder,
     pub(super) pruning: PruningOptions,
@@ -42,9 +41,9 @@ pub(super) struct ScanSettings {
 impl Default for ScanSettings {
     fn default() -> Self {
         Self {
-            projection: Projection::All,
+            columns: Columns::All,
             virtual_columns: Vec::new(),
-            row_groups: None,
+            rows: Rows::all(),
             filters: Vec::new(),
             filter_order: FilterOrder::default(),
             pruning: PruningOptions::default(),
@@ -64,7 +63,7 @@ impl Default for ScanSettings {
 
 /// Scalar execution settings retained by [`ParquetScan`](super::ParquetScan)
 /// after `ScanOptions` has been compiled into bound columns, filter plans, and
-/// [`ScanPlan`], dropping the original projection, filter, and row-group specs.
+/// [`ScanPlan`], dropping the original column, filter, and row requests.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExecSettings {
     pub(crate) pruning: PruningOptions,

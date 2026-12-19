@@ -220,14 +220,14 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncParquetReader, BatchFilter, BloomFilterLoader, Column, ColumnChunk, ColumnChunksIter,
-    ColumnFilter, ColumnsIter, DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder,
-    FooterMode, FooterOptions, IndexErrorPolicy, IoBudget, IoFetch, IoIntent, IoRequest,
-    IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind,
-    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader,
-    ParquetScan, Projection, PruningOptions, RangeKind, RequestId, RowGroup, RowGroupChunksIter,
-    RowGroupSpec, RowGroupsIter, RowSelection, RowSelector, ScanMetrics, ScanOptions, ScanPoll,
-    SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter,
-    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
+    ColumnFilter, Columns, ColumnsIter, DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder,
+    FooterMode, FooterOptions, GroupRows, IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch,
+    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
+    PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter,
+    ParquetReader, ParquetScan, PruningOptions, RangeKind, RequestId, RowGroup, RowGroupChunksIter,
+    RowGroupsIter, Rows, RowsBuilder, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions,
+    SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy,
+    Utf8Mode, VirtualColumn, check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -401,17 +401,20 @@ mod reader_tests {
         // `ScanOptions`
         type O = ScanOptions;
         let _: fn() -> O = O::new;
-        let _: fn(O, Projection) -> O = O::with_projection;
+        let _: fn(O, Columns) -> O = O::with_columns;
         let _: fn(O, Vec<VirtualColumn>) -> O = O::with_virtual_columns;
-        let _: fn(O, Vec<RowGroupSpec>) -> O = O::with_row_group_specs;
+        let _: fn(O, Rows) -> O = O::with_rows;
         let _: fn(O, Filter) -> O = O::with_filter;
         let _: fn(O, ColumnCondition) -> O = O::with_filter;
         let _: fn(O, FilterOrder) -> O = O::with_filter_order;
         let _: fn(O, PruningOptions) -> O = O::with_pruning;
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
         let _: fn(O, IoHints) -> O = O::with_io_hints;
-        let _: fn(usize) -> RowSelection = RowSelection::all;
-        let _: fn(Vec<RowSelector>) -> RowSelection = RowSelection::from_selectors;
+        let _: fn() -> Rows = Rows::all;
+        let _: fn() -> RowsBuilder = Rows::builder;
+        let _: fn() -> GroupRows = GroupRows::all;
+        fn assert_into_group_rows<T: IntoGroupRows>() {}
+        assert_into_group_rows::<GroupRows>();
 
         // `ParquetScan`
         type D = ParquetScan;

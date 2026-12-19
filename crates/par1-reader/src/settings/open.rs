@@ -31,7 +31,7 @@ pub enum FooterMode {
 pub enum PageIndexPolicy {
     /// Do not load page indexes on open. [`ParquetScan`](crate::ParquetScan)
     /// still loads needed column and offset indexes lazily on demand when
-    /// filters, partial [`RowSelection`](crate::RowSelection)s, or filter-first
+    /// filters, partial [`Rows`](crate::Rows) selections, or filter-first
     /// fetches benefit from them, and callers can also preload selected
     /// targets with [`ParquetFile::page_index_loader`](crate::ParquetFile::page_index_loader).
     #[default]

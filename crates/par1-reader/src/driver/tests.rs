@@ -18,7 +18,7 @@ use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
 use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
 use crate::scan::ScanOptions;
 use crate::settings::{
-    FooterMode, FooterOptions, OpenOptions, PageIndexPolicy, Projection, SchemaOptions,
+    Columns, FooterMode, FooterOptions, OpenOptions, PageIndexPolicy, Rows, SchemaOptions,
 };
 
 fn make_two_rg_parquet() -> Bytes {
@@ -377,7 +377,7 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
     // open_with() respects custom io_hints during footer open as well.
     let custom_hints = IoHints::REMOTE.with_footer_prefetch(32);
     let opts = ScanOptions::new()
-        .with_projection(Projection::names(["id"]))
+        .with_columns(Columns::names(["id"]))
         .with_filter(Filter::Pred {
             column: ColumnSelector::Name("id".into()),
             pred: Predicate::Range {
@@ -415,7 +415,7 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
     .unwrap();
     let suffix_after_open = shared.counters.suffix_calls.load(Ordering::Relaxed);
     let mut r1 = meta
-        .scan(ScanOptions::new().with_row_groups([1]))
+        .scan(ScanOptions::new().with_rows(Rows::row_group(1)))
         .unwrap()
         .into_async_reader(Arc::clone(&shared));
     let mut rg1_ids = Vec::new();
@@ -460,8 +460,8 @@ fn async_reader_next_batch_is_cancellation_safe() {
     let mut reader = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["id"]))
-                .with_row_groups([0]),
+                .with_columns(Columns::names(["id"]))
+                .with_rows(Rows::row_group(0)),
         )
         .unwrap()
         .into_async_reader(gated.clone());
@@ -522,7 +522,7 @@ fn pull_driven_blocking_and_async_readers_match_batches_and_metrics() {
     let data = make_two_rg_parquet();
     let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
     let opts = ScanOptions::new()
-        .with_projection(Projection::names(["id", "name"]))
+        .with_columns(Columns::names(["id", "name"]))
         .with_filter(Filter::Pred {
             column: ColumnSelector::Name("id".into()),
             pred: Predicate::Range {
@@ -606,7 +606,7 @@ fn driver_attach_guard_rejects_unanswered_drained_requests_and_allows_undrained(
 
     let data = make_two_rg_parquet();
     let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
-    let opts = ScanOptions::new().with_projection(Projection::names(["id"]));
+    let opts = ScanOptions::new().with_columns(Columns::names(["id"]));
     let expected: Vec<i64> = (0..10).chain(100..110).collect();
 
     // 1. Queued but undrained requests attach cleanly to both blocking & async drivers.
@@ -698,9 +698,9 @@ fn async_reader_next_batch_into_is_cancellation_safe() {
     let mut reader = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["id"]))
+                .with_columns(Columns::names(["id"]))
                 .with_batch_size(4)
-                .with_row_groups([0]),
+                .with_rows(Rows::row_group(0)),
         )
         .unwrap()
         .into_async_reader(gated.clone());
@@ -740,10 +740,18 @@ fn pull_driven_out_of_order_completion_and_independent_worker_reader() {
     let data = make_two_rg_parquet();
     let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
     let mut rg0_reader = meta
-        .scan(ScanOptions::new().with_row_groups([0]).with_batch_size(4))
+        .scan(
+            ScanOptions::new()
+                .with_rows(Rows::row_group(0))
+                .with_batch_size(4),
+        )
         .unwrap();
     let mut rg1_reader = meta
-        .scan(ScanOptions::new().with_row_groups([1]).with_batch_size(4))
+        .scan(
+            ScanOptions::new()
+                .with_rows(Rows::row_group(1))
+                .with_batch_size(4),
+        )
         .unwrap();
     // Both readers retain shared file metadata after the original ParquetFile is dropped.
     drop(meta);
@@ -838,7 +846,7 @@ fn sync_dispatcher_recovers_when_budget_declines_all_prefetches() {
         .with_batch_size(10)
         .with_window_bytes(10 * 1024)
         .with_prefetch_bytes(1024 * 1024)
-        .with_projection(Projection::names(["id", "a", "b"]))
+        .with_columns(Columns::names(["id", "a", "b"]))
         .with_filter(Filter::Pred {
             column: ColumnSelector::Name("id".into()),
             pred: Predicate::NotEq(ScalarValue::Int64(-1)),

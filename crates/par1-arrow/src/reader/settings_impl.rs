@@ -1,16 +1,18 @@
 //! Arrow-specific read options and callback types.
 
-use std::{fmt, ops::Range, sync::Arc};
+use std::ops::{
+    Bound, Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive,
+};
+use std::{fmt, sync::Arc};
 
-use crate::convert::{bitmap_to_boolean_buffer, boolean_buffer_to_bitmap};
+use crate::convert::boolean_buffer_to_bitmap;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, FieldRef};
 use par1_ir::schema::{IrField, IrType};
 
 use super::{
-    ColumnCondition, ColumnSelector, DynamicFilter, Predicate, Projection, Result, RowSelector,
-    filter_adapter,
+    ColumnCondition, ColumnSelector, Columns, DynamicFilter, Predicate, Result, filter_adapter,
 };
 
 /// Opaque single-column filter hook evaluated over an Arrow array or its
@@ -95,10 +97,10 @@ pub enum Filter {
         /// The filter hook.
         filter: Arc<dyn ArrayFilter>,
     },
-    /// An opaque filter hook over a projection.
+    /// An opaque filter hook over selected columns.
     Batch {
         /// The columns supplied to the hook.
-        projection: Projection,
+        columns: Columns,
         /// The filter hook.
         filter: Arc<dyn BatchFilter>,
     },
@@ -115,7 +117,7 @@ impl From<ColumnCondition> for Filter {
 }
 
 impl Filter {
-    // Keep native hooks private: their input must come from the scan.
+    // Keep native hooks private: their input must come from the decoder.
     pub(super) fn into_native(self) -> par1_reader::filter::Filter {
         use par1_reader::filter::Filter as Native;
         match self {
@@ -133,8 +135,8 @@ impl Filter {
                 column,
                 filter: filter_adapter::column_filter(filter),
             },
-            Filter::Batch { projection, filter } => Native::Batch {
-                projection,
+            Filter::Batch { columns, filter } => Native::Batch {
+                columns,
                 filter: filter_adapter::batch_filter(filter),
             },
         }
@@ -163,9 +165,9 @@ impl fmt::Debug for Filter {
                 .debug_struct("Column")
                 .field("column", column)
                 .finish_non_exhaustive(),
-            Self::Batch { projection, .. } => f
+            Self::Batch { columns, .. } => f
                 .debug_struct("Batch")
-                .field("projection", projection)
+                .field("columns", columns)
                 .finish_non_exhaustive(),
         }
     }
@@ -215,153 +217,472 @@ impl From<VirtualColumn> for par1_reader::settings::VirtualColumn {
     }
 }
 
-/// Run-length encoded row selection with Arrow [`BooleanBuffer`] conversions.
+#[derive(Debug, Clone, Default)]
+enum RowsRepr {
+    #[default]
+    All,
+    None,
+    Range(Bound<u64>, Bound<u64>),
+    Ranges(Vec<Range<u64>>),
+    Indices(Vec<u64>),
+    Mask(BooleanBuffer),
+    RowGroups(Vec<usize>),
+    Entries(Vec<GroupEntry>),
+}
+
+#[derive(Debug, Clone)]
+struct GroupEntry {
+    row_group: usize,
+    rows: GroupRows,
+    apply_filters: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+enum GroupRowsRepr {
+    #[default]
+    All,
+    None,
+    Range(Bound<usize>, Bound<usize>),
+    Ranges(Vec<Range<usize>>),
+    Indices(Vec<usize>),
+    Mask(BooleanBuffer),
+}
+
+/// The rows of a Parquet file to read, passed to
+/// [`ScanOptions::with_rows`](super::ScanOptions::with_rows).
 ///
-/// Stores an ordered sequence of alternating select and skip [`RowSelector`]
-/// runs covering [`Self::total_rows`] rows, normalized so empty runs are
-/// dropped and adjacent runs of the same kind are merged. Supports set
-/// algebra ([`Self::intersect`], [`Self::union`], [`Self::and_then`],
-/// [`Self::slice`]) and bitmap interop via [`Self::from_mask`] and
-/// [`Self::to_mask`].
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RowSelection(pub(super) par1_reader::RowSelection);
-
-impl RowSelection {
-    /// All of `num_rows` rows.
-    pub fn all(num_rows: usize) -> Self {
-        Self(par1_reader::RowSelection::all(num_rows))
-    }
-
-    /// None of `num_rows` rows.
-    pub fn none(num_rows: usize) -> Self {
-        Self(par1_reader::RowSelection::none(num_rows))
-    }
-
-    /// The selection of these runs, in order. Empty runs are dropped and
-    /// neighbouring runs of the same kind are merged.
-    pub fn from_selectors(selectors: Vec<RowSelector>) -> Self {
-        Self(par1_reader::RowSelection::from_selectors(selectors))
-    }
-
-    /// The rows of `ranges` out of `total_rows`. The ranges may come in any
-    /// order and overlap; the parts past `total_rows` are dropped.
-    pub fn from_ranges(total_rows: usize, ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
-        Self(par1_reader::RowSelection::from_ranges(total_rows, ranges))
-    }
-
-    /// The rows selected by both, over the longer of the two.
-    pub fn intersect(&self, other: &Self) -> Self {
-        Self(self.0.intersect(&other.0))
-    }
-
-    /// The rows selected by either, over the longer of the two.
-    pub fn union(&self, other: &Self) -> Self {
-        Self(self.0.union(&other.0))
-    }
-
-    /// The rows of `self` that `relative` selects, where `relative` counts
-    /// only the rows `self` selects (its row `i` is the `i`-th selected row
-    /// of `self`). The result covers the rows of `self`. Rows of `relative`
-    /// past [`self.selected_rows()`](Self::selected_rows) are ignored, and
-    /// selected rows of `self` past the end of `relative` are not selected.
-    pub fn and_then(&self, relative: &Self) -> Self {
-        Self(self.0.and_then(&relative.0))
-    }
-
-    /// Rows `offset..offset + len` of the selection, as a selection that
-    /// starts at row 0; cut short at the end of the selection.
-    pub fn slice(&self, offset: usize, len: usize) -> Self {
-        Self(self.0.slice(offset, len))
-    }
-
-    /// The number of rows selected.
-    pub fn selected_rows(&self) -> usize {
-        self.0.selected_rows()
-    }
-
-    /// The number of rows covered, selected or not.
-    pub fn total_rows(&self) -> usize {
-        self.0.total_rows()
-    }
-
-    /// Whether every row covered is selected (true of a zero-row selection).
-    pub fn selects_all(&self) -> bool {
-        self.0.selects_all()
-    }
-
-    /// Whether no row is selected (true of a zero-row selection).
-    pub fn selects_none(&self) -> bool {
-        self.0.selects_none()
-    }
-
-    /// The runs of the selection, in row order: none is empty, and
-    /// neighbouring runs differ.
-    pub fn selectors(&self) -> impl ExactSizeIterator<Item = RowSelector> + '_ {
-        self.0.selectors()
-    }
-
-    /// Selects the rows set in `mask`, sharing its backing buffer and bit offset
-    /// without copying.
-    pub fn from_mask(mask: BooleanBuffer) -> Self {
-        let bits = boolean_buffer_to_bitmap(&mask).expect("Arrow bitmap bounds");
-        Self(par1_reader::RowSelection::from_bit_buf(bits))
-    }
-
-    /// One bit per row, set where selected.
-    pub fn to_mask(&self) -> BooleanBuffer {
-        bitmap_to_boolean_buffer(self.0.to_mask())
-    }
-}
-
-impl From<RowGroupSpec> for par1_reader::RowGroupSpec {
-    fn from(spec: RowGroupSpec) -> Self {
-        let mut native = Self::all(spec.row_group).with_apply_filters(spec.apply_filters);
-        native.selection = spec.selection.map(|s| s.0);
-        native
-    }
-}
-
-/// One row group of a read's plan. The order of the specs is the order the
-/// row groups are read in.
+/// Row selection runs before [`Filter`] predicates,
+/// [`ScanOptions::with_offset`](super::ScanOptions::with_offset), and
+/// [`ScanOptions::with_limit`](super::ScanOptions::with_limit). Binding a
+/// `Rows` request inside [`ParquetFile::scan`](super::ParquetFile::scan)
+/// reads only row-group row counts from the footer (decoding zero column
+/// chunks under [`FooterMode::Lazy`](super::FooterMode::Lazy)).
+///
+/// Constructors fall into two models:
+///
+/// - **File-coordinate selection** ([`Self::range`], [`Self::ranges`],
+///   [`Self::indices`], [`Self::mask`]): addresses 0-based original file rows
+///   in file order. Row groups with zero selected rows are omitted from the
+///   plan (they do not emit [`ScanPoll::RowGroupSkipped`](super::ScanPoll::RowGroupSkipped)).
+///   Ranges past the end of the file are clamped, while out-of-bounds
+///   `indices` or a mismatched `mask` length fail
+///   [`ParquetFile::scan`](super::ParquetFile::scan) with
+///   [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+///   [`BooleanBuffer`] masks share their underlying Arrow buffer without
+///   copying, including sliced views with non-zero bit offsets.
+/// - **Explicit row-group scheduling** ([`Self::row_group`],
+///   [`Self::row_groups`], [`Self::builder`]): schedules physical row-group
+///   occurrences in caller order, allowing repeats. Out-of-bounds row-group
+///   indices fail [`ParquetFile::scan`](super::ParquetFile::scan) with
+///   [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput),
+///   and explicit empty [`RowsBuilder`] entries remain in the plan and report
+///   [`SkipReason::Empty`](super::SkipReason::Empty).
+///
+/// # Example
 ///
 /// ```
-/// # use par1_arrow::reader::{RowGroupSpec, RowSelection};
-/// let spec = RowGroupSpec::all(2)
-///     .with_selection(RowSelection::from_ranges(1000, [0..10]))
-///     .with_apply_filters(false);
+/// use arrow_buffer::BooleanBuffer;
+/// use par1_arrow::reader::Rows;
+///
+/// let file_slice = Rows::range(800..1200);
+/// let groups = Rows::row_groups([2, 0, 2]);
+/// let rg_mask = BooleanBuffer::from(vec![true, false, true, false]);
+/// let per_group = Rows::builder()
+///     .row_group(0, ..)
+///     .row_group(1, rg_mask)
+///     .row_group(2, 100..200)
+///     .row_group(2, [0..10, 20..30])
+///     .row_group_unfiltered(5, ..)
+///     .build();
+/// # let _ = (file_slice, groups, per_group);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RowGroupSpec {
-    /// The row group.
-    pub row_group: usize,
-    /// The rows to read, in row-group-local coordinates; `None` reads all.
-    /// Its [`total_rows`](RowSelection::total_rows) must be the row group's.
-    pub selection: Option<RowSelection>,
-    /// Whether the read's row filters apply. A caller whose own pruning
-    /// proved that every row passes sets `false`.
-    pub apply_filters: bool,
+#[derive(Debug, Clone, Default)]
+pub struct Rows {
+    repr: RowsRepr,
 }
 
-impl RowGroupSpec {
-    /// Every row of `row_group`, with the filters applied.
-    pub fn all(row_group: usize) -> Self {
+impl Rows {
+    /// Every row of every row group in file order (the default).
+    #[inline]
+    pub fn all() -> Self {
         Self {
-            row_group,
-            selection: None,
-            apply_filters: true,
+            repr: RowsRepr::All,
         }
     }
 
-    /// The same spec, reading the rows of `selection` only.
-    pub fn with_selection(mut self, selection: RowSelection) -> Self {
-        self.selection = Some(selection);
+    /// No rows (produces an empty read).
+    #[inline]
+    pub fn none() -> Self {
+        Self {
+            repr: RowsRepr::None,
+        }
+    }
+
+    /// Original file rows falling inside `range`, clamped to the file's row
+    /// count. Empty or inverted ranges select zero rows.
+    pub fn range(range: impl RangeBounds<u64>) -> Self {
+        Self {
+            repr: RowsRepr::Range(range.start_bound().cloned(), range.end_bound().cloned()),
+        }
+    }
+
+    /// Union of original file row ranges `ranges`, clamped to the file's row
+    /// count, sorted, and merged on bind. Empty or inverted ranges are ignored.
+    pub fn ranges(ranges: impl IntoIterator<Item = Range<u64>>) -> Self {
+        Self {
+            repr: RowsRepr::Ranges(ranges.into_iter().collect()),
+        }
+    }
+
+    /// Original 0-based file row indices `indices`, sorted and deduplicated in
+    /// file order on bind. Any index outside `0..file_rows` fails
+    /// [`ParquetFile::scan`](super::ParquetFile::scan) with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    pub fn indices(indices: impl IntoIterator<Item = u64>) -> Self {
+        Self {
+            repr: RowsRepr::Indices(indices.into_iter().collect()),
+        }
+    }
+
+    /// Original file rows selected by `mask` (bit `i` corresponds to file row
+    /// `i`), sharing its underlying Arrow buffer without copying (including
+    /// sliced views with non-zero bit offsets). Its length must match the
+    /// file's total row count; otherwise
+    /// [`ParquetFile::scan`](super::ParquetFile::scan) returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    #[inline]
+    pub fn mask(mask: BooleanBuffer) -> Self {
+        Self {
+            repr: RowsRepr::Mask(mask),
+        }
+    }
+
+    /// Every row of a single physical `row_group`. Fails
+    /// [`ParquetFile::scan`](super::ParquetFile::scan) with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// if `row_group` is out of bounds.
+    #[inline]
+    pub fn row_group(row_group: usize) -> Self {
+        Self {
+            repr: RowsRepr::RowGroups(vec![row_group]),
+        }
+    }
+
+    /// Every row of each physical row group in `row_groups`, preserving order
+    /// and allowing repeats. Fails
+    /// [`ParquetFile::scan`](super::ParquetFile::scan) with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// if any row-group index is out of bounds.
+    pub fn row_groups(row_groups: impl IntoIterator<Item = usize>) -> Self {
+        Self {
+            repr: RowsRepr::RowGroups(row_groups.into_iter().collect()),
+        }
+    }
+
+    /// Starts a [`RowsBuilder`] for per-row-group selections and filter
+    /// overrides.
+    #[inline]
+    pub fn builder() -> RowsBuilder {
+        RowsBuilder::new()
+    }
+
+    pub(super) fn try_into_native(self) -> Result<par1_reader::Rows> {
+        Ok(match self.repr {
+            RowsRepr::All => par1_reader::Rows::all(),
+            RowsRepr::None => par1_reader::Rows::none(),
+            RowsRepr::Range(s, e) => par1_reader::Rows::range((s, e)),
+            RowsRepr::Ranges(rs) => par1_reader::Rows::ranges(rs),
+            RowsRepr::Indices(idxs) => par1_reader::Rows::indices(idxs),
+            RowsRepr::Mask(buf) => par1_reader::Rows::mask(boolean_buffer_to_bitmap(&buf)?),
+            RowsRepr::RowGroups(rgs) => par1_reader::Rows::row_groups(rgs),
+            RowsRepr::Entries(entries) => {
+                let mut builder = par1_reader::Rows::builder();
+                for entry in entries {
+                    let group = entry.rows.try_into_native()?;
+                    if entry.apply_filters {
+                        builder.push_row_group(entry.row_group, group);
+                    } else {
+                        builder.push_row_group_unfiltered(entry.row_group, group);
+                    }
+                }
+                builder.build()
+            }
+        })
+    }
+}
+
+/// Builds an Arrow [`Rows`] plan with explicit per-row-group selections and
+/// optional per-entry filter bypass.
+///
+/// Each [`row_group`](Self::row_group) or
+/// [`row_group_unfiltered`](Self::row_group_unfiltered) call appends one plan
+/// entry in order; the same physical row group may appear multiple times with
+/// independent selections. Any out-of-bounds row-group index fails
+/// [`ParquetFile::scan`](super::ParquetFile::scan) with
+/// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+#[derive(Debug, Clone, Default)]
+pub struct RowsBuilder {
+    entries: Vec<GroupEntry>,
+}
+
+impl RowsBuilder {
+    /// Creates an empty row-group plan builder.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends `row_group` selecting `rows` in row-group-local coordinates,
+    /// with the read's row filters applied.
+    pub fn row_group(mut self, row_group: usize, rows: impl IntoGroupRows) -> Self {
+        self.push_row_group(row_group, rows);
         self
     }
 
-    /// The same spec, with the read's row filters applied or not.
-    pub fn with_apply_filters(mut self, apply_filters: bool) -> Self {
-        self.apply_filters = apply_filters;
+    /// Appends `row_group` selecting `rows` in row-group-local coordinates,
+    /// bypassing the read's row filters for this entry.
+    ///
+    /// Use only when external pruning guarantees every selected row in this
+    /// entry passes all configured filters; global `OFFSET` and `LIMIT` still
+    /// apply.
+    pub fn row_group_unfiltered(mut self, row_group: usize, rows: impl IntoGroupRows) -> Self {
+        self.push_row_group_unfiltered(row_group, rows);
         self
+    }
+
+    /// Appends a filtered `row_group` entry in place.
+    pub fn push_row_group(&mut self, row_group: usize, rows: impl IntoGroupRows) -> &mut Self {
+        self.entries.push(GroupEntry {
+            row_group,
+            rows: rows.into_group_rows(),
+            apply_filters: true,
+        });
+        self
+    }
+
+    /// Appends an unfiltered `row_group` entry in place.
+    pub fn push_row_group_unfiltered(
+        &mut self,
+        row_group: usize,
+        rows: impl IntoGroupRows,
+    ) -> &mut Self {
+        self.entries.push(GroupEntry {
+            row_group,
+            rows: rows.into_group_rows(),
+            apply_filters: false,
+        });
+        self
+    }
+
+    /// Finalizes the plan into [`Rows`].
+    #[inline]
+    pub fn build(self) -> Rows {
+        Rows {
+            repr: RowsRepr::Entries(self.entries),
+        }
+    }
+}
+
+/// Row selection within a single row group, in 0-based row-group-local
+/// coordinates.
+///
+/// Pass directly or via [`IntoGroupRows`] (`..`, `10..20`, `[0..10, 20..30]`,
+/// or a [`BooleanBuffer`]) to [`RowsBuilder::row_group`] or
+/// [`RowsBuilder::row_group_unfiltered`].
+#[derive(Debug, Clone, Default)]
+pub struct GroupRows {
+    repr: GroupRowsRepr,
+}
+
+impl GroupRows {
+    /// Every row of the row group (equivalent to `..`).
+    #[inline]
+    pub fn all() -> Self {
+        Self {
+            repr: GroupRowsRepr::All,
+        }
+    }
+
+    /// No rows of the row group: reports
+    /// [`SkipReason::Empty`](super::SkipReason::Empty) for empty explicit
+    /// selections and zero-row groups (unless skipped by the caller).
+    #[inline]
+    pub fn none() -> Self {
+        Self {
+            repr: GroupRowsRepr::None,
+        }
+    }
+
+    /// Row-group-local rows falling inside `range`, clamped to `0..rg_rows`.
+    /// Empty or inverted ranges select zero rows.
+    pub fn range(range: impl RangeBounds<usize>) -> Self {
+        Self {
+            repr: GroupRowsRepr::Range(range.start_bound().cloned(), range.end_bound().cloned()),
+        }
+    }
+
+    /// Union of row-group-local ranges, clamped to `0..rg_rows`, sorted, and
+    /// merged on bind. Empty or inverted ranges are ignored.
+    pub fn ranges(ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
+        Self {
+            repr: GroupRowsRepr::Ranges(ranges.into_iter().collect()),
+        }
+    }
+
+    /// Row-group-local 0-based indices, sorted and deduplicated on bind. Any
+    /// index `>= rg_rows` fails
+    /// [`ParquetFile::scan`](super::ParquetFile::scan) with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    pub fn indices(indices: impl IntoIterator<Item = usize>) -> Self {
+        Self {
+            repr: GroupRowsRepr::Indices(indices.into_iter().collect()),
+        }
+    }
+
+    /// Row-group-local selection bitmap sharing its underlying Arrow buffer
+    /// without copying (including sliced views with non-zero bit offsets). Its
+    /// length must match `rg_rows`; otherwise
+    /// [`ParquetFile::scan`](super::ParquetFile::scan) returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    #[inline]
+    pub fn mask(mask: BooleanBuffer) -> Self {
+        Self {
+            repr: GroupRowsRepr::Mask(mask),
+        }
+    }
+
+    fn try_into_native(self) -> Result<par1_reader::GroupRows> {
+        Ok(match self.repr {
+            GroupRowsRepr::All => par1_reader::GroupRows::all(),
+            GroupRowsRepr::None => par1_reader::GroupRows::none(),
+            GroupRowsRepr::Range(s, e) => par1_reader::GroupRows::range((s, e)),
+            GroupRowsRepr::Ranges(rs) => par1_reader::GroupRows::ranges(rs),
+            GroupRowsRepr::Indices(idxs) => par1_reader::GroupRows::indices(idxs),
+            GroupRowsRepr::Mask(buf) => {
+                par1_reader::GroupRows::mask(boolean_buffer_to_bitmap(&buf)?)
+            }
+        })
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed conversion into row-group-local [`GroupRows`] accepted by
+/// [`RowsBuilder::row_group`] and [`RowsBuilder::row_group_unfiltered`].
+///
+/// Implemented for [`GroupRows`], standard `usize` range types (`..`,
+/// `a..b`, `a..`, `..b`, `a..=b`, `..=b`, `(Bound<usize>, Bound<usize>)`),
+/// arrays/vectors/slices of `Range<usize>`, and Arrow [`BooleanBuffer`].
+/// Intentionally not implemented for [`Rows`] so row-group plans cannot be
+/// nested.
+pub trait IntoGroupRows: sealed::Sealed {
+    /// Converts `self` into row-group-local [`GroupRows`].
+    fn into_group_rows(self) -> GroupRows;
+}
+
+impl sealed::Sealed for GroupRows {}
+impl IntoGroupRows for GroupRows {
+    #[inline]
+    fn into_group_rows(self) -> GroupRows {
+        self
+    }
+}
+
+impl sealed::Sealed for RangeFull {}
+impl IntoGroupRows for RangeFull {
+    #[inline]
+    fn into_group_rows(self) -> GroupRows {
+        GroupRows::all()
+    }
+}
+
+impl sealed::Sealed for Range<usize> {}
+impl IntoGroupRows for Range<usize> {
+    #[inline]
+    fn into_group_rows(self) -> GroupRows {
+        GroupRows::range(self)
+    }
+}
+
+impl sealed::Sealed for RangeFrom<usize> {}
+impl IntoGroupRows for RangeFrom<usize> {
+    #[inline]
+    fn into_group_rows(self) -> GroupRows {
+        GroupRows::range(self)
+    }
+}
+
+impl sealed::Sealed for RangeTo<usize> {}
+impl IntoGroupRows for RangeTo<usize> {
+    #[inline]
+    fn into_group_rows(self) -> GroupRows {
+        GroupRows::range(self)
+    }
+}
+
+impl sealed::Sealed for RangeInclusive<usize> {}
+impl IntoGroupRows for RangeInclusive<usize> {
+    #[inline]
+    fn into_group_rows(self) -> GroupRows {
+        GroupRows::range(self)
+    }
+}
+
+impl sealed::Sealed for RangeToInclusive<usize> {}
+impl IntoGroupRows for RangeToInclusive<usize> {
+    #[inline]
+    fn into_group_rows(self) -> GroupRows {
+        GroupRows::range(self)
+    }
+}
+
+impl sealed::Sealed for (Bound<usize>, Bound<usize>) {}
+impl IntoGroupRows for (Bound<usize>, Bound<usize>) {
+    #[inline]
+    fn into_group_rows(self) -> GroupRows {
+        GroupRows::range(self)
+    }
+}
+
+impl<const N: usize> sealed::Sealed for [Range<usize>; N] {}
+impl<const N: usize> IntoGroupRows for [Range<usize>; N] {
+    fn into_group_rows(self) -> GroupRows {
+        if N == 0 {
+            GroupRows::none()
+        } else {
+            GroupRows::ranges(self)
+        }
+    }
+}
+
+impl sealed::Sealed for Vec<Range<usize>> {}
+impl IntoGroupRows for Vec<Range<usize>> {
+    fn into_group_rows(self) -> GroupRows {
+        if self.is_empty() {
+            GroupRows::none()
+        } else {
+            GroupRows::ranges(self)
+        }
+    }
+}
+
+impl sealed::Sealed for &[Range<usize>] {}
+impl IntoGroupRows for &[Range<usize>] {
+    fn into_group_rows(self) -> GroupRows {
+        if self.is_empty() {
+            GroupRows::none()
+        } else {
+            GroupRows::ranges(self.iter().cloned())
+        }
+    }
+}
+
+impl sealed::Sealed for BooleanBuffer {}
+impl IntoGroupRows for BooleanBuffer {
+    #[inline]
+    fn into_group_rows(self) -> GroupRows {
+        GroupRows::mask(self)
     }
 }

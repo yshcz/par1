@@ -458,16 +458,12 @@ fn random_leaves(rng: &mut StdRng, file: &Bytes, p: f64) -> Option<Vec<usize>> {
     }
     let metadata = ParquetFile::open(file, OpenOptions::default()).unwrap();
     let mapping = metadata.leaf_mapping();
-    let all = mapping.resolve_projection(&Projection::All).unwrap();
+    let all = mapping.resolve_columns(&Columns::All).unwrap();
     let picked: Vec<usize> = all.into_iter().filter(|_| rng.random_bool(0.5)).collect();
     if picked.is_empty() {
         return None;
     }
-    Some(
-        mapping
-            .resolve_projection(&Projection::leaves(picked))
-            .unwrap(),
-    )
+    Some(mapping.resolve_columns(&Columns::leaves(picked)).unwrap())
 }
 
 fn theirs(file: &Bytes, read: &Read) -> Vec<RecordBatch> {
@@ -502,10 +498,10 @@ fn ours(file: &Bytes, read: &Read) -> Result<Vec<RecordBatch>> {
     }
     let mut options = ScanOptions::new().with_batch_size(read.batch_size);
     if let Some(roots) = &read.roots {
-        options = options.with_projection(Projection::roots(roots.iter().copied()));
+        options = options.with_columns(Columns::roots(roots.iter().copied()));
     }
     if let Some(leaves) = &read.leaves {
-        options = options.with_projection(Projection::leaves(leaves.iter().copied()));
+        options = options.with_columns(Columns::leaves(leaves.iter().copied()));
     }
     if let Some(offset) = read.offset {
         options = options.with_offset(offset);
@@ -1246,8 +1242,8 @@ fn read_corrupt(file: Bytes, batch_size: usize, context: &dyn std::fmt::Debug) -
 /// The byte ranges of the column chunks of `file`.
 fn chunk_ranges(file: &Bytes) -> Vec<std::ops::Range<usize>> {
     let meta = ParquetFile::open(file, OpenOptions::default()).unwrap();
-    let footer = meta.footer().materialize().unwrap();
     let mut out = Vec::new();
+    let footer = meta.footer().materialize().unwrap();
     for rg in footer.row_groups() {
         for c in rg.chunks() {
             let start = c
@@ -1514,16 +1510,14 @@ fn leaf_projections_match_arrow_rs() {
         let file = write_arrow_rs(&batch, &settings, &mut rng);
         let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let mapping = metadata.leaf_mapping();
-        let all = mapping.resolve_projection(&Projection::All).unwrap();
+        let all = mapping.resolve_columns(&Columns::All).unwrap();
         // Every leaf alone, then random sets
         let mut sets: Vec<Vec<usize>> = all.iter().map(|&l| vec![l]).collect();
         for _ in 0..4 {
             sets.extend(random_leaves(&mut rng, &file, 1.0));
         }
         for set in sets {
-            let leaves = mapping
-                .resolve_projection(&Projection::leaves(set))
-                .unwrap();
+            let leaves = mapping.resolve_columns(&Columns::leaves(set)).unwrap();
             let read = Read {
                 leaves: Some(leaves),
                 ..Read::all(*[1, 9, 1000].choose(&mut rng).unwrap())
@@ -1556,7 +1550,7 @@ fn partial_map_projections_match_arrow_rs() {
         let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let leaves = metadata
             .leaf_mapping()
-            .resolve_projection(&Projection::leaves(named.clone()))
+            .resolve_columns(&Columns::leaves(named.clone()))
             .unwrap();
         assert_eq!(leaves, read, "{named:?}");
         let theirs = theirs(
@@ -1570,7 +1564,7 @@ fn partial_map_projections_match_arrow_rs() {
             .scan(
                 ScanOptions::new()
                     .with_batch_size(100)
-                    .with_projection(Projection::leaves(named.clone())),
+                    .with_columns(Columns::leaves(named.clone())),
             )
             .unwrap()
             .into_reader(file.clone())

@@ -1,6 +1,7 @@
 //! Logical byte-range request protocol ([`IoRequest`], [`RequestId`],
-//! [`IoIntent`], [`RangeKind`]) shared by metadata loaders,
-//! [`ParquetScan`](crate::ParquetScan), and [`IoScheduler`](super::IoScheduler).
+//! [`IoIntent`], [`RangeKind`]) shared by metadata, page-index, and
+//! bloom-filter loaders, [`ParquetScan`](crate::ParquetScan), and
+//! [`IoScheduler`](super::IoScheduler).
 
 use std::io;
 use std::ops::Range;
@@ -88,14 +89,15 @@ pub struct IoRequest {
     pub page: Option<u32>,
 }
 
-/// A state machine driven by a dispatcher (such as
-/// [`ParquetScan`](crate::ParquetScan) or
-/// [`MetadataLoader`](crate::MetadataLoader)) that emits [`IoRequest`]s and
-/// receives their outcomes.
+/// Internal request-driven interface implemented by state machines that emit
+/// [`IoRequest`]s and receive their outcomes ([`MetadataLoader`](crate::MetadataLoader),
+/// [`PageIndexLoader`](crate::PageIndexLoader),
+/// [`BloomFilterLoader`](crate::BloomFilterLoader), and
+/// [`ParquetScan`](crate::ParquetScan)).
 ///
-/// The dispatcher drains newly emitted requests with [`Self::drain_requests`]
-/// and answers each [`RequestId`] once via [`Self::complete`],
-/// [`Self::decline`], or [`Self::fail`].
+/// Dispatchers drain newly emitted requests with [`Self::drain_requests`] and
+/// answer each [`RequestId`] once via [`Self::complete`], [`Self::decline`],
+/// or [`Self::fail`].
 pub(crate) trait Requester {
     /// Appends the requests made since the last call.
     fn drain_requests(&mut self, out: &mut Vec<IoRequest>);
