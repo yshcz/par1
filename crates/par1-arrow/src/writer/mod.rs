@@ -1046,4 +1046,578 @@ mod tests {
             );
         }
     }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn interval_month_day_nano_roundtrips_and_validates() {
+        use arrow_array::builder::FixedSizeListBuilder;
+        use arrow_array::types::{Int8Type, Int32Type, IntervalMonthDayNanoType};
+        use arrow_array::{
+            Array, ArrayRef, DictionaryArray, FixedSizeListArray, Int8Array, Int32Array,
+            IntervalMonthDayNanoArray, ListArray, MapArray, PrimitiveArray, RunArray, StructArray,
+            cast::AsArray,
+        };
+        use arrow_buffer::{IntervalMonthDayNano, NullBuffer, OffsetBuffer, ScalarBuffer};
+        use arrow_schema::{Fields, IntervalUnit};
+        use par1_format::bloom_filter::Sbbf;
+        use par1_format::errors::ParquetErrorKind;
+        use par1_format::metadata::{MetadataOptions, decode_footer};
+        use par1_format::types::{ConvertedType, Encoding, PhysicalType, SortOrder};
+        use par1_kernel::bloom::hash_bytes;
+
+        let samples = vec![
+            IntervalMonthDayNano::new(0, 0, 0),
+            IntervalMonthDayNano::new(1, 2, 3_000_000_000),
+            IntervalMonthDayNano::new(-5, -10, 0),
+            IntervalMonthDayNano::new(i32::MIN, i32::MAX, i64::from(i32::MAX) * 1_000_000),
+            IntervalMonthDayNano::new(0, 0, 2_520_000_000 * 1_000_000),
+            IntervalMonthDayNano::new(0, 0, i64::from(u32::MAX) * 1_000_000),
+        ];
+
+        // 1. Flat + nullable (with garbage in NULL slots) across all FLBA encodings.
+        let mut raw_with_garbage = samples.clone();
+        raw_with_garbage.push(IntervalMonthDayNano::new(0, 0, 1)); // sub-ms in NULL
+        raw_with_garbage.push(IntervalMonthDayNano::new(0, 0, -1_000_000)); // negative in NULL
+        raw_with_garbage.push(IntervalMonthDayNano::new(
+            0,
+            0,
+            (i64::from(u32::MAX) + 1) * 1_000_000,
+        )); // overflow in NULL
+        let null_buf = NullBuffer::from(vec![
+            true, true, true, true, true, true, false, false, false,
+        ]);
+        let nullable_arr = PrimitiveArray::<IntervalMonthDayNanoType>::new(
+            ScalarBuffer::from(raw_with_garbage),
+            Some(null_buf),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "iv",
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(nullable_arr.clone()) as ArrayRef],
+        )
+        .unwrap();
+
+        let bloom = Some(crate::writer::BloomFilterOptions::default());
+        let encoding_configs = [
+            (
+                "rle_dict",
+                WriteOptions::new()
+                    .with_dictionary(true)
+                    .with_bloom_filter(bloom)
+                    .with_bloom_filter_for_dictionary(true),
+            ),
+            (
+                "plain",
+                WriteOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(Encoding::PLAIN)
+                    .with_bloom_filter(bloom),
+            ),
+            (
+                "bss",
+                WriteOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(Encoding::BYTE_STREAM_SPLIT)
+                    .with_bloom_filter(bloom),
+            ),
+            (
+                "delta_ba",
+                WriteOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(Encoding::DELTA_BYTE_ARRAY)
+                    .with_bloom_filter(bloom),
+            ),
+        ];
+
+        for embed in [false, true] {
+            for (name, base_opts) in &encoding_configs {
+                let opts = base_opts.clone().with_embed_arrow_schema(embed);
+                let mut w =
+                    ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+                w.write(&batch).unwrap();
+                let (_, bytes) = w.finish_into_inner().unwrap();
+
+                // Verify schema, statistics (no min/max, exact null_count), and Bloom filter.
+                let footer = decode_footer(&bytes, &MetadataOptions::new()).unwrap();
+                let col_descr = footer.schema().column(0);
+                assert_eq!(
+                    col_descr.physical_type(),
+                    PhysicalType::FIXED_LEN_BYTE_ARRAY
+                );
+                assert_eq!(col_descr.type_length(), Some(12));
+                assert_eq!(col_descr.converted_type(), Some(ConvertedType::INTERVAL));
+                assert_eq!(col_descr.sort_order(), SortOrder::UNDEFINED);
+
+                let rg = footer.row_group(0);
+                let chunk = rg.column(0);
+                let stats = chunk.statistics().unwrap();
+                assert_eq!(stats.null_count(), Some(3), "{name} embed={embed}");
+                assert!(stats.min_bytes().is_none(), "{name} embed={embed}");
+                assert!(stats.max_bytes().is_none(), "{name} embed={embed}");
+
+                let bf_offset = chunk.bloom_filter_offset().unwrap() as usize;
+                let bf_len = chunk.bloom_filter_length().unwrap() as usize;
+                let bf = Sbbf::from_bytes(&bytes[bf_offset..bf_offset + bf_len]).unwrap();
+                let mut wire_sample = [0u8; 12];
+                wire_sample[..4].copy_from_slice(&1i32.to_le_bytes());
+                wire_sample[4..8].copy_from_slice(&2i32.to_le_bytes());
+                wire_sample[8..].copy_from_slice(&3_000u32.to_le_bytes());
+                assert!(
+                    bf.check_hash(hash_bytes(&wire_sample)),
+                    "{name} bloom filter miss"
+                );
+
+                // Read back via par1-arrow reader.
+                let bytes = bytes::Bytes::from(bytes);
+                let file =
+                    crate::reader::ParquetFile::open(&bytes, crate::reader::OpenOptions::default())
+                        .unwrap();
+                assert_eq!(
+                    file.arrow_schema().field(0).data_type(),
+                    &DataType::Interval(IntervalUnit::MonthDayNano)
+                );
+                let got: Vec<RecordBatch> = file
+                    .scan(crate::reader::ScanOptions::new())
+                    .unwrap()
+                    .into_reader(bytes)
+                    .map(Result::unwrap)
+                    .collect();
+                assert_eq!(got.len(), 1);
+                let got_arr = got[0].column(0).as_primitive::<IntervalMonthDayNanoType>();
+                assert_eq!(got_arr.len(), nullable_arr.len());
+                for i in 0..nullable_arr.len() {
+                    if nullable_arr.is_null(i) {
+                        assert!(got_arr.is_null(i), "{name} embed={embed} row {i}");
+                    } else {
+                        assert!(!got_arr.is_null(i), "{name} embed={embed} row {i}");
+                        assert_eq!(
+                            got_arr.value(i),
+                            nullable_arr.value(i),
+                            "{name} embed={embed} row {i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Dictionary<Int8, Interval(MonthDayNano)> with NULL key, NULL value slot
+        //    containing invalid nanoseconds, and unreferenced invalid value slot.
+        let dict_values = PrimitiveArray::<IntervalMonthDayNanoType>::new(
+            ScalarBuffer::from(vec![
+                samples[1],
+                IntervalMonthDayNano::new(0, 0, 777), // NULL in dict values
+                samples[4],
+                IntervalMonthDayNano::new(0, 0, -5_000_000), // unreferenced invalid slot
+            ]),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let dict_keys = Int8Array::from(vec![Some(0), None, Some(1), Some(2), Some(0)]);
+        let dict_arr =
+            DictionaryArray::<Int8Type>::try_new(dict_keys, Arc::new(dict_values)).unwrap();
+        let dict_schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            DataType::Dictionary(
+                Box::new(DataType::Int8),
+                Box::new(DataType::Interval(IntervalUnit::MonthDayNano)),
+            ),
+            true,
+        )]));
+        let dict_batch = RecordBatch::try_new(
+            Arc::clone(&dict_schema),
+            vec![Arc::new(dict_arr) as ArrayRef],
+        )
+        .unwrap();
+        for (name, base_opts) in &encoding_configs {
+            let mut w = ParquetWriter::try_new_with(
+                Vec::new(),
+                Arc::clone(&dict_schema),
+                base_opts.clone().with_embed_arrow_schema(false),
+            )
+            .unwrap();
+            w.write(&dict_batch).unwrap();
+            let (_, bytes) = w.finish_into_inner().unwrap();
+            let bytes = bytes::Bytes::from(bytes);
+            let file =
+                crate::reader::ParquetFile::open(&bytes, crate::reader::OpenOptions::default())
+                    .unwrap();
+            let got: Vec<RecordBatch> = file
+                .scan(crate::reader::ScanOptions::new())
+                .unwrap()
+                .into_reader(bytes)
+                .map(Result::unwrap)
+                .collect();
+            let arr = got[0].column(0).as_primitive::<IntervalMonthDayNanoType>();
+            assert_eq!(arr.len(), 5, "dict {name}");
+            assert_eq!(arr.value(0), samples[1], "dict {name}");
+            assert!(arr.is_null(1), "dict {name}");
+            assert!(arr.is_null(2), "dict {name}");
+            assert_eq!(arr.value(3), samples[4], "dict {name}");
+            assert_eq!(arr.value(4), samples[1], "dict {name}");
+        }
+
+        // 3. RunEndEncoded<Int32, Interval(MonthDayNano)> with garbage in NULL run.
+        let ree_ends = Int32Array::from(vec![2, 4, 6]);
+        let ree_vals = PrimitiveArray::<IntervalMonthDayNanoType>::new(
+            ScalarBuffer::from(vec![
+                samples[1],
+                IntervalMonthDayNano::new(0, 0, 999), // NULL run garbage
+                samples[5],
+            ]),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let ree_arr = RunArray::<Int32Type>::try_new(&ree_ends, &ree_vals).unwrap();
+        let ree_schema = Arc::new(Schema::new(vec![Field::new(
+            "r",
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new(
+                    "values",
+                    DataType::Interval(IntervalUnit::MonthDayNano),
+                    true,
+                )),
+            ),
+            true,
+        )]));
+        let ree_batch =
+            RecordBatch::try_new(Arc::clone(&ree_schema), vec![Arc::new(ree_arr) as ArrayRef])
+                .unwrap();
+        for dict in [true, false] {
+            let mut w = ParquetWriter::try_new_with(
+                Vec::new(),
+                Arc::clone(&ree_schema),
+                WriteOptions::new()
+                    .with_dictionary(dict)
+                    .with_embed_arrow_schema(false),
+            )
+            .unwrap();
+            w.write(&ree_batch).unwrap();
+            let (_, bytes) = w.finish_into_inner().unwrap();
+            let bytes = bytes::Bytes::from(bytes);
+            let file =
+                crate::reader::ParquetFile::open(&bytes, crate::reader::OpenOptions::default())
+                    .unwrap();
+            let got: Vec<RecordBatch> = file
+                .scan(crate::reader::ScanOptions::new())
+                .unwrap()
+                .into_reader(bytes)
+                .map(Result::unwrap)
+                .collect();
+            let arr = got[0].column(0).as_primitive::<IntervalMonthDayNanoType>();
+            assert_eq!(arr.len(), 6, "ree dict={dict}");
+            assert_eq!(arr.value(0), samples[1]);
+            assert_eq!(arr.value(1), samples[1]);
+            assert!(arr.is_null(2));
+            assert!(arr.is_null(3));
+            assert_eq!(arr.value(4), samples[5]);
+            assert_eq!(arr.value(5), samples[5]);
+        }
+
+        // 4. Nested Struct, List, FixedSizeList, and Map (including NULL parent with
+        //    invalid nanoseconds in unreachable child slots).
+        let struct_child = PrimitiveArray::<IntervalMonthDayNanoType>::new(
+            ScalarBuffer::from(vec![samples[1], IntervalMonthDayNano::new(0, 0, 123)]),
+            None,
+        );
+        let struct_field = Arc::new(Field::new(
+            "iv",
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            false,
+        ));
+        let struct_arr = StructArray::try_new(
+            Fields::from(vec![Arc::clone(&struct_field)]),
+            vec![Arc::new(struct_child) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false])),
+        )
+        .unwrap();
+
+        let list_item = Arc::new(Field::new(
+            "item",
+            DataType::Interval(IntervalUnit::MonthDayNano),
+            true,
+        ));
+        let list_vals = IntervalMonthDayNanoArray::from(vec![Some(samples[1]), Some(samples[4])]);
+        let list_arr = ListArray::try_new(
+            Arc::clone(&list_item),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 2, 2])),
+            Arc::new(list_vals),
+            None,
+        )
+        .unwrap();
+
+        let mut fsl_builder =
+            FixedSizeListBuilder::new(arrow_array::builder::IntervalMonthDayNanoBuilder::new(), 2);
+        fsl_builder.values().append_value(samples[0]);
+        fsl_builder.values().append_value(samples[5]);
+        fsl_builder.append(true);
+        // Unreachable invalid child values under a NULL FixedSizeList row.
+        fsl_builder
+            .values()
+            .append_value(IntervalMonthDayNano::new(0, 0, 42));
+        fsl_builder
+            .values()
+            .append_value(IntervalMonthDayNano::new(0, 0, -1));
+        fsl_builder.append(false);
+        let fsl_arr: FixedSizeListArray = fsl_builder.finish();
+
+        let map_entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("keys", DataType::Int32, false),
+                Field::new(
+                    "values",
+                    DataType::Interval(IntervalUnit::MonthDayNano),
+                    true,
+                ),
+            ])),
+            false,
+        ));
+        let map_entries = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("keys", DataType::Int32, false),
+                Field::new(
+                    "values",
+                    DataType::Interval(IntervalUnit::MonthDayNano),
+                    true,
+                ),
+            ]),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef,
+                Arc::new(IntervalMonthDayNanoArray::from(vec![
+                    Some(samples[2]),
+                    Some(samples[5]),
+                ])) as ArrayRef,
+            ],
+            None,
+        )
+        .unwrap();
+        let map_arr = MapArray::try_new(
+            Arc::clone(&map_entries_field),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2])),
+            map_entries,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let nested_schema = Arc::new(Schema::new(vec![
+            Field::new("s", struct_arr.data_type().clone(), true),
+            Field::new("l", list_arr.data_type().clone(), false),
+            Field::new("fsl", fsl_arr.data_type().clone(), true),
+            Field::new("m", map_arr.data_type().clone(), false),
+        ]));
+        let nested_batch = RecordBatch::try_new(
+            Arc::clone(&nested_schema),
+            vec![
+                Arc::new(struct_arr) as ArrayRef,
+                Arc::new(list_arr) as ArrayRef,
+                Arc::new(fsl_arr) as ArrayRef,
+                Arc::new(map_arr) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut nw = ParquetWriter::try_new(Vec::new(), Arc::clone(&nested_schema)).unwrap();
+        nw.write(&nested_batch).unwrap();
+        let (_, nested_bytes) = nw.finish_into_inner().unwrap();
+        let nested_bytes = bytes::Bytes::from(nested_bytes);
+        let nested_file =
+            crate::reader::ParquetFile::open(&nested_bytes, crate::reader::OpenOptions::default())
+                .unwrap();
+        let nested_got: Vec<RecordBatch> = nested_file
+            .scan(crate::reader::ScanOptions::new())
+            .unwrap()
+            .into_reader(nested_bytes)
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(nested_got.len(), 1);
+        assert_eq!(nested_got[0].num_rows(), 2);
+        let got_struct = nested_got[0].column(0).as_struct();
+        assert!(!got_struct.is_null(0));
+        assert!(got_struct.is_null(1));
+        assert_eq!(
+            got_struct
+                .column(0)
+                .as_primitive::<IntervalMonthDayNanoType>()
+                .value(0),
+            samples[1]
+        );
+        let got_list = nested_got[0].column(1).as_list::<i32>();
+        assert_eq!(
+            got_list
+                .value(0)
+                .as_primitive::<IntervalMonthDayNanoType>()
+                .values(),
+            &[samples[1], samples[4]]
+        );
+        assert_eq!(got_list.value(1).len(), 0);
+        let got_fsl = nested_got[0].column(2).as_fixed_size_list();
+        assert!(!got_fsl.is_null(0));
+        assert!(got_fsl.is_null(1));
+        assert_eq!(
+            got_fsl
+                .value(0)
+                .as_primitive::<IntervalMonthDayNanoType>()
+                .values(),
+            &[samples[0], samples[5]]
+        );
+        let got_map = nested_got[0].column(3).as_map();
+        assert_eq!(
+            got_map
+                .values()
+                .as_primitive::<IntervalMonthDayNanoType>()
+                .values(),
+            &[samples[2], samples[5]]
+        );
+
+        // 5. Invalid non-null nanoseconds fail eagerly on write() with InvalidInput
+        //    and leave the writer usable for subsequent valid batches.
+        let bad_cases = [
+            IntervalMonthDayNano::new(0, 0, 1),
+            IntervalMonthDayNano::new(0, 0, 1_500_000),
+            IntervalMonthDayNano::new(0, 0, -1_000_000),
+            IntervalMonthDayNano::new(0, 0, (i64::from(u32::MAX) + 1) * 1_000_000),
+        ];
+        for (name, base_opts) in &encoding_configs {
+            let mut w =
+                ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), base_opts.clone())
+                    .unwrap();
+            let good_batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(IntervalMonthDayNanoArray::from(vec![Some(samples[1])])) as ArrayRef],
+            )
+            .unwrap();
+            w.write(&good_batch).unwrap();
+
+            for &bad in &bad_cases {
+                let bad_batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(IntervalMonthDayNanoArray::from(vec![Some(bad)])) as ArrayRef],
+                )
+                .unwrap();
+                let err = w.write(&bad_batch).unwrap_err();
+                assert!(
+                    matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+                    "{name} bad={bad:?}: {err:?}"
+                );
+            }
+
+            // Writer must still be usable after rejected batches.
+            w.write(&good_batch).unwrap();
+            let (meta, bytes) = w.finish_into_inner().unwrap();
+            assert_eq!(meta.num_rows(), 2, "{name}");
+            let bytes = bytes::Bytes::from(bytes);
+            let file =
+                crate::reader::ParquetFile::open(&bytes, crate::reader::OpenOptions::default())
+                    .unwrap();
+            let got: Vec<RecordBatch> = file
+                .scan(crate::reader::ScanOptions::new())
+                .unwrap()
+                .into_reader(bytes)
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(
+                got[0]
+                    .column(0)
+                    .as_primitive::<IntervalMonthDayNanoType>()
+                    .values(),
+                &[samples[1], samples[1]],
+                "{name}"
+            );
+        }
+
+        // 6. Referenced invalid key in Dictionary fails with InvalidInput, while
+        //    slicing away out-of-window invalid rows (flat or dictionary) succeeds.
+        let bad_dict_vals = IntervalMonthDayNanoArray::from(vec![
+            Some(samples[0]),
+            Some(IntervalMonthDayNano::new(0, 0, 1_500_000)),
+        ]);
+        let bad_dict_keys = Int8Array::from(vec![Some(0), Some(1)]);
+        let bad_dict_arr =
+            DictionaryArray::<Int8Type>::try_new(bad_dict_keys, Arc::new(bad_dict_vals)).unwrap();
+        let bad_dict_batch = RecordBatch::try_new(
+            Arc::clone(&dict_schema),
+            vec![Arc::new(bad_dict_arr.clone()) as ArrayRef],
+        )
+        .unwrap();
+        let mut dw = ParquetWriter::try_new(Vec::new(), Arc::clone(&dict_schema)).unwrap();
+        let err = dw.write(&bad_dict_batch).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+
+        // Slicing away row 1 (which points to the invalid entry) succeeds.
+        let sliced_dict_batch = RecordBatch::try_new(
+            Arc::clone(&dict_schema),
+            vec![Arc::new(bad_dict_arr.slice(0, 1)) as ArrayRef],
+        )
+        .unwrap();
+        dw.write(&sliced_dict_batch).unwrap();
+        let (meta, _) = dw.finish_into_inner().unwrap();
+        assert_eq!(meta.num_rows(), 1);
+
+        // Slicing away invalid flat elements outside the window succeeds.
+        let flat_with_outer_bad = IntervalMonthDayNanoArray::from(vec![
+            Some(IntervalMonthDayNano::new(0, 0, -1)),
+            Some(samples[1]),
+            Some(samples[4]),
+            Some(IntervalMonthDayNano::new(0, 0, 1)),
+        ]);
+        let sliced_flat_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(flat_with_outer_bad.slice(1, 2)) as ArrayRef],
+        )
+        .unwrap();
+        let mut sw = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
+        sw.write(&sliced_flat_batch).unwrap();
+        let (meta, _) = sw.finish_into_inner().unwrap();
+        assert_eq!(meta.num_rows(), 2);
+
+        // 7. Rejecting a multi-column batch with an invalid MonthDayNano in col 1
+        //    does not partially write col 0, leaving the writer cleanly usable.
+        let multi_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("iv", DataType::Interval(IntervalUnit::MonthDayNano), false),
+        ]));
+        let good_multi = RecordBatch::try_new(
+            Arc::clone(&multi_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef,
+                Arc::new(IntervalMonthDayNanoArray::from(vec![
+                    samples[1], samples[4],
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let bad_multi = RecordBatch::try_new(
+            Arc::clone(&multi_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![99])) as ArrayRef,
+                Arc::new(IntervalMonthDayNanoArray::from(vec![
+                    IntervalMonthDayNano::new(0, 0, 500),
+                ])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut mw = ParquetWriter::try_new(Vec::new(), Arc::clone(&multi_schema)).unwrap();
+        mw.write(&good_multi).unwrap();
+        let err = mw.write(&bad_multi).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+        mw.write(&good_multi).unwrap();
+        let (meta, bytes) = mw.finish_into_inner().unwrap();
+        assert_eq!(meta.num_rows(), 4);
+        let bytes = bytes::Bytes::from(bytes);
+        let file = crate::reader::ParquetFile::open(&bytes, crate::reader::OpenOptions::default())
+            .unwrap();
+        let got: Vec<RecordBatch> = file
+            .scan(crate::reader::ScanOptions::new())
+            .unwrap()
+            .into_reader(bytes)
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            got[0].column(0).as_primitive::<Int32Type>().values(),
+            &[10, 20, 10, 20]
+        );
+    }
 }
