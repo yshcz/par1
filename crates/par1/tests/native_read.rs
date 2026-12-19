@@ -395,10 +395,9 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
 
 #[cfg(feature = "derive")]
 #[test]
-fn for_each_row_streams_borrowed_views_with_recycling() -> Result<()> {
-    use par1::reader::OpenOptions;
+fn row_reader_next_batch_streams_borrowed_views_with_recycling() -> Result<()> {
     use par1::writer::WriteOptions;
-    use par1::{ParquetRead, ParquetRow, RowWriter, for_each_row};
+    use par1::{ParquetRead, ParquetRow, ParquetRowView, RowWriter};
 
     #[derive(ParquetRow)]
     struct OwnedItem {
@@ -429,18 +428,19 @@ fn for_each_row_streams_borrowed_views_with_recycling() -> Result<()> {
     writer.finish()?;
     let bytes = Bytes::from(buf);
 
+    let mut reader = BorrowedItem::reader_with(bytes, ScanOptions::new().with_batch_size(256))?;
     let mut seen = 0i64;
-    for_each_row::<BorrowedItem<'_>, _, _>(
-        bytes,
-        OpenOptions::default(),
-        ScanOptions::new().with_batch_size(256),
-        |row| {
+    let mut batches = 0usize;
+    while let Some(batch) = reader.next_batch()? {
+        batches += 1;
+        for row in batch {
+            let row = row?;
             assert_eq!(row.id, seen);
             assert_eq!(row.name, format!("borrowed_entry_{seen:04}"));
             seen += 1;
-            Ok(())
-        },
-    )?;
+        }
+    }
     assert_eq!(seen, 1500);
+    assert!(batches >= 6);
     Ok(())
 }

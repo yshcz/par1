@@ -120,13 +120,13 @@ fn main() -> par1::Result<()> {
 
 To read every field into owned values, use `par1::read_file::<Event>("events.parquet")?` with the `Event` type above.
 
-This second example reads the same file and leaves out `user`. It prints only event 3, the one with an ID greater than 1 and a city of Seoul. The strings in `EventView` borrow from the decoded batch and are valid for the duration of the callback.
+This second example reads the same file and leaves out `user`. It prints only event 3, the one with an ID greater than 1 and a city of Seoul. The strings in `EventView` borrow from the decoded batch and stay valid while iterating that batch.
 
 ```rust
 use std::collections::BTreeMap;
 use std::fs::File;
 
-use par1::{OpenOptions, ParquetRead, ScanOptions};
+use par1::{ParquetRead, ParquetRowView, ScanOptions};
 
 #[derive(Debug, ParquetRead)]
 struct RequestView<'a> {
@@ -146,18 +146,16 @@ fn main() -> par1::Result<()> {
         .with_filter(c.id.gt(1))
         .with_filter(c.request.city.eq("Seoul"));
 
-    par1::for_each_row::<EventView<'_>, _, _>(
-        File::open("events.parquet")?,
-        OpenOptions::default(),
-        options,
-        |row| {
+    let mut reader = EventView::reader_with(File::open("events.parquet")?, options)?;
+    while let Some(batch) = reader.next_batch()? {
+        for row in batch {
+            let row = row?;
             println!(
                 "id={} city={} headers={:?}",
                 row.id, row.request.city, row.request.headers
             );
-            Ok(())
-        },
-    )?;
+        }
+    }
     Ok(())
 }
 ```

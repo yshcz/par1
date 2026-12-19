@@ -18,7 +18,7 @@ use par1::format::bloom_filter::Sbbf;
 use par1::format::types::{LogicalType, PhysicalType, TimeUnit as FormatTimeUnit};
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrColumn};
-use par1::reader::{OpenOptions, ParquetFile, ScanOptions, check_bloom_filter};
+use par1::reader::{ColumnSelector, OpenOptions, ParquetFile, ScanOptions, check_bloom_filter};
 use par1::row::{ParquetRead, ScalarValue};
 use par1::{ParquetRead as DeriveRead, ParquetRow, RowReader, read_from_bytes, write_to_bytes};
 use uuid::Uuid;
@@ -120,24 +120,22 @@ fn uuid_roundtrip_footer_logical_types_strictness_and_filters() {
     // Typed column filters (`eq` with owned and borrowed `Uuid`, `is_in`).
     let cols = ReadUuidOnly::cols();
     let opts = ScanOptions::default().with_filter(cols.id.eq(u2));
-    let filtered: Vec<ReadUuidOnly> =
-        RowReader::open_with(bytes.clone(), OpenOptions::default(), opts)
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+    let filtered: Vec<ReadUuidOnly> = RowReader::open_with(bytes.clone(), opts)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(filtered, vec![ReadUuidOnly { id: u2 }]);
 
     let missing_ref = &missing;
     let opts = ScanOptions::default().with_filter(cols.id.eq(missing_ref));
-    let empty: Vec<ReadUuidOnly> =
-        RowReader::open_with(bytes.clone(), OpenOptions::default(), opts)
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+    let empty: Vec<ReadUuidOnly> = RowReader::open_with(bytes.clone(), opts)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert!(empty.is_empty());
 
     let opts = ScanOptions::default().with_filter(cols.id.is_in([u1, missing]));
-    let subset: Vec<ReadUuidOnly> = RowReader::open_with(bytes, OpenOptions::default(), opts)
+    let subset: Vec<ReadUuidOnly> = RowReader::open_with(bytes, opts)
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
@@ -487,7 +485,7 @@ fn temporal_filters_apply_exact_euclidean_bounds_across_units() {
     let cols = TimedRowUnannotated::cols();
     let query_ids = |filter: par1::row::ColumnCondition| -> Vec<i32> {
         let opts = ScanOptions::default().with_filter(filter);
-        RowReader::<TimedRowUnannotated, _>::open_with(bytes.clone(), OpenOptions::default(), opts)
+        RowReader::<TimedRowUnannotated, _>::open_with(bytes.clone(), opts)
             .unwrap()
             .map(|r| r.unwrap().id)
             .collect()
@@ -540,7 +538,6 @@ fn temporal_filters_apply_exact_euclidean_bounds_across_units() {
     );
     let err = RowReader::<TimedRowUnannotated, _>::open_with(
         bytes.clone(),
-        OpenOptions::default(),
         ScanOptions::default().with_filter(wrong_tz),
     )
     .and_then(Iterator::collect::<Result<Vec<_>, _>>);
@@ -548,8 +545,11 @@ fn temporal_filters_apply_exact_euclidean_bounds_across_units() {
 
     // Standalone bloom probe helper agrees on exact vs sub-millisecond TimestampNanos.
     let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
-    let footer = meta.footer().materialize().unwrap();
-    let chunk = footer.row_group(0).column(1);
+    let chunk = meta
+        .row_group(0)
+        .unwrap()
+        .column(ColumnSelector::leaf(1))
+        .unwrap();
     let offset = usize::try_from(chunk.bloom_filter_offset().unwrap()).unwrap();
     let length = usize::try_from(chunk.bloom_filter_length().unwrap()).unwrap();
     let rg_bloom = Sbbf::from_bytes(&bytes[offset..offset + length]).unwrap();
