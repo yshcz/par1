@@ -183,16 +183,22 @@ impl<'a> StatisticsConverter<'a> {
 
     /// The null count of each of `row_groups` as an [`IrType::UInt64`] column;
     /// NULL where unknown (or `0` when
-    /// [`Self::with_missing_null_counts_as_zero`] is `true`).
+    /// [`Self::with_missing_null_counts_as_zero`] is `true` or the leaf has
+    /// `max_def_level == 0`).
     pub fn row_group_null_counts(&self, row_groups: &[usize]) -> Result<IrColumn> {
+        let is_required = self.file.parquet_schema().column(self.leaf).max_def_level() == 0;
         let mut counts = Vec::with_capacity(row_groups.len());
         for &rg in row_groups {
             let rg_meta = self.row_group(rg)?;
             let count = if self.leaf < rg_meta.num_columns() {
-                rg_meta
-                    .try_column(self.leaf)?
-                    .statistics()
-                    .and_then(|s| s.null_count())
+                if is_required {
+                    Some(0)
+                } else {
+                    rg_meta
+                        .try_column(self.leaf)?
+                        .statistics()
+                        .and_then(|s| s.null_count())
+                }
             } else {
                 None
             }
@@ -255,6 +261,11 @@ impl<'a> StatisticsConverter<'a> {
 
     /// The null count of each page of `row_group` as an [`IrType::UInt64`]
     /// column, from the loaded column index; `None` without one.
+    ///
+    /// Leaves with `max_def_level == 0` always report `0`; otherwise missing
+    /// counts read as NULL (or `0` when
+    /// [`Self::with_missing_null_counts_as_zero`] is `true` and the page is
+    /// not a null page).
     pub fn page_null_counts(&self, row_group: usize) -> Result<Option<IrColumn>> {
         let _ = self.row_group(row_group)?;
         let Some(ci) = self
@@ -264,17 +275,22 @@ impl<'a> StatisticsConverter<'a> {
         else {
             return Ok(None);
         };
+        let is_required = self.file.parquet_schema().column(self.leaf).max_def_level() == 0;
         let n = ci.num_pages();
-        let counts: Vec<Option<u64>> = match ci.null_counts() {
-            Some(raw) => (0..n)
-                .map(|i| {
-                    let c = raw.get(i).copied()?;
-                    u64::try_from(c).ok()
-                })
-                .collect(),
-            None => (0..n)
-                .map(|i| (!ci.is_null_page(i) && self.missing_null_counts_as_zero).then_some(0))
-                .collect(),
+        let counts: Vec<Option<u64>> = if is_required {
+            vec![Some(0); n]
+        } else {
+            match ci.null_counts() {
+                Some(raw) => (0..n)
+                    .map(|i| {
+                        let c = raw.get(i).copied()?;
+                        u64::try_from(c).ok()
+                    })
+                    .collect(),
+                None => (0..n)
+                    .map(|i| (!ci.is_null_page(i) && self.missing_null_counts_as_zero).then_some(0))
+                    .collect(),
+            }
         };
         counts_column(counts).map(Some)
     }

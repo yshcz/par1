@@ -154,7 +154,9 @@ impl<'a> StatisticsConverter<'a> {
         data_type
     }
 
-    /// The null count of each of `row_groups`; NULL where unknown.
+    /// The null count of each of `row_groups`; NULL where unknown (or `0`
+    /// when [`Self::with_missing_null_counts_as_zero`] is `true` or the leaf
+    /// has `max_def_level == 0`).
     pub fn row_group_null_counts(&self, row_groups: &[usize]) -> Result<UInt64Array> {
         let column = self.inner.row_group_null_counts(row_groups)?;
         column_to_arrow(column, &DataType::UInt64)?
@@ -215,7 +217,7 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     /// The null count of each page of `row_group`, from the page index;
-    /// `None` without one.
+    /// `None` without one. Leaves with `max_def_level == 0` always report `0`.
     pub fn page_null_counts(&self, row_group: usize) -> Result<Option<UInt64Array>> {
         self.inner
             .page_null_counts(row_group)?

@@ -4032,3 +4032,845 @@ fn page_index_partial_selection_edge_cases() {
     );
     assert_eq!(dyn_res.partial_selection, None);
 }
+
+#[test]
+fn required_column_corrupt_null_count_and_null_pages_are_distrusted() {
+    use crate::file::footer::RowGroupChunkCache;
+    use crate::filter::col;
+    use crate::pruning::page_index::{PageIndexPruning, prune_pages_attached};
+
+    let req_leaf = SchemaType::Primitive(Arc::new(
+        SchemaType::primitive_builder("x", PhysicalType::INT32)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .unwrap(),
+    ));
+    let req_schema = schema_with_fields(vec![req_leaf]);
+    assert_eq!(req_schema.column(0).max_def_level(), 0);
+    let orders = vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)];
+
+    // RG 0: corrupt null_count == num_values (10) with bogus bounds [50, 60]
+    // and exactness flags set true.
+    let rg_all_corrupt =
+        Statistics::new(Some(StatValue::from(50i32)), Some(StatValue::from(60i32)))
+            .with_null_count(Some(10))
+            .with_raw_min_is_exact(Some(true))
+            .with_raw_max_is_exact(Some(true));
+    // RG 1: corrupt partial null_count (3) with bogus bounds [50, 60]
+    // and exactness flags set true.
+    let rg_partial_corrupt =
+        Statistics::new(Some(StatValue::from(50i32)), Some(StatValue::from(60i32)))
+            .with_null_count(Some(3))
+            .with_raw_min_is_exact(Some(true))
+            .with_raw_max_is_exact(Some(true));
+    // RG 2: no statistics at all (schema alone still proves null_count == 0).
+    // RG 3: valid statistics (null_count omitted, bounds [1, 10], exact).
+    let rg_valid_omitted =
+        Statistics::new(Some(StatValue::from(1i32)), Some(StatValue::from(10i32)))
+            .with_raw_min_is_exact(Some(true))
+            .with_raw_max_is_exact(Some(true));
+
+    let meta = make_reader_metadata(
+        Arc::clone(&req_schema),
+        Some("par1"),
+        Some(orders.clone()),
+        vec![
+            single_col_rg(10, Some(rg_all_corrupt)),
+            single_col_rg(10, Some(rg_partial_corrupt)),
+            single_col_rg(10, None),
+            single_col_rg(10, Some(rg_valid_omitted)),
+        ],
+        SchemaOptions::default(),
+    );
+
+    // StatisticsConverter never surfaces corrupt non-zero null_counts, bogus
+    // bounds, or exactness flags for discarded bounds.
+    let conv = StatisticsConverter::try_new(&meta, 0).unwrap();
+    assert_eq!(
+        stat_lanes!(conv.row_group_null_counts(&[0, 1, 2, 3]).unwrap(), UInt64),
+        [Some(0), Some(0), Some(0), Some(0)]
+    );
+    assert_eq!(
+        stat_lanes!(conv.row_group_mins(&[0, 1, 2, 3]).unwrap(), Int32),
+        [None, None, None, Some(1)]
+    );
+    assert_eq!(
+        stat_lanes!(conv.row_group_maxes(&[0, 1, 2, 3]).unwrap(), Int32),
+        [None, None, None, Some(10)]
+    );
+    assert_eq!(
+        stat_flags(&conv.row_group_is_min_exact(&[0, 1, 2, 3]).unwrap()),
+        [None, None, None, Some(true)]
+    );
+    assert_eq!(
+        stat_flags(&conv.row_group_is_max_exact(&[0, 1, 2, 3]).unwrap()),
+        [None, None, None, Some(true)]
+    );
+
+    // On RG 0 and RG 1 (corrupt null_count > 0):
+    // - IsNull -> AllExcluded (never AllMatched!)
+    // - IsNotNull -> AllMatched
+    // - Eq(1) / Eq(1) OR IS NULL -> Partial (bogus bounds dropped, never AllExcluded!)
+    for rg in [0usize, 1] {
+        assert_eq!(
+            eval_single_predicate(
+                &meta,
+                rg,
+                Predicate::IsNull,
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            PruningResult::AllExcluded
+        );
+        assert_eq!(
+            eval_single_predicate(
+                &meta,
+                rg,
+                Predicate::IsNotNull,
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            PruningResult::AllMatched
+        );
+        for null_allowed in [false, true] {
+            assert_eq!(
+                eval_single_predicate(
+                    &meta,
+                    rg,
+                    Predicate::Eq(ScalarValue::Int32(1)),
+                    null_allowed,
+                    false,
+                    StatisticsTrustPolicy::SpecCompliant,
+                ),
+                PruningResult::Partial
+            );
+        }
+    }
+
+    // RG 2 (no stats) & RG 3 (valid bounds, omitted null_count):
+    // schema proves 0 nulls so IsNull excludes and IsNotNull matches.
+    for rg in [2usize, 3] {
+        assert_eq!(
+            eval_single_predicate(
+                &meta,
+                rg,
+                Predicate::IsNull,
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            PruningResult::AllExcluded
+        );
+        assert_eq!(
+            eval_single_predicate(
+                &meta,
+                rg,
+                Predicate::IsNotNull,
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            PruningResult::AllMatched
+        );
+    }
+    assert_eq!(
+        eval_single_predicate(
+            &meta,
+            3,
+            Predicate::Eq(ScalarValue::Int32(99)),
+            true,
+            false,
+            StatisticsTrustPolicy::SpecCompliant,
+        ),
+        PruningResult::AllExcluded
+    );
+
+    // Corrupt page-level ColumnIndex on a REQUIRED column:
+    // - Page 0: null_pages = true, empty bounds, null_count = 10
+    // - Page 1: null_pages = false, bogus bounds [50, 60], null_count = 3 (> 0)
+    // - Page 2: null_pages = false, bogus bounds [50, 60], null_count = -1 (< 0)
+    // - Page 3: null_pages = false, valid bounds [1, 10], null_count = 0
+    // Direct resolve_page_stats and StatisticsConverter must discard bounds on
+    // pages 0..=2 while keeping page 3, and validate_column_index must reject
+    // the ColumnIndex as a whole so prune_pages_attached returns Unchanged.
+    let mut pi_chunk = chunk_with_stats(40, None);
+    pi_chunk.set_data_page_offset(100);
+    pi_chunk.set_total_compressed_size(256);
+    let mut pi_rg = RowGroupMetadata::from_columns([pi_chunk]);
+    pi_rg.set_num_rows(40);
+    let pi_base = make_reader_metadata(
+        Arc::clone(&req_schema),
+        Some("par1"),
+        Some(orders.clone()),
+        vec![pi_rg],
+        SchemaOptions::default(),
+    );
+    let mut oib = OffsetIndexBuilder::new();
+    for page in 0..4i64 {
+        oib.append(100 + page * 64, 64, 10, None);
+    }
+    let oi = Arc::new(oib.build());
+
+    // Sanity check: the OffsetIndex is valid and a clean ColumnIndex actually
+    // prunes pages under prune_pages_attached.
+    let mut valid_cib = ColumnIndexBuilder::new(PhysicalType::INT32);
+    for (lo, hi) in [(1i32, 10i32), (11, 20), (21, 30), (31, 40)] {
+        valid_cib.append(false, &lo.to_le_bytes(), &hi.to_le_bytes(), Some(0), None);
+    }
+    let mut valid_pi = TestPageIndex::default();
+    valid_pi
+        .col
+        .insert((0, 0), Arc::new(valid_cib.build().unwrap()));
+    valid_pi.off.insert((0, 0), Arc::clone(&oi));
+    let meta_valid_pi = pi_base.clone().with_page_index(Arc::new(valid_pi));
+    let plan_eq1_valid = compile_for_meta(&meta_valid_pi, &[col("x").eq(1i32).into()], false);
+    assert!(matches!(
+        prune_pages_attached(&meta_valid_pi, 0, &plan_eq1_valid, &[false], None, false),
+        PageIndexPruning::Selection {
+            pages_skipped: 3,
+            ..
+        }
+    ));
+
+    let mut cib = ColumnIndexBuilder::new(PhysicalType::INT32);
+    cib.append(true, &[], &[], Some(10), None);
+    cib.append(
+        false,
+        &50i32.to_le_bytes(),
+        &60i32.to_le_bytes(),
+        Some(3),
+        None,
+    );
+    cib.append(
+        false,
+        &50i32.to_le_bytes(),
+        &60i32.to_le_bytes(),
+        Some(-1),
+        None,
+    );
+    cib.append(
+        false,
+        &1i32.to_le_bytes(),
+        &10i32.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    let ci = Arc::new(cib.build().unwrap());
+    let mut pi = TestPageIndex::default();
+    pi.col.insert((0, 0), Arc::clone(&ci));
+    pi.off.insert((0, 0), oi);
+    let meta_pi = pi_base.with_page_index(Arc::new(pi));
+
+    for page_idx in 0..3usize {
+        let resolved_page = resolve_page_stats(
+            meta_pi.footer().properties(),
+            0,
+            req_schema.column(0),
+            &ci,
+            page_idx,
+            Some(10),
+        );
+        assert!(!resolved_page.all_null, "page {page_idx}");
+        assert_eq!(resolved_page.null_count, Some(0), "page {page_idx}");
+        assert_eq!(resolved_page.min, None, "page {page_idx}");
+        assert_eq!(resolved_page.max, None, "page {page_idx}");
+        assert_eq!(resolved_page.converter_min, None, "page {page_idx}");
+        assert_eq!(resolved_page.converter_max, None, "page {page_idx}");
+    }
+    let resolved_clean = resolve_page_stats(
+        meta_pi.footer().properties(),
+        0,
+        req_schema.column(0),
+        &ci,
+        3,
+        Some(10),
+    );
+    assert!(!resolved_clean.all_null);
+    assert_eq!(resolved_clean.null_count, Some(0));
+    assert_eq!(
+        resolved_clean.min,
+        Some(crate::stat_bounds::StatValueRef::Int32(1))
+    );
+    assert_eq!(
+        resolved_clean.max,
+        Some(crate::stat_bounds::StatValueRef::Int32(10))
+    );
+
+    let pi_conv = StatisticsConverter::try_new(&meta_pi, 0).unwrap();
+    assert_eq!(
+        stat_lanes!(pi_conv.page_null_counts(0).unwrap().unwrap(), UInt64),
+        [Some(0), Some(0), Some(0), Some(0)]
+    );
+    assert_eq!(
+        stat_lanes!(pi_conv.page_mins(0).unwrap().unwrap(), Int32),
+        [None, None, None, Some(1)]
+    );
+    assert_eq!(
+        stat_lanes!(pi_conv.page_maxes(0).unwrap().unwrap(), Int32),
+        [None, None, None, Some(10)]
+    );
+
+    let plan_eq1 = compile_for_meta(&meta_pi, &[col("x").eq(1i32).into()], false);
+    assert_eq!(
+        prune_pages_attached(&meta_pi, 0, &plan_eq1, &[false], None, false),
+        PageIndexPruning::Unchanged
+    );
+    let plan_is_null = compile_for_meta(&meta_pi, &[col("x").is_null().into()], false);
+    assert_eq!(
+        prune_pages_attached(&meta_pi, 0, &plan_is_null, &[false], None, false),
+        PageIndexPruning::Unchanged
+    );
+
+    // Control: REQUIRED leaf inside an OPTIONAL struct has max_def_level == 1,
+    // so legitimate all-null row groups (`null_count == num_values`) still prune!
+    let opt_struct = SchemaType::Group(
+        SchemaType::group_builder("s")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![SchemaType::Primitive(Arc::new(
+                SchemaType::primitive_builder("x", PhysicalType::INT32)
+                    .with_repetition(Repetition::REQUIRED)
+                    .build()
+                    .unwrap(),
+            ))])
+            .build()
+            .unwrap(),
+    );
+    let nested_schema = schema_with_fields(vec![opt_struct]);
+    assert_eq!(nested_schema.column(0).max_def_level(), 1);
+    let nested_meta = make_reader_metadata(
+        nested_schema,
+        Some("par1"),
+        Some(orders),
+        vec![single_col_rg(
+            10,
+            Some(Statistics::new(None, None).with_null_count(Some(10))),
+        )],
+        SchemaOptions::default(),
+    );
+    let nested_is_null = compile_for_meta(
+        &nested_meta,
+        &[ColumnSelector::path(["s", "x"]).is_null().into()],
+        false,
+    );
+    let nested_eq1 = compile_for_meta(
+        &nested_meta,
+        &[ColumnSelector::path(["s", "x"]).eq(1i32).into()],
+        false,
+    );
+    let mut cache = RowGroupChunkCache::new();
+    let res_null = prune_row_group(
+        nested_meta.footer_view(),
+        0,
+        &mut cache,
+        &nested_is_null,
+        StatisticsTrustPolicy::SpecCompliant,
+    )
+    .unwrap();
+    assert_eq!(res_null.outcome, RowGroupStatsOutcome::AllMatched);
+    let res_eq1 = prune_row_group(
+        nested_meta.footer_view(),
+        0,
+        &mut cache,
+        &nested_eq1,
+        StatisticsTrustPolicy::SpecCompliant,
+    )
+    .unwrap();
+    assert_eq!(res_eq1.outcome, RowGroupStatsOutcome::Excluded);
+}
+
+#[test]
+fn required_float_corrupt_null_count_discards_nan_count_and_bounds() {
+    for is_f64 in [false, true] {
+        let phys = if is_f64 {
+            PhysicalType::DOUBLE
+        } else {
+            PhysicalType::FLOAT
+        };
+        let req_leaf = SchemaType::Primitive(Arc::new(
+            SchemaType::primitive_builder("f", phys)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .unwrap(),
+        ));
+        let schema = schema_with_fields(vec![req_leaf]);
+        assert_eq!(schema.column(0).max_def_level(), 0);
+        let orders = vec![ColumnOrder::IEEE_754_TOTAL_ORDER];
+
+        let (one_stat, nan_stat, one_scalar, neg_inf_scalar, one_bytes, nan_bytes) = if is_f64 {
+            (
+                StatValue::from(1.0f64),
+                StatValue::from(f64::NAN),
+                ScalarValue::Float64(1.0),
+                ScalarValue::Float64(f64::NEG_INFINITY),
+                1.0f64.to_le_bytes().to_vec(),
+                f64::NAN.to_le_bytes().to_vec(),
+            )
+        } else {
+            (
+                StatValue::from(1.0f32),
+                StatValue::from(f32::NAN),
+                ScalarValue::Float32(1.0),
+                ScalarValue::Float32(f32::NEG_INFINITY),
+                1.0f32.to_le_bytes().to_vec(),
+                f32::NAN.to_le_bytes().to_vec(),
+            )
+        };
+
+        // RG 0: corrupt null_count = 1 paired with nan_count = 0 and min = max = 1.0.
+        let rg_zero_nan = Statistics::new(Some(one_stat.clone()), Some(one_stat))
+            .with_null_count(Some(1))
+            .with_nan_count(Some(0));
+        // RG 1: corrupt null_count = 1 paired with nan_count = num_values (10).
+        let rg_all_nan = Statistics::new(Some(nan_stat.clone()), Some(nan_stat))
+            .with_null_count(Some(1))
+            .with_nan_count(Some(10));
+
+        let meta = make_reader_metadata(
+            Arc::clone(&schema),
+            Some("par1"),
+            Some(orders),
+            vec![
+                single_col_rg(10, Some(rg_zero_nan)),
+                single_col_rg(10, Some(rg_all_nan)),
+            ],
+            SchemaOptions::default(),
+        );
+        let footer = meta.footer_view();
+        let descr = schema.column(0);
+
+        for rg in [0usize, 1] {
+            let chunk = footer.try_column(rg, 0).unwrap();
+            let resolved = resolve_row_group_stats(
+                footer.properties(),
+                0,
+                descr,
+                &chunk,
+                StatisticsTrustPolicy::SpecCompliant,
+            );
+            assert!(!resolved.all_null, "is_f64={is_f64} rg={rg}");
+            assert_eq!(resolved.null_count, Some(0), "is_f64={is_f64} rg={rg}");
+            assert_eq!(resolved.nan_count, None, "is_f64={is_f64} rg={rg}");
+            assert!(!resolved.all_non_null_are_nan, "is_f64={is_f64} rg={rg}");
+            assert_eq!(resolved.min, None, "is_f64={is_f64} rg={rg}");
+            assert_eq!(resolved.max, None, "is_f64={is_f64} rg={rg}");
+
+            assert_eq!(
+                eval_single_predicate(
+                    &meta,
+                    rg,
+                    Predicate::IsNull,
+                    false,
+                    false,
+                    StatisticsTrustPolicy::SpecCompliant,
+                ),
+                PruningResult::AllExcluded
+            );
+            assert_eq!(
+                eval_single_predicate(
+                    &meta,
+                    rg,
+                    Predicate::IsNotNull,
+                    false,
+                    false,
+                    StatisticsTrustPolicy::SpecCompliant,
+                ),
+                PruningResult::AllMatched
+            );
+        }
+
+        // RG 0 (`nan_count = 0, min = max = 1.0` with corrupt `null_count = 1`):
+        // `!= 1.0` must not fold to AllExcluded and `>= -inf` must not fold to AllMatched.
+        assert_eq!(
+            eval_single_predicate(
+                &meta,
+                0,
+                Predicate::NotEq(one_scalar.clone()),
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            PruningResult::Partial
+        );
+        assert_eq!(
+            eval_single_predicate(
+                &meta,
+                0,
+                Predicate::Range {
+                    lower: Some((neg_inf_scalar.clone(), true)),
+                    upper: None,
+                },
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            PruningResult::Partial
+        );
+
+        // RG 1 (`nan_count = num_values` with corrupt `null_count = 1`):
+        // `== 1.0` must not fold to AllExcluded via `all_non_null_are_nan`.
+        assert_eq!(
+            eval_single_predicate(
+                &meta,
+                1,
+                Predicate::Eq(one_scalar.clone()),
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            PruningResult::Partial
+        );
+
+        // Page-level ColumnIndex with corrupt null_count (> 0, < 0, and null_page)
+        // paired with nan_count = 0 and nan_count = num_values.
+        let mut cib = ColumnIndexBuilder::new(phys);
+        cib.append(false, &one_bytes, &one_bytes, Some(1), Some(0));
+        cib.append(false, &nan_bytes, &nan_bytes, Some(1), Some(10));
+        cib.append(false, &one_bytes, &one_bytes, Some(-1), Some(0));
+        cib.append(true, &[], &[], Some(10), Some(10));
+        let ci = cib.build().unwrap();
+
+        let compile_pred = |pred: Predicate| {
+            let plan = compile_for_meta(
+                &meta,
+                &[Filter::Pred {
+                    column: ColumnSelector::Leaf(0),
+                    pred,
+                    null_allowed: false,
+                }],
+                false,
+            );
+            let FilterProg::Pred { pred: compiled, .. } = &plan.filters()[0] else {
+                panic!("expected compiled predicate");
+            };
+            compiled.clone()
+        };
+        let compiled_eq1 = compile_pred(Predicate::Eq(one_scalar));
+        let compiled_neq1 = compile_pred(Predicate::NotEq(if is_f64 {
+            ScalarValue::Float64(1.0)
+        } else {
+            ScalarValue::Float32(1.0)
+        }));
+        let compiled_ge_neginf = compile_pred(Predicate::Range {
+            lower: Some((neg_inf_scalar, true)),
+            upper: None,
+        });
+
+        for page_idx in 0..4usize {
+            let resolved =
+                resolve_page_stats(footer.properties(), 0, descr, &ci, page_idx, Some(10));
+            assert!(!resolved.all_null, "is_f64={is_f64} page={page_idx}");
+            assert_eq!(
+                resolved.null_count,
+                Some(0),
+                "is_f64={is_f64} page={page_idx}"
+            );
+            assert_eq!(resolved.nan_count, None, "is_f64={is_f64} page={page_idx}");
+            assert!(
+                !resolved.all_non_null_are_nan,
+                "is_f64={is_f64} page={page_idx}"
+            );
+            assert_eq!(resolved.min, None, "is_f64={is_f64} page={page_idx}");
+            assert_eq!(resolved.max, None, "is_f64={is_f64} page={page_idx}");
+
+            assert_eq!(
+                prune_stats_pred(&compiled_neq1, &resolved),
+                PruningResult::Partial
+            );
+            assert_eq!(
+                prune_stats_pred(&compiled_ge_neginf, &resolved),
+                PruningResult::Partial
+            );
+            assert_eq!(
+                prune_stats_pred(&compiled_eq1, &resolved),
+                PruningResult::Partial
+            );
+        }
+    }
+}
+
+#[test]
+fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
+    use crate::file::footer::RowGroupChunkCache;
+    use par1_format::bloom_filter::Sbbf;
+    use par1_kernel::bloom::hash_bytes;
+
+    let bloom_rg = |num_rows: i64, stats: Option<Statistics>| {
+        let mut c = chunk_with_stats(num_rows, stats);
+        c.set_bloom_filter_offset(Some(200));
+        let mut rg = RowGroupMetadata::from_columns([c]);
+        rg.set_num_rows(num_rows);
+        rg
+    };
+
+    // (a) REQUIRED INT32 with Bloom filter containing `1`: absent stats and
+    // corrupt `null_count > 0` both stay Bloom-eligible even when
+    // `null_allowed = true`, because schema proves 0 nulls.
+    let req_leaf = SchemaType::Primitive(Arc::new(
+        SchemaType::primitive_builder("x", PhysicalType::INT32)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .unwrap(),
+    ));
+    let req_schema = schema_with_fields(vec![req_leaf]);
+    let orders = vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)];
+    let req_meta = make_reader_metadata(
+        Arc::clone(&req_schema),
+        Some("par1"),
+        Some(orders.clone()),
+        vec![
+            bloom_rg(10, None),
+            bloom_rg(
+                10,
+                Some(
+                    Statistics::new(Some(StatValue::from(1i32)), Some(StatValue::from(10i32)))
+                        .with_null_count(Some(10)),
+                ),
+            ),
+            bloom_rg(
+                10,
+                Some(
+                    Statistics::new(Some(StatValue::from(1i32)), Some(StatValue::from(10i32)))
+                        .with_null_count(Some(3)),
+                ),
+            ),
+        ],
+        SchemaOptions::default(),
+    );
+
+    let mut sbbf = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
+    sbbf.insert_hash(hash_bytes(&1i32.to_le_bytes()));
+    let mut by_leaf = HashMap::new();
+    by_leaf.insert(0, sbbf);
+
+    let eq99_or_null = compile_for_meta(
+        &req_meta,
+        &[Filter::Pred {
+            column: ColumnSelector::Leaf(0),
+            pred: Predicate::Eq(ScalarValue::Int32(99)),
+            null_allowed: true,
+        }],
+        false,
+    );
+    let eq1_or_null = compile_for_meta(
+        &req_meta,
+        &[Filter::Pred {
+            column: ColumnSelector::Leaf(0),
+            pred: Predicate::Eq(ScalarValue::Int32(1)),
+            null_allowed: true,
+        }],
+        false,
+    );
+    let mut rg_chunks = RowGroupChunkCache::new();
+    for rg in 0..3usize {
+        assert_eq!(
+            super::bloom::bloom_probe_targets(
+                req_meta.footer_view(),
+                rg,
+                &mut rg_chunks,
+                &eq99_or_null,
+                &[false],
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            vec![0],
+            "REQUIRED rg {rg} must be Bloom-eligible for Eq(99) OR IS NULL"
+        );
+        assert_eq!(
+            super::bloom::probe_bloom(
+                req_meta.footer_view(),
+                rg,
+                &mut rg_chunks,
+                &eq99_or_null,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            super::bloom::BloomPruningResult::Excluded,
+            "REQUIRED rg {rg} must prune Eq(99) OR IS NULL via Bloom"
+        );
+        assert_eq!(
+            super::bloom::probe_bloom(
+                req_meta.footer_view(),
+                rg,
+                &mut rg_chunks,
+                &eq1_or_null,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            super::bloom::BloomPruningResult::Keep
+        );
+    }
+
+    // Control: OPTIONAL INT32 with absent stats or non-zero null_count cannot
+    // prune `Eq(99) OR IS NULL` via Bloom.
+    let opt_leaf = SchemaType::Primitive(Arc::new(
+        SchemaType::primitive_builder("x", PhysicalType::INT32)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap(),
+    ));
+    let opt_schema = schema_with_fields(vec![opt_leaf]);
+    let opt_meta = make_reader_metadata(
+        opt_schema,
+        Some("par1"),
+        Some(orders.clone()),
+        vec![
+            bloom_rg(10, None),
+            bloom_rg(
+                10,
+                Some(Statistics::new(None, None).with_null_count(Some(1))),
+            ),
+        ],
+        SchemaOptions::default(),
+    );
+    let opt_eq99_or_null = compile_for_meta(
+        &opt_meta,
+        &[Filter::Pred {
+            column: ColumnSelector::Leaf(0),
+            pred: Predicate::Eq(ScalarValue::Int32(99)),
+            null_allowed: true,
+        }],
+        false,
+    );
+    let mut opt_chunks = RowGroupChunkCache::new();
+    for rg in 0..2usize {
+        assert!(
+            super::bloom::bloom_probe_targets(
+                opt_meta.footer_view(),
+                rg,
+                &mut opt_chunks,
+                &opt_eq99_or_null,
+                &[false],
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            super::bloom::probe_bloom(
+                opt_meta.footer_view(),
+                rg,
+                &mut opt_chunks,
+                &opt_eq99_or_null,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            super::bloom::BloomPruningResult::Keep
+        );
+    }
+
+    // (b) Narrowed INT32 -> Int8 REQUIRED column: corrupt `null_count > 0`
+    // paired with bogus in-domain bounds [0, 10] discards the bounds, so
+    // `domain_guard` blocks Bloom pruning (unlike the clean control RG).
+    let narrow_leaf = SchemaType::Primitive(Arc::new(
+        SchemaType::primitive_builder("n", PhysicalType::INT32)
+            .with_repetition(Repetition::REQUIRED)
+            .with_logical_type(Some(LogicalType::Integer(IntType {
+                bit_width: 8,
+                is_signed: true,
+            })))
+            .build()
+            .unwrap(),
+    ));
+    let narrow_schema = schema_with_fields(vec![narrow_leaf]);
+    assert_eq!(narrow_schema.column(0).max_def_level(), 0);
+    let narrow_meta = make_reader_metadata(
+        narrow_schema,
+        Some("par1"),
+        Some(orders),
+        vec![
+            // RG 0: corrupt null_count = 3 with bogus in-domain bounds [0, 10].
+            bloom_rg(
+                10,
+                Some(
+                    Statistics::new(Some(StatValue::from(0i32)), Some(StatValue::from(10i32)))
+                        .with_null_count(Some(3)),
+                ),
+            ),
+            // RG 1: clean null_count = 0 with valid in-domain bounds [0, 10].
+            bloom_rg(
+                10,
+                Some(
+                    Statistics::new(Some(StatValue::from(0i32)), Some(StatValue::from(10i32)))
+                        .with_null_count(Some(0)),
+                ),
+            ),
+        ],
+        SchemaOptions::default(),
+    );
+
+    let mut narrow_chunks = RowGroupChunkCache::new();
+    for null_allowed in [false, true] {
+        let narrow_eq99 = compile_for_meta(
+            &narrow_meta,
+            &[Filter::Pred {
+                column: ColumnSelector::Leaf(0),
+                pred: Predicate::Eq(ScalarValue::Int32(99)),
+                null_allowed,
+            }],
+            false,
+        );
+        assert!(
+            super::bloom::bloom_probe_targets(
+                narrow_meta.footer_view(),
+                0,
+                &mut narrow_chunks,
+                &narrow_eq99,
+                &[false],
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap()
+            .is_empty(),
+            "corrupt REQUIRED narrow-int RG must fail domain_guard (null_allowed={null_allowed})"
+        );
+        assert_eq!(
+            super::bloom::probe_bloom(
+                narrow_meta.footer_view(),
+                0,
+                &mut narrow_chunks,
+                &narrow_eq99,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            super::bloom::BloomPruningResult::Keep,
+            "corrupt REQUIRED narrow-int RG must not prune via Bloom (null_allowed={null_allowed})"
+        );
+
+        assert_eq!(
+            super::bloom::bloom_probe_targets(
+                narrow_meta.footer_view(),
+                1,
+                &mut narrow_chunks,
+                &narrow_eq99,
+                &[false],
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            vec![0],
+            "clean REQUIRED narrow-int RG must be Bloom-eligible (null_allowed={null_allowed})"
+        );
+        assert_eq!(
+            super::bloom::probe_bloom(
+                narrow_meta.footer_view(),
+                1,
+                &mut narrow_chunks,
+                &narrow_eq99,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            super::bloom::BloomPruningResult::Excluded,
+            "clean REQUIRED narrow-int RG must prune via Bloom (null_allowed={null_allowed})"
+        );
+    }
+}

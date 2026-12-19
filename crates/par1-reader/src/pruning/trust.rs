@@ -277,16 +277,30 @@ pub(crate) fn resolve_row_group_stats<'a>(
     policy: StatisticsTrustPolicy,
 ) -> ResolvedStats<'a> {
     let is_float = is_float_column(descr);
+    let is_required = descr.max_def_level() == 0;
     let num_values = u64::try_from(chunk.num_values()).ok();
     let Some(stats) = chunk.statistics() else {
         return ResolvedStats {
             num_values,
+            null_count: is_required.then_some(0),
             ..ResolvedStats::unknown(is_float)
         };
     };
 
-    let mut out =
-        ResolvedStats::of_counts(is_float, num_values, stats.null_count(), stats.nan_count());
+    // A leaf with `max_def_level == 0` has no definition levels and cannot
+    // contain NULLs. Any non-zero `null_count` marks this `Statistics` struct
+    // corrupt, so keep `null_count = Some(0)` and drop its bounds and `nan_count`.
+    let raw_null_count = stats.null_count();
+    if is_required && raw_null_count.is_some_and(|nc| nc > 0) {
+        return ResolvedStats {
+            num_values,
+            null_count: Some(0),
+            ..ResolvedStats::unknown(is_float)
+        };
+    }
+
+    let null_count = if is_required { Some(0) } else { raw_null_count };
+    let mut out = ResolvedStats::of_counts(is_float, num_values, null_count, stats.nan_count());
     if out.all_null {
         return out;
     }
@@ -308,11 +322,28 @@ pub(crate) fn resolve_page_stats<'a>(
     page_value_count: Option<u64>,
 ) -> ResolvedStats<'a> {
     let is_float = is_float_column(descr);
+    let is_required = descr.max_def_level() == 0;
     let is_null_page = column_index.is_null_page(page_idx);
-    let null_count = column_index
+    let raw_null_i64 = column_index
         .null_counts()
-        .and_then(|cs| cs.get(page_idx).copied())
-        .and_then(|c| u64::try_from(c).ok());
+        .and_then(|cs| cs.get(page_idx).copied());
+
+    // A leaf with `max_def_level == 0` cannot contain NULLs; treat any
+    // `null_pages[i] == true` or non-zero `null_counts[i]` as corrupt page
+    // statistics and drop its bounds and `nan_count`.
+    if is_required && (is_null_page || raw_null_i64.is_some_and(|nc| nc != 0)) {
+        return ResolvedStats {
+            num_values: page_value_count,
+            null_count: Some(0),
+            ..ResolvedStats::unknown(is_float)
+        };
+    }
+
+    let null_count = if is_required {
+        Some(0)
+    } else {
+        raw_null_i64.and_then(|c| u64::try_from(c).ok())
+    };
     let nan_count = column_index
         .nan_counts()
         .and_then(|cs| cs.get(page_idx).copied())
