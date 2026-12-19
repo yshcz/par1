@@ -135,8 +135,13 @@ pub fn encode_offset_index(out: &mut Vec<u8>, index: &OffsetIndex) -> Result<()>
 ///
 /// The schema list comes from `schema`, and each column chunk's type and path
 /// from its leaf; `write_path_in_schema` decides whether
-/// `ColumnMetaData.path_in_schema` is written. `num_rows` and `column_orders`
-/// are written verbatim from `properties` (callers typically pass the sum of
+/// `ColumnMetaData.path_in_schema` (Thrift field 3, declared `required` in
+/// `parquet.thrift`) is written. Passing `false` produces non-standard footers
+/// that strict Parquet readers — including DuckDB, `parquet-java` (Spark), and
+/// `arrow-cpp` (PyArrow) — reject; only readers that reconstruct leaf paths
+/// from the schema tree (such as `par1` and `arrow-rs`) accept them. Pass
+/// `true` for interoperable Parquet files. `num_rows` and `column_orders` are
+/// written verbatim from `properties` (callers typically pass the sum of
 /// row-group row counts and [`FileProperties::column_orders_for`] the schema).
 ///
 /// Errors, leaving `out` unchanged, if a row group does not have one chunk

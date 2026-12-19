@@ -227,7 +227,17 @@ impl WriteOptions {
         self
     }
 
-    /// Sets whether `path_in_schema` is written on column chunk metadata.
+    /// Sets whether `ColumnMetaData.path_in_schema` is written on column chunk
+    /// metadata (defaults to `true`).
+    ///
+    /// # Compatibility
+    ///
+    /// `ColumnMetaData.path_in_schema` is declared `required` (field 3) in
+    /// `parquet.thrift`. Setting this to `false` produces non-standard footers
+    /// that strict Parquet readers — including DuckDB, `parquet-java` (Spark),
+    /// and `arrow-cpp` (PyArrow) — reject; only readers that reconstruct leaf
+    /// paths from the schema tree (such as `par1` and `arrow-rs`) accept them.
+    /// Keep the default `true` for interoperable Parquet files.
     pub fn with_write_path_in_schema(mut self, enabled: bool) -> Self {
         self.native = self.native.with_write_path_in_schema(enabled);
         self
