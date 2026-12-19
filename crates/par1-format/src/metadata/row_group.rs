@@ -147,6 +147,34 @@ impl ColumnChunkMetadata {
         self.dictionary_page_offset.unwrap_or(self.data_page_offset)
     }
 
+    /// Approximate heap bytes owned by this chunk, excluding `size_of::<Self>()`.
+    pub fn heap_size(&self) -> usize {
+        let mut size = self.file_path.as_ref().map_or(0, String::len)
+            + self
+                .encoding_stats
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
+            + self
+                .repetition_level_histogram
+                .as_ref()
+                .map_or(0, |h| std::mem::size_of_val(h.values()))
+            + self
+                .definition_level_histogram
+                .as_ref()
+                .map_or(0, |h| std::mem::size_of_val(h.values()));
+        if let Some(s) = &self.statistics {
+            size += s
+                .min()
+                .filter(|v| !v.is_inline())
+                .map_or(0, |v| v.as_bytes().len());
+            size += s
+                .max()
+                .filter(|v| !v.is_inline())
+                .map_or(0, |v| v.as_bytes().len());
+        }
+        size
+    }
+
     /// Adds `shift` to the page offsets (data, dictionary and index page),
     /// such as to rebase them from a chunk buffer to the file. Errors,
     /// leaving them unchanged, if an offset would overflow.
@@ -1101,6 +1129,15 @@ pub struct ColumnChunkRef<'a> {
 }
 
 impl<'a> ColumnChunkRef<'a> {
+    #[inline]
+    pub(super) fn from_parts(
+        core: &'a ColumnChunkCore,
+        pools: &'a RowGroupPools,
+        index: usize,
+    ) -> Self {
+        Self { core, pools, index }
+    }
+
     /// The file that holds the chunk, relative to this one; `None` for this
     /// file. Field 1 of `ColumnChunk`.
     #[inline]
@@ -1489,6 +1526,386 @@ impl FusedIterator for ColumnChunkRefs<'_> {}
 impl fmt::Debug for ColumnChunkRefs<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+#[derive(Clone)]
+enum ColumnChunkStorage<'a> {
+    Ref(ColumnChunkRef<'a>),
+    Borrowed(&'a ColumnChunkMetadata),
+    Owned(Box<ColumnChunkMetadata>),
+}
+
+/// Uniform read-only view of one column chunk across eager and lazy footers.
+///
+/// Borrows a [`ColumnChunkRef`] when backed by a materialized
+/// [`DecodedFooter`](super::DecodedFooter), borrows a cached
+/// [`ColumnChunkMetadata`] when held inside a row group's working cache, or
+/// owns a lazily decoded [`ColumnChunkMetadata`] returned by
+/// [`FooterView::try_column`](super::FooterView::try_column).
+#[derive(Clone)]
+pub struct ColumnChunk<'a>(ColumnChunkStorage<'a>);
+
+impl<'a> ColumnChunk<'a> {
+    /// Creates a view borrowing `chunk` from a materialized [`RowGroupMetadata`].
+    #[inline]
+    pub fn from_ref(chunk: ColumnChunkRef<'a>) -> Self {
+        Self(ColumnChunkStorage::Ref(chunk))
+    }
+
+    /// Creates a view borrowing an owned [`ColumnChunkMetadata`].
+    #[inline]
+    pub fn from_metadata_ref(chunk: &'a ColumnChunkMetadata) -> Self {
+        Self(ColumnChunkStorage::Borrowed(chunk))
+    }
+
+    /// Creates a view owning a lazily decoded [`ColumnChunkMetadata`].
+    #[inline]
+    pub fn from_owned(chunk: ColumnChunkMetadata) -> Self {
+        Self(ColumnChunkStorage::Owned(Box::new(chunk)))
+    }
+
+    /// Reborrows this view cheaply without cloning an owned chunk.
+    #[inline]
+    pub fn as_borrowed(&self) -> ColumnChunk<'_> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => ColumnChunk(ColumnChunkStorage::Ref(*r)),
+            ColumnChunkStorage::Borrowed(m) => ColumnChunk(ColumnChunkStorage::Borrowed(m)),
+            ColumnChunkStorage::Owned(m) => ColumnChunk(ColumnChunkStorage::Borrowed(m)),
+        }
+    }
+
+    /// Converts this view into a standalone owned [`ColumnChunkMetadata`],
+    /// moving without cloning when already owned.
+    #[inline]
+    pub fn into_owned(self) -> ColumnChunkMetadata {
+        match self.0 {
+            ColumnChunkStorage::Ref(r) => r.to_owned(),
+            ColumnChunkStorage::Borrowed(m) => m.clone(),
+            ColumnChunkStorage::Owned(m) => *m,
+        }
+    }
+
+    /// Copies this view into a standalone owned [`ColumnChunkMetadata`].
+    #[inline]
+    pub fn to_owned(&self) -> ColumnChunkMetadata {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.to_owned(),
+            ColumnChunkStorage::Borrowed(m) => (*m).clone(),
+            ColumnChunkStorage::Owned(m) => (**m).clone(),
+        }
+    }
+
+    /// The file that holds the chunk, relative to this one; `None` for this
+    /// file. Field 1 of `ColumnChunk`.
+    #[inline]
+    pub fn file_path(&self) -> Option<&str> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.file_path(),
+            ColumnChunkStorage::Borrowed(m) => m.file_path(),
+            ColumnChunkStorage::Owned(m) => m.file_path(),
+        }
+    }
+
+    /// Deprecated; writers set 0. Field 2 of `ColumnChunk`.
+    #[inline]
+    pub fn file_offset(&self) -> i64 {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.file_offset(),
+            ColumnChunkStorage::Borrowed(m) => m.file_offset(),
+            ColumnChunkStorage::Owned(m) => m.file_offset(),
+        }
+    }
+
+    /// The compression codec of the pages.
+    #[inline]
+    pub fn compression(&self) -> CompressionCodec {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.compression(),
+            ColumnChunkStorage::Borrowed(m) => m.compression(),
+            ColumnChunkStorage::Owned(m) => m.compression(),
+        }
+    }
+
+    /// The bitmask of encodings of the pages, levels included.
+    #[inline]
+    pub fn encodings_mask(&self) -> EncodingMask {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.encodings_mask(),
+            ColumnChunkStorage::Borrowed(m) => m.encodings_mask(),
+            ColumnChunkStorage::Owned(m) => m.encodings_mask(),
+        }
+    }
+
+    /// The encodings of the pages, in the order of their codes.
+    #[inline]
+    pub fn encodings(&self) -> impl Iterator<Item = Encoding> + use<> {
+        self.encodings_mask().encodings()
+    }
+
+    /// The number of values, nulls included.
+    #[inline]
+    pub fn num_values(&self) -> i64 {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.num_values(),
+            ColumnChunkStorage::Borrowed(m) => m.num_values(),
+            ColumnChunkStorage::Owned(m) => m.num_values(),
+        }
+    }
+
+    /// The size of the pages, headers included, before compression.
+    #[inline]
+    pub fn total_uncompressed_size(&self) -> i64 {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.total_uncompressed_size(),
+            ColumnChunkStorage::Borrowed(m) => m.total_uncompressed_size(),
+            ColumnChunkStorage::Owned(m) => m.total_uncompressed_size(),
+        }
+    }
+
+    /// The size of the pages, headers included, as written.
+    #[inline]
+    pub fn total_compressed_size(&self) -> i64 {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.total_compressed_size(),
+            ColumnChunkStorage::Borrowed(m) => m.total_compressed_size(),
+            ColumnChunkStorage::Owned(m) => m.total_compressed_size(),
+        }
+    }
+
+    /// The offset of the first data page.
+    #[inline]
+    pub fn data_page_offset(&self) -> i64 {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.data_page_offset(),
+            ColumnChunkStorage::Borrowed(m) => m.data_page_offset(),
+            ColumnChunkStorage::Owned(m) => m.data_page_offset(),
+        }
+    }
+
+    /// The offset of the first page: the dictionary page if there is one,
+    /// else the first data page.
+    #[inline]
+    pub fn start_offset(&self) -> i64 {
+        self.dictionary_page_offset()
+            .unwrap_or_else(|| self.data_page_offset())
+    }
+
+    /// The offset of the index page, if any.
+    #[inline]
+    pub fn index_page_offset(&self) -> Option<i64> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.index_page_offset(),
+            ColumnChunkStorage::Borrowed(m) => m.index_page_offset(),
+            ColumnChunkStorage::Owned(m) => m.index_page_offset(),
+        }
+    }
+
+    /// The offset of the dictionary page, if any.
+    #[inline]
+    pub fn dictionary_page_offset(&self) -> Option<i64> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.dictionary_page_offset(),
+            ColumnChunkStorage::Borrowed(m) => m.dictionary_page_offset(),
+            ColumnChunkStorage::Owned(m) => m.dictionary_page_offset(),
+        }
+    }
+
+    /// The statistics of the chunk.
+    #[inline]
+    pub fn statistics(&self) -> Option<&Statistics> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.statistics(),
+            ColumnChunkStorage::Borrowed(m) => m.statistics(),
+            ColumnChunkStorage::Owned(m) => m.statistics(),
+        }
+    }
+
+    /// The number of pages of each page type and encoding.
+    #[inline]
+    pub fn encoding_stats(&self) -> Option<&[PageEncodingStats]> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.encoding_stats(),
+            ColumnChunkStorage::Borrowed(m) => m.encoding_stats(),
+            ColumnChunkStorage::Owned(m) => m.encoding_stats(),
+        }
+    }
+
+    /// The file offset of the bloom filter.
+    #[inline]
+    pub fn bloom_filter_offset(&self) -> Option<i64> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.bloom_filter_offset(),
+            ColumnChunkStorage::Borrowed(m) => m.bloom_filter_offset(),
+            ColumnChunkStorage::Owned(m) => m.bloom_filter_offset(),
+        }
+    }
+
+    /// The length of the bloom filter, header included.
+    #[inline]
+    pub fn bloom_filter_length(&self) -> Option<i32> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.bloom_filter_length(),
+            ColumnChunkStorage::Borrowed(m) => m.bloom_filter_length(),
+            ColumnChunkStorage::Owned(m) => m.bloom_filter_length(),
+        }
+    }
+
+    /// The total length of the `BYTE_ARRAY` values, without their length
+    /// prefixes (`SizeStatistics`).
+    #[inline]
+    pub fn unencoded_byte_array_data_bytes(&self) -> Option<i64> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.unencoded_byte_array_data_bytes(),
+            ColumnChunkStorage::Borrowed(m) => m.unencoded_byte_array_data_bytes(),
+            ColumnChunkStorage::Owned(m) => m.unencoded_byte_array_data_bytes(),
+        }
+    }
+
+    /// The repetition level histogram (`SizeStatistics`).
+    #[inline]
+    pub fn repetition_level_histogram(&self) -> Option<&[i64]> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.repetition_level_histogram(),
+            ColumnChunkStorage::Borrowed(m) => m.repetition_level_histogram().map(|h| h.values()),
+            ColumnChunkStorage::Owned(m) => m.repetition_level_histogram().map(|h| h.values()),
+        }
+    }
+
+    /// The definition level histogram (`SizeStatistics`).
+    #[inline]
+    pub fn definition_level_histogram(&self) -> Option<&[i64]> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.definition_level_histogram(),
+            ColumnChunkStorage::Borrowed(m) => m.definition_level_histogram().map(|h| h.values()),
+            ColumnChunkStorage::Owned(m) => m.definition_level_histogram().map(|h| h.values()),
+        }
+    }
+
+    /// The file offset of the offset index.
+    #[inline]
+    pub fn offset_index_offset(&self) -> Option<i64> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.offset_index_offset(),
+            ColumnChunkStorage::Borrowed(m) => m.offset_index_offset(),
+            ColumnChunkStorage::Owned(m) => m.offset_index_offset(),
+        }
+    }
+
+    /// The length of the offset index.
+    #[inline]
+    pub fn offset_index_length(&self) -> Option<i32> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.offset_index_length(),
+            ColumnChunkStorage::Borrowed(m) => m.offset_index_length(),
+            ColumnChunkStorage::Owned(m) => m.offset_index_length(),
+        }
+    }
+
+    /// The file offset of the column index.
+    #[inline]
+    pub fn column_index_offset(&self) -> Option<i64> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.column_index_offset(),
+            ColumnChunkStorage::Borrowed(m) => m.column_index_offset(),
+            ColumnChunkStorage::Owned(m) => m.column_index_offset(),
+        }
+    }
+
+    /// The length of the column index.
+    #[inline]
+    pub fn column_index_length(&self) -> Option<i32> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.column_index_length(),
+            ColumnChunkStorage::Borrowed(m) => m.column_index_length(),
+            ColumnChunkStorage::Owned(m) => m.column_index_length(),
+        }
+    }
+}
+
+impl<'a> From<ColumnChunkRef<'a>> for ColumnChunk<'a> {
+    #[inline]
+    fn from(chunk: ColumnChunkRef<'a>) -> Self {
+        Self::from_ref(chunk)
+    }
+}
+
+impl<'a> From<&'a ColumnChunkMetadata> for ColumnChunk<'a> {
+    #[inline]
+    fn from(chunk: &'a ColumnChunkMetadata) -> Self {
+        Self::from_metadata_ref(chunk)
+    }
+}
+
+impl From<ColumnChunkMetadata> for ColumnChunk<'_> {
+    #[inline]
+    fn from(chunk: ColumnChunkMetadata) -> Self {
+        Self::from_owned(chunk)
+    }
+}
+
+impl PartialEq for ColumnChunk<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.file_path() == other.file_path()
+            && self.file_offset() == other.file_offset()
+            && self.compression() == other.compression()
+            && self.encodings_mask() == other.encodings_mask()
+            && self.num_values() == other.num_values()
+            && self.total_uncompressed_size() == other.total_uncompressed_size()
+            && self.total_compressed_size() == other.total_compressed_size()
+            && self.data_page_offset() == other.data_page_offset()
+            && self.index_page_offset() == other.index_page_offset()
+            && self.dictionary_page_offset() == other.dictionary_page_offset()
+            && self.statistics() == other.statistics()
+            && self.encoding_stats() == other.encoding_stats()
+            && self.bloom_filter_offset() == other.bloom_filter_offset()
+            && self.bloom_filter_length() == other.bloom_filter_length()
+            && self.unencoded_byte_array_data_bytes() == other.unencoded_byte_array_data_bytes()
+            && self.repetition_level_histogram() == other.repetition_level_histogram()
+            && self.definition_level_histogram() == other.definition_level_histogram()
+            && self.offset_index_offset() == other.offset_index_offset()
+            && self.offset_index_length() == other.offset_index_length()
+            && self.column_index_offset() == other.column_index_offset()
+            && self.column_index_length() == other.column_index_length()
+    }
+}
+
+impl Eq for ColumnChunk<'_> {}
+
+impl fmt::Debug for ColumnChunk<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ColumnChunk")
+            .field("file_path", &self.file_path())
+            .field("file_offset", &self.file_offset())
+            .field("compression", &self.compression())
+            .field("encodings", &self.encodings_mask())
+            .field("num_values", &self.num_values())
+            .field("total_uncompressed_size", &self.total_uncompressed_size())
+            .field("total_compressed_size", &self.total_compressed_size())
+            .field("data_page_offset", &self.data_page_offset())
+            .field("index_page_offset", &self.index_page_offset())
+            .field("dictionary_page_offset", &self.dictionary_page_offset())
+            .field("statistics", &self.statistics())
+            .field("encoding_stats", &self.encoding_stats())
+            .field("bloom_filter_offset", &self.bloom_filter_offset())
+            .field("bloom_filter_length", &self.bloom_filter_length())
+            .field(
+                "unencoded_byte_array_data_bytes",
+                &self.unencoded_byte_array_data_bytes(),
+            )
+            .field(
+                "repetition_level_histogram",
+                &self.repetition_level_histogram(),
+            )
+            .field(
+                "definition_level_histogram",
+                &self.definition_level_histogram(),
+            )
+            .field("offset_index_offset", &self.offset_index_offset())
+            .field("offset_index_length", &self.offset_index_length())
+            .field("column_index_offset", &self.column_index_offset())
+            .field("column_index_length", &self.column_index_length())
+            .finish()
     }
 }
 

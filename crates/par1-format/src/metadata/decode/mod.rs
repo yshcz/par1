@@ -93,6 +93,7 @@
 //! (see [`schema_from_elements`](crate::schema::schema_from_elements)).
 
 mod footer;
+mod lazy;
 mod page_index;
 mod row_group;
 mod schema;
@@ -101,6 +102,9 @@ mod skip;
 pub use footer::{
     FOOTER_TAIL_LEN, FileSummary, FooterLocation, decode_file_summary, decode_footer,
     decode_footer_body, locate_footer,
+};
+pub use lazy::{
+    ChunkIndexLocations, RowGroupSummary, ThriftFooter, decode_lazy_footer, decode_lazy_footer_body,
 };
 pub use page_index::{
     column_index_range, decode_column_index, decode_leaf_column_index, decode_offset_index,

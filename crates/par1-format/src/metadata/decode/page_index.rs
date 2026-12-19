@@ -8,8 +8,8 @@ use super::{DecodeResult, Fields, capacity, invalid, read_i64_list, require};
 use crate::errors::{ParquetError, Result};
 use crate::metadata::fields::*;
 use crate::metadata::{
-    ColumnChunkRef, ColumnIndex, DecodedFooter, OffsetIndex, PageIndexSet, PageIndexTable,
-    PageLocation, RowGroupMetadata,
+    ColumnChunk, ColumnChunkRef, ColumnIndex, DecodedFooter, OffsetIndex, PageIndexSet,
+    PageIndexTable, PageLocation, RowGroupMetadata,
 };
 use crate::schema::ColumnDescriptor;
 use crate::statistics::{cut_to_width, fixed_width};
@@ -452,7 +452,11 @@ fn read_page_location_slow(r: &mut Decoder<'_>) -> DecodeResult<PageLocation> {
 
 /// The file range of an index from its offset and length: `None` unless
 /// both are set; an error if either is negative.
-fn index_range(offset: Option<i64>, length: Option<i32>, what: &str) -> Result<Option<Range<u64>>> {
+pub(super) fn index_range(
+    offset: Option<i64>,
+    length: Option<i32>,
+    what: &str,
+) -> Result<Option<Range<u64>>> {
     let (Some(offset), Some(length)) = (offset, length) else {
         return Ok(None);
     };
@@ -467,7 +471,8 @@ fn index_range(offset: Option<i64>, length: Option<i32>, what: &str) -> Result<O
 
 /// The file range of the column index of `chunk`, if it has one. Errors if
 /// the offset or the length is negative.
-pub fn column_index_range(chunk: ColumnChunkRef<'_>) -> Result<Option<Range<u64>>> {
+pub fn column_index_range<'a>(chunk: impl Into<ColumnChunk<'a>>) -> Result<Option<Range<u64>>> {
+    let chunk = chunk.into();
     index_range(
         chunk.column_index_offset(),
         chunk.column_index_length(),
@@ -477,7 +482,8 @@ pub fn column_index_range(chunk: ColumnChunkRef<'_>) -> Result<Option<Range<u64>
 
 /// The file range of the offset index of `chunk`, if it has one. Errors if
 /// the offset or the length is negative.
-pub fn offset_index_range(chunk: ColumnChunkRef<'_>) -> Result<Option<Range<u64>>> {
+pub fn offset_index_range<'a>(chunk: impl Into<ColumnChunk<'a>>) -> Result<Option<Range<u64>>> {
+    let chunk = chunk.into();
     index_range(
         chunk.offset_index_offset(),
         chunk.offset_index_length(),
@@ -508,8 +514,8 @@ fn check_disjoint_indexes(row_groups: &[RowGroupMetadata]) -> Result<()> {
             // A negative location is reported when it is decoded.
             .filter_map(move |c| range(c).ok().flatten())
     };
-    let mut column = ranges(column_index_range).peekable();
-    let mut offset = ranges(offset_index_range).peekable();
+    let mut column = ranges(|c| column_index_range(c)).peekable();
+    let mut offset = ranges(|c| offset_index_range(c)).peekable();
     let mut end = 0;
     let in_order = std::iter::from_fn(|| match (column.peek(), offset.peek()) {
         (Some(c), Some(o)) if o.start < c.start => offset.next(),
@@ -525,8 +531,8 @@ fn check_disjoint_indexes(row_groups: &[RowGroupMetadata]) -> Result<()> {
         return Ok(());
     }
 
-    let mut all: Vec<_> = ranges(column_index_range)
-        .chain(ranges(offset_index_range))
+    let mut all: Vec<_> = ranges(|c| column_index_range(c))
+        .chain(ranges(|c| offset_index_range(c)))
         .collect();
     // Compact in-place heapsort avoids pulling `core::slice::sort` into this
     // cold overlap-check path while preserving `O(n log n)` worst-case bounds.
