@@ -3302,6 +3302,176 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
 }
 
 #[test]
+fn interval_daytime_rejects_value_predicates_and_preserves_null_and_hook_filters() {
+    use arrow_buffer::IntervalDayTime;
+    use arrow_schema::IntervalUnit;
+    use par1_format::errors::ParquetErrorKind;
+
+    // Build a Parquet INTERVAL (FIXED_LEN_BYTE_ARRAY(12), ConvertedType::INTERVAL)
+    // file with 1 day, 256 days, 0 days 500ms, negative interval, and NULL.
+    let schema = schema_of(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("iv", DataType::Interval(IntervalUnit::DayTime), true),
+    ]);
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
+            Arc::new(IntervalDayTimeArray::from(vec![
+                Some(IntervalDayTime::new(1, 0)),
+                Some(IntervalDayTime::new(256, 0)),
+                Some(IntervalDayTime::new(0, 500)),
+                Some(IntervalDayTime::new(-2, -100)),
+                None,
+            ])),
+        ],
+    )
+    .unwrap();
+    let bytes = write_parquet_rgs(&[batch]);
+
+    // Retarget INTERVAL to Interval(DayTime) (unfiltered read keeps all 5 rows).
+    let file = ParquetFile::open(&bytes, OpenOptions::default())
+        .unwrap()
+        .with_requested_schema(Arc::clone(&schema))
+        .unwrap();
+    let unfiltered: Vec<RecordBatch> = file
+        .scan(ScanOptions::new())
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(unfiltered.len(), 1);
+    assert_eq!(unfiltered[0].num_rows(), 5);
+
+    // Value predicates (especially ordered ranges that previously used unsigned
+    // big-endian byte order on little-endian `(days, milliseconds)`) must fail
+    // with InvalidInput instead of returning wrong rows.
+    let mut one_day = [0u8; 8];
+    one_day[0..4].copy_from_slice(&1i32.to_le_bytes());
+    one_day[4..8].copy_from_slice(&0i32.to_le_bytes());
+    let one_day_scalar = ScalarValue::Bytes(Bytes::copy_from_slice(&one_day));
+    for cond in [
+        col("iv").gt(one_day_scalar.clone()),
+        col("iv").lt(one_day_scalar.clone()),
+        col("iv").ge(one_day_scalar.clone()),
+        col("iv").le(one_day_scalar.clone()),
+        col("iv").eq(one_day_scalar.clone()),
+        col("iv").ne(one_day_scalar.clone()),
+        col("iv").is_in([one_day_scalar.clone()]),
+        col("iv").not_in([one_day_scalar]),
+        col("iv").starts_with([1u8, 0]),
+    ] {
+        let Err(err) = file.scan(ScanOptions::new().with_filter(cond.clone())) else {
+            panic!("Interval(DayTime) must reject value predicate {cond:?}");
+        };
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "expected InvalidInput for {cond:?}, got {err}"
+        );
+    }
+
+    // IsNull / IsNotNull continue to work end-to-end on Interval(DayTime).
+    let collect_ids = |batches: Vec<RecordBatch>| -> Vec<i32> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect()
+    };
+    let null_batches: Vec<_> = file
+        .scan(ScanOptions::new().with_filter(col("iv").is_null()))
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(collect_ids(null_batches), vec![5]);
+
+    let non_null_batches: Vec<_> = file
+        .scan(ScanOptions::new().with_filter(col("iv").is_not_null()))
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(collect_ids(non_null_batches), vec![1, 2, 3, 4]);
+
+    // Callers with domain-specific interval ordering can still use Filter::Column.
+    struct GtOneDay;
+    impl ArrayFilter for GtOneDay {
+        fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
+            let arr = values
+                .as_any()
+                .downcast_ref::<IntervalDayTimeArray>()
+                .unwrap();
+            Ok(BooleanArray::from_iter((0..arr.len()).map(|i| {
+                if arr.is_null(i) {
+                    Some(false)
+                } else {
+                    let v = arr.value(i);
+                    Some((v.days, v.milliseconds) > (1, 0))
+                }
+            })))
+        }
+    }
+    let gt_one_day = Filter::Column {
+        column: col("iv"),
+        filter: Arc::new(GtOneDay),
+    };
+    let custom_batches: Vec<_> = file
+        .scan(ScanOptions::new().with_filter(gt_one_day))
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(collect_ids(custom_batches), vec![2]);
+
+    // YearMonth intervals (single signed i32 month unit) remain filterable with
+    // exact signed integer ordering (e.g. 256 months > 1 month, -12 months < 1 month).
+    let ym_schema = schema_of(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("ym", DataType::Interval(IntervalUnit::YearMonth), true),
+    ]);
+    let ym_batch = RecordBatch::try_new(
+        Arc::clone(&ym_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+            Arc::new(IntervalYearMonthArray::from(vec![
+                Some(1),
+                Some(256),
+                Some(-12),
+                None,
+            ])),
+        ],
+    )
+    .unwrap();
+    let ym_bytes = write_parquet_rgs(&[ym_batch]);
+    let ym_file = ParquetFile::open(&ym_bytes, OpenOptions::default())
+        .unwrap()
+        .with_requested_schema(ym_schema)
+        .unwrap();
+    let ym_gt: Vec<_> = ym_file
+        .scan(ScanOptions::new().with_filter(col("ym").gt(1i32)))
+        .unwrap()
+        .into_reader(ym_bytes.clone())
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(collect_ids(ym_gt), vec![2]);
+    let ym_lt: Vec<_> = ym_file
+        .scan(ScanOptions::new().with_filter(col("ym").lt(1i32)))
+        .unwrap()
+        .into_reader(ym_bytes)
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(collect_ids(ym_lt), vec![3]);
+}
+
+#[test]
 fn timestamp_timezone_retargeting_matches_filter_semantics() {
     use arrow_array::TimestampMicrosecondArray;
     use arrow_schema::TimeUnit;

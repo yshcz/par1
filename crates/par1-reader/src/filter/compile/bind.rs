@@ -169,7 +169,7 @@ pub(super) fn bind_predicate(
         IrType::Binary | IrType::LargeBinary | IrType::BinaryView => {
             bind_bytes(predicate, null_allowed, None, false)
         }
-        IrType::FixedSizeBinary(_) | IrType::Uuid | IrType::Interval(IntervalUnit::DayTime) => {
+        IrType::FixedSizeBinary(_) | IrType::Uuid => {
             bind_bytes(predicate, null_allowed, fixed_byte_width(val_ty), false)
         }
         other => Err(ParquetError::invalid_input_fmt(format_args!(
