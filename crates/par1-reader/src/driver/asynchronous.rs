@@ -163,9 +163,9 @@ impl ParquetScan {
 ///
 /// ```no_run
 /// # async fn example(source: Box<dyn par1_reader::AsyncReadAt>) -> par1_reader::Result<()> {
-/// use par1_reader::{AsyncParquetReader, Projection, ScanOptions};
+/// use par1_reader::{AsyncParquetReader, Columns, ScanOptions};
 ///
-/// let options = ScanOptions::new().with_projection(Projection::names(["id"]));
+/// let options = ScanOptions::new().with_columns(Columns::names(["id"]));
 /// let mut reader = AsyncParquetReader::open_with(source, options).await?;
 /// while let Some(batch) = reader.next_batch().await? {
 ///     let _rows = batch.num_rows();

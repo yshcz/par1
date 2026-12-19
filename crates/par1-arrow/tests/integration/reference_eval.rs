@@ -16,7 +16,7 @@
 //!   `LargeBinary`/`BinaryView`/`FixedSizeBinary`/`Dictionary`.
 //! - All four `Filter` variants (`Column`, `ColumnEval`, `DynamicColumn`,
 //!   `Batch`), `Projection::None`, partial nested projections, and
-//!   discontinuous `RowSelection` + duplicate/reordered `RowGroupSpec` +
+//!   discontinuous `RowSelection` + duplicate/reordered `GroupRows` +
 //!   global `offset`/`limit`.
 
 use crate::common;
@@ -31,8 +31,8 @@ use arrow_buffer::{IntervalDayTime, NullBuffer, OffsetBuffer, ScalarBuffer, i256
 use arrow_schema::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use bytes::Bytes;
 use common::reference_eval::{
-    ReferenceQuery, assert_arrays_eq_exact, assert_batches_eq_exact, eval_predicate_on_array,
-    evaluate_batches, evaluate_file, schema_of,
+    RefGroupEntry, ReferenceQuery, assert_arrays_eq_exact, assert_batches_eq_exact,
+    eval_predicate_on_array, evaluate_batches, evaluate_file, schema_of,
 };
 use par1_arrow::reader::*;
 use parquet::arrow::ArrowWriter;
@@ -481,7 +481,7 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_projection(Projection::paths([["s", "y"]]))
+            .with_columns(Columns::paths([["s", "y"]]))
             .with_filter(Filter::Pred {
                 column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
                 pred: Predicate::Eq(ScalarValue::Int32(0)),
@@ -873,7 +873,7 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
 
     // Filter::Batch: x + y >= 12 (NULL when x is NULL -> counts as false).
     let batch_filter = Filter::Batch {
-        projection: Projection::names(["x", "y"]),
+        columns: Columns::names(["x", "y"]),
         filter: Arc::new(|b: &RecordBatch| {
             let x = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
             let y = b.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
@@ -900,7 +900,7 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_projection(Projection::None)
+            .with_columns(Columns::None)
             .with_filter(Filter::Pred {
                 column: ColumnSelector::Name("y".into()),
                 pred: Predicate::Range {
@@ -923,19 +923,19 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     // Pre-offset stream: [13, 14, 11, 12, 0, 3].
     // With offset = 2 (consumes all of plan entry 0!), limit = 3 => [11, 12, 0]!
     let plan = vec![
-        RowGroupSpec::all(1).with_selection(RowSelection::from_ranges(5, [0..1, 3..5])),
-        RowGroupSpec::all(1)
-            .with_selection(RowSelection::from_ranges(5, std::iter::once(1..3)))
+        RefGroupEntry::all(1).with_ranges([0..1, 3..5]),
+        RefGroupEntry::all(1)
+            .with_ranges(std::iter::once(1..3))
             .with_apply_filters(false),
-        RowGroupSpec::all(0)
-            .with_selection(RowSelection::from_ranges(4, [0..1, 3..4]))
+        RefGroupEntry::all(0)
+            .with_ranges([0..1, 3..4])
             .with_apply_filters(false),
     ];
     let res_plan = evaluate_file(
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_row_group_specs(plan)
+            .with_entries(plan)
             .with_filter(Filter::Pred {
                 column: ColumnSelector::Name("x".into()),
                 pred: Predicate::Range {

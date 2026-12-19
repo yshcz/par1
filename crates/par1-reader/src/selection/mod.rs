@@ -1,11 +1,6 @@
-//! Row-level selection masks ([`RowSelection`], [`RowSelector`]) representing
-//! selected and skipped rows within a single row group.
-//!
-//! Pass selections to a read plan via
-//! [`RowGroupSpec::with_selection`](crate::RowGroupSpec::with_selection) and
-//! [`ScanOptions::with_row_group_specs`](crate::ScanOptions::with_row_group_specs)
-//! to restrict decoding to specific row ranges (for example after external
-//! index lookup or page-index pruning).
+//! Internal row-level selection masks ([`RowSelection`], [`SelectionCursor`],
+//! [`WindowSelection`]) representing selected and skipped rows within a single
+//! row group.
 
 mod cursor;
 mod mask;
@@ -25,18 +20,11 @@ pub(crate) use window::WindowSelection;
 use std::ops::Range;
 use std::sync::Arc;
 
+use par1_ir::BitBuf;
+#[cfg(test)]
+use par1_ir::BitSlice;
 use par1_ir::bit::{BitChunks, low_bits, select_nth_set};
 use par1_ir::bitmap::{BitBuilder, BitWriter};
-use par1_ir::{BitBuf, BitSlice};
-
-/// One run of a [`RowSelection`]: `count` rows, skipped or selected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowSelector {
-    /// The number of rows.
-    pub count: usize,
-    /// Whether the rows are skipped (`true`) or selected (`false`).
-    pub skip: bool,
-}
 
 /// Representation-aware backing storage of [`RowSelection`].
 ///
@@ -70,36 +58,16 @@ impl Default for SelectionRepr {
     }
 }
 
-/// The rows of one row group to read, in row-group-local coordinates (row 0
-/// is the row group's first row; there are no file-global selections).
+/// Internal row-group-local selection covering [`total_rows`](Self::total_rows)
+/// rows (row 0 is the row group's first row).
 ///
-/// It covers [`total_rows`](Self::total_rows) rows, each selected or not. Two
-/// selections covering the same length and selecting the same rows compare
-/// equal regardless of internal representation. The binary operations accept
+/// Two selections covering the same length and selecting the same rows compare
+/// equal regardless of internal representation. Binary operations accept
 /// selections of different lengths: a row past the end of a selection counts
-/// as not selected. A selection never covers more than `usize::MAX` rows; rows
-/// past that are dropped. A selection of zero rows is [`none(0)`](Self::none),
-/// which is also [`all(0)`](Self::all) and the default.
-///
-/// # Example
-///
-/// ```
-/// use par1_reader::RowSelection;
-///
-/// // Select rows 1..5 and 8..10 out of a 10-row group (6 rows selected).
-/// let base = RowSelection::from_ranges(10, [1..5, 8..10]);
-/// let window = RowSelection::from_ranges(10, [2..9]);
-///
-/// // Rows selected by both: 2..5 and 8..9 (4 rows).
-/// let both = base.intersect(&window);
-/// assert_eq!(both.selected_rows(), 4);
-///
-/// // Refine relative to `both`'s 4 selected rows: keep the 2nd and 4th (rows 3 and 8).
-/// let refined = both.and_then(&RowSelection::from_ranges(4, [1..2, 3..4]));
-/// assert_eq!(refined, RowSelection::from_ranges(10, [3..4, 8..9]));
-/// ```
+/// as not selected. A selection of zero rows is [`none(0)`](Self::none), which
+/// is also [`all(0)`](Self::all) and the default.
 #[derive(Debug, Clone, Default)]
-pub struct RowSelection {
+pub(crate) struct RowSelection {
     repr: SelectionRepr,
 }
 
@@ -142,7 +110,7 @@ impl Eq for RowSelection {}
 impl RowSelection {
     /// All of `num_rows` rows.
     #[inline]
-    pub fn all(num_rows: usize) -> Self {
+    pub(crate) fn all(num_rows: usize) -> Self {
         if num_rows == 0 {
             Self::none(0)
         } else {
@@ -154,7 +122,7 @@ impl RowSelection {
 
     /// None of `num_rows` rows.
     #[inline]
-    pub fn none(num_rows: usize) -> Self {
+    pub(crate) fn none(num_rows: usize) -> Self {
         Self {
             repr: SelectionRepr::None(num_rows),
         }
@@ -181,7 +149,7 @@ impl RowSelection {
 
     /// Normalizes a pre-validated list of strictly ascending, non-empty,
     /// non-adjacent ranges inside `0..total_rows`.
-    fn from_normalized_ranges(total_rows: usize, ranges: Vec<Range<usize>>) -> Self {
+    pub(crate) fn from_normalized_ranges(total_rows: usize, ranges: Vec<Range<usize>>) -> Self {
         debug_assert!(
             ranges
                 .iter()
@@ -205,7 +173,7 @@ impl RowSelection {
     /// Collapses immediately to [`Self::none`] or [`Self::all`] when the
     /// bitmap is empty or already carries a verified all-zero / all-one count.
     #[inline]
-    pub fn from_bit_buf(bits: BitBuf) -> Self {
+    pub(crate) fn from_bit_buf(bits: BitBuf) -> Self {
         let len = bits.len();
         if len == 0 {
             return Self::none(0);
@@ -234,34 +202,12 @@ impl RowSelection {
         matches!(&self.repr, SelectionRepr::Bitmap(bits) if bits.known_set_count().is_none())
     }
 
-    /// The selection of these runs, in order. Empty runs are dropped and
-    /// neighboring runs of the same kind are merged.
-    pub fn from_selectors(selectors: Vec<RowSelector>) -> Self {
-        let mut total = 0usize;
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        for r in selectors {
-            let n = r.count.min(usize::MAX - total);
-            if n == 0 {
-                continue;
-            }
-            let start = total;
-            total += n;
-            if !r.skip {
-                if let Some(last) = ranges.last_mut()
-                    && last.end == start
-                {
-                    last.end = total;
-                } else {
-                    ranges.push(start..total);
-                }
-            }
-        }
-        Self::from_normalized_ranges(total, ranges)
-    }
-
     /// The rows of `ranges` out of `total_rows`. The ranges may come in any
     /// order and overlap; the parts past `total_rows` are dropped.
-    pub fn from_ranges(total_rows: usize, ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
+    pub(crate) fn from_ranges(
+        total_rows: usize,
+        ranges: impl IntoIterator<Item = Range<usize>>,
+    ) -> Self {
         let ranges: Vec<Range<usize>> = ranges
             .into_iter()
             .map(|r| r.start..r.end.min(total_rows))
@@ -293,7 +239,8 @@ impl RowSelection {
     }
 
     /// The rows set in `mask`, in its logical bit window.
-    pub fn from_mask(mask: BitSlice<'_>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_mask(mask: BitSlice<'_>) -> Self {
         let len = mask.len();
         if len == 0 {
             return Self::none(0);
@@ -382,7 +329,7 @@ impl RowSelection {
     }
 
     /// The rows selected by both, over the longer of the two.
-    pub fn intersect(&self, other: &Self) -> Self {
+    pub(crate) fn intersect(&self, other: &Self) -> Self {
         let out_len = self.total_rows().max(other.total_rows());
         if out_len == 0 {
             return Self::none(0);
@@ -444,7 +391,7 @@ impl RowSelection {
     }
 
     /// The rows selected by either, over the longer of the two.
-    pub fn union(&self, other: &Self) -> Self {
+    pub(crate) fn union(&self, other: &Self) -> Self {
         let out_len = self.total_rows().max(other.total_rows());
         if out_len == 0 {
             return Self::none(0);
@@ -518,7 +465,8 @@ impl RowSelection {
     /// of `self`). The result covers the rows of `self`. Rows of `relative`
     /// past [`self.selected_rows()`](Self::selected_rows) are ignored, and
     /// selected rows of `self` past the end of `relative` are not selected.
-    pub fn and_then(&self, relative: &Self) -> Self {
+    #[cfg(test)]
+    pub(crate) fn and_then(&self, relative: &Self) -> Self {
         let total = self.total_rows();
         if total == 0 || self.selects_none() || relative.selects_none() {
             return Self::none(total);
@@ -551,7 +499,8 @@ impl RowSelection {
 
     /// Rows `offset..offset + len` of the selection, as a selection that
     /// starts at row 0; cut short at the end of the selection.
-    pub fn slice(&self, offset: usize, len: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn slice(&self, offset: usize, len: usize) -> Self {
         let total = self.total_rows();
         if offset >= total || len == 0 {
             return Self::none(0);
@@ -593,7 +542,7 @@ impl RowSelection {
 
     /// The number of rows selected.
     #[inline]
-    pub fn selected_rows(&self) -> usize {
+    pub(crate) fn selected_rows(&self) -> usize {
         match &self.repr {
             SelectionRepr::None(_) => 0,
             SelectionRepr::All(len) => *len,
@@ -605,7 +554,7 @@ impl RowSelection {
 
     /// The number of rows covered, selected or not.
     #[inline]
-    pub fn total_rows(&self) -> usize {
+    pub(crate) fn total_rows(&self) -> usize {
         match &self.repr {
             SelectionRepr::All(len)
             | SelectionRepr::None(len)
@@ -617,7 +566,7 @@ impl RowSelection {
 
     /// Whether every row covered is selected (true of a zero-row selection).
     #[inline]
-    pub fn selects_all(&self) -> bool {
+    pub(crate) fn selects_all(&self) -> bool {
         match &self.repr {
             SelectionRepr::All(_) => true,
             SelectionRepr::None(len) => *len == 0,
@@ -628,7 +577,7 @@ impl RowSelection {
 
     /// Whether no row is selected (true of a zero-row selection).
     #[inline]
-    pub fn selects_none(&self) -> bool {
+    pub(crate) fn selects_none(&self) -> bool {
         match &self.repr {
             SelectionRepr::None(_) => true,
             SelectionRepr::All(_) | SelectionRepr::Range { .. } | SelectionRepr::Ranges { .. } => {
@@ -638,88 +587,9 @@ impl RowSelection {
         }
     }
 
-    /// The runs of the selection, in row order: none is empty, and
-    /// neighboring runs differ.
-    pub fn selectors(&self) -> impl ExactSizeIterator<Item = RowSelector> + '_ {
-        let mut out = Vec::new();
-        match &self.repr {
-            SelectionRepr::None(0) => {}
-            SelectionRepr::None(len) => out.push(RowSelector {
-                count: *len,
-                skip: true,
-            }),
-            SelectionRepr::All(len) => out.push(RowSelector {
-                count: *len,
-                skip: false,
-            }),
-            SelectionRepr::Range { len, rows } => {
-                if rows.start > 0 {
-                    out.push(RowSelector {
-                        count: rows.start,
-                        skip: true,
-                    });
-                }
-                out.push(RowSelector {
-                    count: rows.len(),
-                    skip: false,
-                });
-                if rows.end < *len {
-                    out.push(RowSelector {
-                        count: len - rows.end,
-                        skip: true,
-                    });
-                }
-            }
-            SelectionRepr::Ranges { len, rows } => {
-                let mut at = 0usize;
-                for r in rows.iter() {
-                    if r.start > at {
-                        out.push(RowSelector {
-                            count: r.start - at,
-                            skip: true,
-                        });
-                    }
-                    out.push(RowSelector {
-                        count: r.len(),
-                        skip: false,
-                    });
-                    at = r.end;
-                }
-                if at < *len {
-                    out.push(RowSelector {
-                        count: len - at,
-                        skip: true,
-                    });
-                }
-            }
-            SelectionRepr::Bitmap(buf) => {
-                let mut at = 0usize;
-                for (start, end) in buf.mask().valid_runs() {
-                    if start > at {
-                        out.push(RowSelector {
-                            count: start - at,
-                            skip: true,
-                        });
-                    }
-                    out.push(RowSelector {
-                        count: end - start,
-                        skip: false,
-                    });
-                    at = end;
-                }
-                if at < buf.len() {
-                    out.push(RowSelector {
-                        count: buf.len() - at,
-                        skip: true,
-                    });
-                }
-            }
-        }
-        out.into_iter()
-    }
-
     /// Packs one bit per row covered, set where selected.
-    pub fn to_mask(&self) -> BitBuf {
+    #[cfg(test)]
+    pub(crate) fn to_mask(&self) -> BitBuf {
         match &self.repr {
             SelectionRepr::Bitmap(buf) => buf.clone().verify(),
             SelectionRepr::None(len) => {
@@ -1248,6 +1118,7 @@ fn slice_selected_bitmap(buf: &BitBuf, skip: usize, take: usize) -> RowSelection
     RowSelection::from_bit_buf(builder.finish_bit_buf())
 }
 
+#[cfg(test)]
 fn and_then_ranges_with_bitmap(
     total: usize,
     ranges: &[Range<usize>],
@@ -1278,6 +1149,7 @@ fn and_then_ranges_with_bitmap(
     RowSelection::from_bit_buf(builder.finish_bit_buf())
 }
 
+#[cfg(test)]
 fn and_then_ranges(total: usize, ranges: &[Range<usize>], relative: &RowSelection) -> RowSelection {
     let rel_ranges: &[Range<usize>] = match &relative.repr {
         SelectionRepr::Range { rows, .. } => std::slice::from_ref(rows),
@@ -1317,6 +1189,7 @@ fn and_then_ranges(total: usize, ranges: &[Range<usize>], relative: &RowSelectio
     RowSelection::from_normalized_ranges(total, out)
 }
 
+#[cfg(test)]
 fn and_then_bitmap(sbuf: &BitBuf, relative: &RowSelection) -> RowSelection {
     let total = sbuf.len();
     let mut rel_pos = 0usize;

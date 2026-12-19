@@ -544,10 +544,10 @@ impl Read {
     fn options(&self) -> ScanOptions {
         let mut options = ScanOptions::new().with_batch_size(self.batch_size);
         if let Some(roots) = &self.roots {
-            options = options.with_projection(Projection::roots(roots.iter().copied()));
+            options = options.with_columns(Columns::roots(roots.iter().copied()));
         }
         if let Some(groups) = &self.row_groups {
-            options = options.with_row_groups(groups.iter().copied());
+            options = options.with_rows(Rows::row_groups(groups.iter().copied()));
         }
         if let Some(offset) = self.offset {
             options = options.with_offset(offset);
@@ -655,7 +655,7 @@ fn random_files_match_arrow_rs() {
         let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let fields = metadata.arrow_schema().fields().len();
         let row_groups = metadata.num_row_groups();
-        let rows = metadata.num_rows() as usize;
+        let rows = metadata.footer().num_rows() as usize;
         compare(
             &file,
             &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
@@ -675,14 +675,15 @@ fn delta_and_split_files_match_arrow_rs() {
     for case in 0..50 {
         let (file, s) = random_file_in_other_encodings(&mut rng);
         let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-        for rg in metadata.footer().materialize().unwrap().row_groups() {
+        let footer = metadata.footer().materialize().unwrap();
+        for rg in footer.row_groups() {
             for c in rg.chunks() {
                 seen.extend(c.encodings().map(|e| e.to_string()));
             }
         }
         let fields = metadata.arrow_schema().fields().len();
         let row_groups = metadata.num_row_groups();
-        let rows = metadata.num_rows() as usize;
+        let rows = metadata.footer().num_rows() as usize;
         compare(
             &file,
             &Read::all(*[1, 1000, 8192].choose(&mut rng).unwrap()),
@@ -716,7 +717,7 @@ fn files_read_from_a_file_match_bytes() {
             &mut rng,
             metadata.arrow_schema().fields().len(),
             metadata.num_row_groups(),
-            metadata.num_rows() as usize,
+            metadata.footer().num_rows() as usize,
         );
         let (their_schema, theirs) = theirs(&bytes, &read);
         let (schema, batches) = ours(File::open(&path).unwrap(), &read);
@@ -749,8 +750,8 @@ fn checksums_verify_on_good_files() {
         let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let batches: Vec<RecordBatch> = metadata
             .scan(ScanOptions::new().with_verify_checksums(true))
+            .map(|r| r.into_reader(file.clone()))
             .unwrap()
-            .into_reader(file.clone())
             .map(Result::unwrap)
             .collect();
         let (_, expected) = theirs_all(&file);
@@ -817,9 +818,7 @@ fn settings_not_built_yet_are_nyi() {
         ScanOptions::new()
             .with_filter(filter.clone())
             .with_filters([filter])
-            .with_row_group_specs(vec![
-                RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(4, [1..2, 3..4])),
-            ])
+            .with_rows(Rows::builder().row_group(0, [1..2, 3..4]).build())
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_filter_order(FilterOrder::Fixed)
             .with_pruning(PruningOptions::DECODE_ONLY)
@@ -836,10 +835,12 @@ fn settings_not_built_yet_are_nyi() {
         ScanOptions::new().with_batch_size(0),
         ScanOptions::new().with_batch_bytes(0),
         ScanOptions::new().with_window_bytes(0),
-        ScanOptions::new().with_row_groups([3]),
-        ScanOptions::new().with_row_group_specs(vec![
-            RowGroupSpec::all(0).with_selection(RowSelection::all(5)),
-        ]),
+        ScanOptions::new().with_rows(Rows::row_group(3)),
+        ScanOptions::new().with_rows(
+            Rows::builder()
+                .row_group(0, arrow_buffer::BooleanBuffer::new_set(5))
+                .build(),
+        ),
     ] {
         let e = meta.scan(options).unwrap_err();
         assert!(
@@ -1095,8 +1096,8 @@ fn corpus_files_with_invalid_utf8_are_replaced() {
         for batch_size in [1, 3, 8192] {
             let batches: Vec<RecordBatch> = metadata
                 .scan(ScanOptions::new().with_batch_size(batch_size))
+                .map(|r| r.into_reader(file.clone()))
                 .unwrap()
-                .into_reader(file.clone())
                 .map(Result::unwrap)
                 .collect();
             let mut replaced = 0;
@@ -1126,8 +1127,8 @@ fn corpus_files_with_invalid_utf8_are_replaced() {
             // Strict: the invalid values are an error
             let strict = strict
                 .scan(ScanOptions::new().with_batch_size(batch_size))
+                .map(|r| r.into_reader(file.clone()))
                 .unwrap()
-                .into_reader(file.clone())
                 .collect::<Result<Vec<_>, _>>();
             assert!(strict.is_err(), "{name}");
         }
@@ -1195,7 +1196,7 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
             &mut rng,
             metadata.arrow_schema().fields().len(),
             metadata.num_row_groups(),
-            metadata.num_rows() as usize,
+            metadata.footer().num_rows() as usize,
         );
         let plan_rgs: Vec<usize> = read
             .row_groups
@@ -1205,12 +1206,7 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
         let mut rem_lim = read.limit;
         let mut worker_specs = Vec::new();
         for &rg in &plan_rgs {
-            let rg_rows = metadata
-                .footer()
-                .materialize()
-                .unwrap()
-                .row_group(rg)
-                .num_rows() as usize;
+            let rg_rows = metadata.row_group(rg).unwrap().num_rows() as usize;
             if rem_off >= rg_rows {
                 rem_off -= rg_rows;
                 continue;
@@ -1246,11 +1242,11 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
                 std::thread::spawn(move || {
                     let mut opts = ScanOptions::new()
                         .with_batch_size(batch_size)
-                        .with_row_groups([rg])
+                        .with_rows(Rows::row_group(rg))
                         .with_offset(local_off)
                         .with_limit(take);
                     if let Some(roots) = roots {
-                        opts = opts.with_projection(Projection::roots(roots));
+                        opts = opts.with_columns(Columns::roots(roots));
                     }
                     let mut decoder = metadata.scan(opts).unwrap();
                     let mut worker_rng = StdRng::seed_from_u64(seed);
@@ -1272,11 +1268,11 @@ fn independent_readers_run_in_parallel_give_the_same_rows() {
     }
 }
 
-/// Independent `ParquetScan`s and `ParquetReader`s sharing one `ParquetFile`
-/// across threads match single-reader results for unordered aggregation,
-/// ordered merge of repeated row groups (`[2, 0, 2]`), and filtered
-/// `OFFSET`/`LIMIT` merge, while early termination or I/O failure in one
-/// decoder never affects sibling decoders or shared `ParquetFile`.
+/// Independent `ParquetScan`s sharing one `ParquetFile` across threads match
+/// single-reader results for unordered aggregation, ordered merge of repeated
+/// row groups (`[2, 0, 2]`), and filtered `OFFSET`/`LIMIT` merge, while early
+/// termination or I/O failure in one reader never affects sibling readers or
+/// shared `ParquetFile` metadata.
 #[test]
 fn multi_reader_parallel_execution_and_fault_isolation() {
     use std::sync::Barrier;
@@ -1345,7 +1341,11 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
             let bytes = bytes.clone();
             std::thread::spawn(move || {
                 let batches: Vec<RecordBatch> = file
-                    .scan(ScanOptions::new().with_row_groups([rg]).with_batch_size(17))
+                    .scan(
+                        ScanOptions::new()
+                            .with_rows(Rows::row_group(rg))
+                            .with_batch_size(17),
+                    )
                     .unwrap()
                     .into_reader(bytes)
                     .map(Result::unwrap)
@@ -1363,7 +1363,11 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     // (a)(ii) Ordered merge across repeated plan `[2, 0, 2]`.
     let plan = [2usize, 0, 2];
     let single_repeated: Vec<RecordBatch> = file
-        .scan(ScanOptions::new().with_row_groups(plan).with_batch_size(13))
+        .scan(
+            ScanOptions::new()
+                .with_rows(Rows::row_groups(plan))
+                .with_batch_size(13),
+        )
         .unwrap()
         .into_reader(bytes.clone())
         .map(Result::unwrap)
@@ -1378,7 +1382,11 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
             let bytes = bytes.clone();
             std::thread::spawn(move || {
                 let batches: Vec<RecordBatch> = file
-                    .scan(ScanOptions::new().with_row_groups([rg]).with_batch_size(13))
+                    .scan(
+                        ScanOptions::new()
+                            .with_rows(Rows::row_group(rg))
+                            .with_batch_size(13),
+                    )
                     .unwrap()
                     .into_reader(bytes)
                     .map(Result::unwrap)
@@ -1419,16 +1427,18 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
             let bytes = bytes.clone();
             let filter = filter.clone();
             std::thread::spawn(move || {
-                file.scan(
-                    ScanOptions::new()
-                        .with_row_groups([rg])
-                        .with_filter(filter)
-                        .with_batch_size(11),
-                )
-                .unwrap()
-                .into_reader(bytes)
-                .map(Result::unwrap)
-                .collect::<Vec<RecordBatch>>()
+                let batches: Vec<RecordBatch> = file
+                    .scan(
+                        ScanOptions::new()
+                            .with_rows(Rows::row_group(rg))
+                            .with_filter(filter)
+                            .with_batch_size(11),
+                    )
+                    .unwrap()
+                    .into_reader(bytes)
+                    .map(Result::unwrap)
+                    .collect();
+                batches
             })
         })
         .collect();
@@ -1458,7 +1468,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         &"parallel filtered offset/limit merge",
     );
 
-    // (b) Early termination and I/O failure in sibling decoders never affect
+    // (b) Early termination and I/O failure in sibling readers never affect
     //     other concurrent ParquetScans or shared ParquetFile metadata.
     let barrier = Arc::new(Barrier::new(3));
 
@@ -1466,16 +1476,16 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         let file = file.clone();
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
-            let mut decoder = file
-                .scan(ScanOptions::new().with_row_groups([0, 1]))
+            let mut reader = file
+                .scan(ScanOptions::new().with_rows(Rows::row_groups([0, 1])))
                 .unwrap();
-            assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
+            assert!(matches!(reader.poll_batch().unwrap(), ScanPoll::NeedIo));
             let mut reqs = Vec::new();
-            decoder.drain_requests(&mut reqs);
+            reader.drain_requests(&mut reqs);
             assert!(!reqs.is_empty());
             barrier.wait();
             // Drop mid-read with unanswered requests still in flight.
-            drop(decoder);
+            drop(reader);
         })
     };
 
@@ -1483,22 +1493,22 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         let file = file.clone();
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
-            let mut decoder = file
-                .scan(ScanOptions::new().with_row_groups([2, 3]))
+            let mut reader = file
+                .scan(ScanOptions::new().with_rows(Rows::row_groups([2, 3])))
                 .unwrap();
-            assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
+            assert!(matches!(reader.poll_batch().unwrap(), ScanPoll::NeedIo));
             let mut reqs = Vec::new();
-            decoder.drain_requests(&mut reqs);
+            reader.drain_requests(&mut reqs);
             assert!(!reqs.is_empty());
             barrier.wait();
-            decoder.fail(reqs[0].id, std::io::Error::other("sibling disk error"));
-            let err = decoder.poll_batch().unwrap_err();
+            reader.fail(reqs[0].id, std::io::Error::other("sibling disk error"));
+            let err = reader.poll_batch().unwrap_err();
             assert!(matches!(
                 err.kind(),
                 par1_arrow::reader::ParquetErrorKind::Io(io_err)
                     if io_err.to_string() == "sibling disk error"
             ));
-            assert!(decoder.poll_batch().is_err());
+            assert!(reader.poll_batch().is_err());
         })
     };
 
@@ -1507,12 +1517,12 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
         let bytes = bytes.clone();
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
-            let mut decoder = file.scan(ScanOptions::new().with_batch_size(20)).unwrap();
+            let mut reader = file.scan(ScanOptions::new().with_batch_size(20)).unwrap();
             let mut rng = StdRng::seed_from_u64(0x7777);
             let mut synced = false;
             let mut batches = Vec::new();
             loop {
-                match decoder.poll_batch().unwrap() {
+                match reader.poll_batch().unwrap() {
                     ScanPoll::Ready(b) => batches.push(b),
                     ScanPoll::RowGroupSkipped { .. } => {}
                     ScanPoll::NeedIo => {
@@ -1520,7 +1530,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
                             synced = true;
                             barrier.wait();
                         }
-                        answer_all(&mut decoder, &bytes, &mut rng);
+                        answer_all(&mut reader, &bytes, &mut rng);
                     }
                     ScanPoll::Finished => break,
                 }
@@ -1601,7 +1611,7 @@ fn skip_row_group_and_tighten_limit() {
     let mut decoder = meta
         .scan(
             ScanOptions::new()
-                .with_row_groups([3, 1, 4, 0])
+                .with_rows(Rows::row_groups([3, 1, 4, 0]))
                 .with_limit(15),
         )
         .unwrap();
@@ -1704,7 +1714,9 @@ fn duplicate_row_groups_in_a_plan() {
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let mut rng = StdRng::seed_from_u64(9);
     let plan = [1, 1, 2, 1, 0];
-    let mut decoder = meta.scan(ScanOptions::new().with_row_groups(plan)).unwrap();
+    let mut decoder = meta
+        .scan(ScanOptions::new().with_rows(Rows::row_groups(plan)))
+        .unwrap();
     let (batches, skips, fetched_rgs) = all_batches(&mut decoder, &file, &mut rng);
     assert!(skips.is_empty());
     assert_eq!(fetched_rgs, [1, 2, 1, 0]);
@@ -1718,7 +1730,11 @@ fn duplicate_row_groups_in_a_plan() {
     // The first occurrence is fetched; skipping the row group skips it and
     // the later ones, once; the limit goes on to the others.
     let mut decoder = meta
-        .scan(ScanOptions::new().with_row_groups(plan).with_limit(15))
+        .scan(
+            ScanOptions::new()
+                .with_rows(Rows::row_groups(plan))
+                .with_limit(15),
+        )
         .unwrap();
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     assert!(decoder.skip_row_group(1));
@@ -1847,7 +1863,7 @@ fn no_columns_count_rows() {
     let mut decoder = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::none())
+                .with_columns(Columns::none())
                 .with_batch_size(7)
                 .with_offset(3)
                 .with_limit(45),
@@ -1873,7 +1889,7 @@ fn no_columns_count_rows() {
     let mut decoder = huge
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::none())
+                .with_columns(Columns::none())
                 .with_batch_size(1),
         )
         .unwrap();
@@ -1884,7 +1900,7 @@ fn no_columns_count_rows() {
     let mut decoder = huge
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::none())
+                .with_columns(Columns::none())
                 .with_offset(max - 5)
                 .with_limit(max),
         )
@@ -2070,8 +2086,8 @@ fn chunk_claims_are_checked() {
     assert_eq!(metadata.file_size(), file.len() as u64);
     let batches: Vec<RecordBatch> = metadata
         .scan(ScanOptions::default())
+        .map(|r| r.into_reader(file.clone()))
         .unwrap()
-        .into_reader(file.clone())
         .map(Result::unwrap)
         .collect();
     let (_, expected) = theirs(&file, &Read::all(8192));
@@ -2140,7 +2156,7 @@ fn overlapping_chunk_claims_are_rejected() {
     // Each chunk alone fits: a projection of one is requested (and fails
     // to decode, its claim being wrong).
     let mut decoder = overlapping
-        .scan(ScanOptions::new().with_projection(Projection::roots([3])))
+        .scan(ScanOptions::new().with_columns(Columns::roots([3])))
         .unwrap();
     assert!(matches!(decoder.poll_batch().unwrap(), ScanPoll::NeedIo));
     decoder.drain_requests(&mut requests);
@@ -2192,8 +2208,8 @@ fn old_parquet_mr_chunks_are_padded() {
     }
     let batches: Vec<RecordBatch> = old
         .scan(ScanOptions::default())
+        .map(|r| r.into_reader(file.clone()))
         .unwrap()
-        .into_reader(file.clone())
         .map(Result::unwrap)
         .collect();
     let (_, expected) = theirs(&file, &Read::all(8192));
@@ -2277,8 +2293,8 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
     let meta_uncomp = ParquetFile::open(&uncompressed, OpenOptions::default()).unwrap();
     let mut skipped_reader = meta_uncomp
         .scan(ScanOptions::new().with_offset(300))
-        .unwrap()
-        .into_reader(uncompressed);
+        .map(|r| r.into_reader(uncompressed))
+        .unwrap();
     let rows: usize = (&mut skipped_reader).map(|b| b.unwrap().num_rows()).sum();
     assert_eq!(rows, n - 300);
     let m_skip = skipped_reader.metrics();
@@ -2297,8 +2313,8 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
         // Full read
         let mut full_reader = meta
             .scan(ScanOptions::new().with_batch_size(50))
-            .unwrap()
-            .into_reader(compressed.clone());
+            .map(|r| r.into_reader(compressed.clone()))
+            .unwrap();
         let full_rows: usize = (&mut full_reader).map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(full_rows, n);
         let full_m = full_reader.metrics();
@@ -2312,8 +2328,8 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
         // both flat + nested V2 pages on V2)
         let mut off_reader = meta
             .scan(ScanOptions::new().with_offset(300).with_batch_size(50))
-            .unwrap()
-            .into_reader(compressed);
+            .map(|r| r.into_reader(compressed.clone()))
+            .unwrap();
         let off_rows: usize = (&mut off_reader).map(|b| b.unwrap().num_rows()).sum();
         assert_eq!(off_rows, n - 300);
         let off_m = off_reader.metrics();
@@ -2328,4 +2344,291 @@ fn decode_metrics_count_decompressed_and_skipped_pages() {
             full_m.pages_decompressed
         );
     }
+}
+
+#[test]
+fn arrow_rows_api_sliced_masks_filters_offset_limit_and_errors() {
+    use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
+
+    use crate::common::reference_eval::{
+        RefGroupEntry, ReferenceQuery, assert_batches_eq_exact, evaluate_file,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("bucket", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, false),
+    ]));
+    let rg_lens = [90usize, 110, 80];
+    let total_rows: usize = rg_lens.iter().sum();
+
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new().with_dictionary(false),
+    )
+    .unwrap();
+    let mut next_id = 0i32;
+    for &len in &rg_lens {
+        let ids: Int32Array = (next_id..next_id + len as i32).collect();
+        let buckets: Int32Array = (next_id..next_id + len as i32).map(|x| x % 5).collect();
+        let labels: StringArray = (next_id..next_id + len as i32)
+            .map(|x| Some(format!("r{x}")))
+            .collect();
+        next_id += len as i32;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(ids), Arc::new(buckets), Arc::new(labels)],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+
+    let sliced_bool_buf = |bits: &[bool], bit_offset: usize, outer_bit: bool| -> BooleanBuffer {
+        let mut b = BooleanBufferBuilder::new(bit_offset + bits.len() + 65);
+        b.append_n(bit_offset, outer_bit);
+        for &bit in bits {
+            b.append(bit);
+        }
+        b.append_n(65, outer_bit);
+        b.finish().slice(bit_offset, bits.len())
+    };
+
+    let read_batches = |opts: ScanOptions| -> Vec<RecordBatch> {
+        meta.scan(opts)
+            .unwrap()
+            .into_reader(file.clone())
+            .map(Result::unwrap)
+            .collect()
+    };
+
+    // 1. Sliced Arrow `BooleanBuffer` at offsets 1, 7, 63 with dirty 0/1 outer bits:
+    // RG 1 is all-false so file-wide `Rows::mask` omits RG 1 from the plan.
+    let sparse_bits: Vec<bool> = (0..total_rows)
+        .map(|i| (i < 90 && (i % 7 == 0 || i == 89)) || (i >= 200 && (i % 6 == 1 || i == 279)))
+        .collect();
+    let sparse_indices: Vec<u64> = sparse_bits
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| b.then_some(i as u64))
+        .collect();
+    let baseline = read_batches(
+        ScanOptions::new()
+            .with_columns(Columns::names(["id", "label"]))
+            .with_rows(Rows::indices(sparse_indices))
+            .with_batch_size(13),
+    );
+
+    for offset in [1usize, 7, 63] {
+        for outer in [false, true] {
+            let mask = sliced_bool_buf(&sparse_bits, offset, outer);
+            let mut dec = meta
+                .scan(
+                    ScanOptions::new()
+                        .with_columns(Columns::names(["id", "label"]))
+                        .with_rows(Rows::mask(mask))
+                        .with_batch_size(13),
+                )
+                .unwrap();
+            let mut got = Vec::new();
+            let mut skips = Vec::new();
+            let mut reqs = Vec::new();
+            loop {
+                match dec.poll_batch().unwrap() {
+                    ScanPoll::Ready(b) => got.push(b),
+                    ScanPoll::NeedIo => {
+                        dec.drain_requests(&mut reqs);
+                        for r in std::mem::take(&mut reqs) {
+                            let s = r.range.start as usize;
+                            let e = r.range.end as usize;
+                            dec.complete(r.id, file.slice(s..e)).unwrap();
+                        }
+                    }
+                    ScanPoll::RowGroupSkipped { row_group, reason } => {
+                        skips.push((row_group, reason))
+                    }
+                    ScanPoll::Finished => break,
+                }
+            }
+            assert_batches_eq_exact(
+                &got,
+                &baseline,
+                &format!("file mask offset={offset} outer={outer}"),
+            );
+            assert!(
+                skips.is_empty(),
+                "file-wide mask omits all-zero RG 1 without emitting RowGroupSkipped"
+            );
+
+            // Group-local masks via `Rows::builder()` + `reference_eval`.
+            let m0 = sliced_bool_buf(&sparse_bits[..90], offset, outer);
+            let m2 = sliced_bool_buf(&sparse_bits[200..280], offset, outer);
+            let query = ReferenceQuery::new()
+                .with_columns(Columns::names(["id", "label"]))
+                .with_entries(vec![
+                    RefGroupEntry::all(0).with_mask(m0.clone()),
+                    RefGroupEntry::all(1).with_none(),
+                    RefGroupEntry::all(2).with_mask(m2.clone()),
+                ]);
+            let expected = evaluate_file(&file, &meta, &query).unwrap();
+            let got_group = read_batches(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["id", "label"]))
+                    .with_rows(
+                        Rows::builder()
+                            .row_group(0, m0)
+                            .row_group(1, [])
+                            .row_group(2, m2)
+                            .build(),
+                    )
+                    .with_batch_size(13),
+            );
+            assert_batches_eq_exact(
+                &got_group,
+                &expected.batches,
+                &format!("group mask offset={offset} outer={outer}"),
+            );
+        }
+    }
+
+    // 2. Order of operations: `Rows` -> `Filter` (bypassed on unfiltered entry) -> offset -> limit.
+    let filter = Filter::Pred {
+        column: ColumnSelector::Name("bucket".into()),
+        pred: Predicate::Eq(ScalarValue::Int32(0)),
+        null_allowed: false,
+    };
+    let entries = vec![
+        RefGroupEntry::all(2).with_ranges([10..40, 60..75]),
+        RefGroupEntry::all(0)
+            .with_ranges(std::iter::once(5..20))
+            .with_apply_filters(false),
+        RefGroupEntry::all(1).with_ranges(std::iter::once(0..50)),
+    ];
+    let query = ReferenceQuery::new()
+        .with_columns(Columns::names(["id", "bucket"]))
+        .with_entries(entries)
+        .with_filter(filter.clone())
+        .with_offset(4)
+        .with_limit(18);
+    let expected = evaluate_file(&file, &meta, &query).unwrap();
+    for bs in [5usize, 17, 64] {
+        let got = read_batches(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id", "bucket"]))
+                .with_rows(
+                    Rows::builder()
+                        .row_group(2, [10..40, 60..75])
+                        .row_group_unfiltered(0, 5..20)
+                        .row_group(1, 0..50)
+                        .build(),
+                )
+                .with_filter(filter.clone())
+                .with_offset(4)
+                .with_limit(18)
+                .with_batch_size(bs),
+        );
+        assert_batches_eq_exact(
+            &got,
+            &expected.batches,
+            &format!("rows+filter+off+lim bs={bs}"),
+        );
+    }
+
+    // 3. Arrow ergonomic inference shapes & error validation.
+    let range_batches = read_batches(ScanOptions::new().with_rows(Rows::range(80..120)));
+    let range_rows: usize = range_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(range_rows, 40);
+    assert_eq!(
+        read_batches(ScanOptions::new().with_rows(Rows::range(..50)))
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        50
+    );
+    assert_eq!(
+        read_batches(ScanOptions::new().with_rows(Rows::range(200..)))
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        80
+    );
+    assert_eq!(
+        read_batches(ScanOptions::new().with_rows(Rows::range(..)))
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        total_rows
+    );
+    assert_eq!(
+        read_batches(ScanOptions::new().with_rows(Rows::range(0..=u64::MAX)))
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        total_rows
+    );
+    assert!(read_batches(ScanOptions::new().with_rows(Rows::ranges([]))).is_empty());
+    assert!(read_batches(ScanOptions::new().with_rows(Rows::indices([]))).is_empty());
+    assert_eq!(
+        read_batches(ScanOptions::new().with_rows(Rows::row_group(1)))
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        110
+    );
+    assert_eq!(
+        read_batches(ScanOptions::new().with_rows(Rows::row_groups([2, 0, 2])))
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        80 + 90 + 80
+    );
+    assert_eq!(
+        read_batches(
+            ScanOptions::new().with_rows(
+                Rows::builder()
+                    .row_group(0, ..)
+                    .row_group(1, [])
+                    .row_group(2, 0..=usize::MAX)
+                    .build(),
+            ),
+        )
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum::<usize>(),
+        90 + 80
+    );
+
+    let assert_invalid = |rows: Rows, label: &str| {
+        let err = meta
+            .scan(ScanOptions::new().with_rows(rows))
+            .expect_err(label);
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{label}: expected InvalidInput, got {err:?}"
+        );
+    };
+    assert_invalid(Rows::indices([total_rows as u64]), "arrow file index oob");
+    assert_invalid(
+        Rows::builder()
+            .row_group(0, GroupRows::indices([90]))
+            .build(),
+        "arrow group index oob",
+    );
+    assert_invalid(Rows::row_group(3), "arrow row group oob");
+    assert_invalid(
+        Rows::mask(sliced_bool_buf(&vec![true; total_rows - 1], 3, true)),
+        "arrow file mask length mismatch",
+    );
+    assert_invalid(
+        Rows::builder()
+            .row_group(0, sliced_bool_buf(&[true; 89], 5, true))
+            .build(),
+        "arrow group mask length mismatch",
+    );
 }

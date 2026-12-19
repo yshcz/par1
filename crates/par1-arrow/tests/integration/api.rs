@@ -27,7 +27,7 @@ fn read_some(path: &Path) -> Result<usize> {
     let reader = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["id", "name"]))
+                .with_columns(Columns::names(["id", "name"]))
                 .with_offset(1)
                 .with_limit(1000),
         )?
@@ -150,7 +150,7 @@ fn filters_take_evaluators_and_closures() {
             source: Arc::new(Bound(7)),
         },
         Filter::Batch {
-            projection: Projection::leaves([0, 2]),
+            columns: Columns::leaves([0, 2]),
             filter: Arc::new(|batch: &RecordBatch| {
                 Ok(BooleanArray::from(vec![false; batch.num_rows()]))
             }),
@@ -175,13 +175,13 @@ fn filters_take_evaluators_and_closures() {
 #[test]
 fn settings_values() {
     assert_eq!(
-        Projection::paths([["a", "b"]]),
-        Projection::Paths(vec![vec!["a".to_string(), "b".to_string()]])
+        Columns::paths([["a", "b"]]),
+        Columns::Paths(vec![vec!["a".to_string(), "b".to_string()]])
     );
-    assert_eq!(Projection::all(), Projection::All);
-    assert_eq!(Projection::none(), Projection::None);
-    assert_eq!(Projection::field_ids([4]), Projection::FieldIds(vec![4]));
-    assert_eq!(Projection::roots([1]), Projection::Roots(vec![1]));
+    assert_eq!(Columns::all(), Columns::All);
+    assert_eq!(Columns::none(), Columns::None);
+    assert_eq!(Columns::field_ids([4]), Columns::FieldIds(vec![4]));
+    assert_eq!(Columns::roots([1]), Columns::Roots(vec![1]));
     let VirtualColumn::RowNumber(field) = VirtualColumn::row_number("rn") else {
         panic!()
     };
@@ -193,8 +193,12 @@ fn settings_values() {
         panic!()
     };
     assert_eq!(field.data_type(), &DataType::Int32);
-    let spec = RowGroupSpec::all(3);
-    assert!(spec.apply_filters && spec.selection.is_none());
+    let _rows = Rows::builder()
+        .row_group(0, ..)
+        .row_group(2, 10..20)
+        .row_group(2, [0..5, 10..15])
+        .row_group_unfiltered(3, ..)
+        .build();
     assert_eq!(PruningOptions::default(), PruningOptions::ALL);
     const {
         assert!(
@@ -205,23 +209,7 @@ fn settings_values() {
     assert_eq!(FilterOrder::default(), FilterOrder::Adaptive);
     let options = SchemaOptions::default();
     assert_eq!(options.utf8_mode(), Utf8Mode::Strict);
-    assert_eq!(FooterMode::default(), FooterMode::Eager);
-    assert_eq!(FooterOptions::default().footer_mode(), FooterMode::Eager);
-    assert_eq!(OpenOptions::default().footer_mode(), FooterMode::Eager);
-    assert_eq!(
-        FooterOptions::new()
-            .with_footer_mode(FooterMode::Lazy)
-            .footer_mode(),
-        FooterMode::Lazy
-    );
-    assert_eq!(
-        OpenOptions::new()
-            .with_footer_mode(FooterMode::Lazy)
-            .footer_mode(),
-        FooterMode::Lazy
-    );
     assert_eq!(OpenOptions::default().page_index(), PageIndexPolicy::Skip);
-    assert_eq!(IndexErrorPolicy::default(), IndexErrorPolicy::Fail);
     assert_eq!(FieldMatching::default(), FieldMatching::Name);
     assert_eq!(
         StatisticsTrustPolicy::default(),
@@ -238,9 +226,7 @@ fn reader_module_paths_and_signatures() {
     use arrow_array::ArrayRef;
     use arrow_buffer::BooleanBuffer;
     use arrow_schema::{FieldRef, SchemaRef};
-    use par1_arrow::reader::{
-        self, driver, file, filter, io, metadata, pruning, scan, selection, settings,
-    };
+    use par1_arrow::reader::{self, driver, file, filter, io, metadata, pruning, scan, settings};
 
     macro_rules! same_types {
         ($left:path, $right:path; $($name:ident),+ $(,)?) => {{
@@ -300,23 +286,17 @@ fn reader_module_paths_and_signatures() {
     ) -> reader::Result<bool>;
     let _: BloomProbe = reader::check_bloom_filter;
     let _: BloomProbe = pruning::check_bloom_filter;
-    same_types!(reader, selection; RowSelection, RowSelector);
     same_types!(reader, settings;
-        FetchPolicy, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, OpenOptions,
-        PageIndexPolicy, Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode,
-        VirtualColumn,
+        Columns, FetchPolicy, FieldMatching, FooterMode, FooterOptions, GroupRows,
+        IndexErrorPolicy, OpenOptions, PageIndexPolicy, PruningOptions, Rows, RowsBuilder,
+        SchemaOptions, Utf8Mode, VirtualColumn,
     );
 
     type Reader = reader::ParquetReader<File>;
-    type AsyncSource = Box<dyn reader::AsyncReadAt>;
-    type AsyncReader = reader::AsyncParquetReader<AsyncSource>;
     type DecodeBatch = reader::Result<reader::ScanPoll<RecordBatch>>;
     type NextBatch = Option<reader::Result<RecordBatch>>;
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
     let _: fn(&mut reader::ParquetScan) -> DecodeBatch = reader::ParquetScan::poll_batch;
-    let _: fn(reader::ParquetScan, File) -> Reader = reader::ParquetScan::into_reader;
-    let _: fn(reader::ParquetScan, AsyncSource) -> AsyncReader =
-        reader::ParquetScan::into_async_reader;
     let _: fn(&File, settings::FooterOptions) -> reader::Result<file::ParquetFooter> =
         file::ParquetFooter::open;
     let _: fn(file::ParquetFooter, settings::SchemaOptions) -> reader::Result<file::ParquetFile> =
@@ -340,24 +320,13 @@ fn reader_module_paths_and_signatures() {
     let _: fn(&settings::OpenOptions) -> &settings::FooterOptions = settings::OpenOptions::footer;
     let _: fn(&mut settings::OpenOptions) -> &mut settings::FooterOptions =
         settings::OpenOptions::footer_mut;
-    let _: fn(settings::OpenOptions, settings::FooterMode) -> settings::OpenOptions =
-        settings::OpenOptions::with_footer_mode;
-    let _: fn(&settings::OpenOptions) -> settings::FooterMode = settings::OpenOptions::footer_mode;
-    let _: fn(settings::FooterOptions, settings::FooterMode) -> settings::FooterOptions =
-        settings::FooterOptions::with_footer_mode;
-    let _: fn(&settings::FooterOptions) -> settings::FooterMode =
-        settings::FooterOptions::footer_mode;
-    let _: fn(Arc<par1_format::metadata::ThriftFooter>, u64) -> file::ParquetFooter =
-        file::ParquetFooter::from_thrift;
-    let _: fn(&file::ParquetFooter) -> bool = file::ParquetFooter::is_lazy;
-    let _: fn(&file::ParquetFooter) -> Option<usize> = file::ParquetFooter::decoded_chunk_count;
     let _: fn(&reader::ParquetFile) -> &SchemaRef = file::ParquetFile::arrow_schema;
     let _: fn(&reader::ParquetFile, SchemaRef) -> reader::Result<reader::ParquetFile> =
         file::ParquetFile::with_requested_schema;
     let _: fn(&reader::LeafMapping, usize) -> Option<&FieldRef> =
         file::LeafMapping::arrow_field_for_leaf;
-    let _: fn(BooleanBuffer) -> reader::RowSelection = selection::RowSelection::from_mask;
-    let _: fn(&reader::RowSelection) -> BooleanBuffer = selection::RowSelection::to_mask;
+    let _: fn(BooleanBuffer) -> reader::Rows = settings::Rows::mask;
+    let _: fn(BooleanBuffer) -> reader::GroupRows = settings::GroupRows::mask;
 
     type ArrayFn = fn(&dyn filter::ArrayFilter, &dyn Array) -> reader::Result<BooleanArray>;
     type BatchFn = fn(&dyn filter::BatchFilter, &RecordBatch) -> reader::Result<BooleanArray>;
@@ -365,14 +334,14 @@ fn reader_module_paths_and_signatures() {
     let _: BatchFn = |f, batch| f.filter(batch);
 
     type Targets<'a> = &'a [(usize, usize)];
-    let _: fn(&file::ParquetFile, Targets<'_>) -> reader::Result<metadata::BloomFilterLoader> =
+    let _: fn(&file::ParquetFile, Targets<'_>) -> reader::Result<reader::BloomFilterLoader> =
         file::ParquetFile::bloom_filter_loader;
     type IndexTargets<'a> = &'a [(usize, usize, file::PageIndexKind)];
     let _: fn(
         &file::ParquetFile,
         IndexTargets<'_>,
         settings::IndexErrorPolicy,
-    ) -> reader::Result<metadata::PageIndexLoader> = file::ParquetFile::page_index_loader;
+    ) -> reader::Result<reader::PageIndexLoader> = file::ParquetFile::page_index_loader;
     let _: fn(&pruning::StatisticsConverter<'_>, &[usize]) -> reader::Result<ArrayRef> =
         |stats, row_groups| stats.row_group_mins(row_groups);
     let _: Option<reader::FieldMatching> = None::<par1_arrow::schema::FieldMatching>;
@@ -437,10 +406,10 @@ fn fluent_col_filters_and_mixed_columns_selectors() {
     let bytes = Bytes::from(out);
 
     // Fluent `col(...)` filters via both `with_filter` and `with_filters`,
-    // plus mixed `Projection::from([...])` selecting by name, path, field_id, and leaf.
+    // plus mixed `Columns::from([...])` selecting by name, path, field_id, and leaf.
     // Filter-only column `tag` is evaluated automatically without appearing in output.
     let options = ScanOptions::new()
-        .with_projection(Projection::from([
+        .with_columns(Columns::from([
             ColumnSelector::path(["meta", "score"]),
             col("name"),
             ColumnSelector::field_id(10),

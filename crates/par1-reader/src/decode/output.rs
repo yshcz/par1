@@ -35,7 +35,7 @@ impl OutputPlan {
         self.physical_columns
     }
 
-    /// Whether emitted batches carry zero columns (`Projection::None`),
+    /// Whether emitted batches carry zero columns (`Columns::None`),
     /// enabling the single-batch-per-row-group row-count shortcut.
     #[inline]
     pub(crate) fn is_zero_column(&self) -> bool {
@@ -45,7 +45,7 @@ impl OutputPlan {
 
 /// Buffered ready output for one [`RowGroupDecoder`](super::RowGroupDecoder):
 /// queued batches (with O(1) cached row count) when columns are projected, or
-/// a single coalesced row count for zero-column (`Projection::None`) reads.
+/// a single coalesced row count for zero-column (`Columns::None`) reads.
 #[derive(Debug)]
 pub(super) enum OutputBuffer {
     Batches {

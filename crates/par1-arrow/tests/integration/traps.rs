@@ -10,7 +10,9 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use par1_arrow::reader::{OpenOptions, ParquetError, ParquetFile, ScanOptions, SchemaOptions};
+use par1_arrow::reader::{
+    ColumnSelector, OpenOptions, ParquetError, ParquetFile, ScanOptions, SchemaOptions,
+};
 use par1_format::metadata::{
     DecodedFooter, FileMetadata, MetadataOptions, decode_footer_body, encode_footer,
 };
@@ -327,8 +329,11 @@ fn dictionary_and_plain_pages_in_one_chunk() {
         .build();
     let file = arrow_rs_file(&batch, props);
     let metadata = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-    let footer = metadata.footer().materialize().unwrap();
-    let chunk = footer.row_groups()[0].column(0);
+    let chunk = metadata
+        .row_group(0)
+        .unwrap()
+        .column(ColumnSelector::leaf(0))
+        .unwrap();
     let encodings: Vec<String> = chunk.encodings().map(|e| e.to_string()).collect();
     assert!(
         encodings.iter().any(|e| e == "PLAIN") && encodings.iter().any(|e| e == "RLE_DICTIONARY"),

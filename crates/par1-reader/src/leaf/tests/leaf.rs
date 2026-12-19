@@ -12,7 +12,7 @@ use par1_ir::{BitBuf, IrData};
 use super::super::slot::PageSlot;
 use super::super::*;
 use crate::page::{PageMetrics, Pages};
-use crate::selection::{RowSelection, RowSelector, WindowSelection};
+use crate::selection::{RowSelection, WindowSelection};
 use crate::value::BufMode;
 use crate::value::bytes::{MAX_BATCH_PINNED_WASTE_BYTES, Utf8Policy, ViewRetentionBudget, Views};
 use crate::value::extent::{decide_buf_mode, estimate_pinned_bytes};
@@ -387,24 +387,8 @@ fn prefix_bounded_select_fixed_and_views_skips_dead_tail_across_codecs() {
     sb.append_slice(&scattered_bools);
     let scattered_sel = WindowSelection::from_mask(sb.finish_bit_buf().mask());
 
-    let clustered_sel = WindowSelection::from_mask(
-        RowSelection::from_selectors(vec![
-            RowSelector {
-                count: 100,
-                skip: true,
-            },
-            RowSelector {
-                count: 250,
-                skip: false,
-            },
-            RowSelector {
-                count: rows - 350,
-                skip: true,
-            },
-        ])
-        .to_mask()
-        .mask(),
-    );
+    let clustered_sel =
+        WindowSelection::from_mask(RowSelection::from_range(rows, 100..350).to_mask().mask());
 
     for (codec, codec_id) in [
         (Compression::SNAPPY, CompressionCodec::SNAPPY),

@@ -8,8 +8,8 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use super::{
-    AsyncReadAt, FetchPolicy, Filter, FilterOrder, IoHints, IoRequest, MemoryUsage, OpenOptions,
-    ParquetFile, Projection, PruningOptions, ReadAt, RequestId, Result, RowGroupSpec, ScanMetrics,
+    AsyncReadAt, Columns, FetchPolicy, Filter, FilterOrder, IoHints, IoRequest, MemoryUsage,
+    OpenOptions, ParquetFile, PruningOptions, ReadAt, RequestId, Result, Rows, ScanMetrics,
     ScanPoll, VirtualColumn,
 };
 
@@ -24,11 +24,12 @@ impl ParquetFile {
     ///
     /// Fails with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// when `options` does not fit the file: a [`Projection`] selection or
-    /// [`RowGroupSpec`] row group that does not exist, an out-of-bounds row
-    /// selection or mismatched length, an invalid [`Filter`] target or scalar,
-    /// or a zero [`ScanOptions::with_batch_size`],
-    /// [`ScanOptions::with_batch_bytes`], or [`ScanOptions::with_window_bytes`].
+    /// when `options` does not fit the file: a [`Columns`] selection or
+    /// [`Rows`] row group that does not exist, an out-of-bounds row index or
+    /// mismatched [`BooleanBuffer`](arrow_buffer::BooleanBuffer) mask length,
+    /// an invalid [`Filter`] target or scalar, or a zero
+    /// [`ScanOptions::with_batch_size`], [`ScanOptions::with_batch_bytes`], or
+    /// [`ScanOptions::with_window_bytes`].
     ///
     /// Returns
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
@@ -50,7 +51,8 @@ impl ParquetFile {
 ///   [`RecordBatch`]es directly, including late-materialization fetch policies.
 /// - Parallel reads: clone [`ParquetFile`] (sharing its footer, Arrow schema,
 ///   and attached page indexes) and create independent [`ParquetScan`]s with
-///   disjoint row-group plans across worker threads or async tasks.
+///   disjoint [`ScanOptions::with_rows`] plans across worker threads or async
+///   tasks.
 ///
 /// Whenever polling returns [`ScanPoll::NeedIo`], call
 /// [`Self::drain_requests`] to fetch pending [`IoRequest`] byte ranges
@@ -119,7 +121,7 @@ pub struct ParquetScan {
 
 impl ParquetScan {
     fn try_new(file: ParquetFile, options: ScanOptions) -> Result<Self> {
-        let native = file.native.scan(options.into_native())?;
+        let native = file.native.scan(options.try_into_native()?)?;
 
         // An unprojected read retains the native file's schema. Its Arrow
         // counterpart was already assembled when opening that file.
@@ -213,7 +215,7 @@ impl ParquetScan {
     /// Answers request `id` with its bytes.
     ///
     /// Fails if `data` is not as long as the request's range, or if `id` is
-    /// not a request awaiting an answer. Bytes for a request the scan no
+    /// not a request awaiting an answer. Bytes for a request the reader no
     /// longer needs (its row group was skipped or cut by the limit, or the
     /// read failed) are dropped.
     ///
@@ -230,8 +232,8 @@ impl ParquetScan {
     /// Declines an [`IoIntent::Prefetch`](super::IoIntent::Prefetch) request
     /// `id`.
     ///
-    /// The scan does not immediately re-issue `id` as a prefetch, and instead
-    /// asks for its range once as
+    /// The reader does not immediately re-issue `id` as a prefetch, and
+    /// instead asks for its range once as
     /// [`IoIntent::Required`](super::IoIntent::Required) if execution comes to
     /// need it. Fails if `id` is required (which also fails the read so the
     /// next poll returns the error) or is not a request awaiting an answer.
@@ -261,7 +263,7 @@ impl ParquetScan {
         self.native.peek_row_group_index()
     }
 
-    /// Whether no row group is partly emitted, so that a plan change applies
+    /// Whether no row group is partly decoded, so that a plan change applies
     /// from the next row group on: [`Self::poll_batch`] has not returned some,
     /// but not all, of the batches of a row group.
     pub fn is_at_row_group_boundary(&self) -> bool {
@@ -271,18 +273,18 @@ impl ParquetScan {
     /// Skips `row_group` if it is still to come (every time the plan has
     /// it, without another reason to skip it already): its requests are
     /// dropped, its buffered bytes released, and it is reported as
-    /// [`SkipReason::CallerSkipped`](super::SkipReason::CallerSkipped). Its rows no longer count for the
-    /// offset and the limit, which go on to the next row groups. Returns
-    /// whether it was skipped. Constant time.
+    /// [`SkipReason::CallerSkipped`](super::SkipReason::CallerSkipped). Its
+    /// rows no longer count for the offset and the limit, which go on to the
+    /// next row groups. Returns whether it was skipped. Constant time.
     ///
-    /// The rest of any row group [`Self::poll_batch`] is currently decoding
-    /// is not affected.
+    /// The rest of a row group [`Self::poll_batch`] has already started
+    /// decoding is not affected.
     pub fn skip_row_group(&mut self, row_group: usize) -> bool {
         self.native.skip_row_group(row_group)
     }
 
-    /// Turns row filters on or off for upcoming occurrences of `row_group` in
-    /// the plan.
+    /// Turns row filters on or off for upcoming, unstarted occurrences of
+    /// `row_group` in the plan.
     ///
     /// Leaves any in-progress row group being decoded by [`Self::poll_batch`]
     /// untouched. Returns `true` if at least one upcoming occurrence changed,
@@ -303,14 +305,14 @@ impl ParquetScan {
         self.native.tighten_limit(remaining_rows);
     }
 
-    /// The memory the scan holds now: the decode state is an estimate, of a
-    /// batch of the row group [`Self::poll_batch`] decodes.
+    /// The memory the reader holds now: the decode state is an estimate,
+    /// of a batch of the row group [`Self::poll_batch`] decodes.
     pub fn memory_usage(&self) -> MemoryUsage {
         self.native.memory_usage()
     }
 
-    /// Cumulative [`ScanMetrics`] for the scan so far, combining decoded and
-    /// skipped row groups, including page counters
+    /// Cumulative [`ScanMetrics`] for the scan so far, including the active
+    /// row group, skipped row groups, and page counters
     /// ([`ScanMetrics::pages_decompressed`] and
     /// [`ScanMetrics::pages_skipped`]).
     pub fn metrics(&self) -> ScanMetrics {
@@ -321,9 +323,39 @@ impl ParquetScan {
 /// Declarative options for an Arrow Parquet scan, passed to
 /// [`ParquetFile::scan`], [`ParquetReader::open_with`], or
 /// [`AsyncParquetReader::open_with`].
+///
+/// Options fall into five groups:
+/// - Columns: [`Self::with_columns`], [`Self::with_virtual_columns`].
+/// - Row selection and slicing: [`Self::with_rows`],
+///   [`Self::with_offset`], [`Self::with_limit`].
+/// - Pushdown filtering and pruning: [`Self::with_filter`],
+///   [`Self::with_filters`], [`Self::with_filter_order`],
+///   [`Self::with_pruning`].
+/// - Batch and window sizing: [`Self::with_batch_size`],
+///   [`Self::with_batch_bytes`], [`Self::with_window_bytes`].
+/// - I/O and integrity: [`Self::with_fetch_policy`],
+///   [`Self::with_prefetch_bytes`], [`Self::with_io_hints`],
+///   [`Self::with_verify_checksums`].
+///
+/// Setting a scalar field twice keeps the last value; filters added with
+/// [`Self::with_filter`] or [`Self::with_filters`] accumulate conjunctively
+/// (a row must pass every filter). Clone and reuse across files or row groups.
+///
+/// # Example
+///
+/// ```
+/// use par1_arrow::reader::{Columns, Rows, ScanOptions};
+///
+/// let _options = ScanOptions::new()
+///     .with_columns(Columns::names(["id", "name"]))
+///     .with_rows(Rows::range(800..1200))
+///     .with_offset(10)
+///     .with_limit(50);
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
     native: par1_reader::ScanOptions,
+    rows: Rows,
     filters: Vec<Filter>,
 }
 
@@ -338,16 +370,16 @@ impl ScanOptions {
         self.native.io_hints()
     }
 
-    /// Selects the file columns included in output batches (default: [`Projection::All`]);
+    /// Selects the file columns included in output batches (default: [`Columns::All`]);
     /// columns referenced only by [`Filter`]s are fetched automatically when needed.
-    pub fn with_projection(mut self, projection: Projection) -> Self {
-        self.native = self.native.with_projection(projection);
+    pub fn with_columns(mut self, columns: Columns) -> Self {
+        self.native = self.native.with_columns(columns);
         self
     }
 
     /// Appends virtual `columns` after the file's columns.
     ///
-    /// Not implemented yet: passing any virtual column causes scan
+    /// Not implemented yet: passing any virtual column causes reader
     /// construction to return
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
@@ -357,18 +389,10 @@ impl ScanOptions {
         self
     }
 
-    /// Reads these row groups, every row, in this order.
-    pub fn with_row_groups(mut self, row_groups: impl IntoIterator<Item = usize>) -> Self {
-        self.native = self.native.with_row_groups(row_groups);
-        self
-    }
-
-    /// Reads the plan `specs`: row groups in this order, each with its own
-    /// selection and filter switch.
-    pub fn with_row_group_specs(mut self, specs: Vec<RowGroupSpec>) -> Self {
-        self.native = self
-            .native
-            .with_row_group_specs(specs.into_iter().map(Into::into).collect());
+    /// Selects which rows or row groups to read before filters, `offset`, and
+    /// `limit` are applied (default: [`Rows::all()`]).
+    pub fn with_rows(mut self, rows: Rows) -> Self {
+        self.rows = rows;
         self
     }
 
@@ -412,9 +436,11 @@ impl ScanOptions {
         self
     }
 
-    /// The most rows per batch (default: 8192). It does not apply to a
-    /// read of no columns ([`Projection::None`]), which yields one batch
-    /// per row group.
+    /// The most rows per batch (default: 8192). Passing `0` fails
+    /// [`ParquetFile::scan`] with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// Does not apply to a read of no columns ([`Columns::None`]), which
+    /// yields one batch per surviving row group.
     pub fn with_batch_size(mut self, rows: usize) -> Self {
         self.native = self.native.with_batch_size(rows);
         self
@@ -462,13 +488,12 @@ impl ScanOptions {
         self
     }
 
-    fn into_native(self) -> par1_reader::ScanOptions {
-        if self.filters.is_empty() {
-            self.native
-        } else {
-            self.native
-                .with_filters(self.filters.into_iter().map(Filter::into_native))
+    fn try_into_native(self) -> Result<par1_reader::ScanOptions> {
+        let mut native = self.native.with_rows(self.rows.try_into_native()?);
+        if !self.filters.is_empty() {
+            native = native.with_filters(self.filters.into_iter().map(Filter::into_native));
         }
+        Ok(native)
     }
 }
 
@@ -688,27 +713,29 @@ mod tests {
                 .unwrap()
                 .into_reader(file.clone());
             assert!(Arc::ptr_eq(&expected, reader.schema()));
-            let mut scan = metadata.scan(ScanOptions::default()).unwrap();
-            assert!(Arc::ptr_eq(&expected, scan.schema()));
+            let mut pull_scan = metadata.scan(ScanOptions::default()).unwrap();
+            assert!(Arc::ptr_eq(&expected, pull_scan.schema()));
             let batch = loop {
-                match scan.poll_batch().unwrap() {
+                match pull_scan.poll_batch().unwrap() {
                     ScanPoll::Ready(batch) => break batch,
                     ScanPoll::NeedIo => {
                         let mut requests = Vec::new();
-                        scan.drain_requests(&mut requests);
+                        pull_scan.drain_requests(&mut requests);
                         assert!(!requests.is_empty());
                         for request in requests {
                             let start = usize::try_from(request.range.start).unwrap();
                             let end = usize::try_from(request.range.end).unwrap();
-                            scan.complete(request.id, file.slice(start..end)).unwrap();
+                            pull_scan
+                                .complete(request.id, file.slice(start..end))
+                                .unwrap();
                         }
                     }
                     other => panic!("expected a batch, got {other:?}"),
                 }
             };
-            assert!(Arc::ptr_eq(&expected, &batch.schema()));
+            assert!(Arc::ptr_eq(&expected, batch.schema_ref()));
             let projected = metadata
-                .scan(ScanOptions::new().with_projection(Projection::None))
+                .scan(ScanOptions::new().with_columns(Columns::None))
                 .unwrap();
             assert!(projected.schema().fields().is_empty());
             assert!(!Arc::ptr_eq(&expected, projected.schema()));
@@ -950,7 +977,7 @@ mod tests {
                 filter: Arc::new(PositiveFilter),
             })
             .with_filter(Filter::Batch {
-                projection: Projection::Leaves(vec![0]),
+                columns: Columns::Leaves(vec![0]),
                 filter: Arc::new(|batch: &RecordBatch| {
                     Ok(eval_values(
                         batch.column(0).as_ref(),
@@ -1064,7 +1091,7 @@ mod tests {
 
         let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
         let opts = ScanOptions::new()
-            .with_projection(Projection::names(["id"]))
+            .with_columns(Columns::names(["id"]))
             .with_batch_size(2);
 
         // 1. Direct `ParquetScan` vs `into_reader` vs `into_async_reader` parity + shared SchemaRef.

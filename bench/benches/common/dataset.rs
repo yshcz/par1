@@ -38,7 +38,7 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate, Projection,
+    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate,
     PruningOptions, ScalarValue, ScanOptions, SchemaOptions,
 };
 use parquet::DecodeResult;
@@ -446,7 +446,7 @@ struct PreparedQuery<'a> {
     query: &'a Query,
     pq_projection: ProjectionMask,
     pq_preds: Vec<(Pred, ProjectionMask)>,
-    par1_projection: Projection,
+    par1_columns: Columns,
     par1_filters: Vec<Filter>,
 }
 
@@ -470,17 +470,17 @@ impl<'a> PreparedQuery<'a> {
                 (p, ProjectionMask::leaves(pq_schema, [idx]))
             })
             .collect();
-        let par1_projection = if query.projection == ["*"] {
-            Projection::All
+        let par1_columns = if query.projection == ["*"] {
+            Columns::All
         } else {
-            Projection::Names(query.projection.iter().map(|&n| n.to_owned()).collect())
+            Columns::Names(query.projection.iter().map(|&n| n.to_owned()).collect())
         };
         let par1_filters = query.predicates.iter().map(|p| p.to_par1()).collect();
         Self {
             query,
             pq_projection,
             pq_preds,
-            par1_projection,
+            par1_columns,
             par1_filters,
         }
     }
@@ -526,7 +526,7 @@ impl<'a> PreparedQuery<'a> {
     fn run_new(&self, fixture: &Fixture, mut visit: impl FnMut(&RecordBatch)) -> usize {
         let mut options = ScanOptions::new()
             .with_batch_size(BATCH_SIZE)
-            .with_projection(self.par1_projection.clone())
+            .with_columns(self.par1_columns.clone())
             .with_pruning(PruningOptions::DECODE_ONLY);
         for filter in &self.par1_filters {
             options = options.with_filter(filter.clone());

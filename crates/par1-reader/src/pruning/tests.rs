@@ -112,7 +112,7 @@ fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
 use crate::file::{PageIndexProvider, ParquetFile, SharedPageIndex};
 use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg};
 use crate::filter::{ColumnSelector, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue};
-use crate::settings::{Projection, SchemaOptions, Utf8Mode};
+use crate::settings::{Columns, SchemaOptions, Utf8Mode};
 
 #[derive(Debug, Default)]
 struct TestPageIndex {
@@ -1758,7 +1758,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     let opaque_filters = vec![
         all_match_filters[0].clone(),
         Filter::Batch {
-            projection: Projection::names(["b"]),
+            columns: Columns::names(["b"]),
             filter: Arc::new(|batch: &par1_ir::IrBatch| {
                 let mut mask = par1_ir::bitmap::BitBuilder::new(batch.num_rows());
                 mask.append_n(batch.num_rows(), true);

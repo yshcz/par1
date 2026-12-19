@@ -23,7 +23,7 @@ use super::compile::{
 };
 use super::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use super::*;
-use crate::settings::Projection;
+use crate::settings::Columns;
 
 fn make_schema(fields: Vec<SchemaType>) -> (SchemaDescriptor, SchemaMapping) {
     let root = SchemaType::group_builder("schema")
@@ -1379,7 +1379,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         &ctx,
         &[
             Filter::Batch {
-                projection: Projection::names(["x"]),
+                columns: Columns::names(["x"]),
                 filter: Arc::new(batch_ok),
             },
             Filter::Pred {
@@ -1422,11 +1422,11 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     ));
     if let FilterProg::Batch {
         filter: evaluator,
-        projection,
+        columns,
         ..
     } = &compiled.filters()[0]
     {
-        let schema = Arc::clone(projection.schema());
+        let schema = Arc::clone(columns.schema());
         let batch = IrBatch::try_new(schema, vec![x.clone()], 4).unwrap();
         assert_eq!(
             bools(&run_batch_filter(&batch, evaluator.as_ref()).unwrap()),

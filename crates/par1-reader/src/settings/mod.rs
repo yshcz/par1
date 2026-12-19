@@ -1,12 +1,19 @@
 //! Read configuration value types consumed by
-//! [`ScanOptions`](crate::ScanOptions) and [`ParquetFile::open`](crate::ParquetFile::open):
-//! file-opening options ([`OpenOptions`], [`FooterOptions`],
-//! [`SchemaOptions`], [`PageIndexPolicy`], [`FieldMatching`]), column selection
-//! ([`Projection`]), row-group plans ([`RowGroupSpec`]), fetch strategy
-//! ([`FetchPolicy`]), pruning toggles ([`PruningOptions`]), UTF-8 validation
-//! mode ([`Utf8Mode`]), and synthesized columns ([`VirtualColumn`]).
+//! [`ScanOptions`](crate::ScanOptions): column selection ([`Columns`]),
+//! row selection ([`Rows`], [`RowsBuilder`], [`GroupRows`], [`IntoGroupRows`]),
+//! fetch strategy ([`FetchPolicy`]), pruning toggles ([`PruningOptions`]),
+//! UTF-8 validation mode ([`Utf8Mode`]), and synthesized columns
+//! ([`VirtualColumn`]).
 
 mod open;
+mod rows;
+
+pub use open::{
+    FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy,
+    SchemaOptions,
+};
+pub use rows::{GroupRows, IntoGroupRows, Rows, RowsBuilder};
+pub(crate) use rows::{GroupRowsRepr, RowsRepr};
 
 use std::sync::Arc;
 
@@ -14,12 +21,6 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::pred::ColumnSelector;
 use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrField, IrSchema, IrType};
-
-pub use self::open::{
-    FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy,
-    SchemaOptions,
-};
-use crate::selection::RowSelection;
 
 /// How strings are checked: the values of a column read as `Utf8`,
 /// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. A
@@ -52,41 +53,41 @@ pub enum Utf8Mode {
 /// a Parquet column path, of Parquet names. These are the words of
 /// [`ColumnSelector`] and [`LeafMapping`](crate::LeafMapping) too.
 ///
-/// A projection is a set: the fields come out in the order of the schema,
-/// whatever the order they are named in, and a field named twice, or named
-/// whole and through a leaf under it, is read once. Naming some leaves of a
-/// struct reads the struct with those children only. Naming any leaf of a
+/// A column selection is a set: the fields come out in the order of the
+/// schema, whatever the order they are named in, and a field named twice, or
+/// named whole and through a leaf under it, is read once. Naming some leaves
+/// of a struct reads the struct with those children only. Naming any leaf of a
 /// map reads all of its key, and of its value the leaves named (all of the
 /// value when only leaves of the key are named): a map is not read without
 /// its keys. A name, path, id, or index that selects nothing the output schema
 /// reads causes [`ParquetFile::scan`](crate::ParquetFile::scan) (and
-/// [`ParquetReader::open_with`](crate::ParquetReader::open_with) or
+/// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
 /// [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with)) to
 /// return an error naming it.
 ///
 /// # Example
 ///
 /// ```
-/// use par1_reader::{ColumnSelector, Projection, col};
+/// use par1_reader::{ColumnSelector, Columns, col};
 ///
-/// let by_name = Projection::names(["id", "name"]);
-/// let by_path = Projection::paths([["user", "email"]]);
-/// let by_id = Projection::field_ids([1, 2]);
-/// let mixed = Projection::from([col("id"), ColumnSelector::path(["user", "email"])]);
-/// let row_count_only = Projection::none();
+/// let by_name = Columns::names(["id", "name"]);
+/// let by_path = Columns::paths([["user", "email"]]);
+/// let by_id = Columns::field_ids([1, 2]);
+/// let mixed = Columns::from([col("id"), ColumnSelector::path(["user", "email"])]);
+/// let row_count_only = Columns::none();
 /// # assert_ne!(by_name, row_count_only);
 /// # assert_ne!(by_path, by_id);
 /// # assert_ne!(mixed, row_count_only);
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Projection {
+pub enum Columns {
     /// Every column.
     #[default]
     All,
     /// No column of the file: for a row count, or virtual columns only.
-    /// The read yields one batch of no columns per row group, whatever the
-    /// batch size (see [`ParquetScan`](crate::ParquetScan)).
+    /// The read yields one batch of no columns per surviving row group,
+    /// whatever the batch size (see [`ParquetScan`](crate::ParquetScan)).
     None,
     /// Top-level fields of the output schema by name (the Parquet names,
     /// unless a requested schema renamed them).
@@ -98,7 +99,7 @@ pub enum Projection {
     /// Fields by Parquet `field_id`, leaves or whole groups.
     FieldIds(Vec<i32>),
     /// Parquet leaf columns by index, as resolved by
-    /// [`LeafMapping::resolve_projection`](crate::LeafMapping::resolve_projection).
+    /// [`LeafMapping::resolve_columns`](crate::LeafMapping::resolve_columns).
     Leaves(Vec<usize>),
     /// Top-level fields of the output schema by index.
     Roots(Vec<usize>),
@@ -107,18 +108,18 @@ pub enum Projection {
     Selectors(Vec<ColumnSelector>),
 }
 
-impl Projection {
-    /// [`Projection::All`].
+impl Columns {
+    /// [`Columns::All`].
     pub fn all() -> Self {
         Self::All
     }
 
-    /// [`Projection::None`].
+    /// [`Columns::None`].
     pub fn none() -> Self {
         Self::None
     }
 
-    /// [`Projection::Names`] of `names`.
+    /// [`Columns::Names`] of `names`.
     pub fn names<I, S>(names: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -127,7 +128,7 @@ impl Projection {
         Self::Names(names.into_iter().map(Into::into).collect())
     }
 
-    /// [`Projection::Paths`] of `paths`.
+    /// [`Columns::Paths`] of `paths`.
     pub fn paths<I, P, S>(paths: I) -> Self
     where
         I: IntoIterator<Item = P>,
@@ -142,22 +143,22 @@ impl Projection {
         )
     }
 
-    /// [`Projection::FieldIds`] of `ids`.
+    /// [`Columns::FieldIds`] of `ids`.
     pub fn field_ids(ids: impl IntoIterator<Item = i32>) -> Self {
         Self::FieldIds(ids.into_iter().collect())
     }
 
-    /// [`Projection::Leaves`] of `leaves`.
+    /// [`Columns::Leaves`] of `leaves`.
     pub fn leaves(leaves: impl IntoIterator<Item = usize>) -> Self {
         Self::Leaves(leaves.into_iter().collect())
     }
 
-    /// [`Projection::Roots`] of `roots`.
+    /// [`Columns::Roots`] of `roots`.
     pub fn roots(roots: impl IntoIterator<Item = usize>) -> Self {
         Self::Roots(roots.into_iter().collect())
     }
 
-    /// [`Projection::Selectors`] of `selectors`.
+    /// [`Columns::Selectors`] of `selectors`.
     pub fn selectors<I, S>(selectors: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -167,75 +168,74 @@ impl Projection {
     }
 }
 
-impl From<Vec<ColumnSelector>> for Projection {
+impl From<Vec<ColumnSelector>> for Columns {
     fn from(selectors: Vec<ColumnSelector>) -> Self {
         Self::Selectors(selectors)
     }
 }
 
-impl<const N: usize> From<[ColumnSelector; N]> for Projection {
+impl<const N: usize> From<[ColumnSelector; N]> for Columns {
     fn from(selectors: [ColumnSelector; N]) -> Self {
         Self::Selectors(selectors.into())
     }
 }
 
-impl From<&[ColumnSelector]> for Projection {
+impl From<&[ColumnSelector]> for Columns {
     fn from(selectors: &[ColumnSelector]) -> Self {
         Self::Selectors(selectors.to_vec())
     }
 }
 
-/// A [`Projection`] resolved against the output schema of a file: the leaves
-/// to decode, and the projected schema with its assembly trees.
+/// A [`Columns`] selection resolved against the output schema of a file: the
+/// leaves to decode, and the projected schema with its assembly trees.
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedProjection {
+pub(crate) struct ResolvedColumns {
     /// The leaf columns to decode, sorted, without repeats.
     pub(crate) leaves: Vec<usize>,
     /// The projected schema and one assembly tree per field of it.
     pub(crate) mapping: SchemaMapping,
 }
 
-impl ResolvedProjection {
+impl ResolvedColumns {
     /// The projected native schema.
     pub(crate) fn schema(&self) -> &Arc<IrSchema> {
         self.mapping.schema()
     }
 }
 
-/// Resolves `projection` against `mapping`, the output schema of a read of
-/// every column.
+/// Resolves `columns` against `mapping`, the output schema of a read of every
+/// column.
 ///
 /// The projected schema is always in schema order, whatever the order of
-/// the projection, and a field, path, id or leaf named twice, or a field
-/// named both whole and through a leaf under it, is read once: a
-/// projection is a set. A selection of some leaves of a group keeps the
-/// group with those leaves only, except the key of a map, which is read
-/// whole once any leaf of the map is selected (and the whole value when
-/// none of its leaves is).
+/// `columns`, and a field, path, id or leaf named twice, or a field named both
+/// whole and through a leaf under it, is read once. A selection of some leaves
+/// of a group keeps the group with those leaves only, except the key of a map,
+/// which is read whole once any leaf of the map is selected (and the whole
+/// value when none of its leaves is).
 ///
-/// - [`Projection::Names`] are the names of top-level fields of the output
-///   schema (the Parquet names, unless a requested schema renamed them); a
-///   name that several fields of a corrupt schema have selects them all.
-/// - [`Projection::Paths`] are Parquet paths (the `list` and `element`
-///   levels of a list included); a path to a group selects the leaves under
-///   it that the output schema reads.
-/// - [`Projection::FieldIds`] are Parquet field ids of leaves or groups,
-///   with the leaves under them that the output schema reads.
-/// - [`Projection::Leaves`] are Parquet leaf indices, and
-///   [`Projection::Roots`] indices of top-level fields of the output schema.
-/// - [`Projection::Selectors`] combines [`ColumnSelector`] entries of any kind
+/// - [`Columns::Names`] are the names of top-level fields of the output schema
+///   (the Parquet names, unless a requested schema renamed them); a name that
+///   several fields of a corrupt schema have selects them all.
+/// - [`Columns::Paths`] are Parquet paths (the `list` and `element` levels of
+///   a list included); a path to a group selects the leaves under it that the
+///   output schema reads.
+/// - [`Columns::FieldIds`] are Parquet field ids of leaves or groups, with the
+///   leaves under them that the output schema reads.
+/// - [`Columns::Leaves`] are Parquet leaf indices, and [`Columns::Roots`]
+///   indices of top-level fields of the output schema.
+/// - [`Columns::Selectors`] combines [`ColumnSelector`] entries of any kind
 ///   (names, paths, field ids, or leaf indices).
 ///
 /// Fails, naming it, on a name, path, id, leaf or root that does not exist
 /// or that selects no leaf the output schema reads.
-pub(crate) fn resolve_projection(
+pub(crate) fn resolve_columns(
     mapping: &SchemaMapping,
-    projection: &Projection,
-) -> Result<ResolvedProjection> {
-    let projected = match projection {
-        Projection::All => mapping.clone(),
-        Projection::None => mapping.project_roots(&[])?,
-        Projection::Names(names) => {
+    columns: &Columns,
+) -> Result<ResolvedColumns> {
+    let projected = match columns {
+        Columns::All => mapping.clone(),
+        Columns::None => mapping.project_roots(&[])?,
+        Columns::Names(names) => {
             let fields = mapping.schema().fields();
             let mut roots = Vec::with_capacity(names.len());
             for name in names {
@@ -255,7 +255,7 @@ pub(crate) fn resolve_projection(
             }
             mapping.project_roots(&roots)?
         }
-        Projection::Paths(paths) => {
+        Columns::Paths(paths) => {
             let mut leaves = Vec::new();
             for path in paths {
                 let parts: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -268,7 +268,7 @@ pub(crate) fn resolve_projection(
             }
             mapping.project_leaves(&leaves)?
         }
-        Projection::FieldIds(ids) => {
+        Columns::FieldIds(ids) => {
             let mut leaves = Vec::new();
             for &id in ids {
                 if !read_leaves(mapping, mapping.leaves_for_field_id(id), &mut leaves) {
@@ -279,9 +279,9 @@ pub(crate) fn resolve_projection(
             }
             mapping.project_leaves(&leaves)?
         }
-        Projection::Leaves(leaves) => mapping.project_leaves(leaves)?,
-        Projection::Roots(roots) => mapping.project_roots(roots)?,
-        Projection::Selectors(selectors) => {
+        Columns::Leaves(leaves) => mapping.project_leaves(leaves)?,
+        Columns::Roots(roots) => mapping.project_roots(roots)?,
+        Columns::Selectors(selectors) => {
             if selectors.is_empty() {
                 mapping.project_roots(&[])?
             } else {
@@ -336,7 +336,7 @@ pub(crate) fn resolve_projection(
             }
         }
     };
-    Ok(ResolvedProjection {
+    Ok(ResolvedColumns {
         leaves: projected.leaves(),
         mapping: projected,
     })
@@ -379,51 +379,6 @@ impl VirtualColumn {
     /// [`VirtualColumn::RowGroupIndex`] named `name`.
     pub fn row_group_index(name: impl Into<String>) -> Self {
         Self::RowGroupIndex(IrField::new(name, IrType::Int32, false))
-    }
-}
-
-/// One row group of a read's plan. The order of the specs is the order the
-/// row groups are read in.
-///
-/// ```
-/// # use par1_reader::{RowGroupSpec, RowSelection};
-/// let spec = RowGroupSpec::all(2)
-///     .with_selection(RowSelection::from_ranges(1000, [0..10]))
-///     .with_apply_filters(false);
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RowGroupSpec {
-    /// The row group.
-    pub row_group: usize,
-    /// The rows to read, in row-group-local coordinates; `None` reads all.
-    /// Its [`total_rows`](RowSelection::total_rows) must be the row group's.
-    pub selection: Option<RowSelection>,
-    /// Whether the read's row filters apply. A caller whose own pruning
-    /// proved that every row passes sets `false`.
-    pub apply_filters: bool,
-}
-
-impl RowGroupSpec {
-    /// Every row of `row_group`, with the filters applied.
-    pub fn all(row_group: usize) -> Self {
-        Self {
-            row_group,
-            selection: None,
-            apply_filters: true,
-        }
-    }
-
-    /// The same spec, reading the rows of `selection` only.
-    pub fn with_selection(mut self, selection: RowSelection) -> Self {
-        self.selection = Some(selection);
-        self
-    }
-
-    /// The same spec, with the read's row filters applied or not.
-    pub fn with_apply_filters(mut self, apply_filters: bool) -> Self {
-        self.apply_filters = apply_filters;
-        self
     }
 }
 

@@ -20,11 +20,11 @@ use crate::page::{PageMetrics, SharedPageCache, SparsePage};
 use crate::selection::{SelectionCursor, WindowSelection};
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
-/// Window size used to evaluate `FilterOnly` columns when `Projection::None`
+/// Window size used to evaluate `FilterOnly` columns when `Columns::None`
 /// emits one coalesced 0-column batch per row group.
 pub(crate) const PROJECTION_NONE_FILTER_WINDOW: usize = 8192;
 
-/// Counters of a read.
+/// Counters of a scan.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ScanMetrics {
@@ -571,7 +571,7 @@ pub(crate) struct DecodeState {
     pub(super) orig_rg_cursor: usize,
     /// Initial-selection rows finalized before `orig_rg_cursor`.
     pub(super) selected_ordinal: usize,
-    /// Streaming cursor over the row group's initial [`RowSelection`](crate::RowSelection).
+    /// Streaming cursor over the row group's initial [`RowSelection`](crate::selection::RowSelection).
     pub(super) cursor: SelectionCursor,
     pub(super) output_plan: OutputPlan,
     pub(super) estimated_decode_state_bytes: usize,
@@ -590,7 +590,7 @@ pub(crate) struct DecodeState {
     pub(super) active_columns: usize,
     pub(super) options: ChunkOptions,
     pub(super) stage: DecodeStage,
-    /// Buffered ready batches (or coalesced `Projection::None` count) waiting
+    /// Buffered ready batches (or coalesced `Columns::None` count) waiting
     /// to be emitted.
     pub(super) output: OutputBuffer,
     /// Compressed bytes currently held by this decoder, for memory accounting.

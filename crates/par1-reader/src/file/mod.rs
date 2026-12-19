@@ -325,7 +325,7 @@ impl ParquetFile {
     /// Matches requested fields against the Parquet schema using
     /// [`SchemaOptions::field_matching`]. Fields omitted from `schema` are not
     /// read, and renamed fields take the names from `schema` for
-    /// [`Projection::Names`](crate::Projection::Names) and
+    /// [`Columns::Names`](crate::Columns::Names) and
     /// [`ColumnSelector::Name`].
     pub fn with_requested_schema(&self, schema: &IrSchema) -> Result<Self> {
         self.remap(parquet_to_requested(

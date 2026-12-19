@@ -3,7 +3,7 @@
 //!
 //! Lowers caller-supplied [`Filter`]s into [`FilterPlan`] / [`FilterProg`]
 //! using native schema mapping and `crate::stat_bounds` (with zero
-//! dependencies on `pruning`, `page`, `value`, `leaf`, `nested`, or `scan`).
+//! dependencies on `pruning`, `page`, `value`, `leaf`, `nested`, or `decoder`).
 
 mod bind;
 mod bind_float;
@@ -24,7 +24,7 @@ use par1_ir::schema::{IntervalUnit, IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
 use super::{BatchFilter, ColumnFilter, DynamicFilter, Filter, FilterOrder, Predicate};
-use crate::settings::{ResolvedProjection, resolve_projection};
+use crate::settings::{ResolvedColumns, resolve_columns};
 
 // The filter code names `F16` through this module.
 pub(crate) use bind::{
@@ -563,8 +563,8 @@ pub(crate) enum FilterProg {
     Batch {
         /// Registration order index.
         id: usize,
-        /// Resolved projection supplied to the hook.
-        projection: ResolvedProjection,
+        /// Resolved columns supplied to the hook.
+        columns: ResolvedColumns,
         /// Caller filter hook.
         filter: Arc<dyn BatchFilter>,
     },
@@ -649,10 +649,10 @@ impl fmt::Debug for FilterProg {
                 .field("id", id)
                 .field("target", target)
                 .finish_non_exhaustive(),
-            Self::Batch { id, projection, .. } => f
+            Self::Batch { id, columns, .. } => f
                 .debug_struct("Batch")
                 .field("id", id)
-                .field("leaves", &projection.leaves)
+                .field("leaves", &columns.leaves)
                 .finish_non_exhaustive(),
         }
     }
@@ -717,11 +717,11 @@ impl FilterPlan {
                         filter: Arc::clone(filter),
                     });
                 }
-                Filter::Batch { projection, filter } => {
-                    let projection = resolve_projection(ctl.mapping, projection)?;
+                Filter::Batch { columns, filter } => {
+                    let columns = resolve_columns(ctl.mapping, columns)?;
                     compiled.push(FilterProg::Batch {
                         id,
-                        projection,
+                        columns,
                         filter: Arc::clone(filter),
                     });
                 }

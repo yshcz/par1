@@ -39,7 +39,7 @@ pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue,
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, IrBatch, IrColumn};
 
-use crate::settings::Projection;
+use crate::settings::Columns;
 
 /// Opaque single-column filter hook over a borrowed validated [`IrColumn`].
 ///
@@ -238,10 +238,10 @@ pub enum Filter {
         /// Filter hook.
         filter: Arc<dyn ColumnFilter>,
     },
-    /// Opaque multi-column filter hook over a projection.
+    /// Opaque multi-column filter hook over selected columns.
     Batch {
         /// Columns supplied to the hook.
-        projection: Projection,
+        columns: Columns,
         /// Filter hook.
         filter: Arc<dyn BatchFilter>,
     },
@@ -296,9 +296,9 @@ impl fmt::Debug for Filter {
                 .debug_struct("Column")
                 .field("column", column)
                 .finish_non_exhaustive(),
-            Self::Batch { projection, .. } => f
+            Self::Batch { columns, .. } => f
                 .debug_struct("Batch")
-                .field("projection", projection)
+                .field("columns", columns)
                 .finish_non_exhaustive(),
         }
     }

@@ -2,15 +2,15 @@
 //!
 //! Reuse [`ParquetFile`] across scans of the same file (with
 //! [`FooterMode::Lazy`] available via [`OpenOptions::with_footer_mode`] for
-//! wide files). Configure [`Projection`], [`Filter`] predicates, row
-//! selections, offsets, limits, and batch size for each scan with
+//! wide files). Configure [`Columns`], [`Rows`], [`Filter`] predicates,
+//! [`FetchPolicy`], offsets, limits, and batch size for each scan with
 //! [`ScanOptions`].
 //!
 //! - Pull-driven scanning: [`ParquetFile::scan`] builds a [`ParquetScan`] that
 //!   emits [`IoRequest`] byte ranges for [`IoScheduler`] or custom drivers,
 //!   decoding batches in place via [`ParquetScan::poll_batch`]. To decode
 //!   row groups in parallel across threads or tasks, clone [`ParquetFile`] and
-//!   run independent [`ParquetScan`]s with disjoint row-group plans.
+//!   run independent [`ParquetScan`]s with disjoint [`Rows`] plans.
 //! - Synchronous reading: [`ParquetReader`] (built via
 //!   [`ParquetReader::open`], [`ParquetReader::open_with`], or
 //!   [`ParquetScan::into_reader`]) drives I/O and yields Arrow
@@ -26,7 +26,7 @@
 //! All primary reader types are re-exported flat at `par1_arrow::reader::*`
 //! for convenience, and are also grouped into categorized submodules
 //! ([`driver`], [`scan`], [`metadata`], [`file`](mod@file), [`filter`],
-//! [`selection`], [`settings`], [`io`], and [`pruning`]).
+//! [`settings`], [`io`], and [`pruning`]).
 //!
 //! # Example
 //!
@@ -38,7 +38,7 @@
 //! use arrow_array::{Int64Array, RecordBatch, StringArray};
 //! use arrow_schema::{DataType, Field, Schema};
 //! use bytes::Bytes;
-//! use par1_arrow::reader::{OpenOptions, ParquetFile, Projection, ScanOptions, col};
+//! use par1_arrow::reader::{Columns, OpenOptions, ParquetFile, Rows, ScanOptions, col};
 //! use par1_arrow::writer::ParquetWriter;
 //!
 //! let schema = Arc::new(Schema::new(vec![
@@ -62,7 +62,8 @@
 //! let file = ParquetFile::open(&bytes, OpenOptions::default())?;
 //!
 //! let options = ScanOptions::new()
-//!     .with_projection(Projection::names(["name"]))
+//!     .with_columns(Columns::names(["name"]))
+//!     .with_rows(Rows::range(1..4))
 //!     .with_filter(col("id").ge(3i64));
 //! let filtered: Vec<RecordBatch> = file
 //!     .scan(options)?
@@ -74,7 +75,7 @@
 //! assert_eq!(filtered[0].schema().field(0).name(), "name");
 //!
 //! let count_only = file
-//!     .scan(ScanOptions::new().with_projection(Projection::None))?
+//!     .scan(ScanOptions::new().with_columns(Columns::None))?
 //!     .into_reader(bytes);
 //! let all_rows: usize = count_only
 //!     .collect::<Result<Vec<_>, _>>()?
@@ -99,7 +100,7 @@ pub use fields::{LeafMapping, MetadataLoader, OpenOptions, ParquetFile, SchemaOp
 
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
 pub use settings_impl::{
-    ArrayFilter, BatchFilter, Filter, RowGroupSpec, RowSelection, VirtualColumn,
+    ArrayFilter, BatchFilter, Filter, GroupRows, IntoGroupRows, Rows, RowsBuilder, VirtualColumn,
 };
 
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
@@ -117,10 +118,9 @@ pub use par1_reader::io::{
 };
 pub use par1_reader::metadata::{BloomFilterLoader, PageIndexLoader};
 pub use par1_reader::scan::{MemoryUsage, ScanMetrics, ScanPoll, SkipReason};
-pub use par1_reader::selection::RowSelector;
 pub use par1_reader::settings::{
-    FetchPolicy, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, PageIndexPolicy,
-    Projection, PruningOptions, Utf8Mode,
+    Columns, FetchPolicy, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy,
+    PageIndexPolicy, PruningOptions, Utf8Mode,
 };
 
 /// Synchronous and asynchronous Arrow drivers.
@@ -138,7 +138,7 @@ pub mod metadata {
     pub use super::{BloomFilterLoader, MetadataLoader, PageIndexLoader};
 }
 
-/// Shared file metadata, column and row-group views, and page-index lookup.
+/// Shared file metadata and page-index lookup.
 pub mod file {
     pub use super::{
         Column, ColumnChunk, ColumnChunksIter, ColumnsIter, LeafMapping, PageIndexKind,
@@ -155,17 +155,12 @@ pub mod filter {
     };
 }
 
-/// Row-run selections and Arrow bitmap helpers.
-pub mod selection {
-    pub use super::{RowSelection, RowSelector};
-}
-
 /// Read and open settings.
 pub mod settings {
     pub use super::{
-        FetchPolicy, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, OpenOptions,
-        PageIndexPolicy, Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode,
-        VirtualColumn,
+        Columns, FetchPolicy, FieldMatching, FooterMode, FooterOptions, GroupRows,
+        IndexErrorPolicy, IntoGroupRows, OpenOptions, PageIndexPolicy, PruningOptions, Rows,
+        RowsBuilder, SchemaOptions, Utf8Mode, VirtualColumn,
     };
 }
 
@@ -184,7 +179,10 @@ const _: () = {
     send_sync_static::<FooterOptions>();
     send_sync_static::<SchemaOptions>();
     send_static::<ScanOptions>();
-    send_static::<MetadataLoader>();
+    send_sync_static::<Columns>();
+    send_sync_static::<Rows>();
+    send_sync_static::<RowsBuilder>();
+    send_sync_static::<GroupRows>();
     send_sync_static::<Filter>();
     send_sync_static::<dyn ArrayFilter>();
     send_sync_static::<dyn BatchFilter>();
@@ -194,6 +192,10 @@ const _: () = {
     clone::<FooterOptions>();
     clone::<SchemaOptions>();
     clone::<ScanOptions>();
+    clone::<Columns>();
+    clone::<Rows>();
+    clone::<RowsBuilder>();
+    clone::<GroupRows>();
 };
 
 #[cfg(all(test, feature = "writer", feature = "ipc"))]

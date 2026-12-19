@@ -32,7 +32,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate, Projection,
+    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate,
     ScalarValue, ScanOptions,
 };
 use par1_arrow::writer::{
@@ -1000,7 +1000,7 @@ fn run_old(case: &Case, fix: &BuiltFixture, mut on_batch: impl FnMut(&RecordBatc
 fn run_new(case: &Case, fix: &BuiltFixture, mut on_batch: impl FnMut(&RecordBatch)) -> usize {
     let col_name = fix.par1_meta.arrow_schema().field(case.output_col).name();
     let options = ScanOptions::new()
-        .with_projection(Projection::names([col_name]))
+        .with_columns(Columns::names([col_name]))
         .with_filter(case.pred.to_par1(case.filter_col))
         .with_batch_size(BATCH_SIZE);
     let reader = fix

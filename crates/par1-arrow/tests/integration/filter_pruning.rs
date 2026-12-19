@@ -1,5 +1,6 @@
-//! End-to-end differential tests for row filters, external `RowSelection`,
-//! row-group statistics pruning, `Projection::None` with filter-only columns,
+//! End-to-end differential tests for row filters, explicit [`Rows`]
+//! selections, row-group statistics pruning, `Columns::None` with filter-only
+//! columns,
 //! `set_row_group_filter_enabled`, and static/dynamic global `OFFSET`/`LIMIT`
 //! across `ParquetReader` and `ParquetScan::poll_batch`.
 
@@ -13,7 +14,9 @@ use arrow_array::*;
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Fields};
 use bytes::Bytes;
-use common::reference_eval::{ReferenceQuery, assert_batches_eq_exact, evaluate_file, schema_of};
+use common::reference_eval::{
+    RefGroupEntry, ReferenceQuery, assert_batches_eq_exact, evaluate_file, schema_of,
+};
 use par1_arrow::reader::*;
 use par1_format::metadata::{
     FileProperties, MetadataOptions, RowGroupMetadata, decode_footer, encode_footer,
@@ -134,8 +137,8 @@ fn run_poll_batch(
     (batches, skips, decoder.metrics())
 }
 
-/// Runs `query` via `ParquetReader` and `ParquetScan::poll_batch` across
-/// `batch_sizes` and asserts bit-exact equivalence against
+/// Runs `query` via `ParquetReader` and `ParquetScan::poll_batch`
+/// across `batch_sizes` and asserts bit-exact equivalence against
 /// `common::reference_eval::evaluate_file`.
 fn assert_matches_reference(
     source: &Bytes,
@@ -148,12 +151,12 @@ fn assert_matches_reference(
     for &batch_size in batch_sizes {
         let options = || {
             let mut opts = ScanOptions::new()
-                .with_projection(query.projection.clone())
+                .with_columns(query.columns.clone())
                 .with_offset(query.offset)
                 .with_batch_size(batch_size)
                 .with_filters(query.filters.clone());
-            if let Some(specs) = &query.row_groups {
-                opts = opts.with_row_group_specs(specs.clone());
+            if query.row_groups.is_some() {
+                opts = opts.with_rows(query.to_rows());
             }
             if let Some(limit) = query.limit {
                 opts = opts.with_limit(limit);
@@ -164,8 +167,8 @@ fn assert_matches_reference(
         // 1) ParquetReader
         let reader_batches: Vec<RecordBatch> = meta
             .scan(options())
+            .map(|r| r.into_reader(source.clone()))
             .unwrap()
-            .into_reader(source.clone())
             .map(Result::unwrap)
             .collect();
         assert_batches_eq_exact(
@@ -293,15 +296,22 @@ fn duplicate_reordered_plan_selections_offset_limit_and_mutations() {
     let bytes = three_rg_int_file();
     let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
 
-    let specs = vec![
-        RowGroupSpec::all(1).with_selection(RowSelection::from_ranges(4, [0..1, 2..3])),
-        RowGroupSpec::all(1)
-            .with_selection(RowSelection::from_ranges(4, [1..2, 3..4]))
+    let entries = vec![
+        RefGroupEntry::all(1).with_ranges([0..1, 2..3]),
+        RefGroupEntry::all(1)
+            .with_ranges([1..2, 3..4])
             .with_apply_filters(false),
-        RowGroupSpec::all(2).with_selection(RowSelection::from_ranges(4, [0..2, 3..4])),
-        RowGroupSpec::all(1).with_selection(RowSelection::all(4)),
-        RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(4, std::iter::once(1..3))),
+        RefGroupEntry::all(2).with_ranges([0..2, 3..4]),
+        RefGroupEntry::all(1),
+        RefGroupEntry::all(0).with_ranges(std::iter::once(1..3)),
     ];
+    let rows = Rows::builder()
+        .row_group(1, [0..1, 2..3])
+        .row_group_unfiltered(1, [1..2, 3..4])
+        .row_group(2, [0..2, 3..4])
+        .row_group(1, ..)
+        .row_group(0, 1..3)
+        .build();
     let filter = Filter::Pred {
         column: ColumnSelector::Name("id".into()),
         pred: Predicate::Range {
@@ -314,7 +324,7 @@ fn duplicate_reordered_plan_selections_offset_limit_and_mutations() {
     // Full static/dynamic check against reference_eval with OFFSET 1 LIMIT 1 and broader limits.
     for (offset, limit) in [(1, Some(1)), (0, None), (2, Some(3)), (5, Some(10))] {
         let mut q = ReferenceQuery::new()
-            .with_row_group_specs(specs.clone())
+            .with_entries(entries.clone())
             .with_filter(filter.clone())
             .with_offset(offset);
         if let Some(l) = limit {
@@ -338,7 +348,7 @@ fn duplicate_reordered_plan_selections_offset_limit_and_mutations() {
     let mut decoder = meta
         .scan(
             ScanOptions::new()
-                .with_row_group_specs(specs.clone())
+                .with_rows(rows)
                 .with_filter(filter.clone())
                 .with_batch_size(1),
         )
@@ -374,13 +384,13 @@ fn duplicate_reordered_plan_selections_offset_limit_and_mutations() {
     // RG 2 -> selection [20, 21, 23] & id<=22 -> [20, 21];
     // RG 1 occ 3 -> CallerSkipped;
     // RG 0 -> selection [1, 2] with filter disabled -> [1] (limit 3 reached!).
-    let expected_specs = vec![
-        specs[0].clone(),
-        specs[2].clone(),
-        specs[4].clone().with_apply_filters(false),
+    let expected_entries = vec![
+        entries[0].clone(),
+        entries[2].clone(),
+        entries[4].clone().with_apply_filters(false),
     ];
     let expected_q = ReferenceQuery::new()
-        .with_row_group_specs(expected_specs)
+        .with_entries(expected_entries)
         .with_filter(filter)
         .with_limit(4);
     let expected = evaluate_file(&bytes, &meta, &expected_q).unwrap();
@@ -530,7 +540,7 @@ fn filter_order_fixed_runs_batch_before_column_eval() {
     let tf2 = Arc::clone(&trace_fixed);
     let filters_fixed = vec![
         Filter::Batch {
-            projection: Projection::names(["a", "b"]),
+            columns: Columns::names(["a", "b"]),
             filter: Arc::new(move |b: &RecordBatch| {
                 tf1.lock().unwrap().push("batch");
                 let col_a = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
@@ -573,7 +583,7 @@ fn filter_order_fixed_runs_batch_before_column_eval() {
     let ta2 = Arc::clone(&trace_adapt);
     let filters_adapt = vec![
         Filter::Batch {
-            projection: Projection::names(["a", "b"]),
+            columns: Columns::names(["a", "b"]),
             filter: Arc::new(move |b: &RecordBatch| {
                 ta1.lock().unwrap().push("batch");
                 let col_a = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
@@ -1052,14 +1062,14 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
     let bytes = write_parquet_rgs(&[batch]);
     let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
 
-    // Test both FilterAndOutput (Projection::All) and FilterOnly (Projection::names(["k"]) & None).
-    for proj in [Projection::All, Projection::names(["k"]), Projection::None] {
+    // Test both FilterAndOutput (Columns::All) and FilterOnly (Columns::names(["k"]) & None).
+    for proj in [Columns::All, Columns::names(["k"]), Columns::None] {
         // s.x == 0: MUST match row 0 ONLY (row 1 has s = NULL -> logically NULL!).
         assert_matches_reference(
             &bytes,
             &meta,
             &ReferenceQuery::new()
-                .with_projection(proj.clone())
+                .with_columns(proj.clone())
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
                     pred: Predicate::Eq(ScalarValue::Int32(0)),
@@ -1074,7 +1084,7 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
             &bytes,
             &meta,
             &ReferenceQuery::new()
-                .with_projection(proj.clone())
+                .with_columns(proj.clone())
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
                     pred: Predicate::IsNull,
@@ -1085,7 +1095,7 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
         );
     }
 
-    // Verify original parent & child validity buffers remain intact on Projection::All
+    // Verify original parent & child validity buffers remain intact on Columns::All
     // when selecting row 1 via `s.x IS NULL`.
     let reader = meta
         .scan(ScanOptions::new().with_filter(Filter::Pred {
@@ -1093,8 +1103,8 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
             pred: Predicate::IsNull,
             null_allowed: false,
         }))
-        .unwrap()
-        .into_reader(bytes);
+        .map(|r| r.into_reader(bytes))
+        .unwrap();
     let out: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
     assert_eq!(out.len(), 1);
     let s_out = out[0]
@@ -1110,11 +1120,11 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
 
 #[test]
 fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypass() {
-    // A) Projection::None + FilterOnly across 3 RGs with OFFSET + LIMIT.
+    // A) Columns::None + FilterOnly across 3 RGs with OFFSET + LIMIT.
     let bytes = three_rg_int_file();
     let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
     let q_none = ReferenceQuery::new()
-        .with_projection(Projection::None)
+        .with_columns(Columns::None)
         .with_filter(Filter::Pred {
             column: ColumnSelector::Name("id".into()),
             pred: Predicate::Range {
@@ -1130,7 +1140,7 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
         &meta,
         &q_none,
         &[1, 2, 8],
-        "Projection::None + FilterOnly + offset/limit",
+        "Columns::None + FilterOnly + offset/limit",
     );
 
     // B) RG stats skip (0 data bytes read) AND fully_matched FilterOnly chunk bypass!
@@ -1143,14 +1153,17 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
     let c_meta = ParquetFile::open(&counting, OpenOptions::default()).unwrap();
     counting.reset_counts();
     let tag_leaf = c_meta.leaf_mapping().leaf_for_name("tag").unwrap();
-    let rg1_tag_bytes = c_meta.footer().materialize().unwrap().row_groups()[1]
-        .column(tag_leaf)
+    let rg1_tag_bytes = c_meta
+        .row_group(1)
+        .unwrap()
+        .column(ColumnSelector::leaf(tag_leaf))
+        .unwrap()
         .total_compressed_size() as u64;
 
     let dec = c_meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["tag"]))
+                .with_columns(Columns::names(["tag"]))
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Name("id".into()),
                     pred: Predicate::Range {
@@ -1211,7 +1224,7 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
 
     // Keep rows where list is non-empty OR map is null, AND ColumnEval on `v` (`v >= 5`, null_matches=true).
     let batch_filter = Filter::Batch {
-        projection: Projection::names(["xs", "mp"]),
+        columns: Columns::names(["xs", "mp"]),
         filter: Arc::new(|b: &RecordBatch| {
             let xs = b.column(0).as_any().downcast_ref::<ListArray>().unwrap();
             let mp = b.column(1).as_any().downcast_ref::<MapArray>().unwrap();
@@ -1436,14 +1449,9 @@ fn tighten_limit_trims_dynamic_ready_batches_and_preserves_discontinuous_row_ran
     // Discontinuous static selection `[0..2, 7..12]` (12 rows):
     // emit 2 rows (`0..2`), then `tighten_limit(3)` and drain via `poll_batch()`.
     // The tightened static budget must yield the 3 remaining rows at `7..10`.
-    let specs =
-        vec![RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(12, [0..2, 7..12]))];
+    let rows = Rows::builder().row_group(0, [0..2, 7..12]).build();
     let mut static_dec = meta
-        .scan(
-            ScanOptions::new()
-                .with_row_group_specs(specs)
-                .with_batch_size(2),
-        )
+        .scan(ScanOptions::new().with_rows(rows).with_batch_size(2))
         .unwrap();
     let b0 = loop {
         match static_dec.poll_batch().unwrap() {
@@ -1518,7 +1526,7 @@ fn adaptive_filter_order_differential_matches_reference_eval() {
     let filters = vec![
         // Intentionally put Batch and ColumnEval first so Adaptive reorders them.
         Filter::Batch {
-            projection: Projection::names(["id", "score"]),
+            columns: Columns::names(["id", "score"]),
             filter: Arc::new(|b: &RecordBatch| {
                 let ids = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
                 let scores = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
@@ -1559,31 +1567,30 @@ fn adaptive_filter_order_differential_matches_reference_eval() {
         },
     ];
 
-    let specs = vec![
-        RowGroupSpec::all(0).with_selection(RowSelection::from_ranges(400, [0..150, 210..390])),
-        RowGroupSpec::all(1)
-            .with_selection(RowSelection::from_ranges(400, std::iter::once(50..350))),
-        RowGroupSpec::all(2),
+    let entries = vec![
+        RefGroupEntry::all(0).with_ranges([0..150, 210..390]),
+        RefGroupEntry::all(1).with_ranges(std::iter::once(50..350)),
+        RefGroupEntry::all(2),
     ];
 
-    for (projection, offset, limit, label) in [
+    for (columns, offset, limit, label) in [
         (
-            Projection::names(["id", "payload"]),
+            Columns::names(["id", "payload"]),
             0usize,
             None,
             "adaptive_full",
         ),
         (
-            Projection::names(["id", "score", "payload"]),
+            Columns::names(["id", "score", "payload"]),
             17usize,
             Some(45),
             "adaptive_offset_limit",
         ),
-        (Projection::None, 5usize, Some(30), "adaptive_proj_none"),
+        (Columns::None, 5usize, Some(30), "adaptive_proj_none"),
     ] {
         let query = ReferenceQuery {
-            projection: projection.clone(),
-            row_groups: Some(specs.clone()),
+            columns: columns.clone(),
+            row_groups: Some(entries.clone()),
             offset,
             limit,
             filters: filters.clone(),
@@ -1597,8 +1604,8 @@ fn adaptive_filter_order_differential_matches_reference_eval() {
                 FetchPolicy::Adaptive,
             ] {
                 let mut options = ScanOptions::new()
-                    .with_projection(projection.clone())
-                    .with_row_group_specs(specs.clone())
+                    .with_columns(columns.clone())
+                    .with_rows(query.to_rows())
                     .with_offset(offset)
                     .with_batch_size(batch_size)
                     .with_filters(filters.clone())
@@ -1650,7 +1657,7 @@ fn adaptive_cold_start_runs_is_null_and_column_before_batch_while_fixed_preserve
     let make_filters = |counter: Arc<AtomicU64>| {
         vec![
             Filter::Batch {
-                projection: Projection::names(["opt_col", "fixed_col"]),
+                columns: Columns::names(["opt_col", "fixed_col"]),
                 filter: Arc::new(move |b: &RecordBatch| {
                     counter.fetch_add(1, Ordering::SeqCst);
                     Ok(BooleanArray::from(vec![true; b.num_rows()]))
@@ -1779,7 +1786,7 @@ fn adaptive_reorders_within_rg_and_across_rgs() {
     let dec_rg = meta
         .scan(
             ScanOptions::new()
-                .with_row_groups([0])
+                .with_rows(Rows::row_group(0))
                 .with_batch_size(128)
                 .with_filters(make_eval_filters(Arc::clone(&intra_trace)))
                 .with_filter_order(FilterOrder::Adaptive)
@@ -1806,7 +1813,7 @@ fn adaptive_reorders_within_rg_and_across_rgs() {
     let dec_batch = meta
         .scan(
             ScanOptions::new()
-                .with_row_groups([0, 1])
+                .with_rows(Rows::row_groups([0, 1]))
                 .with_batch_size(512)
                 .with_filters(make_eval_filters(Arc::clone(&batch_trace)))
                 .with_filter_order(FilterOrder::Adaptive)
@@ -1825,7 +1832,7 @@ fn adaptive_reorders_within_rg_and_across_rgs() {
     let dec_fixed = meta
         .scan(
             ScanOptions::new()
-                .with_row_groups([0, 1])
+                .with_rows(Rows::row_groups([0, 1]))
                 .with_batch_size(256)
                 .with_filters(make_eval_filters(Arc::clone(&fixed_trace)))
                 .with_filter_order(FilterOrder::Fixed),
@@ -2041,12 +2048,12 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
 
     // Both FilterOnly (`payload` only) and FilterAndOutput (`All`) skip every
     // RLE_DICTIONARY data page with 0 matches, bypassing decompression & CRC!
-    for projection in [Projection::names(["payload"]), Projection::All] {
+    for projection in [Columns::names(["payload"]), Columns::All] {
         let meta = ParquetFile::open(&corrupt, OpenOptions::default()).unwrap();
         let dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(projection.clone())
+                    .with_columns(projection.clone())
                     .with_batch_size(200)
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_verify_checksums(true)
@@ -2075,13 +2082,13 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
     let err = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["payload"]))
+                .with_columns(Columns::names(["payload"]))
                 .with_pruning(no_dict_pruning)
                 .with_verify_checksums(true)
                 .with_filter(filter),
         )
+        .map(|r| r.into_reader(corrupt))
         .unwrap()
-        .into_reader(corrupt)
         .collect::<Result<Vec<_>>>()
         .unwrap_err();
     assert!(
@@ -2119,7 +2126,7 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
     let v2_dec = v2_meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["payload"]))
+                .with_columns(Columns::names(["payload"]))
                 .with_batch_size(200)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_verify_checksums(true)
@@ -2210,10 +2217,10 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
 
     // Test single_hit (Eq), multi_hit (In / Range), NotEq with NULL/NaN, and
     // float ±0.0 preserving exact sign bits in output!
-    let cases: Vec<(&str, Projection, Vec<Filter>)> = vec![
+    let cases: Vec<(&str, Columns, Vec<Filter>)> = vec![
         (
             "single_hit_rle_filter_only",
-            Projection::names(["payload"]),
+            Columns::names(["payload"]),
             vec![Filter::Pred {
                 column: ColumnSelector::Name("k_rle".into()),
                 pred: Predicate::Eq(ScalarValue::Int32(3)),
@@ -2222,7 +2229,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         ),
         (
             "single_hit_bp_filter_and_output",
-            Projection::All,
+            Columns::All,
             vec![Filter::Pred {
                 column: ColumnSelector::Name("k_bp".into()),
                 pred: Predicate::Eq(ScalarValue::Int32(5)),
@@ -2231,7 +2238,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         ),
         (
             "multi_hit_in_utf8_filter_only",
-            Projection::names(["payload"]),
+            Columns::names(["payload"]),
             vec![Filter::Pred {
                 column: ColumnSelector::Name("s".into()),
                 pred: Predicate::In(Arc::from([
@@ -2244,7 +2251,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         ),
         (
             "float_eq_zero_preserves_neg_zero_and_excludes_nan",
-            Projection::names(["f", "payload"]),
+            Columns::names(["f", "payload"]),
             vec![Filter::Pred {
                 column: ColumnSelector::Name("f".into()),
                 pred: Predicate::Eq(ScalarValue::Float64(0.0)),
@@ -2253,7 +2260,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         ),
         (
             "float_not_eq_zero_keeps_nan_filter_only",
-            Projection::names(["payload"]),
+            Columns::names(["payload"]),
             vec![Filter::Pred {
                 column: ColumnSelector::Name("f".into()),
                 pred: Predicate::NotEq(ScalarValue::Float64(0.0)),
@@ -2262,7 +2269,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         ),
         (
             "dict_zero_match_with_null_allowed_true",
-            Projection::names(["payload"]),
+            Columns::names(["payload"]),
             vec![Filter::Pred {
                 column: ColumnSelector::Name("s".into()),
                 pred: Predicate::Eq(sv_str("not-in-dict")),
@@ -2273,7 +2280,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
 
     for (label, proj, filters) in cases {
         let query = ReferenceQuery {
-            projection: proj,
+            columns: proj,
             filters,
             ..Default::default()
         };
@@ -2284,7 +2291,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
     let zero_batches: Vec<RecordBatch> = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["f"]))
+                .with_columns(Columns::names(["f"]))
                 .with_batch_size(97)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_filter(Filter::Pred {
@@ -2293,8 +2300,8 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
                     null_allowed: false,
                 }),
         )
+        .map(|r| r.into_reader(bytes.clone()))
         .unwrap()
-        .into_reader(bytes.clone())
         .map(Result::unwrap)
         .collect();
     let mut neg_zeros = 0usize;
@@ -2334,12 +2341,8 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
     }
 
     for (label, proj, null_matches) in [
-        (
-            "col_eval_filter_only",
-            Projection::names(["payload"]),
-            false,
-        ),
-        ("col_eval_filter_and_output", Projection::All, true),
+        ("col_eval_filter_only", Columns::names(["payload"]), false),
+        ("col_eval_filter_and_output", Columns::All, true),
     ] {
         let calls = Arc::new(AtomicU64::new(0));
         let filter = Filter::Column {
@@ -2353,7 +2356,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
             &bytes,
             &meta,
             &ReferenceQuery {
-                projection: proj.clone(),
+                columns: proj.clone(),
                 filters: vec![filter.clone()],
                 ..Default::default()
             },
@@ -2364,13 +2367,13 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         let actual: Vec<RecordBatch> = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(proj)
+                    .with_columns(proj)
                     .with_batch_size(64)
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_filter(filter),
             )
+            .map(|r| r.into_reader(bytes.clone()))
             .unwrap()
-            .into_reader(bytes.clone())
             .map(Result::unwrap)
             .collect();
         assert_batches_eq_exact(&actual, &expected.batches, label);
@@ -2418,7 +2421,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
     let dict_eval_batches: Vec<RecordBatch> = dict_meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["payload"]))
+                .with_columns(Columns::names(["payload"]))
                 .with_batch_size(128)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_filter(Filter::Column {
@@ -2426,15 +2429,15 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
                     filter: Arc::new(DictArrayExpectingEval),
                 }),
         )
+        .map(|r| r.into_reader(bytes.clone()))
         .unwrap()
-        .into_reader(bytes.clone())
         .map(Result::unwrap)
         .collect();
     let expected_tag3 = evaluate_file(
         &bytes,
         &meta,
         &ReferenceQuery {
-            projection: Projection::names(["payload"]),
+            columns: Columns::names(["payload"]),
             filters: vec![Filter::Pred {
                 column: ColumnSelector::Name("s".into()),
                 pred: Predicate::Eq(sv_str("tag-03")),
@@ -2503,9 +2506,9 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         pred: Predicate::Eq(sv_str("bad\u{FFFD}val")),
         null_allowed: false,
     };
-    for proj in [Projection::names(["id"]), Projection::All] {
+    for proj in [Columns::names(["id"]), Columns::All] {
         let query = ReferenceQuery {
-            projection: proj,
+            columns: proj,
             filters: vec![replace_filter.clone()],
             ..Default::default()
         };
@@ -2555,7 +2558,7 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
             (b"bad_val".as_slice(), true),
         ] {
             let query = ReferenceQuery {
-                projection: Projection::All,
+                columns: Columns::All,
                 filters: vec![Filter::Pred {
                     column: ColumnSelector::Name("txt".into()),
                     pred: Predicate::Like {
@@ -2618,8 +2621,11 @@ fn dict_mixed_rle_dictionary_and_plain_fallback_chunk() {
 
     // Verify the chunk actually contains BOTH dictionary-encoded and PLAIN data pages!
     let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
-    let footer = meta.footer().materialize().unwrap();
-    let cc = footer.row_groups()[0].column(0);
+    let cc = meta
+        .row_group(0)
+        .unwrap()
+        .column(ColumnSelector::leaf(0))
+        .unwrap();
     let start = cc
         .dictionary_page_offset()
         .map_or_else(|| cc.data_page_offset(), |d| d.min(cc.data_page_offset()))
@@ -2693,9 +2699,9 @@ fn dict_mixed_rle_dictionary_and_plain_fallback_chunk() {
     ];
 
     for (idx, filter) in filters.into_iter().enumerate() {
-        for proj in [Projection::names(["id"]), Projection::All] {
+        for proj in [Columns::names(["id"]), Columns::All] {
             let query = ReferenceQuery {
-                projection: proj,
+                columns: proj,
                 filters: vec![filter.clone()],
                 ..Default::default()
             };
@@ -2717,7 +2723,7 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
     // Physical INT64 annotated as DECIMAL(9, 2), requested as Decimal32(9, 2).
     // Rows 0..128 hold in-range values (100, 200); rows 128..256 hold an
     // overflowing i64 value (i32::MAX + 500) that lives in the dictionary page.
-    // Reading only rows 0..128 via RowSelection must NOT fail on the unused
+    // Reading only rows 0..128 via Rows must NOT fail on the unused
     // overflowing dictionary entry!
     let n = 256usize;
     let schema = schema_of(vec![
@@ -2780,7 +2786,7 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
     // with a filter on `dec == 100` succeeds without failing on the unused
     // overflowing entry, and matches exact expected rows (and matches reading
     // with dictionary_pages disabled).
-    let sel = RowSelection::from_ranges(n, std::iter::once(0..128));
+    let sel_rows = Rows::builder().row_group(0, 0..128).build();
     let filter = Filter::Pred {
         column: ColumnSelector::Name("dec".into()),
         pred: Predicate::Eq(ScalarValue::Int128(100)),
@@ -2813,25 +2819,23 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
     for (label, proj, expected_batch) in [
         (
             "lossy_filter_only",
-            Projection::names(["id"]),
+            Columns::names(["id"]),
             &expected_id_only,
         ),
-        ("lossy_filter_and_output", Projection::All, &expected_all),
+        ("lossy_filter_and_output", Columns::All, &expected_all),
     ] {
         for bs in [32usize, 128] {
             let actual: Vec<RecordBatch> = meta
                 .scan(
                     ScanOptions::new()
-                        .with_projection(proj.clone())
-                        .with_row_group_specs(vec![
-                            RowGroupSpec::all(0).with_selection(sel.clone()),
-                        ])
+                        .with_columns(proj.clone())
+                        .with_rows(sel_rows.clone())
                         .with_batch_size(bs)
                         .with_pruning(PruningOptions::DECODE_ONLY)
                         .with_filter(filter.clone()),
                 )
+                .map(|r| r.into_reader(dec_bytes.clone()))
                 .unwrap()
-                .into_reader(dec_bytes.clone())
                 .map(Result::unwrap)
                 .collect();
             assert_batches_eq_exact(
@@ -2846,12 +2850,12 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
     let err = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::All)
+                .with_columns(Columns::All)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_filter(filter),
         )
+        .map(|r| r.into_reader(dec_bytes))
         .unwrap()
-        .into_reader(dec_bytes)
         .collect::<Result<Vec<_>>>()
         .unwrap_err();
     assert!(
@@ -2911,7 +2915,7 @@ fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
         let mut dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(Projection::names(["payload"]))
+                    .with_columns(Columns::names(["payload"]))
                     .with_batch_size(128)
                     .with_fetch_policy(FetchPolicy::RowGroup)
                     .with_filter_order(FilterOrder::Fixed)
@@ -2980,7 +2984,7 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
     let mut dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::All)
+                .with_columns(Columns::All)
                 .with_batch_size(32)
                 .with_window_bytes(512)
                 .with_fetch_policy(FetchPolicy::RowGroup)
@@ -3037,7 +3041,7 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
         &bytes,
         &meta,
         &ReferenceQuery {
-            projection: Projection::names(["payload"]),
+            columns: Columns::names(["payload"]),
             filters: vec![filter.clone()],
             ..Default::default()
         },
@@ -3048,14 +3052,14 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
     let actual: Vec<RecordBatch> = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["payload"]))
+                .with_columns(Columns::names(["payload"]))
                 .with_batch_size(64)
                 .with_prefetch_bytes(0)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_filter(filter),
         )
+        .map(|r| r.into_reader(bytes))
         .unwrap()
-        .into_reader(bytes)
         .map(Result::unwrap)
         .collect();
     assert_batches_eq_exact(&actual, &expected.batches, "dict_budget_zero_fail_open");
@@ -3112,7 +3116,7 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
             &req_clean,
             &req_clean_meta,
             &ReferenceQuery {
-                projection: Projection::names(["payload"]),
+                columns: Columns::names(["payload"]),
                 filters: vec![filter.clone()],
                 ..Default::default()
             },
@@ -3121,7 +3125,7 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
         let dec = req_corrupt_meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(Projection::names(["payload"]))
+                    .with_columns(Columns::names(["payload"]))
                     .with_batch_size(97)
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_verify_checksums(true)
@@ -3209,18 +3213,18 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
             &v2_clean,
             &v2_clean_meta,
             &ReferenceQuery {
-                projection: Projection::None,
+                columns: Columns::None,
                 filters: vec![filter.clone()],
                 ..Default::default()
             },
         )
         .unwrap();
-        // Projection::None with opt_col as FilterOnly: opt_col MUST decompress 0
+        // Columns::None with opt_col as FilterOnly: opt_col MUST decompress 0
         // pages (pages 0 & 1 skipped whole, page 2 reads V2 uncompressed levels only)!
         let dec = v2_corrupt_meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(Projection::None)
+                    .with_columns(Columns::None)
                     .with_batch_size(70)
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_verify_checksums(true)
@@ -3238,12 +3242,12 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
             "{label}: V2 pages 0 and 1 must be counted in pages_skipped (got {metrics:?})"
         );
 
-        // Also check with Projection::names(["payload"]) across straddling windows.
+        // Also check with Columns::names(["payload"]) across straddling windows.
         let expected_payload = evaluate_file(
             &v2_clean,
             &v2_clean_meta,
             &ReferenceQuery {
-                projection: Projection::names(["payload"]),
+                columns: Columns::names(["payload"]),
                 filters: vec![filter.clone()],
                 ..Default::default()
             },
@@ -3253,7 +3257,7 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
             let dec = v2_corrupt_meta
                 .scan(
                     ScanOptions::new()
-                        .with_projection(Projection::names(["payload"]))
+                        .with_columns(Columns::names(["payload"]))
                         .with_batch_size(bs)
                         .with_pruning(PruningOptions::DECODE_ONLY)
                         .with_verify_checksums(true)
@@ -3285,7 +3289,7 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
         ("v1_is_not_null", Predicate::IsNotNull),
     ] {
         let query = ReferenceQuery {
-            projection: Projection::names(["payload"]),
+            columns: Columns::names(["payload"]),
             filters: vec![Filter::Pred {
                 column: ColumnSelector::Name("opt_col".into()),
                 pred,

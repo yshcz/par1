@@ -30,8 +30,8 @@ use arrow_schema::{ArrowError, Field, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile,
-    Predicate as Par1Predicate, Projection, ReadAt, ScalarValue, ScanMetrics, ScanOptions,
+    ColumnSelector, Columns, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile,
+    Predicate as Par1Predicate, ReadAt, ScalarValue, ScanMetrics, ScanOptions,
 };
 use par1_arrow::writer::{
     ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel, WriteOptions,
@@ -721,7 +721,7 @@ fn par1_read(
         .with_fetch_policy(policy);
     if push {
         options = options
-            .with_projection(Projection::roots(plan.roots.iter().copied()))
+            .with_columns(Columns::roots(plan.roots.iter().copied()))
             .with_filters(plan.tests.iter().map(|t| t.test.par1(t.leaf)));
         if let Some(limit) = plan.case.limit {
             options = options.with_limit(limit);

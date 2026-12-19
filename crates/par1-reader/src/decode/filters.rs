@@ -157,9 +157,9 @@ pub(crate) fn cold_filter_keys(
                     id: *id,
                 }
             }
-            FilterProg::Batch { id, projection, .. } => {
+            FilterProg::Batch { id, columns, .. } => {
                 let mut bytes = 0u64;
-                for &leaf in &projection.leaves {
+                for &leaf in &columns.leaves {
                     let (leaf_bytes, _) = leaf_info(leaf)?;
                     bytes = bytes.saturating_add(leaf_bytes);
                 }

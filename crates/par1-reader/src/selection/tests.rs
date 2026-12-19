@@ -31,15 +31,6 @@ impl Rng {
         }
         out
     }
-
-    fn selectors(&mut self, max: usize) -> Vec<RowSelector> {
-        (0..self.below(max))
-            .map(|_| RowSelector {
-                count: self.below(20),
-                skip: self.below(2) == 0,
-            })
-            .collect()
-    }
 }
 
 fn bools(s: &RowSelection) -> Vec<bool> {
@@ -110,11 +101,7 @@ fn check(s: &RowSelection, model: &[bool]) {
     assert_eq!(s.selects_none(), selected == 0);
     assert_eq!(s.selects_all(), selected == model.len());
     assert_eq!(s.to_mask().mask().known_valid_count(), Some(selected));
-    let runs: Vec<RowSelector> = s.selectors().collect();
-    assert!(runs.iter().all(|r| r.count > 0));
-    assert!(runs.windows(2).all(|w| w[0].skip != w[1].skip));
-    assert_eq!(runs.iter().map(|r| r.count).sum::<usize>(), s.total_rows());
-    assert_eq!(RowSelection::from_selectors(runs), *s);
+    assert_eq!(canonical_ranges_selection(model), *s);
 }
 
 fn padded(mask: &[bool], len: usize) -> Vec<bool> {
@@ -134,26 +121,8 @@ fn basics() {
     assert!(RowSelection::none(0).selects_all() && RowSelection::none(0).selects_none());
     assert!(RowSelection::none(3).selects_none() && !RowSelection::none(3).selects_all());
     assert!(RowSelection::all(3).selects_all() && !RowSelection::all(3).selects_none());
-    let s = RowSelection::from_selectors(vec![
-        RowSelector {
-            count: 2,
-            skip: true,
-        },
-        RowSelector {
-            count: 0,
-            skip: false,
-        },
-        RowSelector {
-            count: 1,
-            skip: true,
-        },
-        RowSelector {
-            count: 3,
-            skip: false,
-        },
-    ]);
+    let s = RowSelection::from_range(6, 3..6);
     check(&s, &[false, false, false, true, true, true]);
-    assert_eq!(s.selectors().len(), 2);
     let r = RowSelection::from_ranges(10, [7..20, 1..3, 2..4, 9..9, 12..15]);
     check(
         &r,
@@ -169,17 +138,8 @@ fn basics() {
 }
 
 #[test]
-fn rows_past_usize_max_are_dropped() {
-    let s = RowSelection::from_selectors(vec![
-        RowSelector {
-            count: usize::MAX - 1,
-            skip: true,
-        },
-        RowSelector {
-            count: 5,
-            skip: false,
-        },
-    ]);
+fn large_usize_max_ranges_do_not_overflow() {
+    let s = RowSelection::from_range(usize::MAX, (usize::MAX - 1)..usize::MAX);
     assert_eq!((s.total_rows(), s.selected_rows()), (usize::MAX, 1));
     let u = s.union(&RowSelection::all(usize::MAX));
     assert!(u.selects_all());
@@ -233,16 +193,9 @@ fn model_check() {
         let model: Vec<bool> = (0..total)
             .map(|i| ranges.iter().any(|r| r.contains(&i)))
             .collect();
-        check(&RowSelection::from_ranges(total, ranges), &model);
-
-        let selectors = rng.selectors(12);
-        let model: Vec<bool> = selectors
-            .iter()
-            .flat_map(|r| std::iter::repeat_n(!r.skip, r.count))
-            .collect();
-        let s = RowSelection::from_selectors(selectors);
+        let s = RowSelection::from_ranges(total, ranges);
         check(&s, &model);
-        assert_eq!(s, from_bools(&model), "one representation per selection");
+        assert_eq!(s, from_bools(&model), "semantic equality across variants");
     }
 }
 
@@ -402,10 +355,10 @@ fn from_page_mask_basics_and_model() {
             true, true, true, true, false, false, false, true, true, true, true, true,
         ],
     );
-    // All kept merges to a single run.
+    // All kept merges to All.
     let all = RowSelection::from_page_mask(12, &pages, &[true, true, true, true]);
     check(&all, &[true; 12]);
-    assert_eq!(all.selectors().len(), 1);
+    assert!(matches!(all.repr(), SelectionRepr::All(12)));
     // All dropped merges to a single skip run.
     let none = RowSelection::from_page_mask(12, &pages, &[false, false, false, false]);
     check(&none, &[false; 12]);

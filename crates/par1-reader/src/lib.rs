@@ -5,54 +5,64 @@
 //! rows, use `par1` with the `reader` and `derive` features. For Arrow
 //! `RecordBatch` output, use `par1-arrow` with `reader`.
 //!
-//! The reader supports data pages v1 and v2, nested projection, dictionary
-//! and view output, optional page CRC-32 checks, and strict or lossy UTF-8
-//! handling ([`Utf8Mode`]). Supported encodings include `PLAIN`,
-//! `RLE_DICTIONARY`, `RLE`, `DELTA_*`, and `BYTE_STREAM_SPLIT`.
-//! Encryption, Variant, Geometry, Geography, `ALP`, and virtual columns are
-//! currently unsupported.
-//!
-//! The default build reads uncompressed pages. Enable `codecs` for `snap`,
-//! `zstd`, `lz4`, `brotli`, and `flate2-zlib-rs`, or select individual
-//! codecs. `flate2-rust_backend` is also available for GZIP.
-//!
 //! # How a read works
 //!
-//! Opening a file reads the footer and resolves the schema ([`par1_ir::IrSchema`]).
-//! The resulting [`ParquetFile`] has no file handle or decode buffers.
-//! Clone it to run concurrent scans of the same file. Configure [`Projection`],
-//! [`Filter`] predicates, row groups ([`RowGroupSpec`]), offset, limit, and
-//! batch size independently for each scan with [`ScanOptions`].
+//! Opening a file reads the footer and maps the native
+//! [`par1_ir::IrSchema`]. The resulting [`ParquetFile`] holds no file handle
+//! or decode buffers. For wide files where each scan touches only a few
+//! columns, [`OpenOptions::with_footer_mode`] with [`FooterMode::Lazy`] defers
+//! per-column-chunk Thrift decoding until first use. Clone [`ParquetFile`] and
+//! call [`ParquetFile::scan`] to run concurrent scans of the same file.
 //!
-//! [`ParquetScan`] requests byte ranges through [`IoRequest`]. [`ParquetReader`]
-//! and [`AsyncParquetReader`] use [`IoScheduler`] to group these requests and
-//! issue reads through [`ReadAt`] or [`AsyncReadAt`]. To manage I/O yourself,
-//! drive [`ParquetScan`] directly via [`ParquetScan::poll_batch`]. To decode
-//! row groups in parallel across worker threads, clone [`ParquetFile`] and run
-//! independent scans with disjoint row-group plans.
+//! Each scan configures [`Columns`], [`Rows`], [`Filter`] predicates, offset,
+//! limit, and batch sizing through [`ScanOptions`]. Selection, filtering, and
+//! slicing apply in order: [`Rows`] selects original file rows or explicit
+//! physical row groups first, [`Filter`] predicates run conjunctively on those
+//! rows, and [`ScanOptions::with_offset`] / [`ScanOptions::with_limit`] slice
+//! the surviving rows.
 //!
-//! Statistics, Bloom filters, and page indexes can rule out entire row groups
-//! or pages. [`StatisticsTrustPolicy::SpecCompliant`] ignores unreliable
-//! bounds from legacy writers. For custom pruning, choose a policy with
-//! [`StatisticsConverter::with_trust_policy`]. Within a row group, the reader
-//! can evaluate predicates against dictionary pages, definition levels, or
-//! encoded values before fetching other columns.
+//! Statistics, Bloom filters, and page indexes can rule out whole row groups
+//! or pages before fetching column data ([`StatisticsTrustPolicy::SpecCompliant`]
+//! ignores unreliable bounds from legacy writers; choose a policy for custom
+//! pruning with [`StatisticsConverter::with_trust_policy`]). Within a
+//! surviving row group, execution advances in bounded row windows
+//! ([`ScanOptions::with_window_bytes`]): filter columns evaluate against
+//! dictionary pages, definition levels, or encoded values for a window first,
+//! eliminating non-matching rows before payload columns decode or fetch, and
+//! surviving rows coalesce up to [`ScanOptions::with_batch_size`] and
+//! [`ScanOptions::with_batch_bytes`]. [`FetchPolicy`] chooses between fetching
+//! all needed columns of a row group in one round ([`FetchPolicy::RowGroup`]),
+//! fetching filter columns first and requesting only surviving payload pages
+//! through the `OffsetIndex` ([`FetchPolicy::FilterFirst`]), or deciding per
+//! row group from [`IoHints`] and observed selectivity
+//! ([`FetchPolicy::Adaptive`], the default).
+//!
+//! [`ParquetScan`] requests byte ranges through [`IoRequest`] without owning
+//! a storage handle or async runtime. Attach a storage driver via
+//! [`ParquetScan::into_reader`] or [`ParquetScan::into_async_reader`] to obtain
+//! [`ParquetReader`] or [`AsyncParquetReader`], which group requests
+//! with [`IoScheduler`] and issue reads through [`ReadAt`] or [`AsyncReadAt`].
+//! To manage I/O yourself, drive [`ParquetScan`] directly. To decode row
+//! groups in parallel across threads or tasks, create independent
+//! [`ParquetScan`]s from the same cloned [`ParquetFile`] with disjoint
+//! [`Rows`] plans.
 //!
 //! Each returned batch owns its data. To reuse buffers in a streaming loop,
 //! pass the previous batch back in an `Option<IrBatch>` to
-//! [`ParquetReader::next_batch_into`], [`AsyncParquetReader::next_batch_into`],
-//! or [`ParquetScan::poll_batch_into`]. The reader recycles uniquely owned
-//! allocations.
-//!
-//! Footer metadata, declared decompressed page sizes, and per-row nested
-//! growth are checked against configured limits before reserving buffers,
-//! returning errors when a file exceeds those limits.
+//! [`ParquetReader::next_batch_into`],
+//! [`AsyncParquetReader::next_batch_into`], or
+//! [`ParquetScan::poll_batch_into`]. The reader recycles uniquely owned
+//! allocations. Footer metadata, declared decompressed page sizes, and per-row
+//! nested growth are checked against configured limits before reserving
+//! buffers, returning errors when a file exceeds those limits.
 //!
 //! # Example
 //!
 //! ```no_run
 //! use par1_ir::IrBatch;
-//! use par1_reader::{OpenOptions, ParquetFile, ParquetReader, Projection, ScanOptions, Result};
+//! use par1_reader::{
+//!     Columns, OpenOptions, ParquetFile, ParquetReader, Result, Rows, ScanOptions,
+//! };
 //!
 //! # fn main() -> Result<()> {
 //! # let path = "data.parquet";
@@ -61,11 +71,12 @@
 //!     let batch: IrBatch = batch?;
 //! }
 //!
-//! // Single-file read with options.
+//! // Select original file rows 800..1200, then skip 10 and take at most 50.
 //! let options = ScanOptions::new()
-//!     .with_projection(Projection::names(["id", "name"]))
-//!     .with_offset(100)
-//!     .with_limit(1000);
+//!     .with_columns(Columns::names(["id", "name"]))
+//!     .with_rows(Rows::range(800..1200))
+//!     .with_offset(10)
+//!     .with_limit(50);
 //! for batch in ParquetReader::open_with(std::fs::File::open(path)?, options.clone())? {
 //!     let batch: IrBatch = batch?;
 //! }
@@ -79,6 +90,18 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Feature flags and format support
+//!
+//! The default build reads uncompressed pages. Enable `codecs` for `snap`,
+//! `zstd`, `lz4`, `brotli`, and `flate2-zlib-rs`, or select individual
+//! codecs. `flate2-rust_backend` is also available for GZIP.
+//!
+//! The reader supports data pages v1 and v2, nested projection, dictionary
+//! and view output, optional page CRC-32 checks, strict or lossy UTF-8
+//! handling ([`Utf8Mode`]), and `PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_*`,
+//! and `BYTE_STREAM_SPLIT` encodings. Encryption, Variant, Geometry,
+//! Geography, `ALP`, and virtual columns are currently unsupported.
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 
@@ -96,7 +119,7 @@ mod page;
 mod page_filter;
 pub mod pruning;
 pub mod scan;
-pub mod selection;
+mod selection;
 pub mod settings;
 mod stat_bounds;
 mod transform;
@@ -119,11 +142,10 @@ pub use io::{
 pub use metadata::{BloomFilterLoader, MetadataLoader, PageIndexLoader};
 pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
 pub use scan::{MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason};
-pub use selection::{RowSelection, RowSelector};
 pub use settings::{
-    FetchPolicy, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, OpenOptions,
-    PageIndexPolicy, Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode,
-    VirtualColumn,
+    Columns, FetchPolicy, FieldMatching, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,
+    IntoGroupRows, OpenOptions, PageIndexPolicy, PruningOptions, Rows, RowsBuilder, SchemaOptions,
+    Utf8Mode, VirtualColumn,
 };
 
 // The types of the format that the reader's API takes and returns, so that a
@@ -149,6 +171,8 @@ const _: () = {
     const fn send_static<T: Send + 'static>() {}
 
     send::<ParquetScan>();
+    send::<MetadataLoader<ParquetFile>>();
+    send::<MetadataLoader<ParquetFooter>>();
     clone::<ParquetFile>();
     send::<ParquetFile>();
     sync::<ParquetFile>();
@@ -163,10 +187,14 @@ const _: () = {
     send::<SchemaOptions>();
     clone::<ScanOptions>();
     send::<ScanOptions>();
-    send::<MetadataLoader<ParquetFile>>();
-    send::<MetadataLoader<ParquetFooter>>();
-    send::<PageIndexLoader>();
-    send::<BloomFilterLoader>();
+    clone::<Columns>();
+    send_sync_static::<Columns>();
+    clone::<Rows>();
+    send_sync_static::<Rows>();
+    clone::<RowsBuilder>();
+    send_sync_static::<RowsBuilder>();
+    clone::<GroupRows>();
+    send_sync_static::<GroupRows>();
     send_sync_static::<Filter>();
     send_sync_static::<dyn ColumnFilter>();
     send_sync_static::<dyn BatchFilter>();

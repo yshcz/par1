@@ -766,7 +766,7 @@ impl RowGroupDecoder {
         if !self.has_residual_filters() {
             debug_assert_eq!(budget.offset, 0);
         }
-        // Fast path: Projection::None without active residual filters emits one
+        // Fast path: Columns::None without active residual filters emits one
         // 0-column batch for all selected rows in the row group (subject to limit).
         if self.state.is_zero_column() && !self.has_residual_filters() {
             let available = self.state.cursor.remaining_selected();

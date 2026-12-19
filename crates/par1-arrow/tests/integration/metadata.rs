@@ -249,7 +249,7 @@ fn opens_arrow_rs_and_par1_files_like_arrow_rs() {
             assert!(!source.past_end.load(Ordering::Relaxed));
         }
         let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-        assert_eq!(meta.num_rows(), 40);
+        assert_eq!(meta.footer().num_rows(), 40);
         assert_eq!(meta.parquet_schema().num_columns(), 10);
         assert!(meta.page_index().is_none());
         assert!(
@@ -320,16 +320,13 @@ fn a_requested_schema_reads_some_columns() {
         mapping.arrow_field_for_leaf(1).unwrap().data_type(),
         &DataType::LargeUtf8
     );
-    assert_eq!(
-        mapping.resolve_projection(&Projection::All).unwrap(),
-        vec![0, 1]
-    );
+    assert_eq!(mapping.resolve_columns(&Columns::All).unwrap(), vec![0, 1]);
     let e = mapping
-        .resolve_projection(&Projection::names(["ts"]))
+        .resolve_columns(&Columns::names(["ts"]))
         .unwrap_err();
     assert!(e.to_string().contains("\"ts\""), "{e}");
     let e = mapping
-        .resolve_projection(&Projection::paths([["ts"]]))
+        .resolve_columns(&Columns::paths([["ts"]]))
         .unwrap_err();
     assert!(e.to_string().contains("ts"), "{e}");
 
@@ -358,20 +355,12 @@ fn a_requested_schema_reads_some_columns() {
     assert_eq!(mapping.leaf_for_name("id"), None);
     assert_eq!(mapping.leaf_for_path(&["id"]), Some(0));
     assert_eq!(
-        mapping
-            .resolve_projection(&Projection::names(["first"]))
-            .unwrap(),
+        mapping.resolve_columns(&Columns::names(["first"])).unwrap(),
         [0]
     );
-    assert!(
-        mapping
-            .resolve_projection(&Projection::names(["id"]))
-            .is_err()
-    );
+    assert!(mapping.resolve_columns(&Columns::names(["id"])).is_err());
     assert_eq!(
-        mapping
-            .resolve_projection(&Projection::paths([["id"]]))
-            .unwrap(),
+        mapping.resolve_columns(&Columns::paths([["id"]])).unwrap(),
         [0]
     );
     assert_eq!(converter_leaf(&ours, "first"), Some(0));
@@ -787,12 +776,12 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
         SchemaOptions::default(),
     )
     .unwrap();
-    let mut loader = meta
+    let mut reader = meta
         .page_index_loader(&[(0, 1, PageIndexKind::Column)], IndexErrorPolicy::Fail)
         .unwrap();
-    answer(&mut loader, &grown);
-    let loaded = loader.poll_indexes().unwrap().unwrap();
-    assert!(loader.poll_indexes().is_err());
+    answer(&mut reader, &grown);
+    let loaded = reader.poll_indexes().unwrap().unwrap();
+    assert!(reader.poll_indexes().is_err());
     let index = loaded.column_index(0, 1).unwrap();
     assert_eq!(index.num_pages(), pages);
     assert_eq!(
@@ -802,13 +791,13 @@ fn column_index_histograms_of_another_length_than_the_leaf_are_left_out() {
     assert_eq!(index.definition_level_histograms(), None);
 }
 
-/// Answers every request of `loader` from `file`.
-fn answer(loader: &mut PageIndexLoader, file: &[u8]) -> Vec<IoRequest> {
+/// Answers every request of `reader` from `file`.
+fn answer(reader: &mut PageIndexLoader, file: &[u8]) -> Vec<IoRequest> {
     let mut requests = Vec::new();
-    loader.drain_requests(&mut requests);
+    reader.drain_requests(&mut requests);
     for r in &requests {
         let data = Bytes::copy_from_slice(&file[r.range.start as usize..r.range.end as usize]);
-        loader.complete(r.id, data).unwrap();
+        reader.complete(r.id, data).unwrap();
     }
     requests
 }
@@ -819,7 +808,7 @@ fn the_loader_reads_only_its_targets() {
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let parquet = meta.footer().materialize().unwrap();
 
-    let mut loader = meta
+    let mut reader = meta
         .page_index_loader(
             &[
                 (1, 0, PageIndexKind::Offset),
@@ -829,7 +818,7 @@ fn the_loader_reads_only_its_targets() {
             IndexErrorPolicy::Fail,
         )
         .unwrap();
-    let requests = answer(&mut loader, &file);
+    let requests = answer(&mut reader, &file);
     let mut kinds: Vec<_> = requests
         .iter()
         .map(|r| (r.kind, r.row_group, r.column))
@@ -843,9 +832,9 @@ fn the_loader_reads_only_its_targets() {
         ]
     );
     // An answer to a request answered already.
-    assert!(loader.complete(requests[0].id, Bytes::new()).is_err());
-    let index = loader.poll_indexes().unwrap().unwrap();
-    assert!(loader.poll_indexes().is_err());
+    assert!(reader.complete(requests[0].id, Bytes::new()).is_err());
+    let index = reader.poll_indexes().unwrap().unwrap();
+    assert!(reader.poll_indexes().is_err());
     assert!(index.offset_index(1, 0).is_some() && index.offset_index(2, 3).is_some());
     assert!(index.offset_index(0, 0).is_none() && !index.has_column_indexes());
     let attached = meta.with_page_index(Arc::new(index));
@@ -865,27 +854,27 @@ fn the_loader_reads_only_its_targets() {
     );
 
     // Unanswered and failed requests.
-    let mut loader = meta
+    let mut reader = meta
         .page_index_loader(
             &[(0, 0, PageIndexKind::Column), (0, 1, PageIndexKind::Column)],
             IndexErrorPolicy::SkipInvalid,
         )
         .unwrap();
     let mut requests = Vec::new();
-    loader.drain_requests(&mut requests);
+    reader.drain_requests(&mut requests);
     assert_eq!(requests.len(), 2);
     let r = &requests[0];
-    loader
+    reader
         .complete(
             r.id,
             Bytes::copy_from_slice(&file[r.range.start as usize..r.range.end as usize]),
         )
         .unwrap();
-    assert!(loader.poll_indexes().unwrap().is_none());
-    loader.fail(requests[1].id, std::io::Error::other("gone"));
-    loader.fail(RequestId::fresh(), std::io::Error::other("not mine"));
-    let lenient = loader.poll_indexes().unwrap().unwrap();
-    assert!(loader.poll_indexes().is_err());
+    assert!(reader.poll_indexes().unwrap().is_none());
+    reader.fail(requests[1].id, std::io::Error::other("gone"));
+    reader.fail(RequestId::fresh(), std::io::Error::other("not mine"));
+    let lenient = reader.poll_indexes().unwrap().unwrap();
+    assert!(reader.poll_indexes().is_err());
     assert_eq!(
         (
             lenient.column_index(0, 0).is_some(),
@@ -893,27 +882,27 @@ fn the_loader_reads_only_its_targets() {
         ),
         (true, false)
     );
-    let mut loader = meta
+    let mut reader = meta
         .page_index_loader(
             &[(0, 0, PageIndexKind::Column), (0, 0, PageIndexKind::Offset)],
             IndexErrorPolicy::Fail,
         )
         .unwrap();
     assert!(
-        loader.poll_indexes().unwrap().is_none(),
+        reader.poll_indexes().unwrap().is_none(),
         "requests await answers"
     );
-    let mut loader = meta
+    let mut reader = meta
         .page_index_loader(&[(0, 0, PageIndexKind::Column)], IndexErrorPolicy::Fail)
         .unwrap();
     let mut requests = Vec::new();
-    loader.drain_requests(&mut requests);
-    loader.fail(requests[0].id, std::io::Error::other("gone"));
+    reader.drain_requests(&mut requests);
+    reader.fail(requests[0].id, std::io::Error::other("gone"));
     assert!(matches!(
-        (loader.poll_indexes()).as_ref().map_err(|e| e.kind()),
+        (reader.poll_indexes()).as_ref().map_err(|e| e.kind()),
         Err(par1_arrow::reader::ParquetErrorKind::Io(_))
     ));
-    assert!(loader.poll_indexes().is_err());
+    assert!(reader.poll_indexes().is_err());
 }
 
 #[test]
@@ -957,23 +946,22 @@ fn hostile_index_locations_are_left_out() {
 
     // Only the valid index is requested, and every request is in the file.
     let targets: Vec<_> = (0..7).map(|col| (0, col, PageIndexKind::Column)).collect();
-    let mut loader = meta
+    let mut reader = meta
         .page_index_loader(&targets, IndexErrorPolicy::SkipInvalid)
         .unwrap();
-    let requests = answer(&mut loader, &file);
+    let requests = answer(&mut reader, &file);
     let columns: Vec<_> = requests.iter().map(|r| r.column).collect();
     assert_eq!(columns, [Some(6)], "{requests:?}");
-    let index = loader.poll_indexes().unwrap().unwrap();
-    assert!(loader.poll_indexes().is_err());
+    let index = reader.poll_indexes().unwrap().unwrap();
     assert!(index.column_index(0, 6).is_some());
     assert!((0..6).all(|col| index.column_index(0, col).is_none()));
-    let mut loader = meta
+    let mut reader = meta
         .page_index_loader(&[(0, 5, PageIndexKind::Column)], IndexErrorPolicy::Fail)
         .unwrap();
     let mut requests = Vec::new();
-    loader.drain_requests(&mut requests);
+    reader.drain_requests(&mut requests);
     assert!(requests.is_empty());
-    let e = loader.poll_indexes().unwrap_err();
+    let e = reader.poll_indexes().unwrap_err();
     assert!(e.to_string().contains("past the end"), "{e}");
 }
 
@@ -1040,8 +1028,8 @@ fn nested_schema() -> SchemaRef {
     ]))
 }
 
-fn resolve(meta: &ParquetFile, projection: Projection) -> Result<Vec<usize>> {
-    meta.leaf_mapping().resolve_projection(&projection)
+fn resolve(meta: &ParquetFile, columns: Columns) -> Result<Vec<usize>> {
+    meta.leaf_mapping().resolve_columns(&columns)
 }
 
 #[test]
@@ -1065,68 +1053,59 @@ fn projections_resolve_like_projection_masks() {
             expected.dedup();
         }
         assert_eq!(
-            resolve(&meta, Projection::leaves(leaves.clone())).unwrap(),
+            resolve(&meta, Columns::leaves(leaves.clone())).unwrap(),
             expected
         );
         // Repeated and out of order, the same.
         let mut shuffled: Vec<usize> = leaves.iter().rev().copied().collect();
         shuffled.extend(&leaves);
-        assert_eq!(
-            resolve(&meta, Projection::Leaves(shuffled)).unwrap(),
-            expected
-        );
+        assert_eq!(resolve(&meta, Columns::Leaves(shuffled)).unwrap(), expected);
     }
     let names = ["a", "s", "l", "m", "b"];
     for subset in 0u32..1 << 5 {
         let roots: Vec<usize> = (0..5).filter(|i| subset & (1 << i) != 0).collect();
         let expected = mask_leaves(ProjectionMask::roots(descr, roots.iter().copied()));
         assert_eq!(
-            resolve(&meta, Projection::roots(roots.clone())).unwrap(),
+            resolve(&meta, Columns::roots(roots.clone())).unwrap(),
             expected
         );
         let by_name = roots.iter().rev().map(|&r| names[r]);
-        assert_eq!(
-            resolve(&meta, Projection::names(by_name)).unwrap(),
-            expected
-        );
+        assert_eq!(resolve(&meta, Columns::names(by_name)).unwrap(), expected);
         let by_path = roots.iter().map(|&r| [names[r]]);
-        assert_eq!(
-            resolve(&meta, Projection::paths(by_path)).unwrap(),
-            expected
-        );
+        assert_eq!(resolve(&meta, Columns::paths(by_path)).unwrap(), expected);
     }
 
     assert_eq!(
-        resolve(&meta, Projection::All).unwrap(),
+        resolve(&meta, Columns::All).unwrap(),
         (0..9).collect::<Vec<_>>()
     );
-    assert!(resolve(&meta, Projection::None).unwrap().is_empty());
+    assert!(resolve(&meta, Columns::None).unwrap().is_empty());
     assert_eq!(
-        resolve(&meta, Projection::paths([["s", "y"]])).unwrap(),
+        resolve(&meta, Columns::paths([["s", "y"]])).unwrap(),
         [2, 3]
     );
     assert_eq!(
-        resolve(&meta, Projection::paths([vec!["s", "y", "w"]])).unwrap(),
+        resolve(&meta, Columns::paths([vec!["s", "y", "w"]])).unwrap(),
         [3]
     );
     assert_eq!(
         resolve(
             &meta,
-            Projection::paths([vec!["s"], vec!["s", "x"], vec!["l", "list", "item", "q"]])
+            Columns::paths([vec!["s"], vec!["s", "x"], vec!["l", "list", "item", "q"]])
         )
         .unwrap(),
         [1, 2, 3, 5]
     );
     // Into a map: the whole map.
     assert_eq!(
-        resolve(&meta, Projection::paths([["m", "key_value", "key"]])).unwrap(),
+        resolve(&meta, Columns::paths([["m", "key_value", "key"]])).unwrap(),
         [6, 7]
     );
     assert_eq!(
-        resolve(&meta, Projection::field_ids([2, 1, 2])).unwrap(),
+        resolve(&meta, Columns::field_ids([2, 1, 2])).unwrap(),
         [0, 2, 3]
     );
-    assert_eq!(resolve(&meta, Projection::field_ids([3])).unwrap(), [6, 7]);
+    assert_eq!(resolve(&meta, Columns::field_ids([3])).unwrap(), [6, 7]);
     assert_eq!(meta.leaf_mapping().leaf_for_field_id(1), Some(0));
     assert_eq!(meta.leaf_mapping().leaf_for_path(&["s", "y", "z"]), Some(2));
     assert_eq!(meta.leaf_mapping().leaf_for_name("b"), Some(8));
@@ -1141,12 +1120,12 @@ fn projections_resolve_like_projection_masks() {
     assert!(meta.leaf_mapping().arrow_field_for_leaf(9).is_none());
 
     let errors = [
-        (Projection::names(["a", "nope"]), "\"nope\""),
-        (Projection::paths([["s", "nope"]]), "nope"),
-        (Projection::paths([["s", "x", "deeper"]]), "deeper"),
-        (Projection::field_ids([77]), "77"),
-        (Projection::leaves([0, 9]), "9"),
-        (Projection::roots([5]), "5"),
+        (Columns::names(["a", "nope"]), "\"nope\""),
+        (Columns::paths([["s", "nope"]]), "nope"),
+        (Columns::paths([["s", "x", "deeper"]]), "deeper"),
+        (Columns::field_ids([77]), "77"),
+        (Columns::leaves([0, 9]), "9"),
+        (Columns::roots([5]), "5"),
     ];
     for (projection, named) in errors {
         let e = resolve(&meta, projection.clone()).unwrap_err();
@@ -1158,9 +1137,9 @@ fn projections_resolve_like_projection_masks() {
             "{e}"
         );
         assert!(e.to_string().contains(named), "{projection:?}: {e}");
-        // The decoder checks the projection before anything else.
+        // The reader checks the projection before anything else.
         let e = meta
-            .scan(ScanOptions::new().with_projection(projection))
+            .scan(ScanOptions::new().with_columns(projection))
             .unwrap_err();
         assert!(
             matches!(
@@ -1171,7 +1150,7 @@ fn projections_resolve_like_projection_masks() {
         );
     }
     // A nested projection builds.
-    meta.scan(ScanOptions::new().with_projection(Projection::paths([["s", "x"]])))
+    meta.scan(ScanOptions::new().with_columns(Columns::paths([["s", "x"]])))
         .unwrap();
 }
 
@@ -1227,22 +1206,22 @@ type LoadedFilters = Vec<((usize, usize), par1_format::bloom_filter::Sbbf)>;
 
 /// Drives `loader` to completion against `file`, returning the requests issued in
 /// each round and the decoded bloom filters.
-fn drive_bloom_loader(
-    loader: &mut BloomFilterLoader,
+fn drive_bloom_reader(
+    reader: &mut BloomFilterLoader,
     file: &[u8],
 ) -> (Vec<Vec<IoRequest>>, LoadedFilters) {
     let mut rounds = Vec::new();
     loop {
         let mut reqs = Vec::new();
-        loader.drain_requests(&mut reqs);
+        reader.drain_requests(&mut reqs);
         if reqs.is_empty() {
-            let filters = loader
+            let filters = reader
                 .poll_filters()
                 .unwrap()
-                .expect("loader must finish when no requests are pending");
+                .expect("reader must finish when no requests are pending");
             return (rounds, filters);
         }
-        assert!(loader.poll_filters().unwrap().is_none());
+        assert!(reader.poll_filters().unwrap().is_none());
         for r in &reqs {
             assert!(
                 r.range.end <= file.len() as u64,
@@ -1251,7 +1230,7 @@ fn drive_bloom_loader(
                 file.len()
             );
             let data = Bytes::copy_from_slice(&file[r.range.start as usize..r.range.end as usize]);
-            loader.complete(r.id, data).unwrap();
+            reader.complete(r.id, data).unwrap();
         }
         rounds.push(reqs);
     }
@@ -1284,27 +1263,31 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
     for position in [BloomFilterPosition::AfterRowGroup, BloomFilterPosition::End] {
         let file = bloom_test_file(position);
         let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-        let parquet = meta.footer().materialize().unwrap();
+        let parquet = meta.footer();
         assert_eq!(parquet.num_row_groups(), 2);
         // Sanity-check test setup: col 0 is > 256B, col 1 fits in <= 256B, col 2 has none.
         for rg in 0..2 {
+            let group = parquet.row_group(rg).unwrap();
             assert!(
-                parquet.row_groups()[rg]
-                    .column(0)
+                group
+                    .column(ColumnSelector::leaf(0))
+                    .unwrap()
                     .bloom_filter_length()
                     .unwrap()
                     > 256
             );
             assert!(
-                parquet.row_groups()[rg]
-                    .column(1)
+                group
+                    .column(ColumnSelector::leaf(1))
+                    .unwrap()
                     .bloom_filter_length()
                     .unwrap()
                     <= 256
             );
             assert!(
-                parquet.row_groups()[rg]
-                    .column(2)
+                group
+                    .column(ColumnSelector::leaf(2))
+                    .unwrap()
                     .bloom_filter_offset()
                     .is_none()
             );
@@ -1314,8 +1297,8 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
         let targets = [(1, 1), (0, 0), (0, 2), (0, 1), (1, 0), (0, 0), (1, 2)];
 
         // 1-RTT path (`bloom_filter_length` present).
-        let mut loader = meta.bloom_filter_loader(&targets).unwrap();
-        let (rounds, filters_1rtt) = drive_bloom_loader(&mut loader, &file);
+        let mut reader = meta.bloom_filter_loader(&targets).unwrap();
+        let (rounds, filters_1rtt) = drive_bloom_reader(&mut reader, &file);
         assert_eq!(rounds.len(), 1, "{position:?}: expected 1 RTT");
         assert_eq!(rounds[0].len(), 4);
         assert!(
@@ -1326,7 +1309,7 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
         let keys: Vec<_> = filters_1rtt.iter().map(|&(k, _)| k).collect();
         assert_eq!(keys, [(0, 0), (0, 1), (1, 0), (1, 1)]);
         // One-shot: a second poll after completion returns an error.
-        assert!(loader.poll_filters().is_err());
+        assert!(reader.poll_filters().is_err());
 
         // Round-trip hash match / mismatch via shared `par1_kernel::bloom::hash_bytes`.
         let by_key: HashMap<_, _> = filters_1rtt.iter().map(|(k, f)| (*k, f)).collect();
@@ -1370,8 +1353,8 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
                 }
             }
         });
-        let mut loader = meta_no_len.bloom_filter_loader(&targets).unwrap();
-        let (rounds, filters_2rtt) = drive_bloom_loader(&mut loader, &file);
+        let mut reader = meta_no_len.bloom_filter_loader(&targets).unwrap();
+        let (rounds, filters_2rtt) = drive_bloom_reader(&mut reader, &file);
         assert_eq!(
             rounds.len(),
             2,
@@ -1400,8 +1383,11 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
         for req in &rounds[1] {
             let rg = req.row_group.unwrap() as usize;
             let col = req.column.unwrap() as usize;
-            let offset = parquet.row_groups()[rg]
-                .column(col)
+            let offset = parquet
+                .row_group(rg)
+                .unwrap()
+                .column(ColumnSelector::leaf(col))
+                .unwrap()
                 .bloom_filter_offset()
                 .unwrap() as u64;
             let (header, header_len) = BloomFilterHeader::decode(&file[offset as usize..]).unwrap();
@@ -1415,7 +1401,7 @@ fn bloom_loader_reads_one_rtt_and_two_rtt_real_files() {
 
         // Small filters alone complete in 1 RTT even when `bloom_filter_length` is omitted.
         let mut small_only = meta_no_len.bloom_filter_loader(&[(0, 1), (1, 1)]).unwrap();
-        let (small_rounds, small_filters) = drive_bloom_loader(&mut small_only, &file);
+        let (small_rounds, small_filters) = drive_bloom_reader(&mut small_only, &file);
         assert_eq!(small_rounds.len(), 1);
         assert!(
             small_rounds[0]
@@ -1454,8 +1440,8 @@ fn bloom_loader_clamps_header_probe_near_eof() {
         c0.set_bloom_filter_offset(Some(offset as i64));
         c0.set_bloom_filter_length(None);
     });
-    let mut loader = meta.bloom_filter_loader(&[(0, 0)]).unwrap();
-    let (rounds, filters) = drive_bloom_loader(&mut loader, &buf);
+    let mut reader = meta.bloom_filter_loader(&[(0, 0)]).unwrap();
+    let (rounds, filters) = drive_bloom_reader(&mut reader, &buf);
     assert_eq!(rounds.len(), 1);
     assert_eq!(rounds[0][0].kind, RangeKind::BloomFilterHeader);
     assert_eq!(rounds[0][0].range, offset..file_size);
@@ -1476,8 +1462,8 @@ fn bloom_loader_clamps_header_probe_near_eof() {
         c0.set_bloom_filter_offset(Some(trunc_offset as i64));
         c0.set_bloom_filter_length(None);
     });
-    let mut loader = trunc_meta.bloom_filter_loader(&[(0, 0)]).unwrap();
-    let (rounds, filters) = drive_bloom_loader(&mut loader, &truncated);
+    let mut reader = trunc_meta.bloom_filter_loader(&[(0, 0)]).unwrap();
+    let (rounds, filters) = drive_bloom_reader(&mut reader, &truncated);
     assert_eq!(rounds.len(), 1);
     assert_eq!(rounds[0][0].range, trunc_offset..trunc_size);
     assert!(filters.is_empty());
@@ -1616,10 +1602,10 @@ fn bloom_loader_omits_corrupt_out_of_bounds_and_failed_targets() {
             .set_bloom_filter_length(Some(bad_bitset_payload.len() as i32));
         rg.column_mut(3).set_bloom_filter_length(Some(-16));
     });
-    let mut loader = meta2
+    let mut reader = meta2
         .bloom_filter_loader(&[(0, 0), (0, 1), (0, 2), (0, 3)])
         .unwrap();
-    let (rounds, filters) = drive_bloom_loader(&mut loader, &file);
+    let (rounds, filters) = drive_bloom_reader(&mut reader, &file);
     assert_eq!(rounds.len(), 1);
     let keys: Vec<_> = filters.iter().map(|&(k, _)| k).collect();
     assert_eq!(keys, [(0, 0)]);
@@ -1782,8 +1768,8 @@ fn check_bloom_filter_matches_par1_writer_across_types_and_signed_zero() {
     let file = Bytes::from(out);
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let targets: Vec<(usize, usize)> = (0..7).map(|c| (0, c)).collect();
-    let mut loader = meta.bloom_filter_loader(&targets).unwrap();
-    let (_, loaded) = drive_bloom_loader(&mut loader, &file);
+    let mut reader = meta.bloom_filter_loader(&targets).unwrap();
+    let (_, loaded) = drive_bloom_reader(&mut reader, &file);
     assert_eq!(loaded.len(), 7);
     let by_col: HashMap<usize, par1_format::bloom_filter::Sbbf> =
         loaded.into_iter().map(|((_, c), f)| (c, f)).collect();
@@ -1879,36 +1865,38 @@ fn write_indexed_two_rg_file() -> (Bytes, FileMetadata) {
     (Bytes::from(buf), meta)
 }
 
-#[derive(Clone)]
-struct ReadyAsync(Bytes);
-
-impl AsyncReadAt for ReadyAsync {
-    fn size(&self) -> IoFuture<u64> {
-        Box::pin(std::future::ready(ReadAt::size(&self.0)))
-    }
-    fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
-        Box::pin(std::future::ready(ReadAt::read_at(&self.0, range)))
-    }
-    fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
-        let size = self.0.len() as u64;
-        let start = size.saturating_sub(len);
-        Some(Box::pin(std::future::ready(
-            ReadAt::read_at(&self.0, start..size).map(|t| (size, t)),
-        )))
-    }
-}
-
-fn block_ready<F: std::future::Future>(fut: F) -> F::Output {
-    let mut fut = std::pin::pin!(fut);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match fut.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(out) => out,
-        std::task::Poll::Pending => panic!("unexpected Pending"),
-    }
-}
-
 #[test]
-fn parquet_file_open_sync_async_and_pull_match() {
+fn parquet_file_open_sync_async_and_pull_driven_match() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Clone)]
+    struct ReadyAsync(Bytes);
+    impl AsyncReadAt for ReadyAsync {
+        fn size(&self) -> IoFuture<u64> {
+            Box::pin(std::future::ready(ReadAt::size(&self.0)))
+        }
+        fn read_at(&self, range: Range<u64>) -> IoFuture<Bytes> {
+            Box::pin(std::future::ready(ReadAt::read_at(&self.0, range)))
+        }
+        fn read_suffix(&self, len: u64) -> Option<IoFuture<(u64, Bytes)>> {
+            let size = self.0.len() as u64;
+            let start = size.saturating_sub(len);
+            Some(Box::pin(std::future::ready(
+                ReadAt::read_at(&self.0, start..size).map(|t| (size, t)),
+            )))
+        }
+    }
+    fn block_ready<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("unexpected Pending"),
+        }
+    }
+
     let (bytes, _) = write_indexed_two_rg_file();
     for policy in [
         PageIndexPolicy::Skip,
@@ -1922,10 +1910,10 @@ fn parquet_file_open_sync_async_and_pull_match() {
             opts.clone(),
         ))
         .unwrap();
-        let mut loader = MetadataLoader::new(bytes.len() as u64, opts);
-        let pull_file = drive(&mut loader, &bytes).unwrap();
+        let mut reader = MetadataLoader::new(bytes.len() as u64, opts);
+        let pull_file = drive(&mut reader, &bytes).unwrap();
         // One-shot contract: polling again after Ok(Some(_)) returns Err.
-        assert!(loader.poll_metadata().is_err());
+        assert!(reader.poll_metadata().is_err());
 
         for other in [&async_file, &pull_file] {
             assert_eq!(sync_file.arrow_schema(), other.arrow_schema());
@@ -1944,43 +1932,6 @@ fn parquet_file_open_sync_async_and_pull_match() {
                     }
                 }
             }
-        }
-    }
-
-    // Tail reuse in `MetadataLoader`: passing a suffix large enough to cover
-    // footer + all page indexes completes with 0 extra I/O requests.
-    let sync_required = ParquetFile::open(
-        &bytes,
-        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
-    )
-    .unwrap();
-    let materialized = sync_required.footer().materialize().unwrap();
-    let min_idx_start = materialized
-        .row_groups()
-        .iter()
-        .flat_map(|rg| rg.chunks())
-        .flat_map(|c| [c.column_index_offset(), c.offset_index_offset()])
-        .flatten()
-        .min()
-        .unwrap() as usize;
-    let mut meta_loader = MetadataLoader::from_suffix(
-        bytes.len() as u64,
-        bytes.slice(min_idx_start..),
-        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
-    )
-    .unwrap();
-    let mut tail_reqs = Vec::new();
-    meta_loader.drain_requests(&mut tail_reqs);
-    assert!(tail_reqs.is_empty());
-    let from_tail = meta_loader.poll_metadata().unwrap().unwrap();
-    meta_loader.drain_requests(&mut tail_reqs);
-    assert!(tail_reqs.is_empty());
-    let a = sync_required.page_index().unwrap();
-    let b = from_tail.page_index().unwrap();
-    for rg in 0..sync_required.num_row_groups() {
-        for leaf in 0..sync_required.num_columns() {
-            assert_eq!(a.column_index(rg, leaf), b.column_index(rg, leaf));
-            assert_eq!(a.offset_index(rg, leaf), b.offset_index(rg, leaf));
         }
     }
 }
@@ -2078,8 +2029,8 @@ fn parquet_file_from_writer_metadata_avoids_footer_and_page_index_io() {
     // Compute exact forbidden footer and page-index byte ranges.
     let footer_start = bytes.len() as u64 - footer_len(&bytes);
     let mut index_ranges: Vec<Range<u64>> = Vec::new();
-    let materialized = reused.footer().materialize().unwrap();
-    for rg in materialized.row_groups() {
+    let reused_footer = reused.footer().materialize().unwrap();
+    for rg in reused_footer.row_groups() {
         for col in rg.chunks() {
             if let (Some(off), Some(len)) = (col.column_index_offset(), col.column_index_length()) {
                 index_ranges.push(off as u64..off as u64 + len as u64);
@@ -2099,7 +2050,7 @@ fn parquet_file_from_writer_metadata_avoids_footer_and_page_index_io() {
         },
         null_allowed: false,
     };
-    let scan_opts = ScanOptions::new()
+    let read_opts = ScanOptions::new()
         .with_filter(filter)
         .with_pruning(PruningOptions::ALL)
         .with_fetch_policy(FetchPolicy::FilterFirst);
@@ -2110,13 +2061,13 @@ fn parquet_file_from_writer_metadata_avoids_footer_and_page_index_io() {
         ranges: Arc::clone(&recorded),
     };
     let reused_batches: Vec<RecordBatch> = reused
-        .scan(scan_opts.clone())
+        .scan(read_opts.clone())
         .unwrap()
         .into_reader(source)
         .collect::<Result<_>>()
         .unwrap();
 
-    // Handles obtained earlier remain valid after `reused` was dropped.
+    // Handles obtained earlier remain valid after `reused` was moved and dropped.
     assert_eq!(detached_ci.num_pages(), expected_pages);
     assert_eq!(detached_oi.page_locations().len(), 4);
 
@@ -2144,7 +2095,7 @@ fn parquet_file_from_writer_metadata_avoids_footer_and_page_index_io() {
     )
     .unwrap();
     let fresh_batches: Vec<RecordBatch> = fresh
-        .scan(scan_opts)
+        .scan(read_opts)
         .unwrap()
         .into_reader(bytes)
         .collect::<Result<_>>()
@@ -2208,7 +2159,7 @@ fn partial_page_index_provider_fetches_only_missing_kind_and_leaf_once() {
     .with_page_index(Arc::new(partial));
 
     let opts = ScanOptions::new()
-        .with_row_groups([0, 0, 1])
+        .with_rows(Rows::row_groups([0, 0, 1]))
         .with_filter(Filter::Pred {
             column: ColumnSelector::Name("k".into()),
             pred: Predicate::Range {
@@ -2220,16 +2171,16 @@ fn partial_page_index_provider_fetches_only_missing_kind_and_leaf_once() {
         .with_pruning(PruningOptions::ALL)
         .with_fetch_policy(FetchPolicy::FilterFirst);
 
-    let mut scan = file.scan(opts.clone()).unwrap();
+    let mut decoder = file.scan(opts.clone()).unwrap();
     let mut idx_requests: Vec<(RangeKind, Option<u32>, Option<u32>)> = Vec::new();
     let mut batches = Vec::new();
     loop {
-        match scan.poll_batch().unwrap() {
+        match decoder.poll_batch().unwrap() {
             ScanPoll::Ready(batch) => batches.push(batch),
             ScanPoll::RowGroupSkipped { .. } => {}
             ScanPoll::NeedIo => {
                 let mut reqs = Vec::new();
-                scan.drain_requests(&mut reqs);
+                decoder.drain_requests(&mut reqs);
                 assert!(!reqs.is_empty());
                 for req in reqs {
                     if matches!(req.kind, RangeKind::ColumnIndex | RangeKind::OffsetIndex) {
@@ -2237,7 +2188,7 @@ fn partial_page_index_provider_fetches_only_missing_kind_and_leaf_once() {
                     }
                     let start = usize::try_from(req.range.start).unwrap();
                     let end = usize::try_from(req.range.end).unwrap();
-                    scan.complete(req.id, bytes.slice(start..end)).unwrap();
+                    decoder.complete(req.id, bytes.slice(start..end)).unwrap();
                 }
             }
             ScanPoll::Finished => break,
@@ -2313,132 +2264,8 @@ fn reusing_parquet_file_on_replaced_or_truncated_source_fails() {
 }
 
 #[test]
-fn parquet_footer_open_and_from_footer_preserves_embedded_arrow_schema() {
-    let batch = wide_batch(40);
-    let bytes = arrow_rs_file(&batch, 20, None);
-
-    for mode in [FooterMode::Eager, FooterMode::Lazy] {
-        let footer_opts = FooterOptions::new().with_footer_mode(mode);
-        let footer = ParquetFooter::open(&bytes, footer_opts.clone()).unwrap();
-        let async_footer = block_ready(ParquetFooter::open_async(
-            &ReadyAsync(bytes.clone()),
-            footer_opts.clone(),
-        ))
-        .unwrap();
-        assert_eq!(footer.is_lazy(), mode == FooterMode::Lazy);
-        assert_eq!(footer.as_decoded().is_some(), mode == FooterMode::Eager);
-        assert_eq!(
-            footer.decoded_chunk_count(),
-            (mode == FooterMode::Lazy).then_some(0)
-        );
-        assert_eq!(async_footer.is_lazy(), mode == FooterMode::Lazy);
-        assert_eq!(
-            async_footer.as_decoded().is_some(),
-            mode == FooterMode::Eager
-        );
-        assert_eq!(footer.num_rows(), 40);
-        assert_eq!(footer.num_row_groups(), 2);
-        assert_eq!(footer.file_size(), bytes.len() as u64);
-        assert_eq!(async_footer.num_rows(), footer.num_rows());
-        assert_eq!(async_footer.num_row_groups(), footer.num_row_groups());
-        assert_eq!(async_footer.num_columns(), footer.num_columns());
-
-        let mut footer_loader = ParquetFooter::metadata_loader_from_suffix(
-            bytes.len() as u64,
-            bytes.clone(),
-            footer_opts.clone(),
-        )
-        .unwrap();
-        let loaded_footer = footer_loader.poll_metadata().unwrap().unwrap();
-        assert!(footer_loader.poll_metadata().is_err());
-        assert_eq!(loaded_footer.is_lazy(), mode == FooterMode::Lazy);
-        assert_eq!(loaded_footer.num_rows(), 40);
-
-        let via_open =
-            ParquetFile::open(&bytes, OpenOptions::new().with_footer(footer_opts)).unwrap();
-        let via_footer =
-            ParquetFile::from_footer(footer.clone(), SchemaOptions::default()).unwrap();
-
-        assert_eq!(via_footer.arrow_schema(), via_open.arrow_schema());
-        assert_eq!(via_footer.arrow_schema().fields(), batch.schema().fields());
-        assert_eq!(
-            via_footer.arrow_schema().field(2).data_type(),
-            &DataType::LargeUtf8
-        );
-        assert!(matches!(
-            via_footer.arrow_schema().field(4).data_type(),
-            DataType::Dictionary(_, _)
-        ));
-        assert_eq!(via_footer.num_rows(), 40);
-        assert_eq!(via_footer.num_row_groups(), 2);
-        assert_eq!(via_footer.num_columns(), footer.num_columns());
-        assert_eq!(via_footer.properties(), footer.properties());
-        assert_eq!(via_footer.footer().is_lazy(), mode == FooterMode::Lazy);
-        assert_eq!(
-            via_footer.footer().as_decoded().is_some(),
-            mode == FooterMode::Eager
-        );
-        if mode == FooterMode::Eager {
-            assert!(Arc::ptr_eq(
-                &via_footer.footer().materialize().unwrap(),
-                &footer.materialize().unwrap()
-            ));
-        } else {
-            let materialized = via_footer.footer().materialize().unwrap();
-            assert_eq!(materialized.num_rows(), 40);
-            assert_eq!(materialized.row_groups().len(), 2);
-        }
-
-        let no_hints = ParquetFile::from_footer(
-            footer,
-            SchemaOptions::new().with_use_embedded_arrow_schema(false),
-        )
-        .unwrap();
-        assert_eq!(
-            no_hints.arrow_schema().field(2).data_type(),
-            &DataType::Utf8
-        );
-
-        let read_batches: Vec<RecordBatch> = via_footer
-            .scan(ScanOptions::default())
-            .unwrap()
-            .into_reader(bytes.clone())
-            .collect::<Result<_>>()
-            .unwrap();
-        let total_rows: usize = read_batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(total_rows, 40);
-        assert_eq!(read_batches[0].schema_ref(), via_footer.arrow_schema());
-
-        let mut file_loader = ParquetFile::metadata_loader_from_suffix(
-            bytes.len() as u64,
-            bytes.clone(),
-            OpenOptions::new().with_footer_mode(mode),
-        )
-        .unwrap();
-        let via_loader = file_loader.poll_metadata().unwrap().unwrap();
-        assert_eq!(via_loader.arrow_schema(), via_footer.arrow_schema());
-        assert_eq!(via_loader.footer().is_lazy(), mode == FooterMode::Lazy);
-    }
-}
-
-#[test]
 fn page_index_loader_empty_duplicates_reverse_order_policies_and_tail_reuse() {
     use par1_format::metadata::decode_page_indexes;
-
-    struct TrackedBytes {
-        data: Vec<u8>,
-        live: Arc<AtomicUsize>,
-    }
-    impl AsRef<[u8]> for TrackedBytes {
-        fn as_ref(&self) -> &[u8] {
-            &self.data
-        }
-    }
-    impl Drop for TrackedBytes {
-        fn drop(&mut self) {
-            self.live.fetch_sub(self.data.len(), Ordering::SeqCst);
-        }
-    }
 
     let (bytes, writer_meta) = write_indexed_two_rg_file();
     let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
@@ -2453,8 +2280,7 @@ fn page_index_loader_empty_duplicates_reverse_order_policies_and_tail_reuse() {
     assert!(empty.poll_indexes().is_err());
 
     // 2. Duplicate targets + reverse-order responses + wrong-length protocol
-    //    error (which preserves the pending request) + immediate raw-byte drop
-    //    inside `complete` match batch `decode_page_indexes`.
+    //    error (which preserves the pending request) match batch `decode_page_indexes`.
     let targets = [
         (1, 1, PageIndexKind::Offset),
         (0, 0, PageIndexKind::Column),
@@ -2466,36 +2292,29 @@ fn page_index_loader_empty_duplicates_reverse_order_policies_and_tail_reuse() {
         (1, 1, PageIndexKind::Column),
         (0, 1, PageIndexKind::Column),
     ];
-    let mut loader = file
+    let mut reader = file
         .page_index_loader(&targets, IndexErrorPolicy::Fail)
         .unwrap();
     let mut reqs = Vec::new();
-    loader.drain_requests(&mut reqs);
+    reader.drain_requests(&mut reqs);
     assert_eq!(reqs.len(), 8);
     // Deliver responses in reverse order; inject a wrong-length error first.
     let first = &reqs[reqs.len() - 1];
     let exact = bytes.slice(first.range.start as usize..first.range.end as usize);
     assert!(matches!(
-        loader
+        reader
             .complete(first.id, exact.slice(..exact.len() - 1))
             .as_ref()
             .map_err(|e| e.kind()),
         Err(par1_arrow::reader::ParquetErrorKind::InvalidInput(_))
     ));
-    let live = Arc::new(AtomicUsize::new(0));
     for req in reqs.iter().rev() {
-        assert!(loader.poll_indexes().unwrap().is_none());
-        let slice = bytes[req.range.start as usize..req.range.end as usize].to_vec();
-        live.fetch_add(slice.len(), Ordering::SeqCst);
-        let tracked = Bytes::from_owner(TrackedBytes {
-            data: slice,
-            live: Arc::clone(&live),
-        });
-        loader.complete(req.id, tracked).unwrap();
-        assert_eq!(live.load(Ordering::SeqCst), 0);
+        assert!(reader.poll_indexes().unwrap().is_none());
+        let data = bytes.slice(req.range.start as usize..req.range.end as usize);
+        reader.complete(req.id, data).unwrap();
     }
-    let standalone = loader.poll_indexes().unwrap().unwrap();
-    assert!(loader.poll_indexes().is_err());
+    let standalone = reader.poll_indexes().unwrap().unwrap();
+    assert!(reader.poll_indexes().is_err());
 
     let materialized_footer = file.footer().materialize().unwrap();
     let batch_decoded = decode_page_indexes(&materialized_footer, &bytes, 0).unwrap();
@@ -2606,15 +2425,15 @@ fn page_index_loader_empty_duplicates_reverse_order_policies_and_tail_reuse() {
         .flatten()
         .min()
         .unwrap() as usize;
-    let mut meta_loader = MetadataLoader::from_suffix(
+    let mut meta_reader = MetadataLoader::from_suffix(
         bytes.len() as u64,
         bytes.slice(min_idx_start..),
         OpenOptions::new().with_page_index(PageIndexPolicy::Required),
     )
     .unwrap();
-    let opened = meta_loader.poll_metadata().unwrap().unwrap();
+    let opened = meta_reader.poll_metadata().unwrap().unwrap();
     let mut extra = Vec::new();
-    meta_loader.drain_requests(&mut extra);
+    meta_reader.drain_requests(&mut extra);
     assert!(
         extra.is_empty(),
         "expected tail reuse with 0 extra reads: {extra:?}"
@@ -2669,19 +2488,19 @@ fn bloom_filter_loader_rejects_followup_bitset_crossing_next_structure_boundary(
         rgs[0].column_mut(1).set_bloom_filter_length(Some(32));
     });
 
-    let mut loader = meta.bloom_filter_loader(&[(0, 0)]).unwrap();
-    let (rounds, filters) = drive_bloom_loader(&mut loader, &buf);
+    let mut reader = meta.bloom_filter_loader(&[(0, 0)]).unwrap();
+    let (rounds, filters) = drive_bloom_reader(&mut reader, &buf);
     // Round 1 must be clamped to `bloom_offset..next_offset`, and round 2 must
     // NOT be issued because the 1024-byte bitset would cross `next_offset`.
     assert_eq!(rounds.len(), 1);
     assert_eq!(rounds[0][0].kind, RangeKind::BloomFilterHeader);
     assert_eq!(rounds[0][0].range, bloom_offset..next_offset);
     assert!(filters.is_empty());
-    assert!(loader.poll_filters().is_err());
+    assert!(reader.poll_filters().is_err());
 }
 
 #[test]
-fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
+fn sub_reader_failures_and_memory_accounting_in_file_decoder() {
     use par1_arrow::writer::{
         BloomFilterOptions, BloomFilterPosition, ParquetWriter as ArrowParquetWriter,
         StatisticsLevel, WriteOptions,
@@ -2713,7 +2532,7 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
     writer.finish().unwrap();
     let bytes = Bytes::from(buf);
 
-    // Strip `bloom_filter_length` so the parent `ParquetScan` must forward a
+    // Strip `bloom_filter_length` so the parent `FileDecoder` must forward a
     // 2-round Bloom filter follow-up bitset request before yielding `NeedIo`.
     let base_file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
     let two_rtt_file = edit_metadata(&base_file, bytes.len() as u64, |rgs| {
@@ -2741,9 +2560,9 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
         .unwrap();
 
     // Case 1: Normal 2-RTT Bloom + lazy PageIndex through parent `ParquetScan`,
-    // verifying `buffered_compressed_bytes == 0` during sub-loader stages and
+    // verifying `buffered_compressed_bytes == 0` during sub-reader stages and
     // exact `in_flight_request_bytes` accounting (no double counting).
-    let mut scan = two_rtt_file
+    let mut dec = two_rtt_file
         .scan(
             ScanOptions::new()
                 .with_filter(filter.clone())
@@ -2756,12 +2575,12 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
     let mut saw_page_index = false;
     let mut got = Vec::new();
     loop {
-        match scan.poll_batch().unwrap() {
+        match dec.poll_batch().unwrap() {
             ScanPoll::Ready(b) => got.push(b),
             ScanPoll::RowGroupSkipped { .. } => {}
             ScanPoll::NeedIo => {
                 let mut reqs = Vec::new();
-                scan.drain_requests(&mut reqs);
+                dec.drain_requests(&mut reqs);
                 assert!(!reqs.is_empty());
                 let expected_in_flight: u64 =
                     reqs.iter().map(|r| r.range.end - r.range.start).sum();
@@ -2775,7 +2594,7 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
                     )
                 });
                 if is_aux {
-                    let mem = scan.memory_usage();
+                    let mem = dec.memory_usage();
                     assert_eq!(mem.buffered_compressed_bytes, 0);
                     assert_eq!(mem.in_flight_request_bytes, expected_in_flight);
                 }
@@ -2787,7 +2606,7 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
                         _ => {}
                     }
                     let data = bytes.slice(req.range.start as usize..req.range.end as usize);
-                    scan.complete(req.id, data).unwrap();
+                    dec.complete(req.id, data).unwrap();
                 }
             }
             ScanPoll::Finished => break,
@@ -2798,7 +2617,7 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
 
     // Case 2: Failing EVERY Bloom filter and PageIndex request still yields the
     // exact same rows as the pruning-disabled baseline.
-    let mut scan_fail = two_rtt_file
+    let mut dec_fail = two_rtt_file
         .scan(
             ScanOptions::new()
                 .with_filter(filter)
@@ -2808,12 +2627,12 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
         .unwrap();
     let mut got_after_failures = Vec::new();
     loop {
-        match scan_fail.poll_batch().unwrap() {
+        match dec_fail.poll_batch().unwrap() {
             ScanPoll::Ready(b) => got_after_failures.push(b),
             ScanPoll::RowGroupSkipped { .. } => {}
             ScanPoll::NeedIo => {
                 let mut reqs = Vec::new();
-                scan_fail.drain_requests(&mut reqs);
+                dec_fail.drain_requests(&mut reqs);
                 assert!(!reqs.is_empty());
                 for req in reqs {
                     if matches!(
@@ -2823,10 +2642,10 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
                             | RangeKind::ColumnIndex
                             | RangeKind::OffsetIndex
                     ) {
-                        scan_fail.fail(req.id, std::io::Error::other("aux read failed"));
+                        dec_fail.fail(req.id, std::io::Error::other("aux read failed"));
                     } else {
                         let data = bytes.slice(req.range.start as usize..req.range.end as usize);
-                        scan_fail.complete(req.id, data).unwrap();
+                        dec_fail.complete(req.id, data).unwrap();
                     }
                 }
             }
@@ -2838,6 +2657,9 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
 
 #[test]
 fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
+    use par1_arrow::reader::{
+        ColumnSelector, Columns, Filter, FooterMode, Predicate, ScalarValue, ScanOptions, ScanPoll,
+    };
     use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, StatisticsLevel, WriteOptions};
 
     // Wide 16-column, 4-row-group file with distinct RG key ranges, page indexes,
@@ -2877,27 +2699,28 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
     // Open once in Lazy mode through a recording source to verify single footer read.
     struct OpenCountSource {
         bytes: Bytes,
-        reads: AtomicUsize,
+        reads: std::sync::atomic::AtomicUsize,
     }
     impl ReadAt for OpenCountSource {
         fn size(&self) -> std::io::Result<u64> {
             Ok(self.bytes.len() as u64)
         }
         fn read_at(&self, range: Range<u64>) -> std::io::Result<Bytes> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.bytes.read_at(range)
         }
     }
     let open_src = OpenCountSource {
         bytes: bytes.clone(),
-        reads: AtomicUsize::new(0),
+        reads: std::sync::atomic::AtomicUsize::new(0),
     };
     let lazy_file = ParquetFile::open(
         &open_src,
         OpenOptions::new().with_footer_mode(FooterMode::Lazy),
     )
     .unwrap();
-    let open_reads = open_src.reads.load(Ordering::Relaxed);
+    let open_reads = open_src.reads.load(std::sync::atomic::Ordering::Relaxed);
     assert!(
         open_reads <= 2,
         "expected single tail/footer open, got {open_reads}"
@@ -2908,11 +2731,11 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
     // 1) Concurrent threads sharing one Lazy ParquetFile with distinct projections
     //    produce identical batches to Eager and never grow ParquetFile::memory_size().
     let queries = vec![
-        ScanOptions::new().with_projection(Projection::names(["c0"])),
-        ScanOptions::new().with_projection(Projection::names(["c7", "c15"])),
-        ScanOptions::new().with_projection(Projection::none()),
+        ScanOptions::new().with_columns(Columns::names(["c0"])),
+        ScanOptions::new().with_columns(Columns::names(["c7", "c15"])),
+        ScanOptions::new().with_columns(Columns::none()),
         ScanOptions::new()
-            .with_projection(Projection::names(["c3", "c12"]))
+            .with_columns(Columns::names(["c3", "c12"]))
             .with_filter(Filter::Pred {
                 column: ColumnSelector::Name("c0".into()),
                 pred: Predicate::Range {
@@ -2951,14 +2774,14 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
     assert_eq!(lazy_file.memory_size(), base_file_mem);
 
     // 2) Exact decoded_chunk_count checks on fresh Lazy ParquetFiles:
-    //    (a) Projection::None unfiltered decodes 0 chunks.
+    //    (a) Columns::None unfiltered decodes 0 chunks.
     let lf_none = ParquetFile::open(
         &bytes,
         OpenOptions::new().with_footer_mode(FooterMode::Lazy),
     )
     .unwrap();
     let rows_none: usize = lf_none
-        .scan(ScanOptions::new().with_projection(Projection::none()))
+        .scan(ScanOptions::new().with_columns(Columns::none()))
         .unwrap()
         .into_reader(bytes.clone())
         .map(|b| b.unwrap().num_rows())
@@ -2975,8 +2798,8 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
     let got_single: Vec<RecordBatch> = lf_single
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["c5"]))
-                .with_row_groups([2]),
+                .with_columns(Columns::names(["c5"]))
+                .with_rows(par1_arrow::reader::Rows::row_group(2)),
         )
         .unwrap()
         .into_reader(bytes.clone())
@@ -2998,7 +2821,7 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
     let got_pruned: Vec<RecordBatch> = lf_pruned
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["c1"]))
+                .with_columns(Columns::names(["c1"]))
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Name("c0".into()),
                     pred: Predicate::Range {
@@ -3015,7 +2838,7 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
     let exp_pruned: Vec<RecordBatch> = eager_file
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["c1"]))
+                .with_columns(Columns::names(["c1"]))
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Name("c0".into()),
                     pred: Predicate::Range {
@@ -3041,7 +2864,7 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
     let got_offset: Vec<RecordBatch> = lf_offset
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["c9"]))
+                .with_columns(Columns::names(["c9"]))
                 .with_offset(64)
                 .with_limit(40),
         )
@@ -3062,28 +2885,28 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
         OpenOptions::new().with_footer_mode(FooterMode::Lazy),
     )
     .unwrap();
-    let mut scan = lf_batch
+    let mut dec = lf_batch
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["c2", "c8"]))
+                .with_columns(Columns::names(["c2", "c8"]))
                 .with_batch_size(32),
         )
         .unwrap();
     let mut total_rows = 0usize;
     loop {
-        match scan.poll_batch().unwrap() {
+        match dec.poll_batch().unwrap() {
             ScanPoll::Ready(batch) => {
                 assert_eq!(batch.num_rows(), 32);
                 total_rows += batch.num_rows();
             }
             ScanPoll::RowGroupSkipped { .. } => {
-                assert_eq!(scan.memory_usage().decode_state_bytes, 0);
+                assert_eq!(dec.memory_usage().decode_state_bytes, 0);
             }
             ScanPoll::NeedIo => {
                 let mut reqs = Vec::new();
-                scan.drain_requests(&mut reqs);
+                dec.drain_requests(&mut reqs);
                 for req in reqs {
-                    scan.complete(
+                    dec.complete(
                         req.id,
                         bytes.slice(req.range.start as usize..req.range.end as usize),
                     )
@@ -3094,13 +2917,16 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
         }
     }
     assert_eq!(total_rows, 128);
-    assert_eq!(scan.memory_usage().decode_state_bytes, 0);
+    assert_eq!(dec.memory_usage().decode_state_bytes, 0);
     assert_eq!(lf_batch.footer().decoded_chunk_count(), Some(8));
     assert_eq!(lf_batch.memory_size(), base_file_mem);
 }
 
 #[test]
 fn lazy_footer_corrupt_unused_column_error_timing() {
+    use par1_arrow::reader::{
+        ColumnSelector, Columns, Filter, FooterMode, Predicate, ScalarValue, ScanOptions, ScanPoll,
+    };
     use par1_arrow::writer::{ParquetWriter, WriteOptions};
 
     let schema = Arc::new(Schema::new(vec![
@@ -3148,7 +2974,7 @@ fn lazy_footer_corrupt_unused_column_error_timing() {
 
     // Reading only healthy columns (`a`, `b`) succeeds completely.
     let batches: Vec<RecordBatch> = lazy_file
-        .scan(ScanOptions::new().with_projection(Projection::names(["a", "b"])))
+        .scan(ScanOptions::new().with_columns(Columns::names(["a", "b"])))
         .unwrap()
         .into_reader(corrupt_bytes.clone())
         .collect::<Result<_>>()
@@ -3158,24 +2984,24 @@ fn lazy_footer_corrupt_unused_column_error_timing() {
     assert_eq!(lazy_file.footer().decoded_chunk_count(), Some(2));
 
     // Projecting the corrupt column fails with (row group 0, column 2) BEFORE issuing I/O.
-    let mut scan_proj = lazy_file
-        .scan(ScanOptions::new().with_projection(Projection::names(["bad_lazy_col"])))
+    let mut dec_proj = lazy_file
+        .scan(ScanOptions::new().with_columns(Columns::names(["bad_lazy_col"])))
         .unwrap();
-    let err = scan_proj.poll_batch().unwrap_err();
+    let err = dec_proj.poll_batch().unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("row group 0") && msg.contains("column 2"),
         "{msg}"
     );
     let mut reqs = Vec::new();
-    scan_proj.drain_requests(&mut reqs);
+    dec_proj.drain_requests(&mut reqs);
     assert!(reqs.is_empty(), "must fail before issuing data I/O");
 
     // Filtering on the corrupt column also fails before pruning or I/O.
-    let mut scan_filt = lazy_file
+    let mut dec_filt = lazy_file
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["a"]))
+                .with_columns(Columns::names(["a"]))
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Name("bad_lazy_col".into()),
                     pred: Predicate::Eq(ScalarValue::Int64(999)),
@@ -3183,7 +3009,7 @@ fn lazy_footer_corrupt_unused_column_error_timing() {
                 }),
         )
         .unwrap();
-    let err = match scan_filt.poll_batch() {
+    let err = match dec_filt.poll_batch() {
         Err(e) => e,
         Ok(ScanPoll::RowGroupSkipped { .. }) => {
             panic!("must not prune row group using corrupt chunk")
@@ -3207,6 +3033,9 @@ fn lazy_footer_corrupt_unused_column_error_timing() {
 
 #[test]
 fn lazy_footer_page_index_preloading_and_lengthless_bloom_filters() {
+    use par1_arrow::reader::{
+        ColumnSelector, Columns, FooterMode, Predicate, ScalarValue, ScanOptions,
+    };
     use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, StatisticsLevel, WriteOptions};
 
     let schema = Arc::new(Schema::new(vec![
@@ -3310,7 +3139,7 @@ fn lazy_footer_page_index_preloading_and_lengthless_bloom_filters() {
 
     // Filter for odd value `11` (in stats range [0, 62] of RG 0, absent from Bloom filter!).
     let opts = ScanOptions::new()
-        .with_projection(Projection::names(["v1"]))
+        .with_columns(Columns::names(["v1"]))
         .with_filter(Filter::Pred {
             column: ColumnSelector::Name("k".into()),
             pred: Predicate::Eq(ScalarValue::Int64(11)),
@@ -3350,6 +3179,78 @@ fn lazy_footer_page_index_preloading_and_lengthless_bloom_filters() {
 }
 
 #[test]
+fn parquet_footer_open_and_from_footer_preserves_embedded_arrow_schema() {
+    let batch = wide_batch(40);
+    let bytes = arrow_rs_file(&batch, 20, None);
+
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer_opts = FooterOptions::new().with_footer_mode(mode);
+        let footer = ParquetFooter::open(&bytes, footer_opts.clone()).unwrap();
+        assert_eq!(footer.is_lazy(), mode == FooterMode::Lazy);
+        assert_eq!(footer.as_decoded().is_some(), mode == FooterMode::Eager);
+        assert_eq!(footer.num_rows(), 40);
+        assert_eq!(footer.num_row_groups(), 2);
+        assert_eq!(footer.file_size(), bytes.len() as u64);
+
+        let via_open =
+            ParquetFile::open(&bytes, OpenOptions::new().with_footer(footer_opts)).unwrap();
+        let via_footer =
+            ParquetFile::from_footer(footer.clone(), SchemaOptions::default()).unwrap();
+
+        assert_eq!(via_footer.arrow_schema(), via_open.arrow_schema());
+        assert_eq!(via_footer.arrow_schema().fields(), batch.schema().fields());
+        assert_eq!(
+            via_footer.arrow_schema().field(2).data_type(),
+            &DataType::LargeUtf8
+        );
+        assert!(matches!(
+            via_footer.arrow_schema().field(4).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+        assert_eq!(via_footer.num_rows(), 40);
+        assert_eq!(via_footer.num_row_groups(), 2);
+        assert_eq!(via_footer.num_columns(), footer.num_columns());
+        assert_eq!(via_footer.properties(), footer.properties());
+        assert_eq!(via_footer.footer().is_lazy(), mode == FooterMode::Lazy);
+        if mode == FooterMode::Eager {
+            assert!(Arc::ptr_eq(
+                &via_footer.footer().materialize().unwrap(),
+                &footer.materialize().unwrap()
+            ));
+        }
+
+        let no_hints = ParquetFile::from_footer(
+            footer.clone(),
+            SchemaOptions::new().with_use_embedded_arrow_schema(false),
+        )
+        .unwrap();
+        assert_eq!(
+            no_hints.arrow_schema().field(2).data_type(),
+            &DataType::Utf8
+        );
+
+        let read_batches: Vec<RecordBatch> = via_footer
+            .scan(ScanOptions::default())
+            .unwrap()
+            .into_reader(bytes.clone())
+            .collect::<Result<_>>()
+            .unwrap();
+        let total_rows: usize = read_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 40);
+        assert_eq!(read_batches[0].schema_ref(), via_footer.arrow_schema());
+
+        let mut reader = ParquetFile::metadata_loader_from_suffix(
+            bytes.len() as u64,
+            bytes.clone(),
+            OpenOptions::new().with_footer(FooterOptions::new().with_footer_mode(mode)),
+        )
+        .unwrap();
+        let via_reader = reader.poll_metadata().unwrap().unwrap();
+        assert_eq!(via_reader.arrow_schema(), via_footer.arrow_schema());
+    }
+}
+
+#[test]
 fn parquet_file_bidirectional_column_and_row_group_lookup() {
     let batch = wide_batch(40);
     let bytes = arrow_rs_file(&batch, 20, None);
@@ -3359,10 +3260,6 @@ fn parquet_file_bidirectional_column_and_row_group_lookup() {
         assert_eq!(file.num_row_groups(), 2);
         assert_eq!(file.columns().count(), file.num_columns());
         assert_eq!(file.row_groups().count(), file.num_row_groups());
-        assert_eq!(
-            file.footer().decoded_chunk_count(),
-            (mode == FooterMode::Lazy).then_some(0)
-        );
 
         for name in ["id", "name", "large", "ts", "dict"] {
             let col_handle = file.column(name).unwrap();

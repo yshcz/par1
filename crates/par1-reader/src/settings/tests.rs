@@ -10,7 +10,6 @@ use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 use super::*;
 use crate::file::ParquetFile;
 use crate::filter::{ColumnSelector, col};
-use crate::settings::OpenOptions;
 
 /// A nested schema: the leaves are `a`, `s.x`, `s.y.z`,
 /// `s.y.w.list.item`, `l.list.item.p`, `l.list.item.q`,
@@ -97,15 +96,15 @@ fn projected_schemas_match_arrow_rs() {
         let num_leaves = descr.num_columns();
         assert_eq!(num_leaves, 9);
 
-        let check = |projection: Projection, mask: ProjectionMask| {
-            let resolved = resolve_projection(mapping, &projection).unwrap();
+        let check = |columns: Columns, mask: ProjectionMask| {
+            let resolved = resolve_columns(mapping, &columns).unwrap();
             let expected: Vec<usize> = (0..num_leaves).filter(|&i| mask.leaf_included(i)).collect();
-            assert_eq!(resolved.leaves, expected, "{projection:?}");
+            assert_eq!(resolved.leaves, expected, "{columns:?}");
             let their_schema = parquet_to_arrow_schema_by_columns(descr, mask, kv).unwrap();
             assert_eq!(
                 resolved.schema().fields(),
                 schema_from_arrow(&their_schema).unwrap().fields(),
-                "{projection:?}"
+                "{columns:?}"
             );
             assert_eq!(resolved.schema().metadata(), meta.schema().metadata());
             assert_eq!(
@@ -121,31 +120,31 @@ fn projected_schemas_match_arrow_rs() {
         for subset in 0u32..1 << num_leaves {
             let mut leaves: Vec<usize> =
                 (0..num_leaves).filter(|i| subset & (1 << i) != 0).collect();
-            let projection = Projection::leaves(leaves.clone());
+            let columns = Columns::leaves(leaves.clone());
             // A map is read whole: arrow-rs is given the whole map.
             if leaves.contains(&6) || leaves.contains(&7) {
                 leaves.extend([6, 7]);
             }
-            check(projection, ProjectionMask::leaves(descr, leaves));
+            check(columns, ProjectionMask::leaves(descr, leaves));
         }
         for subset in 0u32..1 << 5 {
             let roots: Vec<usize> = (0..5).filter(|i| subset & (1 << i) != 0).collect();
             let mask = ProjectionMask::roots(descr, roots.iter().copied());
-            check(Projection::roots(roots.clone()), mask.clone());
+            check(Columns::roots(roots.clone()), mask.clone());
             let names = roots
                 .iter()
                 .rev()
                 .map(|&r| meta.schema().fields()[r].name());
-            check(Projection::names(names), mask);
+            check(Columns::names(names), mask);
         }
-        check(Projection::All, ProjectionMask::all());
-        check(Projection::None, ProjectionMask::none(num_leaves));
+        check(Columns::All, ProjectionMask::all());
+        check(Columns::None, ProjectionMask::none(num_leaves));
         check(
-            Projection::paths([vec!["s", "y"], vec!["s", "y", "z"], vec!["b"]]),
+            Columns::paths([vec!["s", "y"], vec!["s", "y", "z"], vec!["b"]]),
             ProjectionMask::leaves(descr, [2, 3, 8]),
         );
         check(
-            Projection::field_ids([1, 1]),
+            Columns::field_ids([1, 1]),
             ProjectionMask::leaves(descr, [0]),
         );
     }
@@ -167,37 +166,37 @@ fn projections_of_a_requested_schema() {
         .with_requested_schema(&schema_from_arrow(&requested).unwrap())
         .unwrap();
     let mapping = meta.leaf_mapping().mapping();
-    let all = resolve_projection(mapping, &Projection::All).unwrap();
+    let all = resolve_columns(mapping, &Columns::All).unwrap();
     assert_eq!(all.leaves, [1, 2, 3, 8]);
     assert_eq!(all.schema(), meta.schema());
     // Roots are indices of the requested schema.
-    let first = resolve_projection(mapping, &Projection::roots([0])).unwrap();
+    let first = resolve_columns(mapping, &Columns::roots([0])).unwrap();
     assert_eq!(first.leaves, [8]);
     assert_eq!(
         first.schema().field(0).unwrap().data_type(),
         &par1_ir::schema::IrType::Utf8View
     );
-    assert!(resolve_projection(mapping, &Projection::roots([2])).is_err());
-    assert!(resolve_projection(mapping, &Projection::names(["a"])).is_err());
-    assert!(resolve_projection(mapping, &Projection::leaves([0])).is_err());
-    assert!(resolve_projection(mapping, &Projection::field_ids([1])).is_err());
-    let s = resolve_projection(mapping, &Projection::paths([["s", "y", "z"]])).unwrap();
+    assert!(resolve_columns(mapping, &Columns::roots([2])).is_err());
+    assert!(resolve_columns(mapping, &Columns::names(["a"])).is_err());
+    assert!(resolve_columns(mapping, &Columns::leaves([0])).is_err());
+    assert!(resolve_columns(mapping, &Columns::field_ids([1])).is_err());
+    let s = resolve_columns(mapping, &Columns::paths([["s", "y", "z"]])).unwrap();
     assert_eq!(s.leaves, [2]);
 
     // Mixed selectors respect the requested schema too.
-    let mixed = resolve_projection(
+    let mixed = resolve_columns(
         mapping,
-        &Projection::from([col("b"), ColumnSelector::path(["s", "y", "z"])]),
+        &Columns::from([col("b"), ColumnSelector::path(["s", "y", "z"])]),
     )
     .unwrap();
     assert_eq!(mixed.leaves, [2, 8]);
-    assert!(resolve_projection(mapping, &Projection::from([col("a")])).is_err());
-    assert!(resolve_projection(mapping, &Projection::from([ColumnSelector::leaf(0)])).is_err());
-    assert!(resolve_projection(mapping, &Projection::from([ColumnSelector::field_id(1)])).is_err());
+    assert!(resolve_columns(mapping, &Columns::from([col("a")])).is_err());
+    assert!(resolve_columns(mapping, &Columns::from([ColumnSelector::leaf(0)])).is_err());
+    assert!(resolve_columns(mapping, &Columns::from([ColumnSelector::field_id(1)])).is_err());
     assert!(
-        resolve_projection(
+        resolve_columns(
             mapping,
-            &Projection::from([ColumnSelector::path(["l", "list", "item", "p"])])
+            &Columns::from([ColumnSelector::path(["l", "list", "item", "p"])])
         )
         .is_err()
     );
@@ -216,38 +215,38 @@ fn mixed_selectors_dedup_map_keys_empty_and_errors() {
         ColumnSelector::field_id(1),
         ColumnSelector::leaf(4),
     ];
-    let from_array = resolve_projection(mapping, &Projection::from(selectors.clone())).unwrap();
+    let from_array = resolve_columns(mapping, &Columns::from(selectors.clone())).unwrap();
     assert_eq!(from_array.leaves, [0, 2, 4, 8]);
     assert_eq!(
         from_array.schema().fields(),
-        resolve_projection(mapping, &Projection::leaves([0, 2, 4, 8]))
+        resolve_columns(mapping, &Columns::leaves([0, 2, 4, 8]))
             .unwrap()
             .schema()
             .fields()
     );
-    let from_vec = resolve_projection(mapping, &Projection::from(selectors.to_vec())).unwrap();
+    let from_vec = resolve_columns(mapping, &Columns::from(selectors.to_vec())).unwrap();
     assert_eq!(from_vec.leaves, from_array.leaves);
-    let from_slice = resolve_projection(mapping, &Projection::from(selectors.as_slice())).unwrap();
+    let from_slice = resolve_columns(mapping, &Columns::from(selectors.as_slice())).unwrap();
     assert_eq!(from_slice.leaves, from_array.leaves);
-    let from_ctor = resolve_projection(mapping, &Projection::selectors(selectors)).unwrap();
+    let from_ctor = resolve_columns(mapping, &Columns::selectors(selectors)).unwrap();
     assert_eq!(from_ctor.leaves, from_array.leaves);
 
-    // Empty selectors match Projection::None.
+    // Empty selectors match Columns::None.
     let empty: [ColumnSelector; 0] = [];
-    let empty_arr = resolve_projection(mapping, &Projection::from(empty)).unwrap();
+    let empty_arr = resolve_columns(mapping, &Columns::from(empty)).unwrap();
     assert!(empty_arr.leaves.is_empty());
     assert!(empty_arr.schema().fields().is_empty());
-    let empty_ctor = resolve_projection(
+    let empty_ctor = resolve_columns(
         mapping,
-        &Projection::selectors(std::iter::empty::<ColumnSelector>()),
+        &Columns::selectors(std::iter::empty::<ColumnSelector>()),
     )
     .unwrap();
     assert!(empty_ctor.leaves.is_empty());
 
     // Overlapping group name, nested subgroup path, child path, and child leaf deduplicate.
-    let dedup = resolve_projection(
+    let dedup = resolve_columns(
         mapping,
-        &Projection::from([
+        &Columns::from([
             col("s"),
             ColumnSelector::path(["s", "y"]),
             ColumnSelector::path(["s", "y", "z"]),
@@ -255,40 +254,35 @@ fn mixed_selectors_dedup_map_keys_empty_and_errors() {
         ]),
     )
     .unwrap();
-    let whole_s = resolve_projection(mapping, &Projection::names(["s"])).unwrap();
+    let whole_s = resolve_columns(mapping, &Columns::names(["s"])).unwrap();
     assert_eq!(dedup.leaves, [1, 2, 3]);
     assert_eq!(dedup.schema().fields(), whole_s.schema().fields());
 
     // Selecting only a MAP value leaf preserves the MAP key leaf (and vice versa).
-    let map_val = resolve_projection(
+    let map_val = resolve_columns(
         mapping,
-        &Projection::from([
+        &Columns::from([
             col("a"),
             ColumnSelector::path(["m", "key_value", "value", "v"]),
         ]),
     )
     .unwrap();
     assert_eq!(map_val.leaves, [0, 6, 7]);
-    let map_key = resolve_projection(
-        mapping,
-        &Projection::from([ColumnSelector::leaf(6), col("b")]),
-    )
-    .unwrap();
+    let map_key =
+        resolve_columns(mapping, &Columns::from([ColumnSelector::leaf(6), col("b")])).unwrap();
     assert_eq!(map_key.leaves, [6, 7, 8]);
 
     // Missing selectors of every kind fail with clear messages.
-    let err = resolve_projection(mapping, &Projection::from([col("missing")])).unwrap_err();
+    let err = resolve_columns(mapping, &Columns::from([col("missing")])).unwrap_err();
     assert!(err.to_string().contains("missing"), "{err}");
-    let err = resolve_projection(
+    let err = resolve_columns(
         mapping,
-        &Projection::from([ColumnSelector::path(["s", "nope"])]),
+        &Columns::from([ColumnSelector::path(["s", "nope"])]),
     )
     .unwrap_err();
     assert!(err.to_string().contains("nope"), "{err}");
-    let err =
-        resolve_projection(mapping, &Projection::from([ColumnSelector::field_id(99)])).unwrap_err();
+    let err = resolve_columns(mapping, &Columns::from([ColumnSelector::field_id(99)])).unwrap_err();
     assert!(err.to_string().contains("99"), "{err}");
-    let err =
-        resolve_projection(mapping, &Projection::from([ColumnSelector::leaf(99)])).unwrap_err();
+    let err = resolve_columns(mapping, &Columns::from([ColumnSelector::leaf(99)])).unwrap_err();
     assert!(err.to_string().contains("99"), "{err}");
 }

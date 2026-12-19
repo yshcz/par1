@@ -19,8 +19,7 @@
 //! - To decode row groups in parallel across threads or async tasks, clone the
 //!   [`ParquetFile`] (sharing its footer, schema mapping, and attached page
 //!   indexes) and create independent [`ParquetScan`]s with disjoint
-//!   [`ScanOptions::with_row_groups`] or [`ScanOptions::with_row_group_specs`]
-//!   plans.
+//!   [`ScanOptions::with_rows`] plans.
 //!
 //! # Driving I/O
 //!
@@ -117,10 +116,10 @@ impl ParquetFile {
     ///
     /// Fails with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// when `options` does not fit the file: a [`Projection`](crate::Projection)
-    /// selection or [`RowGroupSpec`](crate::RowGroupSpec) row group that does
-    /// not exist, an out-of-bounds row selection or mismatched length, an
-    /// invalid [`Filter`](crate::Filter) target or scalar, or a zero
+    /// when `options` does not fit the file: a [`Columns`](crate::Columns)
+    /// selection or [`Rows`](crate::Rows) row group that does not exist, an
+    /// out-of-bounds row index or mismatched mask length, an invalid
+    /// [`Filter`](crate::Filter) target or scalar, or a zero
     /// [`ScanOptions::with_batch_size`], [`ScanOptions::with_batch_bytes`], or
     /// [`ScanOptions::with_window_bytes`].
     ///
@@ -148,8 +147,7 @@ impl ParquetFile {
 /// [`Self::into_reader`] or [`Self::into_async_reader`]. To read row groups in
 /// parallel across threads or tasks, create independent [`ParquetScan`]s
 /// from the same cloned [`ParquetFile`] with disjoint
-/// [`ScanOptions::with_row_groups`] or [`ScanOptions::with_row_group_specs`]
-/// plans. The plan can change mid-read through [`Self::skip_row_group`],
+/// [`ScanOptions::with_rows`] plans. The plan can change mid-read through [`Self::skip_row_group`],
 /// [`Self::set_row_group_filter_enabled`], and [`Self::tighten_limit`] without
 /// rebuilding the reader.
 ///
@@ -189,8 +187,7 @@ impl ParquetFile {
 ///
 /// # The plan
 ///
-/// Row groups are processed in plan order ([`ScanOptions::with_row_groups`] or
-/// [`ScanOptions::with_row_group_specs`]),
+/// Row groups are processed in plan order ([`ScanOptions::with_rows`]),
 /// producing a stream of batches per surviving row group. For unfiltered or
 /// statically proven row groups, [`ScanOptions::with_offset`] and
 /// [`ScanOptions::with_limit`] are applied directly from footer counts and
@@ -205,7 +202,7 @@ impl ParquetFile {
 /// validated `OffsetIndex` is available and only a subset of pages is needed,
 /// only the dictionary prefix (if any) and selected data pages are fetched.
 ///
-/// A read that projects no column ([`Projection::None`](crate::Projection::None))
+/// A read that projects no column ([`Columns::None`](crate::Columns::None))
 /// yields one batch of no columns per surviving row group (decoding only
 /// filter-referenced columns when filters are active):
 /// [`ScanOptions::with_batch_size`] does not split zero-column batches.

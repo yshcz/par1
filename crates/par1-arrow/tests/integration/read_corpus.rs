@@ -216,7 +216,7 @@ fn ours(path: &Path) -> (Option<arrow_schema::SchemaRef>, Stream) {
     };
     let reader = metadata
         .scan(ScanOptions::new().with_batch_size(BATCH_SIZE))
-        .map(|scan| scan.into_reader(file));
+        .map(|r| r.into_reader(file));
     let mut reader: ParquetReader<File> = match reader {
         Ok(reader) => reader,
         Err(e) => return (None, Stream::ended(ours_end(e))),

@@ -6,8 +6,8 @@
 //! under a chosen [`StatisticsTrustPolicy`], or probe loaded Split Block Bloom
 //! Filters with [`check_bloom_filter`]. Pass the surviving row groups and
 //! optional per-row-group selections into
-//! [`ScanOptions::with_row_group_specs`](super::ScanOptions::with_row_group_specs)
-//! via [`RowGroupSpec`](super::RowGroupSpec).
+//! [`ScanOptions::with_rows`](super::ScanOptions::with_rows) via
+//! [`Rows::builder`](super::Rows::builder).
 //!
 //! # Example
 //!

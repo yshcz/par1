@@ -61,7 +61,7 @@ fn dictionary_values_keep_identity_across_filtered_coalesced_batches() {
     let reader = metadata
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["color"]))
+                .with_columns(Columns::names(["color"]))
                 .with_filter(Filter::Pred {
                     column: ColumnSelector::Name("keep".into()),
                     pred: Predicate::Eq(ScalarValue::Bool(true)),
@@ -70,8 +70,8 @@ fn dictionary_values_keep_identity_across_filtered_coalesced_batches() {
                 .with_batch_size(BATCH_SIZE)
                 .with_window_bytes(1),
         )
-        .unwrap()
-        .into_reader(file);
+        .map(|r| r.into_reader(file))
+        .unwrap();
     let batches = reader.collect::<Result<Vec<_>>>().unwrap();
     assert_eq!(batches.len(), (ROWS / 2).div_ceil(BATCH_SIZE));
     assert_eq!(
@@ -373,7 +373,7 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
     let n = 1200usize;
     let batch = build_all_encodings_batch(n);
     // Project only the 23 payload columns so every payload column is OutputOnly.
-    let payload_projection = Projection::Names(
+    let payload_projection = Columns::Names(
         batch
             .schema()
             .fields()
@@ -436,7 +436,7 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
                     &file,
                     &meta,
                     &ReferenceQuery::new()
-                        .with_projection(payload_projection.clone())
+                        .with_columns(payload_projection.clone())
                         .with_filter(filter.clone()),
                 )
                 .unwrap();
@@ -444,7 +444,7 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
                 let dec = meta
                     .scan(
                         ScanOptions::new()
-                            .with_projection(payload_projection.clone())
+                            .with_columns(payload_projection.clone())
                             .with_filter(filter.clone())
                             .with_pruning(PruningOptions::DECODE_ONLY)
                             .with_batch_size(4096),
@@ -470,19 +470,19 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
                 },
                 null_allowed: false,
             };
-            let proj = Projection::Names(vec!["str_dict".into(), "dict_fallback".into()]);
+            let proj = Columns::Names(vec!["str_dict".into(), "dict_fallback".into()]);
             let expected = evaluate_file(
                 &file,
                 &dict_meta,
                 &ReferenceQuery::new()
-                    .with_projection(proj.clone())
+                    .with_columns(proj.clone())
                     .with_filter(filter.clone()),
             )
             .unwrap();
             let dec = dict_meta
                 .scan(
                     ScanOptions::new()
-                        .with_projection(proj)
+                        .with_columns(proj)
                         .with_filter(filter)
                         .with_pruning(PruningOptions::DECODE_ONLY),
                 )
@@ -549,7 +549,7 @@ fn dense_scattered_plain_values_span_page_boundaries() {
             .with_max_row_group_rows(Some(ROWS)),
     );
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-    let parquet_schema = meta.parquet_schema();
+    let parquet_schema = meta.footer().schema();
     assert_eq!(
         parquet_schema.column(3).physical_type(),
         PhysicalType::INT32
@@ -563,7 +563,7 @@ fn dense_scattered_plain_values_span_page_boundaries() {
         &["plain", "nullable", "strings", "d32", "d64"][..],
         &["d32", "d64"][..],
     ] {
-        let projection = Projection::Names(cols.iter().map(|&c| c.to_owned()).collect());
+        let projection = Columns::Names(cols.iter().map(|&c| c.to_owned()).collect());
         for threshold in [0, 1, 10, 25, 50, 90, 100] {
             let filter = Filter::Pred {
                 column: ColumnSelector::Name("key".into()),
@@ -577,13 +577,13 @@ fn dense_scattered_plain_values_span_page_boundaries() {
                 &file,
                 &meta,
                 &ReferenceQuery::new()
-                    .with_projection(projection.clone())
+                    .with_columns(projection.clone())
                     .with_filter(filter.clone()),
             )
             .unwrap();
             let options = || {
                 ScanOptions::new()
-                    .with_projection(projection.clone())
+                    .with_columns(projection.clone())
                     .with_filter(filter.clone())
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_fetch_policy(FetchPolicy::RowGroup)
@@ -621,7 +621,7 @@ fn selective_decode_small_batch_bytes_mid_window_short_reads() {
     let file = write_par1(&[batch], writer_props_all_encodings(DataPageVersion::V2, n));
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
-    let proj = Projection::Names(vec![
+    let proj = Columns::Names(vec![
         "str_plain".into(),
         "lstr_plain".into(),
         "str_dict".into(),
@@ -647,7 +647,7 @@ fn selective_decode_small_batch_bytes_mid_window_short_reads() {
             (128usize, 0usize, Some(40usize)),
         ] {
             let mut query = ReferenceQuery::new()
-                .with_projection(proj.clone())
+                .with_columns(proj.clone())
                 .with_filter(filter.clone())
                 .with_offset(offset);
             if let Some(l) = limit {
@@ -656,7 +656,7 @@ fn selective_decode_small_batch_bytes_mid_window_short_reads() {
             let expected = evaluate_file(&file, &meta, &query).unwrap();
 
             let mut opts = ScanOptions::new()
-                .with_projection(proj.clone())
+                .with_columns(proj.clone())
                 .with_filter(filter.clone())
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_bytes(budget)
@@ -728,19 +728,20 @@ fn native_delta_and_split_selections_span_pages() {
                 .with_max_row_group_rows(Some(ROWS));
             let file = write_par1(&[batch], props);
             let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-            let footer = meta.footer().materialize().unwrap();
-            let rg = &footer.row_groups()[0];
+            let rg = meta.row_group(0).unwrap();
             assert!(
-                rg.column(0)
+                rg.column(ColumnSelector::leaf(0))
+                    .unwrap()
                     .encodings_mask()
                     .is_set(Encoding::DELTA_BINARY_PACKED)
             );
             assert!(
-                rg.column(1)
+                rg.column(ColumnSelector::leaf(1))
+                    .unwrap()
                     .encodings_mask()
                     .is_set(Encoding::BYTE_STREAM_SPLIT)
             );
-            let proj = Projection::names(["delta", "split"]);
+            let proj = Columns::names(["delta", "split"]);
             let filter = Filter::Pred {
                 column: ColumnSelector::Name("key".into()),
                 pred: Predicate::Range {
@@ -754,7 +755,7 @@ fn native_delta_and_split_selections_span_pages() {
                     &file,
                     &meta,
                     &ReferenceQuery::new()
-                        .with_projection(proj.clone())
+                        .with_columns(proj.clone())
                         .with_filter(filter.clone())
                         .with_offset(offset)
                         .with_limit(limit),
@@ -764,7 +765,7 @@ fn native_delta_and_split_selections_span_pages() {
                     let dec = meta
                         .scan(
                             ScanOptions::new()
-                                .with_projection(proj.clone())
+                                .with_columns(proj.clone())
                                 .with_filter(filter.clone())
                                 .with_fetch_policy(policy)
                                 .with_pruning(PruningOptions::DECODE_ONLY)
@@ -874,7 +875,7 @@ fn selective_decode_float_signed_zero_and_nan_bits() {
         .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-    let proj = Projection::Names(vec![
+    let proj = Columns::Names(vec![
         "f32_plain".into(),
         "f64_plain".into(),
         "f64_dict".into(),
@@ -900,14 +901,14 @@ fn selective_decode_float_signed_zero_and_nan_bits() {
             &file,
             &meta,
             &ReferenceQuery::new()
-                .with_projection(proj.clone())
+                .with_columns(proj.clone())
                 .with_filter(filter.clone()),
         )
         .unwrap();
         let dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(proj.clone())
+                    .with_columns(proj.clone())
                     .with_filter(filter)
                     .with_pruning(PruningOptions::DECODE_ONLY),
             )
@@ -1071,7 +1072,7 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         pred: Predicate::Eq(ScalarValue::Int32(1)),
         null_allowed: false,
     };
-    let proj_all_str = Projection::Names(vec![
+    let proj_all_str = Columns::Names(vec![
         "s_plain".into(),
         "v_plain".into(),
         "s_dlen".into(),
@@ -1082,14 +1083,14 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         &file,
         &meta_replace,
         &ReferenceQuery::new()
-            .with_projection(proj_all_str.clone())
+            .with_columns(proj_all_str.clone())
             .with_filter(filter_bad.clone()),
     )
     .unwrap();
     let dec = meta_replace
         .scan(
             ScanOptions::new()
-                .with_projection(proj_all_str)
+                .with_columns(proj_all_str)
                 .with_filter(filter_bad.clone())
                 .with_pruning(PruningOptions::DECODE_ONLY),
         )
@@ -1113,11 +1114,11 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         pred: Predicate::Eq(ScalarValue::Int32(0)),
         null_allowed: false,
     };
-    let proj_plain = Projection::Names(vec!["s_plain".into(), "v_plain".into()]);
+    let proj_plain = Columns::Names(vec!["s_plain".into(), "v_plain".into()]);
     let dec_strict = meta_strict
         .scan(
             ScanOptions::new()
-                .with_projection(proj_plain)
+                .with_columns(proj_plain)
                 .with_filter(filter_valid)
                 .with_pruning(PruningOptions::DECODE_ONLY),
         )
@@ -1156,12 +1157,12 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         let mut reader = meta_strict
             .scan(
                 ScanOptions::new()
-                    .with_projection(Projection::names([name]))
+                    .with_columns(Columns::names([name]))
                     .with_filter(filter_bad.clone())
                     .with_pruning(PruningOptions::DECODE_ONLY),
             )
-            .unwrap()
-            .into_reader(&file);
+            .map(|r| r.into_reader(&file))
+            .unwrap();
         let error = reader.next().unwrap().unwrap_err();
         assert!(
             matches!(error.kind(), par1_arrow::reader::ParquetErrorKind::General(msg) if msg == "invalid UTF-8 in a byte array value"),
@@ -1206,7 +1207,7 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
         .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-    let proj = Projection::Names(vec!["text".into()]);
+    let proj = Columns::Names(vec!["text".into()]);
 
     // Low selectivity (5%–8% out of ~200 KB page) in scattered, single-run
     // clustered (trimmed to All), and multi-run clustered (avg_run >= 32)
@@ -1225,14 +1226,14 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
             &file,
             &meta,
             &ReferenceQuery::new()
-                .with_projection(proj.clone())
+                .with_columns(proj.clone())
                 .with_filter(filter.clone()),
         )
         .unwrap();
         let dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(proj.clone())
+                    .with_columns(proj.clone())
                     .with_filter(filter)
                     .with_pruning(PruningOptions::DECODE_ONLY),
             )
@@ -1276,14 +1277,14 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_projection(proj.clone())
+            .with_columns(proj.clone())
             .with_filter(filter_90.clone()),
     )
     .unwrap();
     let dec_90 = meta
         .scan(
             ScanOptions::new()
-                .with_projection(proj)
+                .with_columns(proj)
                 .with_filter(filter_90)
                 .with_pruning(PruningOptions::DECODE_ONLY),
         )
@@ -1317,14 +1318,14 @@ fn self_filtered_view_dictionary_keeps_shared_buffers() {
             file,
             &meta,
             &ReferenceQuery::new()
-                .with_projection(Projection::Names(vec!["text".into()]))
+                .with_columns(Columns::Names(vec!["text".into()]))
                 .with_filter(not_empty.clone()),
         )
         .unwrap();
         let dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(Projection::Names(vec!["text".into()]))
+                    .with_columns(Columns::Names(vec!["text".into()]))
                     .with_filter(not_empty.clone())
                     .with_batch_size(512),
             )
@@ -1478,15 +1479,15 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
             null_allowed,
         }
     };
-    let read_options = |projection: &Projection, filter: &Filter| {
+    let read_options = |projection: &Columns, filter: &Filter| {
         ScanOptions::new()
-            .with_projection(projection.clone())
+            .with_columns(projection.clone())
             .with_filter(filter.clone())
             .with_pruning(PruningOptions::DECODE_ONLY)
             .with_batch_size(256)
     };
-    let filter_only = Projection::Names(vec!["id".into()]);
-    let with_output = Projection::Names(vec!["id".into(), "s".into()]);
+    let filter_only = Columns::Names(vec!["id".into()]);
+    let with_output = Columns::Names(vec!["id".into(), "s".into()]);
 
     let values: Vec<_> = (0..n).map(value).collect();
     let file = write(&values);
@@ -1502,7 +1503,7 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
                         &file,
                         &meta,
                         &ReferenceQuery::new()
-                            .with_projection(projection.clone())
+                            .with_columns(projection.clone())
                             .with_filter(filter.clone()),
                     )
                     .unwrap();
@@ -1544,14 +1545,14 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
                 &file,
                 &meta,
                 &ReferenceQuery::new()
-                    .with_projection(with_output.clone())
+                    .with_columns(with_output.clone())
                     .with_filters(filters.clone()),
             )
             .unwrap();
             let dec = meta
                 .scan(
                     ScanOptions::new()
-                        .with_projection(with_output.clone())
+                        .with_columns(with_output.clone())
                         .with_filters(filters)
                         .with_filter_order(FilterOrder::Fixed)
                         .with_pruning(PruningOptions::DECODE_ONLY)
@@ -1573,8 +1574,8 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
         for projection in [&filter_only, &with_output] {
             let mut reader = meta
                 .scan(read_options(projection, &filter(want_empty, false)))
-                .unwrap()
-                .into_reader(&file);
+                .map(|r| r.into_reader(&file))
+                .unwrap();
             let error = reader
                 .find_map(Result::err)
                 .unwrap_or_else(|| panic!("empty={want_empty} {projection:?}: no error"));
@@ -1624,7 +1625,7 @@ fn selective_decode_utf8_view_keeps_zero_copy_across_dense_page_batches() {
             .with_max_row_group_rows(Some(n));
         let file = write_par1(&[batch], props);
         let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-        let proj = Projection::Names(vec!["text".into()]);
+        let proj = Columns::Names(vec!["text".into()]);
         let filter = Filter::Pred {
             column: ColumnSelector::Name("keep_dense".into()),
             pred: Predicate::Eq(ScalarValue::Int32(1)),
@@ -1634,7 +1635,7 @@ fn selective_decode_utf8_view_keeps_zero_copy_across_dense_page_batches() {
             &file,
             &meta,
             &ReferenceQuery::new()
-                .with_projection(proj.clone())
+                .with_columns(proj.clone())
                 .with_filter(filter.clone()),
         )
         .unwrap();
@@ -1644,7 +1645,7 @@ fn selective_decode_utf8_view_keeps_zero_copy_across_dense_page_batches() {
         let dec = meta
             .scan(
                 ScanOptions::new()
-                    .with_projection(proj)
+                    .with_columns(proj)
                     .with_filter(filter)
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_batch_size(800),
@@ -1782,7 +1783,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
             .with_max_row_group_rows(Some(n));
         let file = write_par1(&[batch], props);
 
-        let filters: Vec<(&str, Filter, Projection)> = vec![
+        let filters: Vec<(&str, Filter, Columns)> = vec![
             (
                 "view_not_empty_joined",
                 Filter::Pred {
@@ -1790,7 +1791,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
                     pred: Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
                     null_allowed: false,
                 },
-                Projection::Names(vec!["model".into(), "small_id".into(), "user_id".into()]),
+                Columns::Names(vec!["model".into(), "small_id".into(), "user_id".into()]),
             ),
             (
                 "view_not_empty_null_allowed",
@@ -1799,7 +1800,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
                     pred: Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
                     null_allowed: true,
                 },
-                Projection::Names(vec!["model".into(), "user_id".into()]),
+                Columns::Names(vec!["model".into(), "user_id".into()]),
             ),
             (
                 "view_single_hit",
@@ -1810,7 +1811,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
                     ))),
                     null_allowed: false,
                 },
-                Projection::Names(vec!["model".into(), "user_id".into()]),
+                Columns::Names(vec!["model".into(), "user_id".into()]),
             ),
             (
                 "view_column_eval",
@@ -1818,7 +1819,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
                     column: ColumnSelector::Name("model".into()),
                     filter: Arc::new(ContainsSubstr("model-1")),
                 },
-                Projection::Names(vec!["model".into(), "user_id".into()]),
+                Columns::Names(vec!["model".into(), "user_id".into()]),
             ),
             (
                 "fixed_small_multi_hit",
@@ -1831,7 +1832,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
                     ])),
                     null_allowed: false,
                 },
-                Projection::Names(vec!["small_id".into(), "user_id".into()]),
+                Columns::Names(vec!["small_id".into(), "user_id".into()]),
             ),
             (
                 "fixed_small_single_hit_null_allowed",
@@ -1840,7 +1841,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
                     pred: Predicate::Eq(ScalarValue::Int32(21)),
                     null_allowed: true,
                 },
-                Projection::Names(vec!["small_id".into(), "user_id".into()]),
+                Columns::Names(vec!["small_id".into(), "user_id".into()]),
             ),
             (
                 "fixed_wide_multi_hit",
@@ -1852,7 +1853,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
                     },
                     null_allowed: false,
                 },
-                Projection::Names(vec!["wide_id".into(), "user_id".into()]),
+                Columns::Names(vec!["wide_id".into(), "user_id".into()]),
             ),
         ];
 
@@ -1862,14 +1863,14 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
                 &file,
                 &meta,
                 &ReferenceQuery::new()
-                    .with_projection(proj.clone())
+                    .with_columns(proj.clone())
                     .with_filter(filter.clone()),
             )
             .unwrap();
             let dec = meta
                 .scan(
                     ScanOptions::new()
-                        .with_projection(proj)
+                        .with_columns(proj)
                         .with_filter(filter)
                         .with_pruning(PruningOptions::DECODE_ONLY)
                         .with_batch_size(512),
@@ -1935,7 +1936,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
         .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-    let proj = Projection::Names(vec!["text".into(), "id".into()]);
+    let proj = Columns::Names(vec!["text".into(), "id".into()]);
     let filter = Filter::Pred {
         column: ColumnSelector::Name("text".into()),
         pred: Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
@@ -1945,14 +1946,14 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_projection(proj.clone())
+            .with_columns(proj.clone())
             .with_filter(filter.clone()),
     )
     .unwrap();
     let dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(proj)
+                .with_columns(proj)
                 .with_filter(filter)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_size(512),
@@ -2075,7 +2076,7 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
     //    `phrase <> ''` (FilterMode::Select -> WindowColumn::Selected)
     //    -> `title LIKE '%Google%'` (Selected-aware Column hook, keeps Selected)
     //    -> `url NOT LIKE '%google%'` (Selected-aware Column hook, skips untouched pages).
-    let proj = Projection::Names(vec![
+    let proj = Columns::Names(vec![
         "phrase".into(),
         "title".into(),
         "url".into(),
@@ -2099,7 +2100,7 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_projection(proj.clone())
+            .with_columns(proj.clone())
             .with_filter(f_phrase.clone())
             .with_filter(f_title.clone())
             .with_filter(f_url.clone()),
@@ -2108,7 +2109,7 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
     let dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(proj.clone())
+                .with_columns(proj.clone())
                 .with_filter(f_phrase.clone())
                 .with_filter(f_title.clone())
                 .with_filter(f_url.clone())
@@ -2132,7 +2133,7 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
         null_allowed: false,
     };
     let f_batch = Filter::Batch {
-        projection: Projection::Names(vec!["user_id".into(), "phrase".into()]),
+        columns: Columns::Names(vec!["user_id".into(), "phrase".into()]),
         filter: Arc::new(IdMatchesMod(20)),
     };
     let meta2 = ParquetFile::open(&file, OpenOptions::default()).unwrap();
@@ -2140,7 +2141,7 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
         &file,
         &meta2,
         &ReferenceQuery::new()
-            .with_projection(proj.clone())
+            .with_columns(proj.clone())
             .with_filter(f_phrase.clone())
             .with_filter(f_phrase2.clone())
             .with_filter(f_batch.clone()),
@@ -2149,7 +2150,7 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
     let dec2 = meta2
         .scan(
             ScanOptions::new()
-                .with_projection(proj)
+                .with_columns(proj)
                 .with_filter(f_phrase)
                 .with_filter(f_phrase2)
                 .with_filter(f_batch)
@@ -2248,14 +2249,14 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_projection(Projection::names(["url"]))
+            .with_columns(Columns::names(["url"]))
             .with_filter(f_url_google.clone()),
     )
     .unwrap();
     let dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["url"]))
+                .with_columns(Columns::names(["url"]))
                 .with_filter(f_url_google.clone())
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_size(2048),
@@ -2294,14 +2295,14 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         &file,
         &meta_c,
         &ReferenceQuery::new()
-            .with_projection(Projection::names(["gate"]))
+            .with_columns(Columns::names(["gate"]))
             .with_filter(f_url_not_google_null.clone()),
     )
     .unwrap();
     let dec_c = meta_c
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["gate"]))
+                .with_columns(Columns::names(["gate"]))
                 .with_filter(f_url_not_google_null)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_size(1024),
@@ -2336,14 +2337,14 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         },
         null_allowed: false,
     };
-    let proj_all = Projection::names(["phrase", "title", "url", "gate"]);
+    let proj_all = Columns::names(["phrase", "title", "url", "gate"]);
     for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
         let meta_q22 = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let exp_q22 = evaluate_file(
             &file,
             &meta_q22,
             &ReferenceQuery::new()
-                .with_projection(proj_all.clone())
+                .with_columns(proj_all.clone())
                 .with_filter(f_phrase.clone())
                 .with_filter(f_title.clone())
                 .with_filter(f_url_not.clone()),
@@ -2352,7 +2353,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         let dec_q22 = meta_q22
             .scan(
                 ScanOptions::new()
-                    .with_projection(proj_all.clone())
+                    .with_columns(proj_all.clone())
                     .with_filter(f_phrase.clone())
                     .with_filter(f_title.clone())
                     .with_filter(f_url_not.clone())
@@ -2381,7 +2382,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         &file,
         &meta_cl,
         &ReferenceQuery::new()
-            .with_projection(Projection::names(["url", "gate"]))
+            .with_columns(Columns::names(["url", "gate"]))
             .with_filter(f_gate.clone())
             .with_filter(f_url_google.clone()),
     )
@@ -2389,7 +2390,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
     let dec_cl = meta_cl
         .scan(
             ScanOptions::new()
-                .with_projection(Projection::names(["url", "gate"]))
+                .with_columns(Columns::names(["url", "gate"]))
                 .with_filter(f_gate)
                 .with_filter(f_url_google.clone())
                 .with_filter_order(FilterOrder::Fixed)
@@ -2441,8 +2442,8 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
                 .with_filter(f_raw_google.clone())
                 .with_pruning(PruningOptions::DECODE_ONLY),
         )
+        .map(|r| r.into_reader(bin_file.clone()))
         .unwrap()
-        .into_reader(bin_file.clone())
         .collect();
     assert!(
         strict_res.is_err(),
@@ -2467,8 +2468,8 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
                 .with_filter_order(FilterOrder::Fixed)
                 .with_pruning(PruningOptions::DECODE_ONLY),
         )
+        .map(|r| r.into_reader(bin_file.clone()))
         .unwrap()
-        .into_reader(bin_file.clone())
         .collect::<Result<Vec<_>>>()
         .unwrap();
     assert_eq!(
@@ -2487,8 +2488,8 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
                 .with_filter(f_raw_google.clone())
                 .with_pruning(PruningOptions::DECODE_ONLY),
         )
+        .map(|r| r.into_reader(bin_file.clone()))
         .unwrap()
-        .into_reader(bin_file.clone())
         .collect::<Result<Vec<_>>>()
         .unwrap();
     assert_eq!(
@@ -2513,8 +2514,8 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
                 })
                 .with_pruning(PruningOptions::DECODE_ONLY),
         )
+        .map(|r| r.into_reader(bin_file))
         .unwrap()
-        .into_reader(bin_file)
         .collect::<Result<Vec<_>>>()
         .unwrap();
     assert_eq!(
@@ -2553,7 +2554,7 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
         .with_max_row_group_rows(Some(n));
     let file = write_par1(&[batch], props);
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
-    let proj = Projection::Names(vec!["text".into()]);
+    let proj = Columns::Names(vec!["text".into()]);
 
     // Dense (50% across 2048-row batches): output batches must share the exact
     // same dictionary buffer pointer without compacting/copying per batch.
@@ -2566,14 +2567,14 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_projection(proj.clone())
+            .with_columns(proj.clone())
             .with_filter(dense_filter.clone()),
     )
     .unwrap();
     let dense_dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(proj.clone())
+                .with_columns(proj.clone())
                 .with_filter(dense_filter)
                 .with_batch_size(2048)
                 .with_pruning(PruningOptions::DECODE_ONLY),
@@ -2610,14 +2611,14 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_projection(proj.clone())
+            .with_columns(proj.clone())
             .with_filter(sparse_filter.clone()),
     )
     .unwrap();
     let sparse_dec = meta
         .scan(
             ScanOptions::new()
-                .with_projection(proj)
+                .with_columns(proj)
                 .with_filter(sparse_filter)
                 .with_pruning(PruningOptions::DECODE_ONLY),
         )

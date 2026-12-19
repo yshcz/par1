@@ -12,11 +12,14 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::types::*;
 use arrow_array::*;
-use arrow_buffer::{ArrowNativeType, BooleanBufferBuilder, NullBuffer, NullBufferBuilder, i256};
+use arrow_buffer::{
+    ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, NullBuffer, NullBufferBuilder, i256,
+};
 use arrow_data::transform::MutableArrayData;
 use arrow_schema::{DataType, Field, Fields, IntervalUnit, Schema, SchemaRef};
 use par1_arrow::reader::*;
@@ -24,16 +27,74 @@ use par1_format::errors::{ParquetError, Result};
 
 type F16 = <Float16Type as ArrowPrimitiveType>::Native;
 
+/// Row-group-local row selection for [`ReferenceQuery`].
+#[derive(Debug, Clone)]
+pub enum RefGroupRows {
+    All,
+    None,
+    Ranges(Vec<Range<usize>>),
+    Mask(BooleanBuffer),
+}
+
+impl RefGroupRows {
+    pub fn to_group_rows(&self) -> GroupRows {
+        match self {
+            Self::All => GroupRows::all(),
+            Self::None => GroupRows::none(),
+            Self::Ranges(rs) => GroupRows::ranges(rs.clone()),
+            Self::Mask(buf) => GroupRows::mask(buf.clone()),
+        }
+    }
+}
+
+/// One row-group entry inside [`ReferenceQuery`].
+#[derive(Debug, Clone)]
+pub struct RefGroupEntry {
+    pub row_group: usize,
+    pub rows: RefGroupRows,
+    pub apply_filters: bool,
+}
+
+impl RefGroupEntry {
+    pub fn all(row_group: usize) -> Self {
+        Self {
+            row_group,
+            rows: RefGroupRows::All,
+            apply_filters: true,
+        }
+    }
+
+    pub fn with_ranges(mut self, ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
+        self.rows = RefGroupRows::Ranges(ranges.into_iter().collect());
+        self
+    }
+
+    pub fn with_none(mut self) -> Self {
+        self.rows = RefGroupRows::None;
+        self
+    }
+
+    pub fn with_mask(mut self, mask: BooleanBuffer) -> Self {
+        self.rows = RefGroupRows::Mask(mask);
+        self
+    }
+
+    pub fn with_apply_filters(mut self, apply_filters: bool) -> Self {
+        self.apply_filters = apply_filters;
+        self
+    }
+}
+
 /// A declarative read specification evaluated by the reference evaluator.
 #[derive(Debug, Clone, Default)]
 pub struct ReferenceQuery {
-    /// Output projection (including [`Projection::None`]).
-    pub projection: Projection,
+    /// Output columns (including [`Columns::None`]).
+    pub columns: Columns,
     /// Optional row-group plan (may repeat or reorder row groups, each with
-    /// its own [`RowSelection`] and `apply_filters` flag). `None` reads every
-    /// row group `0..num_row_groups` in file order with filters enabled.
-    pub row_groups: Option<Vec<RowGroupSpec>>,
-    /// Conjunctive row filters applied when `spec.apply_filters` is `true`.
+    /// its own row-group-local selection and `apply_filters` flag). `None`
+    /// reads every row group `0..num_row_groups` in file order with filters enabled.
+    pub row_groups: Option<Vec<RefGroupEntry>>,
+    /// Conjunctive row filters applied when `entry.apply_filters` is `true`.
     pub filters: Vec<Filter>,
     /// Global number of surviving rows to skip.
     pub offset: usize,
@@ -42,25 +103,43 @@ pub struct ReferenceQuery {
 }
 
 impl ReferenceQuery {
-    /// Default query: `Projection::All`, all row groups, no filters, offset 0,
+    /// Default query: `Columns::All`, all row groups, no filters, offset 0,
     /// no limit.
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn with_projection(mut self, projection: Projection) -> Self {
-        self.projection = projection;
+    pub fn with_columns(mut self, columns: Columns) -> Self {
+        self.columns = columns;
         self
     }
 
     pub fn with_row_groups(mut self, row_groups: impl IntoIterator<Item = usize>) -> Self {
-        self.row_groups = Some(row_groups.into_iter().map(RowGroupSpec::all).collect());
+        self.row_groups = Some(row_groups.into_iter().map(RefGroupEntry::all).collect());
         self
     }
 
-    pub fn with_row_group_specs(mut self, specs: Vec<RowGroupSpec>) -> Self {
-        self.row_groups = Some(specs);
+    pub fn with_entries(mut self, entries: Vec<RefGroupEntry>) -> Self {
+        self.row_groups = Some(entries);
         self
+    }
+
+    pub fn to_rows(&self) -> Rows {
+        match &self.row_groups {
+            None => Rows::all(),
+            Some(entries) => {
+                let mut builder = Rows::builder();
+                for entry in entries {
+                    let group = entry.rows.to_group_rows();
+                    if entry.apply_filters {
+                        builder.push_row_group(entry.row_group, group);
+                    } else {
+                        builder.push_row_group_unfiltered(entry.row_group, group);
+                    }
+                }
+                builder.build()
+            }
+        }
     }
 
     pub fn with_filter(mut self, filter: Filter) -> Self {
@@ -108,26 +187,16 @@ pub fn evaluate_file<R: ReadAt>(
     query: &ReferenceQuery,
 ) -> Result<ReferenceResult> {
     let plan = effective_plan(metadata, query)?;
-    let footer = metadata.footer().materialize()?;
     let mut rg_cache: HashMap<usize, RecordBatch> = HashMap::new();
     for spec in &plan {
         if rg_cache.contains_key(&spec.row_group) {
             continue;
         }
-        let rg_rows = footer
-            .row_groups()
-            .get(spec.row_group)
-            .ok_or_else(|| {
-                ParquetError::invalid_input_fmt(format_args!(
-                    "row group {} out of range",
-                    spec.row_group
-                ))
-            })?
-            .num_rows() as usize;
+        let rg_rows = metadata.row_group(spec.row_group)?.num_rows() as usize;
         let reader = metadata
             .scan(
                 ScanOptions::new()
-                    .with_row_groups([spec.row_group])
+                    .with_rows(Rows::row_group(spec.row_group))
                     .with_batch_size(rg_rows.max(1)),
             )?
             .into_reader(source);
@@ -166,11 +235,11 @@ pub fn evaluate_batches(
     evaluate_rg_map(metadata, &plan, &rg_cache, query)
 }
 
-fn effective_plan(metadata: &ParquetFile, query: &ReferenceQuery) -> Result<Vec<RowGroupSpec>> {
+fn effective_plan(metadata: &ParquetFile, query: &ReferenceQuery) -> Result<Vec<RefGroupEntry>> {
     let num_rgs = metadata.num_row_groups();
     let plan = match &query.row_groups {
         Some(specs) => specs.clone(),
-        None => (0..num_rgs).map(RowGroupSpec::all).collect(),
+        None => (0..num_rgs).map(RefGroupEntry::all).collect(),
     };
     for spec in &plan {
         if spec.row_group >= num_rgs {
@@ -185,11 +254,11 @@ fn effective_plan(metadata: &ParquetFile, query: &ReferenceQuery) -> Result<Vec<
 
 fn evaluate_rg_map(
     metadata: &ParquetFile,
-    plan: &[RowGroupSpec],
+    plan: &[RefGroupEntry],
     rg_cache: &HashMap<usize, RecordBatch>,
     query: &ReferenceQuery,
 ) -> Result<ReferenceResult> {
-    let output_schema = resolve_projected_schema(metadata, &query.projection)?;
+    let output_schema = resolve_projected_schema(metadata, &query.columns)?;
     let mut offset_rem = query.offset;
     let mut limit_rem = query.limit;
     let mut out_batches = Vec::new();
@@ -202,18 +271,30 @@ fn evaluate_rg_map(
         let num_rows = full.num_rows();
 
         // 1. Initial row selection (RG-local coordinates).
-        let mut keep = match &spec.selection {
-            Some(sel) => {
-                if sel.total_rows() != num_rows {
+        let mut keep = match &spec.rows {
+            RefGroupRows::All => vec![true; num_rows],
+            RefGroupRows::None => vec![false; num_rows],
+            RefGroupRows::Ranges(ranges) => {
+                let mut v = vec![false; num_rows];
+                for r in ranges {
+                    let s = r.start;
+                    let e = r.end.min(num_rows);
+                    if s < e {
+                        v[s..e].fill(true);
+                    }
+                }
+                v
+            }
+            RefGroupRows::Mask(buf) => {
+                if buf.len() != num_rows {
                     return Err(ParquetError::invalid_input_fmt(format_args!(
                         "row group {} selection length {} != row count {num_rows}",
                         spec.row_group,
-                        sel.total_rows()
+                        buf.len()
                     )));
                 }
-                sel.to_mask().iter().collect::<Vec<bool>>()
+                buf.iter().collect::<Vec<bool>>()
             }
-            None => vec![true; num_rows],
         };
 
         // 2. Apply conjunctive filters when enabled for this row group.
@@ -318,10 +399,10 @@ fn eval_filter(
             }
         },
         Filter::Batch {
-            projection,
+            columns,
             filter: evaluator,
         } => {
-            let proj_schema = resolve_projected_schema(metadata, projection)?;
+            let proj_schema = resolve_projected_schema(metadata, columns)?;
             let proj_batch = project_batch(full_batch, &proj_schema)?;
             let mask = evaluator.filter(&proj_batch)?;
             if mask.len() != full_batch.num_rows() {
@@ -391,7 +472,7 @@ fn resolve_target_array(
     let root_count = metadata.arrow_schema().fields().len();
     let mut owning_root = None;
     for r in 0..root_count {
-        if let Ok(leaves) = mapping.resolve_projection(&Projection::Roots(vec![r]))
+        if let Ok(leaves) = mapping.resolve_columns(&Columns::Roots(vec![r]))
             && leaves.binary_search(&leaf).is_ok()
         {
             owning_root = Some(r);
@@ -1487,9 +1568,9 @@ fn scalar_as_bytes(s: &ScalarValue) -> Result<&[u8]> {
     }
 }
 
-fn resolve_projected_schema(metadata: &ParquetFile, projection: &Projection) -> Result<SchemaRef> {
-    let decoder = metadata.scan(ScanOptions::new().with_projection(projection.clone()))?;
-    Ok(Arc::clone(decoder.schema()))
+fn resolve_projected_schema(metadata: &ParquetFile, columns: &Columns) -> Result<SchemaRef> {
+    let scan = metadata.scan(ScanOptions::new().with_columns(columns.clone()))?;
+    Ok(Arc::clone(scan.schema()))
 }
 
 fn project_batch(full: &RecordBatch, target_schema: &SchemaRef) -> Result<RecordBatch> {

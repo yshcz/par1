@@ -7,8 +7,8 @@ pub use crate::decode::ScanMetrics;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SkipReason {
-    /// It has zero rows, or its [`RowGroupSpec::selection`](crate::RowGroupSpec::selection)
-    /// selects none.
+    /// It has zero rows, or its explicit row-group entry in
+    /// [`Rows::builder`](crate::Rows::builder) selects none.
     Empty,
     /// The caller skipped it via [`ParquetScan::skip_row_group`](super::ParquetScan::skip_row_group).
     CallerSkipped,
@@ -34,7 +34,7 @@ pub enum SkipReason {
     OffsetSkipped,
 }
 
-/// The memory a scan holds, in bytes.
+/// The memory a reader holds, in bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemoryUsage {

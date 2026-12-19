@@ -15,11 +15,11 @@
 //!
 //! [`read_file`], [`read_from_bytes`], [`for_each_row`], [`open_batches`],
 //! [`open_batches_async`], and the `open*` / `from_file` constructors on
-//! [`RowReader`] and [`AsyncRowReader`] call [`resolve_projection`] to project
-//! only the columns referenced by `T`. This replaces any [`Projection`]
+//! [`RowReader`] and [`AsyncRowReader`] call [`resolve_columns`] to project
+//! only the columns referenced by `T`. This replaces any [`Columns`]
 //! previously set on the caller's [`ScanOptions`].
 //!
-//! Projection honors `#[parquet(field_id = ...)]`, projects only declared
+//! Columns honors `#[parquet(field_id = ...)]`, projects only declared
 //! sub-fields of nested partial structs, and omits columns absent from older
 //! files when annotated with `#[parquet(default)]`.
 //!
@@ -76,25 +76,25 @@ use std::path::Path;
 use bytes::Bytes;
 use par1_format::errors::{ParquetErrorKind, Result};
 use par1_reader::{
-    AsyncParquetReader, AsyncReadAt, OpenOptions, ParquetFile, ParquetReader, Projection, ReadAt,
+    AsyncParquetReader, AsyncReadAt, Columns, OpenOptions, ParquetFile, ParquetReader, ReadAt,
     ScanMetrics, ScanOptions,
 };
 
 use crate::{ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, iter_batch};
 
-/// Resolves the Parquet [`Projection`] required to read `T` from
+/// Resolves the Parquet [`Columns`] required to read `T` from
 /// `file`, honoring `field_id`, nested partial struct paths, and
 /// `#[parquet(default)]` fields absent from older files.
-pub fn resolve_projection<T: ParquetSchema>(file: &ParquetFile) -> Result<Projection> {
+pub fn resolve_columns<T: ParquetSchema>(file: &ParquetFile) -> Result<Columns> {
     let mapping = file.leaf_mapping();
     let mut leaves = Vec::new();
     for field in T::fields() {
         let sub = if let Some(id) = field.field_id {
-            Projection::FieldIds(vec![id])
+            Columns::FieldIds(vec![id])
         } else {
-            Projection::Paths(vec![field.path.clone()])
+            Columns::Paths(vec![field.path.clone()])
         };
-        match mapping.resolve_projection(&sub) {
+        match mapping.resolve_columns(&sub) {
             Ok(found) => leaves.extend(found),
             Err(err)
                 if field.has_default && matches!(err.kind(), ParquetErrorKind::InvalidInput(_)) => {
@@ -105,9 +105,9 @@ pub fn resolve_projection<T: ParquetSchema>(file: &ParquetFile) -> Result<Projec
     leaves.sort_unstable();
     leaves.dedup();
     if leaves.is_empty() {
-        Ok(Projection::None)
+        Ok(Columns::None)
     } else {
-        Ok(Projection::Leaves(leaves))
+        Ok(Columns::Leaves(leaves))
     }
 }
 
@@ -159,17 +159,17 @@ where
 /// Opens `source` as a [`ParquetReader`] pre-projected for `T` (useful when
 /// iterating zero-copy borrowed structs via [`iter_batch`]).
 ///
-/// Replaces any [`Projection`] already set on `scan_options` with
-/// [`resolve_projection::<T>`](resolve_projection).
+/// Replaces any [`Columns`] already set on `scan_options` with
+/// [`resolve_columns::<T>`](resolve_columns).
 pub fn open_batches<T: ParquetSchema, R: ReadAt>(
     source: R,
     open_options: OpenOptions,
     scan_options: ScanOptions,
 ) -> Result<ParquetReader<R>> {
     let file = ParquetFile::open(&source, open_options)?;
-    let projection = resolve_projection::<T>(&file)?;
+    let projection = resolve_columns::<T>(&file)?;
     Ok(file
-        .scan(scan_options.with_projection(projection))?
+        .scan(scan_options.with_columns(projection))?
         .into_reader(source))
 }
 
@@ -177,17 +177,17 @@ pub fn open_batches<T: ParquetSchema, R: ReadAt>(
 /// for `T` (useful when iterating zero-copy borrowed structs via
 /// [`iter_batch`]).
 ///
-/// Replaces any [`Projection`] already set on `scan_options` with
-/// [`resolve_projection::<T>`](resolve_projection).
+/// Replaces any [`Columns`] already set on `scan_options` with
+/// [`resolve_columns::<T>`](resolve_columns).
 pub async fn open_batches_async<T: ParquetSchema, R: AsyncReadAt>(
     source: R,
     open_options: OpenOptions,
     scan_options: ScanOptions,
 ) -> Result<AsyncParquetReader<R>> {
     let file = ParquetFile::open_async(&source, open_options).await?;
-    let projection = resolve_projection::<T>(&file)?;
+    let projection = resolve_columns::<T>(&file)?;
     Ok(file
-        .scan(scan_options.with_projection(projection))?
+        .scan(scan_options.with_columns(projection))?
         .into_async_reader(source))
 }
 
@@ -200,8 +200,8 @@ pub async fn open_batches_async<T: ParquetSchema, R: AsyncReadAt>(
 /// [`iter_batch`].
 ///
 /// Constructors (`open_path`, `open`, `open_with`, `from_file`) compute
-/// [`resolve_projection::<T>`](resolve_projection) automatically, replacing
-/// any [`Projection`] set on `scan_options`. Error termination is sticky: once
+/// [`resolve_columns::<T>`](resolve_columns) automatically, replacing
+/// any [`Columns`] set on `scan_options`. Error termination is sticky: once
 /// [`Iterator::next`] yields `Some(Err(_))`, all subsequent calls yield `None`.
 pub struct RowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
@@ -246,9 +246,9 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
     /// Builds a typed row reader from an already opened `file`, replacing any
     /// projection on `scan_options` with `T`'s automatic projection.
     pub fn from_file(file: ParquetFile, source: R, scan_options: ScanOptions) -> Result<Self> {
-        let projection = resolve_projection::<T>(&file)?;
+        let projection = resolve_columns::<T>(&file)?;
         let reader = file
-            .scan(scan_options.with_projection(projection))?
+            .scan(scan_options.with_columns(projection))?
             .into_reader(source);
         Ok(Self::from_reader(reader))
     }
@@ -258,7 +258,7 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
     ///
     /// The caller is responsible for ensuring `reader` projects every
     /// non-default column required by `T` (for example via
-    /// [`resolve_projection`]).
+    /// [`resolve_columns`]).
     pub fn from_reader(reader: ParquetReader<R>) -> Self {
         Self {
             buffered: VecDeque::new(),
@@ -339,8 +339,8 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> Iterator for RowReader<T, R> {
 /// borrow from a batch, use [`open_batches_async`] with [`iter_batch`].
 ///
 /// Constructors (`open`, `open_with`, `from_file`) compute
-/// [`resolve_projection::<T>`](resolve_projection) automatically, replacing
-/// any [`Projection`] set on `scan_options`. Error termination is sticky: once
+/// [`resolve_columns::<T>`](resolve_columns) automatically, replacing
+/// any [`Columns`] set on `scan_options`. Error termination is sticky: once
 /// [`Self::next`] returns `Err(_)`, subsequent calls return `Ok(None)`.
 pub struct AsyncRowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
@@ -379,9 +379,9 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
     /// Builds a typed async row reader from an already opened `file`, replacing
     /// any projection on `scan_options` with `T`'s automatic projection.
     pub fn from_file(file: ParquetFile, source: R, scan_options: ScanOptions) -> Result<Self> {
-        let projection = resolve_projection::<T>(&file)?;
+        let projection = resolve_columns::<T>(&file)?;
         let reader = file
-            .scan(scan_options.with_projection(projection))?
+            .scan(scan_options.with_columns(projection))?
             .into_async_reader(source);
         Ok(Self::from_reader(reader))
     }
@@ -391,7 +391,7 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
     ///
     /// The caller is responsible for ensuring `reader` projects every
     /// non-default column required by `T` (for example via
-    /// [`resolve_projection`]).
+    /// [`resolve_columns`]).
     pub fn from_reader(reader: AsyncParquetReader<R>) -> Self {
         Self {
             buffered: VecDeque::new(),

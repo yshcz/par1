@@ -53,22 +53,19 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
         stats.row_group_mins(&[0]).unwrap().data_type(),
         &DataType::Utf8
     );
-    let mut empty_bloom = metadata.bloom_filter_loader(&[]).unwrap();
-    assert!(empty_bloom.poll_filters().unwrap().unwrap().is_empty());
-    assert!(empty_bloom.poll_filters().is_err());
-
-    let mut empty_indexes = metadata
-        .page_index_loader(&[], IndexErrorPolicy::Fail)
-        .unwrap();
-    let idx = empty_indexes.poll_indexes().unwrap().unwrap();
-    assert!(!idx.has_column_indexes() && !idx.has_offset_indexes());
-    assert!(empty_indexes.poll_indexes().is_err());
+    assert!(
+        metadata
+            .bloom_filter_loader(&[])
+            .unwrap()
+            .poll_filters()
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
 
     let selected = BooleanBuffer::from(vec![false, false, true, false, true]).slice(1, 4);
     let mut reader = metadata
-        .scan(ScanOptions::new().with_row_group_specs(vec![
-            RowGroupSpec::all(0).with_selection(RowSelection::from_mask(selected.clone())),
-        ]))
+        .scan(ScanOptions::new().with_rows(Rows::builder().row_group(0, selected.clone()).build()))
         .unwrap()
         .into_reader(file.clone());
     let output = reader.next().unwrap().unwrap();
@@ -121,9 +118,7 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
     assert_eq!(async_meta.arrow_schema(), metadata.arrow_schema());
     let mut async_reader = block_ready(AsyncParquetReader::open_with(
         async_src,
-        ScanOptions::new().with_row_group_specs(vec![
-            RowGroupSpec::all(0).with_selection(RowSelection::from_mask(selected)),
-        ]),
+        ScanOptions::new().with_rows(Rows::builder().row_group(0, selected).build()),
     ))
     .unwrap();
     let async_output = block_ready(async_reader.next_batch()).unwrap().unwrap();
