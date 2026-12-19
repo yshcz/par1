@@ -137,35 +137,46 @@ impl ParquetScan {
     }
 }
 
-/// Reads native [`IrBatch`]es asynchronously from any [`AsyncReadAt`] source
-/// (such as an object-store adapter, [`Arc<R>`], or [`Box<R>`]).
+/// Asynchronous Parquet reader yielding native [`IrBatch`] values from any
+/// [`AsyncReadAt`] source (such as `par1-object-store`, [`Arc<R>`], or
+/// [`Box<R>`]).
 ///
-/// Pull batches with `async fn` [`Self::next_batch`], or reuse uniquely owned
-/// column buffers across batches with [`Self::next_batch_into`] and
-/// [`Self::recycle_batch`]. Inspect the projected output schema via
-/// [`Self::schema`], or attach an existing [`ParquetScan`] via
-/// [`ParquetScan::into_async_reader`].
+/// Runtime-agnostic counterpart to [`ParquetReader`](crate::ParquetReader).
+/// [`Self::open`] and [`Self::open_with`] open the footer with default
+/// [`OpenOptions`] for a single scan. To customize [`OpenOptions`] (such as
+/// [`FooterMode::Lazy`](crate::FooterMode::Lazy)), reuse a parsed footer
+/// across scans, or read row groups concurrently across tasks, open a
+/// [`ParquetFile`] via [`ParquetFile::open_async`] and call
+/// `file.scan(options)?.into_async_reader(source)`.
 ///
-/// Requests are coalesced, split, budgeted, and pipelined across concurrent
-/// [`AsyncReadAt::read_ranges`] futures through an
-/// [`IoScheduler`](crate::IoScheduler) with the source's
-/// [`AsyncReadAt::hints`] (or [`ScanOptions::with_io_hints`]).
+/// Each yielded [`IrBatch`] owns its column buffers. Call [`Self::next_batch`]
+/// for owned batches, or [`Self::next_batch_into`] / [`Self::recycle_batch`]
+/// to reuse uniquely owned column buffers across iterations.
 ///
-/// Active fetch futures live inside the reader rather than on the stack frame
-/// of [`Self::next_batch`], so dropping a pending `next_batch` future (for
-/// example inside a `select!`) keeps in-flight reads intact for the next call.
-/// A failed prefetch is declined and retried as required if reached, and a
-/// failed optional pruning request (bloom filter or page index) is omitted; a
-/// failed required data read returns the error and ends the reader (later
-/// [`Self::next_batch`] calls return `Ok(None)`).
+/// # I/O, cancellation, and error handling
+///
+/// Range requests are coalesced, split, budgeted, and pipelined across
+/// concurrent [`AsyncReadAt::read_ranges`] futures through an
+/// [`IoScheduler`](crate::IoScheduler) using [`AsyncReadAt::hints`] (or
+/// [`ScanOptions::with_io_hints`]).
+///
+/// [`Self::next_batch`] and [`Self::next_batch_into`] are cancellation-safe:
+/// active fetch futures live inside the reader rather than on the future's
+/// stack frame, so dropping a pending call (for example inside a `select!`)
+/// keeps in-flight reads intact for the next call. Failed prefetches are
+/// retried on demand if reached, and failed optional pruning reads (Bloom
+/// filters or page indexes) are skipped; a failed required data read returns
+/// the error and ends the reader (subsequent calls return `Ok(None)`).
 ///
 /// # Example
 ///
 /// ```no_run
 /// # async fn example(source: Box<dyn par1_reader::AsyncReadAt>) -> par1_reader::Result<()> {
-/// use par1_reader::{AsyncParquetReader, Columns, ScanOptions};
+/// use par1_reader::{AsyncParquetReader, Columns, ScanOptions, col};
 ///
-/// let options = ScanOptions::new().with_columns(Columns::names(["id"]));
+/// let options = ScanOptions::new()
+///     .with_columns(Columns::names(["id"]))
+///     .with_filter(col("score").ge(90i64));
 /// let mut reader = AsyncParquetReader::open_with(source, options).await?;
 /// while let Some(batch) = reader.next_batch().await? {
 ///     let _rows = batch.num_rows();

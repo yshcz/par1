@@ -26,7 +26,7 @@ use crate::error::to_io_error;
 /// # async fn example(
 /// #     store: std::sync::Arc<dyn object_store::ObjectStore>,
 /// #     meta: object_store::ObjectMeta,
-/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// # ) -> Result<usize, Box<dyn std::error::Error>> {
 /// use par1_io::IoHints;
 /// use par1_object_store::ObjectStoreReader;
 /// use par1_reader::AsyncParquetReader;
@@ -37,10 +37,11 @@ use crate::error::to_io_error;
 ///     source = source.with_if_match(etag);
 /// }
 /// let mut reader = AsyncParquetReader::open(source).await?;
+/// let mut rows = 0;
 /// while let Some(batch) = reader.next_batch().await? {
-///     let _rows = batch.num_rows();
+///     rows += batch.num_rows();
 /// }
-/// # Ok(())
+/// # Ok(rows)
 /// # }
 /// # let _ = example;
 /// ```
@@ -71,10 +72,10 @@ use crate::error::to_io_error;
 /// A Parquet footer sits at the end of the object, so opening a file needs a
 /// tail read. [`Self::new`] does not take the object's byte length; instead of
 /// `HEAD` + `GET`, [`AsyncReadAt::read_suffix`] sends a single
-/// [`GetRange::Suffix`] request to fetch both the length and footer. If you
-/// already have the size (for example from [`ObjectStore::list`]), pass it via
-/// [`Self::from_meta`] or [`Self::with_size`] so [`AsyncReadAt::size`] performs
-/// no I/O and tail reads use a bounded range.
+/// [`GetRange::Suffix`] request to fetch both the length and footer. When the
+/// size is already known (for example from [`ObjectStore::list`]), supplying it
+/// via [`Self::from_meta`] or [`Self::with_size`] avoids a size query in
+/// [`AsyncReadAt::size`] and lets tail reads use a bounded range.
 ///
 /// # Mapping to `object_store`
 ///

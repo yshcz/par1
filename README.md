@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE.txt)
 ![MSRV](https://img.shields.io/badge/rustc-1.88+-blue.svg)
 
-par1 reads and writes Apache Parquet files in Rust. You can work with Rust structs, native columnar batches, or Apache Arrow record batches.
+par1 is a standalone Apache Parquet implementation in Rust. It aims for high throughput and a small dependency footprint.
 
 The project is in early development. Public APIs may change.
 
@@ -32,11 +32,17 @@ The project is in early development. Public APIs may change.
 - [x] Statistics, page indexes, Bloom filters, and optional page checksums
 - [ ] Content-defined chunking (CDC)
 
-### I/O and interoperability
+### Apache Arrow interoperability
+
+- [x] Read and write `arrow-rs` record batches directly via `par1-arrow`
+- [x] Zero-copy conversion from native columnar batches to Arrow arrays
+- [x] Embedded Arrow schema support (`ARROW:schema`)
+- [x] No Arrow dependency in the native reader or writer
+
+### I/O
 
 - [x] Runtime-agnostic I/O scheduling (coalescing, splitting, prefetching)
 - [x] Sync, async, and `object_store` drivers
-- [x] Native columnar batches and optional zero-copy Arrow integration
 
 ### Format and encodings
 

@@ -134,20 +134,67 @@ pub fn read_from_bytes<T: for<'a> ParquetRead<'a>>(bytes: impl Into<Bytes>) -> R
     RowReader::<T, Bytes>::open(bytes.into())?.collect()
 }
 
-/// Synchronous streaming reader decoding rows of `T` from a [`ReadAt`] source.
+/// Synchronous streaming reader decoding Parquet files into typed Rust
+/// structs one columnar batch at a time.
 ///
-/// Construct directly from a derived row type via [`ParquetRowView::reader`],
-/// [`ParquetRowView::reader_with`], or [`ParquetRowView::reader_from_file`], or
-/// via [`Self::open`], [`Self::open_with`], [`Self::open_path`], and
-/// [`Self::from_file`]. All opening constructors compute
-/// [`resolve_columns::<T>`](resolve_columns) automatically, replacing any
-/// [`Columns`] set on `options`.
+/// `RowReader` reads only the columns required by `T` and applies
+/// [`ScanOptions`] such as typed filters from `T::cols()`, row selections,
+/// offset, and limit. Open one via [`Self::open_path`], [`Self::open`],
+/// [`Self::open_with`], [`Self::from_file`], or through [`ParquetRowView`]
+/// (`T::reader`, `T::reader_with`).
 ///
-/// - Call [`Self::next_batch`] to stream batches of zero-copy borrowed views
-///   (`T::View<'_>`) or owned rows while recycling batch buffers between
-///   iterations.
-/// - For owned structs (`T: for<'a> `[`ParquetRead<'a>`](trait@ParquetRead)),
-///   iterate directly via [`Iterator`].
+/// Owned structs can be iterated directly via [`Iterator`] or read per batch
+/// via [`Self::next_batch`]. Borrowed views (`&'a str`, `&'a [u8]`) are read
+/// via [`Self::next_batch`], which recycles batch buffers between iterations.
+///
+/// # Example
+///
+/// ```
+/// # #[cfg(all(feature = "reader", feature = "writer", feature = "derive"))]
+/// # fn main() -> par1_row::Result<()> {
+/// use par1_reader::ScanOptions;
+/// use par1_row::{ParquetRead, ParquetRow, ParquetRowView, RowReader, write_to_bytes};
+///
+/// #[derive(Debug, PartialEq, ParquetRow)]
+/// #[parquet(crate = "par1_row")] // Omit when using the `par1` crate.
+/// struct Event {
+///     id: i64,
+///     city: String,
+/// }
+///
+/// #[derive(ParquetRead)]
+/// #[parquet(crate = "par1_row")] // Omit when using the `par1` crate.
+/// struct CityView<'a> {
+///     city: &'a str,
+/// }
+///
+/// let bytes = write_to_bytes(&[
+///     Event { id: 1, city: "Seoul".into() },
+///     Event { id: 2, city: "Tokyo".into() },
+/// ])?;
+///
+/// // Iterate owned rows directly.
+/// let owned: Vec<Event> = RowReader::<Event, _>::open(bytes.clone())?
+///     .collect::<par1_row::Result<_>>()?;
+/// assert_eq!(owned.len(), 2);
+///
+/// // Stream zero-copy borrowed views one batch at a time with a pushdown filter.
+/// let options = ScanOptions::new().with_filter(Event::cols().id.gt(1));
+/// let mut reader = CityView::reader_with(bytes, options)?;
+/// let mut cities = Vec::new();
+/// while let Some(batch) = reader.next_batch()? {
+///     for row in batch {
+///         cities.push(row?.city.to_owned());
+///     }
+/// }
+/// assert_eq!(cities, ["Tokyo"]);
+/// # Ok(())
+/// # }
+/// # #[cfg(not(all(feature = "reader", feature = "writer", feature = "derive")))]
+/// # fn main() {}
+/// ```
+///
+/// # Error handling
 ///
 /// Error termination is sticky for I/O and decode failures: once
 /// [`Self::next_batch`] or [`Iterator::next`] returns a read or row-decoding
@@ -359,21 +406,48 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> Iterator for RowReader<T, R> {
     }
 }
 
-/// Asynchronous streaming reader decoding rows of `T` from an
-/// [`AsyncReadAt`] source.
+/// Asynchronous streaming reader decoding Parquet files into typed Rust
+/// structs one columnar batch at a time over any [`AsyncReadAt`] source.
 ///
-/// Construct directly from a derived row type via
-/// [`ParquetRowView::async_reader`], [`ParquetRowView::async_reader_with`], or
-/// [`ParquetRowView::async_reader_from_file`], or via [`Self::open`],
-/// [`Self::open_with`], and [`Self::from_file`]. All opening constructors
-/// compute [`resolve_columns::<T>`](resolve_columns) automatically, replacing
-/// any [`Columns`] set on `options`.
+/// Runtime-agnostic counterpart to [`RowReader`] for any async executor and
+/// storage backend (such as `par1-object-store`). Reads only the columns
+/// required by `T` and applies [`ScanOptions`] such as typed filters, row
+/// selections, offset, and limit.
 ///
-/// - Call [`Self::next_batch`] to stream batches of zero-copy borrowed views
-///   (`T::View<'_>`) or owned rows while recycling batch buffers between
-///   iterations.
-/// - For owned structs (`T: for<'a> `[`ParquetRead<'a>`](trait@ParquetRead)),
-///   call [`Self::next`] to pull one row at a time.
+/// Call [`Self::next_batch`] to stream zero-copy borrowed views or owned
+/// structs one batch at a time with automatic buffer reuse, or [`Self::next`]
+/// to pull owned structs one row at a time.
+///
+/// # Example
+///
+/// ```no_run
+/// # #[cfg(all(feature = "reader", feature = "derive"))]
+/// # {
+/// use par1_reader::{AsyncReadAt, ScanOptions};
+/// use par1_row::{ParquetRead, ParquetRowView};
+///
+/// #[derive(ParquetRead)]
+/// #[parquet(crate = "par1_row")] // Omit when using the `par1` crate.
+/// struct EventView<'a> {
+///     id: i64,
+///     city: &'a str,
+/// }
+///
+/// async fn read_seoul_ids(source: impl AsyncReadAt) -> par1_row::Result<Vec<i64>> {
+///     let options = ScanOptions::new().with_filter(EventView::cols().city.eq("Seoul"));
+///     let mut reader = EventView::async_reader_with(source, options).await?;
+///     let mut ids = Vec::new();
+///     while let Some(batch) = reader.next_batch().await? {
+///         for row in batch {
+///             ids.push(row?.id);
+///         }
+///     }
+///     Ok(ids)
+/// }
+/// # }
+/// ```
+///
+/// # Error handling
 ///
 /// Error termination is sticky for I/O and decode failures: once
 /// [`Self::next_batch`] or [`Self::next`] returns a read or row-decoding

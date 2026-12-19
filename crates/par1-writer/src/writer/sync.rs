@@ -21,27 +21,59 @@ use super::{
     resolve_file,
 };
 
-/// Writes a Parquet file synchronously to any [`std::io::Write`] sink.
+/// Synchronous Parquet writer encoding native [`IrBatch`] values or
+/// pre-encoded [`EncodedChunk`]s to any [`std::io::Write`] sink.
 ///
-/// Supports both sequential [`IrBatch`] encoding and pre-encoded
-/// [`EncodedChunk`] assembly on the same type:
+/// Call [`Self::finish`] or [`Self::finish_into_inner`] to flush remaining
+/// rows and write the Parquet footer. Dropping a `ParquetWriter` without
+/// finishing leaves an incomplete file.
 ///
-/// - Sequential mode: call [`Self::write`] (or [`Self::write_leaves`]).
-///   Internal [`ColumnEncoder`]s are allocated lazily on the first call and
-///   split row groups according to [`WriteOptions::max_row_group_rows`] and
-///   [`WriteOptions::max_row_group_bytes`]. Call [`Self::flush_row_group`] to
-///   close the current row group early.
-/// - Parallel or pre-encoded mode: call [`Self::column_encoders`] to obtain
-///   independent `Send` encoders, encode columns on worker threads, and append
-///   the resulting [`EncodedChunk`]s with [`Self::write_row_group`] or the
-///   scoped [`Self::begin_row_group`] handle. When only pre-encoded chunks are
-///   written, no internal encoder buffers are allocated.
+/// # Writing modes and row-group buffering
 ///
-/// [`Self::finish`] and [`Self::finish_into_inner`] consume the writer.
-/// Schema mismatches, incorrect row or leaf counts in [`Self::write_leaves`],
-/// and attempts to append chunks while rows are buffered leave it open.
-/// After a sink or encoding failure, further writes return an error and
-/// emit no bytes.
+/// - **Sequential ([`Self::write`], [`Self::write_leaves`]):** internal
+///   [`ColumnEncoder`]s are allocated lazily on the first call, buffer rows
+///   in memory, and split row groups automatically when
+///   [`WriteOptions::max_row_group_rows`] or
+///   [`WriteOptions::max_row_group_bytes`] is reached. [`Self::flush_row_group`]
+///   closes the open row group early; [`Self::flush`] only drains already
+///   encoded bytes to the sink without closing the open row group.
+/// - **Column-parallel ([`Self::column_encoders`]):** creates independent
+///   `Send` encoders to encode leaf columns on worker threads and commit the
+///   resulting [`EncodedChunk`]s via [`Self::write_row_group`] or
+///   [`Self::begin_row_group`]. When only pre-encoded chunks are written, no
+///   internal encoder buffers are allocated. Call [`Self::flush_row_group`]
+///   before switching from buffered sequential writes to pre-encoded chunks.
+///
+/// # Error handling
+///
+/// Input validation errors (schema mismatches, bad row or leaf counts in
+/// [`Self::write_leaves`], or appending chunks while rows are buffered) leave
+/// the writer open. After a sink or encoding failure, the writer enters a
+/// failed state: further writes return an error and emit no bytes.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use par1_ir::{IrBatch, IrBuf, IrColumn, IrField, IrSchema, IrType};
+/// use par1_writer::{ParquetWriter, WriteOptions};
+///
+/// # fn main() -> par1_writer::Result<()> {
+/// let schema = Arc::new(IrSchema::new(vec![IrField::new("id", IrType::Int64, false)]));
+/// let col = IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1i64, 2, 3]), 0, 3, None)?;
+/// let batch = IrBatch::try_new(Arc::clone(&schema), vec![col], 3)?;
+///
+/// let options = WriteOptions::new().with_max_row_group_rows(Some(1024));
+/// let mut writer = ParquetWriter::try_new_with(Vec::new(), schema, options)?;
+/// writer.write(&batch)?;
+/// let (metadata, bytes) = writer.finish_into_inner()?;
+///
+/// assert_eq!(metadata.num_rows(), 3);
+/// assert!(bytes.starts_with(b"PAR1"));
+/// # Ok(())
+/// # }
+/// ```
 pub struct ParquetWriter<W> {
     framer: FileFramer<W>,
     enc: EncoderState,

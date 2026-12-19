@@ -19,28 +19,32 @@ use crate::options::WriteOptions;
 use super::async_framer::AsyncFileFramer;
 use super::{EncoderState, SplitDecision, WriteMetrics, check_row_group_columns, resolve_file};
 
-/// Writes a Parquet file asynchronously to any [`AsyncWriteSink`].
+/// Asynchronous Parquet writer encoding native [`IrBatch`] values or
+/// pre-encoded [`EncodedChunk`]s to any [`AsyncWriteSink`].
 ///
-/// Like [`ParquetWriter`](crate::ParquetWriter), this writer accepts
-/// [`IrBatch`] values or pre-encoded [`EncodedChunk`] values.
+/// Runtime-agnostic counterpart to [`ParquetWriter`](crate::ParquetWriter),
+/// supporting both sequential [`Self::write`] buffering (auto-splitting row
+/// groups per [`WriteOptions`]) and column-parallel [`Self::column_encoders`]
+/// assembly. Construction buffers the leading `PAR1` magic and performs no
+/// I/O.
 ///
-/// Construction buffers the leading `PAR1` magic and performs no I/O.
-/// The writer streams column chunks to the sink, gathering small writes
-/// into a buffer. Large shared `PLAIN` buffers can pass directly to
-/// [`AsyncWriteSink::write`] as [`Bytes`](bytes::Bytes).
+/// Call [`Self::finish`] or [`Self::finish_into_inner`] to flush remaining
+/// rows, write the Parquet footer, and commit the sink. [`Self::flush`] drains
+/// gathered bytes to the sink without closing the open row group; call
+/// [`Self::flush_row_group`] to close one early or before switching from
+/// buffered writes to pre-encoded chunks.
 ///
 /// # Errors and cancellation
 ///
-/// A sink error or cancellation during sink I/O leaves the writer in a
-/// failed state. If you still own the writer after a failed or cancelled
-/// write or flush, call [`Self::abort`] to discard staged output.
+/// Input validation errors leave the writer open. A sink error or dropped I/O
+/// future leaves the writer in a failed state; while the caller still owns the
+/// writer, [`Self::abort`] discards staged remote output.
 ///
-/// [`Self::finish`] and [`Self::finish_into_inner`] consume the writer.
-/// Both attempt [`AsyncWriteSink::abort`] before returning an error.
-/// Await finalization to completion. Dropping its future also drops the
-/// writer, so you cannot call [`Self::abort`] afterwards. If you need to
-/// retain access to the sink across cancellation, pass `&mut sink` to
-/// the constructor.
+/// [`Self::finish`] and [`Self::finish_into_inner`] consume the writer and
+/// attempt [`AsyncWriteSink::abort`] before returning an error. Dropping a
+/// pending finalization future also drops the writer, preventing a subsequent
+/// [`Self::abort`] call; constructing the writer over `&mut sink` preserves
+/// access to the sink for explicit cleanup across cancellation.
 ///
 /// # Example
 ///

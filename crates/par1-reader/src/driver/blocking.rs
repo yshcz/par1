@@ -102,32 +102,51 @@ impl ParquetScan {
     }
 }
 
-/// Reads native [`IrBatch`]es synchronously from any [`ReadAt`] source (such as
-/// [`std::fs::File`], [`bytes::Bytes`], `&R`, [`Arc<R>`], or [`Box<R>`]) on the
-/// calling thread.
+/// Synchronous Parquet reader yielding native [`IrBatch`] values from any
+/// [`ReadAt`] source (`std::fs::File`, `bytes::Bytes`, `&R`, `Arc<R>`, or
+/// `Box<R>`).
 ///
-/// Implements [`Iterator`] yielding `Result<IrBatch>`. For streaming loops that
-/// process one batch at a time, call [`Self::next_batch_into`] (or return
-/// finished batches via [`Self::recycle_batch`]) to reuse uniquely owned column
-/// buffers. Inspect the projected output schema via [`Self::schema`], or attach
-/// an existing [`ParquetScan`] via [`ParquetScan::into_reader`].
+/// [`Self::open`] and [`Self::open_with`] open the footer with default
+/// [`OpenOptions`] for a single scan. To customize [`OpenOptions`] (such as
+/// [`FooterMode::Lazy`](crate::FooterMode::Lazy)), reuse a parsed footer
+/// across scans, or read row groups in parallel across threads, open a
+/// [`ParquetFile`] once and call `file.scan(options)?.into_reader(&source)`.
 ///
-/// The scan's requests go through an [`IoScheduler`](crate::IoScheduler)
-/// with the source's [`ReadAt::hints`] (or [`ScanOptions::with_io_hints`]),
-/// and each round of physical reads goes to [`ReadAt::read_ranges`]. A failed
-/// prefetch is declined and retried as required if reached, and a failed
-/// optional pruning request (bloom filter or page index) is omitted; a failed
-/// required data read ends the reader with its error, after which iteration
-/// returns `None`.
+/// Each yielded [`IrBatch`] owns its column buffers and can be sliced or
+/// retained independently. In streaming loops that process one batch at a
+/// time, [`Self::next_batch_into`] (or [`Self::recycle_batch`]) recycles
+/// uniquely owned buffers across iterations instead of reallocating.
+///
+/// # I/O and error handling
+///
+/// Range requests are coalesced and split through an
+/// [`IoScheduler`](crate::IoScheduler) using [`ReadAt::hints`] (or
+/// [`ScanOptions::with_io_hints`]) and dispatched via [`ReadAt::read_ranges`].
+/// Failed prefetches are retried on demand if reached, and failed optional
+/// pruning reads (Bloom filters or page indexes) are skipped. A failed
+/// required data read returns the error and terminates the reader, after which
+/// iteration yields `None`.
 ///
 /// # Example
 ///
 /// ```no_run
-/// use par1_reader::{ParquetReader, Result, ScanOptions};
+/// use std::fs::File;
+///
+/// use par1_reader::{Columns, ParquetReader, Result, ScanOptions, col};
 ///
 /// # fn main() -> Result<()> {
-/// let file = std::fs::File::open("data.parquet")?;
-/// let mut reader = ParquetReader::open_with(file, ScanOptions::new())?;
+/// let options = ScanOptions::new()
+///     .with_columns(Columns::names(["id"]))
+///     .with_filter(col("score").ge(90i64));
+///
+/// // Iterate owned batches directly.
+/// for batch in ParquetReader::open_with(File::open("scores.parquet")?, options.clone())? {
+///     let batch = batch?;
+///     let _rows = batch.num_rows();
+/// }
+///
+/// // Or reuse uniquely owned column buffers across batches.
+/// let mut reader = ParquetReader::open_with(File::open("scores.parquet")?, options)?;
 /// let mut slot = None;
 /// while reader.next_batch_into(&mut slot)? {
 ///     let batch = slot.as_ref().expect("ready batch");

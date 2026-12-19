@@ -40,9 +40,9 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
 /// # async fn example(
 /// #     store: std::sync::Arc<dyn object_store::ObjectStore>,
 /// #     batch: par1_ir::IrBatch,
-/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// # ) -> Result<Option<String>, Box<dyn std::error::Error>> {
 /// use std::sync::Arc;
-/// use object_store::path::Path;
+/// use par1_object_store::object_store::path::Path;
 /// use par1_object_store::ObjectStoreWriter;
 /// use par1_writer::AsyncParquetWriter;
 ///
@@ -54,9 +54,9 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
 ///     let _ = writer.abort().await;
 ///     return Err(err.into());
 /// }
-/// let (_meta, sink) = writer.finish_into_inner().await?;
-/// let _etag = sink.put_result().and_then(|r| r.e_tag.as_deref());
-/// # Ok(())
+/// let (_, sink) = writer.finish_into_inner().await?;
+/// let etag = sink.put_result().and_then(|r| r.e_tag.clone());
+/// # Ok(etag)
 /// # }
 /// # let _ = example;
 /// ```
@@ -105,15 +105,16 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
 /// flushes, and completions return an error without publishing partial data.
 ///
 /// After a failed or cancelled sink operation, call [`AsyncWriteSink::abort`]
-/// to discard staged parts. You can retry a failed abort. After a successful
-/// abort, further aborts are no-ops and the sink rejects writes and completion.
+/// to discard staged parts. Failed abort calls may be retried. Once an abort
+/// succeeds, subsequent aborts are no-ops and the sink rejects writes and
+/// completion.
 ///
-/// When using `AsyncParquetWriter`, call its `abort` method while you still
-/// own the writer. The `finish` and `finish_into_inner` futures take ownership
-/// and attempt cleanup on error. Dropping either future can leave a multipart
-/// upload behind. To keep the sink available for cleanup, construct the
-/// Parquet writer with `&mut sink`. Configure a bucket lifecycle rule for
-/// incomplete uploads that survive a process crash.
+/// With `AsyncParquetWriter`, `abort` requires ownership of the writer. The
+/// `finish` and `finish_into_inner` futures consume the writer and attempt
+/// cleanup on error, so dropping either future mid-flight can leave an
+/// incomplete multipart upload behind. Constructing the writer over `&mut sink`
+/// preserves access to the sink for explicit cleanup; bucket lifecycle rules
+/// remain necessary to reclaim incomplete uploads after a process crash.
 pub struct ObjectStoreWriter {
     store: Arc<dyn ObjectStore>,
     location: Path,
