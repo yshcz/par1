@@ -6,14 +6,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::schema::IrMap;
-use crate::schema::{IrField, IrType, PARQUET_FIELD_ID_META_KEY};
+use crate::schema::{
+    ADJUSTED_TO_UTC_META_KEY, IrField, IrMap, IrType, PARQUET_FIELD_ID_META_KEY,
+    time_adjusted_to_utc,
+};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
 
 use super::primitive::{
-    accepts, binary_as_string, default_type, hinted_type, is_unannotated_binary, lossy, view_type,
+    accepts, binary_as_string, default_type, hinted_type, is_unannotated_binary, lossy,
+    time_utc_flag, view_type,
 };
 use super::{
     FieldMatching, HintField, HintType, ParquetField, ParquetFieldKind, ReadSchemaOptions,
@@ -134,8 +137,20 @@ fn apply_hint_primitive(
         data_type = view_type(data_type);
     }
     let leaf_lossy = lossy(base.data_type(), physical, &data_type);
+    let mut field = rebuild(base, data_type, hint);
+    match time_utc_flag(primitive) {
+        Some(true) if !time_adjusted_to_utc(field.metadata()) => {
+            field
+                .metadata_mut()
+                .insert(ADJUSTED_TO_UTC_META_KEY.to_string(), "true".to_string());
+        }
+        Some(false) if time_adjusted_to_utc(field.metadata()) => {
+            field.metadata_mut().remove(ADJUSTED_TO_UTC_META_KEY);
+        }
+        _ => {}
+    }
     Ok(ParquetField::new(
-        rebuild(base, data_type, hint),
+        field,
         node.rep_level(),
         node.def_level(),
         node.nullable(),

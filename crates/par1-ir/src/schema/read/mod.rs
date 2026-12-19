@@ -786,4 +786,366 @@ mod tests {
         let req_bad_naive = IrSchema::new(vec![IrField::new("ts_naive", ny_tz, true)]);
         assert!(parquet_to_requested(&schema, &req_bad_naive, FieldMatching::Name).is_err());
     }
+
+    #[test]
+    fn utc_time_columns_preserve_adjusted_to_utc_metadata() {
+        use crate::schema::{
+            ADJUSTED_TO_UTC_META_KEY, DictKey, TimeUnit as IrTimeUnit, ir_to_parquet_schema,
+        };
+        use par1_format::types::{LogicalType, TimeUnit};
+
+        let make_time = |name: &str, phys: PhysicalType, utc: bool, unit: TimeUnit| {
+            PrimitiveType::builder(name, phys)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(LogicalType::time(utc, unit))
+                .build()
+                .unwrap()
+        };
+        // Explicit LogicalType(false) alongside legacy ConvertedType must stay naive.
+        let naive_with_legacy = PrimitiveType::builder("t_naive_conv", PhysicalType::INT64)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::time(false, TimeUnit::MICROS))
+            .with_converted_type(ConvertedType::TIME_MICROS)
+            .build()
+            .unwrap();
+        let legacy_ms = PrimitiveType::builder("t_legacy_ms", PhysicalType::INT32)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_converted_type(ConvertedType::TIME_MILLIS)
+            .build()
+            .unwrap();
+        let legacy_us = PrimitiveType::builder("t_legacy_us", PhysicalType::INT64)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_converted_type(ConvertedType::TIME_MICROS)
+            .build()
+            .unwrap();
+        let in_struct = GroupType::builder("s")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![
+                make_time("st", PhysicalType::INT64, true, TimeUnit::MICROS).into(),
+            ])
+            .build()
+            .unwrap();
+        let in_list = GroupType::builder("l")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_converted_type(ConvertedType::LIST)
+            .with_fields(vec![
+                GroupType::builder("list")
+                    .with_repetition(Repetition::REPEATED)
+                    .with_fields(vec![
+                        make_time("element", PhysicalType::INT64, true, TimeUnit::NANOS).into(),
+                    ])
+                    .build()
+                    .unwrap()
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+        let in_map = GroupType::builder("m")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::Map)
+            .with_fields(vec![
+                GroupType::builder("key_value")
+                    .with_repetition(Repetition::REPEATED)
+                    .with_fields(vec![
+                        PrimitiveType::builder("key", PhysicalType::INT32)
+                            .with_repetition(Repetition::REQUIRED)
+                            .with_logical_type(LogicalType::time(true, TimeUnit::MILLIS))
+                            .build()
+                            .unwrap()
+                            .into(),
+                        make_time("value", PhysicalType::INT64, true, TimeUnit::MICROS).into(),
+                    ])
+                    .build()
+                    .unwrap()
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+
+        let root = GroupType::builder("root")
+            .with_fields(vec![
+                make_time("t_ms_utc", PhysicalType::INT32, true, TimeUnit::MILLIS).into(),
+                make_time("t_us_utc", PhysicalType::INT64, true, TimeUnit::MICROS).into(),
+                make_time("t_ns_utc", PhysicalType::INT64, true, TimeUnit::NANOS).into(),
+                make_time("t_ms_naive", PhysicalType::INT32, false, TimeUnit::MILLIS).into(),
+                make_time("t_us_naive", PhysicalType::INT64, false, TimeUnit::MICROS).into(),
+                make_time("t_ns_naive", PhysicalType::INT64, false, TimeUnit::NANOS).into(),
+                naive_with_legacy.into(),
+                legacy_ms.into(),
+                legacy_us.into(),
+                in_struct.into(),
+                in_list.into(),
+                in_map.into(),
+            ])
+            .build()
+            .unwrap();
+        let schema = SchemaDescriptor::new(root);
+        let mapped = parquet_to_schema(&schema, None, &ReadSchemaOptions::default(), None).unwrap();
+
+        let utc_meta = |idx: usize| {
+            mapped
+                .schema()
+                .field(idx)
+                .unwrap()
+                .metadata()
+                .get(ADJUSTED_TO_UTC_META_KEY)
+                .map(String::as_str)
+        };
+        assert_eq!(utc_meta(0), Some("true"));
+        assert_eq!(utc_meta(1), Some("true"));
+        assert_eq!(utc_meta(2), Some("true"));
+        assert_eq!(utc_meta(3), None);
+        assert_eq!(utc_meta(4), None);
+        assert_eq!(utc_meta(5), None);
+        assert_eq!(utc_meta(6), None);
+        assert_eq!(utc_meta(7), Some("true"));
+        assert_eq!(utc_meta(8), Some("true"));
+
+        // Nested Struct, List, Map leaves all preserve adjusted_to_utc = "true".
+        let IrType::Struct(s_fields) = mapped.schema().field(9).unwrap().data_type() else {
+            panic!("expected struct");
+        };
+        assert_eq!(
+            s_fields[0]
+                .metadata()
+                .get(ADJUSTED_TO_UTC_META_KEY)
+                .map(String::as_str),
+            Some("true")
+        );
+        let IrType::List(elem) = mapped.schema().field(10).unwrap().data_type() else {
+            panic!("expected list");
+        };
+        assert_eq!(
+            elem.metadata()
+                .get(ADJUSTED_TO_UTC_META_KEY)
+                .map(String::as_str),
+            Some("true")
+        );
+        let IrType::Map(map) = mapped.schema().field(11).unwrap().data_type() else {
+            panic!("expected map");
+        };
+        assert_eq!(
+            map.key
+                .metadata()
+                .get(ADJUSTED_TO_UTC_META_KEY)
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            map.value
+                .metadata()
+                .get(ADJUSTED_TO_UTC_META_KEY)
+                .map(String::as_str),
+            Some("true")
+        );
+
+        // Round-tripping back through ir_to_parquet_schema preserves exact UTC flags.
+        let rewritten = ir_to_parquet_schema(mapped.schema(), false, None).unwrap();
+        let expected_utc = [
+            true, true, true, false, false, false, false, true, true, true, true, true, true,
+        ];
+        assert_eq!(rewritten.num_columns(), expected_utc.len());
+        for (i, &want_utc) in expected_utc.iter().enumerate() {
+            let Some(LogicalType::Time(t)) = rewritten.column(i).logical_type() else {
+                panic!("expected LogicalType::Time on col {i}");
+            };
+            assert_eq!(t.is_adjusted_to_utc, want_utc, "col {i}");
+        }
+
+        // Hint interaction on UTC vs naive TIME columns:
+        // - truthy hint value ("") is preserved verbatim on UTC TIME
+        // - missing, "false", or incompatible type hint on UTC TIME retains "adjusted_to_utc": "true"
+        // - dictionary hint on UTC TIME also preserves "adjusted_to_utc": "true"
+        // - naive TIME strips contradictory truthy hints ("true", "", "1"),
+        //   while keeping absent or explicit falsy hints ("false", "0")
+        // - unannotated INT32 hinted as Time32(Second) is untouched
+        let plain_i32 = PrimitiveType::builder("plain_sec", PhysicalType::INT32)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let small_root = GroupType::builder("small")
+            .with_fields(vec![
+                make_time("keep_empty", PhysicalType::INT64, true, TimeUnit::MICROS).into(),
+                make_time("missing_key", PhysicalType::INT64, true, TimeUnit::MICROS).into(),
+                make_time("false_key", PhysicalType::INT64, true, TimeUnit::MICROS).into(),
+                make_time("dict_utc", PhysicalType::INT64, true, TimeUnit::MICROS).into(),
+                make_time("bad_type_utc", PhysicalType::INT64, true, TimeUnit::MICROS).into(),
+                make_time("naive_col", PhysicalType::INT64, false, TimeUnit::MICROS).into(),
+                make_time("naive_true", PhysicalType::INT64, false, TimeUnit::MICROS).into(),
+                make_time("naive_empty", PhysicalType::INT64, false, TimeUnit::MICROS).into(),
+                make_time("naive_one", PhysicalType::INT64, false, TimeUnit::MICROS).into(),
+                make_time("naive_false", PhysicalType::INT64, false, TimeUnit::MICROS).into(),
+                make_time("naive_zero", PhysicalType::INT64, false, TimeUnit::MICROS).into(),
+                plain_i32.into(),
+            ])
+            .build()
+            .unwrap();
+        let small_schema = SchemaDescriptor::new(small_root);
+        let hint_field = |name: &str, data_type: HintType, meta: Option<&str>| HintField {
+            name: name.into(),
+            data_type,
+            metadata: meta
+                .map(|v| BTreeMap::from([(ADJUSTED_TO_UTC_META_KEY.to_string(), v.to_string())]))
+                .unwrap_or_default(),
+            dict_is_ordered: None,
+        };
+        let time_us = || HintType::Ir(IrType::Time64(IrTimeUnit::Microsecond));
+        let hint = HintSchema {
+            fields: vec![
+                hint_field("keep_empty", time_us(), Some("")),
+                hint_field("missing_key", time_us(), None),
+                hint_field("false_key", time_us(), Some("false")),
+                HintField {
+                    name: "dict_utc".into(),
+                    data_type: HintType::Dict {
+                        key: Some(DictKey::I8),
+                        value: Box::new(time_us()),
+                    },
+                    metadata: BTreeMap::new(),
+                    dict_is_ordered: Some(false),
+                },
+                hint_field("bad_type_utc", HintType::Ir(IrType::Utf8), None),
+                hint_field("naive_col", time_us(), None),
+                hint_field("naive_true", time_us(), Some("true")),
+                hint_field("naive_empty", time_us(), Some("")),
+                hint_field("naive_one", time_us(), Some("1")),
+                hint_field("naive_false", time_us(), Some("false")),
+                hint_field("naive_zero", time_us(), Some("0")),
+                hint_field(
+                    "plain_sec",
+                    HintType::Ir(IrType::Time32(IrTimeUnit::Second)),
+                    Some(""),
+                ),
+            ],
+            metadata: BTreeMap::new(),
+        };
+        let hinted = parquet_to_schema(
+            &small_schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&hint),
+        )
+        .unwrap();
+        let hinted_meta = |idx: usize| {
+            hinted
+                .schema()
+                .field(idx)
+                .unwrap()
+                .metadata()
+                .get(ADJUSTED_TO_UTC_META_KEY)
+                .map(String::as_str)
+        };
+        assert_eq!(hinted_meta(0), Some(""));
+        assert_eq!(hinted_meta(1), Some("true"));
+        assert_eq!(hinted_meta(2), Some("true"));
+        assert!(matches!(
+            hinted.schema().field(3).unwrap().data_type(),
+            IrType::Dict { .. }
+        ));
+        assert_eq!(hinted_meta(3), Some("true"));
+        assert_eq!(
+            hinted.schema().field(4).unwrap().data_type(),
+            &IrType::Time64(IrTimeUnit::Microsecond)
+        );
+        assert_eq!(hinted_meta(4), Some("true"));
+        assert_eq!(hinted_meta(5), None);
+        assert_eq!(hinted_meta(6), None);
+        assert_eq!(hinted_meta(7), None);
+        assert_eq!(hinted_meta(8), None);
+        assert_eq!(hinted_meta(9), Some("false"));
+        assert_eq!(hinted_meta(10), Some("0"));
+        assert_eq!(
+            hinted.schema().field(11).unwrap().data_type(),
+            &IrType::Time32(IrTimeUnit::Second)
+        );
+        assert_eq!(hinted_meta(11), Some(""));
+
+        // Corrupt/fallback physical + TIME pairings decoded from Thrift
+        // SchemaElements fall back to plain physical types with no
+        // adjusted_to_utc metadata.
+        let make_elem = |name: &'static str,
+                         physical_type: PhysicalType,
+                         logical_type: Option<LogicalType>,
+                         converted_type: Option<ConvertedType>| {
+            par1_format::schema::SchemaElement {
+                physical_type: Some(physical_type),
+                type_length: None,
+                repetition: Some(Repetition::OPTIONAL),
+                name,
+                num_children: None,
+                converted_type,
+                scale: None,
+                precision: None,
+                field_id: None,
+                logical_type,
+            }
+        };
+        let fallback_root = par1_format::schema::schema_from_elements(vec![
+            par1_format::schema::SchemaElement {
+                physical_type: None,
+                type_length: None,
+                repetition: None,
+                name: "corrupt",
+                num_children: Some(3),
+                converted_type: None,
+                scale: None,
+                precision: None,
+                field_id: None,
+                logical_type: None,
+            },
+            make_elem(
+                "i32_micros",
+                PhysicalType::INT32,
+                Some(LogicalType::time(true, TimeUnit::MICROS)),
+                None,
+            ),
+            make_elem(
+                "i64_millis",
+                PhysicalType::INT64,
+                Some(LogicalType::time(true, TimeUnit::MILLIS)),
+                None,
+            ),
+            make_elem(
+                "bin_time_millis",
+                PhysicalType::BYTE_ARRAY,
+                Some(LogicalType::time(true, TimeUnit::MILLIS)),
+                Some(ConvertedType::TIME_MILLIS),
+            ),
+        ])
+        .unwrap();
+        let fallback_schema = SchemaDescriptor::new(fallback_root);
+        for i in 0..3 {
+            assert_eq!(
+                primitive::time_utc_flag(fallback_schema.column(i).primitive()),
+                None,
+                "col {i}"
+            );
+        }
+        let fallback_mapped =
+            parquet_to_schema(&fallback_schema, None, &ReadSchemaOptions::default(), None).unwrap();
+        assert_eq!(
+            fallback_mapped.schema().field(0).unwrap().data_type(),
+            &IrType::Int32
+        );
+        assert_eq!(
+            fallback_mapped.schema().field(1).unwrap().data_type(),
+            &IrType::Int64
+        );
+        assert_eq!(
+            fallback_mapped.schema().field(2).unwrap().data_type(),
+            &IrType::Binary
+        );
+        for i in 0..3 {
+            assert_eq!(
+                fallback_mapped
+                    .schema()
+                    .field(i)
+                    .unwrap()
+                    .metadata()
+                    .get(ADJUSTED_TO_UTC_META_KEY),
+                None,
+                "col {i}"
+            );
+        }
+    }
 }

@@ -47,6 +47,25 @@ use par1_format::schema::{SchemaDescriptor, SchemaType};
 /// The metadata key whose integer value is a Parquet field id.
 pub const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
 
+/// The field metadata key indicating whether a `TIME` column is UTC-adjusted.
+pub const ADJUSTED_TO_UTC_META_KEY: &str = "adjusted_to_utc";
+
+/// Returns whether field `metadata` marks a Parquet `TIME` column as
+/// UTC-adjusted (`LogicalType::Time { is_adjusted_to_utc: true }`).
+///
+/// Absence returns `false`. Explicit `"false"` (ASCII case-insensitive,
+/// trimmed) or `"0"` returns `false`; any other value — including the empty
+/// string `""`, `"true"`, or `"1"` — returns `true` to preserve `arrow-rs`'s
+/// presence-based convention.
+#[must_use]
+pub fn time_adjusted_to_utc(metadata: &BTreeMap<String, String>) -> bool {
+    let Some(value) = metadata.get(ADJUSTED_TO_UTC_META_KEY) else {
+        return false;
+    };
+    let trimmed = value.trim();
+    !(trimmed.eq_ignore_ascii_case("false") || trimmed == "0")
+}
+
 /// Maximum nesting depth of a mapped Parquet schema group hierarchy.
 pub const MAX_NESTING_DEPTH: usize = 256;
 

@@ -540,7 +540,8 @@ pub(crate) mod tests {
                 for metadata in [
                     HashMap::new(),
                     HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "42".to_string())]),
-                    HashMap::from([("adjusted_to_utc".to_string(), "false".to_string())]),
+                    HashMap::from([("adjusted_to_utc".to_string(), String::new())]),
+                    HashMap::from([("adjusted_to_utc".to_string(), "true".to_string())]),
                 ] {
                     let field =
                         Field::new("f", data_type.clone(), nullable).with_metadata(metadata);
@@ -564,6 +565,78 @@ pub(crate) mod tests {
             }
         }
         assert!(converted > 1000, "only {converted} schemas converted");
+    }
+
+    #[test]
+    fn time_adjusted_to_utc_honors_false_and_zero_values() {
+        use arrow_schema::TimeUnit;
+        use par1_format::types::{LogicalType, TimeUnit as PqTimeUnit};
+
+        let cases: &[(Option<&str>, bool)] = &[
+            (None, false),
+            (Some(""), true),
+            (Some("true"), true),
+            (Some("1"), true),
+            (Some("false"), false),
+            (Some("False"), false),
+            (Some("FALSE"), false),
+            (Some(" false "), false),
+            (Some("0"), false),
+            (Some(" 0 "), false),
+        ];
+        let units = [
+            (DataType::Time32(TimeUnit::Millisecond), PqTimeUnit::MILLIS),
+            (DataType::Time64(TimeUnit::Microsecond), PqTimeUnit::MICROS),
+            (DataType::Time64(TimeUnit::Nanosecond), PqTimeUnit::NANOS),
+        ];
+
+        for &(raw, expected_utc) in cases {
+            let meta: HashMap<String, String> = raw
+                .map(|v| HashMap::from([("adjusted_to_utc".to_string(), v.to_string())]))
+                .unwrap_or_default();
+            for (dt, pq_unit) in &units {
+                let expected = LogicalType::time(expected_utc, *pq_unit);
+                let flat = Field::new("f", dt.clone(), true).with_metadata(meta.clone());
+                let dict = Field::new(
+                    "d",
+                    DataType::Dictionary(Box::new(DataType::Int32), Box::new(dt.clone())),
+                    true,
+                )
+                .with_metadata(meta.clone());
+                let ree = Field::new(
+                    "r",
+                    DataType::RunEndEncoded(
+                        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                        Arc::new(Field::new("values", dt.clone(), true)),
+                    ),
+                    true,
+                )
+                .with_metadata(meta.clone());
+                let in_struct = Field::new(
+                    "s",
+                    DataType::Struct(Fields::from(vec![
+                        Field::new("st", dt.clone(), true).with_metadata(meta.clone()),
+                    ])),
+                    true,
+                );
+                let in_list = Field::new(
+                    "l",
+                    DataType::List(Arc::new(
+                        Field::new("item", dt.clone(), true).with_metadata(meta.clone()),
+                    )),
+                    true,
+                );
+                let schema = Schema::new(vec![flat, dict, ree, in_struct, in_list]);
+                let pq = arrow_to_parquet_schema(&schema, false, None).unwrap();
+                for leaf in 0..5 {
+                    assert_eq!(
+                        pq.column(leaf).logical_type(),
+                        Some(&expected),
+                        "raw={raw:?} dt={dt:?} leaf={leaf}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -4,15 +4,14 @@
 
 use std::sync::Arc;
 
-use crate::schema::IrMap;
-use crate::schema::{IrField, IrType, PARQUET_FIELD_ID_META_KEY};
+use crate::schema::{ADJUSTED_TO_UTC_META_KEY, IrField, IrMap, IrType, PARQUET_FIELD_ID_META_KEY};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{
     ColumnDescriptor, GroupType, PrimitiveType, SchemaDescriptor, SchemaType,
 };
 use par1_format::types::{ConvertedType, LogicalType, Repetition};
 
-use super::primitive::default_type;
+use super::primitive::{default_type, time_utc_flag};
 use super::{MAX_NESTING_DEPTH, ParquetField, ParquetFieldKind};
 
 fn general(message: String) -> ParquetError {
@@ -259,8 +258,14 @@ impl<'a> Visitor<'a> {
                 levels.def
             )));
         }
+        let mut field = new_field(primitive.name(), default_type(primitive), nullable, id);
+        if time_utc_flag(primitive) == Some(true) {
+            field
+                .metadata_mut()
+                .insert(ADJUSTED_TO_UTC_META_KEY.to_string(), "true".to_string());
+        }
         Ok(Some(ParquetField::new(
-            new_field(primitive.name(), default_type(primitive), nullable, id),
+            field,
             levels.rep,
             levels.def,
             nullable,

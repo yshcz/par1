@@ -4,7 +4,10 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
 use par1_format::types::{ConvertedType, LogicalType, PhysicalType, Repetition, TimeUnit};
 
-use crate::schema::{IrField, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY, TimeUnit as IrTimeUnit};
+use crate::schema::{
+    IrField, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY, TimeUnit as IrTimeUnit,
+    time_adjusted_to_utc,
+};
 
 const DEFAULT_SCHEMA_ROOT: &str = "par1_schema";
 
@@ -315,10 +318,9 @@ fn convert(
     }
 }
 
-/// A `TIME` of `unit`, adjusted to UTC when the field's metadata has the key
-/// `adjusted_to_utc` (whatever its value).
+/// A `TIME` of `unit`, adjusted to UTC according to [`time_adjusted_to_utc`].
 fn time_type(field: &IrField, unit: TimeUnit) -> LogicalType {
-    LogicalType::time(field.metadata().contains_key("adjusted_to_utc"), unit)
+    LogicalType::time(time_adjusted_to_utc(field.metadata()), unit)
 }
 
 /// Returns the byte length of the smallest `FIXED_LEN_BYTE_ARRAY` that holds a
@@ -374,5 +376,75 @@ mod tests {
             panic!("expected map group");
         };
         assert_eq!(map_group.fields()[0].field_id(), None);
+    }
+
+    #[test]
+    fn time_adjusted_to_utc_metadata_values() {
+        use crate::schema::{ADJUSTED_TO_UTC_META_KEY, DictKey};
+
+        let cases: &[(Option<&str>, bool)] = &[
+            (None, false),
+            (Some(""), true),
+            (Some("true"), true),
+            (Some("TRUE"), true),
+            (Some("1"), true),
+            (Some("false"), false),
+            (Some("False"), false),
+            (Some("FALSE"), false),
+            (Some(" false "), false),
+            (Some("\tFALSE\n"), false),
+            (Some("0"), false),
+            (Some(" 0 "), false),
+        ];
+        let units = [
+            (IrType::Time32(IrTimeUnit::Millisecond), TimeUnit::MILLIS),
+            (IrType::Time64(IrTimeUnit::Microsecond), TimeUnit::MICROS),
+            (IrType::Time64(IrTimeUnit::Nanosecond), TimeUnit::NANOS),
+        ];
+
+        for &(raw, expected_utc) in cases {
+            let meta = raw
+                .map(|v| BTreeMap::from([(ADJUSTED_TO_UTC_META_KEY.to_string(), v.to_string())]))
+                .unwrap_or_default();
+            assert_eq!(time_adjusted_to_utc(&meta), expected_utc, "raw={raw:?}");
+
+            for (ir_ty, pq_unit) in &units {
+                let expected_lt = LogicalType::time(expected_utc, *pq_unit);
+                let flat = IrField::new("t", ir_ty.clone(), true).with_metadata(meta.clone());
+                let dict = IrField::new(
+                    "d",
+                    IrType::Dict {
+                        key: DictKey::I32,
+                        value: Box::new(ir_ty.clone()),
+                        ordered: false,
+                    },
+                    true,
+                )
+                .with_metadata(meta.clone());
+                let in_struct = IrField::new(
+                    "s",
+                    IrType::Struct(Box::new([
+                        IrField::new("st", ir_ty.clone(), true).with_metadata(meta.clone())
+                    ])),
+                    true,
+                );
+                let in_list = IrField::new(
+                    "l",
+                    IrType::List(Box::new(
+                        IrField::new("item", ir_ty.clone(), true).with_metadata(meta.clone()),
+                    )),
+                    true,
+                );
+                let schema = IrSchema::new(vec![flat, dict, in_struct, in_list]);
+                let desc = ir_to_parquet_schema(&schema, false, None).unwrap();
+                for leaf in 0..4 {
+                    assert_eq!(
+                        desc.column(leaf).logical_type(),
+                        Some(&expected_lt),
+                        "raw={raw:?} ir_ty={ir_ty:?} leaf={leaf}"
+                    );
+                }
+            }
+        }
     }
 }
