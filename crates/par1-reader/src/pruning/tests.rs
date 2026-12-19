@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_format::metadata::{
-    ColumnChunkMetaData, ColumnIndex, ColumnIndexBuilder, FileMetaData, OffsetIndex,
-    OffsetIndexBuilder, ParquetMetaData, RowGroupMetaData,
+    ColumnChunkMetadata, ColumnIndex, ColumnIndexBuilder, DecodedFooter, FileProperties,
+    OffsetIndex, OffsetIndexBuilder, RowGroupMetadata,
 };
 use par1_format::schema::{SchemaDescriptor, SchemaType};
 use par1_format::statistics::{MinMaxEncoding, StatValue, Statistics};
@@ -203,8 +203,8 @@ fn prim_field(
     SchemaType::Primitive(Arc::new(b.build().unwrap()))
 }
 
-fn chunk_with_stats(num_values: i64, stats: Option<Statistics>) -> ColumnChunkMetaData {
-    let mut c = ColumnChunkMetaData::default();
+fn chunk_with_stats(num_values: i64, stats: Option<Statistics>) -> ColumnChunkMetadata {
+    let mut c = ColumnChunkMetadata::default();
     c.set_num_values(num_values);
     c.set_statistics(stats);
     c
@@ -214,24 +214,23 @@ fn make_reader_metadata(
     schema: Arc<SchemaDescriptor>,
     created_by: Option<&str>,
     column_orders: Option<Vec<ColumnOrder>>,
-    row_groups: Vec<RowGroupMetaData>,
+    row_groups: Vec<RowGroupMetadata>,
     options: SchemaOptions,
 ) -> PreparedMetadata {
-    let total_rows: i64 = row_groups.iter().map(RowGroupMetaData::num_rows).sum();
-    let file_meta = FileMetaData::new(
+    let total_rows: i64 = row_groups.iter().map(RowGroupMetadata::num_rows).sum();
+    let props = FileProperties::new(
         2,
         total_rows,
         created_by.map(str::to_owned),
         None,
-        schema,
         column_orders,
     );
-    let parquet = Arc::new(ParquetMetaData::new(file_meta, row_groups.into()));
+    let parquet = Arc::new(DecodedFooter::new(props, schema, row_groups.into()));
     PreparedMetadata::try_new(parquet, 1024, options).unwrap()
 }
 
-fn single_col_rg(num_rows: i64, stats: Option<Statistics>) -> RowGroupMetaData {
-    let mut rg = RowGroupMetaData::from_columns([chunk_with_stats(num_rows, stats)]);
+fn single_col_rg(num_rows: i64, stats: Option<Statistics>) -> RowGroupMetadata {
+    let mut rg = RowGroupMetadata::from_columns([chunk_with_stats(num_rows, stats)]);
     rg.set_num_rows(num_rows);
     rg
 }
@@ -262,7 +261,7 @@ fn eval_single_predicate(
     let parquet = meta.parquet_metadata();
     let descr = meta.parquet_schema().column(0);
     let chunk = parquet.row_groups()[rg_idx].column(0);
-    let resolved = resolve_row_group_stats(parquet.file_metadata(), 0, descr, chunk, policy);
+    let resolved = resolve_row_group_stats(parquet.properties(), 0, descr, chunk, policy);
     let FilterProg::Pred { pred: compiled, .. } = &compiled.filters()[0] else {
         panic!("expected compiled column filter");
     };
@@ -345,12 +344,12 @@ fn parquet_686_legacy_signed_int32_trusted_while_unsigned_requires_eq() {
         .with_null_count(Some(0))
         .with_min_max_encoding(MinMaxEncoding::DeprecatedOnly);
 
-    let mut rg0 = RowGroupMetaData::from_columns([
+    let mut rg0 = RowGroupMetadata::from_columns([
         chunk_with_stats(5, Some(s_stats.clone())),
         chunk_with_stats(5, Some(u_diff)),
     ]);
     rg0.set_num_rows(5);
-    let mut rg1 = RowGroupMetaData::from_columns([
+    let mut rg1 = RowGroupMetadata::from_columns([
         chunk_with_stats(5, Some(s_stats)),
         chunk_with_stats(5, Some(u_eq)),
     ]);
@@ -522,7 +521,7 @@ fn parquet_1026_never_trusts_undefined_sort_order_columns() {
     )
     .with_min_max_encoding(MinMaxEncoding::DeprecatedOnly);
 
-    let mut rg = RowGroupMetaData::from_columns([
+    let mut rg = RowGroupMetadata::from_columns([
         chunk_with_stats(2, Some(eq_geom)),
         chunk_with_stats(2, Some(eq_iv)),
     ]);
@@ -656,12 +655,12 @@ fn invalid_flba_length_and_inverted_min_max_are_discarded() {
     let inverted_int = Statistics::new(Some(StatValue::from(50i32)), Some(StatValue::from(10i32)))
         .with_null_count(Some(0));
 
-    let mut rg = RowGroupMetaData::from_columns([
+    let mut rg = RowGroupMetadata::from_columns([
         chunk_with_stats(3, Some(bad_flba)),
         chunk_with_stats(3, Some(inverted_int)),
     ]);
     rg.set_num_rows(3);
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
     let meta = make_reader_metadata(
         schema,
         Some("par1"),
@@ -695,7 +694,7 @@ fn empty_byte_array_decimal_decodes_as_zero_without_panic() {
     // Empty slice encodes decimal 0; `[0x05]` encodes 5.
     let stats = Statistics::new(Some(StatValue::new(&[])), Some(StatValue::new(&[0x05])))
         .with_null_count(Some(0));
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
     let meta = make_reader_metadata(
         schema,
         Some("par1"),
@@ -1060,7 +1059,7 @@ fn open_range_bound_is_partial_not_all_matched() {
         None,
         None,
     )]);
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
     let stats = Statistics::new(Some(StatValue::from(10i32)), Some(StatValue::from(20i32)))
         .with_null_count(Some(0));
     let meta = make_reader_metadata(
@@ -1114,7 +1113,7 @@ fn utf8_replace_mode_disables_order_pruning_and_replacement_char_eq() {
         None,
         None,
     )]);
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
     // Invalid byte [F1] sits between F0 90 80 80 (U+10000) and F2 80 80 80,
     // and replaces to U+FFFD (< U+10000).
     let stats = Statistics::new(
@@ -1193,7 +1192,7 @@ fn uint8_out_of_range_null_allowed_folds_to_is_null() {
         None,
         None,
     )]);
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
 
     let rg_no_nulls = Statistics::new(Some(StatValue::from(1u32)), Some(StatValue::from(5u32)))
         .with_null_count(Some(0));
@@ -1260,7 +1259,7 @@ fn float16_non_representable_and_int32_wrapping_to_uint8() {
         Some(2),
         None,
     )]);
-    let f16_orders = FileMetaData::column_orders_for(&f16_schema);
+    let f16_orders = FileProperties::column_orders_for(&f16_schema);
     let f16_stats = Statistics::new(
         Some(StatValue::new(&F16::from_f32(1.0).to_le_bytes())),
         Some(StatValue::new(&F16::from_f32(2.0).to_le_bytes())),
@@ -1299,7 +1298,7 @@ fn float16_non_representable_and_int32_wrapping_to_uint8() {
         None,
         None,
     )]);
-    let int_orders = FileMetaData::column_orders_for(&int_schema);
+    let int_orders = FileProperties::column_orders_for(&int_schema);
     let int_stats = Statistics::new(Some(StatValue::from(1u32)), Some(StatValue::from(256u32)))
         .with_null_count(Some(0));
     let wrapped_meta = make_reader_metadata(
@@ -1340,7 +1339,7 @@ fn starts_with_pruning_and_all_ff_prefix() {
         None,
         None,
     )]);
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
 
     // RG 0: ["aa", "ab"] -> max < "foo" -> AllExcluded
     let rg0 = Statistics::new(Some(StatValue::new(b"aa")), Some(StatValue::new(b"ab")))
@@ -1451,7 +1450,7 @@ fn statistics_converter_rg_and_page_arrays() {
             None,
         ),
     ]);
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
 
     let s0 = Statistics::new(
         Some(StatValue::new(b"alpha")),
@@ -1474,12 +1473,12 @@ fn statistics_converter_rg_and_page_arrays() {
         .with_null_count(Some(0));
     let d1 = Statistics::new(Some(StatValue::from(10i32)), Some(StatValue::from(20i32)));
 
-    let mut rg0 = RowGroupMetaData::from_columns([
+    let mut rg0 = RowGroupMetadata::from_columns([
         chunk_with_stats(10, Some(s0)),
         chunk_with_stats(10, Some(d0)),
     ]);
     rg0.set_num_rows(10);
-    let mut rg1 = RowGroupMetaData::from_columns([
+    let mut rg1 = RowGroupMetadata::from_columns([
         chunk_with_stats(8, Some(s1)),
         chunk_with_stats(8, Some(d1)),
     ]);
@@ -1601,7 +1600,7 @@ fn statistics_converter_rg_and_page_arrays() {
         .column_index(0, 0)
         .unwrap();
     let p1 = resolve_page_stats(
-        parquet.file_metadata(),
+        parquet.properties(),
         0,
         meta_with_pi.parquet_schema().column(0),
         &ci,
@@ -1618,9 +1617,9 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         prim_field("a", PhysicalType::INT32, None, None, None, None),
         prim_field("b", PhysicalType::INT32, None, None, None, None),
     ]);
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
 
-    let mut rg = RowGroupMetaData::from_columns([
+    let mut rg = RowGroupMetadata::from_columns([
         chunk_with_stats(
             10,
             Some(
@@ -1667,7 +1666,8 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     ];
     let compiled = compile_for_meta(&meta, &all_match_filters, false);
     let eval = prune_row_group(
-        parquet.file_metadata(),
+        parquet.properties(),
+        parquet.schema(),
         &parquet.row_groups()[0],
         &compiled,
         StatisticsTrustPolicy::SpecCompliant,
@@ -1686,7 +1686,8 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     ];
     let compiled_mixed = compile_for_meta(&meta, &mixed_filters, false);
     let eval_mixed = prune_row_group(
-        parquet.file_metadata(),
+        parquet.properties(),
+        parquet.schema(),
         &parquet.row_groups()[0],
         &compiled_mixed,
         StatisticsTrustPolicy::SpecCompliant,
@@ -1710,7 +1711,8 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     ];
     let compiled_dyn = compile_for_meta(&meta, &dyn_filters, false);
     let eval_dyn = prune_row_group(
-        parquet.file_metadata(),
+        parquet.properties(),
+        parquet.schema(),
         &parquet.row_groups()[0],
         &compiled_dyn,
         StatisticsTrustPolicy::SpecCompliant,
@@ -1724,7 +1726,8 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         upper: None,
     });
     let eval_dyn_excluded = prune_row_group(
-        parquet.file_metadata(),
+        parquet.properties(),
+        parquet.schema(),
         &parquet.row_groups()[0],
         &compiled_dyn,
         StatisticsTrustPolicy::SpecCompliant,
@@ -1748,7 +1751,8 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     ];
     let compiled_opaque = compile_for_meta(&meta, &opaque_filters, false);
     let eval_opaque = prune_row_group(
-        parquet.file_metadata(),
+        parquet.properties(),
+        parquet.schema(),
         &parquet.row_groups()[0],
         &compiled_opaque,
         StatisticsTrustPolicy::SpecCompliant,
@@ -1777,7 +1781,8 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     ];
     let compiled_contradictory = compile_for_meta(&meta, &contradictory, false);
     let eval_contradictory = prune_row_group(
-        parquet.file_metadata(),
+        parquet.properties(),
+        parquet.schema(),
         &parquet.row_groups()[0],
         &compiled_contradictory,
         StatisticsTrustPolicy::SpecCompliant,
@@ -1790,8 +1795,8 @@ fn chunk_with_range(
     data_offset: i64,
     compressed_size: i64,
     stats: Option<Statistics>,
-) -> ColumnChunkMetaData {
-    let mut c = ColumnChunkMetaData::default();
+) -> ColumnChunkMetadata {
+    let mut c = ColumnChunkMetadata::default();
     c.set_num_values(num_values);
     c.set_data_page_offset(data_offset);
     c.set_total_compressed_size(compressed_size);
@@ -1809,7 +1814,7 @@ fn page_index_null_allowed_retains_null_and_mixed_pages() {
         None,
         None,
     )]);
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
 
     // 4 pages of 5 rows each (20 rows total):
     // Page 0: all-null (`null_pages[0] = true`, `null_count = 5`)
@@ -1849,7 +1854,7 @@ fn page_index_null_allowed_retains_null_and_mixed_pages() {
     pi.col.insert((0, 0), Arc::new(cib.build().unwrap()));
     pi.off.insert((0, 0), Arc::new(oib.build()));
 
-    let mut rg = RowGroupMetaData::from_columns([chunk_with_range(20, 100, 250, None)]);
+    let mut rg = RowGroupMetadata::from_columns([chunk_with_range(20, 100, 250, None)]);
     rg.set_num_rows(20);
 
     let meta = make_reader_metadata(
@@ -1956,7 +1961,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     pi.off.insert((0, 0), oi);
     let pi: Arc<dyn PageIndexProvider> = Arc::new(pi);
 
-    let mut rg = RowGroupMetaData::from_columns([chunk_with_range(8, 100, 150, None)]);
+    let mut rg = RowGroupMetadata::from_columns([chunk_with_range(8, 100, 150, None)]);
     rg.set_num_rows(8);
 
     // Under TYPE_DEFINED_ORDER (no per-page nan_count): NotEq(5.0) MUST NOT prune page 0!
@@ -2038,7 +2043,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
         None,
         None,
     )]);
-    let s_orders = FileMetaData::column_orders_for(&s_schema);
+    let s_orders = FileProperties::column_orders_for(&s_schema);
     let mut cib_s = ColumnIndexBuilder::new(PhysicalType::BYTE_ARRAY);
     cib_s.append(
         false,
@@ -2052,7 +2057,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     let mut pi_s = TestPageIndex::default();
     pi_s.col.insert((0, 0), Arc::new(cib_s.build().unwrap()));
     pi_s.off.insert((0, 0), Arc::new(oib_s.build()));
-    let mut rg_s = RowGroupMetaData::from_columns([chunk_with_range(3, 100, 60, None)]);
+    let mut rg_s = RowGroupMetadata::from_columns([chunk_with_range(3, 100, 60, None)]);
     rg_s.set_num_rows(3);
     let s_meta = make_reader_metadata(
         s_schema,
@@ -2089,7 +2094,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
         prim_field("a", PhysicalType::INT32, None, None, None, None),
         prim_field("b", PhysicalType::INT32, None, None, None, None),
     ]);
-    let two_orders = FileMetaData::column_orders_for(&two_schema);
+    let two_orders = FileProperties::column_orders_for(&two_schema);
     let mut cib_a = ColumnIndexBuilder::new(PhysicalType::INT32);
     cib_a.append(
         false,
@@ -2139,7 +2144,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     pi_two.col.insert((0, 1), Arc::new(cib_b.build().unwrap()));
     pi_two.off.insert((0, 1), Arc::new(bad_oi_b));
 
-    let mut rg_two = RowGroupMetaData::from_columns([
+    let mut rg_two = RowGroupMetadata::from_columns([
         chunk_with_range(10, 100, 100, None),
         chunk_with_range(10, 200, 100, None),
     ]);
@@ -2414,13 +2419,13 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         ),
         prim_field("flag", PhysicalType::BOOLEAN, None, None, None, None),
     ]);
-    let orders = FileMetaData::column_orders_for(&schema);
+    let orders = FileProperties::column_orders_for(&schema);
 
     let mut sbbf_x = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
     sbbf_x.insert_hash(hash_bytes(&2i32.to_le_bytes()));
     let empty_sbbf = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
 
-    let mut rg0 = RowGroupMetaData::default();
+    let mut rg0 = RowGroupMetadata::default();
     rg0.set_num_rows(10);
     let mut c0 = chunk_with_stats(
         10,
@@ -2475,7 +2480,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::bloom_probe_targets(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &in_partial,
             &[false],
@@ -2485,7 +2491,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &in_partial,
             &[false],
@@ -2507,7 +2514,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &in_all_miss,
             &[false],
@@ -2519,7 +2527,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     // Skipped (AllMatched) filter neither requests a Bloom probe nor excludes.
     assert!(
         super::bloom::bloom_probe_targets(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &in_all_miss,
             &[true],
@@ -2529,7 +2538,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &in_all_miss,
             &[true],
@@ -2551,7 +2561,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &eq_null_allowed,
             &[false],
@@ -2562,7 +2573,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert!(
         super::bloom::bloom_probe_targets(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[1],
             &eq_null_allowed,
             &[false],
@@ -2572,7 +2584,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[1],
             &eq_null_allowed,
             &[false],
@@ -2606,7 +2619,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert!(
         super::bloom::bloom_probe_targets(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &excluded_filters,
             &[false, false, false],
@@ -2616,7 +2630,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &excluded_filters,
             &[false, false, false],
@@ -2639,7 +2654,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert!(
         super::bloom::bloom_probe_targets(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &large_in_compiled,
             &[false],
@@ -2649,7 +2665,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &large_in_compiled,
             &[false],
@@ -2672,7 +2689,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             &parquet.row_groups()[0],
             &dyn_compiled,
             &[false],
@@ -2692,8 +2710,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         None,
         None,
     )]);
-    let ts_orders = FileMetaData::column_orders_for(&ts_schema);
-    let mut ts_rg = RowGroupMetaData::default();
+    let ts_orders = FileProperties::column_orders_for(&ts_schema);
+    let mut ts_rg = RowGroupMetadata::default();
     ts_rg.set_num_rows(4);
     let mut ts_chunk = chunk_with_stats(
         4,
@@ -2735,7 +2753,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            ts_parquet.file_metadata(),
+            ts_parquet.properties(),
+            ts_parquet.schema(),
             &ts_parquet.row_groups()[0],
             &ts_hit,
             &[false],
@@ -2757,7 +2776,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            ts_parquet.file_metadata(),
+            ts_parquet.properties(),
+            ts_parquet.schema(),
             &ts_parquet.row_groups()[0],
             &ts_miss,
             &[false],
@@ -2782,7 +2802,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     assert_eq!(
         super::bloom::probe_bloom(
-            ts_parquet.file_metadata(),
+            ts_parquet.properties(),
+            ts_parquet.schema(),
             &ts_parquet.row_groups()[0],
             &ts_oob,
             &[false],
@@ -2829,7 +2850,7 @@ fn build_single_leaf_page_index_meta(
     let ci = Arc::new(cib.build().unwrap());
     let oi = Arc::new(oib.build());
     let chunk_end = (offset as u64).max(150);
-    let mut rg = RowGroupMetaData::from_columns([chunk_with_range(
+    let mut rg = RowGroupMetadata::from_columns([chunk_with_range(
         total_rows as i64,
         100,
         (chunk_end - 100) as i64,
@@ -3006,8 +3027,8 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
         }],
         false,
     );
-    let fm = meta.parquet_metadata().file_metadata();
-    let descr = fm.schema_descr().column(0);
+    let fm = meta.parquet_metadata().properties();
+    let descr = meta.parquet_schema().column(0);
     let FilterProg::Pred { pred: cp, .. } = &compiled.filters()[0] else {
         unreachable!();
     };
@@ -3127,7 +3148,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             None,
             None,
         )]);
-        let orders = FileMetaData::column_orders_for(&schema);
+        let orders = FileProperties::column_orders_for(&schema);
 
         // 1. Row-group stats: in-domain proves AllExcluded / AllMatched / Partial.
         let in_dom_stats = Statistics::new(
@@ -3502,7 +3523,8 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
 
         assert_eq!(
             super::bloom::bloom_probe_targets(
-                parquet.file_metadata(),
+                parquet.properties(),
+                parquet.schema(),
                 &parquet.row_groups()[0],
                 &bloom_miss,
                 &[false],
@@ -3514,7 +3536,8 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         );
         assert_eq!(
             super::bloom::probe_bloom(
-                parquet.file_metadata(),
+                parquet.properties(),
+                parquet.schema(),
                 &parquet.row_groups()[0],
                 &bloom_hit,
                 &[false],
@@ -3527,7 +3550,8 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         );
         assert_eq!(
             super::bloom::probe_bloom(
-                parquet.file_metadata(),
+                parquet.properties(),
+                parquet.schema(),
                 &parquet.row_groups()[0],
                 &bloom_miss,
                 &[false],
@@ -3543,7 +3567,8 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         for bad_rg in [2usize, 3, 4, 5] {
             assert!(
                 super::bloom::bloom_probe_targets(
-                    parquet.file_metadata(),
+                    parquet.properties(),
+                    parquet.schema(),
                     &parquet.row_groups()[bad_rg],
                     &bloom_miss,
                     &[false],
@@ -3555,7 +3580,8 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             );
             assert_eq!(
                 super::bloom::probe_bloom(
-                    parquet.file_metadata(),
+                    parquet.properties(),
+                    parquet.schema(),
                     &parquet.row_groups()[bad_rg],
                     &bloom_miss,
                     &[false],

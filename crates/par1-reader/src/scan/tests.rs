@@ -84,7 +84,7 @@ fn chunks(file: &Bytes) -> Vec<TestChunk> {
             let len = c.total_compressed_size() as usize;
             TestChunk {
                 data: file.slice(start..start + len),
-                column: Arc::clone(meta.file_metadata().schema_descr().column(i)),
+                column: Arc::clone(meta.schema().column(i)),
                 meta: ChunkDecodeInfo::from_metadata(c, start as u64).unwrap(),
                 rows: rg.num_rows() as usize,
             }
@@ -1141,7 +1141,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
 
     use arrow_array::{Int32Array, Int64Array};
     use par1_arrow::writer::ParquetWriter;
-    use par1_format::metadata::{ColumnChunkMetaData, PageEncodingStats, RowGroupMetaData};
+    use par1_format::metadata::{ColumnChunkMetadata, PageEncodingStats, RowGroupMetadata};
     use par1_format::types::{Encoding, PageType};
     use par1_ir::bitmap::BitBuilder;
     use par1_ir::{BitBuf, IrBatch};
@@ -1206,10 +1206,10 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     let bytes = Bytes::from(out);
     let meta = ParquetReader::open_metadata(&bytes, OpenOptions::default()).unwrap();
 
-    // Synthesize controlled RowGroupMetaData sizes & encoding_stats to verify
+    // Synthesize controlled RowGroupMetadata sizes & encoding_stats to verify
     // every cold-start tier, compressed-size tie-break, and registration tie-break.
-    let make_chunk = |size: i64, dict: bool| -> ColumnChunkMetaData {
-        let mut c = ColumnChunkMetaData::default();
+    let make_chunk = |size: i64, dict: bool| -> ColumnChunkMetadata {
+        let mut c = ColumnChunkMetadata::default();
         c.set_total_compressed_size(size);
         if dict {
             c.set_dictionary_page_offset(Some(4));
@@ -1226,7 +1226,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         }
         c
     };
-    let rg_meta = RowGroupMetaData::from_columns([
+    let rg_meta = RowGroupMetadata::from_columns([
         make_chunk(9000, false), // 0: null_col
         make_chunk(200, true),   // 1: dict_small
         make_chunk(800, true),   // 2: dict_large

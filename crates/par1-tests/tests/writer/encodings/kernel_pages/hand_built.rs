@@ -9,7 +9,7 @@ use arrow::array::{
 };
 use bytes::Bytes;
 use par1_arrow::writer::{DataPageVersion, WriteOptions};
-use par1_format::metadata::ColumnChunkMetaData;
+use par1_format::metadata::ColumnChunkMetadata;
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, encode_data_page_v1_header, encode_data_page_v2_header,
 };
@@ -131,7 +131,7 @@ fn hand_chunk(
         encodings.push(Encoding::RLE);
     }
 
-    let metadata = ColumnChunkMetaData::new()
+    let metadata = ColumnChunkMetadata::new()
         .with_compression(CompressionCodec::UNCOMPRESSED)
         .with_encodings(EncodingMask::new_from_encodings(encodings.iter()))
         .with_total_compressed_size(bytes.len() as i64)

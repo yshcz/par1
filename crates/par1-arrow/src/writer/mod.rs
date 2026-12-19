@@ -37,9 +37,9 @@ pub use par1_writer::file;
 pub use par1_writer::io;
 pub use par1_writer::{
     AsyncWriteSink, BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnPath, Compression,
-    CompressionCodec, EncodedChunk, Encoding, GzipLevel, KeyValue, ParquetError, ParquetMetaData,
-    Result, RowGroupMetaData, SchemaDescriptor, SortingColumn, WriteFuture, WriteMetrics,
-    ZstdLevel,
+    CompressionCodec, DecodedFooter, EncodedChunk, Encoding, FileMetadata, FileProperties,
+    GzipLevel, KeyValue, PageIndexSet, ParquetError, Result, RowGroupMetadata, SchemaDescriptor,
+    SortingColumn, WriteFuture, WriteMetrics, ZstdLevel,
 };
 
 fn check_batch_schema(expected: &Schema, batch: &RecordBatch) -> Result<()> {
@@ -172,7 +172,7 @@ impl<W: Write> ParquetWriter<W> {
     }
 
     /// Metadata of completed row groups written so far.
-    pub fn row_groups(&self) -> &[RowGroupMetaData] {
+    pub fn row_groups(&self) -> &[RowGroupMetadata] {
         self.inner.row_groups()
     }
 
@@ -250,7 +250,7 @@ impl<W: Write> ParquetWriter<W> {
     /// # Errors
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
-    pub fn finish(self) -> Result<ParquetMetaData> {
+    pub fn finish(self) -> Result<FileMetadata> {
         self.inner.finish()
     }
 
@@ -260,7 +260,7 @@ impl<W: Write> ParquetWriter<W> {
     /// # Errors
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
-    pub fn finish_into_inner(self) -> Result<(ParquetMetaData, W)> {
+    pub fn finish_into_inner(self) -> Result<(FileMetadata, W)> {
         self.inner.finish_into_inner()
     }
 }
@@ -387,7 +387,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     }
 
     /// Metadata of completed row groups written so far.
-    pub fn row_groups(&self) -> &[RowGroupMetaData] {
+    pub fn row_groups(&self) -> &[RowGroupMetadata] {
         self.inner.row_groups()
     }
 
@@ -474,7 +474,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     /// # Errors
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
-    pub async fn finish(self) -> Result<ParquetMetaData> {
+    pub async fn finish(self) -> Result<FileMetadata> {
         self.inner.finish().await
     }
 
@@ -485,7 +485,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     /// # Errors
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
-    pub async fn finish_into_inner(self) -> Result<(ParquetMetaData, W)> {
+    pub async fn finish_into_inner(self) -> Result<(FileMetadata, W)> {
         self.inner.finish_into_inner().await
     }
 
@@ -719,10 +719,10 @@ mod tests {
             let (async_meta, async_bytes) = block_ready(async_w.finish_into_inner()).unwrap();
 
             assert_eq!(sync_bytes, async_bytes);
-            assert_eq!(sync_meta.file_metadata().num_rows(), 3);
-            assert_eq!(async_meta.file_metadata().version(), 1);
+            assert_eq!(sync_meta.num_rows(), 3);
+            assert_eq!(async_meta.properties().version(), 1);
             let has_arrow_key = async_meta
-                .file_metadata()
+                .properties()
                 .key_value_metadata()
                 .unwrap_or_default()
                 .iter()

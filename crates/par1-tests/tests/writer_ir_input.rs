@@ -48,7 +48,7 @@ fn layout_and_semantic_failures_are_rejected_without_buffering_rows() {
 
     let batch = IrBatch::try_new(schema, vec![byte_array(3).unwrap()], 1).unwrap();
     writer.write(&batch).unwrap();
-    assert_eq!(writer.finish().unwrap().file_metadata().num_rows(), 1);
+    assert_eq!(writer.finish().unwrap().num_rows(), 1);
 }
 
 #[test]

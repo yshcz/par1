@@ -99,8 +99,8 @@ mod schema;
 mod skip;
 
 pub use footer::{
-    FOOTER_TAIL_LEN, FileSummary, FooterLocation, decode_file_metadata, decode_file_summary,
-    decode_footer, locate_footer,
+    FOOTER_TAIL_LEN, FileSummary, FooterLocation, decode_file_summary, decode_footer,
+    decode_footer_body, locate_footer,
 };
 pub use page_index::{
     column_index_range, decode_column_index, decode_leaf_column_index, decode_offset_index,
@@ -198,7 +198,7 @@ fn require<const N: usize>(seen: u8, names: &[&'static str; N]) -> DecodeResult<
     Ok(thrift::require(seen, names)?)
 }
 
-/// What [`decode_file_metadata`] leaves out of each column chunk.
+/// What [`decode_footer_body`] leaves out of each column chunk.
 ///
 /// The statistics of wide files dominate the decode time of their footers;
 /// a reader that does not prune by them can skip them. Skipped fields read

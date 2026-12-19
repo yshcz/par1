@@ -89,10 +89,10 @@ fn region(bytes: &[u8], range: Option<std::ops::Range<u64>>) -> &[u8] {
     &bytes[range.start as usize..range.end as usize]
 }
 
-fn decode(bytes: &[u8]) -> ParquetMetaData {
-    let mut md = decode_footer(bytes, &MetadataOptions::new()).unwrap();
-    decode_page_indexes(&mut md, bytes, 0).unwrap();
-    md
+fn decode(bytes: &[u8]) -> FileMetadata {
+    let footer = decode_footer(bytes, &MetadataOptions::new()).unwrap();
+    let page_indexes = decode_page_indexes(&footer, bytes, 0).unwrap();
+    FileMetadata::new(std::sync::Arc::new(footer), page_indexes)
 }
 
 /// The number of levels of a histogram of levels up to `max_level`.
@@ -135,9 +135,8 @@ fn fitted_column_index(index: &ColumnIndex, leaf: &ColumnDescriptor) -> ColumnIn
     index
 }
 
-fn assert_same_metadata(a: &ParquetMetaData, b: &ParquetMetaData, what: &str) {
-    assert_eq!(a.file_metadata, b.file_metadata, "{what}");
-    assert_eq!(a.row_groups, b.row_groups, "{what}");
-    assert_eq!(a.column_index, b.column_index, "{what}");
-    assert_eq!(a.offset_index, b.offset_index, "{what}");
+fn assert_same_footer(a: &DecodedFooter, b: &DecodedFooter, what: &str) {
+    assert_eq!(a.properties(), b.properties(), "{what}");
+    assert_eq!(a.schema(), b.schema(), "{what}");
+    assert_eq!(a.row_groups(), b.row_groups(), "{what}");
 }

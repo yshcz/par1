@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::Result;
-use par1_format::metadata::{KeyValue, PARQUET_MAGIC, ParquetMetaData, RowGroupMetaData};
+use par1_format::metadata::{FileMetadata, KeyValue, PARQUET_MAGIC, RowGroupMetadata};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::buffer::IrBuf;
 
@@ -54,7 +54,7 @@ impl<W> AsyncFileFramer<W> {
         self.core.bytes_written()
     }
 
-    pub(super) fn flushed_row_groups(&self) -> &[RowGroupMetaData] {
+    pub(super) fn flushed_row_groups(&self) -> &[RowGroupMetadata] {
         self.core.flushed_row_groups()
     }
 
@@ -150,7 +150,7 @@ impl<W: AsyncWriteSink> AsyncFileFramer<W> {
 
     /// Writes trailing Bloom filters, Page Indexes, and the footer, then
     /// commits the sink via [`AsyncWriteSink::complete`].
-    pub(super) async fn finish(&mut self) -> Result<ParquetMetaData> {
+    pub(super) async fn finish(&mut self) -> Result<FileMetadata> {
         self.core.state().check_open()?;
         self.core.check_finish()?;
         let mut out = std::mem::take(&mut self.scratch);

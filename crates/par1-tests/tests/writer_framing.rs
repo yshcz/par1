@@ -13,8 +13,8 @@ use arrow::array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch};
 use bytes::Bytes;
 use par1_format::bloom_filter::Sbbf as NativeSbbf;
 use par1_format::metadata::{
-    self as native, ColumnChunkMetaData, ColumnIndex, ColumnIndexBuilder, LevelHistogram,
-    OffsetIndex, OffsetIndexBuilder, PageEncodingStats, PageLocation, RowGroupMetaData,
+    self as native, ColumnChunkMetadata, ColumnIndex, ColumnIndexBuilder, LevelHistogram,
+    OffsetIndex, OffsetIndexBuilder, PageEncodingStats, PageLocation, RowGroupMetadata,
     encode_column_index, encode_footer, encode_offset_index,
 };
 use par1_format::page_header::{
@@ -162,8 +162,8 @@ fn native_histogram(h: &parquet::file::metadata::LevelHistogram) -> LevelHistogr
     LevelHistogram::from(h.values().to_vec())
 }
 
-fn native_chunk(m: &parquet::file::metadata::ColumnChunkMetaData) -> ColumnChunkMetaData {
-    let mut chunk = ColumnChunkMetaData::default();
+fn native_chunk(m: &parquet::file::metadata::ColumnChunkMetaData) -> ColumnChunkMetadata {
+    let mut chunk = ColumnChunkMetadata::default();
     chunk.set_file_path(m.file_path().map(str::to_owned));
     chunk.set_file_offset(m.file_offset());
     chunk.set_compression(native_compression(m.compression()));
@@ -199,8 +199,8 @@ fn native_chunk(m: &parquet::file::metadata::ColumnChunkMetaData) -> ColumnChunk
     chunk
 }
 
-fn native_row_group(rg: &parquet::file::metadata::RowGroupMetaData) -> RowGroupMetaData {
-    let mut row_group = RowGroupMetaData::from_columns(rg.columns().iter().map(native_chunk));
+fn native_row_group(rg: &parquet::file::metadata::RowGroupMetaData) -> RowGroupMetadata {
+    let mut row_group = RowGroupMetadata::from_columns(rg.columns().iter().map(native_chunk));
     row_group.set_total_byte_size(rg.total_byte_size());
     row_group.set_num_rows(rg.num_rows());
     row_group.set_sorting_columns(
@@ -477,7 +477,7 @@ fn write_new(
     options: FramerOptions,
     row_groups: &[Vec<Chunk>],
     late_kv: &[KeyValue],
-) -> (Bytes, native::ParquetMetaData) {
+) -> (Bytes, native::FileMetadata) {
     let mut out = Vec::new();
     let mut writer = FileFramer::try_new(&mut out, Arc::clone(descr), options).unwrap();
 
@@ -518,10 +518,10 @@ fn parse_metadata(file: &Bytes) -> ParquetMetaData {
 }
 
 /// The file locations of each column chunk of `row_groups`.
-fn native_locations(row_groups: &[RowGroupMetaData]) -> Vec<[Option<i64>; 7]> {
+fn native_locations(row_groups: &[RowGroupMetadata]) -> Vec<[Option<i64>; 7]> {
     row_groups
         .iter()
-        .flat_map(|rg| rg.columns())
+        .flat_map(|rg| rg.chunks())
         .map(|c| {
             [
                 Some(c.data_page_offset()),
@@ -541,7 +541,7 @@ fn native_locations(row_groups: &[RowGroupMetaData]) -> Vec<[Option<i64>; 7]> {
 fn check_returned(
     file: &[u8],
     descr: &Arc<ns::SchemaDescriptor>,
-    returned: &native::ParquetMetaData,
+    returned: &native::FileMetadata,
     reference: &ParquetMetaData,
     write_path_in_schema: bool,
 ) {
@@ -556,7 +556,7 @@ fn check_returned(
         "returned row groups differ"
     );
 
-    let fm = returned.file_metadata();
+    let fm = returned.properties();
     let ofm = reference.file_metadata();
     assert_eq!(fm.version(), ofm.version());
     assert_eq!(fm.num_rows(), ofm.num_rows());
@@ -571,25 +571,32 @@ fn check_returned(
         format!("{:?}", fm.column_orders()),
         format!("{:?}", ofm.column_orders())
     );
-    assert_eq!(fm.schema_descr_ptr(), descr);
+    assert_eq!(returned.schema_ptr(), descr);
 
     let page_index = reference.page_index();
     let has = |f: fn(&dyn parquet::file::metadata::page_index::PageIndexProvider) -> bool| {
         page_index.is_some_and(|p| f(p.as_ref()))
     };
     assert_eq!(
-        returned.column_indexes().is_some(),
+        returned.page_indexes().column_indexes().is_some(),
         has(|p| p.has_column_indexes())
     );
     assert_eq!(
-        returned.offset_indexes().is_some(),
+        returned.page_indexes().offset_indexes().is_some(),
         has(|p| p.has_offset_indexes())
     );
 
     // The footer and the page indexes of the file are those of the returned
     // metadata.
     let mut footer = Vec::new();
-    encode_footer(&mut footer, fm, returned.row_groups(), write_path_in_schema).unwrap();
+    encode_footer(
+        &mut footer,
+        fm,
+        returned.schema(),
+        returned.row_groups(),
+        write_path_in_schema,
+    )
+    .unwrap();
     assert_eq!(&file[file.len() - footer.len()..], footer, "footer differs");
 
     let at = |offset: Option<i64>, length: Option<i32>| {
@@ -598,8 +605,8 @@ fn check_returned(
     };
 
     for (rg, row_group) in returned.row_groups().iter().enumerate() {
-        for (c, chunk) in row_group.columns().enumerate() {
-            let column_index = returned.column_index(rg, c);
+        for (c, chunk) in row_group.chunks().enumerate() {
+            let column_index = returned.page_indexes().column_index(rg, c);
             assert_eq!(
                 column_index.is_some(),
                 chunk.column_index_offset().is_some()
@@ -622,7 +629,7 @@ fn check_returned(
                 );
             }
 
-            let offset_index = returned.offset_index(rg, c);
+            let offset_index = returned.page_indexes().offset_index(rg, c);
             assert_eq!(
                 offset_index.is_some(),
                 chunk.offset_index_offset().is_some()
@@ -691,7 +698,7 @@ fn check(props: WriterProperties, row_groups: &[usize], late_kv: &[KeyValue]) ->
         locations(&new_parsed)
     );
     assert_eq!(
-        new_metadata.file_metadata().key_value_metadata(),
+        new_metadata.properties().key_value_metadata(),
         new_parsed
             .file_metadata()
             .key_value_metadata()
@@ -1121,7 +1128,7 @@ fn failed_finish_leaves_the_row_groups() {
         }
 
         let before = writer.flushed_row_groups().to_vec();
-        let columns = before.iter().flat_map(|rg| rg.columns());
+        let columns = before.iter().flat_map(|rg| rg.chunks());
         assert!(columns.clone().all(|c| c.column_index_offset().is_none()));
         assert!(columns.clone().all(|c| c.offset_index_offset().is_none()));
         let limit = writer.bytes_written() as usize;
@@ -1185,7 +1192,7 @@ impl HandChunk {
         encodings: &[Encoding],
     ) -> (Vec<u8>, ColumnCloseResult) {
         let len = self.bytes.len() as i64;
-        let metadata = ColumnChunkMetaData::new()
+        let metadata = ColumnChunkMetadata::new()
             .with_compression(CompressionCodec::UNCOMPRESSED)
             .with_encodings(EncodingMask::new_from_encodings(encodings.iter()))
             .with_total_compressed_size(len)

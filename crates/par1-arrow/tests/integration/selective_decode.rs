@@ -549,7 +549,7 @@ fn dense_scattered_plain_values_span_page_boundaries() {
             .with_max_row_group_rows(Some(ROWS)),
     );
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
-    let parquet_schema = meta.parquet_metadata().file_metadata().schema_descr();
+    let parquet_schema = meta.parquet_metadata().schema();
     assert_eq!(
         parquet_schema.column(3).physical_type(),
         PhysicalType::INT32

@@ -723,12 +723,12 @@ fn run_best(spec: &DatasetBench, reps: usize) {
         }
         let fixture = fixtures.get(variant);
         let meta = fixture.par1_meta.parquet_metadata();
-        let total_rows = meta.file_metadata().num_rows() as f64;
+        let total_rows = meta.num_rows() as f64;
         println!(
             "\n# suite {} ({} bytes, {} rows, {} rgs, {} cols; PruningOptions::DECODE_ONLY vs ParquetPushDecoder)",
             spec.suite_name(variant),
             fixture.bytes.len(),
-            meta.file_metadata().num_rows(),
+            meta.num_rows(),
             meta.num_row_groups(),
             fixture.par1_meta.arrow_schema().fields().len(),
         );

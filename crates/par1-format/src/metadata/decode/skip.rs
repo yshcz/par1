@@ -789,8 +789,8 @@ enum Mode {
 /// ```
 /// use std::sync::Arc;
 /// use par1_format::metadata::{
-///     ColumnChunkMetaData, ColumnChunkSkipper, FileMetaData, RowGroupMetaData,
-///     encode_file_metadata,
+///     ColumnChunkMetadata, ColumnChunkSkipper, FileProperties, RowGroupMetadata,
+///     encode_footer_body,
 /// };
 /// use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
 /// use par1_format::thrift::{Decoder, FieldType};
@@ -808,13 +808,13 @@ enum Mode {
 /// let schema = Arc::new(SchemaDescriptor::new(
 ///     GroupType::builder("root").with_fields(fields).build().unwrap(),
 /// ));
-/// let mut rg = RowGroupMetaData::with_capacity(4);
+/// let mut rg = RowGroupMetadata::with_capacity(4);
 /// for _ in 0..4 {
-///     rg.push_column(ColumnChunkMetaData::default());
+///     rg.push_column(ColumnChunkMetadata::default());
 /// }
-/// let fm = FileMetaData::new(1, 0, None, None, schema, None);
+/// let props = FileProperties::new(1, 0, None, None, None);
 /// let mut footer = Vec::new();
-/// encode_file_metadata(&mut footer, &fm, &[rg], true).unwrap();
+/// encode_footer_body(&mut footer, &props, &schema, &[rg], true).unwrap();
 ///
 /// let mut dec = Decoder::new(&footer);
 /// let mut last = 0;
@@ -1084,8 +1084,8 @@ mod tests {
 
     use super::*;
     use crate::metadata::{
-        ColumnChunkMetaData, FileMetaData, LevelHistogram, MetadataOptions, PageEncodingStats,
-        RowGroupMetaData, decode_file_metadata, decode_file_summary, encode_file_metadata,
+        ColumnChunkMetadata, FileProperties, LevelHistogram, MetadataOptions, PageEncodingStats,
+        RowGroupMetadata, decode_file_summary, decode_footer_body, encode_footer_body,
     };
     use crate::schema::{GroupType, PrimitiveType, SchemaDescriptor};
     use crate::statistics::{StatValue, Statistics};
@@ -1230,45 +1230,52 @@ mod tests {
             PageEncodingStats::new(PageType::DATA_PAGE, Encoding::RLE_DICTIONARY, 4),
         ];
 
-        let mut rg = RowGroupMetaData::with_capacity(cols);
+        let mut rg = RowGroupMetadata::with_capacity(cols);
         for i in 0..cols {
-            let mut c = ColumnChunkMetaData::default();
             let shift = (i / 35).min(8) * 7;
             let off = (1i64 << shift).saturating_add(i as i64 * 128);
-            c.file_offset = off;
-            c.data_page_offset = off.saturating_add(64);
-            c.dictionary_page_offset = Some(off);
-            c.index_page_offset = (i % 50 == 0).then_some(off);
-            c.bloom_filter_offset = (i % 40 == 0).then_some(off);
-            c.bloom_filter_length = (i % 40 == 0).then_some(512);
-            c.encodings = enc;
-            c.compression = CompressionCodec::SNAPPY;
-            c.encoding_stats = Some(pes.clone());
-            c.num_values = 10_000;
-            c.total_uncompressed_size = 40_000;
-            c.total_compressed_size = 20_000;
-            c.column_index_offset = Some(off);
-            c.column_index_length = Some(128);
-            c.offset_index_offset = Some(off);
-            c.offset_index_length = Some(96);
-            c.statistics = Some(
-                Statistics::new(
-                    Some(StatValue::from(i as f32)),
-                    Some(StatValue::from(i as f32 + 1.0)),
-                )
-                .with_null_count(Some(3))
-                .with_distinct_count(Some(9_997))
-                .with_nan_count(Some(0)),
-            );
-            c.unencoded_byte_array_data_bytes = Some(12_345);
-            c.definition_level_histogram = Some(LevelHistogram::from(vec![3, 9_997]));
+            let c = ColumnChunkMetadata::new()
+                .with_file_offset(off)
+                .with_data_page_offset(off.saturating_add(64))
+                .with_dictionary_page_offset(Some(off))
+                .with_index_page_offset((i % 50 == 0).then_some(off))
+                .with_bloom_filter_offset((i % 40 == 0).then_some(off))
+                .with_bloom_filter_length((i % 40 == 0).then_some(512))
+                .with_encodings(enc)
+                .with_compression(CompressionCodec::SNAPPY)
+                .with_encoding_stats(Some(pes.clone()))
+                .with_num_values(10_000)
+                .with_total_uncompressed_size(40_000)
+                .with_total_compressed_size(20_000)
+                .with_column_index_offset(Some(off))
+                .with_column_index_length(Some(128))
+                .with_offset_index_offset(Some(off))
+                .with_offset_index_length(Some(96))
+                .with_statistics(Some(
+                    Statistics::new(
+                        Some(StatValue::from(i as f32)),
+                        Some(StatValue::from(i as f32 + 1.0)),
+                    )
+                    .with_null_count(Some(3))
+                    .with_distinct_count(Some(9_997))
+                    .with_nan_count(Some(0)),
+                ))
+                .with_unencoded_byte_array_data_bytes(Some(12_345))
+                .with_definition_level_histogram(Some(LevelHistogram::from(vec![3, 9_997])));
             rg.push_column(c);
         }
 
-        let fm = FileMetaData::new(2, 10_000, Some("par1-test".into()), None, schema, None);
+        let props = FileProperties::new(2, 10_000, Some("par1-test".into()), None, None);
         for write_path in [true, false] {
             let mut footer = Vec::new();
-            encode_file_metadata(&mut footer, &fm, &[rg.clone(), rg.clone()], write_path).unwrap();
+            encode_footer_body(
+                &mut footer,
+                &props,
+                &schema,
+                &[rg.clone(), rg.clone()],
+                write_path,
+            )
+            .unwrap();
             assert_footer_skip_parity(&footer, 2);
         }
     }
@@ -1290,40 +1297,41 @@ mod tests {
 
         let mut rgs = Vec::new();
         for r in 0..8 {
-            let mut rg = RowGroupMetaData::with_capacity(cols);
+            let mut rg = RowGroupMetadata::with_capacity(cols);
             for i in 0..cols {
-                let mut c = ColumnChunkMetaData::default();
                 let l1 = if i == 17 {
                     300
                 } else {
                     1 + (i * 7 + r * 13) % 41
                 };
                 let l2 = 1 + (i * 11 + r * 5) % 37;
-                c.file_path = (i == 0).then(|| format!("part-{r}.parquet"));
-                c.file_offset = (r * cols + i) as i64 * 1024;
-                c.data_page_offset = c.file_offset + 16;
-                c.statistics = Some(Statistics::new(
-                    Some(StatValue::from_vec(vec![b'a'; l1])),
-                    Some(StatValue::from_vec(vec![b'z'; l2])),
-                ));
+                let file_offset = (r * cols + i) as i64 * 1024;
+                let mut c = ColumnChunkMetadata::new()
+                    .with_file_path((i == 0).then(|| format!("part-{r}.parquet")))
+                    .with_file_offset(file_offset)
+                    .with_data_page_offset(file_offset + 16)
+                    .with_statistics(Some(Statistics::new(
+                        Some(StatValue::from_vec(vec![b'a'; l1])),
+                        Some(StatValue::from_vec(vec![b'z'; l2])),
+                    )));
                 // Include a >14-entry encoding_stats list (long list header).
                 if i == 5 {
-                    c.encoding_stats = Some(
+                    c.set_encoding_stats(Some(
                         (0..16)
                             .map(|k| {
                                 PageEncodingStats::new(PageType::DATA_PAGE, Encoding::PLAIN, k)
                             })
                             .collect(),
-                    );
+                    ));
                 }
                 rg.push_column(c);
             }
             rgs.push(rg);
         }
 
-        let fm = FileMetaData::new(1, 800, None, None, schema, None);
+        let props = FileProperties::new(1, 800, None, None, None);
         let mut footer = Vec::new();
-        encode_file_metadata(&mut footer, &fm, &rgs, true).unwrap();
+        encode_footer_body(&mut footer, &props, &schema, &rgs, true).unwrap();
         assert_footer_skip_parity(&footer, rgs.len());
 
         // Verify adaptive skipper backed off into cooldown on the
@@ -1512,19 +1520,19 @@ mod tests {
     fn deferred_row_groups_before_schema_roundtrips() {
         // Encode a FileMetaData where field 4 (`row_groups`) precedes field 2 (`schema`).
         let schema = make_schema(&[("a", PhysicalType::INT32, Repetition::REQUIRED)]);
-        let mut rg = RowGroupMetaData::with_capacity(1)
+        let mut rg = RowGroupMetadata::with_capacity(1)
             .with_num_rows(7)
             .with_total_byte_size(28);
-        let c = ColumnChunkMetaData::new()
+        let c = ColumnChunkMetadata::new()
             .with_num_values(7)
             .with_total_compressed_size(28)
             .with_total_uncompressed_size(28)
             .with_data_page_offset(4);
         rg.push_column(c);
 
-        let fm = FileMetaData::new(1, 7, Some("test".into()), None, schema, None);
+        let props = FileProperties::new(1, 7, Some("test".into()), None, None);
         let mut canonical = Vec::new();
-        encode_file_metadata(&mut canonical, &fm, &[rg], true).unwrap();
+        encode_footer_body(&mut canonical, &props, &schema, &[rg], true).unwrap();
 
         // Extract raw field 2 (schema list) and field 4 (row_groups list).
         let mut r = Decoder::new(&canonical);
@@ -1552,7 +1560,7 @@ mod tests {
         reordered.extend_from_slice(schema_raw);
         reordered.push(0x00);
 
-        let decoded = decode_file_metadata(&reordered, &MetadataOptions::new()).unwrap();
+        let decoded = decode_footer_body(&reordered, &MetadataOptions::new()).unwrap();
         assert_eq!(decoded.num_row_groups(), 1);
         assert_eq!(decoded.row_group(0).num_rows(), 7);
         assert_eq!(decoded.row_group(0).column(0).data_page_offset(), 4);

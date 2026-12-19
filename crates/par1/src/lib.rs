@@ -100,7 +100,7 @@
 //! let mut buf = Vec::new();
 //! let mut writer = ParquetWriter::try_new(&mut buf, schema)?;
 //! writer.write(&batch)?;
-//! assert_eq!(writer.finish()?.file_metadata().num_rows(), 3);
+//! assert_eq!(writer.finish()?.num_rows(), 3);
 //!
 //! let mut rows = 0;
 //! for batch in ParquetReader::open(bytes::Bytes::from(buf))? {
@@ -209,9 +209,10 @@ pub use par1_writer as writer;
 pub use writer::{
     AsyncParquetWriter, AsyncRowGroupWriter, BloomFilterOptions, BloomFilterPosition, BrotliLevel,
     ColumnCloseResult, ColumnDescriptor, ColumnEncoder, ColumnOptions, ColumnPath, Compression,
-    CompressionCodec, DataPageVersion, DeltaBinaryPackedOptions, EncodedChunk, Encoding, GzipLevel,
-    KeyValue, ParquetMetaData, ParquetWriter, RowGroupMetaData, RowGroupWriter, SchemaDescriptor,
-    SortingColumn, StatisticsLevel, WriteLeaf, WriteMetrics, WriteOptions, ZstdLevel,
+    CompressionCodec, DataPageVersion, DecodedFooter, DeltaBinaryPackedOptions, EncodedChunk,
+    Encoding, FileMetadata, FileProperties, GzipLevel, KeyValue, PageIndexSet, ParquetWriter,
+    RowGroupMetadata, RowGroupWriter, SchemaDescriptor, SortingColumn, StatisticsLevel, WriteLeaf,
+    WriteMetrics, WriteOptions, ZstdLevel,
 };
 // The reader.
 #[cfg(feature = "reader")]
@@ -281,7 +282,7 @@ mod tests {
         let _: fn(Sink, _, Opts) -> Result<ParquetWriter<Sink>> = ParquetWriter::try_new_with;
         let _: fn(&ParquetWriter<Sink>) -> Result<Vec<ColumnEncoder>> =
             ParquetWriter::column_encoders;
-        let _: fn(&ParquetWriter<Sink>) -> &[RowGroupMetaData] = ParquetWriter::row_groups;
+        let _: fn(&ParquetWriter<Sink>) -> &[RowGroupMetadata] = ParquetWriter::row_groups;
         let _: fn(&ParquetWriter<Sink>) -> WriteMetrics = ParquetWriter::metrics;
         let _: fn(&mut ParquetWriter<Sink>, &ir::IrBatch) -> Result<()> = ParquetWriter::write;
         let _: fn(&mut ParquetWriter<Sink>) -> Result<()> = ParquetWriter::flush_row_group;
@@ -293,8 +294,8 @@ mod tests {
         let _: fn(&mut RowGroupWriter<'_, Sink>, &mut EncodedChunk) -> Result<()> =
             |rg, chunk| rg.append(chunk);
         let _: fn(RowGroupWriter<'_, Sink>) -> Result<()> = |rg| rg.finish();
-        let _: fn(ParquetWriter<Sink>) -> Result<ParquetMetaData> = ParquetWriter::finish;
-        let _: fn(ParquetWriter<Sink>) -> Result<(ParquetMetaData, Sink)> =
+        let _: fn(ParquetWriter<Sink>) -> Result<FileMetadata> = ParquetWriter::finish;
+        let _: fn(ParquetWriter<Sink>) -> Result<(FileMetadata, Sink)> =
             ParquetWriter::finish_into_inner;
 
         // `AsyncParquetWriter` & `AsyncWriteSink`

@@ -4,7 +4,7 @@
 //! [`crate::metadata::validate`] and evaluates active static and dynamic
 //! predicates linearly across pages via [`crate::pruning::stats::prune_stats_pred`].
 
-use par1_format::metadata::{ColumnIndex, FileMetaData};
+use par1_format::metadata::{ColumnIndex, FileProperties};
 use par1_format::schema::ColumnDescriptor;
 
 use crate::filter::compile::{CompiledPred, FilterPlan, FilterProg};
@@ -153,7 +153,7 @@ pub(crate) fn prune_pages(
         return PageIndexPruneResult::unchanged();
     }
 
-    let schema = parquet.file_metadata().schema_descr();
+    let schema = parquet.schema();
     let file_size = metadata.file_size();
     let mut validated_offset_indexes: Vec<(usize, ValidatedOffsetIndex)> = Vec::new();
     let mut combined_sel: Option<RowSelection> = None;
@@ -208,7 +208,7 @@ pub(crate) fn prune_pages(
             all_partial = true;
             continue;
         };
-        if !validate_column_index(&ci, validated_oi, parquet.file_metadata(), leaf, descr) {
+        if !validate_column_index(&ci, validated_oi, parquet.properties(), leaf, descr) {
             all_partial = true;
             continue;
         }
@@ -217,7 +217,7 @@ pub(crate) fn prune_pages(
         let dynamic_preds = leaf_slice(&all_dynamic, leaf);
 
         let (keep_static, keep_all, partial_static) = classify_leaf_pages(
-            parquet.file_metadata(),
+            parquet.properties(),
             leaf,
             descr,
             validated_oi,
@@ -300,7 +300,7 @@ pub(crate) fn prune_pages(
 /// column chunk (test wrapper preserving the original tuple shape).
 #[cfg(test)]
 pub(super) fn prune_leaf_pages(
-    file_meta: &FileMetaData,
+    file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
     validated_oi: &ValidatedOffsetIndex,
@@ -326,7 +326,7 @@ pub(super) fn prune_leaf_pages(
 /// `partial_static[i]` is `true` iff page `i` survives `static_preds` and at
 /// least one predicate in `static_preds` evaluated to [`PruningResult::Partial`].
 fn classify_leaf_pages(
-    file_meta: &FileMetaData,
+    file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
     validated_oi: &ValidatedOffsetIndex,

@@ -530,12 +530,12 @@ impl OffsetIndexBuilder {
 /// Page indexes (column or offset) of a file, stored in a single contiguous
 /// row-group-major slice of `num_row_groups * num_columns` entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PageIndexes<T> {
+pub struct PageIndexTable<T> {
     num_columns: usize,
     entries: Box<[Option<T>]>,
 }
 
-impl<T> PageIndexes<T> {
+impl<T> PageIndexTable<T> {
     /// Creates a rectangular index table from row-group-major `entries` for a
     /// schema of `num_columns` columns, returning `None` if no chunk has an
     /// index.
@@ -593,5 +593,153 @@ impl<T> PageIndexes<T> {
     pub fn row_group(&self, row_group: usize) -> &[Option<T>] {
         let start = row_group * self.num_columns;
         &self.entries[start..start + self.num_columns]
+    }
+}
+
+/// Optional out-of-line [`ColumnIndex`] and [`OffsetIndex`] tables for a file.
+///
+/// Either table may be absent independently, and individual `(row_group, leaf)`
+/// cells within a present table may be `None`. Cloning shares the underlying
+/// tables in O(1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageIndexSet {
+    column: Option<std::sync::Arc<PageIndexTable<ColumnIndex>>>,
+    offset: Option<std::sync::Arc<PageIndexTable<OffsetIndex>>>,
+}
+
+impl PageIndexSet {
+    /// An empty set with neither column nor offset indexes.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            column: None,
+            offset: None,
+        }
+    }
+
+    /// Creates a set from optional column and offset index tables.
+    #[inline]
+    pub fn new(
+        column: Option<std::sync::Arc<PageIndexTable<ColumnIndex>>>,
+        offset: Option<std::sync::Arc<PageIndexTable<OffsetIndex>>>,
+    ) -> Self {
+        Self { column, offset }
+    }
+
+    /// Whether neither column nor offset indexes are present.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.column.is_none() && self.offset.is_none()
+    }
+
+    /// The column index table, if loaded or written.
+    #[inline]
+    pub fn column_indexes(&self) -> Option<&PageIndexTable<ColumnIndex>> {
+        self.column.as_deref()
+    }
+
+    /// The shared handle to the column index table, if present.
+    #[inline]
+    pub fn column_indexes_ptr(&self) -> Option<&std::sync::Arc<PageIndexTable<ColumnIndex>>> {
+        self.column.as_ref()
+    }
+
+    /// Replaces the column index table.
+    #[inline]
+    pub fn set_column_indexes(
+        &mut self,
+        column: Option<std::sync::Arc<PageIndexTable<ColumnIndex>>>,
+    ) {
+        self.column = column;
+    }
+
+    /// Returns this set with `column` replaced.
+    #[inline]
+    pub fn with_column_indexes(
+        mut self,
+        column: Option<std::sync::Arc<PageIndexTable<ColumnIndex>>>,
+    ) -> Self {
+        self.column = column;
+        self
+    }
+
+    /// The offset index table, if loaded or written.
+    #[inline]
+    pub fn offset_indexes(&self) -> Option<&PageIndexTable<OffsetIndex>> {
+        self.offset.as_deref()
+    }
+
+    /// The shared handle to the offset index table, if present.
+    #[inline]
+    pub fn offset_indexes_ptr(&self) -> Option<&std::sync::Arc<PageIndexTable<OffsetIndex>>> {
+        self.offset.as_ref()
+    }
+
+    /// Replaces the offset index table.
+    #[inline]
+    pub fn set_offset_indexes(
+        &mut self,
+        offset: Option<std::sync::Arc<PageIndexTable<OffsetIndex>>>,
+    ) {
+        self.offset = offset;
+    }
+
+    /// Returns this set with `offset` replaced.
+    #[inline]
+    pub fn with_offset_indexes(
+        mut self,
+        offset: Option<std::sync::Arc<PageIndexTable<OffsetIndex>>>,
+    ) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// The column index of `(row_group, column)`, if present.
+    #[inline]
+    pub fn column_index(&self, row_group: usize, column: usize) -> Option<&ColumnIndex> {
+        self.column.as_deref()?.get(row_group, column)
+    }
+
+    /// The offset index of `(row_group, column)`, if present.
+    #[inline]
+    pub fn offset_index(&self, row_group: usize, column: usize) -> Option<&OffsetIndex> {
+        self.offset.as_deref()?.get(row_group, column)
+    }
+
+    /// Splits this set into its optional column and offset index tables.
+    #[inline]
+    #[expect(
+        clippy::type_complexity,
+        reason = "returns the optional shared column and offset index tables"
+    )]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Option<std::sync::Arc<PageIndexTable<ColumnIndex>>>,
+        Option<std::sync::Arc<PageIndexTable<OffsetIndex>>>,
+    ) {
+        (self.column, self.offset)
+    }
+
+    /// Approximate heap bytes owned by the present page index tables,
+    /// excluding `size_of::<Self>()`.
+    pub fn heap_size(&self) -> usize {
+        fn table_size<T>(indexes: &PageIndexTable<T>, item_heap: fn(&T) -> usize) -> usize {
+            let mut size = 0;
+            for rg in 0..indexes.num_row_groups() {
+                for col in 0..indexes.num_columns() {
+                    size += size_of::<Option<T>>() + indexes.get(rg, col).map_or(0, item_heap);
+                }
+            }
+            size
+        }
+        let mut size = 0;
+        if let Some(indexes) = self.column_indexes() {
+            size += table_size(indexes, ColumnIndex::heap_size);
+        }
+        if let Some(indexes) = self.offset_indexes() {
+            size += table_size(indexes, OffsetIndex::heap_size);
+        }
+        size
     }
 }

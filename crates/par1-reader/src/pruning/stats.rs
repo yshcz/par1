@@ -3,7 +3,8 @@
 
 use std::cmp::Ordering;
 
-use par1_format::metadata::{FileMetaData, RowGroupMetaData};
+use par1_format::metadata::{FileProperties, RowGroupMetadata};
+use par1_format::schema::SchemaDescriptor;
 use par1_ir::column::Int256;
 
 use super::StatisticsTrustPolicy;
@@ -91,8 +92,9 @@ pub(crate) fn prune_stats_pred(
 
 /// Prunes `rg_meta` against footer statistics for every filter in `plan`.
 pub(crate) fn prune_row_group(
-    file_meta: &FileMetaData,
-    rg_meta: &RowGroupMetaData,
+    file_meta: &FileProperties,
+    schema: &SchemaDescriptor,
+    rg_meta: &RowGroupMetadata,
     plan: &FilterPlan,
     policy: StatisticsTrustPolicy,
 ) -> RowGroupStatsPrune {
@@ -105,8 +107,6 @@ pub(crate) fn prune_row_group(
             matched_filters,
         };
     }
-
-    let schema = file_meta.schema_descr();
 
     // Check merged same-leaf static predicates first so conjunctions like
     // `IsNull AND Eq(7, true)` or `x >= 10 AND x <= 20` can exclude the row group.

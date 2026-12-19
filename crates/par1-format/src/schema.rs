@@ -1378,7 +1378,7 @@ impl SchemaDescriptor {
             num_nodes: 1,
         };
         for field in root.fields() {
-            builder.visit(field, Levels::default())?;
+            builder.visit(field, SchemaLevels::default())?;
         }
         Ok(Self {
             leaves: builder.leaves,
@@ -1461,7 +1461,7 @@ impl SchemaDescriptor {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Levels {
+struct SchemaLevels {
     max_rep: i16,
     max_def: i16,
     repeated_ancestor_def: i16,
@@ -1474,7 +1474,7 @@ struct LeafBuilder<'a> {
 }
 
 impl<'a> LeafBuilder<'a> {
-    fn visit(&mut self, node: &'a SchemaType, mut levels: Levels) -> Result<()> {
+    fn visit(&mut self, node: &'a SchemaType, mut levels: SchemaLevels) -> Result<()> {
         let overflow = || {
             general(format!(
                 "Schema levels exceed {} at '{}'",

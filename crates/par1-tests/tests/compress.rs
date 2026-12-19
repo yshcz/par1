@@ -33,7 +33,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use common::{brotli, gzip, zstd};
 use par1_compress::Compressor;
-use par1_format::metadata::ColumnChunkMetaData;
+use par1_format::metadata::ColumnChunkMetadata;
 use par1_format::page_header::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, encode_data_page_v1_header,
     encode_data_page_v2_header, encode_dictionary_page_header,
@@ -267,7 +267,7 @@ impl HandChunk {
         codec: Compression,
         encodings: &[Encoding],
     ) -> Chunk {
-        let metadata = ColumnChunkMetaData::new()
+        let metadata = ColumnChunkMetadata::new()
             .with_compression(codec.codec())
             .with_encodings(EncodingMask::new_from_encodings(encodings.iter()))
             .with_total_compressed_size(self.bytes.len() as i64)

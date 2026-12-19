@@ -7,7 +7,7 @@ use crate::schema::read::embedded_hint_schema;
 use crate::schema_from_arrow;
 use arrow_schema::{FieldRef, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use par1_format::metadata::{MetadataOptions, ParquetMetaData};
+use par1_format::metadata::{DecodedFooter, MetadataOptions};
 use par1_format::schema::SchemaDescriptor;
 
 use super::{
@@ -351,7 +351,7 @@ impl PreparedMetadata {
             && let Some(hint) = embedded_hint_schema(
                 native
                     .parquet_metadata()
-                    .file_metadata()
+                    .properties()
                     .key_value_metadata()
                     .unwrap_or_default(),
             ) {
@@ -390,10 +390,9 @@ impl PreparedMetadata {
     /// `file_size` is the byte length of the underlying file; subsequent reads
     /// bounds-check every requested byte range against it, so a value smaller
     /// than the actual file causes valid reads to fail rather than reading
-    /// past the end. Any page indexes already embedded on `parquet` are not
-    /// used automatically; attach them via [`Self::with_page_index`].
+    /// past the end.
     pub fn try_new(
-        parquet: Arc<ParquetMetaData>,
+        parquet: Arc<DecodedFooter>,
         file_size: u64,
         options: SchemaOptions,
     ) -> Result<Self> {
@@ -407,8 +406,8 @@ impl PreparedMetadata {
         self.native
     }
 
-    /// The Parquet metadata.
-    pub fn parquet_metadata(&self) -> &Arc<ParquetMetaData> {
+    /// The Parquet footer.
+    pub fn parquet_metadata(&self) -> &Arc<DecodedFooter> {
         self.native.parquet_metadata()
     }
 

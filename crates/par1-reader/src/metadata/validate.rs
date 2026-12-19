@@ -9,7 +9,7 @@
 use std::ops::Range;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileMetaData, OffsetIndex};
+use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileProperties, OffsetIndex};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::ColumnOrder;
 
@@ -232,7 +232,7 @@ pub(crate) fn validate_offset_index(
 pub(crate) fn validate_column_index(
     column_index: &ColumnIndex,
     offset_index: &ValidatedOffsetIndex,
-    file_meta: &FileMetaData,
+    file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
 ) -> bool {
@@ -315,7 +315,7 @@ mod tests {
     use std::sync::Arc;
 
     use par1_format::metadata::{
-        ColumnIndexBuilder, FileMetaData, OffsetIndex, OffsetIndexBuilder, PageLocation,
+        ColumnIndexBuilder, FileProperties, OffsetIndex, OffsetIndexBuilder, PageLocation,
     };
     use par1_format::schema::{SchemaDescriptor, SchemaType};
     use par1_format::types::{ColumnOrder, LogicalType, PhysicalType, Repetition, SortOrder};
@@ -327,7 +327,7 @@ mod tests {
         logical: Option<LogicalType>,
         len: Option<i32>,
         orders: Option<Vec<ColumnOrder>>,
-    ) -> FileMetaData {
+    ) -> (FileProperties, Arc<SchemaDescriptor>) {
         let mut b =
             SchemaType::primitive_builder("c", physical).with_repetition(Repetition::OPTIONAL);
         if let Some(l) = logical {
@@ -341,7 +341,10 @@ mod tests {
             .build()
             .unwrap();
         let sd = Arc::new(SchemaDescriptor::new(root));
-        FileMetaData::new(2, 100, Some("par1".into()), None, sd, orders)
+        (
+            FileProperties::new(2, 100, Some("par1".into()), None, orders),
+            sd,
+        )
     }
 
     fn make_loc(offset: i64, size: i32, first_row_index: i64) -> PageLocation {
@@ -411,7 +414,7 @@ mod tests {
         let voi = validate_offset_index(&oib.build(), 100..250, 10).unwrap();
 
         // 1) null_pages[i] == true with null_counts[i] == 0 contradicts row_count == 5.
-        let int_meta = single_col_meta(
+        let (int_meta, int_schema) = single_col_meta(
             PhysicalType::INT32,
             None,
             None,
@@ -432,7 +435,7 @@ mod tests {
             &voi,
             &int_meta,
             0,
-            int_meta.schema_descr().column(0)
+            int_schema.column(0)
         ));
 
         // 1b) Non-repeated null page with 0 < null_count < row_count is also contradictory,
@@ -451,7 +454,7 @@ mod tests {
             &voi,
             &int_meta,
             0,
-            int_meta.schema_descr().column(0)
+            int_schema.column(0)
         ));
         let mut cib_exact_null = ColumnIndexBuilder::new(PhysicalType::INT32);
         cib_exact_null.append(true, &[], &[], Some(5), None);
@@ -467,7 +470,7 @@ mod tests {
             &voi,
             &int_meta,
             0,
-            int_meta.schema_descr().column(0)
+            int_schema.column(0)
         ));
 
         // 2) Inverted min > max rejected.
@@ -491,11 +494,11 @@ mod tests {
             &voi,
             &int_meta,
             0,
-            int_meta.schema_descr().column(0)
+            int_schema.column(0)
         ));
 
         // 3) FLBA wrong width on non-null page rejected, while empty BYTE_ARRAY b"" on non-null page is valid!
-        let flba_meta = single_col_meta(
+        let (flba_meta, flba_schema) = single_col_meta(
             PhysicalType::FIXED_LEN_BYTE_ARRAY,
             None,
             Some(4),
@@ -509,10 +512,10 @@ mod tests {
             &voi,
             &flba_meta,
             0,
-            flba_meta.schema_descr().column(0)
+            flba_schema.column(0)
         ));
 
-        let ba_meta = single_col_meta(
+        let (ba_meta, ba_schema) = single_col_meta(
             PhysicalType::BYTE_ARRAY,
             Some(LogicalType::String),
             None,
@@ -526,17 +529,17 @@ mod tests {
             &voi,
             &ba_meta,
             0,
-            ba_meta.schema_descr().column(0)
+            ba_schema.column(0)
         ));
 
         // 4) Float NaN pollution rejected under TYPE_DEFINED_ORDER, accepted under IEEE_754_TOTAL_ORDER.
-        let f_td_meta = single_col_meta(
+        let (f_td_meta, f_td_schema) = single_col_meta(
             PhysicalType::FLOAT,
             None,
             None,
             Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
         );
-        let f_ieee_meta = single_col_meta(
+        let (f_ieee_meta, f_ieee_schema) = single_col_meta(
             PhysicalType::FLOAT,
             None,
             None,
@@ -564,14 +567,14 @@ mod tests {
             &voi,
             &f_td_meta,
             0,
-            f_td_meta.schema_descr().column(0)
+            f_td_schema.column(0)
         ));
         assert!(validate_column_index(
             &ci_nan,
             &voi,
             &f_ieee_meta,
             0,
-            f_ieee_meta.schema_descr().column(0)
+            f_ieee_schema.column(0)
         ));
     }
 
@@ -579,18 +582,18 @@ mod tests {
         data: i64,
         dictionary: Option<i64>,
         size: i64,
-    ) -> par1_format::metadata::RowGroupMetaData {
-        let meta = par1_format::metadata::ColumnChunkMetaData::default()
+    ) -> par1_format::metadata::RowGroupMetadata {
+        let meta = par1_format::metadata::ColumnChunkMetadata::default()
             .with_data_page_offset(data)
             .with_dictionary_page_offset(dictionary)
             .with_total_compressed_size(size);
-        par1_format::metadata::RowGroupMetaData::from_columns([meta])
+        par1_format::metadata::RowGroupMetadata::from_columns([meta])
     }
 
     #[test]
     fn chunk_ranges() {
         let size = 1000;
-        let range = |rg: &par1_format::metadata::RowGroupMetaData| chunk_range(rg.column(0), size);
+        let range = |rg: &par1_format::metadata::RowGroupMetadata| chunk_range(rg.column(0), size);
         assert_eq!(range(&chunk(100, None, 50)).unwrap(), 100..150);
         assert_eq!(range(&chunk(100, Some(40), 110)).unwrap(), 40..150);
         // A dictionary offset of 0, or not before the data, is not used.

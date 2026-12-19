@@ -6,12 +6,16 @@ use par1_ir::schema::IrType;
 fn native_metadata_remaps_keep_the_footer_and_page_provider() {
     use std::sync::Arc;
 
-    use par1_format::metadata::{FileMetaData, ParquetMetaData};
+    use par1_format::metadata::{DecodedFooter, FileProperties};
 
     use crate::metadata::{ParquetPageIndex, PreparedMetadata};
 
-    let file = FileMetaData::new(2, 0, None, None, Arc::new(nested_schema()), None);
-    let parquet = Arc::new(ParquetMetaData::new(file, Arc::from([])));
+    let props = FileProperties::new(2, 0, None, None, None);
+    let parquet = Arc::new(DecodedFooter::new(
+        props,
+        Arc::new(nested_schema()),
+        Arc::from([]),
+    ));
     let metadata = PreparedMetadata::try_new(Arc::clone(&parquet), 100, Default::default())
         .unwrap()
         .with_page_index(Arc::new(ParquetPageIndex::default()));
@@ -46,7 +50,7 @@ fn metadata_accepts_the_deepest_supported_group_schemas() {
 fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
     use std::sync::Arc;
 
-    use par1_format::metadata::{FileMetaData, ParquetMetaData};
+    use par1_format::metadata::{DecodedFooter, FileProperties};
 
     use crate::metadata::PreparedMetadata;
 
@@ -76,8 +80,12 @@ fn metadata_accepts_the_deepest_supported_group_schemas_inner() {
             repetition,
         ));
         let open = |kv| {
-            let footer = FileMetaData::new(2, 0, None, kv, Arc::clone(&schema), None);
-            let parquet = Arc::new(ParquetMetaData::new(footer, Arc::from([])));
+            let props = FileProperties::new(2, 0, None, kv, None);
+            let parquet = Arc::new(DecodedFooter::new(
+                props,
+                Arc::clone(&schema),
+                Arc::from([]),
+            ));
             PreparedMetadata::try_new(parquet, 100, Default::default()).unwrap()
         };
         let metadata = open(None);

@@ -8,13 +8,14 @@ use super::thrift_tree::*;
 use super::*;
 use crate::metadata::tests::fixtures::{Rng, footer_of, native_bytes, random_file};
 use crate::metadata::*;
-use crate::schema::{GroupType, PrimitiveType, SchemaType};
+use crate::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
+use crate::statistics::Statistics;
 use crate::thrift::ElementType;
 use crate::types::{PhysicalType, Repetition};
 
 /// The peak allocation a decode of `len` bytes may take: the decoded
 /// structs are larger than their encoding (a column chunk of 20 bytes is a
-/// `ColumnChunkMetaData` of a few hundred), plus a constant.
+/// `ColumnChunkMetadata` of a few hundred), plus a constant.
 pub(super) fn allocation_bound(len: usize) -> usize {
     40 * len + 4096
 }
@@ -65,9 +66,9 @@ fn malformed_input_never_panics_and_allocation_is_bounded() {
     let mut collect = |bytes: &[u8]| {
         let md = decode(bytes);
         footers.push(footer_of(bytes).to_vec());
-        let leaves = md.file_metadata.schema_descr.columns();
-        for rg in md.row_groups.iter().take(2) {
-            for (chunk, leaf) in rg.columns().zip(leaves) {
+        let leaves = md.footer().schema().columns();
+        for rg in md.footer().row_groups().iter().take(2) {
+            for (chunk, leaf) in rg.chunks().zip(leaves) {
                 if let Some(range) = column_index_range(chunk).unwrap() {
                     column_indexes
                         .push((region(bytes, Some(range)).to_vec(), leaf.physical_type()));
@@ -113,7 +114,7 @@ fn malformed_input_never_panics_and_allocation_is_bounded() {
     for (i, footer) in footers.iter().enumerate() {
         mutations(footer, |input| {
             let peak = feed(input, &format!("footer {i}"), &|b| {
-                let _ = decode_file_metadata(b, &MetadataOptions::new());
+                let _ = decode_footer_body(b, &MetadataOptions::new());
             });
             note(peak, input.len());
             feed(input, &format!("footer summary {i}"), &|b| {
@@ -121,7 +122,7 @@ fn malformed_input_never_panics_and_allocation_is_bounded() {
             });
         });
         feed(footer, &format!("footer {i} without statistics"), &|b| {
-            decode_file_metadata(b, &skip).unwrap();
+            decode_footer_body(b, &skip).unwrap();
         });
     }
     for (i, (index, t)) in column_indexes.iter().enumerate() {
@@ -149,9 +150,9 @@ fn malformed_input_never_panics_and_allocation_is_bounded() {
 /// empty struct, and one that claims as many schema elements.
 #[test]
 fn counts_cannot_reserve_more_than_the_input_holds() {
-    let (metadata, row_groups) = small_file();
+    let (props, schema, row_groups) = small_file();
     let mut bytes = Vec::new();
-    encode_file_metadata(&mut bytes, &metadata, &row_groups, true).unwrap();
+    encode_footer_body(&mut bytes, &props, &schema, &row_groups, true).unwrap();
     let mut tree = parse(&bytes);
     tree.retain(|(id, _)| *id != 4);
     let mut lying = emit(&tree, Quirks::default());
@@ -161,7 +162,7 @@ fn counts_cannot_reserve_more_than_the_input_holds() {
     lying.extend([0x09, 0x08, 0xfc]);
     varint(&mut lying, n as u64);
     lying.extend(std::iter::repeat_n(0u8, n + 1));
-    let (result, peak) = peak_allocation(|| decode_file_metadata(&lying, &MetadataOptions::new()));
+    let (result, peak) = peak_allocation(|| decode_footer_body(&lying, &MetadataOptions::new()));
     assert!(result.unwrap_err().to_string().contains("row group 0"));
     assert!(peak <= 8 * lying.len(), "{peak} bytes for {}", lying.len());
 
@@ -177,7 +178,7 @@ fn counts_cannot_reserve_more_than_the_input_holds() {
         }
         lying.push(0);
     }
-    let (result, peak) = peak_allocation(|| decode_file_metadata(&lying, &MetadataOptions::new()));
+    let (result, peak) = peak_allocation(|| decode_footer_body(&lying, &MetadataOptions::new()));
     assert!(result.is_err());
     assert!(peak <= 64 * lying.len(), "{peak} bytes for {}", lying.len());
 }
@@ -229,7 +230,7 @@ fn chain_footer(depth: usize, leaves: usize, group: &[u8], leaf: &[u8]) -> Vec<u
 #[test]
 fn deep_and_wide_schemas_are_rejected_before_their_paths_are_built() {
     let bytes = chain_footer(1000, 50_000, b"g", b"l");
-    let (result, peak) = peak_allocation(|| decode_file_metadata(&bytes, &MetadataOptions::new()));
+    let (result, peak) = peak_allocation(|| decode_footer_body(&bytes, &MetadataOptions::new()));
     let err = result.unwrap_err().to_string();
     assert!(err.contains("column paths"), "{err}");
     assert!(peak <= 64 * bytes.len(), "{peak} bytes for {}", bytes.len());
@@ -237,8 +238,8 @@ fn deep_and_wide_schemas_are_rejected_before_their_paths_are_built() {
     // Ten leaves of the chain fit in 64 times the footer, and take no
     // more than that and what the rest of the decode takes.
     let bytes = chain_footer(1000, 10, b"g", b"l");
-    let (md, peak) = peak_allocation(|| decode_file_metadata(&bytes, &MetadataOptions::new()));
-    assert_eq!(md.unwrap().file_metadata.schema_descr.num_columns(), 10);
+    let (footer, peak) = peak_allocation(|| decode_footer_body(&bytes, &MetadataOptions::new()));
+    assert_eq!(footer.unwrap().schema().num_columns(), 10);
     let bound = 64 * bytes.len() + allocation_bound(bytes.len());
     assert!(peak <= bound, "{peak} bytes for {}", bytes.len());
 }
@@ -250,7 +251,7 @@ fn deep_and_wide_schemas_are_rejected_before_their_paths_are_built() {
 fn the_path_budget_is_a_multiple_of_the_footer() {
     let bytes = chain_footer(1000, 2600, b"", b"x");
     let start = std::time::Instant::now();
-    let (result, peak) = peak_allocation(|| decode_file_metadata(&bytes, &MetadataOptions::new()));
+    let (result, peak) = peak_allocation(|| decode_footer_body(&bytes, &MetadataOptions::new()));
     eprintln!(
         "deep schema: {} bytes in, peak {peak} bytes, {:?}",
         bytes.len(),
@@ -308,12 +309,13 @@ fn real_schemas_fit_in_the_path_budget() {
             .build()
             .unwrap();
         let schema = Arc::new(SchemaDescriptor::new(root));
-        let metadata = FileMetaData::new(1, 0, None, None, schema, None);
+        let props = FileProperties::new(1, 0, None, None, None);
         let mut bytes = Vec::new();
-        encode_file_metadata(&mut bytes, &metadata, &[], false).unwrap();
-        let (md, peak) = peak_allocation(|| decode_file_metadata(&bytes, &MetadataOptions::new()));
-        let md = md.unwrap_or_else(|e| panic!("{what}: {e}"));
-        assert_eq!(md.file_metadata.schema_descr.num_columns(), leaves);
+        encode_footer_body(&mut bytes, &props, &schema, &[], false).unwrap();
+        let (footer, peak) =
+            peak_allocation(|| decode_footer_body(&bytes, &MetadataOptions::new()));
+        let footer = footer.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(footer.schema().num_columns(), leaves);
         eprintln!(
             "{what}: footer {} bytes, path budget {} bytes, decode peak {peak} bytes",
             bytes.len(),
@@ -326,12 +328,12 @@ fn real_schemas_fit_in_the_path_budget() {
 fn decoded_sizes() {
     // For the report: the expansion of the smallest encodings.
     eprintln!(
-        "size_of: ColumnChunkMetaData {}, RowGroupMetaData {}, Statistics {}, SchemaElement {}, PageLocation {}",
-        size_of::<ColumnChunkMetaData>(),
-        size_of::<RowGroupMetaData>(),
+        "size_of: ColumnChunkMetadata {}, RowGroupMetadata {}, Statistics {}, SchemaElement {}, PageLocation {}",
+        size_of::<ColumnChunkMetadata>(),
+        size_of::<RowGroupMetadata>(),
         size_of::<Statistics>(),
         size_of::<crate::schema::SchemaElement<'_>>(),
         size_of::<PageLocation>()
     );
-    assert!(size_of::<ColumnChunkMetaData>() < 20 * 30);
+    assert!(size_of::<ColumnChunkMetadata>() < 20 * 30);
 }

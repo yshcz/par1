@@ -16,12 +16,12 @@ use parquet::file::statistics as pqs;
 use parquet::schema::types as pqt;
 
 use crate::metadata::*;
-use crate::schema::{GroupType, PrimitiveType, SchemaType};
-use crate::statistics::{MinMaxEncoding, StatValue};
+use crate::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
+use crate::statistics::{MinMaxEncoding, StatValue, Statistics};
 use crate::test_util::{
     converted_from_parquet, logical_from_parquet, physical_from_parquet, repetition_from_parquet,
 };
-use crate::types::{BoundaryOrder, CompressionCodec, PhysicalType};
+use crate::types::{BoundaryOrder, CompressionCodec, EncodingMask, PhysicalType};
 
 /// SplitMix64: a small deterministic generator for the sweeps.
 pub(super) struct Rng(pub(super) u64);
@@ -343,7 +343,7 @@ fn pq_compression(c: CompressionCodec) -> pq::Compression {
 
 /// The parameters of a [`Statistics`], to build both crates' statistics.
 #[derive(Debug, Clone)]
-pub(super) struct StatsSpec {
+pub(super) struct TestStats {
     pub(super) min: Option<Vec<u8>>,
     pub(super) max: Option<Vec<u8>>,
     pub(super) distinct: Option<u64>,
@@ -355,7 +355,7 @@ pub(super) struct StatsSpec {
     pub(super) max_exact: bool,
 }
 
-impl StatsSpec {
+impl TestStats {
     fn native(&self) -> Statistics {
         let encoding = match (self.deprecated, self.compatible) {
             (true, _) => MinMaxEncoding::DeprecatedOnly,
@@ -445,12 +445,12 @@ fn random_value(rng: &mut Rng, t: PhysicalType, type_length: i32) -> Vec<u8> {
     }
 }
 
-fn random_stats(rng: &mut Rng, t: PhysicalType, type_length: i32) -> StatsSpec {
+fn random_stats(rng: &mut Rng, t: PhysicalType, type_length: i32) -> TestStats {
     let with_min_max = rng.chance(70);
     let min = (with_min_max || rng.chance(10)).then(|| random_value(rng, t, type_length));
     let max = (with_min_max || rng.chance(10)).then(|| random_value(rng, t, type_length));
     let deprecated = rng.chance(15);
-    StatsSpec {
+    TestStats {
         min,
         max,
         distinct: rng.count(),
@@ -483,8 +483,8 @@ fn codecs() -> &'static [CompressionCodec] {
 
 /// A column chunk with the statistics it was built from.
 pub(super) struct Chunk {
-    pub(super) native: ColumnChunkMetaData,
-    pub(super) stats: Option<StatsSpec>,
+    pub(super) native: ColumnChunkMetadata,
+    pub(super) stats: Option<TestStats>,
 }
 
 pub(super) fn random_chunk(rng: &mut Rng, leaf: &crate::schema::ColumnDescriptor) -> Chunk {
@@ -503,20 +503,20 @@ pub(super) fn random_chunk(rng: &mut Rng, leaf: &crate::schema::ColumnDescriptor
     let stats = rng
         .chance(70)
         .then(|| random_stats(rng, t, leaf.type_length().unwrap_or(-1)));
-    let native = ColumnChunkMetaData {
-        file_path: rng.chance(5).then(|| "other.parquet".to_string()),
+    let native = ColumnChunkMetadata::new()
+        .with_file_path(rng.chance(5).then(|| "other.parquet".to_string()))
         // `parquet`'s builder cannot set the deprecated file offset.
-        file_offset: 0,
-        compression: *rng.pick(codecs()),
-        encodings,
-        num_values: rng.i64(),
-        total_uncompressed_size: rng.i64(),
-        total_compressed_size: rng.i64(),
-        data_page_offset: rng.i64(),
-        index_page_offset: rng.chance(10).then(|| rng.i64()),
-        dictionary_page_offset: dictionary.then(|| rng.i64()),
-        statistics: stats.as_ref().map(StatsSpec::native),
-        encoding_stats: rng.chance(70).then(|| {
+        .with_file_offset(0)
+        .with_compression(*rng.pick(codecs()))
+        .with_encodings(encodings)
+        .with_num_values(rng.i64())
+        .with_total_uncompressed_size(rng.i64())
+        .with_total_compressed_size(rng.i64())
+        .with_data_page_offset(rng.i64())
+        .with_index_page_offset(rng.chance(10).then(|| rng.i64()))
+        .with_dictionary_page_offset(dictionary.then(|| rng.i64()))
+        .with_statistics(stats.as_ref().map(TestStats::native))
+        .with_encoding_stats(rng.chance(70).then(|| {
             (0..rng.below(5))
                 .map(|_| PageEncodingStats {
                     page_type: *rng.pick(PageType::VARIANTS),
@@ -524,17 +524,16 @@ pub(super) fn random_chunk(rng: &mut Rng, leaf: &crate::schema::ColumnDescriptor
                     count: rng.i32(),
                 })
                 .collect()
-        }),
-        bloom_filter_offset: rng.opt_i64(),
-        bloom_filter_length: rng.opt_i32(),
-        unencoded_byte_array_data_bytes: rng.chance(30).then(|| rng.i64()),
-        repetition_level_histogram: histogram(rng),
-        definition_level_histogram: histogram(rng),
-        offset_index_offset: rng.opt_i64(),
-        offset_index_length: rng.opt_i32(),
-        column_index_offset: rng.opt_i64(),
-        column_index_length: rng.opt_i32(),
-    };
+        }))
+        .with_bloom_filter_offset(rng.opt_i64())
+        .with_bloom_filter_length(rng.opt_i32())
+        .with_unencoded_byte_array_data_bytes(rng.chance(30).then(|| rng.i64()))
+        .with_repetition_level_histogram(histogram(rng))
+        .with_definition_level_histogram(histogram(rng))
+        .with_offset_index_offset(rng.opt_i64())
+        .with_offset_index_length(rng.opt_i32())
+        .with_column_index_offset(rng.opt_i64())
+        .with_column_index_length(rng.opt_i32());
     Chunk { native, stats }
 }
 
@@ -545,45 +544,45 @@ pub(super) fn reference_chunk(
     let n = &chunk.native;
     let physical = physical_from_parquet(descr.physical_type());
     let mut b = pqm::ColumnChunkMetaData::builder(descr)
-        .set_compression(pq_compression(n.compression))
+        .set_compression(pq_compression(n.compression()))
         .set_encodings(n.encodings().map(pq_encoding).collect())
-        .set_num_values(n.num_values)
-        .set_total_uncompressed_size(n.total_uncompressed_size)
-        .set_total_compressed_size(n.total_compressed_size)
-        .set_data_page_offset(n.data_page_offset)
-        .set_index_page_offset(n.index_page_offset)
-        .set_dictionary_page_offset(n.dictionary_page_offset)
-        .set_bloom_filter_offset(n.bloom_filter_offset)
-        .set_bloom_filter_length(n.bloom_filter_length)
-        .set_unencoded_byte_array_data_bytes(n.unencoded_byte_array_data_bytes)
+        .set_num_values(n.num_values())
+        .set_total_uncompressed_size(n.total_uncompressed_size())
+        .set_total_compressed_size(n.total_compressed_size())
+        .set_data_page_offset(n.data_page_offset())
+        .set_index_page_offset(n.index_page_offset())
+        .set_dictionary_page_offset(n.dictionary_page_offset())
+        .set_bloom_filter_offset(n.bloom_filter_offset())
+        .set_bloom_filter_length(n.bloom_filter_length())
+        .set_unencoded_byte_array_data_bytes(n.unencoded_byte_array_data_bytes())
         .set_repetition_level_histogram(
-            n.repetition_level_histogram
-                .clone()
+            n.repetition_level_histogram()
+                .cloned()
                 .map(|h| pqm::LevelHistogram::from(Vec::from(h))),
         )
         .set_definition_level_histogram(
-            n.definition_level_histogram
-                .clone()
+            n.definition_level_histogram()
+                .cloned()
                 .map(|h| pqm::LevelHistogram::from(Vec::from(h))),
         )
-        .set_offset_index_offset(n.offset_index_offset)
-        .set_offset_index_length(n.offset_index_length)
-        .set_column_index_offset(n.column_index_offset)
-        .set_column_index_length(n.column_index_length);
-    if let Some(path) = &n.file_path {
-        b = b.set_file_path(path.clone());
+        .set_offset_index_offset(n.offset_index_offset())
+        .set_offset_index_length(n.offset_index_length())
+        .set_column_index_offset(n.column_index_offset())
+        .set_column_index_length(n.column_index_length());
+    if let Some(path) = n.file_path() {
+        b = b.set_file_path(path.to_owned());
     }
     if let Some(stats) = &chunk.stats {
         b = b.set_statistics(stats.reference(physical));
     }
-    if let Some(stats) = &n.encoding_stats {
+    if let Some(stats) = n.encoding_stats() {
         b = b.set_page_encoding_stats(
             stats
                 .iter()
                 .map(|s| pqm::PageEncodingStats {
-                    page_type: pq_page_type(s.page_type),
-                    encoding: pq_encoding(s.encoding),
-                    count: s.count,
+                    page_type: pq_page_type(s.page_type()),
+                    encoding: pq_encoding(s.encoding()),
+                    count: s.count(),
                 })
                 .collect(),
         );
@@ -677,8 +676,8 @@ fn random_offset_index(rng: &mut Rng) -> (OffsetIndex, OffsetIndexMetaData) {
 /// A file's metadata in both crates.
 pub(super) struct File {
     pub(super) schemas: Schemas,
-    pub(super) native: FileMetaData,
-    pub(super) row_groups: Vec<RowGroupMetaData>,
+    pub(super) properties: FileProperties,
+    pub(super) row_groups: Vec<RowGroupMetadata>,
     pub(super) chunks: Vec<Vec<Chunk>>,
     pub(super) reference_row_groups: Vec<pqm::RowGroupMetaData>,
     pub(super) indexes: Vec<Vec<Indexes>>,
@@ -716,10 +715,10 @@ pub(super) fn random_file(rng: &mut Rng) -> File {
                 // `parquet` sets the locations of the indexes it writes and
                 // clears the others.
                 let n = &mut chunk.native;
-                n.column_index_offset = None;
-                n.column_index_length = None;
-                n.offset_index_offset = None;
-                n.offset_index_length = None;
+                n.set_column_index_offset(None);
+                n.set_column_index_length(None);
+                n.set_offset_index_offset(None);
+                n.set_offset_index_length(None);
                 rg_indexes.push(Indexes {
                     column: rng
                         .chance(70)
@@ -741,7 +740,7 @@ pub(super) fn random_file(rng: &mut Rng) -> File {
         } else {
             rng.opt_i32().and_then(|o| i16::try_from(o).ok())
         };
-        let native = RowGroupMetaData::from_columns(rg_chunks.iter().map(|c| c.native.clone()))
+        let native = RowGroupMetadata::from_columns(rg_chunks.iter().map(|c| c.native.clone()))
             .with_total_byte_size(rng.i64())
             .with_num_rows(rng.i64().abs())
             .with_sorting_columns(sorting.clone())
@@ -787,18 +786,17 @@ pub(super) fn random_file(rng: &mut Rng) -> File {
                 .collect(),
         ),
     };
-    let native = FileMetaData::new(
+    let properties = FileProperties::new(
         *rng.pick(&[1, 2]),
-        row_groups.iter().map(RowGroupMetaData::num_rows).sum(),
+        row_groups.iter().map(RowGroupMetadata::num_rows).sum(),
         rng.chance(80).then(|| "par1 test".to_string()),
         key_value_metadata,
-        Arc::clone(&schemas.native),
-        Some(FileMetaData::column_orders_for(&schemas.native)),
+        Some(FileProperties::column_orders_for(&schemas.native)),
     );
 
     File {
         schemas,
-        native,
+        properties,
         row_groups,
         chunks,
         reference_row_groups,
@@ -811,15 +809,15 @@ pub(super) fn random_file(rng: &mut Rng) -> File {
 /// What `ParquetMetaDataWriter` writes for `file`: the column indexes, the
 /// offset indexes, the footer, its length and the magic.
 pub(super) fn reference_bytes(file: &File) -> Vec<u8> {
-    let kv = file.native.key_value_metadata.as_ref().map(|kv| {
+    let kv = file.properties.key_value_metadata().map(|kv| {
         kv.iter()
-            .map(|p| pqm::KeyValue::new(p.key.clone(), p.value.clone()))
+            .map(|p| pqm::KeyValue::new(p.key().to_owned(), p.value().map(str::to_owned)))
             .collect()
     });
     let file_metadata = pqm::FileMetaData::new(
-        file.native.version,
-        file.native.num_rows,
-        file.native.created_by.clone(),
+        file.properties.version(),
+        file.properties.num_rows(),
+        file.properties.created_by().map(str::to_owned),
         kv,
         Arc::clone(&file.schemas.reference),
         None,
@@ -854,7 +852,7 @@ pub(super) fn reference_bytes(file: &File) -> Vec<u8> {
 
 /// The native bytes of `file` in the same layout, and its row groups with
 /// the index locations set.
-pub(super) fn native_bytes(file: &File) -> (Vec<u8>, Vec<RowGroupMetaData>) {
+pub(super) fn native_bytes(file: &File) -> (Vec<u8>, Vec<RowGroupMetadata>) {
     let mut out = Vec::new();
     let mut row_groups = file.row_groups.clone();
     for (rg, columns) in file.indexes.iter().enumerate() {
@@ -883,7 +881,8 @@ pub(super) fn native_bytes(file: &File) -> (Vec<u8>, Vec<RowGroupMetaData>) {
 
     encode_footer(
         &mut out,
-        &file.native,
+        &file.properties,
+        &file.schemas.native,
         &row_groups,
         file.write_path_in_schema,
     )
@@ -1004,7 +1003,7 @@ pub(super) fn compare_offset_index(native: &OffsetIndex, decoded: &OffsetIndexMe
 /// Checks what `parquet` reads of the statistics: it keeps NaN counts and
 /// exactness only for some types, and min and max of the deprecated fields
 /// only for some sort orders.
-fn check_statistics(spec: &StatsSpec, decoded: Option<&pqs::Statistics>, t: PhysicalType) {
+fn check_statistics(spec: &TestStats, decoded: Option<&pqs::Statistics>, t: PhysicalType) {
     let decoded = decoded.expect("statistics were written");
     let fits = |v: Option<u64>| v.filter(|&v| i64::try_from(v).is_ok());
     assert_eq!(decoded.null_count_opt(), fits(spec.nulls));
@@ -1087,29 +1086,28 @@ pub(super) fn compare_chunk_fields(n: ColumnChunkRef<'_>, d: &pqm::ColumnChunkMe
 
 /// Decodes `bytes`, the native output for `file`, with `parquet` and checks
 /// that the fields survive.
-pub(super) fn check_read_back(file: &File, bytes: &[u8], row_groups: &[RowGroupMetaData]) {
+pub(super) fn check_read_back(file: &File, bytes: &[u8], row_groups: &[RowGroupMetadata]) {
     let options = pqm::ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false);
     let decoded =
         pqm::ParquetMetaDataReader::decode_metadata_with_options(footer_of(bytes), Some(&options))
             .unwrap();
     let fm = decoded.file_metadata();
-    assert_eq!(fm.version(), file.native.version);
-    assert_eq!(fm.num_rows(), file.native.num_rows);
-    assert_eq!(fm.created_by(), file.native.created_by.as_deref());
+    assert_eq!(fm.version(), file.properties.version());
+    assert_eq!(fm.num_rows(), file.properties.num_rows());
+    assert_eq!(fm.created_by(), file.properties.created_by());
     assert_eq!(
         fm.key_value_metadata().map(|kv| kv
             .iter()
-            .map(|p| (p.key.clone(), p.value.clone()))
+            .map(|p| (p.key.as_str(), p.value.as_deref()))
             .collect::<Vec<_>>()),
-        file.native.key_value_metadata.as_ref().map(|kv| kv
-            .iter()
-            .map(|p| (p.key.clone(), p.value.clone()))
-            .collect())
+        file.properties
+            .key_value_metadata()
+            .map(|kv| kv.iter().map(|p| (p.key(), p.value())).collect())
     );
     assert_eq!(fm.schema(), file.schemas.reference.root_schema());
     assert_eq!(
         fm.column_orders().map(|o| format!("{o:?}")),
-        file.native.column_orders.as_ref().map(|o| format!("{o:?}"))
+        file.properties.column_orders().map(|o| format!("{o:?}"))
     );
     assert_eq!(decoded.num_row_groups(), row_groups.len());
     let ordinals = i16::try_from(row_groups.len()).is_ok();
@@ -1132,7 +1130,7 @@ pub(super) fn check_read_back(file: &File, bytes: &[u8], row_groups: &[RowGroupM
                 .map(|c| (c.column_idx(), c.descending(), c.nulls_first()))
                 .collect())
         );
-        for (col, (n, dc)) in rg.columns().zip(d.columns()).enumerate() {
+        for (col, (n, dc)) in rg.chunks().zip(d.columns()).enumerate() {
             let chunk = &file.chunks[rg_idx][col];
             check_chunk(chunk, n, dc);
             let leaf = file.schemas.native.column(col);

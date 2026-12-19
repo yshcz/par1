@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use par1_format::errors::Result;
 use par1_format::metadata::{
-    ColumnChunkMetaData, ColumnIndexBuilder, LevelHistogram, OffsetIndexBuilder, PageEncodingStats,
+    ColumnChunkMetadata, ColumnIndexBuilder, LevelHistogram, OffsetIndexBuilder, PageEncodingStats,
 };
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{Compression, Encoding, EncodingMask, PageType};
@@ -295,7 +295,7 @@ impl ChunkMetrics {
 
         // The dictionary page comes first, then the data pages as encoded
         let shift = self.dictionary_len.unwrap_or(0);
-        let mut metadata = ColumnChunkMetaData::new()
+        let mut metadata = ColumnChunkMetadata::new()
             .with_compression(codec.codec())
             .with_encodings(EncodingMask::new_from_encodings(encodings.iter()))
             .with_encoding_stats(Some(encoding_stats))

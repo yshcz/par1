@@ -81,7 +81,7 @@
 //! let mut writer = ParquetWriter::try_new_with(&mut out, schema, options)?;
 //! writer.write(&batch)?;
 //! let metadata = writer.finish()?;
-//! assert_eq!(metadata.file_metadata().num_rows(), 3);
+//! assert_eq!(metadata.footer().properties().num_rows(), 3);
 //! # Ok(())
 //! # }
 //! ```
@@ -123,7 +123,10 @@ pub use writer::{
 // The types of the format that the writer's API takes and returns, so that a
 // user need not name `par1_format`.
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
-pub use par1_format::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData, SortingColumn};
+pub use par1_format::metadata::{
+    DecodedFooter, FileMetadata, FileProperties, KeyValue, PageIndexSet, RowGroupMetadata,
+    SortingColumn,
+};
 pub use par1_format::schema::{ColumnDescriptor, ColumnPath, SchemaDescriptor};
 pub use par1_format::types::{
     BrotliLevel, Compression, CompressionCodec, Encoding, GzipLevel, ZstdLevel,

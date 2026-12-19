@@ -6,7 +6,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
+use par1_format::metadata::{FileMetadata, KeyValue, RowGroupMetadata};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
 use par1_ir::schema::IrSchema;
@@ -126,7 +126,7 @@ impl<W: Write> ParquetWriter<W> {
     }
 
     /// Metadata of completed row groups written so far.
-    pub fn row_groups(&self) -> &[RowGroupMetaData] {
+    pub fn row_groups(&self) -> &[RowGroupMetadata] {
         self.framer.flushed_row_groups()
     }
 
@@ -267,7 +267,7 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// Returns an error if the writer has failed or if finalizing/flushing
     /// fails.
-    pub fn finish(self) -> Result<ParquetMetaData> {
+    pub fn finish(self) -> Result<FileMetadata> {
         self.finish_into_inner().map(|(metadata, _)| metadata)
     }
 
@@ -278,7 +278,7 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// Returns an error if the writer has failed or if finalizing/flushing
     /// fails.
-    pub fn finish_into_inner(mut self) -> Result<(ParquetMetaData, W)> {
+    pub fn finish_into_inner(mut self) -> Result<(FileMetadata, W)> {
         self.check_usable()?;
         self.flush_row_group_inner()?;
         let metadata = self.framer.finish()?;

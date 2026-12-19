@@ -11,7 +11,7 @@ use super::{
 };
 use crate::errors::{ParquetError, Result};
 use crate::metadata::fields::*;
-use crate::metadata::{FileMetaData, KeyValue, PARQUET_MAGIC, ParquetMetaData};
+use crate::metadata::{DecodedFooter, FileProperties, KeyValue, PARQUET_MAGIC};
 use crate::schema::SchemaDescriptor;
 use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
 use crate::types::{ColumnOrder, SortOrder};
@@ -141,8 +141,8 @@ pub fn locate_footer(tail: &[u8], file_len: u64) -> Result<FooterLocation> {
 
 /// Decodes a footer as [`crate::metadata::encode_footer`] appends it: `buf` ends with
 /// the Thrift `FileMetaData`, its length and [`PARQUET_MAGIC`]; bytes before
-/// the metadata are ignored. See [`decode_file_metadata`].
-pub fn decode_footer(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMetaData> {
+/// the metadata are ignored. See [`decode_footer_body`].
+pub fn decode_footer(buf: &[u8], options: &MetadataOptions) -> Result<DecodedFooter> {
     let len = tail_metadata_len(buf)?;
     let end = buf.len() - FOOTER_TAIL_LEN;
     let Some(start) = end.checked_sub(len) else {
@@ -150,17 +150,18 @@ pub fn decode_footer(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMet
             "Footer of {len} bytes, but only {end} bytes precede its length"
         )));
     };
-    decode_file_metadata(&buf[start..end], options)
+    decode_footer_body(&buf[start..end], options)
 }
 
-/// Decodes the Thrift `FileMetaData`, the inverse of
-/// [`crate::metadata::encode_file_metadata`]. The result has no page index (see
-/// [`decode_page_indexes`](super::decode_page_indexes)). Bytes after the struct are ignored.
+/// Decodes the Thrift `FileMetaData` body, the inverse of
+/// [`crate::metadata::encode_footer_body`]. Out-of-line page indexes are
+/// decoded separately with [`decode_page_indexes`](super::decode_page_indexes).
+/// Bytes after the struct are ignored.
 ///
 /// The schema is rebuilt with [`schema_from_elements`](crate::schema::schema_from_elements); every row group
 /// must have one chunk per leaf, and the column orders, if any, one per
 /// leaf. Row group ordinals are kept as written: none are filled in.
-pub fn decode_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<ParquetMetaData> {
+pub fn decode_footer_body(buf: &[u8], options: &MetadataOptions) -> Result<DecodedFooter> {
     let mut r = Decoder::new(buf);
     let mut version = None;
     let mut schema: Option<Arc<SchemaDescriptor>> = None;
@@ -217,15 +218,14 @@ pub fn decode_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<Par
         .map(|orders| resolve_column_orders(orders, &schema))
         .transpose()?;
 
-    let file_metadata = FileMetaData::new(
+    let properties = FileProperties::new(
         version,
         num_rows,
         created_by,
         key_value_metadata,
-        schema,
         column_orders,
     );
-    Ok(ParquetMetaData::new(file_metadata, row_groups.into()))
+    Ok(DecodedFooter::new(properties, schema, row_groups.into()))
 }
 
 /// Lightweight file-level summary decoded from a Thrift `FileMetaData` footer
@@ -235,7 +235,7 @@ pub fn decode_file_metadata(buf: &[u8], options: &MetadataOptions) -> Result<Par
 /// row count, row-group count, `created_by`, and key-value metadata while
 /// skipping `row_groups` in place via [`ColumnChunkSkipper`]. Useful for
 /// inspecting file counts or embedded key-value metadata on wide footers
-/// without allocating [`SchemaDescriptor`] or [`crate::metadata::RowGroupMetaData`].
+/// without allocating [`SchemaDescriptor`] or [`crate::metadata::RowGroupMetadata`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSummary {
     version: i32,

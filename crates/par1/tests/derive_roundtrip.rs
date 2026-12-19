@@ -680,7 +680,7 @@ fn streaming_multi_batch_and_async_and_empty_roundtrip() -> Result<()> {
     writer.write_slice(&data[1..120])?;
     writer.write_iter(data[120..].iter().cloned())?;
     let (meta, buf) = writer.finish_into_inner()?;
-    assert_eq!(meta.file_metadata().num_rows(), 250);
+    assert_eq!(meta.num_rows(), 250);
     assert!(meta.row_groups().len() >= 4);
 
     let back: Vec<Address> = read_from_bytes(buf)?;

@@ -53,7 +53,7 @@
 //! writer.write(&Metric { ts: 1, value: 0.5 })?;
 //! writer.write_slice(&[Metric { ts: 2, value: 1.5 }])?;
 //! let (meta, buf) = writer.finish_into_inner()?;
-//! assert_eq!(meta.file_metadata().num_rows(), 2);
+//! assert_eq!(meta.footer().properties().num_rows(), 2);
 //! assert!(!buf.is_empty());
 //! # Ok(())
 //! # }
@@ -70,7 +70,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ParquetMetaData, SortingColumn};
+use par1_format::metadata::{FileMetadata, SortingColumn};
 use par1_format::schema::ColumnPath;
 use par1_ir::schema::{IrSchema, ir_to_parquet_schema};
 use par1_writer::input::IrColumnInput;
@@ -238,7 +238,7 @@ impl<T: ParquetWrite> RowStage<T> {
 
 /// Writes `rows` to a new Parquet file at `path` using `T`'s derived schema
 /// and [`write_options::<T>()`](write_options).
-pub fn write_file<T: ParquetWrite>(path: impl AsRef<Path>, rows: &[T]) -> Result<ParquetMetaData> {
+pub fn write_file<T: ParquetWrite>(path: impl AsRef<Path>, rows: &[T]) -> Result<FileMetadata> {
     let mut writer = RowWriter::<T, File>::create_path(path)?;
     writer.write_slice(rows)?;
     writer.finish()
@@ -401,14 +401,14 @@ impl<T: ParquetWrite, W: Write> RowWriter<T, W> {
 
     /// Flushes pending rows, writes the Parquet footer, and returns its
     /// metadata.
-    pub fn finish(mut self) -> Result<ParquetMetaData> {
+    pub fn finish(mut self) -> Result<FileMetadata> {
         self.flush_batch()?;
         self.writer.finish()
     }
 
     /// Like [`Self::finish`], returning both metadata and the underlying
     /// sink.
-    pub fn finish_into_inner(mut self) -> Result<(ParquetMetaData, W)> {
+    pub fn finish_into_inner(mut self) -> Result<(FileMetadata, W)> {
         self.flush_batch()?;
         self.writer.finish_into_inner()
     }
@@ -543,7 +543,7 @@ impl<T: ParquetWrite, W: AsyncWriteSink> AsyncRowWriter<T, W> {
 
     /// Flushes pending rows, writes the footer, commits the sink, and
     /// returns the file metadata.
-    pub async fn finish(mut self) -> Result<ParquetMetaData> {
+    pub async fn finish(mut self) -> Result<FileMetadata> {
         if let Err(err) = self.flush_batch().await {
             drop(self.writer.abort().await);
             return Err(err);
@@ -553,7 +553,7 @@ impl<T: ParquetWrite, W: AsyncWriteSink> AsyncRowWriter<T, W> {
 
     /// Like [`Self::finish`], returning both metadata and the underlying
     /// sink.
-    pub async fn finish_into_inner(mut self) -> Result<(ParquetMetaData, W)> {
+    pub async fn finish_into_inner(mut self) -> Result<(FileMetadata, W)> {
         if let Err(err) = self.flush_batch().await {
             drop(self.writer.abort().await);
             return Err(err);

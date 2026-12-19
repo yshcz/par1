@@ -1,5 +1,5 @@
 //! Row groups and their column chunks, decoded straight into the
-//! structure-of-arrays pools of [`RowGroupMetaData`].
+//! structure-of-arrays pools of [`RowGroupMetadata`].
 
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use crate::metadata::row_group::{
     FLAG_COLUMN_INDEX_OFFSET, FLAG_DICT_PAGE_OFFSET, FLAG_INDEX_PAGE_OFFSET,
     FLAG_OFFSET_INDEX_LENGTH, FLAG_OFFSET_INDEX_OFFSET, RowGroupPools,
 };
-use crate::metadata::{ColumnIndex, PageEncodingStats, RowGroupMetaData, SortingColumn};
+use crate::metadata::{ColumnIndex, PageEncodingStats, RowGroupMetadata, SortingColumn};
 use crate::schema::{ColumnDescriptor, SchemaDescriptor};
 use crate::statistics::{MinMaxEncoding, StatValue, Statistics, fixed_width};
 use crate::thrift::{Decoder, ElementType, FieldType, ThriftError};
@@ -28,13 +28,13 @@ const PES_COMPACT_TAG: u64 = 0x0000_0015_0015_0015;
 /// Per-leaf fields needed while decoding column chunks, packed contiguously
 /// across row groups to avoid repeated `Arc` pointer chasing on wide schemas.
 #[derive(Clone, Copy)]
-struct LeafSpec {
+struct ChunkLeafFormat {
     physical: PhysicalType,
     max_rep: i16,
     max_def: i16,
 }
 
-impl LeafSpec {
+impl ChunkLeafFormat {
     #[inline]
     fn from_descriptor(leaf: &ColumnDescriptor) -> Self {
         Self {
@@ -60,7 +60,7 @@ pub(super) fn read_row_groups(
     r: &mut Decoder<'_>,
     schema: &SchemaDescriptor,
     options: &MetadataOptions,
-) -> Result<Vec<RowGroupMetaData>> {
+) -> Result<Vec<RowGroupMetadata>> {
     let len = r
         .list_header()
         .and_then(|h| h.expect(ElementType::Struct))
@@ -75,17 +75,17 @@ pub(super) fn read_row_groups(
 
     let cap = capacity(len, r.remaining(), min_len);
 
-    let specs = (cap > 1 && !leaves.is_empty()).then(|| {
+    let leaf_formats = (cap > 1 && !leaves.is_empty()).then(|| {
         leaves
             .iter()
-            .map(|leaf| LeafSpec::from_descriptor(leaf))
+            .map(|leaf| ChunkLeafFormat::from_descriptor(leaf))
             .collect::<Vec<_>>()
     });
 
     let mut row_groups = Vec::with_capacity(cap);
 
     for i in 0..len {
-        let row_group = read_row_group(r, leaves, specs.as_deref(), options)
+        let row_group = read_row_group(r, leaves, leaf_formats.as_deref(), options)
             .map_err(|e| e.into_parquet(format_args!("Parquet footer: row group {i}")))?;
         row_groups.push(row_group);
     }
@@ -96,21 +96,21 @@ pub(super) fn read_row_groups(
 fn read_row_group(
     r: &mut Decoder<'_>,
     leaves: &[Arc<ColumnDescriptor>],
-    specs: Option<&[LeafSpec]>,
+    leaf_formats: Option<&[ChunkLeafFormat]>,
     options: &MetadataOptions,
-) -> DecodeResult<RowGroupMetaData> {
+) -> DecodeResult<RowGroupMetadata> {
     const REQUIRED: [&str; 3] = [
         "RowGroup.columns",
         "RowGroup.total_byte_size",
         "RowGroup.num_rows",
     ];
-    let mut rg = RowGroupMetaData::default();
+    let mut rg = RowGroupMetadata::default();
     let mut seen = 0;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
         match (f.id, f.ty) {
             (FIELD_RG_COLUMNS, FieldType::List) => {
-                read_column_chunks(r, &mut rg, leaves, specs, options)?;
+                read_column_chunks(r, &mut rg, leaves, leaf_formats, options)?;
                 seen |= 1;
             }
             (FIELD_RG_TOTAL_BYTE_SIZE, FieldType::I64) => {
@@ -177,9 +177,9 @@ fn read_sorting_column(r: &mut Decoder<'_>) -> DecodeResult<SortingColumn> {
 /// one chunk per leaf.
 fn read_column_chunks(
     r: &mut Decoder<'_>,
-    rg: &mut RowGroupMetaData,
+    rg: &mut RowGroupMetadata,
     leaves: &[Arc<ColumnDescriptor>],
-    specs: Option<&[LeafSpec]>,
+    leaf_formats: Option<&[ChunkLeafFormat]>,
     options: &MetadataOptions,
 ) -> DecodeResult<()> {
     let mut dec = r.clone();
@@ -200,11 +200,11 @@ fn read_column_chunks(
         // default-struct copies in the hot loop.
         *columns = vec![ColumnChunkCore::default(); len];
         for (i, core) in columns.iter_mut().enumerate() {
-            let spec = match specs {
-                Some(specs) => specs[i],
-                None => LeafSpec::from_descriptor(&leaves[i]),
+            let leaf_format = match leaf_formats {
+                Some(formats) => formats[i],
+                None => ChunkLeafFormat::from_descriptor(&leaves[i]),
             };
-            if let Err(e) = read_column_chunk(&mut dec, core, pools, i, len, spec, options) {
+            if let Err(e) = read_column_chunk(&mut dec, core, pools, i, len, leaf_format, options) {
                 *r = dec;
                 return Err(e.in_column(i));
             }
@@ -213,13 +213,13 @@ fn read_column_chunks(
         // Malformed/truncated footer: bound pre-allocation by remaining bytes.
         *columns = Vec::with_capacity(cap);
         for i in 0..len {
-            let spec = match specs {
-                Some(specs) => specs[i],
-                None => LeafSpec::from_descriptor(&leaves[i]),
+            let leaf_format = match leaf_formats {
+                Some(formats) => formats[i],
+                None => ChunkLeafFormat::from_descriptor(&leaves[i]),
             };
             columns.push(ColumnChunkCore::default());
             let core = columns.last_mut().expect("just pushed");
-            if let Err(e) = read_column_chunk(&mut dec, core, pools, i, cap, spec, options) {
+            if let Err(e) = read_column_chunk(&mut dec, core, pools, i, cap, leaf_format, options) {
                 *r = dec;
                 return Err(e.in_column(i));
             }
@@ -229,8 +229,8 @@ fn read_column_chunks(
     Ok(())
 }
 
-/// Decodes a `ColumnChunk` of column `index` (`spec`) directly into `core` and
-/// `pools`. A missing `file_offset` (deprecated) reads as 0.
+/// Decodes a `ColumnChunk` of column `index` (`leaf_format`) directly into
+/// `core` and `pools`. A missing `file_offset` (deprecated) reads as 0.
 ///
 /// The fast path reads canonical ascending short-delta fields in straight-line
 /// order (so required fields are guaranteed present and duplicates cannot
@@ -244,18 +244,18 @@ fn read_column_chunk(
     pools: &mut RowGroupPools,
     index: usize,
     total_cols: usize,
-    spec: LeafSpec,
+    leaf_format: ChunkLeafFormat,
     options: &MetadataOptions,
 ) -> DecodeResult<()> {
     let saved = r.clone();
     let cp = pools.checkpoint();
-    if read_column_chunk_fast(r, core, pools, index, total_cols, spec, options).is_some() {
+    if read_column_chunk_fast(r, core, pools, index, total_cols, leaf_format, options).is_some() {
         return Ok(());
     }
     *core = ColumnChunkCore::default();
     pools.rollback(index, cp);
     *r = saved;
-    read_column_chunk_slow(r, core, pools, index, total_cols, spec, options)
+    read_column_chunk_slow(r, core, pools, index, total_cols, leaf_format, options)
 }
 
 #[inline(always)]
@@ -265,7 +265,7 @@ fn read_column_chunk_fast(
     pools: &mut RowGroupPools,
     index: usize,
     total_cols: usize,
-    spec: LeafSpec,
+    leaf_format: ChunkLeafFormat,
     options: &MetadataOptions,
 ) -> Option<()> {
     let mut b = r.byte_opt()?;
@@ -278,7 +278,7 @@ fn read_column_chunk_fast(
     if b != short_tag(FIELD_CC_META_DATA, last, FieldType::Struct) {
         return None;
     }
-    read_column_meta_data_fast(r, core, pools, index, total_cols, spec, options)?;
+    read_column_meta_data_fast(r, core, pools, index, total_cols, leaf_format, options)?;
     b = r.byte_opt()?;
     if b == 0 {
         return Some(());
@@ -318,7 +318,7 @@ fn read_column_chunk_slow(
     pools: &mut RowGroupPools,
     index: usize,
     total_cols: usize,
-    spec: LeafSpec,
+    leaf_format: ChunkLeafFormat,
     options: &MetadataOptions,
 ) -> DecodeResult<()> {
     let mut has_meta_data = false;
@@ -330,7 +330,7 @@ fn read_column_chunk_slow(
             }
             (FIELD_CC_FILE_OFFSET, FieldType::I64) => core.file_offset = r.i64()?,
             (FIELD_CC_META_DATA, FieldType::Struct) => {
-                read_column_meta_data(r, core, pools, index, total_cols, spec, options)?;
+                read_column_meta_data(r, core, pools, index, total_cols, leaf_format, options)?;
                 has_meta_data = true;
             }
             (FIELD_CC_OFFSET_INDEX_OFFSET, FieldType::I64) => {
@@ -378,11 +378,11 @@ fn read_column_meta_data_fast(
     pools: &mut RowGroupPools,
     index: usize,
     total_cols: usize,
-    spec: LeafSpec,
+    leaf_format: ChunkLeafFormat,
     options: &MetadataOptions,
 ) -> Option<()> {
     if r.byte_opt()? != tag(FIELD_CM_TYPE, 0, FieldType::I32)
-        || r.i32_opt()? != i32::from(spec.physical)
+        || r.i32_opt()? != i32::from(leaf_format.physical)
     {
         return None;
     }
@@ -439,7 +439,7 @@ fn read_column_meta_data_fast(
         if options.skip_statistics {
             skip_statistics_fast(r)?;
         } else {
-            read_statistics_fast_into(r, pools, index, total_cols, spec.physical)?;
+            read_statistics_fast_into(r, pools, index, total_cols, leaf_format.physical)?;
         }
         last = FIELD_CM_STATISTICS as u8;
         b = r.byte_opt()?;
@@ -469,7 +469,7 @@ fn read_column_meta_data_fast(
         if options.skip_size_statistics {
             skip_size_statistics_fast(r)?;
         } else {
-            read_size_statistics_fast_into(r, core, pools, index, total_cols, spec)?;
+            read_size_statistics_fast_into(r, core, pools, index, total_cols, leaf_format)?;
         }
         b = r.byte_opt()?;
     }
@@ -484,10 +484,10 @@ fn read_column_meta_data(
     pools: &mut RowGroupPools,
     index: usize,
     total_cols: usize,
-    spec: LeafSpec,
+    leaf_format: ChunkLeafFormat,
     options: &MetadataOptions,
 ) -> DecodeResult<()> {
-    let physical = spec.physical;
+    let physical = leaf_format.physical;
     let mut seen = 0;
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
@@ -546,7 +546,7 @@ fn read_column_meta_data(
                 core.flags |= FLAG_BLOOM_LENGTH;
             }
             (FIELD_CM_SIZE_STATISTICS, FieldType::Struct) if !options.skip_size_statistics => {
-                read_size_statistics_into(r, core, pools, index, total_cols, spec)?;
+                read_size_statistics_into(r, core, pools, index, total_cols, leaf_format)?;
             }
             _ => r.skip(f.ty)?,
         }
@@ -994,7 +994,7 @@ fn read_size_statistics_fast_into(
     pools: &mut RowGroupPools,
     index: usize,
     total_cols: usize,
-    spec: LeafSpec,
+    leaf_format: ChunkLeafFormat,
 ) -> Option<()> {
     let mut b = r.byte_opt()?;
     let mut last = 0u8;
@@ -1005,19 +1005,19 @@ fn read_size_statistics_fast_into(
         b = r.byte_opt()?;
     }
     if b == short_tag(FIELD_SS_REP_HISTOGRAM, last, FieldType::List) {
-        read_or_skip_histogram_fast_into(r, core, pools, true, index, spec.max_rep)?;
+        read_or_skip_histogram_fast_into(r, core, pools, true, index, leaf_format.max_rep)?;
         last = FIELD_SS_REP_HISTOGRAM as u8;
         b = r.byte_opt()?;
     }
     if b == short_tag(FIELD_SS_DEF_HISTOGRAM, last, FieldType::List) {
-        read_or_skip_histogram_fast_into(r, core, pools, false, index, spec.max_def)?;
+        read_or_skip_histogram_fast_into(r, core, pools, false, index, leaf_format.max_def)?;
         b = r.byte_opt()?;
     }
     (b == 0).then_some(())
 }
 
 /// Reads `ColumnMetaData.size_statistics`; a level histogram whose length
-/// is not that of the levels of `spec` is dropped without allocating.
+/// is not that of the levels of `leaf_format` is dropped without allocating.
 #[cold]
 #[inline(never)]
 fn read_size_statistics_into(
@@ -1026,7 +1026,7 @@ fn read_size_statistics_into(
     pools: &mut RowGroupPools,
     index: usize,
     total_cols: usize,
-    spec: LeafSpec,
+    leaf_format: ChunkLeafFormat,
 ) -> DecodeResult<()> {
     let mut fields = Fields::default();
     while let Some(f) = fields.next(r)? {
@@ -1036,10 +1036,10 @@ fn read_size_statistics_into(
                 pools.set_unencoded_bytes(core, index, total_cols, Some(v));
             }
             (FIELD_SS_REP_HISTOGRAM, FieldType::List) => {
-                read_or_skip_histogram_into(r, core, pools, true, index, spec.max_rep)?;
+                read_or_skip_histogram_into(r, core, pools, true, index, leaf_format.max_rep)?;
             }
             (FIELD_SS_DEF_HISTOGRAM, FieldType::List) => {
-                read_or_skip_histogram_into(r, core, pools, false, index, spec.max_def)?;
+                read_or_skip_histogram_into(r, core, pools, false, index, leaf_format.max_def)?;
             }
             _ => r.skip(f.ty)?,
         }
@@ -1250,8 +1250,8 @@ mod tests {
         PhysicalType::FIXED_LEN_BYTE_ARRAY,
     ];
 
-    fn random_spec(rng: &mut DiffRng) -> LeafSpec {
-        LeafSpec {
+    fn random_leaf_format(rng: &mut DiffRng) -> ChunkLeafFormat {
+        ChunkLeafFormat {
             physical: *rng.pick(ALL_TYPES),
             max_rep: rng.below(4) as i16,
             max_def: rng.below(5) as i16,
@@ -1271,11 +1271,11 @@ mod tests {
         (0..len).map(|_| rng.next_u64() as u8).collect()
     }
 
-    fn gen_chunk_tree(rng: &mut DiffRng, spec: LeafSpec) -> Vec<(i16, V)> {
+    fn gen_chunk_tree(rng: &mut DiffRng, leaf_format: ChunkLeafFormat) -> Vec<(i16, V)> {
         let mut meta = Vec::new();
         // Field 1: physical type (occasionally mismatched).
         let ty_code = if rng.chance(92) {
-            i32::from(spec.physical)
+            i32::from(leaf_format.physical)
         } else {
             i32::from(*rng.pick(ALL_TYPES))
         };
@@ -1324,10 +1324,10 @@ mod tests {
         if rng.chance(80) {
             let mut st = Vec::new();
             if rng.chance(35) {
-                st.push((1, V::Binary(stat_bytes(rng, spec.physical))));
+                st.push((1, V::Binary(stat_bytes(rng, leaf_format.physical))));
             }
             if rng.chance(35) {
-                st.push((2, V::Binary(stat_bytes(rng, spec.physical))));
+                st.push((2, V::Binary(stat_bytes(rng, leaf_format.physical))));
             }
             if rng.chance(80) {
                 st.push((3, V::I64(*rng.pick(&[-1, 0, 1, 42, i64::MAX, i64::MIN]))));
@@ -1336,10 +1336,10 @@ mod tests {
                 st.push((4, V::I64(rng.boundary_i64())));
             }
             if rng.chance(80) {
-                st.push((5, V::Binary(stat_bytes(rng, spec.physical))));
+                st.push((5, V::Binary(stat_bytes(rng, leaf_format.physical))));
             }
             if rng.chance(80) {
-                st.push((6, V::Binary(stat_bytes(rng, spec.physical))));
+                st.push((6, V::Binary(stat_bytes(rng, leaf_format.physical))));
             }
             if rng.chance(55) {
                 st.push((7, V::Bool(rng.chance(50))));
@@ -1387,7 +1387,7 @@ mod tests {
             }
             if rng.chance(65) {
                 let len = if rng.chance(70) {
-                    usize::try_from(spec.max_rep).unwrap() + 1
+                    usize::try_from(leaf_format.max_rep).unwrap() + 1
                 } else {
                     rng.below(6)
                 };
@@ -1396,7 +1396,7 @@ mod tests {
             }
             if rng.chance(65) {
                 let len = if rng.chance(70) {
-                    usize::try_from(spec.max_def).unwrap() + 1
+                    usize::try_from(leaf_format.max_def).unwrap() + 1
                 } else {
                     rng.below(6)
                 };
@@ -1459,10 +1459,12 @@ mod tests {
             |seed| {
                 let mut rng = DiffRng::new(seed);
                 let total_cols = rng.range_usize(1, 6);
-                let specs: Vec<LeafSpec> = (0..total_cols).map(|_| random_spec(&mut rng)).collect();
+                let leaf_formats: Vec<ChunkLeafFormat> = (0..total_cols)
+                    .map(|_| random_leaf_format(&mut rng))
+                    .collect();
                 let chunks: Vec<Vec<u8>> = (0..total_cols)
                     .map(|i| {
-                        let tree = gen_chunk_tree(&mut rng, specs[i]);
+                        let tree = gen_chunk_tree(&mut rng, leaf_formats[i]);
                         let policy = match rng.below(4) {
                             0 => EmitPolicy {
                                 trailing_max: 8,
@@ -1489,8 +1491,8 @@ mod tests {
 
                     let before = live_bytes();
                     {
-                        let mut rg_fast = RowGroupMetaData::with_capacity(total_cols);
-                        let mut rg_slow = RowGroupMetaData::with_capacity(total_cols);
+                        let mut rg_fast = RowGroupMetadata::with_capacity(total_cols);
+                        let mut rg_slow = RowGroupMetadata::with_capacity(total_cols);
                         rg_fast
                             .decode_parts_mut()
                             .0
@@ -1512,7 +1514,7 @@ mod tests {
                                     pools,
                                     i,
                                     total_cols,
-                                    specs[i],
+                                    leaf_formats[i],
                                     &options,
                                 )
                             };
@@ -1524,7 +1526,7 @@ mod tests {
                                     pools,
                                     i,
                                     total_cols,
-                                    specs[i],
+                                    leaf_formats[i],
                                     &options,
                                 )
                             };

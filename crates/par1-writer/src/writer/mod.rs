@@ -19,7 +19,7 @@ pub use sync::{ParquetWriter, RowGroupWriter};
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::RowGroupMetaData;
+use par1_format::metadata::RowGroupMetadata;
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
 use par1_ir::schema::{IrSchema, ir_to_parquet_schema};
@@ -258,7 +258,7 @@ impl EncoderState {
     pub(super) fn metrics(
         &self,
         bytes_written: u64,
-        row_groups: &[RowGroupMetaData],
+        row_groups: &[RowGroupMetadata],
     ) -> WriteMetrics {
         let rows_written = row_groups.iter().fold(0u64, |sum, rg| {
             sum.wrapping_add(u64::try_from(rg.num_rows()).unwrap_or(0))

@@ -707,7 +707,7 @@ fn native_and_arrow_async_parquet_roundtrip_without_tokio() {
     let mut writer = AsyncParquetWriter::try_new(sink, schema).unwrap();
     block_on(writer.write(&batch)).unwrap();
     let (written_meta, sink) = block_on(writer.finish_into_inner()).unwrap();
-    assert_eq!(written_meta.file_metadata().num_rows(), 2_000);
+    assert_eq!(written_meta.num_rows(), 2_000);
     assert!(sink.put_result().is_some());
     assert_eq!(metrics.multipart_calls.load(Ordering::Acquire), 1);
 

@@ -1,10 +1,10 @@
 //! Thrift serialization of the footer and the page index.
 
 use super::fields::*;
-use super::{ColumnChunkRef, ColumnIndex, FileMetaData, KeyValue, OffsetIndex, RowGroupMetaData};
+use super::{ColumnChunkRef, ColumnIndex, FileProperties, KeyValue, OffsetIndex, RowGroupMetadata};
 use crate::errors::{ParquetError, Result};
 use crate::page_header::PageStatistics;
-use crate::schema::{ColumnDescriptor, SchemaElement};
+use crate::schema::{ColumnDescriptor, SchemaDescriptor, SchemaElement};
 use crate::statistics::Statistics;
 use crate::thrift::{ElementType, ListEncoder, StructEncoder};
 use crate::types::{ColumnOrder, ConvertedType, EdgeInterpolationAlgorithm, LogicalType, TimeUnit};
@@ -130,43 +130,45 @@ pub fn encode_offset_index(out: &mut Vec<u8>, index: &OffsetIndex) -> Result<()>
     Ok(())
 }
 
-/// Appends the Thrift `FileMetaData` of `metadata` and `row_groups` to `out`.
+/// Appends the Thrift `FileMetaData` body of `properties`, `schema`, and
+/// `row_groups` to `out`.
 ///
-/// The schema list comes from `metadata.schema_descr`, and each column
-/// chunk's type and path from its leaf; `write_path_in_schema` decides
-/// whether `ColumnMetaData.path_in_schema` is written (as the
-/// `WriterProperties` option). `num_rows` and `column_orders` are written
-/// verbatim from `metadata` (callers typically pass the sum of row-group row
-/// counts and [`FileMetaData::column_orders_for`] the schema).
+/// The schema list comes from `schema`, and each column chunk's type and path
+/// from its leaf; `write_path_in_schema` decides whether
+/// `ColumnMetaData.path_in_schema` is written. `num_rows` and `column_orders`
+/// are written verbatim from `properties` (callers typically pass the sum of
+/// row-group row counts and [`FileProperties::column_orders_for`] the schema).
 ///
 /// Errors, leaving `out` unchanged, if a row group does not have one chunk
 /// per leaf column, a converted type, logical type, edge interpolation
 /// algorithm or column order cannot be written (a value read from a file
 /// that this crate does not know), or a list holds more than `i32::MAX`
 /// elements.
-pub fn encode_file_metadata(
+pub fn encode_footer_body(
     out: &mut Vec<u8>,
-    metadata: &FileMetaData,
-    row_groups: &[RowGroupMetaData],
+    properties: &FileProperties,
+    schema: &SchemaDescriptor,
+    row_groups: &[RowGroupMetadata],
     write_path_in_schema: bool,
 ) -> Result<()> {
     atomically(out, |out| {
-        write_file_metadata_struct(out, metadata, row_groups, write_path_in_schema)
+        write_file_metadata_struct(out, properties, schema, row_groups, write_path_in_schema)
     })
 }
 
-/// Appends the footer to `out`: the Thrift `FileMetaData` (see
-/// [`encode_file_metadata`]), its length as a little-endian `u32`, and
+/// Appends the footer to `out`: the Thrift `FileMetaData` body (see
+/// [`encode_footer_body`]), its length as a little-endian `u32`, and
 /// [`PARQUET_MAGIC`].
 pub fn encode_footer(
     out: &mut Vec<u8>,
-    metadata: &FileMetaData,
-    row_groups: &[RowGroupMetaData],
+    properties: &FileProperties,
+    schema: &SchemaDescriptor,
+    row_groups: &[RowGroupMetadata],
     write_path_in_schema: bool,
 ) -> Result<()> {
     atomically(out, |out| {
         let start = out.len();
-        write_file_metadata_struct(out, metadata, row_groups, write_path_in_schema)?;
+        write_file_metadata_struct(out, properties, schema, row_groups, write_path_in_schema)?;
         let len = u32::try_from(out.len() - start)
             .map_err(|_| general(format!("footer of {} bytes", out.len() - start)))?;
         out.extend_from_slice(&len.to_le_bytes());
@@ -177,14 +179,13 @@ pub fn encode_footer(
 
 fn write_file_metadata_struct(
     out: &mut Vec<u8>,
-    metadata: &FileMetaData,
-    row_groups: &[RowGroupMetaData],
+    properties: &FileProperties,
+    schema: &SchemaDescriptor,
+    row_groups: &[RowGroupMetadata],
     write_path_in_schema: bool,
 ) -> Result<()> {
-    let schema = &metadata.schema_descr;
-
     let mut w = StructEncoder::new(out);
-    w.i32(FIELD_FM_VERSION, metadata.version);
+    w.i32(FIELD_FM_VERSION, properties.version);
     {
         let len = list_len(schema.num_schema_elements(), "schema elements")?;
         let mut l = w.begin_list(FIELD_FM_SCHEMA, ElementType::Struct, len);
@@ -192,7 +193,7 @@ fn write_file_metadata_struct(
             write_schema_element(&mut l, &element)?;
         }
     }
-    w.i64(FIELD_FM_NUM_ROWS, metadata.num_rows);
+    w.i64(FIELD_FM_NUM_ROWS, properties.num_rows);
     {
         let len = list_len(row_groups.len(), "row groups")?;
         // Ordinals are written only when every row group index fits in an i16.
@@ -208,11 +209,11 @@ fn write_file_metadata_struct(
             )?;
         }
     }
-    if let Some(kv) = &metadata.key_value_metadata {
+    if let Some(kv) = &properties.key_value_metadata {
         write_key_values(&mut w, FIELD_FM_KEY_VALUE_METADATA, kv)?;
     }
-    w.opt_string(FIELD_FM_CREATED_BY, metadata.created_by.as_deref());
-    if let Some(orders) = &metadata.column_orders {
+    w.opt_string(FIELD_FM_CREATED_BY, properties.created_by.as_deref());
+    if let Some(orders) = &properties.column_orders {
         let len = list_len(orders.len(), "column orders")?;
         let mut l = w.begin_list(FIELD_FM_COLUMN_ORDERS, ElementType::Struct, len);
         for order in orders {
@@ -366,7 +367,7 @@ fn write_time(u: &mut StructEncoder<'_>, id: i16, is_adjusted_to_utc: bool, unit
 
 fn write_row_group(
     l: &mut ListEncoder<'_>,
-    row_group: &RowGroupMetaData,
+    row_group: &RowGroupMetadata,
     leaves: &[std::sync::Arc<ColumnDescriptor>],
     write_path_in_schema: bool,
     write_ordinal: bool,
@@ -382,7 +383,7 @@ fn write_row_group(
     let mut w = l.begin_struct();
     {
         let mut columns = w.begin_list(FIELD_RG_COLUMNS, ElementType::Struct, leaves.len());
-        for (chunk, leaf) in row_group.columns().zip(leaves) {
+        for (chunk, leaf) in row_group.chunks().zip(leaves) {
             write_column_chunk(&mut columns, chunk, leaf, write_path_in_schema)?;
         }
     }

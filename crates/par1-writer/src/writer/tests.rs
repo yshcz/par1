@@ -134,15 +134,15 @@ fn sync_and_async_are_byte_identical_and_decouple_data_page_version() {
             assert!(!sink.aborted);
             assert_eq!(sink.flushes, 1);
             assert_eq!(sink.bytes, sync_bytes);
-            assert_eq!(async_meta.file_metadata().num_rows(), 250);
-            assert_eq!(sync_meta.file_metadata().num_rows(), 250);
-            assert_eq!(async_meta.num_row_groups(), 4);
+            assert_eq!(async_meta.footer().properties().num_rows(), 250);
+            assert_eq!(sync_meta.footer().properties().num_rows(), 250);
+            assert_eq!(async_meta.footer().num_row_groups(), 4);
 
             // Per parquet.thrift, FileMetaData.version is always 1.
-            assert_eq!(async_meta.file_metadata().version(), 1);
+            assert_eq!(async_meta.footer().properties().version(), 1);
 
             // DataPageVersion::V2 does NOT silently switch fallback encoding away from PLAIN.
-            let id_col = async_meta.row_groups()[0].column(0);
+            let id_col = async_meta.footer().row_groups()[0].column(0);
             let stats = id_col.encoding_stats().unwrap();
             let expected_page = match page_version {
                 DataPageVersion::V1 => PageType::DATA_PAGE,
@@ -156,7 +156,7 @@ fn sync_and_async_are_byte_identical_and_decouple_data_page_version() {
             );
 
             // Explicitly configured DELTA_BINARY_PACKED on `score` is respected for both V1 and V2.
-            let score_col = async_meta.row_groups()[0].column(1);
+            let score_col = async_meta.footer().row_groups()[0].column(1);
             let score_stats = score_col.encoding_stats().unwrap();
             assert!(score_stats.iter().any(|s| {
                 s.page_type() == expected_page && s.encoding() == Encoding::DELTA_BINARY_PACKED
@@ -279,8 +279,8 @@ fn mixing_buffered_rows_and_pre_encoded_chunks_requires_flush_row_group() {
         .collect();
     w.write_row_group(&mut chunks).unwrap();
     let meta = w.finish().unwrap();
-    assert_eq!(meta.num_row_groups(), 2);
-    assert_eq!(meta.file_metadata().num_rows(), 20);
+    assert_eq!(meta.footer().num_row_groups(), 2);
+    assert_eq!(meta.footer().properties().num_rows(), 20);
 }
 
 #[test]
@@ -296,7 +296,7 @@ fn row_group_guard_drop_rolls_back_when_empty_and_fails_when_partial() {
     }
     w.write(&batch).unwrap();
     let meta = w.finish().unwrap();
-    assert_eq!(meta.file_metadata().num_rows(), 8);
+    assert_eq!(meta.footer().properties().num_rows(), 8);
 
     // Sync: partial drop poisons writer.
     let mut w = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
@@ -317,7 +317,7 @@ fn row_group_guard_drop_rolls_back_when_empty_and_fails_when_partial() {
     }
     block_ready(aw.write(&batch)).unwrap();
     let meta = block_ready(aw.finish()).unwrap();
-    assert_eq!(meta.file_metadata().num_rows(), 8);
+    assert_eq!(meta.footer().properties().num_rows(), 8);
 
     let mut aw =
         AsyncParquetWriter::try_new(RecordingSink::default(), Arc::clone(&schema)).unwrap();
@@ -542,4 +542,85 @@ fn decide_split_caps_take_when_average_row_size_is_zero() {
         make_state(4, 0).decide_split(10),
         SplitDecision::FlushFirst
     ));
+}
+
+#[test]
+fn returned_file_metadata_matches_decoded_footer_and_page_indexes() {
+    use par1_format::metadata::{MetadataOptions, decode_footer, decode_page_indexes};
+
+    let schema = sample_schema();
+    let b1 = sample_batch(&schema, 0, 90);
+    let b2 = sample_batch(&schema, 90, 90);
+
+    let configs = [
+        // Both column and offset indexes on all columns.
+        WriteOptions::new()
+            .with_max_row_group_rows(Some(60))
+            .with_data_page_rows(30)
+            .with_statistics(crate::StatisticsLevel::Page)
+            .with_offset_index(true),
+        // Offset index only (chunk-level statistics disables column index).
+        WriteOptions::new()
+            .with_max_row_group_rows(Some(60))
+            .with_data_page_rows(30)
+            .with_statistics(crate::StatisticsLevel::Chunk)
+            .with_offset_index(true),
+        // Partial leaf indexes: column 0 page stats, column 1 chunk stats.
+        WriteOptions::new()
+            .with_max_row_group_rows(Some(60))
+            .with_data_page_rows(30)
+            .with_statistics(crate::StatisticsLevel::Chunk)
+            .with_column(
+                "id",
+                ColumnOptions::new().with_statistics(crate::StatisticsLevel::Page),
+            )
+            .with_offset_index(true),
+        // Neither column nor offset index.
+        WriteOptions::new()
+            .with_max_row_group_rows(Some(60))
+            .with_data_page_rows(30)
+            .with_statistics(crate::StatisticsLevel::None)
+            .with_offset_index(false),
+    ];
+
+    for (idx, options) in configs.into_iter().enumerate() {
+        let mut sync_w =
+            ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), options.clone()).unwrap();
+        sync_w.write(&b1).unwrap();
+        sync_w.write(&b2).unwrap();
+        let (sync_meta, sync_bytes) = sync_w.finish_into_inner().unwrap();
+
+        let mut async_w =
+            AsyncParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), options).unwrap();
+        block_ready(async_w.write(&b1)).unwrap();
+        block_ready(async_w.write(&b2)).unwrap();
+        let (async_meta, async_bytes) = block_ready(async_w.finish_into_inner()).unwrap();
+
+        assert_eq!(sync_bytes, async_bytes, "config {idx}: bytes");
+        let decoded_footer = decode_footer(&sync_bytes, &MetadataOptions::new()).unwrap();
+        let decoded_indexes = decode_page_indexes(&decoded_footer, &sync_bytes, 0).unwrap();
+
+        for (label, meta) in [("sync", &sync_meta), ("async", &async_meta)] {
+            assert_eq!(
+                meta.footer().properties(),
+                decoded_footer.properties(),
+                "config {idx} ({label}): properties"
+            );
+            assert_eq!(
+                meta.footer().schema(),
+                decoded_footer.schema(),
+                "config {idx} ({label}): schema"
+            );
+            assert_eq!(
+                meta.footer().row_groups(),
+                decoded_footer.row_groups(),
+                "config {idx} ({label}): row_groups"
+            );
+            assert_eq!(
+                meta.page_indexes(),
+                &decoded_indexes,
+                "config {idx} ({label}): page_indexes"
+            );
+        }
+    }
 }

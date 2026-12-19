@@ -12,9 +12,11 @@ use parquet::schema::types as pqt;
 
 use super::fixtures::*;
 use crate::metadata::*;
-use crate::schema::{GroupType, PrimitiveType};
+use crate::schema::{GroupType, PrimitiveType, SchemaDescriptor};
 use crate::test_util::parquet_logical_types;
-use crate::types::{ConvertedType, EdgeInterpolationAlgorithm, LogicalType, PhysicalType};
+use crate::types::{
+    ColumnOrder, ConvertedType, EdgeInterpolationAlgorithm, LogicalType, PhysicalType,
+};
 
 #[test]
 fn random_files_match_parquet() {
@@ -28,7 +30,7 @@ fn random_files_match_parquet() {
         check_read_back(&file, &native, &row_groups);
         chunks += row_groups
             .iter()
-            .map(RowGroupMetaData::num_columns)
+            .map(RowGroupMetadata::num_columns)
             .sum::<usize>();
         indexes += file
             .indexes
@@ -133,7 +135,7 @@ fn every_annotation_matches_parquet() {
             .iter()
             .map(|leaf| random_chunk(&mut rng, leaf))
             .collect();
-        let rg = RowGroupMetaData::from_columns(chunks.iter().map(|c| c.native.clone()))
+        let rg = RowGroupMetadata::from_columns(chunks.iter().map(|c| c.native.clone()))
             .with_num_rows(3);
         let reference_rg = pqm::RowGroupMetaData::builder(Arc::clone(&schemas.reference))
             .set_column_metadata(
@@ -146,20 +148,19 @@ fn every_annotation_matches_parquet() {
             .set_num_rows(3)
             .build()
             .unwrap();
-        let native = FileMetaData::new(
+        let properties = FileProperties::new(
             2,
             3,
             None,
             None,
-            Arc::clone(&schemas.native),
-            Some(FileMetaData::column_orders_for(&schemas.native)),
+            Some(FileProperties::column_orders_for(&schemas.native)),
         );
         let file = File {
             schemas: Schemas {
                 native: Arc::clone(&schemas.native),
                 reference: Arc::clone(&schemas.reference),
             },
-            native,
+            properties,
             row_groups: vec![rg],
             chunks: vec![chunks],
             reference_row_groups: vec![reference_rg],
@@ -192,14 +193,11 @@ fn ordinals_are_written_while_the_row_groups_fit_an_i16() {
         let mut reference_row_groups = Vec::new();
         for ordinal in 0..count as i32 {
             let chunk = Chunk {
-                native: ColumnChunkMetaData {
-                    data_page_offset: rng.i64(),
-                    ..Default::default()
-                },
+                native: ColumnChunkMetadata::new().with_data_page_offset(rng.i64()),
                 stats: None,
             };
             let ordinal = i16::try_from(ordinal).ok();
-            let rg = RowGroupMetaData::from_columns([chunk.native.clone()])
+            let rg = RowGroupMetadata::from_columns([chunk.native.clone()])
                 .with_num_rows(1)
                 .with_file_offset(Some(ordinal.map_or(0, i64::from)))
                 .with_ordinal(ordinal);
@@ -215,13 +213,12 @@ fn ordinals_are_written_while_the_row_groups_fit_an_i16() {
             chunks.push(vec![chunk]);
         }
         let file = File {
-            native: FileMetaData::new(
+            properties: FileProperties::new(
                 1,
                 count as i64,
                 Some("x".to_string()),
                 Some(Vec::new()),
-                Arc::clone(&schemas.native),
-                Some(FileMetaData::column_orders_for(&schemas.native)),
+                Some(FileProperties::column_orders_for(&schemas.native)),
             ),
             schemas: Schemas {
                 native: Arc::clone(&schemas.native),
@@ -303,20 +300,26 @@ fn errors_leave_the_output_unchanged() {
         .build()
         .unwrap();
     let schema = Arc::new(SchemaDescriptor::new(root));
-    let rg = RowGroupMetaData::from_columns([ColumnChunkMetaData::default()]);
-    let md = FileMetaData::new(1, 0, None, None, Arc::clone(&schema), None);
+    let rg = RowGroupMetadata::from_columns([ColumnChunkMetadata::default()]);
+    let props = FileProperties::new(1, 0, None, None, None);
     let mut out = vec![1, 2, 3];
 
-    let no_columns = RowGroupMetaData::default();
-    assert!(encode_footer(&mut out, &md, &[rg.clone(), no_columns], true).is_err());
+    let no_columns = RowGroupMetadata::default();
+    assert!(encode_footer(&mut out, &props, &schema, &[rg.clone(), no_columns], true).is_err());
     assert_eq!(out, [1, 2, 3]);
 
-    let unknown_order_md = FileMetaData {
-        column_orders: Some(vec![ColumnOrder::_Unknown]),
-        ..md.clone()
-    };
+    let unknown_order_props = props
+        .clone()
+        .with_column_orders(Some(vec![ColumnOrder::_Unknown]));
     assert!(
-        encode_file_metadata(&mut out, &unknown_order_md, std::slice::from_ref(&rg), true).is_err()
+        encode_footer_body(
+            &mut out,
+            &unknown_order_props,
+            &schema,
+            std::slice::from_ref(&rg),
+            true,
+        )
+        .is_err()
     );
     assert_eq!(out, [1, 2, 3]);
 
@@ -328,11 +331,17 @@ fn errors_leave_the_output_unchanged() {
         .with_fields(vec![leaf.into()])
         .build()
         .unwrap();
-    let md = FileMetaData {
-        schema_descr: Arc::new(SchemaDescriptor::new(root)),
-        ..md.clone()
-    };
-    assert!(encode_file_metadata(&mut out, &md, std::slice::from_ref(&rg), true).is_err());
+    let bad_schema = SchemaDescriptor::new(root);
+    assert!(
+        encode_footer_body(
+            &mut out,
+            &props,
+            &bad_schema,
+            std::slice::from_ref(&rg),
+            true,
+        )
+        .is_err()
+    );
     assert_eq!(out, [1, 2, 3]);
 
     // A schema may hold the unknown codes a decoder read, which no writer
@@ -356,11 +365,15 @@ fn errors_leave_the_output_unchanged() {
             .with_fields(vec![leaf.into()])
             .build()
             .unwrap();
-        let md = FileMetaData {
-            schema_descr: Arc::new(SchemaDescriptor::new(root)),
-            ..md.clone()
-        };
-        let err = encode_footer(&mut out, &md, std::slice::from_ref(&rg), true).unwrap_err();
+        let bad_schema = SchemaDescriptor::new(root);
+        let err = encode_footer(
+            &mut out,
+            &props,
+            &bad_schema,
+            std::slice::from_ref(&rg),
+            true,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains(what), "{err}");
         assert_eq!(out, [1, 2, 3]);
     }
@@ -395,23 +408,21 @@ fn level_histograms_add_only_of_the_same_length() {
 
 #[test]
 fn offsets_shift_unless_they_overflow() {
-    let mut chunk = ColumnChunkMetaData {
-        data_page_offset: 10,
-        dictionary_page_offset: Some(4),
-        ..Default::default()
-    };
+    let mut chunk = ColumnChunkMetadata::new()
+        .with_data_page_offset(10)
+        .with_dictionary_page_offset(Some(4));
     chunk.shift_page_offsets(100).unwrap();
     assert_eq!(
         (
-            chunk.data_page_offset,
-            chunk.dictionary_page_offset,
+            chunk.data_page_offset(),
+            chunk.dictionary_page_offset(),
             chunk.start_offset()
         ),
         (110, Some(104), 104)
     );
-    chunk.dictionary_page_offset = Some(i64::MAX);
+    chunk.set_dictionary_page_offset(Some(i64::MAX));
     assert!(chunk.shift_page_offsets(1).is_err());
-    assert_eq!(chunk.data_page_offset, 110);
+    assert_eq!(chunk.data_page_offset(), 110);
 
     let mut builder = OffsetIndexBuilder::new();
     builder.append(4, 10, 3, None);

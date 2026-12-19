@@ -118,7 +118,7 @@ use values::{Decision, Step, ValueEncoder};
 ///
 /// let metadata = writer.finish()?;
 /// assert_eq!(metadata.num_row_groups(), 1);
-/// assert_eq!(metadata.file_metadata().num_rows(), 3);
+/// assert_eq!(metadata.num_rows(), 3);
 /// # Ok(())
 /// # }
 /// ```

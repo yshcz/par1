@@ -66,7 +66,7 @@ fn pq_physical(t: PhysicalType) -> pq::Type {
 }
 
 #[derive(Clone, Copy)]
-enum StructSpec {
+enum TestStruct {
     FileMetaData,
     SchemaElement,
     LogicalType,
@@ -95,18 +95,18 @@ enum StructSpec {
 }
 
 #[derive(Clone, Copy)]
-enum FieldSpec {
+enum TestField {
     Bool,
     Scalar(FieldType),
-    Struct(StructSpec),
-    StructList(StructSpec),
+    Struct(TestStruct),
+    StructList(TestStruct),
 }
 
-fn spec_field(spec: StructSpec, id: i16) -> Option<FieldSpec> {
-    use FieldSpec::*;
+fn expected_field(kind: TestStruct, id: i16) -> Option<TestField> {
     use FieldType as F;
-    use StructSpec as S;
-    Some(match (spec, id) {
+    use TestField::*;
+    use TestStruct as S;
+    Some(match (kind, id) {
         (S::FileMetaData, 1) => Scalar(F::I32),
         (S::FileMetaData, 2) => StructList(S::SchemaElement),
         (S::FileMetaData, 3) => Scalar(F::I64),
@@ -201,12 +201,12 @@ fn spec_field(spec: StructSpec, id: i16) -> Option<FieldSpec> {
 /// struct framing (e.g. `ColumnMetaData` field 17 mutated to `I32`, seed
 /// `0x794e4f20654b31dc`). Checking the wire types keeps value parity with
 /// `parquet` 60.2.0 strict whenever inputs do not hit that reader gap.
-fn wire_types_match_spec(bytes: &[u8], spec: StructSpec) -> bool {
+fn wire_types_match(bytes: &[u8], kind: TestStruct) -> bool {
     let mut r = Decoder::new(bytes);
-    check_struct_wire_types(&mut r, spec, 16)
+    check_struct_wire_types(&mut r, kind, 16)
 }
 
-fn check_struct_wire_types(r: &mut Decoder<'_>, spec: StructSpec, depth: u8) -> bool {
+fn check_struct_wire_types(r: &mut Decoder<'_>, kind: TestStruct, depth: u8) -> bool {
     let Some(depth) = depth.checked_sub(1) else {
         return false;
     };
@@ -218,28 +218,28 @@ fn check_struct_wire_types(r: &mut Decoder<'_>, spec: StructSpec, depth: u8) -> 
         let Some(f) = next else {
             return true;
         };
-        match spec_field(spec, f.id) {
+        match expected_field(kind, f.id) {
             None => {
                 if r.skip(f.ty).is_err() {
                     return false;
                 }
             }
-            Some(FieldSpec::Bool) => {
+            Some(TestField::Bool) => {
                 if !matches!(f.ty, FieldType::BooleanTrue | FieldType::BooleanFalse) {
                     return false;
                 }
             }
-            Some(FieldSpec::Scalar(want)) => {
+            Some(TestField::Scalar(want)) => {
                 if f.ty != want || r.skip(f.ty).is_err() {
                     return false;
                 }
             }
-            Some(FieldSpec::Struct(child)) => {
+            Some(TestField::Struct(child)) => {
                 if f.ty != FieldType::Struct || !check_struct_wire_types(r, child, depth) {
                     return false;
                 }
             }
-            Some(FieldSpec::StructList(child)) => {
+            Some(TestField::StructList(child)) => {
                 if f.ty != FieldType::List {
                     return false;
                 }
@@ -260,15 +260,15 @@ fn check_struct_wire_types(r: &mut Decoder<'_>, spec: StructSpec, depth: u8) -> 
 }
 
 fn assert_footer_parity_with_parquet(
-    ours: &ParquetMetaData,
+    ours: &DecodedFooter,
     theirs: &pqm::ParquetMetaData,
     label: &str,
 ) {
-    let (fm, tfm) = (ours.file_metadata(), theirs.file_metadata());
-    assert_eq!(fm.version(), tfm.version(), "{label}: version");
-    assert_eq!(fm.num_rows(), tfm.num_rows(), "{label}: num_rows");
-    assert_eq!(fm.created_by(), tfm.created_by(), "{label}: created_by");
-    let our_kv = fm
+    let (props, tfm) = (ours.properties(), theirs.file_metadata());
+    assert_eq!(props.version(), tfm.version(), "{label}: version");
+    assert_eq!(props.num_rows(), tfm.num_rows(), "{label}: num_rows");
+    assert_eq!(props.created_by(), tfm.created_by(), "{label}: created_by");
+    let our_kv = props
         .key_value_metadata()
         .map(|kv| kv.iter().map(|p| (p.key(), p.value())).collect::<Vec<_>>());
     let their_kv = tfm.key_value_metadata().map(|kv| {
@@ -278,7 +278,7 @@ fn assert_footer_parity_with_parquet(
     });
     assert_eq!(our_kv, their_kv, "{label}: key_value_metadata");
 
-    let our_cols = fm.schema_descr().columns();
+    let our_cols = ours.schema().columns();
     let their_cols = tfm.schema_descr().columns();
     assert_eq!(our_cols.len(), their_cols.len(), "{label}: num_columns");
     for (c, (oc, tc)) in our_cols.iter().zip(their_cols).enumerate() {
@@ -356,7 +356,7 @@ fn assert_footer_parity_with_parquet(
         assert_eq!(our_sort, their_sort, "{label}: rg {rg} sorting_columns");
 
         assert_eq!(org.num_columns(), trg.num_columns());
-        for (col, (oc, tc)) in org.columns().zip(trg.columns()).enumerate() {
+        for (col, (oc, tc)) in org.chunks().zip(trg.columns()).enumerate() {
             let tag = format!("{label}: rg {rg} col {col}");
             assert_eq!(oc.file_path(), tc.file_path(), "{tag}: file_path");
             assert_eq!(oc.file_offset(), tc.file_offset(), "{tag}: file_offset");
@@ -581,7 +581,7 @@ fn quirky_and_mutated_footers_differential_vs_parquet() {
             let (bytes, _) = native_bytes(&file);
             let footer = footer_of(&bytes);
 
-            let original = decode_file_metadata(footer, &MetadataOptions::new()).unwrap();
+            let original = decode_footer_body(footer, &MetadataOptions::new()).unwrap();
             let orig_summary = decode_file_summary(footer).unwrap();
 
             let mut dec = Decoder::new(footer);
@@ -591,13 +591,13 @@ fn quirky_and_mutated_footers_differential_vs_parquet() {
             // 1) Valid per-node probabilistic non-canonical re-encoding.
             let emitted = emit_struct_with_tokens(&tree, &mut rng, policy);
             let quirky = emitted.struct_bytes();
-            let decoded = decode_file_metadata(quirky, &MetadataOptions::new())
+            let decoded = decode_footer_body(quirky, &MetadataOptions::new())
                 .unwrap_or_else(|e| panic!("par1 rejected valid quirky footer: {e}"));
-            assert_same_metadata(&decoded, &original, "quirky footer vs original");
+            assert_same_footer(&decoded, &original, "quirky footer vs original");
             assert_eq!(decode_file_summary(quirky).unwrap(), orig_summary);
             assert!(
-                wire_types_match_spec(quirky, StructSpec::FileMetaData),
-                "unmutated quirky footer failed spec wire-type self-check"
+                wire_types_match(quirky, TestStruct::FileMetaData),
+                "unmutated quirky footer failed wire-type self-check"
             );
             if let Some(theirs) = decode_pq_footer(quirky) {
                 assert_footer_parity_with_parquet(&decoded, &theirs, "quirky footer");
@@ -610,7 +610,7 @@ fn quirky_and_mutated_footers_differential_vs_parquet() {
                 let mutated = mutate_tokens(&emitted, &mut rng);
                 let budget = 64 * mutated.len() + allocation_bound(mutated.len());
                 let (our_res, peak) =
-                    peak_allocation(|| decode_file_metadata(&mutated, &MetadataOptions::new()));
+                    peak_allocation(|| decode_footer_body(&mutated, &MetadataOptions::new()));
                 assert!(
                     peak <= budget,
                     "footer mutation {m_idx}: {peak} bytes for {} input bytes",
@@ -625,7 +625,7 @@ fn quirky_and_mutated_footers_differential_vs_parquet() {
                 check_row_groups_skip_if_present(&mutated);
 
                 if let Ok(ref ours) = our_res
-                    && wire_types_match_spec(&mutated, StructSpec::FileMetaData)
+                    && wire_types_match(&mutated, TestStruct::FileMetaData)
                     && let Some(ref theirs) = decode_pq_footer(&mutated)
                 {
                     assert_footer_parity_with_parquet(
@@ -638,10 +638,10 @@ fn quirky_and_mutated_footers_differential_vs_parquet() {
 
             // 3) ColumnIndex & OffsetIndex: quirky + mutated differential vs `parquet`.
             if file.page_index {
-                let leaves = original.file_metadata().schema_descr().columns();
+                let leaves = original.schema().columns();
                 let mut checked = 0usize;
                 'outer: for rg in original.row_groups() {
-                    for (chunk, leaf) in rg.columns().zip(leaves) {
+                    for (chunk, leaf) in rg.chunks().zip(leaves) {
                         if checked >= 3 {
                             break 'outer;
                         }
@@ -656,7 +656,7 @@ fn quirky_and_mutated_footers_differential_vs_parquet() {
                             let ci_q = ci_emitted.struct_bytes();
                             let dec_ci = decode_column_index(ci_q, pt).unwrap();
                             assert_eq!(dec_ci, orig_ci, "quirky column index");
-                            assert!(wire_types_match_spec(ci_q, StructSpec::ColumnIndex));
+                            assert!(wire_types_match(ci_q, TestStruct::ColumnIndex));
                             if let Ok(theirs) = pq_decode_column_index(ci_q, pq_physical(pt)) {
                                 assert_column_index_parity(&dec_ci, &theirs, "quirky column index");
                             }
@@ -665,7 +665,7 @@ fn quirky_and_mutated_footers_differential_vs_parquet() {
                                 let (res, peak) = peak_allocation(|| decode_column_index(&m, pt));
                                 assert!(peak <= allocation_bound(m.len()));
                                 if let Ok(ref ours) = res
-                                    && wire_types_match_spec(&m, StructSpec::ColumnIndex)
+                                    && wire_types_match(&m, TestStruct::ColumnIndex)
                                     && let Ok(ref theirs) =
                                         pq_decode_column_index(&m, pq_physical(pt))
                                 {
@@ -688,7 +688,7 @@ fn quirky_and_mutated_footers_differential_vs_parquet() {
                             let oi_q = oi_emitted.struct_bytes();
                             let dec_oi = decode_offset_index(oi_q).unwrap();
                             assert_eq!(dec_oi, orig_oi, "quirky offset index");
-                            assert!(wire_types_match_spec(oi_q, StructSpec::OffsetIndex));
+                            assert!(wire_types_match(oi_q, TestStruct::OffsetIndex));
                             if let Ok(theirs) = pq_decode_offset_index(oi_q) {
                                 compare_offset_index(&dec_oi, &theirs);
                             }
@@ -697,7 +697,7 @@ fn quirky_and_mutated_footers_differential_vs_parquet() {
                                 let (res, peak) = peak_allocation(|| decode_offset_index(&m));
                                 assert!(peak <= allocation_bound(m.len()));
                                 if let Ok(ref ours) = res
-                                    && wire_types_match_spec(&m, StructSpec::OffsetIndex)
+                                    && wire_types_match(&m, TestStruct::OffsetIndex)
                                     && let Ok(ref theirs) = pq_decode_offset_index(&m)
                                 {
                                     compare_offset_index(ours, theirs);

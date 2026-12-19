@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ColumnChunkRef, RowGroupMetaData};
+use par1_format::metadata::{ColumnChunkRef, RowGroupMetadata};
 use par1_format::schema::SchemaDescriptor;
 use par1_format::types::{Encoding, PageType, PhysicalType};
 use par1_ir::bit::{BitChunks, low_bits};
@@ -90,7 +90,7 @@ fn is_chunk_dictionary_encoded(chunk: ColumnChunkRef<'_>) -> bool {
 /// `rg_meta` and `schema_descr`, indexed by registration order (`0..n`).
 pub(crate) fn cold_filter_keys(
     plan: &FilterPlan,
-    rg_meta: &RowGroupMetaData,
+    rg_meta: &RowGroupMetadata,
     schema_descr: &SchemaDescriptor,
 ) -> Vec<ColdFilterKey> {
     let leaf_compressed = |leaf: usize| -> u64 {
@@ -431,7 +431,7 @@ impl FilterRuntime {
         plan: Arc<FilterPlan>,
         skip_filter: Vec<bool>,
         bindings: Arc<[FilterBinding]>,
-        rg_meta: &RowGroupMetaData,
+        rg_meta: &RowGroupMetadata,
         schema_descr: &SchemaDescriptor,
         adaptive: &AdaptiveFeedback,
     ) -> Self {

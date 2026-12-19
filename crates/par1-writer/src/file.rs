@@ -22,9 +22,9 @@ use std::sync::Arc;
 use par1_format::bloom_filter::Sbbf;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
-    ColumnChunkMetaData, ColumnIndex, FileMetaData, KeyValue, OffsetIndex, PARQUET_MAGIC,
-    PageIndexes, ParquetMetaData, RowGroupMetaData, SortingColumn, encode_column_index,
-    encode_footer, encode_offset_index,
+    ColumnChunkMetadata, ColumnIndex, DecodedFooter, FileMetadata, FileProperties, KeyValue,
+    OffsetIndex, PARQUET_MAGIC, PageIndexSet, PageIndexTable, RowGroupMetadata, SortingColumn,
+    encode_column_index, encode_footer, encode_offset_index,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 
@@ -45,7 +45,7 @@ pub struct ColumnCloseResult {
     /// The top-level rows of the chunk.
     pub rows_written: u64,
     /// The chunk metadata.
-    pub metadata: ColumnChunkMetaData,
+    pub metadata: ColumnChunkMetadata,
     /// The bloom filter, if enabled.
     pub bloom_filter: Option<Sbbf>,
     /// The column index, if enabled and valid.
@@ -61,7 +61,7 @@ impl ColumnCloseResult {
         column_descr: Arc<ColumnDescriptor>,
         bytes_written: u64,
         rows_written: u64,
-        metadata: ColumnChunkMetaData,
+        metadata: ColumnChunkMetadata,
     ) -> Self {
         Self {
             column_descr,
@@ -152,22 +152,22 @@ pub(crate) struct FramerCore {
     offset: u64,
     descr: Arc<SchemaDescriptor>,
     options: FramerOptions,
-    row_groups: Vec<RowGroupMetaData>,
+    row_groups: Vec<RowGroupMetadata>,
     /// The row groups once the footer was written, shared with the returned
     /// metadata.
-    finished_row_groups: Option<Arc<[RowGroupMetaData]>>,
+    finished_row_groups: Option<Arc<[RowGroupMetadata]>>,
     bloom_filters: Vec<Vec<Option<Sbbf>>>,
     column_indexes: Vec<Option<ColumnIndex>>,
     offset_indexes: Vec<Option<OffsetIndex>>,
     kv_metadata: Vec<KeyValue>,
-    open: Option<OpenRowGroup>,
+    open: Option<RowGroupWriteState>,
     state: State,
 }
 
 /// Tail metadata assembled by [`FramerCore::prepare_tail`] and finalized by
 /// [`FramerCore::commit_finish`] once the serialized bytes reach the sink.
 pub(crate) struct PendingTail {
-    file_metadata: FileMetaData,
+    properties: FileProperties,
     num_columns: usize,
     column_indexes: Vec<Option<ColumnIndex>>,
     offset_indexes: Option<Vec<Option<OffsetIndex>>>,
@@ -218,7 +218,7 @@ impl FramerCore {
     }
 
     /// The metadata of the closed row groups.
-    pub fn flushed_row_groups(&self) -> &[RowGroupMetaData] {
+    pub fn flushed_row_groups(&self) -> &[RowGroupMetadata] {
         match &self.finished_row_groups {
             Some(row_groups) => row_groups,
             None => &self.row_groups,
@@ -279,7 +279,7 @@ impl FramerCore {
             )));
         }
         let columns = self.descr.num_columns();
-        self.open = Some(OpenRowGroup {
+        self.open = Some(RowGroupWriteState {
             ordinal: i16::try_from(ordinal).ok(),
             file_offset: to_i64(self.offset)?,
             rows: None,
@@ -400,7 +400,7 @@ impl FramerCore {
     /// writes `out` (call [`Self::advance_offset`] with `out.len() as u64`).
     pub fn close_row_group_into(&mut self, out: &mut Vec<u8>) -> Result<()> {
         let open = self.open.take().expect("checked by the caller");
-        let row_group = RowGroupMetaData::from_columns(open.columns)
+        let row_group = RowGroupMetadata::from_columns(open.columns)
             .with_total_byte_size(open.uncompressed_bytes)
             .with_num_rows(to_i64(open.rows.unwrap_or(0))?)
             .with_sorting_columns(self.options.sorting_columns.clone())
@@ -451,13 +451,12 @@ impl FramerCore {
             .row_groups
             .iter()
             .fold(0i64, |sum, rg| sum.wrapping_add(rg.num_rows()));
-        let file_metadata = FileMetaData::new(
+        let properties = FileProperties::new(
             self.options.writer_version,
             num_rows,
             Some(self.options.created_by.clone()),
             key_value_metadata,
-            Arc::clone(&self.descr),
-            Some(FileMetaData::column_orders_for(&self.descr)),
+            Some(FileProperties::column_orders_for(&self.descr)),
         );
 
         // The page indexes precede the footer, which records where they are:
@@ -473,13 +472,13 @@ impl FramerCore {
         self.encode_tail(
             tail_base,
             out,
-            &file_metadata,
+            &properties,
             &column_indexes,
             offset_indexes.as_deref(),
         )?;
 
         Ok(PendingTail {
-            file_metadata,
+            properties,
             num_columns,
             column_indexes,
             offset_indexes,
@@ -487,21 +486,24 @@ impl FramerCore {
     }
 
     /// Commits a finished tail after all bytes reached the sink and flushed.
-    pub fn commit_finish(&mut self, pending: PendingTail) -> ParquetMetaData {
-        let row_groups: Arc<[RowGroupMetaData]> = std::mem::take(&mut self.row_groups).into();
+    pub fn commit_finish(&mut self, pending: PendingTail) -> FileMetadata {
+        let row_groups: Arc<[RowGroupMetadata]> = std::mem::take(&mut self.row_groups).into();
         self.finished_row_groups = Some(Arc::clone(&row_groups));
         self.state = State::Finished;
 
-        ParquetMetaData::new(pending.file_metadata, row_groups)
-            .with_column_indexes(
-                PageIndexes::from_flat(pending.num_columns, pending.column_indexes).map(Arc::new),
-            )
-            .with_offset_indexes(
-                pending
-                    .offset_indexes
-                    .and_then(|v| PageIndexes::from_flat(pending.num_columns, v))
-                    .map(Arc::new),
-            )
+        let footer = Arc::new(DecodedFooter::new(
+            pending.properties,
+            Arc::clone(&self.descr),
+            row_groups,
+        ));
+        let page_indexes = PageIndexSet::new(
+            PageIndexTable::from_flat(pending.num_columns, pending.column_indexes).map(Arc::new),
+            pending
+                .offset_indexes
+                .and_then(|v| PageIndexTable::from_flat(pending.num_columns, v))
+                .map(Arc::new),
+        );
+        FileMetadata::new(footer, page_indexes)
     }
 
     /// Clears recorded tail locations and marks the file as [`State::Failed`].
@@ -529,7 +531,7 @@ impl FramerCore {
         &mut self,
         base: u64,
         out: &mut Vec<u8>,
-        file_metadata: &FileMetaData,
+        properties: &FileProperties,
         column_indexes: &[Option<ColumnIndex>],
         offset_indexes: Option<&[Option<OffsetIndex>]>,
     ) -> Result<()> {
@@ -568,7 +570,8 @@ impl FramerCore {
 
         encode_footer(
             out,
-            file_metadata,
+            properties,
+            &self.descr,
             &self.row_groups,
             self.options.write_path_in_schema,
         )
@@ -643,12 +646,12 @@ impl<W: Write> std::fmt::Debug for FileFramer<W> {
     }
 }
 
-struct OpenRowGroup {
+struct RowGroupWriteState {
     ordinal: Option<i16>,
     file_offset: i64,
     rows: Option<u64>,
     uncompressed_bytes: i64,
-    columns: Vec<ColumnChunkMetaData>,
+    columns: Vec<ColumnChunkMetadata>,
     bloom_filters: Vec<Option<Sbbf>>,
     column_indexes: Vec<Option<ColumnIndex>>,
     offset_indexes: Vec<Option<OffsetIndex>>,
@@ -715,7 +718,7 @@ impl<W: Write> FileFramer<W> {
     }
 
     /// The metadata of the closed row groups.
-    pub fn flushed_row_groups(&self) -> &[RowGroupMetaData] {
+    pub fn flushed_row_groups(&self) -> &[RowGroupMetadata] {
         self.core.flushed_row_groups()
     }
 
@@ -853,7 +856,7 @@ impl<W: Write> FileFramer<W> {
     /// flushes the sink, and returns the file metadata. Afterwards the state
     /// is *Finished*, or *Failed* if this returns an error other than for a
     /// row group still open.
-    pub fn finish(&mut self) -> Result<ParquetMetaData> {
+    pub fn finish(&mut self) -> Result<FileMetadata> {
         self.check_writable()?;
         self.core.check_finish()?;
 
@@ -875,7 +878,7 @@ impl<W: Write> FileFramer<W> {
     }
 
     /// [`Self::finish`], consuming the writer.
-    pub fn close(mut self) -> Result<ParquetMetaData> {
+    pub fn close(mut self) -> Result<FileMetadata> {
         self.finish()
     }
 
@@ -976,7 +979,7 @@ impl<W: Write> Gather<W> {
 /// (index and Bloom filter locations, file path, and file offset) and moves
 /// page offsets by `shift`. Callers check offsets lie in the chunk beforehand,
 /// so rebasing cannot overflow.
-fn rebase(metadata: &mut ColumnChunkMetaData, shift: i64) -> Result<()> {
+fn rebase(metadata: &mut ColumnChunkMetadata, shift: i64) -> Result<()> {
     metadata.set_index_page_offset(None);
     metadata.shift_page_offsets(shift)?;
     metadata.set_file_path(None);

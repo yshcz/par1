@@ -166,7 +166,7 @@ impl<'a> StatisticsConverter<'a> {
         let parquet = self.metadata.parquet_metadata();
         let descr = self.metadata.parquet_schema().column(self.leaf);
         column_min_max_trusted(
-            parquet.file_metadata(),
+            parquet.properties(),
             parquet.row_groups(),
             self.leaf,
             descr,
@@ -305,7 +305,7 @@ impl<'a> StatisticsConverter<'a> {
         counts_column(counts).map(Some)
     }
 
-    fn row_group(&self, rg: usize) -> Result<&'a par1_format::metadata::RowGroupMetaData> {
+    fn row_group(&self, rg: usize) -> Result<&'a par1_format::metadata::RowGroupMetadata> {
         let rgs = self.metadata.parquet_metadata().row_groups();
         rgs.get(rg).ok_or_else(|| {
             ParquetError::invalid_input_fmt(format_args!(
@@ -323,7 +323,7 @@ impl<'a> StatisticsConverter<'a> {
             let rg_meta = self.row_group(rg)?;
             let bound = rg_meta.get_column(self.leaf).and_then(|chunk| {
                 let resolved = resolve_row_group_stats(
-                    parquet.file_metadata(),
+                    parquet.properties(),
                     self.leaf,
                     descr,
                     chunk,
@@ -357,13 +357,8 @@ impl<'a> StatisticsConverter<'a> {
                 meta_flags.push((false, None));
                 continue;
             };
-            let resolved = resolve_row_group_stats(
-                parquet.file_metadata(),
-                self.leaf,
-                descr,
-                chunk,
-                self.policy,
-            );
+            let resolved =
+                resolve_row_group_stats(parquet.properties(), self.leaf, descr, chunk, self.policy);
             if is_min {
                 values.push(resolved.converter_min);
                 meta_flags.push((resolved.min_synthesized, stats.raw_min_is_exact()));
@@ -404,8 +399,7 @@ impl<'a> StatisticsConverter<'a> {
         let n = ci.num_pages();
         let mut values = Vec::with_capacity(n);
         for i in 0..n {
-            let resolved =
-                resolve_page_stats(parquet.file_metadata(), self.leaf, descr, &ci, i, None);
+            let resolved = resolve_page_stats(parquet.properties(), self.leaf, descr, &ci, i, None);
             values.push(if is_min {
                 resolved.converter_min
             } else {

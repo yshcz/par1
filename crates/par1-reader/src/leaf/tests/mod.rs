@@ -16,7 +16,7 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef};
 use bytes::Bytes;
 use par1_format::errors::Result;
-use par1_format::metadata::{MetadataOptions, ParquetMetaData, decode_footer};
+use par1_format::metadata::{DecodedFooter, MetadataOptions, decode_footer};
 use par1_format::schema::ColumnDescriptor;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rand::prelude::*;
@@ -53,14 +53,14 @@ impl TestChunk {
     }
 }
 
-pub(super) fn footer(file: &Bytes) -> ParquetMetaData {
+pub(super) fn footer(file: &Bytes) -> DecodedFooter {
     decode_footer(file, &MetadataOptions::new()).unwrap()
 }
 
 /// The chunks of column 0, one per row group, located through the footer.
 pub(super) fn chunks(file: &Bytes) -> Vec<TestChunk> {
     let meta = footer(file);
-    let column = Arc::clone(meta.file_metadata().schema_descr().column(0));
+    let column = Arc::clone(meta.schema().column(0));
     meta.row_groups()
         .iter()
         .map(|rg| {
@@ -83,7 +83,7 @@ pub(super) fn chunks(file: &Bytes) -> Vec<TestChunk> {
 
 /// Column 0 of `file` as the arrow-rs reader reads it, in one array.
 pub(super) fn reference(file: &Bytes) -> ArrayRef {
-    let rows = footer(file).file_metadata().num_rows() as usize;
+    let rows = footer(file).num_rows() as usize;
     let mut reader = ParquetRecordBatchReaderBuilder::try_new(file.clone())
         .unwrap()
         .with_batch_size(rows.max(1))

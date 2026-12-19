@@ -83,7 +83,7 @@ fn read_groups(file: &[u8]) -> Vec<Group> {
             .with_skip_size_statistics(true),
     )
     .expect("footer");
-    let schema = meta.file_metadata().schema_descr();
+    let schema = meta.schema();
     let mut groups = vec![
         Group {
             name: "dictionary pages",
@@ -100,7 +100,7 @@ fn read_groups(file: &[u8]) -> Vec<Group> {
     ];
 
     for rg in meta.row_groups() {
-        for (i, chunk) in rg.columns().enumerate() {
+        for (i, chunk) in rg.chunks().enumerate() {
             if chunk.compression() != CompressionCodec::SNAPPY {
                 continue;
             }

@@ -1,4 +1,4 @@
-//! Compact structure-of-arrays storage for [`RowGroupMetaData`].
+//! Compact structure-of-arrays storage for [`RowGroupMetadata`].
 //!
 //! Each column chunk's scalar fields live in a contiguous `Copy`
 //! [`ColumnChunkCore`] (`112` bytes, no drop glue). Optional heap-bearing or
@@ -15,9 +15,161 @@
 use std::fmt;
 use std::iter::FusedIterator;
 
-use super::{ColumnChunkMetaData, LevelHistogram, PageEncodingStats, SortingColumn};
+use super::{LevelHistogram, PageEncodingStats, SortingColumn};
+use crate::errors::{ParquetError, Result};
 use crate::statistics::Statistics;
 use crate::types::{CompressionCodec, Encoding, EncodingMask};
+
+/// The metadata of a column chunk (Thrift `ColumnChunk` with its
+/// `ColumnMetaData`).
+///
+/// The chunk's position in its row group identifies the column; path and
+/// physical type come from the schema when it is written. Use getters and
+/// `set_*` / `with_*` methods to inspect or patch offsets and fields in place.
+///
+/// The page offsets (`data_page_offset`, `dictionary_page_offset`,
+/// `index_page_offset`) are where the chunk's pages are;
+/// [`Self::shift_page_offsets`] moves them. The bloom filter, column index
+/// and offset index locations are file offsets set when those are written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnChunkMetadata {
+    file_path: Option<String>,
+    file_offset: i64,
+    compression: CompressionCodec,
+    encodings: EncodingMask,
+    num_values: i64,
+    total_uncompressed_size: i64,
+    total_compressed_size: i64,
+    data_page_offset: i64,
+    index_page_offset: Option<i64>,
+    dictionary_page_offset: Option<i64>,
+    statistics: Option<Statistics>,
+    encoding_stats: Option<Vec<PageEncodingStats>>,
+    bloom_filter_offset: Option<i64>,
+    bloom_filter_length: Option<i32>,
+    unencoded_byte_array_data_bytes: Option<i64>,
+    repetition_level_histogram: Option<LevelHistogram>,
+    definition_level_histogram: Option<LevelHistogram>,
+    offset_index_offset: Option<i64>,
+    offset_index_length: Option<i32>,
+    column_index_offset: Option<i64>,
+    column_index_length: Option<i32>,
+}
+
+impl Default for ColumnChunkMetadata {
+    /// The metadata of an uncompressed chunk without pages.
+    #[inline]
+    fn default() -> Self {
+        Self {
+            file_path: None,
+            file_offset: 0,
+            compression: CompressionCodec::UNCOMPRESSED,
+            encodings: EncodingMask::default(),
+            num_values: 0,
+            total_uncompressed_size: 0,
+            total_compressed_size: 0,
+            data_page_offset: 0,
+            index_page_offset: None,
+            dictionary_page_offset: None,
+            statistics: None,
+            encoding_stats: None,
+            bloom_filter_offset: None,
+            bloom_filter_length: None,
+            unencoded_byte_array_data_bytes: None,
+            repetition_level_histogram: None,
+            definition_level_histogram: None,
+            offset_index_offset: None,
+            offset_index_length: None,
+            column_index_offset: None,
+            column_index_length: None,
+        }
+    }
+}
+
+impl ColumnChunkMetadata {
+    /// The metadata of an uncompressed chunk without pages.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    impl_field_accessors! {
+        /// The file that holds the chunk, relative to this one; `None` for this
+        /// file. Field 1 of `ColumnChunk`.
+        deref file_path, set_file_path, with_file_path => file_path: Option<String> => Option<&str>;
+        /// Deprecated; writers set 0. Field 2 of `ColumnChunk`.
+        copy file_offset, set_file_offset, with_file_offset => file_offset: i64;
+        /// The compression codec of the pages.
+        copy compression, set_compression, with_compression => compression: CompressionCodec;
+        /// The bitmask of encodings of the pages, levels included.
+        copy encodings_mask, set_encodings, with_encodings => encodings: EncodingMask;
+        /// The number of values, nulls included.
+        copy num_values, set_num_values, with_num_values => num_values: i64;
+        /// The size of the pages, headers included, before compression.
+        copy total_uncompressed_size, set_total_uncompressed_size, with_total_uncompressed_size => total_uncompressed_size: i64;
+        /// The size of the pages, headers included, as written.
+        copy total_compressed_size, set_total_compressed_size, with_total_compressed_size => total_compressed_size: i64;
+        /// The offset of the first data page.
+        copy data_page_offset, set_data_page_offset, with_data_page_offset => data_page_offset: i64;
+        /// The offset of the index page, if any.
+        copy index_page_offset, set_index_page_offset, with_index_page_offset => index_page_offset: Option<i64>;
+        /// The offset of the dictionary page, if any.
+        copy dictionary_page_offset, set_dictionary_page_offset, with_dictionary_page_offset => dictionary_page_offset: Option<i64>;
+        /// The statistics of the chunk.
+        ref statistics, set_statistics, with_statistics => statistics: Option<Statistics> => Option<&Statistics>;
+        /// The number of pages of each page type and encoding.
+        deref encoding_stats, set_encoding_stats, with_encoding_stats => encoding_stats: Option<Vec<PageEncodingStats>> => Option<&[PageEncodingStats]>;
+        /// The file offset of the bloom filter.
+        copy bloom_filter_offset, set_bloom_filter_offset, with_bloom_filter_offset => bloom_filter_offset: Option<i64>;
+        /// The length of the bloom filter, header included.
+        copy bloom_filter_length, set_bloom_filter_length, with_bloom_filter_length => bloom_filter_length: Option<i32>;
+        /// The total length of the `BYTE_ARRAY` values, without their length
+        /// prefixes (`SizeStatistics`).
+        copy unencoded_byte_array_data_bytes, set_unencoded_byte_array_data_bytes, with_unencoded_byte_array_data_bytes => unencoded_byte_array_data_bytes: Option<i64>;
+        /// The repetition level histogram (`SizeStatistics`).
+        ref repetition_level_histogram, set_repetition_level_histogram, with_repetition_level_histogram => repetition_level_histogram: Option<LevelHistogram> => Option<&LevelHistogram>;
+        /// The definition level histogram (`SizeStatistics`).
+        ref definition_level_histogram, set_definition_level_histogram, with_definition_level_histogram => definition_level_histogram: Option<LevelHistogram> => Option<&LevelHistogram>;
+        /// The file offset of the offset index.
+        copy offset_index_offset, set_offset_index_offset, with_offset_index_offset => offset_index_offset: Option<i64>;
+        /// The length of the offset index.
+        copy offset_index_length, set_offset_index_length, with_offset_index_length => offset_index_length: Option<i32>;
+        /// The file offset of the column index.
+        copy column_index_offset, set_column_index_offset, with_column_index_offset => column_index_offset: Option<i64>;
+        /// The length of the column index.
+        copy column_index_length, set_column_index_length, with_column_index_length => column_index_length: Option<i32>;
+    }
+
+    /// The offset of the first page: the dictionary page if there is one,
+    /// else the first data page.
+    #[inline]
+    pub fn start_offset(&self) -> i64 {
+        self.dictionary_page_offset.unwrap_or(self.data_page_offset)
+    }
+
+    /// Adds `shift` to the page offsets (data, dictionary and index page),
+    /// such as to rebase them from a chunk buffer to the file. Errors,
+    /// leaving them unchanged, if an offset would overflow.
+    pub fn shift_page_offsets(&mut self, shift: i64) -> Result<()> {
+        let add = |v: i64| {
+            v.checked_add(shift).ok_or_else(|| {
+                ParquetError::general_fmt(format_args!("page offset {v} + {shift} overflows"))
+            })
+        };
+        let data = add(self.data_page_offset)?;
+        let dictionary = self.dictionary_page_offset.map(add).transpose()?;
+        let index = self.index_page_offset.map(add).transpose()?;
+        self.data_page_offset = data;
+        self.dictionary_page_offset = dictionary;
+        self.index_page_offset = index;
+        Ok(())
+    }
+
+    /// The encodings of the pages, in the order of their codes.
+    pub fn encodings(&self) -> impl Iterator<Item = Encoding> + use<> {
+        self.encodings.encodings()
+    }
+}
 
 pub(super) const FLAG_INDEX_PAGE_OFFSET: u16 = 1 << 0;
 pub(super) const FLAG_DICT_PAGE_OFFSET: u16 = 1 << 1;
@@ -539,7 +691,7 @@ impl RowGroupPools {
 /// The metadata of a row group (Thrift `RowGroup`).
 ///
 /// Access column chunks through [`Self::column`], [`Self::get_column`],
-/// [`Self::columns`], or [`Self::column_mut`].
+/// [`Self::chunks`], or [`Self::column_mut`].
 ///
 /// # Layout
 ///
@@ -557,7 +709,7 @@ impl RowGroupPools {
 /// `total_compressed_size` is not stored separately; [`Self::compressed_size`]
 /// sums the column chunks and is always written on encode.
 #[derive(Clone, Default)]
-pub struct RowGroupMetaData {
+pub struct RowGroupMetadata {
     columns: Vec<ColumnChunkCore>,
     pools: RowGroupPools,
     total_byte_size: i64,
@@ -567,7 +719,7 @@ pub struct RowGroupMetaData {
     ordinal: Option<i16>,
 }
 
-impl RowGroupMetaData {
+impl RowGroupMetadata {
     /// An empty row group with default row-group-level fields.
     #[inline]
     pub fn new() -> Self {
@@ -686,7 +838,7 @@ impl RowGroupMetaData {
     }
 
     /// A row group containing `columns` and default row-group-level fields.
-    pub fn from_columns(columns: impl IntoIterator<Item = ColumnChunkMetaData>) -> Self {
+    pub fn from_columns(columns: impl IntoIterator<Item = ColumnChunkMetadata>) -> Self {
         let iter = columns.into_iter();
         let (lower, _) = iter.size_hint();
         let mut rg = Self::with_capacity(lower);
@@ -696,8 +848,8 @@ impl RowGroupMetaData {
         rg
     }
 
-    /// Appends one owned [`ColumnChunkMetaData`] to this row group.
-    pub fn push_column(&mut self, chunk: ColumnChunkMetaData) {
+    /// Appends one owned [`ColumnChunkMetadata`] to this row group.
+    pub fn push_column(&mut self, chunk: ColumnChunkMetadata) {
         let index = self.columns.len();
         let total = index + 1;
         let mut core = ColumnChunkCore {
@@ -751,7 +903,7 @@ impl RowGroupMetaData {
     }
 
     /// Replaces the column chunks of this row group with `columns`.
-    pub fn set_columns(&mut self, columns: impl IntoIterator<Item = ColumnChunkMetaData>) {
+    pub fn set_columns(&mut self, columns: impl IntoIterator<Item = ColumnChunkMetadata>) {
         self.columns.clear();
         self.pools = RowGroupPools::default();
         let iter = columns.into_iter();
@@ -810,8 +962,8 @@ impl RowGroupMetaData {
 
     /// An iterator over borrowed views of every column chunk, in schema order.
     #[inline]
-    pub fn columns(&self) -> ColumnsIter<'_> {
-        ColumnsIter {
+    pub fn chunks(&self) -> ColumnChunkRefs<'_> {
+        ColumnChunkRefs {
             cores: self.columns.as_slice(),
             pools: &self.pools,
             front: 0,
@@ -872,7 +1024,7 @@ impl RowGroupMetaData {
     }
 
     /// Estimated heap bytes owned by this row group's column chunks and pools,
-    /// excluding `sorting_columns` and `size_of::<RowGroupMetaData>()`.
+    /// excluding `sorting_columns` and `size_of::<RowGroupMetadata>()`.
     pub fn chunks_heap_size(&self) -> usize {
         let mut size = size_of_val(self.columns.as_slice())
             + size_of_val(self.pools.encoding_stats.as_slice())
@@ -913,7 +1065,7 @@ impl RowGroupMetaData {
     }
 }
 
-impl PartialEq for RowGroupMetaData {
+impl PartialEq for RowGroupMetadata {
     fn eq(&self, other: &Self) -> bool {
         self.total_byte_size == other.total_byte_size
             && self.num_rows == other.num_rows
@@ -921,15 +1073,15 @@ impl PartialEq for RowGroupMetaData {
             && self.file_offset == other.file_offset
             && self.ordinal == other.ordinal
             && self.columns.len() == other.columns.len()
-            && self.columns().eq(other.columns())
+            && self.chunks().eq(other.chunks())
     }
 }
 
-impl Eq for RowGroupMetaData {}
+impl Eq for RowGroupMetadata {}
 
-impl fmt::Debug for RowGroupMetaData {
+impl fmt::Debug for RowGroupMetadata {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RowGroupMetaData")
+        f.debug_struct("RowGroupMetadata")
             .field("num_columns", &self.columns.len())
             .field("total_byte_size", &self.total_byte_size)
             .field("num_rows", &self.num_rows)
@@ -940,7 +1092,7 @@ impl fmt::Debug for RowGroupMetaData {
     }
 }
 
-/// A borrowed read-only view of one column chunk inside a [`RowGroupMetaData`].
+/// A borrowed read-only view of one column chunk inside a [`RowGroupMetadata`].
 #[derive(Clone, Copy)]
 pub struct ColumnChunkRef<'a> {
     core: &'a ColumnChunkCore,
@@ -1006,9 +1158,9 @@ impl<'a> ColumnChunkRef<'a> {
         self.pools.histogram_of(self.core, false, self.index)
     }
 
-    /// Copies this view into a standalone owned [`ColumnChunkMetaData`].
-    pub fn to_owned(&self) -> ColumnChunkMetaData {
-        ColumnChunkMetaData {
+    /// Copies this view into a standalone owned [`ColumnChunkMetadata`].
+    pub fn to_owned(&self) -> ColumnChunkMetadata {
+        ColumnChunkMetadata {
             file_path: self.file_path().map(str::to_owned),
             file_offset: self.file_offset(),
             compression: self.compression(),
@@ -1089,7 +1241,7 @@ impl fmt::Debug for ColumnChunkRef<'_> {
     }
 }
 
-/// A mutable view of one column chunk inside a [`RowGroupMetaData`].
+/// A mutable view of one column chunk inside a [`RowGroupMetadata`].
 pub struct ColumnChunkMut<'a> {
     core: &'a mut ColumnChunkCore,
     pools: &'a mut RowGroupPools,
@@ -1260,16 +1412,16 @@ impl fmt::Debug for ColumnChunkMut<'_> {
     }
 }
 
-/// Iterator returned by [`RowGroupMetaData::columns`].
+/// Iterator returned by [`RowGroupMetadata::chunks`].
 #[derive(Clone)]
-pub struct ColumnsIter<'a> {
+pub struct ColumnChunkRefs<'a> {
     cores: &'a [ColumnChunkCore],
     pools: &'a RowGroupPools,
     front: usize,
     back: usize,
 }
 
-impl<'a> Iterator for ColumnsIter<'a> {
+impl<'a> Iterator for ColumnChunkRefs<'a> {
     type Item = ColumnChunkRef<'a>;
 
     #[inline]
@@ -1309,7 +1461,7 @@ impl<'a> Iterator for ColumnsIter<'a> {
     }
 }
 
-impl DoubleEndedIterator for ColumnsIter<'_> {
+impl DoubleEndedIterator for ColumnChunkRefs<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         if self.front == self.back {
@@ -1325,16 +1477,16 @@ impl DoubleEndedIterator for ColumnsIter<'_> {
     }
 }
 
-impl ExactSizeIterator for ColumnsIter<'_> {
+impl ExactSizeIterator for ColumnChunkRefs<'_> {
     #[inline]
     fn len(&self) -> usize {
         self.back - self.front
     }
 }
 
-impl FusedIterator for ColumnsIter<'_> {}
+impl FusedIterator for ColumnChunkRefs<'_> {}
 
-impl fmt::Debug for ColumnsIter<'_> {
+impl fmt::Debug for ColumnChunkRefs<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.clone()).finish()
     }
@@ -1373,9 +1525,9 @@ mod tests {
         let base = live_bytes();
         {
             // Inline-only row group keeps `has_heap == false`.
-            let mut rg = RowGroupMetaData::with_capacity(4);
+            let mut rg = RowGroupMetadata::with_capacity(4);
             for _ in 0..4 {
-                let c = ColumnChunkMetaData {
+                let c = ColumnChunkMetadata {
                     statistics: Some(inline_stats.clone()),
                     ..Default::default()
                 };
@@ -1391,10 +1543,10 @@ mod tests {
 
         {
             // Promoting to heap drops both overwritten and live heap values.
-            let mut rg = RowGroupMetaData::with_capacity(3);
-            rg.push_column(ColumnChunkMetaData::default());
-            rg.push_column(ColumnChunkMetaData::default());
-            rg.push_column(ColumnChunkMetaData::default());
+            let mut rg = RowGroupMetadata::with_capacity(3);
+            rg.push_column(ColumnChunkMetadata::default());
+            rg.push_column(ColumnChunkMetadata::default());
+            rg.push_column(ColumnChunkMetadata::default());
             rg.column_mut(0).set_statistics(Some(inline_stats.clone()));
             rg.column_mut(1).set_statistics(Some(heap_stats.clone()));
             assert!(rg.pools.statistics.as_ref().unwrap().has_heap);
@@ -1417,9 +1569,9 @@ mod tests {
         {
             let long_val = vec![b'x'; 128];
             let heap_stats = Statistics::new(Some(StatValue::new(&long_val)), None);
-            let mut rg = RowGroupMetaData::from_columns([
-                ColumnChunkMetaData::default(),
-                ColumnChunkMetaData::default(),
+            let mut rg = RowGroupMetadata::from_columns([
+                ColumnChunkMetadata::default(),
+                ColumnChunkMetadata::default(),
             ]);
             rg.column_mut(0)
                 .set_encoding_stats(Some(&[sample_encoding_stat(1)]));
@@ -1465,10 +1617,10 @@ mod tests {
 
     #[test]
     fn encoding_stats_none_vs_empty_and_offset_independent_equality() {
-        let mut a = RowGroupMetaData::from_columns([
-            ColumnChunkMetaData::default(),
-            ColumnChunkMetaData::default(),
-            ColumnChunkMetaData::default(),
+        let mut a = RowGroupMetadata::from_columns([
+            ColumnChunkMetadata::default(),
+            ColumnChunkMetadata::default(),
+            ColumnChunkMetadata::default(),
         ]);
         a.column_mut(0).set_encoding_stats(None);
         a.column_mut(1).set_encoding_stats(Some(&[]));
@@ -1502,10 +1654,10 @@ mod tests {
 
     #[test]
     fn sparse_file_paths_negative_optionals_and_heap_size() {
-        let mut rg = RowGroupMetaData::from_columns([
-            ColumnChunkMetaData::default(),
-            ColumnChunkMetaData::default(),
-            ColumnChunkMetaData::default(),
+        let mut rg = RowGroupMetadata::from_columns([
+            ColumnChunkMetadata::default(),
+            ColumnChunkMetadata::default(),
+            ColumnChunkMetadata::default(),
         ]);
         // Insert out of order, update, then remove.
         rg.column_mut(2).set_file_path(Some("c2.parquet".into()));

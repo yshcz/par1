@@ -67,7 +67,7 @@
 //! writer.write(&batch)?;
 //! let metadata = writer.finish()?;
 //!
-//! assert_eq!(metadata.file_metadata().num_rows(), 3);
+//! assert_eq!(metadata.num_rows(), 3);
 //! # Ok(())
 //! # }
 //! # #[cfg(not(all(feature = "writer", feature = "snap")))]
@@ -137,7 +137,7 @@
 //!
 //! let metadata = writer.finish()?;
 //! assert_eq!(metadata.num_row_groups(), 2);
-//! assert_eq!(metadata.file_metadata().num_rows(), 6);
+//! assert_eq!(metadata.num_rows(), 6);
 //! # Ok(())
 //! # }
 //! # #[cfg(not(feature = "writer"))]

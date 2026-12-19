@@ -8,7 +8,7 @@
 
 use std::cmp::Ordering;
 
-use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileMetaData};
+use par1_format::metadata::{ColumnChunkRef, ColumnIndex, FileProperties};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::{MinMaxEncoding, Statistics};
 use par1_format::types::{ColumnOrder, PhysicalType, SortOrder};
@@ -119,7 +119,7 @@ impl ResolvedStats<'_> {
 /// `FileMetaData.column_orders` (never substituting `descr.sort_order()` when
 /// footer `column_orders` is absent).
 pub(crate) fn modern_column_order(
-    file_meta: &FileMetaData,
+    file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
 ) -> Option<TrustedOrder> {
@@ -174,7 +174,7 @@ pub(crate) fn legacy_signed_order_matches(descr: &ColumnDescriptor) -> bool {
 /// Determines the trusted [`TrustedOrder`] for a specific row-group
 /// [`Statistics`] instance under `policy`.
 pub(crate) fn trusted_order_for_stats(
-    file_meta: &FileMetaData,
+    file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
     stats: &Statistics,
@@ -230,8 +230,8 @@ pub(crate) fn trusted_order_for_stats(
 /// be trusted under `policy` (guaranteeing that `row_group_mins`/`maxes` and
 /// `page_mins`/`maxes` are all NULL whenever this returns `false`).
 pub(crate) fn column_min_max_trusted(
-    file_meta: &FileMetaData,
-    row_groups: &[par1_format::metadata::RowGroupMetaData],
+    file_meta: &FileProperties,
+    row_groups: &[par1_format::metadata::RowGroupMetadata],
     leaf: usize,
     descr: &ColumnDescriptor,
     policy: StatisticsTrustPolicy,
@@ -269,7 +269,7 @@ pub(crate) fn column_min_max_trusted(
 
 /// Resolves and validates statistics for one row-group column chunk.
 pub(crate) fn resolve_row_group_stats<'a>(
-    file_meta: &FileMetaData,
+    file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
     chunk: ColumnChunkRef<'a>,
@@ -299,7 +299,7 @@ pub(crate) fn resolve_row_group_stats<'a>(
 
 /// Resolves and validates statistics for page `page_idx` of a [`ColumnIndex`].
 pub(crate) fn resolve_page_stats<'a>(
-    file_meta: &FileMetaData,
+    file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
     column_index: &'a ColumnIndex,

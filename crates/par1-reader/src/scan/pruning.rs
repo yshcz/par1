@@ -111,7 +111,7 @@ impl ParquetScan {
         }
         let parquet = self.metadata.parquet_metadata();
         let rg_meta = parquet.row_group(planned.row_group);
-        let schema_descr = parquet.file_metadata().schema_descr();
+        let schema_descr = parquet.schema();
         if !self.exec.pruning.row_group_stats {
             let rt = FilterRuntime::new(
                 Arc::clone(plan),
@@ -124,7 +124,8 @@ impl ParquetScan {
             return RgFilterPrune::Keep(Some(rt));
         }
         let pruned = prune_row_group(
-            parquet.file_metadata(),
+            parquet.properties(),
+            schema_descr,
             rg_meta,
             plan,
             StatisticsTrustPolicy::SpecCompliant,
@@ -191,7 +192,8 @@ impl ParquetScan {
             return;
         }
         let parquet = self.metadata.parquet_metadata();
-        let file_meta = parquet.file_metadata();
+        let props = parquet.properties();
+        let schema = parquet.schema();
         let bloom_budget = self.exec.prefetch_bytes.min(MAX_BATCHED_BLOOM_BYTES);
         let mut est_bytes: u64 = targets
             .iter()
@@ -225,7 +227,8 @@ impl ParquetScan {
             let matched_storage;
             let skip_filter: &[bool] = if self.exec.pruning.row_group_stats {
                 let pruned = prune_row_group(
-                    file_meta,
+                    props,
+                    schema,
                     rg_meta,
                     plan,
                     StatisticsTrustPolicy::SpecCompliant,
@@ -239,7 +242,8 @@ impl ParquetScan {
                 &no_skips
             };
             let leaves = bloom_probe_targets(
-                file_meta,
+                props,
+                schema,
                 rg_meta,
                 plan,
                 skip_filter,
@@ -284,7 +288,8 @@ impl ParquetScan {
             let parquet = self.metadata.parquet_metadata();
             let rg_meta = parquet.row_group(row_group);
             let bloom_leaves = bloom_probe_targets(
-                parquet.file_metadata(),
+                parquet.properties(),
+                parquet.schema(),
                 rg_meta,
                 &rt.chain.plan,
                 &rt.chain.skip_filter,
@@ -349,7 +354,8 @@ impl ParquetScan {
         let parquet = self.metadata.parquet_metadata();
         let rg_meta = parquet.row_group(row_group);
         match probe_bloom(
-            parquet.file_metadata(),
+            parquet.properties(),
+            parquet.schema(),
             rg_meta,
             &filters.chain.plan,
             &filters.chain.skip_filter,
