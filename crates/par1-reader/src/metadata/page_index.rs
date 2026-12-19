@@ -1,5 +1,5 @@
-//! Pull-driven [`PageIndexLoader`] for loading column and offset page indexes
-//! into a [`SparsePageIndex`].
+//! Pull-driven [`PageIndexLoader`] for loading selected
+//! `(row_group, leaf, PageIndexKind)` column and offset indexes.
 
 use std::collections::HashMap;
 use std::io;
@@ -9,15 +9,29 @@ use std::sync::Arc;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
-    FooterView, column_index_range, decode_leaf_column_index, decode_offset_index,
-    offset_index_range,
+    ChunkIndexLocations, FooterView, decode_leaf_column_index, decode_offset_index,
 };
 use par1_format::schema::ColumnDescriptor;
 
-use crate::file::{PageIndexKind, ParquetFile, SparsePageIndex};
-use crate::io::{IoIntent, IoRequest, RangeKind, RequestId};
+use crate::file::footer::RowGroupChunkCache;
+use crate::file::{PageIndexKind, PageIndexProvider, ParquetFile, SparsePageIndex};
+use crate::io::{IoIntent, IoRequest, RangeKind, RequestId, Requester};
+use crate::settings::IndexErrorPolicy;
 
-/// Creates a required metadata [`IoRequest`].
+/// Fails if `data` is not the length of `range`.
+pub(super) fn check_answer_len(id: RequestId, range: &Range<u64>, data: &Bytes) -> Result<()> {
+    let want = range.end - range.start;
+    if data.len() as u64 == want {
+        Ok(())
+    } else {
+        Err(ParquetError::invalid_input_fmt(format_args!(
+            "I/O request {id:?} for {range:?} answered with {} bytes instead of {want}",
+            data.len()
+        )))
+    }
+}
+
+/// Builds a fresh required [`IoRequest`] for `range`.
 pub(super) fn new_request(
     range: Range<u64>,
     kind: RangeKind,
@@ -35,27 +49,18 @@ pub(super) fn new_request(
     }
 }
 
-/// Checks that an answer `data` matches the exact byte length of `range`.
-pub(super) fn check_answer_len(id: RequestId, range: &Range<u64>, data: &Bytes) -> Result<()> {
-    let want = range.end.saturating_sub(range.start);
-    let got = data.len() as u64;
-    if got != want {
-        return Err(ParquetError::invalid_input_fmt(format_args!(
-            "I/O request {id:?} asked for {want} bytes ({range:?}), got {got}"
-        )));
-    }
-    Ok(())
-}
-
-/// Checks that each `(row group, leaf column)` target exists in `footer`.
-pub(super) fn check_targets(footer: FooterView<'_>, targets: &[(usize, usize)]) -> Result<()> {
+/// Checks that each `(row group, leaf column, kind)` target exists in `footer`.
+fn check_index_targets(
+    footer: FooterView<'_>,
+    targets: &[(usize, usize, PageIndexKind)],
+) -> Result<()> {
     let num_row_groups = footer.num_row_groups();
     let num_columns = footer.schema().columns().len();
     match targets
         .iter()
-        .find(|&&(rg, col)| rg >= num_row_groups || col >= num_columns)
+        .find(|&&(rg, col, _)| rg >= num_row_groups || col >= num_columns)
     {
-        Some((rg, col)) => Err(ParquetError::invalid_input_fmt(format_args!(
+        Some((rg, col, _)) => Err(ParquetError::invalid_input_fmt(format_args!(
             "Row group {rg}, column {col} is not in a file of {num_row_groups} row groups and {num_columns} columns"
         ))),
         None => Ok(()),
@@ -64,27 +69,30 @@ pub(super) fn check_targets(footer: FooterView<'_>, targets: &[(usize, usize)]) 
 
 /// Which index of a column chunk.
 #[derive(Debug, Clone)]
-enum IndexKind {
+enum IndexTargetKind {
     /// A column index, of this leaf.
     Column(Arc<ColumnDescriptor>),
     Offset,
 }
 
-/// Where one index of a [`PageIndexLoader`] is.
+/// State of one recorded index entry inside [`PageIndexLoader`].
 #[derive(Debug)]
 enum IndexState {
-    /// Requested.
+    /// Waiting for its I/O response.
     Waiting,
-    Read(Bytes),
+    /// Decoded into `PageIndexLoader::decoded` (or discarded after a `Fail`
+    /// error on another target); raw bytes were already dropped.
+    Decoded,
+    /// Failed validation, I/O, or Thrift decoding.
     Failed(ParquetError),
 }
 
-/// One index a [`PageIndexLoader`] loads.
+/// One recorded index a [`PageIndexLoader`] loads.
 #[derive(Debug)]
 struct IndexEntry {
     row_group: usize,
     column: usize,
-    kind: IndexKind,
+    kind: IndexTargetKind,
     range: Range<u64>,
     state: IndexState,
 }
@@ -92,8 +100,8 @@ struct IndexEntry {
 impl IndexEntry {
     fn describe(&self) -> String {
         let what = match self.kind {
-            IndexKind::Column(_) => "column index",
-            IndexKind::Offset => "offset index",
+            IndexTargetKind::Column(_) => "column index",
+            IndexTargetKind::Offset => "offset index",
         };
         format!(
             "The {what} of row group {}, column {} at {:?}",
@@ -101,214 +109,294 @@ impl IndexEntry {
         )
     }
 
-    /// Decodes the index into `out`.
-    fn decode_into(&self, bytes: &[u8], out: &mut SparsePageIndex) -> Result<()> {
+    /// Decodes the index bytes directly into `out` (or validates and discards
+    /// the decoded index when `out` is `None`).
+    fn decode_into(&self, bytes: &[u8], out: Option<&mut SparsePageIndex>) -> Result<()> {
         let context =
             |e: ParquetError| ParquetError::general_fmt(format_args!("{}: {e}", self.describe()));
         match &self.kind {
-            IndexKind::Column(leaf) => {
+            IndexTargetKind::Column(leaf) => {
                 let index = decode_leaf_column_index(bytes, leaf).map_err(context)?;
-                out.insert_column_index(self.row_group, self.column, index);
+                if let Some(out) = out {
+                    out.insert_column_index(self.row_group, self.column, index);
+                }
             }
-            IndexKind::Offset => {
+            IndexTargetKind::Offset => {
                 let index = decode_offset_index(bytes).map_err(context)?;
-                out.insert_offset_index(self.row_group, self.column, index);
+                if let Some(out) = out {
+                    out.insert_offset_index(self.row_group, self.column, index);
+                }
             }
         }
         Ok(())
     }
 }
 
-/// Reads the page index of selected `(row group, leaf column)` pairs using the
-/// request protocol of [`ParquetScan`](crate::ParquetScan), producing a
-/// [`SparsePageIndex`] to attach via [`ParquetFile::with_page_index`].
+impl ParquetFile {
+    /// Creates a pull-driven [`PageIndexLoader`] for the requested
+    /// `(row_group, leaf, kind)` targets under `policy`.
+    ///
+    /// Fails with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// if any target references a non-existent row group or leaf column.
+    /// Duplicate targets are requested once, and targets without a recorded
+    /// location in the footer are skipped.
+    pub fn page_index_loader(
+        &self,
+        targets: &[(usize, usize, PageIndexKind)],
+        policy: IndexErrorPolicy,
+    ) -> Result<PageIndexLoader> {
+        PageIndexLoader::new(self, targets, policy)
+    }
+}
+
+/// Pull-driven state machine that loads and decodes selected
+/// `(row_group, leaf, PageIndexKind)` page indexes into a
+/// [`SparsePageIndex`].
 ///
-/// # Lifecycle
-///
-/// All index byte ranges are known from the footer at construction time, so
-/// `PageIndexLoader` issues a single round of requests and has no polling
-/// method:
-///
-/// 1. Construct with [`Self::new`].
-/// 2. Call [`Self::drain_requests`] once to take every pending [`IoRequest`]
-///    (coalescing them is up to the caller or an
-///    [`IoScheduler`](crate::IoScheduler)).
-/// 3. Track completion on the caller side, passing each answer to
-///    [`Self::complete`] or [`Self::fail`].
-/// 4. Once every drained request has been answered, consume the loader with
-///    [`Self::finish`] (strict) or [`Self::finish_lenient`] (drops failed or
-///    invalid indexes) and pass the result to
-///    [`ParquetFile::with_page_index`].
-///
-/// A target whose column chunk records no index of a requested kind emits no
-/// request. An index whose recorded range is negative, empty, ends past
-/// [`ParquetFile::file_size`], or overlaps another requested index is marked
-/// invalid and not requested (keeping decoded bytes bounded by the file size).
-/// Invalid indexes fail [`Self::finish`] and are omitted by
-/// [`Self::finish_lenient`].
+/// Construct via [`ParquetFile::page_index_loader`]. Each completed response is
+/// decoded immediately inside [`Self::complete`] and its raw [`Bytes`] are
+/// dropped before returning, so peak raw-byte retention is a single response.
+/// Once all requests settle, [`Self::poll_indexes`] returns `Ok(Some(index))`
+/// (or `Err` under [`IndexErrorPolicy::Fail`] without exposing a partial index)
+/// once; polling again after completion returns an error.
 #[derive(Debug)]
 pub struct PageIndexLoader {
+    policy: IndexErrorPolicy,
     entries: Vec<IndexEntry>,
-    /// The requests made and not drained yet.
+    decoded: SparsePageIndex,
+    /// Lowest entry index that has recorded an error under
+    /// [`IndexErrorPolicy::Fail`], so later entries can skip decoding while
+    /// earlier entries still preserve arrival-order-independent error location.
+    first_failure_idx: Option<usize>,
+    /// Requests made and not drained yet.
     requests: Vec<IoRequest>,
-    /// The entry of each request awaiting an answer.
+    /// Entry index of each request awaiting an answer.
     awaiting: HashMap<RequestId, usize>,
+    /// True once `poll_indexes` has delivered its terminal `Some` or `Err`.
+    consumed: bool,
+    /// Number of footer `scan_page_index_locations` calls performed at build time.
+    #[cfg(test)]
+    location_scans: usize,
 }
 
 impl PageIndexLoader {
-    /// A loader of the column indexes and/or offset indexes of `targets`,
-    /// pairs of `(row group, leaf column)` of `file`, whose ranges are checked
-    /// against its [`ParquetFile::file_size`]. Fails if a target does not
-    /// exist. A target named twice is loaded once.
-    pub fn new<F: AsRef<ParquetFile> + ?Sized>(
-        file: &F,
-        targets: &[(usize, usize)],
-        load_column_index: bool,
-        load_offset_index: bool,
-    ) -> Result<Self> {
-        let file = file.as_ref();
-        check_targets(file.footer_view(), targets)?;
-        let mut targets = targets.to_vec();
-        par1_ir::sort::sort(&mut targets);
-        targets.dedup();
-        Ok(Self::for_targets(
-            file,
-            targets
-                .into_iter()
-                .map(|(rg, col)| (rg, col, load_column_index, load_offset_index)),
-        ))
-    }
-
-    /// A loader for selected `(row_group, leaf, PageIndexKind)` targets,
-    /// skipping entries that have no recorded range.
-    pub(crate) fn for_kind_targets(
+    fn new(
         file: &ParquetFile,
         targets: &[(usize, usize, PageIndexKind)],
-    ) -> Self {
-        let mut grouped: Vec<(usize, usize, bool, bool)> = Vec::new();
-        for &(row_group, column, kind) in targets {
-            let (ci, oi) = match kind {
-                PageIndexKind::Column => (true, false),
-                PageIndexKind::Offset => (false, true),
-            };
-            if let Some(last) = grouped
-                .iter_mut()
-                .find(|(rg, col, _, _)| *rg == row_group && *col == column)
-            {
-                last.2 |= ci;
-                last.3 |= oi;
-            } else {
-                grouped.push((row_group, column, ci, oi));
-            }
-        }
-        Self::for_targets(file, grouped.into_iter())
+        policy: IndexErrorPolicy,
+    ) -> Result<Self> {
+        Self::new_with_cache(file, targets, policy, None, false)
     }
 
-    /// Whether any page index requests are pending or waiting.
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.requests.is_empty() || !self.awaiting.is_empty()
+    /// Creates a loader for `targets`, reusing decoded chunk metadata from
+    /// `cached` when present to avoid re-scanning raw footer bytes. When
+    /// `fail_on_footer_error` is true, footer `ColumnChunk` Thrift parse errors
+    /// propagate immediately while optional index range/overlap/payload errors
+    /// remain governed by `policy`.
+    pub(crate) fn new_with_cache(
+        file: &ParquetFile,
+        targets: &[(usize, usize, PageIndexKind)],
+        policy: IndexErrorPolicy,
+        cached: Option<&RowGroupChunkCache>,
+        fail_on_footer_error: bool,
+    ) -> Result<Self> {
+        check_index_targets(file.footer_view(), targets)?;
+        let mut sorted = targets.to_vec();
+        par1_ir::sort::sort(&mut sorted);
+        sorted.dedup();
+        Self::for_targets(
+            file,
+            sorted.into_iter(),
+            policy,
+            cached,
+            fail_on_footer_error,
+        )
     }
 
-    /// Whether any index entry was recorded on the target chunks.
-    pub(super) fn has_entries(&self) -> bool {
-        !self.entries.is_empty()
-    }
-
-    /// A loader of every index of `file`.
-    pub(super) fn for_all(file: &ParquetFile) -> Self {
+    /// Creates a loader for every recorded column and offset index of `file`.
+    pub(super) fn for_all(file: &ParquetFile, policy: IndexErrorPolicy) -> Self {
         let num_columns = file.parquet_schema().num_columns();
-        let targets = (0..file.num_row_groups())
-            .flat_map(|rg| (0..num_columns).map(move |col| (rg, col, true, true)));
-        Self::for_targets(file, targets)
+        let targets = (0..file.num_row_groups()).flat_map(move |rg| {
+            (0..num_columns).flat_map(move |col| {
+                [
+                    (rg, col, PageIndexKind::Column),
+                    (rg, col, PageIndexKind::Offset),
+                ]
+            })
+        });
+        Self::for_targets(file, targets, policy, None, false)
+            .expect("for_targets only fails when fail_on_footer_error is true")
     }
 
-    /// A loader of the indexes requested by `targets`, given as distinct
-    /// `(row_group, column, load_column_index, load_offset_index)` tuples.
+    /// Creates a loader for distinct `(row_group, column, kind)` targets.
     fn for_targets(
         file: &ParquetFile,
-        targets: impl Iterator<Item = (usize, usize, bool, bool)>,
-    ) -> Self {
+        targets: impl Iterator<Item = (usize, usize, PageIndexKind)>,
+        policy: IndexErrorPolicy,
+        cached_chunks: Option<&RowGroupChunkCache>,
+        fail_on_footer_error: bool,
+    ) -> Result<Self> {
         let footer = file.footer_view();
         let file_size = file.file_size();
         let leaves = footer.schema().columns();
         let mut entries = Vec::new();
-        for (row_group, column, load_column_index, load_offset_index) in targets {
-            let chunk = (row_group < footer.num_row_groups())
-                .then(|| footer.row_group(row_group))
-                .filter(|rg| column < rg.num_columns())
-                .and_then(|rg| rg.try_column(column).ok());
-            let (Some(chunk), Some(leaf)) = (chunk, leaves.get(column)) else {
+        let mut last_loc: Option<((usize, usize), ChunkIndexLocations)> = None;
+        #[cfg(test)]
+        let mut location_scans = 0usize;
+        for (row_group, column, kind) in targets {
+            let Some(leaf) = leaves.get(column) else {
                 continue;
             };
-            let mut push = |kind, range: Result<Option<Range<u64>>>| {
-                let (range, problem) = match range {
-                    Ok(None) => return,
-                    Ok(Some(range)) if range.is_empty() => (range, Some("is empty".to_string())),
-                    Ok(Some(range)) if range.end > file_size => (
-                        range,
-                        Some(format!("ends past the end of the {file_size}-byte file")),
-                    ),
-                    Ok(Some(range)) => (range, None),
-                    Err(e) => {
-                        entries.push(IndexEntry {
-                            row_group,
-                            column,
-                            kind,
-                            range: 0..0,
-                            state: IndexState::Failed(e),
-                        });
-                        return;
-                    }
-                };
-                let mut entry = IndexEntry {
-                    row_group,
-                    column,
-                    kind,
-                    range,
-                    state: IndexState::Waiting,
-                };
-                if let Some(problem) = problem {
-                    entry.state = IndexState::Failed(ParquetError::general_fmt(format_args!(
-                        "{} {problem}",
-                        entry.describe()
-                    )));
-                }
-                entries.push(entry);
+            if row_group >= footer.num_row_groups() {
+                continue;
+            }
+            let target_kind = match kind {
+                PageIndexKind::Column => IndexTargetKind::Column(Arc::clone(leaf)),
+                PageIndexKind::Offset => IndexTargetKind::Offset,
             };
-            if load_column_index {
-                push(
-                    IndexKind::Column(Arc::clone(leaf)),
-                    column_index_range(chunk.as_borrowed()),
-                );
+            let loc = if let Some((key, cached)) = last_loc
+                && key == (row_group, column)
+            {
+                Ok(cached)
+            } else if let Some(chunk) = cached_chunks.and_then(|c| c.get_cached(row_group, column))
+            {
+                let loc = ChunkIndexLocations {
+                    column_index_offset: chunk.column_index_offset(),
+                    column_index_length: chunk.column_index_length(),
+                    offset_index_offset: chunk.offset_index_offset(),
+                    offset_index_length: chunk.offset_index_length(),
+                };
+                last_loc = Some(((row_group, column), loc));
+                Ok(loc)
+            } else {
+                #[cfg(test)]
+                {
+                    location_scans += 1;
+                }
+                let res = footer.scan_page_index_locations(row_group, column);
+                if let Ok(loc) = res {
+                    last_loc = Some(((row_group, column), loc));
+                }
+                res
+            };
+            let loc = match loc {
+                Ok(loc) => loc,
+                Err(e) => {
+                    if fail_on_footer_error {
+                        return Err(e);
+                    }
+                    entries.push(IndexEntry {
+                        row_group,
+                        column,
+                        kind: target_kind,
+                        range: 0..0,
+                        state: IndexState::Failed(e),
+                    });
+                    continue;
+                }
+            };
+            let range = match kind {
+                PageIndexKind::Column => loc.column_index_range(),
+                PageIndexKind::Offset => loc.offset_index_range(),
+            };
+            let (range, problem) = match range {
+                Ok(None) => continue,
+                Ok(Some(range)) if range.is_empty() => (range, Some("is empty".to_string())),
+                Ok(Some(range)) if range.end > file_size => (
+                    range,
+                    Some(format!("ends past the end of the {file_size}-byte file")),
+                ),
+                Ok(Some(range)) => (range, None),
+                Err(e) => {
+                    entries.push(IndexEntry {
+                        row_group,
+                        column,
+                        kind: target_kind,
+                        range: 0..0,
+                        state: IndexState::Failed(e),
+                    });
+                    continue;
+                }
+            };
+            let mut entry = IndexEntry {
+                row_group,
+                column,
+                kind: target_kind,
+                range,
+                state: IndexState::Waiting,
+            };
+            if let Some(problem) = problem {
+                entry.state = IndexState::Failed(ParquetError::general_fmt(format_args!(
+                    "{} {problem}",
+                    entry.describe()
+                )));
             }
-            if load_offset_index {
-                push(IndexKind::Offset, offset_index_range(chunk.as_borrowed()));
-            }
+            entries.push(entry);
         }
         fail_overlapping(&mut entries);
 
+        let first_failure_idx = entries
+            .iter()
+            .position(|e| matches!(e.state, IndexState::Failed(_)));
+
         let mut requests = Vec::new();
         let mut awaiting = HashMap::new();
-        for (i, entry) in entries.iter().enumerate() {
-            if matches!(entry.state, IndexState::Waiting) {
-                let kind = match entry.kind {
-                    IndexKind::Column(_) => RangeKind::ColumnIndex,
-                    IndexKind::Offset => RangeKind::OffsetIndex,
-                };
-                let request = new_request(
-                    entry.range.clone(),
-                    kind,
-                    Some((entry.row_group, entry.column)),
-                );
-                awaiting.insert(request.id, i);
-                requests.push(request);
+        // Under `Fail`, if any target already failed location/overlap checks at
+        // construction, avoid issuing needless storage reads for the remaining
+        // targets; `poll_indexes` will surface the error immediately.
+        if !(policy == IndexErrorPolicy::Fail && first_failure_idx.is_some()) {
+            for (i, entry) in entries.iter().enumerate() {
+                if matches!(entry.state, IndexState::Waiting) {
+                    let kind = match entry.kind {
+                        IndexTargetKind::Column(_) => RangeKind::ColumnIndex,
+                        IndexTargetKind::Offset => RangeKind::OffsetIndex,
+                    };
+                    let request = new_request(
+                        entry.range.clone(),
+                        kind,
+                        Some((entry.row_group, entry.column)),
+                    );
+                    awaiting.insert(request.id, i);
+                    requests.push(request);
+                }
             }
         }
-        Self {
+        Ok(Self {
+            policy,
             entries,
+            decoded: SparsePageIndex::default(),
+            first_failure_idx,
             requests,
             awaiting,
-        }
+            consumed: false,
+            #[cfg(test)]
+            location_scans,
+        })
+    }
+
+    /// Approximate heap bytes already decoded into this loader's accumulator.
+    #[inline]
+    pub(crate) fn decoded_memory_size(&self) -> usize {
+        self.decoded.memory_size()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn location_scans(&self) -> usize {
+        self.location_scans
+    }
+
+    /// Whether at least one target had a recorded page-index location in the
+    /// footer (used by [`MetadataLoader`](super::MetadataLoader) to enforce
+    /// [`PageIndexPolicy::Required`](crate::PageIndexPolicy::Required)).
+    pub(super) fn has_recorded_entries(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    /// Whether any page-index requests are pending drain or awaiting completion.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.requests.is_empty() || !self.awaiting.is_empty()
     }
 
     /// Appends to `out` the requests made since the last call.
@@ -316,97 +404,121 @@ impl PageIndexLoader {
         out.append(&mut self.requests);
     }
 
-    /// Answers request `id` with its bytes. Fails if `data` is not as long
-    /// as the request's range, or `id` is not a request awaiting an answer.
+    /// Answers request `id` with its bytes, immediately decoding the page index
+    /// and dropping `data`.
+    ///
+    /// Fails if `data` is not as long as the request's range, or if `id` is
+    /// not awaiting an answer. Content decoding errors are recorded per target
+    /// and surfaced by [`Self::poll_indexes`] according to [`IndexErrorPolicy`].
     pub fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
-        let entry = self
-            .awaiting
-            .get(&id)
-            .and_then(|&i| self.entries.get_mut(i))
-            .ok_or_else(|| {
-                ParquetError::invalid_input_fmt(format_args!(
-                    "I/O request {id:?} does not await an answer from the page index loader"
-                ))
-            })?;
-        check_answer_len(id, &entry.range, &data)?;
-        entry.state = IndexState::Read(data);
+        let Some(&idx) = self.awaiting.get(&id) else {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "I/O request {id:?} does not await an answer from the page index loader"
+            )));
+        };
+        check_answer_len(id, &self.entries[idx].range, &data)?;
         self.awaiting.remove(&id);
+
+        if self.policy == IndexErrorPolicy::Fail
+            && self.first_failure_idx.is_some_and(|first| idx > first)
+        {
+            self.entries[idx].state = IndexState::Decoded;
+            return Ok(());
+        }
+
+        let target_out =
+            if self.policy == IndexErrorPolicy::Fail && self.first_failure_idx.is_some() {
+                None
+            } else {
+                Some(&mut self.decoded)
+            };
+        match self.entries[idx].decode_into(&data, target_out) {
+            Ok(()) => {
+                self.entries[idx].state = IndexState::Decoded;
+            }
+            Err(err) => {
+                self.entries[idx].state = IndexState::Failed(err);
+                if self.policy == IndexErrorPolicy::Fail {
+                    self.first_failure_idx =
+                        Some(self.first_failure_idx.map_or(idx, |f| f.min(idx)));
+                    self.decoded = SparsePageIndex::default();
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Reports that request `id` failed: [`Self::finish`] then fails with
-    /// the error, and [`Self::finish_lenient`] leaves out the indexes the
-    /// request held. An `id` not awaiting an answer is ignored.
+    /// Reports that request `id` failed.
+    ///
+    /// Under [`IndexErrorPolicy::Fail`], [`Self::poll_indexes`] returns the I/O
+    /// error once all targets settle; under [`IndexErrorPolicy::SkipInvalid`],
+    /// the target is omitted. An `id` not awaiting an answer is ignored.
     pub fn fail(&mut self, id: RequestId, error: io::Error) {
-        if let Some(entry) = self
-            .awaiting
-            .remove(&id)
-            .and_then(|i| self.entries.get_mut(i))
-        {
-            entry.state = IndexState::Failed(ParquetError::io(error));
+        if let Some(idx) = self.awaiting.remove(&id) {
+            let err = ParquetError::io(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", self.entries[idx].describe()),
+            ));
+            self.entries[idx].state = IndexState::Failed(err);
+            if self.policy == IndexErrorPolicy::Fail {
+                self.first_failure_idx = Some(self.first_failure_idx.map_or(idx, |f| f.min(idx)));
+                self.decoded = SparsePageIndex::default();
+            }
         }
     }
 
-    /// Whether a request awaits an answer.
-    pub(super) fn is_waiting(&self) -> bool {
-        !self.awaiting.is_empty()
-    }
-
-    /// Buffered raw page-index bytes held by this loader while waiting for
-    /// remaining requests.
-    pub(crate) fn decoded_memory_size(&self) -> usize {
-        self.entries
-            .iter()
-            .map(|entry| match &entry.state {
-                IndexState::Read(bytes) => bytes.len(),
-                IndexState::Waiting | IndexState::Failed(_) => 0,
-            })
-            .sum()
-    }
-
-    /// The page indexes, once every request is answered. Fails if one is
-    /// still waiting, or an index is invalid or its read failed.
-    pub fn finish(self) -> Result<SparsePageIndex> {
-        if self.is_waiting() {
-            return Err(ParquetError::general_fmt(format_args!(
-                "{} page index requests await an answer",
-                self.awaiting.len()
-            )));
+    /// Polls for the completed [`SparsePageIndex`].
+    ///
+    /// Returns `Ok(None)` while any target awaits an answer. Once all targets
+    /// have settled, returns `Ok(Some(index))` (or `Err` under
+    /// [`IndexErrorPolicy::Fail`] if any recorded target failed, never exposing
+    /// a partial result) exactly once. Polling again after completion returns
+    /// an error.
+    pub fn poll_indexes(&mut self) -> Result<Option<SparsePageIndex>> {
+        if self.consumed {
+            return Err(ParquetError::general(
+                "The page index loader already completed",
+            ));
         }
-        let mut out = SparsePageIndex::default();
-        for mut entry in self.entries {
-            match std::mem::replace(&mut entry.state, IndexState::Waiting) {
-                IndexState::Read(bytes) => entry.decode_into(&bytes, &mut out)?,
-                IndexState::Failed(err) => {
-                    if let par1_format::errors::ParquetErrorKind::Io(e) = err.kind() {
-                        return Err(ParquetError::io(io::Error::new(
-                            e.kind(),
-                            format!("{}: {e}", entry.describe()),
-                        )));
-                    }
+        if !self.awaiting.is_empty() {
+            return Ok(None);
+        }
+        self.consumed = true;
+        if self.policy == IndexErrorPolicy::Fail {
+            for entry in &mut self.entries {
+                if let IndexState::Failed(err) =
+                    std::mem::replace(&mut entry.state, IndexState::Decoded)
+                {
+                    self.decoded = SparsePageIndex::default();
                     return Err(err);
                 }
-                IndexState::Waiting => {
-                    return Err(ParquetError::general_fmt(format_args!(
-                        "{} was not read",
-                        entry.describe()
-                    )));
-                }
             }
         }
-        Ok(out)
+        Ok(Some(std::mem::take(&mut self.decoded)))
+    }
+}
+
+impl Requester for PageIndexLoader {
+    fn drain_requests(&mut self, out: &mut Vec<IoRequest>) {
+        PageIndexLoader::drain_requests(self, out);
     }
 
-    /// The page indexes that are answered and valid; the others are left out.
-    pub fn finish_lenient(self) -> SparsePageIndex {
-        let mut out = SparsePageIndex::default();
-        for entry in &self.entries {
-            if let IndexState::Read(bytes) = &entry.state {
-                // An invalid index is left out.
-                let _ = entry.decode_into(bytes, &mut out);
-            }
-        }
-        out
+    fn complete(&mut self, id: RequestId, data: Bytes) -> Result<()> {
+        PageIndexLoader::complete(self, id, data)
+    }
+
+    fn decline(&mut self, id: RequestId) -> Result<()> {
+        Err(ParquetError::invalid_input_fmt(format_args!(
+            "I/O request {id:?} of the page index loader is required and cannot be declined"
+        )))
+    }
+
+    fn fail(&mut self, id: RequestId, error: io::Error) {
+        PageIndexLoader::fail(self, id, error);
+    }
+
+    fn buffered_bytes(&self) -> u64 {
+        0
     }
 }
 
@@ -419,7 +531,6 @@ fn fail_overlapping(entries: &mut [IndexEntry]) {
         (entries[a].range.start, entries[a].range.end)
             < (entries[b].range.start, entries[b].range.end)
     });
-    // The entry with the furthest end so far.
     let mut furthest: Option<usize> = None;
     let mut overlapping = Vec::new();
     for &i in &order {

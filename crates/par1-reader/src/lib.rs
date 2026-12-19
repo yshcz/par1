@@ -120,8 +120,8 @@ pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter
 pub use scan::{MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason};
 pub use selection::{RowSelection, RowSelector};
 pub use settings::{
-    FetchPolicy, FieldMatching, FooterOptions, OpenOptions, PageIndexPolicy, Projection,
-    PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
+    FetchPolicy, FieldMatching, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy,
+    Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
 };
 
 // The types of the format that the reader's API takes and returns, so that a

@@ -26,7 +26,7 @@ pub(crate) mod page_index;
 pub(crate) mod schema;
 pub(crate) mod validate;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use par1_format::errors::{ParquetError, Result};
 pub use par1_format::metadata::ColumnChunk;
@@ -40,6 +40,35 @@ pub use self::page_index::{PageIndexKind, PageIndexProvider, SharedPageIndex, Sp
 pub use self::schema::LeafMapping;
 use self::schema::ir_options;
 use crate::settings::SchemaOptions;
+
+/// Single-flight cache for sorted structure offsets used by length-less Bloom
+/// filter bounds. Fast-path lookups are lock-free; cold initialization runs
+/// once across concurrent callers while allowing retries after errors.
+#[derive(Debug, Default)]
+struct BloomOffsetsCache {
+    offsets: OnceLock<Arc<[u64]>>,
+    init_lock: Mutex<()>,
+}
+
+impl BloomOffsetsCache {
+    #[inline]
+    fn get(&self) -> Option<&Arc<[u64]>> {
+        self.offsets.get()
+    }
+
+    fn get_or_try_init(&self, build: impl FnOnce() -> Result<Arc<[u64]>>) -> Result<Arc<[u64]>> {
+        if let Some(cached) = self.offsets.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = self.offsets.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let built = build()?;
+        let stored = self.offsets.get_or_init(|| Arc::clone(&built));
+        Ok(Arc::clone(stored))
+    }
+}
 
 /// Shared metadata of an opened Parquet file: its parsed footer, mapped native
 /// [`IrSchema`], [`LeafMapping`], file length bound, and optional
@@ -71,6 +100,7 @@ pub struct ParquetFile {
     leaf_mapping: Arc<LeafMapping>,
     page_index: Option<Arc<dyn PageIndexProvider>>,
     schema_options: Arc<SchemaOptions>,
+    bloom_offsets: Arc<BloomOffsetsCache>,
 }
 
 impl ParquetFile {
@@ -84,7 +114,13 @@ impl ParquetFile {
     pub fn from_footer(footer: ParquetFooter, options: SchemaOptions) -> Result<Self> {
         let key_values = footer.properties().key_value_metadata();
         let mapping = parquet_to_schema(footer.schema(), key_values, &ir_options(&options), None)?;
-        Self::from_mapping(footer, mapping, None, Arc::new(options))
+        Self::from_mapping(
+            footer,
+            mapping,
+            None,
+            Arc::new(options),
+            Arc::new(BloomOffsetsCache::default()),
+        )
     }
 
     /// Builds a [`ParquetFile`] from an existing [`FileMetadata`] (for example
@@ -138,7 +174,13 @@ impl ParquetFile {
         let footer = ParquetFooter::from_decoded(footer, file_size);
         let key_values = footer.properties().key_value_metadata();
         let mapping = parquet_to_schema(footer.schema(), key_values, &ir_options(&options), None)?;
-        Self::from_mapping(footer, mapping, page_index, Arc::new(options))
+        Self::from_mapping(
+            footer,
+            mapping,
+            page_index,
+            Arc::new(options),
+            Arc::new(BloomOffsetsCache::default()),
+        )
     }
 
     fn from_mapping(
@@ -146,12 +188,14 @@ impl ParquetFile {
         mapping: SchemaMapping,
         page_index: Option<Arc<dyn PageIndexProvider>>,
         schema_options: Arc<SchemaOptions>,
+        bloom_offsets: Arc<BloomOffsetsCache>,
     ) -> Result<Self> {
         Ok(Self {
             footer,
             leaf_mapping: Arc::new(LeafMapping::new(mapping)),
             page_index,
             schema_options,
+            bloom_offsets,
         })
     }
 
@@ -172,6 +216,24 @@ impl ParquetFile {
     #[inline]
     pub fn properties(&self) -> &FileProperties {
         self.footer.properties()
+    }
+
+    /// Sorted, deduplicated structure file offsets within `1..=file_size`,
+    /// built on first use for length-less Bloom filter upper-bound checks and
+    /// shared across clones of this [`ParquetFile`].
+    pub(crate) fn bloom_structure_offsets(&self) -> Result<Arc<[u64]>> {
+        self.bloom_offsets.get_or_try_init(|| {
+            Ok(self
+                .footer
+                .view()
+                .collect_structure_offsets(self.footer.file_size())?
+                .into())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bloom_structure_offsets_cached(&self) -> bool {
+        self.bloom_offsets.get().is_some()
     }
 
     /// Total row count recorded in the footer.
@@ -272,6 +334,7 @@ impl ParquetFile {
             mapping,
             self.page_index.clone(),
             Arc::clone(&self.schema_options),
+            Arc::clone(&self.bloom_offsets),
         )
     }
 
@@ -293,13 +356,18 @@ impl ParquetFile {
     }
 
     /// Approximate heap bytes retained by this file metadata: footer, mapping,
-    /// and attached page index.
+    /// shared Bloom boundary table (if initialized), and attached page index.
     pub fn memory_size(&self) -> usize {
         let page_index = self.page_index.as_ref().map_or(0, |p| p.memory_size());
+        let bloom_offsets = self
+            .bloom_offsets
+            .get()
+            .map_or(0, |o| size_of_val(o.as_ref()));
         self.footer.memory_size()
             + self.leaf_mapping.mapping().heap_size()
             + self.leaf_mapping.lookup_heap_size()
             + size_of::<SchemaOptions>()
+            + bloom_offsets
             + page_index
     }
 }

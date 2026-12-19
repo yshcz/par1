@@ -220,13 +220,13 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk, ColumnFilter, DynamicFilter,
-    FetchId, FetchPolicy, Filter, FilterOrder, FooterOptions, IoBudget, IoFetch, IoIntent,
-    IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind,
-    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader,
-    ParquetScan, Projection, PruningOptions, RangeKind, RequestId, RowGroupSpec, RowSelection,
-    RowSelector, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex, SkipReason,
-    SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
-    check_bloom_filter,
+    FetchId, FetchPolicy, Filter, FilterOrder, FooterOptions, IndexErrorPolicy, IoBudget, IoFetch,
+    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
+    PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter,
+    ParquetReader, ParquetScan, Projection, PruningOptions, RangeKind, RequestId, RowGroupSpec,
+    RowSelection, RowSelector, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex,
+    SkipReason, SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode,
+    VirtualColumn, check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -422,10 +422,13 @@ mod reader_tests {
         let _: fn(&'static str) -> ColumnSelector = col;
         let _: Option<(&dyn ColumnFilter, &dyn BatchFilter)> = None;
         let _: Option<(&dyn DynamicFilter, &dyn PageIndexProvider)> = None;
-        type Targets<'a> = &'a [(usize, usize)];
-        let _: fn(&ParquetFile, Targets, bool, bool) -> Result<PageIndexLoader> =
-            PageIndexLoader::new;
-        let _: fn(&ParquetFile, Targets) -> Result<BloomFilterLoader> = BloomFilterLoader::new;
+        type IndexTargets<'a> = &'a [(usize, usize, PageIndexKind)];
+        type BloomTargets<'a> = &'a [(usize, usize)];
+        let _: fn(&ParquetFile, IndexTargets<'_>, IndexErrorPolicy) -> Result<PageIndexLoader> =
+            ParquetFile::page_index_loader;
+        let _: fn(&ParquetFile, BloomTargets<'_>) -> Result<BloomFilterLoader> =
+            ParquetFile::bloom_filter_loader;
+        let _ = IndexErrorPolicy::Fail;
         // These helpers are available through the `reader` module.
         let _: Option<(
             reader::BloomFilterLoader,

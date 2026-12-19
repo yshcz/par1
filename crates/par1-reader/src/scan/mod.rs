@@ -256,11 +256,14 @@ pub struct ParquetScan {
     /// finishes or the row group is skipped/aborted. Always empty for eager
     /// footers.
     rg_chunks: RowGroupChunkCache,
-    /// Test-only counters for bloom lookahead and eager bitmap verification.
+    /// Test-only counters for bloom lookahead, lazy page-index location scans,
+    /// and eager bitmap verification.
     #[cfg(test)]
     last_bloom_lookahead_inspected: usize,
     #[cfg(test)]
     total_bloom_lookahead_inspected: usize,
+    #[cfg(test)]
+    total_page_index_location_scans: usize,
     #[cfg(test)]
     total_bitmap_verifications: usize,
 }
@@ -313,6 +316,8 @@ impl ParquetScan {
             last_bloom_lookahead_inspected: 0,
             #[cfg(test)]
             total_bloom_lookahead_inspected: 0,
+            #[cfg(test)]
+            total_page_index_location_scans: 0,
             #[cfg(test)]
             total_bitmap_verifications: 0,
         })

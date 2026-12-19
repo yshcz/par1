@@ -53,14 +53,16 @@ fn adapters_retain_dictionary_hints_and_sliced_selections() {
         stats.row_group_mins(&[0]).unwrap().data_type(),
         &DataType::Utf8
     );
-    assert!(
-        BloomFilterLoader::new(&metadata, &[])
-            .unwrap()
-            .poll_filters()
-            .unwrap()
-            .unwrap()
-            .is_empty()
-    );
+    let mut empty_bloom = metadata.bloom_filter_loader(&[]).unwrap();
+    assert!(empty_bloom.poll_filters().unwrap().unwrap().is_empty());
+    assert!(empty_bloom.poll_filters().is_err());
+
+    let mut empty_indexes = metadata
+        .page_index_loader(&[], IndexErrorPolicy::Fail)
+        .unwrap();
+    let idx = empty_indexes.poll_indexes().unwrap().unwrap();
+    assert!(!idx.has_column_indexes() && !idx.has_offset_indexes());
+    assert!(empty_indexes.poll_indexes().is_err());
 
     let selected = BooleanBuffer::from(vec![false, false, true, false, true]).slice(1, 4);
     let mut reader = metadata

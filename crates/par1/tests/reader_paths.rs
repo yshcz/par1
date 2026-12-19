@@ -75,8 +75,8 @@ macro_rules! check_module_paths {
 
     same_types!(reader, selection; RowSelection, RowSelector);
     same_types!(reader, settings;
-        FetchPolicy, FieldMatching, FooterOptions, OpenOptions, PageIndexPolicy, Projection,
-        PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
+        FetchPolicy, FieldMatching, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy,
+        Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
     );
     }};
 }
@@ -90,12 +90,12 @@ fn native_reader_module_paths() {
 fn reader_root_paths() {
     same_types!(par1, reader;
         BloomFilterLoader, ColumnCondition, ColumnSelector, FetchId, FetchPolicy, FieldMatching,
-        Filter, FilterOrder, FooterOptions, IoBudget, IoFetch, IoHints, IoIntent, IoRequest,
-        IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind,
-        PageIndexLoader, PageIndexPolicy, ParquetError, ParquetFile, ParquetFooter, ParquetScan,
-        Predicate, Projection, PruningOptions, RangeKind, RequestId, RowGroupSpec, RowSelection,
-        RowSelector, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions, SkipReason,
-        SparsePageIndex, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+        Filter, FilterOrder, FooterOptions, IndexErrorPolicy, IoBudget, IoFetch, IoHints, IoIntent,
+        IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
+        PageIndexKind, PageIndexLoader, PageIndexPolicy, ParquetError, ParquetFile, ParquetFooter,
+        ParquetScan, Predicate, Projection, PruningOptions, RangeKind, RequestId, RowGroupSpec,
+        RowSelection, RowSelector, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions,
+        SkipReason, SparsePageIndex, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
     );
     let _: fn(&'static str) -> par1::ColumnSelector = par1::col;
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;

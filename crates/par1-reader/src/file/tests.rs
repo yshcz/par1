@@ -219,3 +219,134 @@ fn projection_retains_physical_lookup_and_remaps_roots() {
     let requested = parquet_to_requested(&parquet, subset.schema(), FieldMatching::Name).unwrap();
     assert_eq!(requested.leaves(), [1]);
 }
+
+#[test]
+fn bloom_offsets_cache_is_single_flight_and_retries_after_error() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use par1_format::errors::ParquetError;
+
+    use super::BloomOffsetsCache;
+
+    // 1. Concurrent callers run the collector once and share one Arc<[u64]>.
+    let cache = Arc::new(BloomOffsetsCache::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&calls);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            cache
+                .get_or_try_init(|| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    Ok(Arc::from([16u64, 64, 128]))
+                })
+                .unwrap()
+        }));
+    }
+    let results: Vec<Arc<[u64]>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for r in &results[1..] {
+        assert!(Arc::ptr_eq(&results[0], r));
+    }
+
+    // 2. A failing initialization leaves the cache empty so a later caller can retry.
+    let retry_cache = Arc::new(BloomOffsetsCache::default());
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let retry_calls = Arc::new(AtomicUsize::new(0));
+    let err = retry_cache
+        .get_or_try_init(|| {
+            retry_calls.fetch_add(1, Ordering::SeqCst);
+            if should_fail.swap(false, Ordering::SeqCst) {
+                Err(ParquetError::general("transient failure"))
+            } else {
+                Ok(Arc::from([42u64]))
+            }
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("transient failure"));
+    assert!(retry_cache.get().is_none());
+
+    let ok = retry_cache
+        .get_or_try_init(|| {
+            retry_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::from([42u64]))
+        })
+        .unwrap();
+    assert_eq!(retry_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(&*ok, &[42u64]);
+    let second = retry_cache
+        .get_or_try_init(|| {
+            retry_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::from([99u64]))
+        })
+        .unwrap();
+    assert_eq!(retry_calls.load(Ordering::SeqCst), 2);
+    assert!(Arc::ptr_eq(&ok, &second));
+}
+
+#[test]
+fn parquet_file_bloom_structure_offsets_shared_across_threads_and_skipped_when_sized() {
+    use std::sync::{Arc, Barrier};
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, WriteOptions};
+
+    use crate::file::ParquetFile;
+    use crate::settings::OpenOptions;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(0..32))],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        schema,
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_bloom_filter(Some(BloomFilterOptions::new())),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let bytes = Bytes::from(out);
+
+    // Explicit `bloom_filter_length`: building a BloomFilterLoader never builds
+    // the structure-offset table.
+    let file = ParquetFile::open(&bytes, OpenOptions::new()).unwrap();
+    let _bf = file.bloom_filter_loader(&[(0, 0)]).unwrap();
+    assert!(
+        !file.bloom_structure_offsets_cached(),
+        "explicit bloom_filter_length must not initialize bloom_offsets"
+    );
+
+    // Concurrent `bloom_structure_offsets()` on cloned handles shares one buffer.
+    let threads = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let f = file.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            f.bloom_structure_offsets().unwrap()
+        }));
+    }
+    let results: Vec<Arc<[u64]>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(file.bloom_structure_offsets_cached());
+    assert!(!results[0].is_empty());
+    for r in &results[1..] {
+        assert!(Arc::ptr_eq(&results[0], r));
+    }
+}
