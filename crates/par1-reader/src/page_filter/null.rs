@@ -1,6 +1,6 @@
 //! Nullability predicate offload (`IsNull` / `IsNotNull`) over [`LeafCore`],
-//! exploiting page header metadata and uncompressed Data Page v2 levels before
-//! touching page value payloads.
+//! bypassing required columns outright and evaluating uncompressed Data Page
+//! v2 definition levels without decompressing page value payloads.
 
 use par1_format::errors::Result;
 use par1_ir::BitBuf;
@@ -11,29 +11,7 @@ use par1_kernel::bitpack::low_bits;
 use crate::leaf::LeafCore;
 use crate::leaf::header::{no_row_read, validate_sparse_location};
 use crate::leaf::slot::{PageSlot, PageStage};
-use crate::page::{DataHeader, DataKind};
-
-/// Returns whether a data page has a constant nullability result (`Some(true)`
-/// for all-null, `Some(false)` for all-non-null) known from header metadata
-/// alone, without reading or decompressing the page body.
-fn constant_page_nullability(nullable: bool, header: &DataHeader) -> Option<bool> {
-    if !nullable {
-        return Some(false);
-    }
-    match header.kind {
-        DataKind::V2 {
-            num_nulls: Some(0),
-            num_values,
-            ..
-        } if num_values as usize == header.rows => Some(false),
-        DataKind::V2 {
-            num_nulls: Some(nn),
-            num_values,
-            ..
-        } if nn == num_values && num_values as usize == header.rows => Some(true),
-        _ => None,
-    }
-}
+use crate::page::DataKind;
 
 /// Appends `IsNull` (`keep_nulls = true`) or `IsNotNull` (`keep_nulls = false`)
 /// bits for `n` rows whose validity bits were decoded into `scratch` with
@@ -93,10 +71,8 @@ pub(crate) fn filter_nulls_rows(core: &mut LeafCore, n: usize, keep_nulls: bool)
         let rows_left = page.rows_left();
         let k = (n - done).min(rows_left);
         if let PageStage::Parsed(p) = &page.stage {
-            if let Some(all_null) = constant_page_nullability(core.levels.is_nullable(), &p.header)
-            {
-                let bit = if all_null { keep_nulls } else { !keep_nulls };
-                out.append_n(k, bit);
+            if !core.levels.is_nullable() {
+                out.append_n(k, !keep_nulls);
                 core.advance_open_page(k)?;
                 done += k;
                 continue;

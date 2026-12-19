@@ -8,7 +8,7 @@ use par1_format::types::Encoding;
 use par1_ir::BitSlice;
 use par1_ir::bitmap::BitBuilder;
 use par1_kernel::levels::nested::{BoundRep, RepState, RowSkip};
-use par1_kernel::levels::{BoundLevel, LevelState};
+use par1_kernel::levels::{BoundLevel, Checkpoint, LevelState};
 use par1_kernel::rle::HybridState;
 
 use crate::leaf::sparse_dict::push_dict_key_slots;
@@ -778,6 +778,24 @@ impl LevelsPage {
         self.levels
             .bind(self.buffer.as_slice())
             .skip_max_runs(limit)
+    }
+
+    /// Returns `Ok(true)` and advances `n` levels if all `n` levels equal
+    /// `max_def` (zero nulls); otherwise leaves the level cursor unchanged and
+    /// returns `Ok(false)`.
+    #[inline]
+    pub(crate) fn try_skip_all_valid(&mut self, n: usize) -> Result<bool> {
+        let data = self.buffer.as_slice();
+        self.levels.bind(data).checkpoint(|lv| {
+            if lv.count_max(n)? == n {
+                Ok(Checkpoint::Keep(true))
+            } else {
+                Ok(Checkpoint::Rewind {
+                    advance: 0,
+                    value: false,
+                })
+            }
+        })
     }
 
     #[cfg(test)]

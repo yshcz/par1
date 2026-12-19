@@ -180,14 +180,9 @@ pub(crate) enum DataKind {
     V2 {
         rep_levels_len: usize,
         def_levels_len: usize,
-        /// The values (levels) of the page, as its header gives them.
-        num_values: u32,
         /// The rows of the page, as its header gives them: a page of a
         /// column with repetition starts at a row and ends at its end.
         num_rows: u32,
-        /// The nulls of the page, as its header gives them (`None` when
-        /// negative/unknown on the wire).
-        num_nulls: Option<u32>,
     },
 }
 
@@ -473,9 +468,7 @@ fn data_header_from(
                 kind: DataKind::V2 {
                     rep_levels_len,
                     def_levels_len,
-                    num_values: d.num_values,
                     num_rows: d.num_rows,
-                    num_nulls: d.num_nulls,
                 },
                 location,
             })

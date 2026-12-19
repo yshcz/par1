@@ -19,16 +19,18 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::types::Encoding;
+use par1_ir::bit::BitChunks;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::{BitBuf, IrColumn, IrData, RawBuf};
+use par1_kernel::bitpack::low_bits;
 
 use super::{DictFilterMode, FilterStep};
 use crate::filter::compile::BytesPred;
 use crate::leaf::LeafCore;
 use crate::leaf::header::validate_sparse_location;
 use crate::leaf::slot::{PageSlot, PageStage};
-use crate::page::{DataHeader, DataKind, PageBuffer};
-use crate::selection::WindowSelection;
+use crate::page::{DataKind, PageBuffer};
+use crate::selection::{SelectionView, WindowSelection};
 use crate::value::bytes::Utf8Policy;
 use crate::value::dict_filter::{DictCacheKey, DictFilterState, DictMaskCache, is_dict_encoding};
 use crate::value::dict_scan::DictMatchCtl;
@@ -93,22 +95,67 @@ pub(super) fn retained_dictionary_bytes(column: &IrColumn, body: &PageBuffer) ->
 }
 
 /// Returns whether a dictionary-encoded data page has zero matching rows
-/// (including nulls) and can be bypassed without decompressing or CRC checks.
-fn can_whole_page_skip(nullable: bool, header: &DataHeader, cache: &DictMaskCache) -> bool {
-    if cache.match_count() > 0 {
-        return false;
+/// (including nulls) known from schema and dictionary alone, without reading
+/// or decompressing the page body.
+fn can_whole_page_skip(nullable: bool, cache: &DictMaskCache) -> bool {
+    cache.match_count() == 0 && (!cache.passes_null() || !nullable)
+}
+
+/// Appends `(!valid) & sel` for `n` rows whose validity bits were decoded into
+/// `scratch` with `nulls` nulls.
+fn append_selected_null_mask(
+    nulls: usize,
+    n: usize,
+    scratch: &BitBuilder,
+    sel: SelectionView<'_>,
+    out: &mut BitBuilder,
+) {
+    if nulls == 0 {
+        out.append_n(n, false);
+        return;
     }
-    if !cache.passes_null() || !nullable {
-        return true;
+    match sel {
+        SelectionView::Empty(_) => out.append_n(n, false),
+        SelectionView::All(_) => {
+            if nulls == n {
+                out.append_n(n, true);
+            } else {
+                let chunks = BitChunks::new(scratch.as_slice(), 0, n);
+                for w in &chunks {
+                    out.append_word(!w, 64);
+                }
+                let rem = chunks.remainder_len();
+                if rem > 0 {
+                    out.append_word(!chunks.remainder_bits() & low_bits(rem as u32), rem);
+                }
+            }
+        }
+        SelectionView::Mask(mask) => {
+            if nulls == n {
+                let chunks = mask.bit_chunks();
+                for w in &chunks {
+                    out.append_word(w, 64);
+                }
+                let rem = chunks.remainder_len();
+                if rem > 0 {
+                    out.append_word(chunks.remainder_bits(), rem);
+                }
+            } else {
+                let val_chunks = BitChunks::new(scratch.as_slice(), 0, n);
+                let sel_chunks = mask.bit_chunks();
+                for (vw, sw) in val_chunks.iter().zip(sel_chunks.iter()) {
+                    out.append_word(!vw & sw, 64);
+                }
+                let rem = val_chunks.remainder_len();
+                if rem > 0 {
+                    out.append_word(
+                        !val_chunks.remainder_bits() & sel_chunks.remainder_bits(),
+                        rem,
+                    );
+                }
+            }
+        }
     }
-    matches!(
-        header.kind,
-        DataKind::V2 {
-            num_nulls: Some(0),
-            num_values,
-            ..
-        } if num_values as usize == header.rows
-    )
 }
 
 /// Looks up or computes the [`DictMaskCache`] for `key` on this chunk's
@@ -421,14 +468,15 @@ pub(crate) fn filter_dict_rows(
 
         let page_rows = core.page.as_ref().expect("checked").rows_left();
         let k = (n - done).min(page_rows);
+        let zero_match_nullable_null_passes =
+            cache.match_count() == 0 && cache.passes_null() && core.levels.is_nullable();
         match &core.page.as_ref().expect("checked").stage {
             PageStage::Parsed(_) | PageStage::LevelsOpened(_) => {
                 let page = core.page.as_mut().expect("checked");
-                let header = page.unmaterialized_header().expect("checked");
                 let skip_for_sel = mode == DictFilterMode::Consume
                     && PageExtent::classify(sel_view, done, k, k == page_rows, false, true)
                         .is_hole();
-                if can_whole_page_skip(core.levels.is_nullable(), header, &cache) || skip_for_sel {
+                if can_whole_page_skip(core.levels.is_nullable(), &cache) || skip_for_sel {
                     out.append_n(k, false);
                     if let PageStage::LevelsOpened(p) = &mut page.stage
                         && k < page_rows
@@ -439,6 +487,51 @@ pub(crate) fn filter_dict_rows(
                     core.advance_open_page(k)?;
                     done += k;
                     continue;
+                }
+                if zero_match_nullable_null_passes {
+                    if let PageStage::Parsed(p) = &page.stage
+                        && let DataKind::V2 {
+                            rep_levels_len,
+                            def_levels_len,
+                            ..
+                        } = p.header.kind
+                    {
+                        let page = core.page.take().expect("checked");
+                        let rows_consumed = page.rows_consumed;
+                        let PageStage::Parsed(p) = page.stage else {
+                            unreachable!()
+                        };
+                        core.load_v2_levels_only(
+                            p.header,
+                            rep_levels_len,
+                            def_levels_len,
+                            rows_consumed,
+                        )?;
+                        continue;
+                    }
+                    if let PageStage::LevelsOpened(p) = &mut page.stage {
+                        if mode == DictFilterMode::Consume {
+                            let scratch = core.levels.bits_mut();
+                            scratch.truncate(0);
+                            let nulls = p.decode_validity(k, scratch)?;
+                            append_selected_null_mask(
+                                nulls,
+                                k,
+                                scratch,
+                                sel_view.subslice(done, k),
+                                &mut out,
+                            );
+                            core.advance_open_page(k)?;
+                            done += k;
+                            continue;
+                        }
+                        if p.try_skip_all_valid(k)? {
+                            out.append_n(k, false);
+                            core.advance_open_page(k)?;
+                            done += k;
+                            continue;
+                        }
+                    }
                 }
                 match mode {
                     DictFilterMode::PruneOnly => {
