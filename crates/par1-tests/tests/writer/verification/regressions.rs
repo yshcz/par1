@@ -715,17 +715,19 @@ fn page_level_metadata_matches_reference() {
     }
 }
 
-/// A schema without columns is accepted or rejected, but does not panic.
+/// A schema without columns preserves its row count cleanly.
 #[test]
 fn empty_schema() {
     let schema = Arc::new(Schema::empty());
     let options = RecordBatchOptions::new().with_row_count(Some(5));
     let batch = RecordBatch::try_new_with_options(Arc::clone(&schema), vec![], &options).unwrap();
 
-    if let Ok(mut w) = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)) {
-        let _ = w.write(&batch);
-        let _ = w.finish();
-    }
+    let mut w = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
+    w.write(&batch).unwrap();
+    let meta = w.finish().unwrap();
+    assert_eq!(meta.num_rows(), 5);
+    assert_eq!(meta.row_groups().len(), 1);
+    assert_eq!(meta.row_groups()[0].num_rows(), 5);
 }
 
 /// All-null and single-value columns of every kind (empty dictionaries, keys

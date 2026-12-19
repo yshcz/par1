@@ -351,7 +351,8 @@ impl<W: Write> ParquetWriter<W> {
         start: usize,
         end: usize,
     ) -> Result<()> {
-        self.framer.start_row_group()?;
+        self.framer
+            .start_row_group_with_rows((end - start) as u64)?;
         let encoders = self
             .enc
             .encoders
@@ -374,7 +375,8 @@ impl<W: Write> ParquetWriter<W> {
             return Ok(());
         }
 
-        self.framer.start_row_group()?;
+        self.framer
+            .start_row_group_with_rows(self.enc.buffered_rows as u64)?;
         let encoders = self
             .enc
             .encoders
