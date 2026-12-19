@@ -728,3 +728,105 @@ fn uuid_never_truncates_statistics_or_column_index() {
     assert_eq!(f_ci.min_value(0).map(<[u8]>::len), Some(8));
     assert_eq!(f_ci.max_value(0).map(<[u8]>::len), Some(8));
 }
+
+#[test]
+fn zero_column_batches_preserve_num_rows_in_sync_and_async_writers() {
+    use par1_format::metadata::{MetadataOptions, decode_footer};
+
+    let schema = Arc::new(IrSchema::new(vec![]));
+    let empty_batch = |rows: usize| IrBatch::try_new(Arc::clone(&schema), vec![], rows).unwrap();
+
+    let run_both = |batches: &[usize], opts: WriteOptions, expected_rgs: &[i64]| {
+        let mut sync_w =
+            ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts.clone()).unwrap();
+        let mut async_w =
+            AsyncParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+
+        for &rows in batches {
+            let b = empty_batch(rows);
+            sync_w.write(&b).unwrap();
+            block_ready(async_w.write(&b)).unwrap();
+        }
+
+        let (sync_meta, sync_bytes) = sync_w.finish_into_inner().unwrap();
+        let (async_meta, async_bytes) = block_ready(async_w.finish_into_inner()).unwrap();
+
+        assert_eq!(sync_bytes, async_bytes);
+        let expected_total: i64 = expected_rgs.iter().sum();
+        assert_eq!(sync_meta.num_rows(), expected_total);
+        assert_eq!(async_meta.num_rows(), expected_total);
+
+        let footer = decode_footer(&sync_bytes, &MetadataOptions::new()).unwrap();
+        assert_eq!(footer.properties().num_rows(), expected_total);
+        let rg_rows: Vec<i64> = footer.row_groups().iter().map(|rg| rg.num_rows()).collect();
+        assert_eq!(rg_rows, expected_rgs);
+    };
+
+    // Single 10-row batch (buffered path).
+    run_both(&[10], WriteOptions::default(), &[10]);
+
+    // Multi-batch with max_row_group_rows (exercises both streamed and buffered paths).
+    run_both(
+        &[6, 4],
+        WriteOptions::new().with_max_row_group_rows(Some(4)),
+        &[4, 4, 2],
+    );
+
+    // Exact single-batch streaming path.
+    run_both(
+        &[10],
+        WriteOptions::new().with_max_row_group_rows(Some(10)),
+        &[10],
+    );
+
+    // Byte-budget splitting with 0-byte rows.
+    run_both(
+        &[10],
+        WriteOptions::new().with_max_row_group_bytes(Some(1024)),
+        &[10],
+    );
+
+    // Zero-row batch emits no row groups.
+    run_both(&[0], WriteOptions::default(), &[]);
+
+    // Explicit flush_row_group() mid-stream and empty flushes (sync and async).
+    let mut sync_w = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
+    let mut async_w = AsyncParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
+
+    sync_w.flush_row_group().unwrap();
+    block_ready(async_w.flush_row_group()).unwrap();
+    assert!(sync_w.row_groups().is_empty());
+
+    sync_w.write_leaves(3, &[]).unwrap();
+    block_ready(async_w.write_leaves(3, &[])).unwrap();
+    assert_eq!(sync_w.metrics().buffered_rows, 3);
+    assert_eq!(sync_w.metrics().rows_written, 0);
+
+    sync_w.flush_row_group().unwrap();
+    block_ready(async_w.flush_row_group()).unwrap();
+    assert_eq!(sync_w.metrics().buffered_rows, 0);
+    assert_eq!(sync_w.metrics().rows_written, 3);
+    assert_eq!(async_w.metrics().rows_written, 3);
+
+    // Second empty flush does not create a 0-row group.
+    sync_w.flush_row_group().unwrap();
+    block_ready(async_w.flush_row_group()).unwrap();
+    assert_eq!(sync_w.row_groups().len(), 1);
+
+    sync_w.write(&empty_batch(0)).unwrap();
+    block_ready(async_w.write(&empty_batch(0))).unwrap();
+    sync_w.write(&empty_batch(7)).unwrap();
+    block_ready(async_w.write(&empty_batch(7))).unwrap();
+
+    let (sync_meta, sync_bytes) = sync_w.finish_into_inner().unwrap();
+    let (async_meta, async_bytes) = block_ready(async_w.finish_into_inner()).unwrap();
+    assert_eq!(sync_bytes, async_bytes);
+    assert_eq!(sync_meta.num_rows(), 10);
+    assert_eq!(async_meta.num_rows(), 10);
+    let rg_rows: Vec<i64> = sync_meta
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows())
+        .collect();
+    assert_eq!(rg_rows, vec![3, 7]);
+}

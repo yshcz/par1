@@ -96,6 +96,10 @@ impl<W: AsyncWriteSink> AsyncFileFramer<W> {
         self.core.start_row_group()
     }
 
+    pub(super) fn start_row_group_with_rows(&mut self, rows: u64) -> Result<()> {
+        self.core.start_row_group_with_rows(rows)
+    }
+
     /// Validates and streams `chunk` into the open row group.
     ///
     /// Validation errors leave both `self` and `chunk` unchanged; sink I/O,

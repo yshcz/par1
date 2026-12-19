@@ -265,6 +265,18 @@ impl FramerCore {
 
     /// Starts the next row group.
     pub fn start_row_group(&mut self) -> Result<()> {
+        self.start_row_group_inner(None)
+    }
+
+    /// Starts the next row group with an explicit row count.
+    ///
+    /// Used by sequential writers so 0-column row groups retain their row
+    /// count and non-empty schemas verify every column chunk matches it.
+    pub(crate) fn start_row_group_with_rows(&mut self, rows: u64) -> Result<()> {
+        self.start_row_group_inner(Some(rows))
+    }
+
+    fn start_row_group_inner(&mut self, rows: Option<u64>) -> Result<()> {
         self.state.check_open()?;
 
         if self.open.is_some() {
@@ -282,7 +294,7 @@ impl FramerCore {
         self.open = Some(RowGroupWriteState {
             ordinal: i16::try_from(ordinal).ok(),
             file_offset: to_i64(self.offset)?,
-            rows: None,
+            rows,
             uncompressed_bytes: 0,
             columns: Vec::with_capacity(columns),
             bloom_filters: Vec::with_capacity(columns),
@@ -766,6 +778,11 @@ impl<W: Write> FileFramer<W> {
     pub fn start_row_group(&mut self) -> Result<()> {
         self.check_writable()?;
         self.core.start_row_group()
+    }
+
+    pub(crate) fn start_row_group_with_rows(&mut self, rows: u64) -> Result<()> {
+        self.check_writable()?;
+        self.core.start_row_group_with_rows(rows)
     }
 
     /// Appends the next column chunk of the open row group.

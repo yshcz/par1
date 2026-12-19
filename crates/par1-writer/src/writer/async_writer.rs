@@ -370,7 +370,8 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
             return Ok(());
         }
 
-        self.framer.start_row_group()?;
+        self.framer
+            .start_row_group_with_rows(self.enc.buffered_rows as u64)?;
         let encoders = self
             .enc
             .encoders

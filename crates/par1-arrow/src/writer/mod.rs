@@ -1620,4 +1620,103 @@ mod tests {
             &[10, 20, 10, 20]
         );
     }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn zero_column_record_batches_preserve_num_rows_on_write_and_read() {
+        use arrow_array::RecordBatchOptions;
+
+        let schema = Arc::new(Schema::empty());
+        let batch_n = |rows: usize| {
+            RecordBatch::try_new_with_options(
+                Arc::clone(&schema),
+                vec![],
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )
+            .unwrap()
+        };
+
+        let check_read = |bytes: Vec<u8>, expected_rgs: &[i64]| {
+            let expected_total: i64 = expected_rgs.iter().sum();
+            let bytes = bytes::Bytes::from(bytes);
+            let file =
+                crate::reader::ParquetFile::open(&bytes, crate::reader::OpenOptions::default())
+                    .unwrap();
+            assert_eq!(file.arrow_schema().fields().len(), 0);
+            assert_eq!(file.footer().properties().num_rows(), expected_total);
+            let rg_rows: Vec<i64> = file.footer().row_groups().map(|rg| rg.num_rows()).collect();
+            assert_eq!(rg_rows, expected_rgs);
+
+            for batch_size in [1024usize, 3] {
+                let batches: Vec<RecordBatch> = file
+                    .scan(crate::reader::ScanOptions::new().with_batch_size(batch_size))
+                    .unwrap()
+                    .into_reader(bytes.clone())
+                    .map(Result::unwrap)
+                    .collect();
+                let read_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(read_rows as i64, expected_total, "batch_size={batch_size}");
+                assert!(batches.iter().all(|b| b.num_columns() == 0));
+            }
+        };
+
+        for embed in [false, true] {
+            for (batches, opts, expected_rgs) in [
+                (
+                    vec![10usize],
+                    WriteOptions::new().with_embed_arrow_schema(embed),
+                    vec![10i64],
+                ),
+                (
+                    vec![6, 4],
+                    WriteOptions::new()
+                        .with_max_row_group_rows(Some(4))
+                        .with_embed_arrow_schema(embed),
+                    vec![4, 4, 2],
+                ),
+                (
+                    vec![10],
+                    WriteOptions::new()
+                        .with_max_row_group_bytes(Some(1024))
+                        .with_embed_arrow_schema(embed),
+                    vec![10],
+                ),
+                (
+                    vec![0],
+                    WriteOptions::new().with_embed_arrow_schema(embed),
+                    vec![],
+                ),
+            ] {
+                let mut sync_w =
+                    ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts.clone())
+                        .unwrap();
+                let mut async_w =
+                    AsyncParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts)
+                        .unwrap();
+                for rows in batches {
+                    let b = batch_n(rows);
+                    sync_w.write(&b).unwrap();
+                    block_ready(async_w.write(&b)).unwrap();
+                }
+                let (sync_meta, sync_bytes) = sync_w.finish_into_inner().unwrap();
+                let (async_meta, async_bytes) = block_ready(async_w.finish_into_inner()).unwrap();
+                assert_eq!(sync_bytes, async_bytes);
+                let expected_total: i64 = expected_rgs.iter().sum();
+                assert_eq!(sync_meta.num_rows(), expected_total);
+                assert_eq!(async_meta.num_rows(), expected_total);
+                check_read(sync_bytes, &expected_rgs);
+            }
+        }
+
+        // Explicit mid-stream flush_row_group() and empty flush.
+        let mut w = ParquetWriter::try_new(Vec::new(), Arc::clone(&schema)).unwrap();
+        w.flush_row_group().unwrap();
+        w.write(&batch_n(3)).unwrap();
+        w.flush_row_group().unwrap();
+        w.flush_row_group().unwrap();
+        w.write(&batch_n(7)).unwrap();
+        let (meta, bytes) = w.finish_into_inner().unwrap();
+        assert_eq!(meta.num_rows(), 10);
+        check_read(bytes, &[3, 7]);
+    }
 }
