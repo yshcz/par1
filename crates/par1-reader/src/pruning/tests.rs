@@ -110,7 +110,7 @@ fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
 }
 
 use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg};
-use crate::filter::{ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder, ScalarValue};
+use crate::filter::{ColumnSelector, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue};
 use crate::metadata::{PageIndexProvider, PreparedMetadata, SchemaOptions, Utf8Mode};
 use crate::settings::Projection;
 
@@ -144,7 +144,7 @@ impl PageIndexProvider for TestPageIndex {
 
 struct TestDynamicFilter {
     generation: AtomicU64,
-    pred: Mutex<Option<ColumnPred>>,
+    pred: Mutex<Option<Predicate>>,
 }
 
 impl TestDynamicFilter {
@@ -155,7 +155,7 @@ impl TestDynamicFilter {
         })
     }
 
-    fn update(&self, pred: ColumnPred) {
+    fn update(&self, pred: Predicate) {
         *self.pred.lock().unwrap() = Some(pred);
         self.generation.fetch_add(1, AtomicOrdering::Release);
     }
@@ -166,7 +166,7 @@ impl DynamicFilter for TestDynamicFilter {
         self.generation.load(AtomicOrdering::Acquire)
     }
 
-    fn current(&self) -> Option<ColumnPred> {
+    fn current(&self) -> Option<Predicate> {
         self.pred.lock().unwrap().clone()
     }
 }
@@ -247,13 +247,13 @@ fn compile_for_meta(meta: &PreparedMetadata, filters: &[Filter], utf8_replace: b
 fn eval_single_predicate(
     meta: &PreparedMetadata,
     rg_idx: usize,
-    pred: ColumnPred,
+    pred: Predicate,
     null_allowed: bool,
     utf8_replace: bool,
     policy: StatisticsTrustPolicy,
 ) -> PruningResult {
     let filters = vec![Filter::Pred {
-        target: ColumnTarget::Leaf(0),
+        column: ColumnSelector::Leaf(0),
         pred,
         null_allowed,
     }];
@@ -309,7 +309,7 @@ fn parquet_686_legacy_decimal_flba_distrusted() {
     let res = eval_single_predicate(
         &meta,
         0,
-        ColumnPred::Eq(ScalarValue::Int128(128)),
+        Predicate::Eq(ScalarValue::Int128(128)),
         false,
         false,
         StatisticsTrustPolicy::SpecCompliant,
@@ -410,7 +410,7 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
         eval_single_predicate(
             &corrupt_meta,
             0,
-            ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
+            Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant,
@@ -421,7 +421,7 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
         eval_single_predicate(
             &corrupt_meta,
             0,
-            ColumnPred::IsNotNull,
+            Predicate::IsNotNull,
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant,
@@ -440,7 +440,7 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
         eval_single_predicate(
             &corrupt_meta,
             0,
-            ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
+            Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
             false,
             false,
             StatisticsTrustPolicy::IgnoreWriterWorkarounds,
@@ -466,7 +466,7 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
             eval_single_predicate(
                 &ok_meta,
                 0,
-                ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
+                Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
                 false,
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
@@ -599,7 +599,7 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
             eval_single_predicate(
                 &meta,
                 0,
-                ColumnPred::Eq(ScalarValue::Int64(99)),
+                Predicate::Eq(ScalarValue::Int64(99)),
                 false,
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
@@ -625,7 +625,7 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
         eval_single_predicate(
             &ok_meta,
             0,
-            ColumnPred::Eq(ScalarValue::Int64(99)),
+            Predicate::Eq(ScalarValue::Int64(99)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant,
@@ -712,7 +712,7 @@ fn empty_byte_array_decimal_decodes_as_zero_without_panic() {
         eval_single_predicate(
             &meta,
             0,
-            ColumnPred::Eq(ScalarValue::Int128(-1)),
+            Predicate::Eq(ScalarValue::Int128(-1)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant,
@@ -756,8 +756,8 @@ fn float_nan_not_eq_and_not_in_require_known_zero_nan_count() {
         SchemaOptions::default(),
     );
 
-    let not_eq_5 = ColumnPred::NotEq(ScalarValue::Float32(5.0));
-    let not_in_5 = ColumnPred::NotIn(Arc::from([ScalarValue::Float32(5.0)]));
+    let not_eq_5 = Predicate::NotEq(ScalarValue::Float32(5.0));
+    let not_in_5 = Predicate::NotIn(Arc::from([ScalarValue::Float32(5.0)]));
 
     // Unknown nan_count -> MUST stay Partial (NaN satisfies != 5.0).
     assert_eq!(
@@ -849,7 +849,7 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
         eval_single_predicate(
             &meta,
             0,
-            ColumnPred::Eq(ScalarValue::Float32(0.0)),
+            Predicate::Eq(ScalarValue::Float32(0.0)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant,
@@ -860,7 +860,7 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
         eval_single_predicate(
             &meta,
             0,
-            ColumnPred::Range {
+            Predicate::Range {
                 lower: Some((ScalarValue::Float32(0.0), false)),
                 upper: None,
             },
@@ -876,7 +876,7 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
         eval_single_predicate(
             &meta,
             1,
-            ColumnPred::Eq(ScalarValue::Float32(5.0)),
+            Predicate::Eq(ScalarValue::Float32(5.0)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant,
@@ -887,7 +887,7 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
         eval_single_predicate(
             &meta,
             1,
-            ColumnPred::NotEq(ScalarValue::Float32(5.0)),
+            Predicate::NotEq(ScalarValue::Float32(5.0)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant,
@@ -972,7 +972,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
         eval_single_predicate(
             &meta,
             2,
-            ColumnPred::IsNotNull,
+            Predicate::IsNotNull,
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant
@@ -983,7 +983,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
         eval_single_predicate(
             &meta,
             2,
-            ColumnPred::Eq(ScalarValue::Float32(5.0)),
+            Predicate::Eq(ScalarValue::Float32(5.0)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant
@@ -994,7 +994,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
         eval_single_predicate(
             &meta,
             2,
-            ColumnPred::NotEq(ScalarValue::Float32(5.0)),
+            Predicate::NotEq(ScalarValue::Float32(5.0)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant
@@ -1005,7 +1005,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
         eval_single_predicate(
             &meta,
             2,
-            ColumnPred::NotEq(ScalarValue::Float32(5.0)),
+            Predicate::NotEq(ScalarValue::Float32(5.0)),
             true,
             false,
             StatisticsTrustPolicy::SpecCompliant
@@ -1018,7 +1018,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
         eval_single_predicate(
             &meta,
             3,
-            ColumnPred::IsNotNull,
+            Predicate::IsNotNull,
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant
@@ -1029,7 +1029,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
         eval_single_predicate(
             &meta,
             3,
-            ColumnPred::Eq(ScalarValue::Float32(5.0)),
+            Predicate::Eq(ScalarValue::Float32(5.0)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant
@@ -1040,7 +1040,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
         eval_single_predicate(
             &meta,
             3,
-            ColumnPred::NotEq(ScalarValue::Float32(5.0)),
+            Predicate::NotEq(ScalarValue::Float32(5.0)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant
@@ -1075,7 +1075,7 @@ fn open_range_bound_is_partial_not_all_matched() {
         eval_single_predicate(
             &meta,
             0,
-            ColumnPred::Range {
+            Predicate::Range {
                 lower: Some((ScalarValue::Int32(10), false)),
                 upper: Some((ScalarValue::Int32(20), true)),
             },
@@ -1091,7 +1091,7 @@ fn open_range_bound_is_partial_not_all_matched() {
         eval_single_predicate(
             &meta,
             0,
-            ColumnPred::Range {
+            Predicate::Range {
                 lower: Some((ScalarValue::Int32(10), true)),
                 upper: Some((ScalarValue::Int32(20), true)),
             },
@@ -1136,7 +1136,7 @@ fn utf8_replace_mode_disables_order_pruning_and_replacement_char_eq() {
         eval_single_predicate(
             &meta,
             0,
-            ColumnPred::Range {
+            Predicate::Range {
                 lower: None,
                 upper: Some((
                     ScalarValue::Bytes(Bytes::from("\u{10000}".as_bytes().to_vec())),
@@ -1155,7 +1155,7 @@ fn utf8_replace_mode_disables_order_pruning_and_replacement_char_eq() {
         eval_single_predicate(
             &meta,
             0,
-            ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"abc"))),
+            Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"abc"))),
             false,
             true,
             StatisticsTrustPolicy::SpecCompliant,
@@ -1168,7 +1168,7 @@ fn utf8_replace_mode_disables_order_pruning_and_replacement_char_eq() {
         eval_single_predicate(
             &meta,
             0,
-            ColumnPred::Eq(ScalarValue::Bytes(Bytes::from(
+            Predicate::Eq(ScalarValue::Bytes(Bytes::from(
                 "\u{FFFD}".as_bytes().to_vec()
             ))),
             false,
@@ -1212,7 +1212,7 @@ fn uint8_out_of_range_null_allowed_folds_to_is_null() {
         SchemaOptions::default(),
     );
 
-    let pred = ColumnPred::Eq(ScalarValue::Int64(-1));
+    let pred = Predicate::Eq(ScalarValue::Int64(-1));
     assert_eq!(
         eval_single_predicate(
             &meta,
@@ -1276,7 +1276,7 @@ fn float16_non_representable_and_int32_wrapping_to_uint8() {
         eval_single_predicate(
             &f16_meta,
             0,
-            ColumnPred::Eq(ScalarValue::Float32(1.0001)),
+            Predicate::Eq(ScalarValue::Float32(1.0001)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant,
@@ -1313,7 +1313,7 @@ fn float16_non_representable_and_int32_wrapping_to_uint8() {
         eval_single_predicate(
             &wrapped_meta,
             0,
-            ColumnPred::Eq(ScalarValue::Int32(0)),
+            Predicate::Eq(ScalarValue::Int32(0)),
             false,
             false,
             StatisticsTrustPolicy::SpecCompliant,
@@ -1370,7 +1370,7 @@ fn starts_with_pruning_and_all_ff_prefix() {
         SchemaOptions::default(),
     );
 
-    let foo = ColumnPred::StartsWith(Bytes::from_static(b"foo"));
+    let foo = Predicate::StartsWith(Bytes::from_static(b"foo"));
     assert_eq!(
         eval_single_predicate(
             &meta,
@@ -1405,7 +1405,7 @@ fn starts_with_pruning_and_all_ff_prefix() {
         PruningResult::AllMatched
     );
 
-    let ff = ColumnPred::StartsWith(Bytes::from_static(b"\xff\xff"));
+    let ff = Predicate::StartsWith(Bytes::from_static(b"\xff\xff"));
     assert_eq!(
         eval_single_predicate(
             &meta,
@@ -1648,16 +1648,16 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     // 1) All static filters AllMatched -> RowGroupStatsOutcome::AllMatched.
     let all_match_filters = vec![
         Filter::Pred {
-            target: ColumnTarget::Name("a".to_owned()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("a".to_owned()),
+            pred: Predicate::Range {
                 lower: Some((ScalarValue::Int32(0), true)),
                 upper: Some((ScalarValue::Int32(30), true)),
             },
             null_allowed: false,
         },
         Filter::Pred {
-            target: ColumnTarget::Name("b".to_owned()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("b".to_owned()),
+            pred: Predicate::Range {
                 lower: Some((ScalarValue::Int32(50), true)),
                 upper: None,
             },
@@ -1679,8 +1679,8 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     let mixed_filters = vec![
         all_match_filters[0].clone(),
         Filter::Pred {
-            target: ColumnTarget::Name("b".to_owned()),
-            pred: ColumnPred::Eq(ScalarValue::Int32(150)),
+            column: ColumnSelector::Name("b".to_owned()),
+            pred: Predicate::Eq(ScalarValue::Int32(150)),
             null_allowed: false,
         },
     ];
@@ -1698,14 +1698,14 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     // 3) DynamicColumn blocks AllMatched even when its snapshot matches,
     //    but excludes the row group when its snapshot proves AllExcluded.
     let dyn_source = TestDynamicFilter::new();
-    dyn_source.update(ColumnPred::Range {
+    dyn_source.update(Predicate::Range {
         lower: Some((ScalarValue::Int32(0), true)),
         upper: Some((ScalarValue::Int32(30), true)),
     });
     let dyn_filters = vec![
         all_match_filters[0].clone(),
         Filter::Dynamic {
-            target: ColumnTarget::Name("a".to_owned()),
+            column: ColumnSelector::Name("a".to_owned()),
             source: dyn_source.clone(),
         },
     ];
@@ -1721,7 +1721,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     assert_eq!(eval_dyn.matched_filters, vec![true, false]);
 
     // Tighten dynamic filter past RG max -> Excluded.
-    dyn_source.update(ColumnPred::Range {
+    dyn_source.update(Predicate::Range {
         lower: Some((ScalarValue::Int32(100), true)),
         upper: None,
     });
@@ -1763,16 +1763,16 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     // 5) Merged contradictory same-leaf filters (`a >= 25 AND a <= 15`) -> Excluded.
     let contradictory = vec![
         Filter::Pred {
-            target: ColumnTarget::Name("a".to_owned()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("a".to_owned()),
+            pred: Predicate::Range {
                 lower: Some((ScalarValue::Int32(25), true)),
                 upper: None,
             },
             null_allowed: false,
         },
         Filter::Pred {
-            target: ColumnTarget::Name("a".to_owned()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("a".to_owned()),
+            pred: Predicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int32(15), true)),
             },
@@ -1869,8 +1869,8 @@ fn page_index_null_allowed_retains_null_and_mixed_pages() {
     // Eq(50) with null_allowed = true: retains page 0 (all-null), page 1 (mixed, null_count=1),
     // and page 3 (in range); skips ONLY page 2 (out of range AND null_count == 0).
     let f_null_allowed = vec![Filter::Pred {
-        target: ColumnTarget::Name("x".into()),
-        pred: ColumnPred::Eq(ScalarValue::Int32(50)),
+        column: ColumnSelector::Name("x".into()),
+        pred: Predicate::Eq(ScalarValue::Int32(50)),
         null_allowed: true,
     }];
     let compiled = compile_for_meta(&meta, &f_null_allowed, false);
@@ -1974,8 +1974,8 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     )
     .with_page_index(Arc::clone(&pi));
     let not_eq_5 = vec![Filter::Pred {
-        target: ColumnTarget::Name("f".into()),
-        pred: ColumnPred::NotEq(ScalarValue::Float32(5.0)),
+        column: ColumnSelector::Name("f".into()),
+        pred: Predicate::NotEq(ScalarValue::Float32(5.0)),
         null_allowed: false,
     }];
     let compiled_td = compile_for_meta(&td_meta, &not_eq_5, false);
@@ -2014,8 +2014,8 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
         }
     );
     let eq_pos_zero = vec![Filter::Pred {
-        target: ColumnTarget::Name("f".into()),
-        pred: ColumnPred::Eq(ScalarValue::Float32(0.0)),
+        column: ColumnSelector::Name("f".into()),
+        pred: Predicate::Eq(ScalarValue::Float32(0.0)),
         null_allowed: false,
     }];
     let compiled_ieee_eq = compile_for_meta(&ieee_meta, &eq_pos_zero, false);
@@ -2068,8 +2068,8 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     )
     .with_page_index(Arc::new(pi_s));
     let lt_u10000 = vec![Filter::Pred {
-        target: ColumnTarget::Name("s".into()),
-        pred: ColumnPred::Range {
+        column: ColumnSelector::Name("s".into()),
+        pred: Predicate::Range {
             lower: None,
             upper: Some((
                 ScalarValue::Bytes(Bytes::from("\u{10000}".as_bytes().to_vec())),
@@ -2160,13 +2160,13 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
 
     let filters_two = vec![
         Filter::Pred {
-            target: ColumnTarget::Name("a".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int32(15)),
+            column: ColumnSelector::Name("a".into()),
+            pred: Predicate::Eq(ScalarValue::Int32(15)),
             null_allowed: false,
         },
         Filter::Pred {
-            target: ColumnTarget::Name("b".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int32(999)), // would exclude all if bad_oi_b were trusted!
+            column: ColumnSelector::Name("b".into()),
+            pred: Predicate::Eq(ScalarValue::Int32(999)), // would exclude all if bad_oi_b were trusted!
             null_allowed: false,
         },
     ];
@@ -2472,8 +2472,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     let in_partial = compile_for_meta(
         &meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("x".into()),
-            pred: ColumnPred::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
+            column: ColumnSelector::Name("x".into()),
+            pred: Predicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
             null_allowed: false,
         }],
         false,
@@ -2506,8 +2506,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     let in_all_miss = compile_for_meta(
         &meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("x".into()),
-            pred: ColumnPred::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(99)])),
+            column: ColumnSelector::Name("x".into()),
+            pred: Predicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(99)])),
             null_allowed: false,
         }],
         false,
@@ -2553,8 +2553,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     let eq_null_allowed = compile_for_meta(
         &meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("x".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int32(99)),
+            column: ColumnSelector::Name("x".into()),
+            pred: Predicate::Eq(ScalarValue::Int32(99)),
             null_allowed: true,
         }],
         false,
@@ -2600,18 +2600,18 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         &meta,
         &[
             Filter::Pred {
-                target: ColumnTarget::Name("u8".into()),
-                pred: ColumnPred::Eq(ScalarValue::Int32(5)),
+                column: ColumnSelector::Name("u8".into()),
+                pred: Predicate::Eq(ScalarValue::Int32(5)),
                 null_allowed: false,
             },
             Filter::Pred {
-                target: ColumnTarget::Name("dec_ba".into()),
-                pred: ColumnPred::Eq(ScalarValue::Int128(50)),
+                column: ColumnSelector::Name("dec_ba".into()),
+                pred: Predicate::Eq(ScalarValue::Int128(50)),
                 null_allowed: false,
             },
             Filter::Pred {
-                target: ColumnTarget::Name("flag".into()),
-                pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                column: ColumnSelector::Name("flag".into()),
+                pred: Predicate::Eq(ScalarValue::Bool(true)),
                 null_allowed: false,
             },
         ],
@@ -2646,8 +2646,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     let large_in_compiled = compile_for_meta(
         &meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("x".into()),
-            pred: ColumnPred::In(large_in),
+            column: ColumnSelector::Name("x".into()),
+            pred: Predicate::In(large_in),
             null_allowed: false,
         }],
         false,
@@ -2678,11 +2678,11 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
 
     // 6) DynamicColumn bloom miss -> DynamicExcluded!
     let dyn_src = TestDynamicFilter::new();
-    dyn_src.update(ColumnPred::Eq(ScalarValue::Int32(777)));
+    dyn_src.update(Predicate::Eq(ScalarValue::Int32(777)));
     let dyn_compiled = compile_for_meta(
         &meta,
         &[Filter::Dynamic {
-            target: ColumnTarget::Name("x".into()),
+            column: ColumnSelector::Name("x".into()),
             source: dyn_src,
         }],
         false,
@@ -2745,8 +2745,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     let ts_hit = compile_for_meta(
         &ts_meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("ts".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int64(42)),
+            column: ColumnSelector::Name("ts".into()),
+            pred: Predicate::Eq(ScalarValue::Int64(42)),
             null_allowed: false,
         }],
         false,
@@ -2768,8 +2768,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     let ts_miss = compile_for_meta(
         &ts_meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("ts".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int64(99)),
+            column: ColumnSelector::Name("ts".into()),
+            pred: Predicate::Eq(ScalarValue::Int64(99)),
             null_allowed: false,
         }],
         false,
@@ -2791,8 +2791,8 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     let ts_oob = compile_for_meta(
         &ts_meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("ts".into()),
-            pred: ColumnPred::In(Arc::from([
+            column: ColumnSelector::Name("ts".into()),
+            pred: Predicate::In(Arc::from([
                 ScalarValue::Int64(i64::from(i32::MAX) + 1),
                 ScalarValue::Int64(i64::from(i32::MIN) - 1),
             ])),
@@ -2944,20 +2944,20 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
             pages,
         );
         let dyn_src = TestDynamicFilter::new();
-        dyn_src.update(ColumnPred::Eq(ScalarValue::Int32(999)));
+        dyn_src.update(Predicate::Eq(ScalarValue::Int32(999)));
         let compiled_dyn = compile_for_meta(
             &meta,
             &[
                 Filter::Pred {
-                    target: ColumnTarget::Name("x".into()),
-                    pred: ColumnPred::Range {
+                    column: ColumnSelector::Name("x".into()),
+                    pred: Predicate::Range {
                         lower: Some((ScalarValue::Int32(10), true)),
                         upper: Some((ScalarValue::Int32(60), true)),
                     },
                     null_allowed: false,
                 },
                 Filter::Dynamic {
-                    target: ColumnTarget::Name("x".into()),
+                    column: ColumnSelector::Name("x".into()),
                     source: dyn_src,
                 },
             ],
@@ -3021,8 +3021,8 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
     let compiled = compile_for_meta(
         &meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("f".into()),
-            pred: ColumnPred::Eq(ScalarValue::Float64(0.0)),
+            column: ColumnSelector::Name("f".into()),
+            pred: Predicate::Eq(ScalarValue::Float64(0.0)),
             null_allowed: false,
         }],
         false,
@@ -3206,7 +3206,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             SchemaOptions::default(),
         );
 
-        let eval_rg = |rg: usize, pred: ColumnPred| {
+        let eval_rg = |rg: usize, pred: Predicate| {
             eval_single_predicate(
                 &meta,
                 rg,
@@ -3219,19 +3219,19 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
 
         // Conforming RG 0: Eq, NotEq, Range, In, NotIn all prune accurately.
         assert_eq!(
-            eval_rg(0, ColumnPred::Eq(ScalarValue::Int32(s.absent_low))),
+            eval_rg(0, Predicate::Eq(ScalarValue::Int32(s.absent_low))),
             PruningResult::AllExcluded,
             "{} Eq low miss",
             s.name
         );
         assert_eq!(
-            eval_rg(0, ColumnPred::Eq(ScalarValue::Int32(s.absent_high))),
+            eval_rg(0, Predicate::Eq(ScalarValue::Int32(s.absent_high))),
             PruningResult::AllExcluded,
             "{} Eq high miss",
             s.name
         );
         assert_eq!(
-            eval_rg(0, ColumnPred::NotEq(ScalarValue::Int32(s.absent_high))),
+            eval_rg(0, Predicate::NotEq(ScalarValue::Int32(s.absent_high))),
             PruningResult::AllMatched,
             "{} NotEq miss -> AllMatched",
             s.name
@@ -3239,7 +3239,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         assert_eq!(
             eval_rg(
                 0,
-                ColumnPred::Range {
+                Predicate::Range {
                     lower: Some((ScalarValue::Int32(s.dom_lo), true)),
                     upper: Some((ScalarValue::Int32(s.dom_hi), true)),
                 }
@@ -3251,7 +3251,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         assert_eq!(
             eval_rg(
                 0,
-                ColumnPred::Range {
+                Predicate::Range {
                     lower: Some((ScalarValue::Int32(s.absent_high), true)),
                     upper: None,
                 }
@@ -3263,7 +3263,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         assert_eq!(
             eval_rg(
                 0,
-                ColumnPred::In(Arc::from([
+                Predicate::In(Arc::from([
                     ScalarValue::Int32(s.absent_low),
                     ScalarValue::Int32(s.absent_high),
                 ]))
@@ -3275,7 +3275,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         assert_eq!(
             eval_rg(
                 0,
-                ColumnPred::NotIn(Arc::from([
+                Predicate::NotIn(Arc::from([
                     ScalarValue::Int32(s.absent_low),
                     ScalarValue::Int32(s.absent_high),
                 ]))
@@ -3287,13 +3287,13 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
 
         // Conforming singleton RG 1: Eq == present -> AllMatched, NotEq == present -> AllExcluded.
         assert_eq!(
-            eval_rg(1, ColumnPred::Eq(ScalarValue::Int32(s.present))),
+            eval_rg(1, Predicate::Eq(ScalarValue::Int32(s.present))),
             PruningResult::AllMatched,
             "{} singleton Eq -> AllMatched",
             s.name
         );
         assert_eq!(
-            eval_rg(1, ColumnPred::NotEq(ScalarValue::Int32(s.present))),
+            eval_rg(1, Predicate::NotEq(ScalarValue::Int32(s.present))),
             PruningResult::AllExcluded,
             "{} singleton NotEq -> AllExcluded",
             s.name
@@ -3302,14 +3302,14 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         // Adversarial out-of-domain & one-sided RGs (2, 3, 4, 5): MUST ALWAYS stay Partial!
         for bad_rg in [2usize, 3, 4, 5] {
             for pred in [
-                ColumnPred::Eq(ScalarValue::Int32(s.absent_low)),
-                ColumnPred::Eq(ScalarValue::Int32(s.absent_high)),
-                ColumnPred::NotEq(ScalarValue::Int32(s.absent_high)),
-                ColumnPred::Range {
+                Predicate::Eq(ScalarValue::Int32(s.absent_low)),
+                Predicate::Eq(ScalarValue::Int32(s.absent_high)),
+                Predicate::NotEq(ScalarValue::Int32(s.absent_high)),
+                Predicate::Range {
                     lower: Some((ScalarValue::Int32(s.absent_high), true)),
                     upper: None,
                 },
-                ColumnPred::In(Arc::from([
+                Predicate::In(Arc::from([
                     ScalarValue::Int32(s.absent_low),
                     ScalarValue::Int32(s.absent_high),
                 ])),
@@ -3369,18 +3369,18 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                 &page_specs,
             );
             for pred in [
-                ColumnPred::Eq(ScalarValue::Int32(s.present)),
-                ColumnPred::Range {
+                Predicate::Eq(ScalarValue::Int32(s.present)),
+                Predicate::Range {
                     lower: Some((ScalarValue::Int32(s.in_lo), true)),
                     upper: Some((ScalarValue::Int32(s.in_hi), true)),
                 },
-                ColumnPred::In(Arc::from([
+                Predicate::In(Arc::from([
                     ScalarValue::Int32(s.dom_lo),
                     ScalarValue::Int32(s.dom_hi),
                 ])),
             ] {
                 let filters = [Filter::Pred {
-                    target: ColumnTarget::Name(s.name.into()),
+                    column: ColumnSelector::Name(s.name.into()),
                     pred: pred.clone(),
                     null_allowed: false,
                 }];
@@ -3463,8 +3463,8 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             &mixed_specs,
         );
         let eq_present_filters = [Filter::Pred {
-            target: ColumnTarget::Name(s.name.into()),
-            pred: ColumnPred::Eq(ScalarValue::Int32(s.present)),
+            column: ColumnSelector::Name(s.name.into()),
+            pred: Predicate::Eq(ScalarValue::Int32(s.present)),
             null_allowed: false,
         }];
         let eq_present_compiled = compile_for_meta(&mixed_meta, &eq_present_filters, false);
@@ -3502,8 +3502,8 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         let bloom_hit = compile_for_meta(
             &meta,
             &[Filter::Pred {
-                target: ColumnTarget::Name(s.name.into()),
-                pred: ColumnPred::Eq(ScalarValue::Int32(s.present)),
+                column: ColumnSelector::Name(s.name.into()),
+                pred: Predicate::Eq(ScalarValue::Int32(s.present)),
                 null_allowed: false,
             }],
             false,
@@ -3511,8 +3511,8 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         let bloom_miss = compile_for_meta(
             &meta,
             &[Filter::Pred {
-                target: ColumnTarget::Name(s.name.into()),
-                pred: ColumnPred::In(Arc::from([
+                column: ColumnSelector::Name(s.name.into()),
+                pred: Predicate::In(Arc::from([
                     ScalarValue::Int32(s.in_lo + 1),
                     ScalarValue::Int32(s.in_hi - 1),
                 ])),
@@ -3654,8 +3654,8 @@ fn page_index_partial_selection_edge_cases() {
     let partial_res = run(
         &i64_meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("k".into()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("k".into()),
+            pred: Predicate::Range {
                 lower: Some((ScalarValue::Int64(10), true)),
                 upper: Some((ScalarValue::Int64(25), false)),
             },
@@ -3678,8 +3678,8 @@ fn page_index_partial_selection_edge_cases() {
     let aligned_res = run(
         &i64_meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("k".into()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("k".into()),
+            pred: Predicate::Range {
                 lower: Some((ScalarValue::Int64(10), true)),
                 upper: None,
             },
@@ -3718,14 +3718,14 @@ fn page_index_partial_selection_edge_cases() {
         BoundaryOrder::UNORDERED,
         &null_specs,
     );
-    let range_pred = ColumnPred::Range {
+    let range_pred = Predicate::Range {
         lower: Some((ScalarValue::Int64(10), true)),
         upper: Some((ScalarValue::Int64(20), true)),
     };
     let reject_nulls = run(
         &null_meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("n".into()),
+            column: ColumnSelector::Name("n".into()),
             pred: range_pred.clone(),
             null_allowed: false,
         }],
@@ -3737,7 +3737,7 @@ fn page_index_partial_selection_edge_cases() {
     let allow_nulls = run(
         &null_meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("n".into()),
+            column: ColumnSelector::Name("n".into()),
             pred: range_pred.clone(),
             null_allowed: true,
         }],
@@ -3761,7 +3761,7 @@ fn page_index_partial_selection_edge_cases() {
         run(
             &unknown_null_meta,
             &[Filter::Pred {
-                target: ColumnTarget::Name("n".into()),
+                column: ColumnSelector::Name("n".into()),
                 pred: range_pred.clone(),
                 null_allowed: false,
             }],
@@ -3773,7 +3773,7 @@ fn page_index_partial_selection_edge_cases() {
         run(
             &unknown_null_meta,
             &[Filter::Pred {
-                target: ColumnTarget::Name("n".into()),
+                column: ColumnSelector::Name("n".into()),
                 pred: range_pred,
                 null_allowed: true,
             }],
@@ -3811,8 +3811,8 @@ fn page_index_partial_selection_edge_cases() {
         &f64_specs,
     );
     let f64_filter = [Filter::Pred {
-        target: ColumnTarget::Name("f".into()),
-        pred: ColumnPred::Range {
+        column: ColumnSelector::Name("f".into()),
+        pred: Predicate::Range {
             lower: Some((ScalarValue::Float64(0.0), true)),
             upper: Some((ScalarValue::Float64(10.0), true)),
         },
@@ -3864,8 +3864,8 @@ fn page_index_partial_selection_edge_cases() {
     let zero_res = run(
         &zero_meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("z".into()),
-            pred: ColumnPred::Eq(ScalarValue::Float64(0.0)),
+            column: ColumnSelector::Name("z".into()),
+            pred: Predicate::Eq(ScalarValue::Float64(0.0)),
             null_allowed: false,
         }],
     );
@@ -3897,8 +3897,8 @@ fn page_index_partial_selection_edge_cases() {
     let str_res = run(
         &str_meta,
         &[Filter::Pred {
-            target: ColumnTarget::Name("s".into()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("s".into()),
+            pred: Predicate::Range {
                 lower: Some((ScalarValue::Bytes(Bytes::from_static(b"a")), true)),
                 upper: Some((ScalarValue::Bytes(Bytes::from_static(b"e")), true)),
             },
@@ -3926,8 +3926,8 @@ fn page_index_partial_selection_edge_cases() {
         ),
     ];
     let u32_filter = [Filter::Pred {
-        target: ColumnTarget::Name("u".into()),
-        pred: ColumnPred::Range {
+        column: ColumnSelector::Name("u".into()),
+        pred: Predicate::Range {
             lower: Some((ScalarValue::Int32(0), true)),
             upper: Some((ScalarValue::Int32(100), true)),
         },
@@ -3971,8 +3971,8 @@ fn page_index_partial_selection_edge_cases() {
         fn generation(&self) -> u64 {
             1
         }
-        fn current(&self) -> Option<ColumnPred> {
-            Some(ColumnPred::Range {
+        fn current(&self) -> Option<Predicate> {
+            Some(Predicate::Range {
                 lower: Some((ScalarValue::Int64(10), true)),
                 upper: None,
             })
@@ -3981,7 +3981,7 @@ fn page_index_partial_selection_edge_cases() {
     let dyn_res = run(
         &i64_meta,
         &[Filter::Dynamic {
-            target: ColumnTarget::Name("k".into()),
+            column: ColumnSelector::Name("k".into()),
             source: Arc::new(ConstDynamic),
         }],
     );

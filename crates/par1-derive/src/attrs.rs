@@ -302,13 +302,13 @@ impl VariantAttrs {
 }
 
 /// Default value policy for a missing or skipped field.
-pub enum DefaultSpec {
+pub enum FieldDefault {
     None,
     Trait,
     Expr(Expr),
 }
 
-impl DefaultSpec {
+impl FieldDefault {
     pub fn is_some(&self) -> bool {
         !matches!(self, Self::None)
     }
@@ -380,7 +380,7 @@ pub struct BloomAttr {
 pub struct FieldAttrs {
     pub rename: Option<String>,
     pub field_id: Option<i32>,
-    pub default: DefaultSpec,
+    pub default: FieldDefault,
     pub skip: bool,
     pub logical: Option<LogicalAttr>,
     pub tz: Option<String>,
@@ -396,7 +396,7 @@ impl Default for FieldAttrs {
         Self {
             rename: None,
             field_id: None,
-            default: DefaultSpec::None,
+            default: FieldDefault::None,
             skip: false,
             logical: None,
             tz: None,
@@ -457,9 +457,9 @@ impl FieldAttrs {
                         } else {
                             input.parse::<Expr>()?
                         };
-                        out.default = DefaultSpec::Expr(expr);
+                        out.default = FieldDefault::Expr(expr);
                     } else {
-                        out.default = DefaultSpec::Trait;
+                        out.default = FieldDefault::Trait;
                     }
                 }
                 "skip" => {

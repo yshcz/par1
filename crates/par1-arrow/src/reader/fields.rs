@@ -274,7 +274,7 @@ impl From<OpenOptions> for par1_reader::OpenOptions {
 /// fields.
 ///
 /// Lookup keys follow the same conventions as [`Projection`] and
-/// [`ColumnTarget`](super::ColumnTarget):
+/// [`ColumnSelector`](super::ColumnSelector):
 ///
 /// - A name refers to a flat top-level field of [`PreparedMetadata::arrow_schema`]
 ///   (including any rename applied by

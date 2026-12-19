@@ -43,7 +43,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnPred, ColumnTarget, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
+    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetReader, Predicate,
     PreparedMetadata, Projection, ScalarValue, ScanOptions, SchemaOptions,
 };
 use parquet::arrow::ProjectionMask;
@@ -217,20 +217,20 @@ impl Pred {
 
     fn to_par1_filter(self) -> Filter {
         let path = self.path();
-        let target = if path.len() == 1 {
-            ColumnTarget::Name(path[0].to_owned())
+        let column = if path.len() == 1 {
+            ColumnSelector::Name(path[0].to_owned())
         } else {
-            ColumnTarget::Path(path.iter().map(|&s| s.to_owned()).collect())
+            ColumnSelector::Path(path.iter().map(|&s| s.to_owned()).collect())
         };
         match self {
             Self::EqStr(_, v) => Filter::Pred {
-                target,
-                pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(v.as_bytes()))),
+                column,
+                pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(v.as_bytes()))),
                 null_allowed: false,
             },
             Self::InStr(_, vals) => Filter::Pred {
-                target,
-                pred: ColumnPred::In(
+                column,
+                pred: Predicate::In(
                     vals.iter()
                         .map(|&v| ScalarValue::Bytes(Bytes::from_static(v.as_bytes())))
                         .collect(),
@@ -238,8 +238,8 @@ impl Pred {
                 null_allowed: false,
             },
             Self::LikeStr(_, pat) => Filter::Pred {
-                target,
-                pred: ColumnPred::Like {
+                column,
+                pred: Predicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: false,
@@ -247,45 +247,45 @@ impl Pred {
                 null_allowed: false,
             },
             Self::GeI32(_, v) => Filter::Pred {
-                target,
-                pred: ColumnPred::Range {
+                column,
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Int32(v), true)),
                     upper: None,
                 },
                 null_allowed: false,
             },
             Self::IsNotNull(_) => Filter::Pred {
-                target,
-                pred: ColumnPred::IsNotNull,
+                column,
+                pred: Predicate::IsNotNull,
                 null_allowed: false,
             },
             Self::GtF64(_, v) => Filter::Pred {
-                target,
-                pred: ColumnPred::Range {
+                column,
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Float64(v), false)),
                     upper: None,
                 },
                 null_allowed: false,
             },
             Self::LtF64(_, v) => Filter::Pred {
-                target,
-                pred: ColumnPred::Range {
+                column,
+                pred: Predicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float64(v), false)),
                 },
                 null_allowed: false,
             },
             Self::GeF64(_, v) => Filter::Pred {
-                target,
-                pred: ColumnPred::Range {
+                column,
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Float64(v), true)),
                     upper: None,
                 },
                 null_allowed: false,
             },
             Self::LeF64(_, v) => Filter::Pred {
-                target,
-                pred: ColumnPred::Range {
+                column,
+                pred: Predicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float64(v), true)),
                 },

@@ -32,8 +32,8 @@
 //! window built by [`BitBuilder`], and [`Validity`] wraps a non-empty
 //! [`BitBuf`] that normalizes all-valid columns to `None`.
 //!
-//! Column-filter AST types ([`pred::ColFilter`], [`pred::ColumnPred`],
-//! [`pred::ColumnTarget`], and [`pred::ScalarValue`]) live in [`pred`] so row
+//! Column-filter types ([`ColumnCondition`], [`Predicate`],
+//! [`ColumnSelector`], [`ScalarValue`], and [`col`]) live in [`pred`] so row
 //! codecs and the reader share one filter representation.
 //!
 //! Runtime dependencies are limited to [`par1_format`] and [`bytes`]. External
@@ -107,7 +107,8 @@ pub use column::{DictKeys, DictKeysRef, Dictionary, IrColumn, IrData, SharedDict
 pub use error::{IrError, IrErrorKind, Result};
 pub use mask::BitSlice;
 pub use offset::{ListViewRanges, Offset, OffsetSlice, Offsets};
+pub use pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
 pub use scalar::{Pod, Scalar};
-pub use schema::{DictKey, IrField, IrMap, IrSchema, IrType};
+pub use schema::{DictKey, FieldMatching, IrField, IrMap, IrSchema, IrType};
 pub use validity::Validity;
 pub use values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};

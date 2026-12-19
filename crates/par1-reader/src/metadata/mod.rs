@@ -46,7 +46,7 @@ use crate::settings::{Projection, resolve_projection};
 /// indices, and leaves to their native fields, for one file.
 ///
 /// The words mean what they mean everywhere in this crate
-/// ([`Projection`], [`ColumnTarget`](crate::ColumnTarget)):
+/// ([`Projection`], [`ColumnSelector`](crate::ColumnSelector)):
 ///
 /// - a *name* is the name of a top-level field of the metadata schema
 ///   ([`PreparedMetadata::schema`]), which is the Parquet name
@@ -162,19 +162,7 @@ pub enum PageIndexPolicy {
     Required,
 }
 
-/// How the fields of a requested schema find their Parquet columns.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FieldMatching {
-    /// By name.
-    #[default]
-    Name,
-    /// By Parquet `field_id` (the field's `PARQUET:field_id` metadata), for
-    /// table formats that rename columns.
-    FieldId,
-    /// By position.
-    Position,
-}
+pub use par1_ir::schema::FieldMatching;
 
 /// How Parquet types map to native types.
 ///
@@ -561,17 +549,12 @@ impl PreparedMetadata {
     /// Matches requested fields against the Parquet schema using
     /// [`SchemaOptions::field_matching`]. Fields omitted from `schema` are not
     /// read, and renamed fields take the names from `schema` for
-    /// [`Projection::Names`] and [`ColumnTarget::Name`](crate::ColumnTarget::Name).
+    /// [`Projection::Names`] and [`ColumnSelector::Name`](crate::ColumnSelector::Name).
     pub fn with_requested_schema(&self, schema: &IrSchema) -> Result<Self> {
-        let matching = match self.schema_options.field_matching {
-            FieldMatching::Name => ir::FieldMatching::Name,
-            FieldMatching::FieldId => ir::FieldMatching::FieldId,
-            FieldMatching::Position => ir::FieldMatching::Position,
-        };
         self.remap(parquet_to_requested(
             self.parquet_schema(),
             schema,
-            matching,
+            self.schema_options.field_matching,
         )?)
     }
 

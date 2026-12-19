@@ -15,8 +15,8 @@ use syn::{
 };
 
 use crate::attrs::{
-    BloomAttr, CompressionAttr, ContainerAttrs, DefaultSpec, EncodingAttr, FieldAttrs, LogicalAttr,
-    RenameRule, StatsAttr, VariantAttrs, single_lifetime,
+    BloomAttr, CompressionAttr, ContainerAttrs, EncodingAttr, FieldAttrs, FieldDefault,
+    LogicalAttr, RenameRule, StatsAttr, VariantAttrs, single_lifetime,
 };
 
 fn wire_name(ident: &Ident, rename: Option<&str>, rename_all: Option<RenameRule>) -> String {
@@ -233,7 +233,7 @@ fn expand_named_struct(
     }
 
     // Validate `sort_by` top-level field names and map to Parquet column names.
-    let mut sort_spec_tokens = Vec::with_capacity(container.sort_by.len());
+    let mut sort_column_tokens = Vec::with_capacity(container.sort_by.len());
     for item in &container.sort_by {
         let first = &item.path[0];
         let matched = active.iter().find(|f| f.ident == first).ok_or_else(|| {
@@ -250,8 +250,8 @@ fn expand_named_struct(
         }
         let desc = item.descending;
         let nulls_first = item.nulls_first;
-        sort_spec_tokens.push(quote! {
-            #krate::SortSpec {
+        sort_column_tokens.push(quote! {
+            #krate::SortColumn {
                 path: &[#(#segs),*],
                 descending: #desc,
                 nulls_first: #nulls_first,
@@ -263,9 +263,9 @@ fn expand_named_struct(
     let schema_field_exprs: Vec<TokenStream> =
         active.iter().map(|f| build_field_expr(krate, f)).collect();
 
-    // Field specs (for automatic projection including nested partial structs and defaults).
+    // Projected fields (for automatic projection including nested partial structs and defaults).
     let any_child_field_id = active.iter().any(|f| f.attrs.field_id.is_some());
-    let collect_spec_stmts: Vec<TokenStream> = active
+    let collect_field_stmts: Vec<TokenStream> = active
         .iter()
         .map(|f| {
             let ty = f.ty;
@@ -277,7 +277,7 @@ fn expand_named_struct(
                     let mut child_prefix = ::std::vec::Vec::with_capacity(prefix.len() + 1);
                     child_prefix.extend_from_slice(prefix);
                     child_prefix.push(#col_name);
-                    <#ty as #krate::ParquetType>::collect_field_specs(
+                    <#ty as #krate::ParquetType>::collect_fields(
                         &child_prefix,
                         #fid,
                         has_default || #has_default,
@@ -402,21 +402,21 @@ fn expand_named_struct(
                 #krate::__rt::ir::schema::IrType::Struct(::std::vec![#(#schema_field_exprs),*].into_boxed_slice())
             }
 
-            fn collect_field_specs(
+            fn collect_fields(
                 prefix: &[&str],
                 field_id: ::std::option::Option<i32>,
                 has_default: bool,
-                out: &mut ::std::vec::Vec<#krate::FieldSpec>,
+                out: &mut ::std::vec::Vec<#krate::RowField>,
             ) {
                 if field_id.is_some() && !#any_child_field_id {
-                    out.push(#krate::FieldSpec {
+                    out.push(#krate::RowField {
                         path: prefix.iter().map(|s| (*s).to_string()).collect(),
                         field_id,
                         has_default,
                     });
                     return;
                 }
-                #(#collect_spec_stmts)*
+                #(#collect_field_stmts)*
             }
 
             fn collect_column_settings(
@@ -434,9 +434,9 @@ fn expand_named_struct(
                 #krate::__rt::ir::schema::IrSchema::new(::std::vec![#(#schema_field_exprs),*])
             }
 
-            fn field_specs() -> ::std::vec::Vec<#krate::FieldSpec> {
+            fn fields() -> ::std::vec::Vec<#krate::RowField> {
                 let mut out = ::std::vec::Vec::new();
-                <Self as #krate::ParquetType>::collect_field_specs(&[], ::std::option::Option::None, false, &mut out);
+                <Self as #krate::ParquetType>::collect_fields(&[], ::std::option::Option::None, false, &mut out);
                 out
             }
 
@@ -446,8 +446,8 @@ fn expand_named_struct(
                 out
             }
 
-            fn sort_specs() -> &'static [#krate::SortSpec] {
-                &[#(#sort_spec_tokens),*]
+            fn sort_columns() -> &'static [#krate::SortColumn] {
+                &[#(#sort_column_tokens),*]
             }
         }
     };
@@ -874,13 +874,13 @@ fn expand_transparent_struct(
                 <#inner_ty as #krate::ParquetType>::data_type()
             }
 
-            fn collect_field_specs(
+            fn collect_fields(
                 prefix: &[&str],
                 field_id: ::std::option::Option<i32>,
                 has_default: bool,
-                out: &mut ::std::vec::Vec<#krate::FieldSpec>,
+                out: &mut ::std::vec::Vec<#krate::RowField>,
             ) {
-                <#inner_ty as #krate::ParquetType>::collect_field_specs(
+                <#inner_ty as #krate::ParquetType>::collect_fields(
                     prefix,
                     field_id,
                     has_default,
@@ -1173,10 +1173,10 @@ fn build_field_expr_with_ty(
     }
 }
 
-fn default_value_expr(spec: &DefaultSpec) -> TokenStream {
-    match spec {
-        DefaultSpec::None | DefaultSpec::Trait => quote! { ::std::default::Default::default() },
-        DefaultSpec::Expr(expr) => quote! { #expr },
+fn default_value_expr(default: &FieldDefault) -> TokenStream {
+    match default {
+        FieldDefault::None | FieldDefault::Trait => quote! { ::std::default::Default::default() },
+        FieldDefault::Expr(expr) => quote! { #expr },
     }
 }
 
@@ -1269,7 +1269,7 @@ fn bloom_tokens(krate: &Path, bloom: Option<BloomAttr>) -> TokenStream {
             let fpp = opt_tokens(b.fpp);
             let ndv = opt_tokens(b.ndv);
             quote! {
-                ::std::option::Option::Some(#krate::BloomSpec { fpp: #fpp, ndv: #ndv })
+                ::std::option::Option::Some(#krate::BloomSetting { fpp: #fpp, ndv: #ndv })
             }
         }
     }

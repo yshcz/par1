@@ -123,23 +123,19 @@ pub fn write_options<T: ParquetSchema>() -> WriteOptions {
         opts = opts.with_column(ColumnPath::new(setting.path), col);
     }
 
-    let sort_specs = T::sort_specs();
-    if !sort_specs.is_empty()
+    let sort_columns = T::sort_columns();
+    if !sort_columns.is_empty()
         && let Ok(parquet) =
             ir_to_parquet_schema(&T::schema(), opts.coerce_types(), opts.schema_root())
     {
-        let mut sorting = Vec::with_capacity(sort_specs.len());
-        for spec in sort_specs {
-            if let Some(idx) = parquet.columns().iter().position(|col| {
-                let parts = col.path().parts();
-                parts.len() == spec.path.len() && parts.iter().zip(spec.path).all(|(a, b)| a == b)
+        let mut sorting = Vec::with_capacity(sort_columns.len());
+        for col in sort_columns {
+            if let Some(idx) = parquet.columns().iter().position(|leaf| {
+                let parts = leaf.path().parts();
+                parts.len() == col.path.len() && parts.iter().zip(col.path).all(|(a, b)| a == b)
             }) && let Ok(col_idx) = i32::try_from(idx)
             {
-                sorting.push(SortingColumn::new(
-                    col_idx,
-                    spec.descending,
-                    spec.nulls_first,
-                ));
+                sorting.push(SortingColumn::new(col_idx, col.descending, col.nulls_first));
             }
         }
         if !sorting.is_empty() {
@@ -149,7 +145,7 @@ pub fn write_options<T: ParquetSchema>() -> WriteOptions {
     opts
 }
 
-/// Sans-I/O row staging buffer and reusable leaf scratch shared by
+/// In-memory row staging buffer and reusable leaf scratch shared by
 /// [`RowWriter`] and [`AsyncRowWriter`].
 struct RowStage<T: ParquetWrite> {
     builder: T::BatchBuilder,

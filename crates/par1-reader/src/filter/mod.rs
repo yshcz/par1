@@ -5,7 +5,7 @@
 //! with logical AND: a row survives only if it passes every filter. Execution
 //! falls into three tiers:
 //!
-//! 1. Structured single-column predicates ([`Filter::Pred`] / [`ColumnPred`]
+//! 1. Structured single-column predicates ([`Filter::Pred`] / [`Predicate`]
 //!    and [`Filter::Dynamic`] / [`DynamicFilter`]): inspected for row-group
 //!    statistics, bloom-filter, and page-index pruning, cached per dictionary
 //!    page (for static predicates), and offloaded directly onto `PLAIN` and
@@ -18,8 +18,8 @@
 //!
 //! Single-column filters target flat primitive columns or non-repeated
 //! (`max_rep_level == 0`) leaves inside structs (addressed by
-//! [`ColumnTarget::Path`], [`ColumnTarget::Leaf`], or
-//! [`ColumnTarget::FieldId`]). [`DynamicFilter`] adds single-column predicates
+//! [`ColumnSelector::Path`], [`ColumnSelector::Leaf`], or
+//! [`ColumnSelector::FieldId`]). [`DynamicFilter`] adds single-column predicates
 //! that tighten monotonically during a read, such as top-K bounds or hash-join
 //! semi-join keys. All filter types are `Send + Sync` so one filter set can be
 //! shared across concurrent [`ParquetScan`](crate::ParquetScan)s.
@@ -35,7 +35,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use par1_format::errors::Result;
-pub use par1_ir::pred::{ColFilter, ColumnPred, ColumnTarget, ScalarValue};
+pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, IrBatch, IrColumn};
 
@@ -117,7 +117,7 @@ where
 /// use std::sync::Arc;
 /// use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 /// use par1_reader::ScanOptions;
-/// use par1_reader::filter::{ColumnPred, ColumnTarget, DynamicFilter, Filter, ScalarValue};
+/// use par1_reader::filter::{DynamicFilter, Filter, Predicate, ScalarValue, col};
 ///
 /// struct MinBound {
 ///     min_exclusive: AtomicI64,
@@ -138,9 +138,9 @@ where
 ///         self.generation.load(Ordering::Acquire)
 ///     }
 ///
-///     fn current(&self) -> Option<ColumnPred> {
+///     fn current(&self) -> Option<Predicate> {
 ///         let bound = self.min_exclusive.load(Ordering::Acquire);
-///         (bound > i64::MIN).then(|| ColumnPred::Range {
+///         (bound > i64::MIN).then(|| Predicate::Range {
 ///             lower: Some((ScalarValue::Int64(bound), false)),
 ///             upper: None,
 ///         })
@@ -157,7 +157,7 @@ where
 /// assert!(bound.current().is_some());
 ///
 /// let _options = ScanOptions::new().with_filter(Filter::Dynamic {
-///     target: ColumnTarget::Name("score".into()),
+///     column: col("score"),
 ///     source: bound,
 /// });
 /// ```
@@ -169,7 +169,7 @@ pub trait DynamicFilter: Send + Sync {
     fn generation(&self) -> u64;
 
     /// Current predicate snapshot, or `None` when every row passes.
-    fn current(&self) -> Option<ColumnPred>;
+    fn current(&self) -> Option<Predicate>;
 }
 
 /// One conjunctive filter registered on a read; a row passes only if it
@@ -177,48 +177,40 @@ pub trait DynamicFilter: Send + Sync {
 ///
 /// Single-column variants ([`Self::Pred`], [`Self::Dynamic`], [`Self::Column`])
 /// support flat primitive columns and non-repeated (`max_rep_level == 0`)
-/// struct leaves (select struct leaves via [`ColumnTarget::Path`],
-/// [`ColumnTarget::Leaf`], or [`ColumnTarget::FieldId`];
-/// [`ColumnTarget::Name`] matches top-level flat fields only). For `List` or
+/// struct leaves (select struct leaves via [`ColumnSelector::Path`],
+/// [`ColumnSelector::Leaf`], or [`ColumnSelector::FieldId`];
+/// [`ColumnSelector::Name`] matches top-level flat fields only). For `List` or
 /// `Map` columns, or predicates spanning multiple columns, use [`Self::Batch`].
 ///
 /// # Example
 ///
 /// ```
 /// use std::sync::Arc;
-/// use bytes::Bytes;
 /// use par1_ir::{BitBuf, BitBuilder, IrColumn, IrType};
-/// use par1_reader::filter::{ColFilter, ColumnPred, ColumnTarget, Filter, ScalarValue};
+/// use par1_reader::filter::{Filter, col};
 /// use par1_reader::{ScanOptions, Result};
 ///
-/// let range = Filter::Pred {
-///     target: ColumnTarget::Name("age".into()),
-///     pred: ColumnPred::Range {
-///         lower: Some((ScalarValue::Int32(18), true)),
-///         upper: None,
-///     },
-///     null_allowed: false,
-/// };
-/// let country = Filter::from(ColFilter::new(
-///     ColumnTarget::Name("country".into()),
-///     ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"US"))),
-/// ));
+/// let age = col("age").ge(18i32);
+/// let country = col("country").eq("US");
 /// let even_ids = Filter::Column {
-///     target: ColumnTarget::Name("id".into()),
-///     filter: Arc::new(|col: &IrColumn, _ty: &IrType| -> Result<BitBuf> {
-///         let mut bits = BitBuilder::new(col.len());
-///         if let Some(vals) = col.data().as_scalar_slice::<i64>() {
+///     column: col("id"),
+///     filter: Arc::new(|values: &IrColumn, _ty: &IrType| -> Result<BitBuf> {
+///         let mut bits = BitBuilder::new(values.len());
+///         if let Some(vals) = values.data().as_scalar_slice::<i64>() {
 ///             for &v in vals {
 ///                 bits.append(v % 2 == 0);
 ///             }
 ///         } else {
-///             bits.append_n(col.len(), false);
+///             bits.append_n(values.len(), false);
 ///         }
 ///         Ok(bits.finish_bit_buf())
 ///     }),
 /// };
 ///
-/// let _options = ScanOptions::new().with_filters([range, country, even_ids]);
+/// let _options = ScanOptions::new()
+///     .with_filter(age)
+///     .with_filter(country)
+///     .with_filter(even_ids);
 /// ```
 #[derive(Clone)]
 #[non_exhaustive]
@@ -226,23 +218,23 @@ pub enum Filter {
     /// Structured single-column predicate eligible for pruning and page offload.
     Pred {
         /// Target leaf column.
-        target: ColumnTarget,
+        column: ColumnSelector,
         /// Structured predicate.
-        pred: ColumnPred,
+        pred: Predicate,
         /// Whether logically NULL rows also pass.
         null_allowed: bool,
     },
     /// Dynamically tightening single-column predicate.
     Dynamic {
         /// Target leaf column.
-        target: ColumnTarget,
+        column: ColumnSelector,
         /// Dynamic predicate source.
         source: Arc<dyn DynamicFilter>,
     },
     /// Opaque single-column filter hook.
     Column {
         /// Target leaf column.
-        target: ColumnTarget,
+        column: ColumnSelector,
         /// Filter hook.
         filter: Arc<dyn ColumnFilter>,
     },
@@ -262,8 +254,8 @@ impl Filter {
     #[must_use]
     pub fn or_null(self) -> Self {
         match self {
-            Self::Pred { target, pred, .. } => Self::Pred {
-                target,
+            Self::Pred { column, pred, .. } => Self::Pred {
+                column,
                 pred,
                 null_allowed: true,
             },
@@ -272,12 +264,12 @@ impl Filter {
     }
 }
 
-impl From<ColFilter> for Filter {
-    fn from(filter: ColFilter) -> Self {
+impl From<ColumnCondition> for Filter {
+    fn from(cond: ColumnCondition) -> Self {
         Self::Pred {
-            target: filter.target,
-            pred: filter.pred,
-            null_allowed: filter.null_allowed,
+            column: cond.column,
+            pred: cond.pred,
+            null_allowed: cond.null_allowed,
         }
     }
 }
@@ -286,23 +278,23 @@ impl fmt::Debug for Filter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pred {
-                target,
+                column,
                 pred,
                 null_allowed,
             } => f
                 .debug_struct("Pred")
-                .field("target", target)
+                .field("column", column)
                 .field("pred", pred)
                 .field("null_allowed", null_allowed)
                 .finish(),
-            Self::Dynamic { target, source } => f
+            Self::Dynamic { column, source } => f
                 .debug_struct("Dynamic")
-                .field("target", target)
+                .field("column", column)
                 .field("generation", &source.generation())
                 .finish_non_exhaustive(),
-            Self::Column { target, .. } => f
+            Self::Column { column, .. } => f
                 .debug_struct("Column")
-                .field("target", target)
+                .field("column", column)
                 .finish_non_exhaustive(),
             Self::Batch { projection, .. } => f
                 .debug_struct("Batch")

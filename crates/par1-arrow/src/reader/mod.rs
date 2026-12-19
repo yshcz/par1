@@ -38,10 +38,7 @@
 //! use arrow_array::{Int64Array, RecordBatch, StringArray};
 //! use arrow_schema::{DataType, Field, Schema};
 //! use bytes::Bytes;
-//! use par1_arrow::reader::{
-//!     ColumnPred, ColumnTarget, Filter, OpenOptions, ParquetReader, Projection, ScalarValue,
-//!     ScanOptions,
-//! };
+//! use par1_arrow::reader::{OpenOptions, ParquetReader, Projection, ScanOptions, col};
 //! use par1_arrow::writer::ParquetWriter;
 //!
 //! let schema = Arc::new(Schema::new(vec![
@@ -66,14 +63,7 @@
 //!
 //! let options = ScanOptions::new()
 //!     .with_projection(Projection::names(["name"]))
-//!     .with_filter(Filter::Pred {
-//!         target: ColumnTarget::Name("id".into()),
-//!         pred: ColumnPred::Range {
-//!             lower: Some((ScalarValue::Int64(3), true)),
-//!             upper: None,
-//!         },
-//!         null_allowed: false,
-//!     });
+//!     .with_filter(col("id").ge(3i64));
 //! let filtered: Vec<RecordBatch> =
 //!     ParquetReader::from_metadata(file.clone(), metadata.clone(), options)?
 //!         .collect::<Result<_, _>>()?;
@@ -114,7 +104,9 @@ pub use settings_impl::{
 };
 
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
-pub use par1_reader::filter::{ColumnPred, ColumnTarget, DynamicFilter, FilterOrder, ScalarValue};
+pub use par1_reader::filter::{
+    ColumnCondition, ColumnSelector, DynamicFilter, FilterOrder, Predicate, ScalarValue, col,
+};
 pub use par1_reader::io;
 pub use par1_reader::io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
@@ -150,8 +142,8 @@ pub mod metadata {
 /// Column and batch filters.
 pub mod filter {
     pub use super::{
-        ArrayFilter, BatchFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder,
-        ScalarValue,
+        ArrayFilter, BatchFilter, ColumnCondition, ColumnSelector, DynamicFilter, Filter,
+        FilterOrder, Predicate, ScalarValue, col,
     };
 }
 

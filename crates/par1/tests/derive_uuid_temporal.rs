@@ -485,7 +485,7 @@ fn temporal_filters_apply_exact_euclidean_bounds_across_units() {
 
     // Filter via the unannotated struct (default write unit us) against the ms column.
     let cols = TimedRowUnannotated::cols();
-    let query_ids = |filter: par1::row::ColFilter| -> Vec<i32> {
+    let query_ids = |filter: par1::row::ColumnCondition| -> Vec<i32> {
         let opts = ScanOptions::default().with_filter(filter);
         RowReader::<TimedRowUnannotated, _>::open_with(bytes.clone(), OpenOptions::default(), opts)
             .unwrap()
@@ -531,9 +531,9 @@ fn temporal_filters_apply_exact_euclidean_bounds_across_units() {
     );
 
     // UTC-vs-naive predicate mismatch is rejected at filter compilation time.
-    let wrong_tz = par1::row::ColFilter::new(
-        par1::row::ColumnTarget::Name("ts".to_string()),
-        par1::row::ColumnPred::Eq(ScalarValue::TimestampNanos {
+    let wrong_tz = par1::row::ColumnCondition::new(
+        par1::row::ColumnSelector::Name("ts".to_string()),
+        par1::row::Predicate::Eq(ScalarValue::TimestampNanos {
             nanos: 0,
             utc: false,
         }),

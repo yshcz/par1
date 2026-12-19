@@ -32,7 +32,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnPred, ColumnTarget, Filter, OpenOptions, PageIndexPolicy, ParquetReader,
+    ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetReader, Predicate,
     PreparedMetadata, Projection, ScalarValue, ScanOptions,
 };
 use par1_arrow::writer::{
@@ -636,18 +636,18 @@ enum IntPred {
 impl IntPred {
     fn to_par1(self, leaf: usize) -> Filter {
         let predicate = match self {
-            Self::Lt(v) => ColumnPred::Range {
+            Self::Lt(v) => Predicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int32(v), false)),
             },
-            Self::Eq(v) => ColumnPred::Eq(ScalarValue::Int32(v)),
-            Self::Le(v) => ColumnPred::Range {
+            Self::Eq(v) => Predicate::Eq(ScalarValue::Int32(v)),
+            Self::Le(v) => Predicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int32(v), true)),
             },
         };
         Filter::Pred {
-            target: ColumnTarget::Leaf(leaf),
+            column: ColumnSelector::Leaf(leaf),
             pred: predicate,
             null_allowed: false,
         }

@@ -11,19 +11,19 @@ use par1_ir::column::Int256;
 use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 
 use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
-use super::super::{ColumnPred, ScalarValue};
+use super::super::{Predicate, ScalarValue};
 use super::bind_float::{bind_float16, bind_float32, bind_float64};
 use super::bound::{bind_bound, string_pred_invalid};
 use super::{
     BytesPred, CmpPred, CompiledPredKind, MS_PER_DAY, OrdPred, TypedPred, fixed_byte_width,
 };
 
-/// Binds a non-`IsNull`/non-`IsNotNull` [`ColumnPred`] to `val_ty` and
+/// Binds a non-`IsNull`/non-`IsNotNull` [`Predicate`] to `val_ty` and
 /// `physical`.
 pub(super) fn bind_predicate(
     val_ty: &IrType,
     physical: PhysicalType,
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
 ) -> Result<CompiledPredKind> {
     match val_ty {
@@ -173,7 +173,7 @@ pub(super) fn bind_predicate(
             bind_bytes(predicate, null_allowed, fixed_byte_width(val_ty), false)
         }
         other => Err(ParquetError::invalid_input_fmt(format_args!(
-            "ColumnPred is not supported for column type {other:?}"
+            "Predicate is not supported for column type {other:?}"
         ))),
     }
 }
@@ -283,7 +283,7 @@ fn finish_bound(
 /// folding empty or full-domain predicates with NULL awareness.
 #[inline(never)]
 fn bind_discrete_domain(
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
@@ -292,15 +292,15 @@ fn bind_discrete_domain(
     upper_inc: &dyn Fn(&ScalarValue, bool) -> Result<Option<Int256>>,
 ) -> Result<BoundOrd> {
     match predicate {
-        ColumnPred::Eq(s) => Ok(match exact(s)? {
+        Predicate::Eq(s) => Ok(match exact(s)? {
             Some(v) => BoundOrd::Pred(OrdPred::Eq(v)),
             None => BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)),
         }),
-        ColumnPred::NotEq(s) => Ok(match exact(s)? {
+        Predicate::NotEq(s) => Ok(match exact(s)? {
             Some(v) => BoundOrd::Pred(OrdPred::NotEq(v)),
             None => BoundOrd::Folded(CompiledPredKind::fold_non_null_tautology(null_allowed)),
         }),
-        ColumnPred::Range { lower, upper } => {
+        Predicate::Range { lower, upper } => {
             let lower_bound = lower
                 .as_ref()
                 .map(|(s, inc)| lower_inc(s, *inc))
@@ -338,8 +338,8 @@ fn bind_discrete_domain(
                 }))
             }
         }
-        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPred::NotIn(_));
+        Predicate::In(vs) | Predicate::NotIn(vs) => {
+            let negated = matches!(predicate, Predicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 if let Some(v) = exact(s)? {
@@ -360,18 +360,18 @@ fn bind_discrete_domain(
                 BoundOrd::Pred,
             ))
         }
-        ColumnPred::StartsWith(_)
-        | ColumnPred::EndsWith(_)
-        | ColumnPred::Contains(_)
-        | ColumnPred::NotContains(_)
-        | ColumnPred::Like { .. } => Err(string_pred_invalid()),
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
+        Predicate::StartsWith(_)
+        | Predicate::EndsWith(_)
+        | Predicate::Contains(_)
+        | Predicate::NotContains(_)
+        | Predicate::Like { .. } => Err(string_pred_invalid()),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("Predicate variant {predicate:?}")),
     }
 }
 
 fn bind_unscaled_domain(
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
@@ -417,7 +417,7 @@ fn bind_unscaled_domain(
 }
 
 fn bind_int(
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     dom_min: i128,
     dom_max: i128,
@@ -438,7 +438,7 @@ fn bind_int(
 }
 
 fn bind_dec(
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
@@ -474,7 +474,7 @@ pub(crate) fn exact_scaled_tick(
 /// using Euclidean floor/ceiling tightening for exact semantics on sub-unit
 /// literals and negative values.
 fn bind_scaled_int_domain(
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     dom_min: i128,
     dom_max: i128,
@@ -527,7 +527,7 @@ fn bind_scaled_int_domain(
     )
 }
 
-fn bind_date64_from_days(predicate: &ColumnPred, null_allowed: bool) -> Result<CompiledPredKind> {
+fn bind_date64_from_days(predicate: &Predicate, null_allowed: bool) -> Result<CompiledPredKind> {
     bind_scaled_int_domain(
         predicate,
         null_allowed,
@@ -577,7 +577,7 @@ fn scalar_as_bytes(s: &ScalarValue) -> Result<Bytes> {
 }
 
 fn bind_bytes(
-    predicate: &ColumnPred,
+    predicate: &Predicate,
     null_allowed: bool,
     fixed_width: Option<usize>,
     utf8: bool,
@@ -602,7 +602,7 @@ fn bind_bytes(
         }
     }
     match predicate {
-        ColumnPred::Eq(s) => {
+        Predicate::Eq(s) => {
             let b = scalar_as_bytes(s)?;
             Ok(check_width(
                 fixed_width.is_some_and(|w| b.len() != w),
@@ -611,7 +611,7 @@ fn bind_bytes(
                 || BytesPred::Cmp(CmpPred::Eq(b)),
             ))
         }
-        ColumnPred::NotEq(s) => {
+        Predicate::NotEq(s) => {
             let b = scalar_as_bytes(s)?;
             Ok(check_width(
                 fixed_width.is_some_and(|w| b.len() != w),
@@ -620,7 +620,7 @@ fn bind_bytes(
                 || BytesPred::Cmp(CmpPred::NotEq(b)),
             ))
         }
-        ColumnPred::Range { lower, upper } => {
+        Predicate::Range { lower, upper } => {
             let lo = bind_bound(lower.as_ref(), scalar_as_bytes)?;
             let hi = bind_bound(upper.as_ref(), scalar_as_bytes)?;
             // `< b""` is always empty for unsigned byte slices.
@@ -653,8 +653,8 @@ fn bind_bytes(
                 upper: hi,
             })))
         }
-        ColumnPred::In(vs) | ColumnPred::NotIn(vs) => {
-            let negated = matches!(predicate, ColumnPred::NotIn(_));
+        Predicate::In(vs) | Predicate::NotIn(vs) => {
+            let negated = matches!(predicate, Predicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let b = scalar_as_bytes(s)?;
@@ -669,7 +669,7 @@ fn bind_bytes(
                 |cmp| wrap(BytesPred::Cmp(cmp)),
             ))
         }
-        ColumnPred::StartsWith(prefix) => {
+        Predicate::StartsWith(prefix) => {
             if prefix.is_empty() {
                 Ok(CompiledPredKind::fold_non_null_tautology(null_allowed))
             } else {
@@ -681,7 +681,7 @@ fn bind_bytes(
                 ))
             }
         }
-        ColumnPred::EndsWith(suffix) => {
+        Predicate::EndsWith(suffix) => {
             if suffix.is_empty() {
                 Ok(CompiledPredKind::fold_non_null_tautology(null_allowed))
             } else {
@@ -693,8 +693,8 @@ fn bind_bytes(
                 ))
             }
         }
-        ColumnPred::Contains(needle) | ColumnPred::NotContains(needle) => {
-            let negated = matches!(predicate, ColumnPred::NotContains(_));
+        Predicate::Contains(needle) | Predicate::NotContains(needle) => {
+            let negated = matches!(predicate, Predicate::NotContains(_));
             if needle.is_empty() {
                 Ok(CompiledPredKind::fold_no_points(!negated, null_allowed))
             } else {
@@ -713,7 +713,7 @@ fn bind_bytes(
                 ))
             }
         }
-        ColumnPred::Like {
+        Predicate::Like {
             pattern,
             escape,
             negated,
@@ -771,7 +771,7 @@ fn bind_bytes(
                 ),
             })
         }
-        ColumnPred::IsNull | ColumnPred::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("ColumnPred variant {predicate:?}")),
+        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("Predicate variant {predicate:?}")),
     }
 }

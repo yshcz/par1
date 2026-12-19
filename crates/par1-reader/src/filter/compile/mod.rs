@@ -23,7 +23,7 @@ use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IntervalUnit, IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
-use super::{BatchFilter, ColumnFilter, ColumnPred, DynamicFilter, Filter, FilterOrder};
+use super::{BatchFilter, ColumnFilter, DynamicFilter, Filter, FilterOrder, Predicate};
 use crate::settings::{ResolvedProjection, resolve_projection};
 
 // The filter code names `F16` through this module.
@@ -589,7 +589,7 @@ impl FilterProg {
     /// snapshot without folding permanently).
     pub(crate) fn compile_dynamic_snapshot(
         &self,
-        pred: Option<&ColumnPred>,
+        pred: Option<&Predicate>,
     ) -> Result<Option<CompiledPred>> {
         let Self::Dynamic {
             target,
@@ -685,11 +685,11 @@ impl FilterPlan {
         for (id, filter) in filters.iter().enumerate() {
             match filter {
                 Filter::Pred {
-                    target,
+                    column,
                     pred,
                     null_allowed,
                 } => {
-                    let resolved = resolve_target(ctl, target)?;
+                    let resolved = resolve_target(ctl, column)?;
                     let descriptor = ctl.parquet_schema.column(resolved.leaf);
                     let pred =
                         compile_pred(&resolved, descriptor, ctl.utf8_replace, pred, *null_allowed)?;
@@ -698,8 +698,8 @@ impl FilterPlan {
                     }
                     compiled.push(FilterProg::Pred { id, pred });
                 }
-                Filter::Dynamic { target, source } => {
-                    let resolved = resolve_target(ctl, target)?;
+                Filter::Dynamic { column, source } => {
+                    let resolved = resolve_target(ctl, column)?;
                     let descriptor = Arc::clone(&ctl.parquet_schema.columns()[resolved.leaf]);
                     compiled.push(FilterProg::Dynamic {
                         id,
@@ -709,8 +709,8 @@ impl FilterPlan {
                         utf8_replace: ctl.utf8_replace,
                     });
                 }
-                Filter::Column { target, filter } => {
-                    let target = resolve_target(ctl, target)?;
+                Filter::Column { column, filter } => {
+                    let target = resolve_target(ctl, column)?;
                     compiled.push(FilterProg::Column {
                         id,
                         target,

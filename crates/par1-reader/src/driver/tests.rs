@@ -13,7 +13,7 @@ use bytes::Bytes;
 use par1_arrow::writer::{ParquetWriter as ArrowWriter, StatisticsLevel, WriteOptions};
 
 use super::{AsyncParquetReader, ParquetReader};
-use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
 use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
 use crate::metadata::{OpenOptions, PageIndexPolicy, SchemaOptions};
 use crate::scan::ScanOptions;
@@ -319,8 +319,8 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
     let opts = ScanOptions::new()
         .with_projection(Projection::names(["id"]))
         .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("id".into()),
-            pred: ColumnPred::Range {
+            column: ColumnSelector::Name("id".into()),
+            pred: Predicate::Range {
                 lower: Some((ScalarValue::Int64(103), true)),
                 upper: Some((ScalarValue::Int64(107), false)),
             },
@@ -462,7 +462,7 @@ fn sync_dispatcher_recovers_when_budget_declines_every_prefetch() {
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
 
     use super::dispatch::SyncDispatcher;
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::io::{IoBudget, IoHints};
     use crate::metadata::PageIndexPolicy;
     use crate::scan::{ParquetScan, ScanPoll};
@@ -515,8 +515,8 @@ fn sync_dispatcher_recovers_when_budget_declines_every_prefetch() {
         .with_prefetch_bytes(1024 * 1024)
         .with_projection(Projection::names(["id", "a", "b"]))
         .with_filter(Filter::Pred {
-            target: ColumnTarget::Name("id".into()),
-            pred: ColumnPred::NotEq(ScalarValue::Int64(-1)),
+            column: ColumnSelector::Name("id".into()),
+            pred: Predicate::NotEq(ScalarValue::Int64(-1)),
             null_allowed: false,
         });
     let mut scan = ParquetScan::try_new(meta, opts).unwrap();

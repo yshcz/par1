@@ -46,14 +46,7 @@ fn read_filtered(path: &Path) -> Result<usize> {
     let reader = ParquetReader::from_metadata(
         file,
         meta,
-        ScanOptions::new().with_filter(Filter::Pred {
-            target: ColumnTarget::Name("id".into()),
-            pred: ColumnPred::Range {
-                lower: Some((ScalarValue::Int64(100), false)),
-                upper: None,
-            },
-            null_allowed: false,
-        }),
+        ScanOptions::new().with_filter(col("id").gt(100i64)),
     )?;
     let mut rows = 0;
     for batch in reader {
@@ -142,8 +135,8 @@ impl DynamicFilter for Bound {
         self.0
     }
 
-    fn current(&self) -> Option<ColumnPred> {
-        Some(ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))))
+    fn current(&self) -> Option<Predicate> {
+        Some(Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))))
     }
 }
 
@@ -151,11 +144,11 @@ impl DynamicFilter for Bound {
 fn filters_take_evaluators_and_closures() {
     let filters = vec![
         Filter::Column {
-            target: ColumnTarget::Path(vec!["a".into(), "b.c".into()]),
+            column: ColumnSelector::Path(vec!["a".into(), "b.c".into()]),
             filter: Arc::new(Lowercase),
         },
         Filter::Dynamic {
-            target: ColumnTarget::FieldId(3),
+            column: ColumnSelector::FieldId(3),
             source: Arc::new(Bound(7)),
         },
         Filter::Batch {
@@ -165,8 +158,8 @@ fn filters_take_evaluators_and_closures() {
             }),
         },
         Filter::Pred {
-            target: ColumnTarget::Leaf(1),
-            pred: ColumnPred::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
+            column: ColumnSelector::Leaf(1),
+            pred: Predicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
             null_allowed: true,
         },
     ];
@@ -257,7 +250,11 @@ fn reader_module_paths_and_signatures() {
         MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, SkipReason,
     );
     let _: Option<reader::ScanPoll<()>> = None::<scan::ScanPoll<()>>;
-    same_types!(reader, filter; ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue);
+    same_types!(reader, filter;
+        ColumnCondition, ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue,
+    );
+    let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
+    let _: fn(&'static str) -> filter::ColumnSelector = filter::col;
     same_traits!(reader, filter; ArrayFilter, BatchFilter, DynamicFilter);
     same_types!(reader, io;
         FetchId, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, RangeKind,
@@ -313,4 +310,113 @@ fn reader_module_paths_and_signatures() {
     ) -> reader::Result<metadata::BloomFilterLoader> = metadata::BloomFilterLoader::new;
     let _: fn(&pruning::StatisticsConverter<'_>, &[usize]) -> reader::Result<ArrayRef> =
         |stats, row_groups| stats.row_group_mins(row_groups);
+    let _: Option<reader::FieldMatching> = None::<par1_arrow::schema::FieldMatching>;
+}
+
+#[test]
+fn fluent_col_filters_and_mixed_columns_selectors() {
+    use std::collections::HashMap;
+
+    use arrow_array::{Int32Array, Int64Array, StringArray, StructArray};
+    use arrow_schema::{Field, Fields, Schema};
+
+    let meta_fields = Fields::from(vec![
+        Field::new("score", DataType::Int32, false),
+        Field::new("note", DataType::Utf8, true),
+    ]);
+    let id_field = Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+        "PARQUET:field_id".to_string(),
+        "10".to_string(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![
+        id_field,
+        Field::new("name", DataType::Utf8, false),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("meta", DataType::Struct(meta_fields.clone()), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+            Arc::new(StringArray::from(vec![
+                "alpha", "beta", "bravo", "charlie", "box",
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("ok"),
+                Some("ok"),
+                None,
+                Some("ok"),
+                Some("skip"),
+            ])),
+            Arc::new(StructArray::new(
+                meta_fields,
+                vec![
+                    Arc::new(Int32Array::from(vec![50, 20, 30, 40, 15])),
+                    Arc::new(StringArray::from(vec![
+                        Some("n1"),
+                        Some("n2"),
+                        Some("n3"),
+                        None,
+                        Some("n5"),
+                    ])),
+                ],
+                None,
+            )),
+        ],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(&mut out, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let bytes = Bytes::from(out);
+
+    // Fluent `col(...)` filters via both `with_filter` and `with_filters`,
+    // plus mixed `Projection::from([...])` selecting by name, path, field_id, and leaf.
+    // Filter-only column `tag` is evaluated automatically without appearing in output.
+    let options = ScanOptions::new()
+        .with_projection(Projection::from([
+            ColumnSelector::path(["meta", "score"]),
+            col("name"),
+            ColumnSelector::field_id(10),
+            ColumnSelector::leaf(1),
+        ]))
+        .with_filters([col("id").ge(2i64), col("id").le(4i64)])
+        .with_filter(col("name").starts_with("b"))
+        .with_filter(col("tag").eq("ok").or_null())
+        .with_filter(ColumnSelector::path(["meta", "score"]).gt(10i32));
+
+    let batches: Vec<RecordBatch> = ParquetReader::open_with(bytes, options)
+        .unwrap()
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    let out = &batches[0];
+    assert_eq!(out.num_rows(), 2);
+    assert_eq!(out.num_columns(), 3);
+    assert_eq!(out.schema().field(0).name(), "id");
+    assert_eq!(out.schema().field(1).name(), "name");
+    assert_eq!(out.schema().field(2).name(), "meta");
+
+    let ids = out.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(ids.values().as_ref(), &[2, 3]);
+    let names = out
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(names.value(0), "beta");
+    assert_eq!(names.value(1), "bravo");
+    let meta = out
+        .column(2)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(meta.num_columns(), 1);
+    let scores = meta
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(scores.values().as_ref(), &[20, 30]);
 }

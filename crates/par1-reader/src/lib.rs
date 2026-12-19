@@ -106,8 +106,8 @@ mod value;
 
 pub use driver::{AsyncParquetReader, ParquetReader};
 pub use filter::{
-    BatchFilter, ColFilter, ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter,
-    FilterOrder, ScalarValue,
+    BatchFilter, ColumnCondition, ColumnFilter, ColumnSelector, DynamicFilter, Filter, FilterOrder,
+    Predicate, ScalarValue, col,
 };
 pub use io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,

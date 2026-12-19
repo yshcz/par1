@@ -213,7 +213,7 @@ fn two_rg_file() -> (Bytes, Vec<RecordBatch>) {
 
 #[test]
 fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
-    use crate::{ColumnTarget, Filter, ParquetReader, Projection, ScanOptions};
+    use crate::{ColumnSelector, Filter, ParquetReader, Projection, ScanOptions};
     use par1_ir::bitmap::BitBuilder;
     use par1_ir::schema::IrType;
 
@@ -234,7 +234,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
         ScanOptions::new()
             .with_projection(Projection::names(["id"]))
             .with_filter(Filter::Column {
-                target: ColumnTarget::Name("id".into()),
+                column: ColumnSelector::Name("id".into()),
                 filter: Arc::new(evaluator),
             })
             .with_batch_size(7),
@@ -263,7 +263,7 @@ fn native_reader_batches_use_the_registered_callback_and_projected_schema() {
 fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
     use super::ScanPoll;
     use crate::driver::ParquetReader;
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::metadata::OpenOptions;
     use crate::scan::ScanOptions;
     use crate::{FetchPolicy, ParquetScan, PruningOptions};
@@ -276,8 +276,8 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
                 .with_fetch_policy(policy)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_filter(Filter::Pred {
-                    target: ColumnTarget::Name("id".into()),
-                    pred: ColumnPred::Eq(ScalarValue::Int64(0)),
+                    column: ColumnSelector::Name("id".into()),
+                    pred: Predicate::Eq(ScalarValue::Int64(0)),
                     null_allowed: false,
                 });
             if let Some(limit) = limit {
@@ -320,7 +320,7 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
     use super::row_group::FetchPhase;
     use super::{ScanPhase, ScanPoll};
     use crate::driver::ParquetReader;
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::metadata::{OpenOptions, PageIndexPolicy};
     use crate::scan::ScanOptions;
     use crate::{FetchPolicy, ParquetScan, Projection, PruningOptions};
@@ -367,8 +367,8 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
             .with_pruning(PruningOptions::DECODE_ONLY)
             .with_projection(Projection::names(["id"]))
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("keep".into()),
-                pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                column: ColumnSelector::Name("keep".into()),
+                pred: Predicate::Eq(ScalarValue::Bool(true)),
                 null_allowed: false,
             })
             .with_limit(2),
@@ -449,19 +449,19 @@ fn two_rg_indexed_file() -> (Bytes, Vec<RecordBatch>) {
 }
 
 fn filter_first_prefetch_options(filter_a: bool) -> super::ScanOptions {
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::io::IoHints;
     use crate::{FetchPolicy, Projection, PruningOptions, ScanOptions};
 
     let mut filters = vec![Filter::Pred {
-        target: ColumnTarget::Name("id".into()),
-        pred: ColumnPred::NotEq(ScalarValue::Int64(-1)),
+        column: ColumnSelector::Name("id".into()),
+        pred: Predicate::NotEq(ScalarValue::Int64(-1)),
         null_allowed: false,
     }];
     if filter_a {
         filters.push(Filter::Pred {
-            target: ColumnTarget::Name("a".into()),
-            pred: ColumnPred::NotEq(ScalarValue::Int64(-1)),
+            column: ColumnSelector::Name("a".into()),
+            pred: Predicate::NotEq(ScalarValue::Int64(-1)),
             null_allowed: false,
         });
     }
@@ -1150,7 +1150,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use crate::driver::ParquetReader;
     use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
-        ColumnFilter, ColumnPred, ColumnTarget, DynamicFilter, Filter, FilterOrder, ScalarValue,
+        ColumnFilter, ColumnSelector, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue,
     };
     use crate::metadata::OpenOptions;
     use crate::settings::Projection;
@@ -1173,7 +1173,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         fn generation(&self) -> u64 {
             self.0.load(Ordering::SeqCst)
         }
-        fn current(&self) -> Option<ColumnPred> {
+        fn current(&self) -> Option<Predicate> {
             None
         }
     }
@@ -1249,48 +1249,48 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         },
         // id 1: Column hook (tier 4)
         Filter::Column {
-            target: ColumnTarget::Name("fixed_small".into()),
+            column: ColumnSelector::Name("fixed_small".into()),
             filter: Arc::new(DummyArrayFilter),
         },
         // id 2: Variable-width PLAIN BYTE_ARRAY (tier 3, size 150)
         Filter::Pred {
-            target: ColumnTarget::Name("varlen_plain".into()),
-            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"s1"))),
+            column: ColumnSelector::Name("varlen_plain".into()),
+            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"s1"))),
             null_allowed: false,
         },
         // id 3: Fixed-width PLAIN (tier 2, size 300, id 3)
         Filter::Pred {
-            target: ColumnTarget::Name("fixed_large".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int64(200)),
+            column: ColumnSelector::Name("fixed_large".into()),
+            pred: Predicate::Eq(ScalarValue::Int64(200)),
             null_allowed: false,
         },
         // id 4: Fixed-width PLAIN (tier 2, size 300, id 4 -> tie-breaks after id 3)
         Filter::Pred {
-            target: ColumnTarget::Name("fixed_small".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int32(20)),
+            column: ColumnSelector::Name("fixed_small".into()),
+            pred: Predicate::Eq(ScalarValue::Int32(20)),
             null_allowed: false,
         },
         // id 5: Dict-encoded (tier 1, size 800)
         Filter::Pred {
-            target: ColumnTarget::Name("dict_large".into()),
-            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))),
+            column: ColumnSelector::Name("dict_large".into()),
+            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))),
             null_allowed: false,
         },
         // id 6: Dict-encoded (tier 1, size 200 -> before id 5)
         Filter::Pred {
-            target: ColumnTarget::Name("dict_small".into()),
-            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"a"))),
+            column: ColumnSelector::Name("dict_small".into()),
+            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"a"))),
             null_allowed: false,
         },
         // id 7: IsNull (tier 0, even though compressed size is 9000)
         Filter::Pred {
-            target: ColumnTarget::Name("null_col".into()),
-            pred: ColumnPred::IsNull,
+            column: ColumnSelector::Name("null_col".into()),
+            pred: Predicate::IsNull,
             null_allowed: false,
         },
         // id 8: Dynamic on dict_small (tier 1, size 200, id 8 -> after id 6)
         Filter::Dynamic {
-            target: ColumnTarget::Name("dict_small".into()),
+            column: ColumnSelector::Name("dict_small".into()),
             source: Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
         },
     ];
@@ -1431,7 +1431,7 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
     use par1_ir::IrData;
 
     use crate::driver::ParquetReader;
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue};
     use crate::metadata::{OpenOptions, SchemaOptions};
     use crate::scan::ScanOptions;
     use crate::{FetchPolicy, Projection, PruningOptions};
@@ -1445,8 +1445,8 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
         .filter(|i| i % 37 == 0 && !(2000..5000).contains(i) && i % 2 == 0)
         .collect();
     let eq = |column: &str| Filter::Pred {
-        target: ColumnTarget::Name(column.into()),
-        pred: ColumnPred::Eq(ScalarValue::Int32(0)),
+        column: ColumnSelector::Name(column.into()),
+        pred: Predicate::Eq(ScalarValue::Int32(0)),
         null_allowed: false,
     };
 
@@ -1514,7 +1514,9 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
     use par1_ir::IrData;
 
     use crate::driver::ParquetReader;
-    use crate::filter::{ColumnFilter, ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue};
+    use crate::filter::{
+        ColumnFilter, ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue,
+    };
     use crate::metadata::{OpenOptions, SchemaOptions};
     use crate::scan::ScanOptions;
     use crate::{FetchPolicy, Projection, PruningOptions};
@@ -1614,12 +1616,12 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
                     .with_projection(Projection::names(["url", "id", "payload"]))
                     .with_filters([
                         Filter::Pred {
-                            target: ColumnTarget::Name("gate".into()),
-                            pred: ColumnPred::Eq(ScalarValue::Int32(0)),
+                            column: ColumnSelector::Name("gate".into()),
+                            pred: Predicate::Eq(ScalarValue::Int32(0)),
                             null_allowed: false,
                         },
                         Filter::Column {
-                            target: ColumnTarget::Name("url".into()),
+                            column: ColumnSelector::Name("url".into()),
                             filter: Arc::new(ContainsMarker),
                         },
                     ])
@@ -1715,8 +1717,8 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
         ScanOptions::new()
             .with_projection(Projection::names(["phrase", "id", "payload"]))
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("phrase".into()),
-                pred: ColumnPred::NotEq(ScalarValue::Bytes(Bytes::new())),
+                column: ColumnSelector::Name("phrase".into()),
+                pred: Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
                 null_allowed: false,
             })
             .with_fetch_policy(FetchPolicy::RowGroup)
@@ -1783,7 +1785,7 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
 fn remote_bloom_filters_are_batched_across_row_groups() {
     use super::{ParquetScan, ScanOptions, ScanPoll, SkipReason};
     use crate::driver::ParquetReader;
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::io::{IoHints, IoIntent};
     use crate::metadata::OpenOptions;
     use crate::settings::PruningOptions;
@@ -1819,8 +1821,8 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     );
 
     let miss_filter = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Eq(ScalarValue::Int64(77)),
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Eq(ScalarValue::Int64(77)),
         null_allowed: false,
     };
     let slice_req =
@@ -1953,8 +1955,8 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
         meta,
         ScanOptions::new()
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("k".into()),
-                pred: ColumnPred::Eq(ScalarValue::Int64(42)),
+                column: ColumnSelector::Name("k".into()),
+                pred: Predicate::Eq(ScalarValue::Int64(42)),
                 null_allowed: false,
             })
             .with_pruning(PruningOptions::ALL)
@@ -1992,7 +1994,7 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
 
     use super::{ParquetScan, ScanOptions, ScanPoll};
     use crate::ParquetReader;
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::metadata::OpenOptions;
     use crate::settings::{FetchPolicy, Projection, PruningOptions};
 
@@ -2033,8 +2035,8 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
         ScanOptions::new()
             .with_projection(Projection::names(["val"]))
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("id".into()),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Name("id".into()),
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Int64(0), true)),
                     upper: None,
                 },
@@ -2094,7 +2096,7 @@ fn limit_and_offset_preserve_pre_budget_rows_decoded_and_survival_ratio() {
 
     use super::{ParquetScan, ScanOptions, ScanPhase, ScanPoll, SkipReason};
     use crate::driver::ParquetReader;
-    use crate::filter::{ColumnTarget, Filter};
+    use crate::filter::{ColumnSelector, Filter};
     use crate::metadata::OpenOptions;
     use crate::settings::PruningOptions;
 
@@ -2136,7 +2138,7 @@ fn limit_and_offset_preserve_pre_budget_rows_decoded_and_survival_ratio() {
         meta,
         ScanOptions::new()
             .with_filter(Filter::Column {
-                target: ColumnTarget::Name("id".into()),
+                column: ColumnSelector::Name("id".into()),
                 filter: every_third,
             })
             .with_pruning(PruningOptions::DECODE_ONLY)
@@ -2205,7 +2207,7 @@ fn limit_and_offset_preserve_pre_budget_rows_decoded_and_survival_ratio() {
         meta_paged.clone(),
         ScanOptions::new()
             .with_filter(Filter::Column {
-                target: ColumnTarget::Name("id".into()),
+                column: ColumnSelector::Name("id".into()),
                 filter: first_three_pages,
             })
             .with_pruning(PruningOptions::DECODE_ONLY)
@@ -2261,7 +2263,7 @@ fn limit_and_offset_preserve_pre_budget_rows_decoded_and_survival_ratio() {
         meta_paged.clone(),
         ScanOptions::new()
             .with_filter(Filter::Column {
-                target: ColumnTarget::Name("id".into()),
+                column: ColumnSelector::Name("id".into()),
                 filter: Arc::clone(&pass_all),
             })
             .with_pruning(PruningOptions::DECODE_ONLY)
@@ -2305,7 +2307,7 @@ fn limit_and_offset_preserve_pre_budget_rows_decoded_and_survival_ratio() {
         meta_paged,
         ScanOptions::new()
             .with_filter(Filter::Column {
-                target: ColumnTarget::Name("id".into()),
+                column: ColumnSelector::Name("id".into()),
                 filter: pass_all,
             })
             .with_pruning(PruningOptions::DECODE_ONLY)
@@ -2359,7 +2361,7 @@ fn batch_releases_row_selection_cursor_storage_after_drain() {
 
     use super::{MemoryUsage, ParquetScan, ScanOptions, ScanPhase, ScanPoll};
     use crate::driver::ParquetReader;
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::metadata::OpenOptions;
     use crate::selection::{RowSelection, RowSelector};
     use crate::settings::{PruningOptions, RowGroupSpec};
@@ -2404,8 +2406,8 @@ fn batch_releases_row_selection_cursor_storage_after_drain() {
             ScanOptions::new()
                 .with_row_group_specs(vec![RowGroupSpec::all(0).with_selection(selection)])
                 .with_filter(Filter::Pred {
-                    target: ColumnTarget::Name("id".into()),
-                    pred: ColumnPred::Range {
+                    column: ColumnSelector::Name("id".into()),
+                    pred: Predicate::Range {
                         lower: Some((ScalarValue::Int64(0), true)),
                         upper: None,
                     },
@@ -2452,7 +2454,7 @@ fn bitmap_verification_is_deferred_past_limit_and_stats_pruning_and_cached() {
 
     use super::{ParquetScan, ScanOptions, ScanPoll, SkipReason};
     use crate::driver::ParquetReader;
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::metadata::OpenOptions;
     use crate::selection::RowSelection;
     use crate::settings::RowGroupSpec;
@@ -2506,8 +2508,8 @@ fn bitmap_verification_is_deferred_past_limit_and_stats_pruning_and_cached() {
         ScanOptions::new()
             .with_row_group_specs(specs)
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("id".into()),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Name("id".into()),
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Int64(2000), true)),
                     upper: None,
                 },

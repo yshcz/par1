@@ -21,12 +21,12 @@ fn general(message: String) -> ParquetError {
 
 /// The definition and repetition levels at a node.
 #[derive(Clone, Copy, Default)]
-struct Levels {
+struct PathLevels {
     rep: i16,
     def: i16,
 }
 
-impl Levels {
+impl PathLevels {
     fn overflow(name: &str) -> ParquetError {
         general(format!("Schema levels exceed {} at '{name}'", i16::MAX))
     }
@@ -133,7 +133,7 @@ impl<'a> Visitor<'a> {
             next_leaf: 0,
             depth: 0,
         };
-        let fields = visitor.visit_fields(schema.root().fields(), Levels::default())?;
+        let fields = visitor.visit_fields(schema.root().fields(), PathLevels::default())?;
         if visitor.next_leaf != schema.num_columns() {
             return Err(general(format!(
                 "The schema walk found {} leaves of {}",
@@ -144,7 +144,11 @@ impl<'a> Visitor<'a> {
         Ok(fields)
     }
 
-    fn visit_fields(&mut self, fields: &[SchemaType], levels: Levels) -> Result<Vec<ParquetField>> {
+    fn visit_fields(
+        &mut self,
+        fields: &[SchemaType],
+        levels: PathLevels,
+    ) -> Result<Vec<ParquetField>> {
         let mut out = Vec::new();
         for field in fields {
             if let Some(field) = self.visit_field(field, levels)? {
@@ -157,7 +161,11 @@ impl<'a> Visitor<'a> {
     /// A field of a struct (or of the root, or a map's key or value), below
     /// `parent`: its own repetition applies, and a repeated field is a
     /// non-nullable list of its non-nullable values.
-    fn visit_field(&mut self, node: &SchemaType, parent: Levels) -> Result<Option<ParquetField>> {
+    fn visit_field(
+        &mut self,
+        node: &SchemaType,
+        parent: PathLevels,
+    ) -> Result<Option<ParquetField>> {
         let name = node.name();
         match node.repetition() {
             None => Err(general(format!("Field '{name}' has no repetition"))),
@@ -192,7 +200,7 @@ impl<'a> Visitor<'a> {
     fn visit_node(
         &mut self,
         node: &SchemaType,
-        levels: Levels,
+        levels: PathLevels,
         nullable: bool,
         with_id: bool,
     ) -> Result<Option<ParquetField>> {
@@ -223,7 +231,7 @@ impl<'a> Visitor<'a> {
     fn visit_primitive(
         &mut self,
         primitive: &PrimitiveType,
-        levels: Levels,
+        levels: PathLevels,
         nullable: bool,
         id: Option<i32>,
     ) -> Result<Option<ParquetField>> {
@@ -263,7 +271,7 @@ impl<'a> Visitor<'a> {
     fn visit_struct(
         &mut self,
         group: &GroupType,
-        levels: Levels,
+        levels: PathLevels,
         nullable: bool,
         id: Option<i32>,
     ) -> Result<Option<ParquetField>> {
@@ -288,7 +296,7 @@ impl<'a> Visitor<'a> {
     fn visit_list(
         &mut self,
         group: &GroupType,
-        levels: Levels,
+        levels: PathLevels,
         nullable: bool,
         id: Option<i32>,
         in_map: bool,
@@ -355,7 +363,7 @@ impl<'a> Visitor<'a> {
     fn visit_struct_element(
         &mut self,
         group: &GroupType,
-        levels: Levels,
+        levels: PathLevels,
     ) -> Result<Option<ParquetField>> {
         self.depth += 1;
         if self.depth > MAX_NESTING_DEPTH {
@@ -375,7 +383,7 @@ impl<'a> Visitor<'a> {
     fn visit_map(
         &mut self,
         group: &GroupType,
-        levels: Levels,
+        levels: PathLevels,
         nullable: bool,
         id: Option<i32>,
     ) -> Result<Option<ParquetField>> {

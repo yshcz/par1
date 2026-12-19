@@ -9,6 +9,7 @@ use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
 
 use super::*;
 use crate::driver::ParquetReader;
+use crate::filter::{ColumnSelector, col};
 use crate::metadata::OpenOptions;
 
 /// A nested schema: the leaves are `a`, `s.x`, `s.y.z`,
@@ -182,4 +183,112 @@ fn projections_of_a_requested_schema() {
     assert!(resolve_projection(mapping, &Projection::field_ids([1])).is_err());
     let s = resolve_projection(mapping, &Projection::paths([["s", "y", "z"]])).unwrap();
     assert_eq!(s.leaves, [2]);
+
+    // Mixed selectors respect the requested schema too.
+    let mixed = resolve_projection(
+        mapping,
+        &Projection::from([col("b"), ColumnSelector::path(["s", "y", "z"])]),
+    )
+    .unwrap();
+    assert_eq!(mixed.leaves, [2, 8]);
+    assert!(resolve_projection(mapping, &Projection::from([col("a")])).is_err());
+    assert!(resolve_projection(mapping, &Projection::from([ColumnSelector::leaf(0)])).is_err());
+    assert!(resolve_projection(mapping, &Projection::from([ColumnSelector::field_id(1)])).is_err());
+    assert!(
+        resolve_projection(
+            mapping,
+            &Projection::from([ColumnSelector::path(["l", "list", "item", "p"])])
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn mixed_selectors_dedup_map_keys_empty_and_errors() {
+    let file = nested_file();
+    let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
+    let mapping = meta.leaf_mapping().mapping();
+
+    // Mixed name, path, field_id, and leaf resolve in schema order.
+    let selectors = [
+        col("b"),
+        ColumnSelector::path(["s", "y", "z"]),
+        ColumnSelector::field_id(1),
+        ColumnSelector::leaf(4),
+    ];
+    let from_array = resolve_projection(mapping, &Projection::from(selectors.clone())).unwrap();
+    assert_eq!(from_array.leaves, [0, 2, 4, 8]);
+    assert_eq!(
+        from_array.schema().fields(),
+        resolve_projection(mapping, &Projection::leaves([0, 2, 4, 8]))
+            .unwrap()
+            .schema()
+            .fields()
+    );
+    let from_vec = resolve_projection(mapping, &Projection::from(selectors.to_vec())).unwrap();
+    assert_eq!(from_vec.leaves, from_array.leaves);
+    let from_slice = resolve_projection(mapping, &Projection::from(selectors.as_slice())).unwrap();
+    assert_eq!(from_slice.leaves, from_array.leaves);
+    let from_ctor = resolve_projection(mapping, &Projection::selectors(selectors)).unwrap();
+    assert_eq!(from_ctor.leaves, from_array.leaves);
+
+    // Empty selectors match Projection::None.
+    let empty: [ColumnSelector; 0] = [];
+    let empty_arr = resolve_projection(mapping, &Projection::from(empty)).unwrap();
+    assert!(empty_arr.leaves.is_empty());
+    assert!(empty_arr.schema().fields().is_empty());
+    let empty_ctor = resolve_projection(
+        mapping,
+        &Projection::selectors(std::iter::empty::<ColumnSelector>()),
+    )
+    .unwrap();
+    assert!(empty_ctor.leaves.is_empty());
+
+    // Overlapping group name, nested subgroup path, child path, and child leaf deduplicate.
+    let dedup = resolve_projection(
+        mapping,
+        &Projection::from([
+            col("s"),
+            ColumnSelector::path(["s", "y"]),
+            ColumnSelector::path(["s", "y", "z"]),
+            ColumnSelector::leaf(1),
+        ]),
+    )
+    .unwrap();
+    let whole_s = resolve_projection(mapping, &Projection::names(["s"])).unwrap();
+    assert_eq!(dedup.leaves, [1, 2, 3]);
+    assert_eq!(dedup.schema().fields(), whole_s.schema().fields());
+
+    // Selecting only a MAP value leaf preserves the MAP key leaf (and vice versa).
+    let map_val = resolve_projection(
+        mapping,
+        &Projection::from([
+            col("a"),
+            ColumnSelector::path(["m", "key_value", "value", "v"]),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(map_val.leaves, [0, 6, 7]);
+    let map_key = resolve_projection(
+        mapping,
+        &Projection::from([ColumnSelector::leaf(6), col("b")]),
+    )
+    .unwrap();
+    assert_eq!(map_key.leaves, [6, 7, 8]);
+
+    // Missing selectors of every kind fail with clear messages.
+    let err = resolve_projection(mapping, &Projection::from([col("missing")])).unwrap_err();
+    assert!(err.to_string().contains("missing"), "{err}");
+    let err = resolve_projection(
+        mapping,
+        &Projection::from([ColumnSelector::path(["s", "nope"])]),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("nope"), "{err}");
+    let err =
+        resolve_projection(mapping, &Projection::from([ColumnSelector::field_id(99)])).unwrap_err();
+    assert!(err.to_string().contains("99"), "{err}");
+    let err =
+        resolve_projection(mapping, &Projection::from([ColumnSelector::leaf(99)])).unwrap_err();
+    assert!(err.to_string().contains("99"), "{err}");
 }

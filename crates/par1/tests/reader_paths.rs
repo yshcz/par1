@@ -37,8 +37,10 @@ macro_rules! check_module_paths {
     let _: Option<reader::ScanPoll<()>> = None::<scan::ScanPoll<()>>;
 
     same_types!(reader, filter;
-        ColumnPred, ColumnTarget, Filter, FilterOrder, ScalarValue,
+        ColumnCondition, ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue,
     );
+    let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
+    let _: fn(&'static str) -> filter::ColumnSelector = filter::col;
     same_traits!(reader, filter; $column_filter, $batch_filter, DynamicFilter);
 
     same_types!(reader, io;
@@ -78,13 +80,16 @@ fn native_reader_module_paths() {
 #[test]
 fn reader_root_paths() {
     same_types!(par1, reader;
-        BloomFilterLoader, ColumnPred, ColumnTarget, FetchId, FetchPolicy, FieldMatching, Filter,
-        FilterOrder, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping,
-        MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy, ParquetError,
-        ParquetPageIndex, ParquetScan, PreparedMetadata, Projection, PruningOptions, RangeKind,
-        RequestId, RowGroupSpec, RowSelection, RowSelector, ScalarValue, ScanMetrics, ScanOptions,
-        SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+        BloomFilterLoader, ColumnCondition, ColumnSelector, FetchId, FetchPolicy, FieldMatching,
+        Filter, FilterOrder, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler,
+        LeafMapping, MemoryUsage, MetadataDecoder, OpenOptions, PageIndexLoader, PageIndexPolicy,
+        ParquetError, ParquetPageIndex, ParquetScan, Predicate, PreparedMetadata, Projection,
+        PruningOptions, RangeKind, RequestId, RowGroupSpec, RowSelection, RowSelector, ScalarValue,
+        ScanMetrics, ScanOptions, SchemaOptions, SkipReason, StatisticsTrustPolicy, Utf8Mode,
+        VirtualColumn,
     );
+    let _: fn(&'static str) -> par1::ColumnSelector = par1::col;
+    let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     same_traits!(par1, reader;
         AsyncReadAt, BatchFilter, ColumnFilter, DynamicFilter, PageIndexProvider, ReadAt,
     );

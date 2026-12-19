@@ -637,7 +637,7 @@ pub(super) fn build_scan(metadata: PreparedMetadata, options: ScanOptions) -> Re
 mod tests {
     use super::*;
     use crate::driver::ParquetReader;
-    use crate::filter::{ColumnPred, ColumnTarget, Filter, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::metadata::OpenOptions;
     use arrow_array::{Float32Array, Int32Array, RecordBatch, StructArray};
     use arrow_schema::{DataType as ArrowType, Field as ArrowField, Fields as ArrowFields, Schema};
@@ -677,24 +677,24 @@ mod tests {
 
         let options = ScanOptions::new()
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Float32(-10.0), true)),
                     upper: None,
                 },
                 null_allowed: false,
             })
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
+                pred: Predicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float32(30.0), true)),
                 },
                 null_allowed: false,
             })
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Path(vec!["bbox".into(), "ymin".into()]),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Path(vec!["bbox".into(), "ymin".into()]),
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Float32(0.0), true)),
                     upper: None,
                 },

@@ -13,11 +13,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::ParquetListElement;
-use crate::pred::{ColFilter, ColumnPred, ColumnTarget, ScalarValue};
+use crate::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue};
 
-/// Internal target specification backing [`Col`] and [`OpaqueCol`].
+/// Internal column key backing [`Col`] and [`OpaqueCol`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TargetSpec {
+enum FieldKey {
     Path(Vec<String>),
     FieldId(i32),
 }
@@ -25,17 +25,18 @@ enum TargetSpec {
 /// A compile-time typed handle to a Parquet leaf column (`max_rep == 0`).
 ///
 /// Generated on `<Struct>Cols` by `T::cols()`. Predicate methods build
-/// [`ColFilter`] values whose literal types are checked against `T` at compile
-/// time via [`IntoColScalar`], and convert directly into
+/// [`ColumnCondition`] values whose literal types are checked against `T` at
+/// compile time via [`IntoColScalar`], and convert directly into
 /// `par1_reader::Filter`.
 ///
 /// # NULL semantics
 ///
 /// Every comparison and pattern method (`eq`, `ne`, `lt`, `le`, `gt`, `ge`,
 /// `between`, `in_range`, `is_in`, `not_in`, `starts_with`, `ends_with`,
-/// `contains`, `not_contains`, `like`, `not_like`) follows SQL three-valued
+/// `contains`, `not_contains`, `like`, `not_like`, `like_escape`,
+/// `not_like_escape`) follows SQL three-valued
 /// logic and excludes NULL rows (`null_allowed = false`). Chain
-/// [`ColFilter::or_null`] to allow NULL rows to match as well, or use
+/// [`ColumnCondition::or_null`] to allow NULL rows to match as well, or use
 /// [`Self::is_null`] and [`Self::is_not_null`].
 ///
 /// # String, byte, and typed literals
@@ -78,14 +79,14 @@ enum TargetSpec {
 /// # fn main() {}
 /// ```
 pub struct Col<T> {
-    spec: TargetSpec,
+    key: FieldKey,
     _ty: PhantomData<fn() -> T>,
 }
 
 impl<T> Clone for Col<T> {
     fn clone(&self) -> Self {
         Self {
-            spec: self.spec.clone(),
+            key: self.key.clone(),
             _ty: PhantomData,
         }
     }
@@ -93,7 +94,7 @@ impl<T> Clone for Col<T> {
 
 impl<T> fmt::Debug for Col<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Col").field("spec", &self.spec).finish()
+        f.debug_struct("Col").field("key", &self.key).finish()
     }
 }
 
@@ -102,7 +103,7 @@ impl<T> Col<T> {
     #[must_use]
     pub fn from_path(path: Vec<String>) -> Self {
         Self {
-            spec: TargetSpec::Path(path),
+            key: FieldKey::Path(path),
             _ty: PhantomData,
         }
     }
@@ -111,7 +112,7 @@ impl<T> Col<T> {
     #[must_use]
     pub fn from_field_id(field_id: i32) -> Self {
         Self {
-            spec: TargetSpec::FieldId(field_id),
+            key: FieldKey::FieldId(field_id),
             _ty: PhantomData,
         }
     }
@@ -119,63 +120,63 @@ impl<T> Col<T> {
     /// Returns the Parquet path segments if addressed by path.
     #[must_use]
     pub fn path(&self) -> Option<&[String]> {
-        match &self.spec {
-            TargetSpec::Path(p) => Some(p),
-            TargetSpec::FieldId(_) => None,
+        match &self.key {
+            FieldKey::Path(p) => Some(p),
+            FieldKey::FieldId(_) => None,
         }
     }
 
     /// Returns the Parquet `field_id` if addressed by id.
     #[must_use]
     pub fn field_id(&self) -> Option<i32> {
-        match &self.spec {
-            TargetSpec::FieldId(id) => Some(*id),
-            TargetSpec::Path(_) => None,
+        match &self.key {
+            FieldKey::FieldId(id) => Some(*id),
+            FieldKey::Path(_) => None,
         }
     }
 
-    /// Converts this column handle into a [`ColumnTarget`].
+    /// Converts this column handle into a [`ColumnSelector`].
     #[must_use]
-    pub fn target(&self) -> ColumnTarget {
-        match &self.spec {
-            TargetSpec::FieldId(id) => ColumnTarget::FieldId(*id),
-            TargetSpec::Path(path) if path.len() == 1 => ColumnTarget::Name(path[0].clone()),
-            TargetSpec::Path(path) => ColumnTarget::Path(path.clone()),
+    pub fn selector(&self) -> ColumnSelector {
+        match &self.key {
+            FieldKey::FieldId(id) => ColumnSelector::FieldId(*id),
+            FieldKey::Path(path) if path.len() == 1 => ColumnSelector::Name(path[0].clone()),
+            FieldKey::Path(path) => ColumnSelector::Path(path.clone()),
         }
     }
 
-    fn pred(&self, pred: ColumnPred) -> ColFilter {
-        ColFilter::new(self.target(), pred)
+    fn pred(&self, pred: Predicate) -> ColumnCondition {
+        ColumnCondition::new(self.selector(), pred)
     }
 
     /// Matches rows where this column is NULL.
     #[must_use]
-    pub fn is_null(&self) -> ColFilter {
-        self.pred(ColumnPred::IsNull)
+    pub fn is_null(&self) -> ColumnCondition {
+        self.pred(Predicate::IsNull)
     }
 
     /// Matches rows where this column is not NULL.
     #[must_use]
-    pub fn is_not_null(&self) -> ColFilter {
-        self.pred(ColumnPred::IsNotNull)
+    pub fn is_not_null(&self) -> ColumnCondition {
+        self.pred(Predicate::IsNotNull)
     }
 
     /// Matches rows equal to `value`.
     #[must_use]
-    pub fn eq(&self, value: impl IntoColScalar<T>) -> ColFilter {
-        self.pred(ColumnPred::Eq(value.into_scalar()))
+    pub fn eq(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
+        self.pred(Predicate::Eq(value.into_scalar()))
     }
 
     /// Matches rows not equal to `value`.
     #[must_use]
-    pub fn ne(&self, value: impl IntoColScalar<T>) -> ColFilter {
-        self.pred(ColumnPred::NotEq(value.into_scalar()))
+    pub fn ne(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
+        self.pred(Predicate::NotEq(value.into_scalar()))
     }
 
     /// Matches rows strictly less than `value`.
     #[must_use]
-    pub fn lt(&self, value: impl IntoColScalar<T>) -> ColFilter {
-        self.pred(ColumnPred::Range {
+    pub fn lt(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
+        self.pred(Predicate::Range {
             lower: None,
             upper: Some((value.into_scalar(), false)),
         })
@@ -183,8 +184,8 @@ impl<T> Col<T> {
 
     /// Matches rows less than or equal to `value`.
     #[must_use]
-    pub fn le(&self, value: impl IntoColScalar<T>) -> ColFilter {
-        self.pred(ColumnPred::Range {
+    pub fn le(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
+        self.pred(Predicate::Range {
             lower: None,
             upper: Some((value.into_scalar(), true)),
         })
@@ -192,8 +193,8 @@ impl<T> Col<T> {
 
     /// Matches rows strictly greater than `value`.
     #[must_use]
-    pub fn gt(&self, value: impl IntoColScalar<T>) -> ColFilter {
-        self.pred(ColumnPred::Range {
+    pub fn gt(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
+        self.pred(Predicate::Range {
             lower: Some((value.into_scalar(), false)),
             upper: None,
         })
@@ -201,8 +202,8 @@ impl<T> Col<T> {
 
     /// Matches rows greater than or equal to `value`.
     #[must_use]
-    pub fn ge(&self, value: impl IntoColScalar<T>) -> ColFilter {
-        self.pred(ColumnPred::Range {
+    pub fn ge(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
+        self.pred(Predicate::Range {
             lower: Some((value.into_scalar(), true)),
             upper: None,
         })
@@ -210,8 +211,12 @@ impl<T> Col<T> {
 
     /// Matches rows in the inclusive range `[low, high]`.
     #[must_use]
-    pub fn between(&self, low: impl IntoColScalar<T>, high: impl IntoColScalar<T>) -> ColFilter {
-        self.pred(ColumnPred::Range {
+    pub fn between(
+        &self,
+        low: impl IntoColScalar<T>,
+        high: impl IntoColScalar<T>,
+    ) -> ColumnCondition {
+        self.pred(Predicate::Range {
             lower: Some((low.into_scalar(), true)),
             upper: Some((high.into_scalar(), true)),
         })
@@ -220,7 +225,7 @@ impl<T> Col<T> {
     /// Matches rows falling within a standard Rust range (`a..b`, `a..=b`,
     /// `a..`, `..b`, `..=b`, `..`).
     #[must_use]
-    pub fn in_range<V>(&self, range: impl RangeBounds<V>) -> ColFilter
+    pub fn in_range<V>(&self, range: impl RangeBounds<V>) -> ColumnCondition
     where
         V: IntoColScalar<T> + Clone,
     {
@@ -234,59 +239,67 @@ impl<T> Col<T> {
             Bound::Excluded(v) => Some((v.clone().into_scalar(), false)),
             Bound::Unbounded => None,
         };
-        self.pred(ColumnPred::Range { lower, upper })
+        self.pred(Predicate::Range { lower, upper })
     }
 
     /// Matches rows belonging to `values`.
     #[must_use]
-    pub fn is_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColFilter
+    pub fn is_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnCondition
     where
         V: IntoColScalar<T>,
     {
         let vals: Arc<[ScalarValue]> = values.into_iter().map(IntoColScalar::into_scalar).collect();
-        self.pred(ColumnPred::In(vals))
+        self.pred(Predicate::In(vals))
     }
 
     /// Matches rows not belonging to `values`.
     #[must_use]
-    pub fn not_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColFilter
+    pub fn not_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnCondition
     where
         V: IntoColScalar<T>,
     {
         let vals: Arc<[ScalarValue]> = values.into_iter().map(IntoColScalar::into_scalar).collect();
-        self.pred(ColumnPred::NotIn(vals))
+        self.pred(Predicate::NotIn(vals))
+    }
+}
+
+impl<T> From<&Col<T>> for ColumnSelector {
+    fn from(col: &Col<T>) -> Self {
+        col.selector()
+    }
+}
+
+impl<T> From<Col<T>> for ColumnSelector {
+    fn from(col: Col<T>) -> Self {
+        col.selector()
     }
 }
 
 impl<T: BytesColType> Col<T> {
     /// Matches rows whose bytes start with `prefix`.
     #[must_use]
-    pub fn starts_with(&self, prefix: impl AsRef<[u8]>) -> ColFilter {
-        self.pred(ColumnPred::StartsWith(Bytes::copy_from_slice(
+    pub fn starts_with(&self, prefix: impl AsRef<[u8]>) -> ColumnCondition {
+        self.pred(Predicate::StartsWith(Bytes::copy_from_slice(
             prefix.as_ref(),
         )))
     }
 
     /// Matches rows whose bytes end with `suffix`.
     #[must_use]
-    pub fn ends_with(&self, suffix: impl AsRef<[u8]>) -> ColFilter {
-        self.pred(ColumnPred::EndsWith(Bytes::copy_from_slice(
-            suffix.as_ref(),
-        )))
+    pub fn ends_with(&self, suffix: impl AsRef<[u8]>) -> ColumnCondition {
+        self.pred(Predicate::EndsWith(Bytes::copy_from_slice(suffix.as_ref())))
     }
 
     /// Matches rows whose bytes contain `needle`.
     #[must_use]
-    pub fn contains(&self, needle: impl AsRef<[u8]>) -> ColFilter {
-        self.pred(ColumnPred::Contains(Bytes::copy_from_slice(
-            needle.as_ref(),
-        )))
+    pub fn contains(&self, needle: impl AsRef<[u8]>) -> ColumnCondition {
+        self.pred(Predicate::Contains(Bytes::copy_from_slice(needle.as_ref())))
     }
 
     /// Matches rows whose bytes do not contain `needle`.
     #[must_use]
-    pub fn not_contains(&self, needle: impl AsRef<[u8]>) -> ColFilter {
-        self.pred(ColumnPred::NotContains(Bytes::copy_from_slice(
+    pub fn not_contains(&self, needle: impl AsRef<[u8]>) -> ColumnCondition {
+        self.pred(Predicate::NotContains(Bytes::copy_from_slice(
             needle.as_ref(),
         )))
     }
@@ -295,8 +308,8 @@ impl<T: BytesColType> Col<T> {
     /// elements, `_` for one Unicode scalar value on UTF-8 or one byte on
     /// binary, with no escape character).
     #[must_use]
-    pub fn like(&self, pattern: impl AsRef<[u8]>) -> ColFilter {
-        self.pred(ColumnPred::Like {
+    pub fn like(&self, pattern: impl AsRef<[u8]>) -> ColumnCondition {
+        self.pred(Predicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: None,
             negated: false,
@@ -307,10 +320,32 @@ impl<T: BytesColType> Col<T> {
     /// elements, `_` for one Unicode scalar value on UTF-8 or one byte on
     /// binary, with no escape character).
     #[must_use]
-    pub fn not_like(&self, pattern: impl AsRef<[u8]>) -> ColFilter {
-        self.pred(ColumnPred::Like {
+    pub fn not_like(&self, pattern: impl AsRef<[u8]>) -> ColumnCondition {
+        self.pred(Predicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: None,
+            negated: true,
+        })
+    }
+
+    /// Matches rows matching SQL `LIKE` `pattern` using `escape` to quote the
+    /// following pattern element.
+    #[must_use]
+    pub fn like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnCondition {
+        self.pred(Predicate::Like {
+            pattern: Bytes::copy_from_slice(pattern.as_ref()),
+            escape: Some(escape),
+            negated: false,
+        })
+    }
+
+    /// Matches rows not matching SQL `LIKE` `pattern` using `escape` to quote
+    /// the following pattern element.
+    #[must_use]
+    pub fn not_like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnCondition {
+        self.pred(Predicate::Like {
+            pattern: Bytes::copy_from_slice(pattern.as_ref()),
+            escape: Some(escape),
             negated: true,
         })
     }
@@ -324,7 +359,7 @@ impl<T: BytesColType> Col<T> {
 /// [`Self::path`] and [`Self::field_id`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpaqueCol {
-    spec: TargetSpec,
+    key: FieldKey,
 }
 
 impl OpaqueCol {
@@ -332,7 +367,7 @@ impl OpaqueCol {
     #[must_use]
     pub fn from_path(path: Vec<String>) -> Self {
         Self {
-            spec: TargetSpec::Path(path),
+            key: FieldKey::Path(path),
         }
     }
 
@@ -340,25 +375,25 @@ impl OpaqueCol {
     #[must_use]
     pub fn from_field_id(field_id: i32) -> Self {
         Self {
-            spec: TargetSpec::FieldId(field_id),
+            key: FieldKey::FieldId(field_id),
         }
     }
 
     /// Returns the Parquet path segments if addressed by path.
     #[must_use]
     pub fn path(&self) -> Option<&[String]> {
-        match &self.spec {
-            TargetSpec::Path(p) => Some(p),
-            TargetSpec::FieldId(_) => None,
+        match &self.key {
+            FieldKey::Path(p) => Some(p),
+            FieldKey::FieldId(_) => None,
         }
     }
 
     /// Returns the Parquet `field_id` if addressed by id.
     #[must_use]
     pub fn field_id(&self) -> Option<i32> {
-        match &self.spec {
-            TargetSpec::FieldId(id) => Some(*id),
-            TargetSpec::Path(_) => None,
+        match &self.key {
+            FieldKey::FieldId(id) => Some(*id),
+            FieldKey::Path(_) => None,
         }
     }
 }

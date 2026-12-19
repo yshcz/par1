@@ -227,8 +227,8 @@ fn adaptive_unindexed_fetch_uses_complete_row_group_hits_before_offset() {
         ScanOptions::new()
             .with_projection(Projection::Names(vec!["id".into()]))
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("keep".into()),
-                pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                column: ColumnSelector::Name("keep".into()),
+                pred: Predicate::Eq(ScalarValue::Bool(true)),
                 null_allowed: false,
             })
             .with_pruning(PruningOptions::DECODE_ONLY)
@@ -290,18 +290,18 @@ impl ArrayFilter for ModArrayEval {
 
 struct DynamicSwitch {
     generation: AtomicU64,
-    pred: Mutex<Option<ColumnPred>>,
+    pred: Mutex<Option<Predicate>>,
 }
 
 impl DynamicSwitch {
-    fn new(initial: Option<ColumnPred>) -> Arc<Self> {
+    fn new(initial: Option<Predicate>) -> Arc<Self> {
         Arc::new(Self {
             generation: AtomicU64::new(0),
             pred: Mutex::new(initial),
         })
     }
 
-    fn set(&self, pred: ColumnPred) {
+    fn set(&self, pred: Predicate) {
         *self.pred.lock().unwrap() = Some(pred);
         self.generation.fetch_add(1, Ordering::Release);
     }
@@ -312,7 +312,7 @@ impl DynamicFilter for DynamicSwitch {
         self.generation.load(Ordering::Acquire)
     }
 
-    fn current(&self) -> Option<ColumnPred> {
+    fn current(&self) -> Option<Predicate> {
         self.pred.lock().unwrap().clone()
     }
 }
@@ -386,8 +386,8 @@ fn failed_adjacent_filter_prefetch_does_not_fail_the_first_batch() {
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_pruning(PruningOptions::DECODE_ONLY)
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("k".into()),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Name("k".into()),
+                pred: Predicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Int32(100), false)),
                 },
@@ -467,8 +467,8 @@ fn remote_filter_first_bounds_physical_overread_and_keeps_dense_reads_coalesced(
             (batches, total, ranges.len())
         };
         let filter = Filter::Pred {
-            target: ColumnTarget::Name("keep".into()),
-            pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+            column: ColumnSelector::Name("keep".into()),
+            pred: Predicate::Eq(ScalarValue::Bool(true)),
             null_allowed: false,
         };
         let uncapped = IoHints::REMOTE.with_max_coalesce_overread_percent(None);
@@ -560,8 +560,8 @@ fn filter_first_limits_required_payload_to_last_needed_survivor() {
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_projection(Projection::names(["id"]))
                     .with_filter(Filter::Pred {
-                        target: ColumnTarget::Name("keep".into()),
-                        pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                        column: ColumnSelector::Name("keep".into()),
+                        pred: Predicate::Eq(ScalarValue::Bool(true)),
                         null_allowed: false,
                     })
                     .with_offset(offset)
@@ -667,8 +667,8 @@ fn limit_payload_prefix_survives_byte_budget_short_reads() {
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_projection(Projection::names(["id", "payload"]))
                 .with_filter(Filter::Pred {
-                    target: ColumnTarget::Name("keep".into()),
-                    pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                    column: ColumnSelector::Name("keep".into()),
+                    pred: Predicate::Eq(ScalarValue::Bool(true)),
                     null_allowed: false,
                 })
                 .with_offset(2)
@@ -750,8 +750,8 @@ fn payload_lookahead_honors_survivor_budget_and_stages_pages_in_order() {
                 .with_offset(offset)
                 .with_limit(limit)
                 .with_filter(Filter::Pred {
-                    target: ColumnTarget::Name("keep".into()),
-                    pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                    column: ColumnSelector::Name("keep".into()),
+                    pred: Predicate::Eq(ScalarValue::Bool(true)),
                     null_allowed: false,
                 }),
         )
@@ -883,8 +883,8 @@ fn payload_lookahead_bounds_duplicate_runs_and_long_rejected_gaps() {
             .with_io_hints(IoHints::REMOTE)
             .with_projection(Projection::names(["payload"]))
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("keep".into()),
-                pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                column: ColumnSelector::Name("keep".into()),
+                pred: Predicate::Eq(ScalarValue::Bool(true)),
                 null_allowed: false,
             }),
     )
@@ -957,8 +957,8 @@ fn payload_lookahead_reduces_total_rounds_without_delaying_first_batch() {
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_filter(Filter::Pred {
-                        target: ColumnTarget::Name("keep".into()),
-                        pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+                        column: ColumnSelector::Name("keep".into()),
+                        pred: Predicate::Eq(ScalarValue::Bool(true)),
                         null_allowed: false,
                     }),
             )
@@ -1029,8 +1029,8 @@ fn prefetched_nested_pages_are_reused_across_batches() {
     });
     assert!(ordinals[0] + 1 < ordinals[1] && ordinals[1] + 1 < ordinals[2]);
     let filter = Filter::Pred {
-        target: ColumnTarget::Name("keep".into()),
-        pred: ColumnPred::Eq(ScalarValue::Bool(true)),
+        column: ColumnSelector::Name("keep".into()),
+        pred: Predicate::Eq(ScalarValue::Bool(true)),
         null_allowed: false,
     };
     let mut decoder = ParquetScan::try_new(
@@ -1189,7 +1189,7 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     // A) Straddling window size (batch_size = 50) across misaligned pages under
     //    FilterFirst: exact parity AND 0 boundary page re-decompressions!
     let filter_every_third = Filter::Column {
-        target: ColumnTarget::Name("k".into()),
+        column: ColumnSelector::Name("k".into()),
         filter: Arc::new(ModArrayEval(3)),
     };
     let expected = evaluate_file(
@@ -1230,8 +1230,8 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     let payload_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(1));
     let s_span = chunk_span(meta.parquet_metadata().row_groups()[0].column(2));
     let zero_filter = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Eq(ScalarValue::Int32(999_999)),
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Eq(ScalarValue::Int32(999_999)),
         null_allowed: false,
     };
     source.clear();
@@ -1254,8 +1254,8 @@ fn misaligned_offset_index_filter_first_zero_redecompression_and_zero_payload_io
     // C) Single surviving row near the end (row 350) under FilterFirst ->
     //    only the trailing payload page is read, NOT early payload pages!
     let single_filter = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Eq(ScalarValue::Int32(350)),
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Eq(ScalarValue::Int32(350)),
         null_allowed: false,
     };
     let expected_single = evaluate_file(
@@ -1363,8 +1363,8 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
 
     // Filter selecting only rows >= k_p1_end prunes page 1 via Page Index -> succeeds!
     let filter_after_p1 = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Range {
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Range {
             lower: Some((ScalarValue::Int32(k_p1_end), true)),
             upper: None,
         },
@@ -1406,8 +1406,8 @@ fn skipped_page_corrupted_crc_succeeds_for_page_index_and_filter_first() {
     let corrupt_v_file = corrupt_page(&clean_file, v_p1);
 
     let filter_skip_v_p1 = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::In(Arc::from([
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::In(Arc::from([
             ScalarValue::Int32(0),
             ScalarValue::Int32(v_p1_end + 1),
         ])),
@@ -1479,8 +1479,8 @@ fn partial_corrupt_offset_index_degrades_gracefully_per_column() {
     }));
 
     let filter = Filter::Pred {
-        target: ColumnTarget::Name("a".into()),
-        pred: ColumnPred::Range {
+        column: ColumnSelector::Name("a".into()),
+        pred: Predicate::Range {
             lower: Some((ScalarValue::Int32(120), true)),
             upper: Some((ScalarValue::Int32(160), false)),
         },
@@ -1556,8 +1556,8 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
     ])
     .unwrap();
     let filter = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::In(Arc::from([3, 5, 55, 57, 86, 90].map(ScalarValue::Int32))),
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::In(Arc::from([3, 5, 55, 57, 86, 90].map(ScalarValue::Int32))),
         null_allowed: false,
     };
     for version in [DataPageVersion::V1, DataPageVersion::V2] {
@@ -1682,8 +1682,8 @@ fn row_group_nested_payload_skips_crc_in_gaps_with_misaligned_pages() {
             probe_meta,
             ScanOptions::new()
                 .with_filter(Filter::Pred {
-                    target: ColumnTarget::Name("k".into()),
-                    pred: ColumnPred::Eq(ScalarValue::Int32(actual_start as i32)),
+                    column: ColumnSelector::Name("k".into()),
+                    pred: Predicate::Eq(ScalarValue::Int32(actual_start as i32)),
                     null_allowed: false,
                 })
                 .with_fetch_policy(FetchPolicy::RowGroup)
@@ -1773,8 +1773,8 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
 
         // Select rows in page 0 and page 4+, skipping middle pages of `items`.
         let filter = Filter::Pred {
-            target: ColumnTarget::Name("k".into()),
-            pred: ColumnPred::In(Arc::from([
+            column: ColumnSelector::Name("k".into()),
+            pred: Predicate::In(Arc::from([
                 ScalarValue::Int32(5),
                 ScalarValue::Int32(195),
                 ScalarValue::Int32(235),
@@ -1898,8 +1898,8 @@ fn repeated_list_v1_and_v2_sparse_page_skipping_and_rep_nonzero_rejection() {
         bad_meta,
         ScanOptions::new()
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("k".into()),
-                pred: ColumnPred::Eq(ScalarValue::Int32(target_row)),
+                column: ColumnSelector::Name("k".into()),
+                pred: Predicate::Eq(ScalarValue::Int32(target_row)),
                 null_allowed: false,
             })
             .with_fetch_policy(FetchPolicy::FilterFirst)
@@ -1988,8 +1988,8 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
             meta.clone(),
             ScanOptions::new()
                 .with_filter(Filter::Pred {
-                    target: ColumnTarget::Name("id".into()),
-                    pred: ColumnPred::Eq(ScalarValue::Int64(500)),
+                    column: ColumnSelector::Name("id".into()),
+                    pred: Predicate::Eq(ScalarValue::Int64(500)),
                     null_allowed: false,
                 })
                 .with_pruning(bloom_only),
@@ -2011,8 +2011,8 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
 
         // B) Eq(+0.0) keeps RG 0 (which stored -0.0!), prunes RG 1 via Bloom!
         let f_zero = Filter::Pred {
-            target: ColumnTarget::Name("f".into()),
-            pred: ColumnPred::Eq(ScalarValue::Float32(0.0)),
+            column: ColumnSelector::Name("f".into()),
+            pred: Predicate::Eq(ScalarValue::Float32(0.0)),
             null_allowed: false,
         };
         let expected_zero = evaluate_file(
@@ -2039,8 +2039,8 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
 
         // C) IN(999, 50) partial miss keeps RG 0, prunes RG 1!
         let f_in = Filter::Pred {
-            target: ColumnTarget::Name("id".into()),
-            pred: ColumnPred::In(Arc::from([ScalarValue::Int64(999), ScalarValue::Int64(50)])),
+            column: ColumnSelector::Name("id".into()),
+            pred: Predicate::In(Arc::from([ScalarValue::Int64(999), ScalarValue::Int64(50)])),
             null_allowed: false,
         };
         let expected_in = evaluate_file(
@@ -2066,8 +2066,8 @@ fn bloom_filter_pruning_one_rtt_two_rtt_signed_zero_in_partial_and_plain_fallbac
 
         // D) PLAIN-encoded chunk hit is NOT falsely dropped, and miss prunes RG 1.
         let f_plain = Filter::Pred {
-            target: ColumnTarget::Name("plain_tag".into()),
-            pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"rg0-plain-42"))),
+            column: ColumnSelector::Name("plain_tag".into()),
+            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"rg0-plain-42"))),
             null_allowed: false,
         };
         let expected_plain = evaluate_file(
@@ -2131,7 +2131,7 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
         meta.clone(),
         ScanOptions::new()
             .with_filter(Filter::Dynamic {
-                target: ColumnTarget::Name("k".into()),
+                column: ColumnSelector::Name("k".into()),
                 source: Arc::clone(&dyn_filter) as Arc<dyn DynamicFilter>,
             })
             .with_fetch_policy(FetchPolicy::FilterFirst)
@@ -2147,7 +2147,7 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
                 dyn_rows += b.num_rows();
                 if !tightened {
                     tightened = true;
-                    dyn_filter.set(ColumnPred::Range {
+                    dyn_filter.set(Predicate::Range {
                         lower: None,
                         upper: Some((ScalarValue::Int32(10), false)),
                     });
@@ -2170,8 +2170,8 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
 
     // C) Projection::None + FilterFirst -> 0 payload I/O and exact count!
     let filter_range = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Range {
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Range {
             lower: Some((ScalarValue::Int32(25), true)),
             upper: Some((ScalarValue::Int32(1025), false)),
         },
@@ -2220,8 +2220,8 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
     //    FilterFirst (0 payload bytes read on 0-survivor RG!).
     let payload_rg0 = chunk_span(meta.parquet_metadata().row_groups()[0].column(1));
     let zero_filter = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Eq(ScalarValue::Int32(-1)),
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Eq(ScalarValue::Int32(-1)),
         null_allowed: false,
     };
     let src_mem = RecordingSource::new(file.clone(), IoHints::IN_MEMORY);
@@ -2286,8 +2286,8 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
         meta.clone(),
         ScanOptions::new()
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("k".into()),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Name("k".into()),
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Int32(25), true)),
                     upper: Some((ScalarValue::Int32(1025), false)),
                 },
@@ -2304,8 +2304,8 @@ fn dynamic_filter_projection_none_adaptive_and_budgets() {
         &meta,
         &ReferenceQuery {
             filters: vec![Filter::Pred {
-                target: ColumnTarget::Name("k".into()),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Name("k".into()),
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Int32(25), true)),
                     upper: Some((ScalarValue::Int32(1025), false)),
                 },
@@ -2380,8 +2380,8 @@ fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
     let mut dec = ParquetScan::try_new(
         meta.clone(),
         ScanOptions::new().with_filter(Filter::Pred {
-            target: ColumnTarget::Name("k".into()),
-            pred: ColumnPred::Eq(ScalarValue::Int32(75)),
+            column: ColumnSelector::Name("k".into()),
+            pred: Predicate::Eq(ScalarValue::Int32(75)),
             null_allowed: false,
         }),
     )
@@ -2394,8 +2394,8 @@ fn lazy_page_index_pruning_skips_rg_and_pages_with_zero_chunk_io() {
 
     // Matching only page 2 (200..249) lazily loads PageIndex and fetches ONLY page 2!
     let f_page2 = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Eq(ScalarValue::Int32(210)),
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Eq(ScalarValue::Int32(210)),
         null_allowed: false,
     };
     let expected = evaluate_file(
@@ -2459,8 +2459,8 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
     //    (ii) tighten above accumulated proj_none_rows -> total capped at tighten arg,
     //    (iii) tighten to 0 -> 0 rows and LimitReached.
     let filter_all_rg0 = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Range {
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Range {
             lower: None,
             upper: Some((ScalarValue::Int32(500), false)),
         },
@@ -2499,8 +2499,8 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
     // C1) Mid-RG skip_row_group(0) after FilterFirst consumed part of offset_left:
     //     offset_left must be restored so RG 1 skips the full offset (80).
     let filter_all = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Range {
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Range {
             lower: Some((ScalarValue::Int32(0), true)),
             upper: None,
         },
@@ -2582,8 +2582,8 @@ fn filter_first_projection_none_tighten_cancel_and_prefetch_gaps() {
     assert_eq!(oi_k5.page_locations().len(), 5);
 
     let filter_p0_p4 = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::In(Arc::from([ScalarValue::Int32(10), ScalarValue::Int32(410)])),
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::In(Arc::from([ScalarValue::Int32(10), ScalarValue::Int32(410)])),
         null_allowed: false,
     };
     let expected_p0_p4 = evaluate_file(
@@ -2731,32 +2731,32 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
         (
             "asc_i overlap eq false",
             vec![Filter::Pred {
-                target: ColumnTarget::Name("asc_i".into()),
-                pred: ColumnPred::Eq(ScalarValue::Int32(215)),
+                column: ColumnSelector::Name("asc_i".into()),
+                pred: Predicate::Eq(ScalarValue::Int32(215)),
                 null_allowed: false,
             }],
         ),
         (
             "asc_i overlap eq true",
             vec![Filter::Pred {
-                target: ColumnTarget::Name("asc_i".into()),
-                pred: ColumnPred::Eq(ScalarValue::Int32(215)),
+                column: ColumnSelector::Name("asc_i".into()),
+                pred: Predicate::Eq(ScalarValue::Int32(215)),
                 null_allowed: true,
             }],
         ),
         (
             "asc_i multi-in",
             vec![Filter::Pred {
-                target: ColumnTarget::Name("asc_i".into()),
-                pred: ColumnPred::In(Arc::from([ScalarValue::Int32(50), ScalarValue::Int32(710)])),
+                column: ColumnSelector::Name("asc_i".into()),
+                pred: Predicate::In(Arc::from([ScalarValue::Int32(50), ScalarValue::Int32(710)])),
                 null_allowed: false,
             }],
         ),
         (
             "desc_i range false",
             vec![Filter::Pred {
-                target: ColumnTarget::Name("desc_i".into()),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Name("desc_i".into()),
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Int32(150), false)),
                     upper: Some((ScalarValue::Int32(350), true)),
                 },
@@ -2766,8 +2766,8 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
         (
             "desc_i range true",
             vec![Filter::Pred {
-                target: ColumnTarget::Name("desc_i".into()),
-                pred: ColumnPred::Range {
+                column: ColumnSelector::Name("desc_i".into()),
+                pred: Predicate::Range {
                     lower: Some((ScalarValue::Int32(150), false)),
                     upper: Some((ScalarValue::Int32(350), true)),
                 },
@@ -2777,24 +2777,24 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
         (
             "asc_f eq +0.0 retains -0.0 page",
             vec![Filter::Pred {
-                target: ColumnTarget::Name("asc_f".into()),
-                pred: ColumnPred::Eq(ScalarValue::Float64(0.0)),
+                column: ColumnSelector::Name("asc_f".into()),
+                pred: Predicate::Eq(ScalarValue::Float64(0.0)),
                 null_allowed: false,
             }],
         ),
         (
             "desc_s starts_with false",
             vec![Filter::Pred {
-                target: ColumnTarget::Name("desc_s".into()),
-                pred: ColumnPred::StartsWith(Bytes::from_static(b"p03")),
+                column: ColumnSelector::Name("desc_s".into()),
+                pred: Predicate::StartsWith(Bytes::from_static(b"p03")),
                 null_allowed: false,
             }],
         ),
         (
             "desc_s starts_with true",
             vec![Filter::Pred {
-                target: ColumnTarget::Name("desc_s".into()),
-                pred: ColumnPred::StartsWith(Bytes::from_static(b"p03")),
+                column: ColumnSelector::Name("desc_s".into()),
+                pred: Predicate::StartsWith(Bytes::from_static(b"p03")),
                 null_allowed: true,
             }],
         ),
@@ -2833,8 +2833,8 @@ fn boundary_order_ascending_and_descending_page_index_pruning() {
         meta,
         ScanOptions::new()
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Name("asc_i".into()),
-                pred: ColumnPred::In(Arc::from([ScalarValue::Int32(50), ScalarValue::Int32(815)])),
+                column: ColumnSelector::Name("asc_i".into()),
+                pred: Predicate::In(Arc::from([ScalarValue::Int32(50), ScalarValue::Int32(815)])),
                 null_allowed: false,
             })
             .with_fetch_policy(FetchPolicy::FilterFirst)
@@ -2950,24 +2950,24 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
             Projection::names(["id"]),
             vec![
                 Filter::Pred {
-                    target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
-                    pred: ColumnPred::Range {
+                    column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
+                    pred: Predicate::Range {
                         lower: Some((ScalarValue::Float32(-10.0), true)),
                         upper: None,
                     },
                     null_allowed: false,
                 },
                 Filter::Pred {
-                    target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
-                    pred: ColumnPred::Range {
+                    column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
+                    pred: Predicate::Range {
                         lower: None,
                         upper: Some((ScalarValue::Float32(25.0), true)),
                     },
                     null_allowed: false,
                 },
                 Filter::Pred {
-                    target: ColumnTarget::Path(vec!["bbox".into(), "ymin".into()]),
-                    pred: ColumnPred::Range {
+                    column: ColumnSelector::Path(vec!["bbox".into(), "ymin".into()]),
+                    pred: Predicate::Range {
                         lower: Some((ScalarValue::Float32(5.0), true)),
                         upper: None,
                     },
@@ -2979,8 +2979,8 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
             "IS NULL on optional struct leaf includes struct-null and leaf-null",
             Projection::names(["id", "bbox"]),
             vec![Filter::Pred {
-                target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
-                pred: ColumnPred::IsNull,
+                column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
+                pred: Predicate::IsNull,
                 null_allowed: false,
             }],
         ),
@@ -2988,8 +2988,8 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
             "IS NOT NULL on optional struct leaf excludes struct-null and leaf-null",
             Projection::names(["id", "bbox"]),
             vec![Filter::Pred {
-                target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
-                pred: ColumnPred::IsNotNull,
+                column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
+                pred: Predicate::IsNotNull,
                 null_allowed: false,
             }],
         ),
@@ -2997,8 +2997,8 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
             "projected struct filtered on primary leaf",
             Projection::names(["id", "names"]),
             vec![Filter::Pred {
-                target: ColumnTarget::Path(vec!["names".into(), "primary".into()]),
-                pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
+                column: ColumnSelector::Path(vec!["names".into(), "primary".into()]),
+                pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
                 null_allowed: false,
             }],
         ),
@@ -3006,8 +3006,8 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
             "null_allowed=true comparison on optional struct leaf",
             Projection::names(["id", "names"]),
             vec![Filter::Pred {
-                target: ColumnTarget::Path(vec!["names".into(), "primary".into()]),
-                pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
+                column: ColumnSelector::Path(vec!["names".into(), "primary".into()]),
+                pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
                 null_allowed: true,
             }],
         ),
@@ -3050,8 +3050,8 @@ fn decoupled_struct_leaf_filters_preserve_null_semantics_and_skip_zero_match_sib
         ScanOptions::new()
             .with_projection(Projection::names(["id", "names"]))
             .with_filter(Filter::Pred {
-                target: ColumnTarget::Path(vec!["names".into(), "primary".into()]),
-                pred: ColumnPred::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
+                column: ColumnSelector::Path(vec!["names".into(), "primary".into()]),
+                pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"needle-alpha"))),
                 null_allowed: false,
             })
             .with_pruning(PruningOptions::DECODE_ONLY)
@@ -3132,8 +3132,8 @@ fn join_following_windows_coalesces_sparse_nested_outputs_and_respects_budget() 
     let meta = ParquetReader::open_metadata(&file, open).unwrap();
 
     let pred = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Eq(ScalarValue::Int32(42)),
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Eq(ScalarValue::Int32(42)),
         null_allowed: false,
     };
 
@@ -3288,8 +3288,8 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
     // 1. Decoupled dictionary-encoded `names.primary` LIKE filter + projected
     //    `names` struct: shared `primary` dict+data pages must decompress once.
     let like_filter = Filter::Pred {
-        target: ColumnTarget::Path(vec!["names".into(), "primary".into()]),
-        pred: ColumnPred::Like {
+        column: ColumnSelector::Path(vec!["names".into(), "primary".into()]),
+        pred: Predicate::Like {
             pattern: Bytes::from_static(b"%San %"),
             escape: Some(b'\\'),
             negated: false,
@@ -3335,8 +3335,8 @@ fn shared_page_cache_avoids_duplicate_decompression_for_decoupled_struct_filters
     //    struct: shared `xmin` data page must decompress once (2 total across
     //    `xmin` + `xmax`, not 3).
     let range_filter = Filter::Pred {
-        target: ColumnTarget::Path(vec!["bbox".into(), "xmin".into()]),
-        pred: ColumnPred::Range {
+        column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
+        pred: Predicate::Range {
             lower: Some((ScalarValue::Float64(450.0), true)),
             upper: None,
         },
@@ -3411,8 +3411,8 @@ fn filter_first_sparse_repeated_batched_mask_survives_multiple_windows() {
     let meta = ParquetReader::open_metadata(&file, OpenOptions::default()).unwrap();
 
     let pred = Filter::Pred {
-        target: ColumnTarget::Name("k".into()),
-        pred: ColumnPred::Eq(ScalarValue::Int32(1)),
+        column: ColumnSelector::Name("k".into()),
+        pred: Predicate::Eq(ScalarValue::Int32(1)),
         null_allowed: false,
     };
     let expected = evaluate_file(
