@@ -195,16 +195,29 @@ fn float_bounds_ordered<T: FloatBound>(
         return false;
     };
     if ieee_total {
-        mn.total_cmp(&mx) != Ordering::Greater
+        // Under IEEE_754_TOTAL_ORDER, NaN appears in min/max only when every
+        // non-NULL value is NaN, so both bounds must agree on NaN-ness.
+        mn.is_nan() == mx.is_nan() && mn.total_cmp(&mx) != Ordering::Greater
     } else {
         !mn.is_nan() && !mx.is_nan() && mn <= mx
+    }
+}
+
+/// Returns `true` iff `bytes` decodes to a floating-point `NaN` for `descr`.
+pub(crate) fn is_float_stat_nan(descr: &ColumnDescriptor, bytes: &[u8]) -> bool {
+    match decode_stat_bytes(descr, bytes) {
+        Some(StatValueRef::Float16(v)) => v.is_nan(),
+        Some(StatValueRef::Float32(v)) => v.is_nan(),
+        Some(StatValueRef::Float64(v)) => v.is_nan(),
+        _ => false,
     }
 }
 
 /// Validates that a non-null `ColumnIndex` page's raw `min_b` and `max_b`
 /// payloads match `descr`'s width and encoding rules and, for columns with a
 /// defined ordering, satisfy `min <= max` (rejecting `NaN` floats unless
-/// `ieee_total` is `true`).
+/// `ieee_total` is `true`, in which case both bounds must be `NaN` together
+/// or both non-`NaN`).
 pub(crate) fn validate_stat_bounds(
     descr: &ColumnDescriptor,
     min_b: &[u8],

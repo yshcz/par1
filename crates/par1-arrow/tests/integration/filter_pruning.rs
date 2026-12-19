@@ -4443,3 +4443,773 @@ fn uuid_stats_stay_untruncated_and_truncated_flba80_prunes_row_groups_and_pages(
         }
     }
 }
+
+#[test]
+fn ieee_total_order_nan_pruning_f16_f32_f64() {
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+    use par1_format::metadata::{
+        ColumnIndexBuilder, decode_page_indexes, encode_column_index, encode_offset_index,
+    };
+
+    fn write_pages(batches: &[RecordBatch], data_page_rows: usize) -> Bytes {
+        let opts = WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(data_page_rows)
+            .with_statistics(StatisticsLevel::Page)
+            .with_offset_index(true);
+        let mut raw = Vec::new();
+        let mut w = ParquetWriter::try_new_with(&mut raw, batches[0].schema(), opts).unwrap();
+        for (idx, batch) in batches.iter().enumerate() {
+            w.write(batch).unwrap();
+            if idx + 1 < batches.len() {
+                w.flush_row_group().unwrap();
+            }
+        }
+        w.finish().unwrap();
+        Bytes::from(raw)
+    }
+
+    fn strip_page_nan_counts(raw: &Bytes, phys: PhysicalType) -> Bytes {
+        let footer = decode_footer(raw, &MetadataOptions::default()).unwrap();
+        assert_eq!(
+            footer.properties().column_orders(),
+            Some(&[ColumnOrder::IEEE_754_TOTAL_ORDER][..])
+        );
+        let orig_rg = &footer.row_groups()[0];
+        let orig_cc = orig_rg.column(0);
+        let ci_off = orig_cc.column_index_offset().unwrap() as usize;
+        let ci_len = orig_cc.column_index_length().unwrap() as usize;
+        let oi_off = orig_cc.offset_index_offset().unwrap() as usize;
+        let oi_len = orig_cc.offset_index_length().unwrap() as usize;
+        let pi_start = ci_off.min(oi_off);
+        let pi_end = (ci_off + ci_len).max(oi_off + oi_len);
+        let pi_set = decode_page_indexes(&footer, &raw[pi_start..pi_end], pi_start as u64).unwrap();
+        let orig_ci = pi_set.column_index(0, 0).unwrap();
+        let orig_oi = pi_set.offset_index(0, 0).unwrap();
+
+        let mut cib = ColumnIndexBuilder::new(phys);
+        for p in 0..orig_ci.num_pages() {
+            cib.append(
+                orig_ci.is_null_page(p),
+                orig_ci.min_value(p).unwrap_or(&[]),
+                orig_ci.max_value(p).unwrap_or(&[]),
+                orig_ci.null_counts().map(|nc| nc[p]),
+                None,
+            );
+        }
+        cib.set_boundary_order(orig_ci.boundary_order());
+        let new_ci = cib.build().unwrap();
+        assert!(new_ci.nan_counts().is_none());
+
+        let mut out = raw[..pi_start].to_vec();
+        let new_ci_off = out.len() as i64;
+        encode_column_index(&mut out, &new_ci).unwrap();
+        let new_ci_len = (out.len() as i64 - new_ci_off) as i32;
+
+        let new_oi_off = out.len() as i64;
+        encode_offset_index(&mut out, orig_oi).unwrap();
+        let new_oi_len = (out.len() as i64 - new_oi_off) as i32;
+
+        let mut new_rg = orig_rg.clone();
+        {
+            let mut cc = new_rg.column_mut(0);
+            cc.set_column_index_offset(Some(new_ci_off));
+            cc.set_column_index_length(Some(new_ci_len));
+            cc.set_offset_index_offset(Some(new_oi_off));
+            cc.set_offset_index_length(Some(new_oi_len));
+        }
+
+        encode_footer(
+            &mut out,
+            footer.properties(),
+            footer.schema(),
+            &[new_rg],
+            true,
+        )
+        .unwrap();
+        Bytes::from(out)
+    }
+
+    fn strip_chunk_nan_counts_without_page_index(raw: &Bytes) -> Bytes {
+        rewrite_footer(raw, |props, _, rgs| {
+            props.set_column_orders(Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]));
+            for rg in rgs {
+                let stats = rg.column(0).statistics().cloned();
+                let mut cc = rg.column_mut(0);
+                if let Some(stats) = stats {
+                    cc.set_statistics(Some(stats.with_nan_count(None)));
+                }
+                cc.set_column_index_offset(None);
+                cc.set_column_index_length(None);
+                cc.set_offset_index_offset(None);
+                cc.set_offset_index_length(None);
+            }
+        })
+    }
+
+    fn open_with_page_index(bytes: &Bytes) -> ParquetFile {
+        ParquetFile::open(
+            bytes,
+            OpenOptions::default().with_page_index(PageIndexPolicy::Optional),
+        )
+        .unwrap()
+    }
+
+    fn scan_metrics(bytes: &Bytes, meta: &ParquetFile, filter: Filter) -> ScanMetrics {
+        let mut r = meta
+            .scan(ScanOptions::new().with_filter(filter))
+            .unwrap()
+            .into_reader(bytes.clone());
+        let _: Vec<RecordBatch> = r.by_ref().collect::<Result<_, _>>().unwrap();
+        r.metrics()
+    }
+
+    struct FloatFixture {
+        label: &'static str,
+        phys: PhysicalType,
+        batch_mixed_nan: RecordBatch,
+        rg0_mixed_nan: RecordBatch,
+        rg1_two: RecordBatch,
+        batch_no_nan: RecordBatch,
+        batch_all_nan_mixed_signs: RecordBatch,
+        neg_nan_bytes: Vec<u8>,
+        pos_nan_bytes: Vec<u8>,
+        s1: ScalarValue,
+        s1_5: ScalarValue,
+        s2: ScalarValue,
+    }
+
+    let f16_schema = schema_of(vec![Field::new("x", DataType::Float16, false)]);
+    let f16_neg_nan = F16::from_bits(0xfe00);
+    let f16_pos_nan = F16::from_bits(0x7e00);
+    let f16_one = F16::from_f32(1.0);
+    let f16_two = F16::from_f32(2.0);
+
+    let f32_schema = schema_of(vec![Field::new("x", DataType::Float32, false)]);
+    let f32_neg_nan = f32::from_bits(0xffc0_0000);
+    let f32_pos_nan = f32::from_bits(0x7fc0_0000);
+
+    let f64_schema = schema_of(vec![Field::new("x", DataType::Float64, false)]);
+    let f64_neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+    let f64_pos_nan = f64::from_bits(0x7ff8_0000_0000_0000);
+
+    let fixtures = [
+        FloatFixture {
+            label: "f16",
+            phys: PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            batch_mixed_nan: RecordBatch::try_new(
+                Arc::clone(&f16_schema),
+                vec![Arc::new(Float16Array::from(vec![
+                    f16_one,
+                    f16_pos_nan,
+                    f16_two,
+                ]))],
+            )
+            .unwrap(),
+            rg0_mixed_nan: RecordBatch::try_new(
+                Arc::clone(&f16_schema),
+                vec![Arc::new(Float16Array::from(vec![f16_one, f16_pos_nan]))],
+            )
+            .unwrap(),
+            rg1_two: RecordBatch::try_new(
+                Arc::clone(&f16_schema),
+                vec![Arc::new(Float16Array::from(vec![f16_two]))],
+            )
+            .unwrap(),
+            batch_no_nan: RecordBatch::try_new(
+                Arc::clone(&f16_schema),
+                vec![Arc::new(Float16Array::from(vec![
+                    f16_one, f16_one, f16_two, f16_two,
+                ]))],
+            )
+            .unwrap(),
+            batch_all_nan_mixed_signs: RecordBatch::try_new(
+                Arc::clone(&f16_schema),
+                vec![Arc::new(Float16Array::from(vec![
+                    f16_neg_nan,
+                    f16_pos_nan,
+                    f16_two,
+                ]))],
+            )
+            .unwrap(),
+            neg_nan_bytes: f16_neg_nan.to_le_bytes().to_vec(),
+            pos_nan_bytes: f16_pos_nan.to_le_bytes().to_vec(),
+            s1: ScalarValue::Float32(1.0),
+            s1_5: ScalarValue::Float32(1.5),
+            s2: ScalarValue::Float32(2.0),
+        },
+        FloatFixture {
+            label: "f32",
+            phys: PhysicalType::FLOAT,
+            batch_mixed_nan: RecordBatch::try_new(
+                Arc::clone(&f32_schema),
+                vec![Arc::new(Float32Array::from(vec![1.0, f32_pos_nan, 2.0]))],
+            )
+            .unwrap(),
+            rg0_mixed_nan: RecordBatch::try_new(
+                Arc::clone(&f32_schema),
+                vec![Arc::new(Float32Array::from(vec![1.0, f32_pos_nan]))],
+            )
+            .unwrap(),
+            rg1_two: RecordBatch::try_new(
+                Arc::clone(&f32_schema),
+                vec![Arc::new(Float32Array::from(vec![2.0]))],
+            )
+            .unwrap(),
+            batch_no_nan: RecordBatch::try_new(
+                Arc::clone(&f32_schema),
+                vec![Arc::new(Float32Array::from(vec![1.0, 1.0, 2.0, 2.0]))],
+            )
+            .unwrap(),
+            batch_all_nan_mixed_signs: RecordBatch::try_new(
+                Arc::clone(&f32_schema),
+                vec![Arc::new(Float32Array::from(vec![
+                    f32_neg_nan,
+                    f32_pos_nan,
+                    2.0,
+                ]))],
+            )
+            .unwrap(),
+            neg_nan_bytes: f32_neg_nan.to_le_bytes().to_vec(),
+            pos_nan_bytes: f32_pos_nan.to_le_bytes().to_vec(),
+            s1: ScalarValue::Float32(1.0),
+            s1_5: ScalarValue::Float32(1.5),
+            s2: ScalarValue::Float32(2.0),
+        },
+        FloatFixture {
+            label: "f64",
+            phys: PhysicalType::DOUBLE,
+            batch_mixed_nan: RecordBatch::try_new(
+                Arc::clone(&f64_schema),
+                vec![Arc::new(Float64Array::from(vec![1.0, f64_pos_nan, 2.0]))],
+            )
+            .unwrap(),
+            rg0_mixed_nan: RecordBatch::try_new(
+                Arc::clone(&f64_schema),
+                vec![Arc::new(Float64Array::from(vec![1.0, f64_pos_nan]))],
+            )
+            .unwrap(),
+            rg1_two: RecordBatch::try_new(
+                Arc::clone(&f64_schema),
+                vec![Arc::new(Float64Array::from(vec![2.0]))],
+            )
+            .unwrap(),
+            batch_no_nan: RecordBatch::try_new(
+                Arc::clone(&f64_schema),
+                vec![Arc::new(Float64Array::from(vec![1.0, 1.0, 2.0, 2.0]))],
+            )
+            .unwrap(),
+            batch_all_nan_mixed_signs: RecordBatch::try_new(
+                Arc::clone(&f64_schema),
+                vec![Arc::new(Float64Array::from(vec![
+                    f64_neg_nan,
+                    f64_pos_nan,
+                    2.0,
+                ]))],
+            )
+            .unwrap(),
+            neg_nan_bytes: f64_neg_nan.to_le_bytes().to_vec(),
+            pos_nan_bytes: f64_pos_nan.to_le_bytes().to_vec(),
+            s1: ScalarValue::Float64(1.0),
+            s1_5: ScalarValue::Float64(1.5),
+            s2: ScalarValue::Float64(2.0),
+        },
+    ];
+
+    for f in fixtures {
+        let pred_filter = |pred: Predicate| Filter::Pred {
+            column: ColumnSelector::Name("x".into()),
+            pred,
+            null_allowed: false,
+        };
+        let preds = [
+            ("eq1", pred_filter(Predicate::Eq(f.s1.clone()))),
+            ("ne1", pred_filter(Predicate::NotEq(f.s1.clone()))),
+            (
+                "le1",
+                pred_filter(Predicate::Range {
+                    lower: None,
+                    upper: Some((f.s1.clone(), true)),
+                }),
+            ),
+            (
+                "between1",
+                pred_filter(Predicate::Range {
+                    lower: Some((f.s1.clone(), true)),
+                    upper: Some((f.s1.clone(), true)),
+                }),
+            ),
+            (
+                "gt1.5",
+                pred_filter(Predicate::Range {
+                    lower: Some((f.s1_5.clone(), false)),
+                    upper: None,
+                }),
+            ),
+            ("eq2", pred_filter(Predicate::Eq(f.s2.clone()))),
+            ("ne2", pred_filter(Predicate::NotEq(f.s2.clone()))),
+        ];
+
+        // 1) Page-index pruning with omitted `ColumnIndex.nan_counts = None` on
+        //    Page 0 = [1.0, NaN], Page 1 = [2.0].
+        let raw_pages = write_pages(std::slice::from_ref(&f.batch_mixed_nan), 2);
+        let no_page_nans = strip_page_nan_counts(&raw_pages, f.phys);
+        let meta_no_page_nans = open_with_page_index(&no_page_nans);
+        let ci = meta_no_page_nans
+            .page_index()
+            .unwrap()
+            .column_index(0, 0)
+            .unwrap();
+        assert_eq!(ci.num_pages(), 2, "{} expected 2 pages", f.label);
+        assert!(ci.nan_counts().is_none(), "{} nan_counts omitted", f.label);
+        for (name, filter) in &preds {
+            assert_matches_reference(
+                &no_page_nans,
+                &meta_no_page_nans,
+                &ReferenceQuery::new().with_filter(filter.clone()),
+                &[1, 4],
+                &format!("{} page nan_counts=None {name}", f.label),
+            );
+        }
+        assert_eq!(
+            scan_metrics(&no_page_nans, &meta_no_page_nans, preds[4].1.clone()).pages_skipped,
+            1,
+            "{} gt1.5 still skips Page 0",
+            f.label
+        );
+        assert_eq!(
+            scan_metrics(&no_page_nans, &meta_no_page_nans, preds[5].1.clone()).pages_skipped,
+            1,
+            "{} eq2 still skips Page 0",
+            f.label
+        );
+
+        // 2) Row-group Statistics pruning with omitted `Statistics.nan_count = None`
+        //    on RG 0 = [1.0, NaN], RG 1 = [2.0].
+        let raw_rgs = write_pages(&[f.rg0_mixed_nan, f.rg1_two], 100);
+        let no_rg_nans = strip_chunk_nan_counts_without_page_index(&raw_rgs);
+        let meta_no_rg_nans = ParquetFile::open(&no_rg_nans, OpenOptions::default()).unwrap();
+        assert_eq!(
+            meta_no_rg_nans.num_row_groups(),
+            2,
+            "{} expected 2 RGs",
+            f.label
+        );
+        for (name, filter) in &preds {
+            assert_matches_reference(
+                &no_rg_nans,
+                &meta_no_rg_nans,
+                &ReferenceQuery::new().with_filter(filter.clone()),
+                &[1, 4],
+                &format!("{} rg nan_count=None {name}", f.label),
+            );
+        }
+        assert_eq!(
+            scan_metrics(&no_rg_nans, &meta_no_rg_nans, preds[4].1.clone()).row_groups_pruned,
+            1,
+            "{} gt1.5 still prunes RG 0",
+            f.label
+        );
+
+        // 3) Explicit `ColumnIndex.nan_counts = Some([0, 0])` on [1.0, 1.0] + [2.0, 2.0]:
+        //    pruning still proves AllExcluded/AllMatched accurately.
+        let explicit_zero = write_pages(&[f.batch_no_nan], 2);
+        let meta_explicit_zero = open_with_page_index(&explicit_zero);
+        let ci_zero = meta_explicit_zero
+            .page_index()
+            .unwrap()
+            .column_index(0, 0)
+            .unwrap();
+        assert_eq!(ci_zero.nan_counts(), Some(&[0, 0][..]));
+        for (name, filter) in &preds {
+            assert_matches_reference(
+                &explicit_zero,
+                &meta_explicit_zero,
+                &ReferenceQuery::new().with_filter(filter.clone()),
+                &[1, 4],
+                &format!("{} explicit nan_counts=[0,0] {name}", f.label),
+            );
+        }
+        assert_eq!(
+            scan_metrics(&explicit_zero, &meta_explicit_zero, preds[0].1.clone()).pages_skipped,
+            1,
+            "{} eq1 skips Page 1 when nan_counts=[0,0]",
+            f.label
+        );
+        assert_eq!(
+            scan_metrics(&explicit_zero, &meta_explicit_zero, preds[1].1.clone()).pages_skipped,
+            1,
+            "{} ne1 skips Page 0 when nan_counts=[0,0]",
+            f.label
+        );
+
+        // 4) All-NaN Page 0 = [-NaN, +NaN] (min = -NaN, max = +NaN) + Page 1 = [2.0]:
+        //    both explicit `nan_counts = Some([2, 0])` and omitted `nan_counts = None`
+        //    return exact rows and prune Page 0 for positive comparisons.
+        let all_nan_explicit = write_pages(&[f.batch_all_nan_mixed_signs], 2);
+        let all_nan_omitted = strip_page_nan_counts(&all_nan_explicit, f.phys);
+        for (tag, bytes) in [
+            ("explicit-nan-counts", all_nan_explicit),
+            ("omitted-nan-counts", all_nan_omitted),
+        ] {
+            let meta = open_with_page_index(&bytes);
+            let ci = meta.page_index().unwrap().column_index(0, 0).unwrap();
+            assert_eq!(
+                ci.min_value(0),
+                Some(f.neg_nan_bytes.as_slice()),
+                "{} {tag} Page 0 min should be -NaN",
+                f.label
+            );
+            assert_eq!(
+                ci.max_value(0),
+                Some(f.pos_nan_bytes.as_slice()),
+                "{} {tag} Page 0 max should be +NaN",
+                f.label
+            );
+            for (name, filter) in preds.iter().chain(&[
+                ("is_not_null", pred_filter(Predicate::IsNotNull)),
+                ("is_null", pred_filter(Predicate::IsNull)),
+            ]) {
+                assert_matches_reference(
+                    &bytes,
+                    &meta,
+                    &ReferenceQuery::new().with_filter(filter.clone()),
+                    &[1, 4],
+                    &format!("{} all-NaN [-NaN,+NaN] {tag} {name}", f.label),
+                );
+            }
+            assert_eq!(
+                scan_metrics(&bytes, &meta, preds[2].1.clone()).row_groups_pruned,
+                1,
+                "{} {tag} le1 prunes RG via chunk stats (min=max=2.0)",
+                f.label
+            );
+            assert_eq!(
+                scan_metrics(&bytes, &meta, preds[4].1.clone()).pages_skipped,
+                1,
+                "{} {tag} gt1.5 skips all-NaN Page 0",
+                f.label
+            );
+            assert_eq!(
+                scan_metrics(&bytes, &meta, preds[5].1.clone()).pages_skipped,
+                1,
+                "{} {tag} eq2 skips all-NaN Page 0",
+                f.label
+            );
+        }
+    }
+}
+
+#[test]
+fn ieee_total_order_nullable_and_repeated_list_float_pages() {
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+    use par1_format::metadata::{
+        ColumnIndexBuilder, decode_page_indexes, encode_column_index, encode_offset_index,
+    };
+
+    let write_with_pages = |batch: &RecordBatch, data_page_rows: usize| -> Bytes {
+        let opts = WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(data_page_rows)
+            .with_statistics(StatisticsLevel::Page)
+            .with_offset_index(true);
+        let mut raw = Vec::new();
+        let mut w = ParquetWriter::try_new_with(&mut raw, batch.schema(), opts).unwrap();
+        w.write(batch).unwrap();
+        w.finish().unwrap();
+        Bytes::from(raw)
+    };
+
+    let strip_col0_nan_counts = |raw: &Bytes, phys: PhysicalType| -> Bytes {
+        let footer = decode_footer(raw, &MetadataOptions::default()).unwrap();
+        let orig_rg = &footer.row_groups()[0];
+        let orig_cc = orig_rg.column(0);
+        let ci_off = orig_cc.column_index_offset().unwrap() as usize;
+        let ci_len = orig_cc.column_index_length().unwrap() as usize;
+        let oi_off = orig_cc.offset_index_offset().unwrap() as usize;
+        let oi_len = orig_cc.offset_index_length().unwrap() as usize;
+        let pi_start = ci_off.min(oi_off);
+        let pi_end = (ci_off + ci_len).max(oi_off + oi_len);
+        let pi_set = decode_page_indexes(&footer, &raw[pi_start..pi_end], pi_start as u64).unwrap();
+        let orig_ci = pi_set.column_index(0, 0).unwrap();
+        let orig_oi = pi_set.offset_index(0, 0).unwrap();
+
+        let mut cib = ColumnIndexBuilder::new(phys);
+        for p in 0..orig_ci.num_pages() {
+            cib.append(
+                orig_ci.is_null_page(p),
+                orig_ci.min_value(p).unwrap_or(&[]),
+                orig_ci.max_value(p).unwrap_or(&[]),
+                orig_ci.null_counts().map(|nc| nc[p]),
+                None,
+            );
+        }
+        cib.set_boundary_order(orig_ci.boundary_order());
+        let new_ci = cib.build().unwrap();
+
+        let mut out = raw[..pi_start].to_vec();
+        let new_ci_off = out.len() as i64;
+        encode_column_index(&mut out, &new_ci).unwrap();
+        let new_ci_len = (out.len() as i64 - new_ci_off) as i32;
+        let new_oi_off = out.len() as i64;
+        encode_offset_index(&mut out, orig_oi).unwrap();
+        let new_oi_len = (out.len() as i64 - new_oi_off) as i32;
+
+        let mut new_rg = orig_rg.clone();
+        {
+            let mut cc = new_rg.column_mut(0);
+            cc.set_column_index_offset(Some(new_ci_off));
+            cc.set_column_index_length(Some(new_ci_len));
+            cc.set_offset_index_offset(Some(new_oi_off));
+            cc.set_offset_index_length(Some(new_oi_len));
+        }
+        encode_footer(
+            &mut out,
+            footer.properties(),
+            footer.schema(),
+            &[new_rg],
+            true,
+        )
+        .unwrap();
+        Bytes::from(out)
+    };
+
+    let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+    let pos_nan = f64::from_bits(0x7ff8_0000_0000_0000);
+
+    // 1) Nullable Float64 across 5 pages:
+    //    Page 0: [NULL, NULL]       (all-null)
+    //    Page 1: [1.0, +NaN]        (mixed non-NaN + NaN)
+    //    Page 2: [-NaN, +NaN]       (all-NaN mixed signs)
+    //    Page 3: [-NaN, NULL]       (nullable all-NaN + NULL)
+    //    Page 4: [2.0, NULL]        (nullable non-NaN)
+    let nullable_schema = schema_of(vec![Field::new("x", DataType::Float64, true)]);
+    let nullable_batch = RecordBatch::try_new(
+        Arc::clone(&nullable_schema),
+        vec![Arc::new(Float64Array::from(vec![
+            None,
+            None,
+            Some(1.0),
+            Some(pos_nan),
+            Some(neg_nan),
+            Some(pos_nan),
+            Some(neg_nan),
+            None,
+            Some(2.0),
+            None,
+        ]))],
+    )
+    .unwrap();
+    let nullable_explicit = write_with_pages(&nullable_batch, 2);
+    let nullable_omitted = strip_col0_nan_counts(&nullable_explicit, PhysicalType::DOUBLE);
+
+    let pred = |p: Predicate, null_allowed: bool| Filter::Pred {
+        column: ColumnSelector::Name("x".into()),
+        pred: p,
+        null_allowed,
+    };
+    let nullable_filters = [
+        ("eq1", pred(Predicate::Eq(ScalarValue::Float64(1.0)), false)),
+        (
+            "ne1-no-null",
+            pred(Predicate::NotEq(ScalarValue::Float64(1.0)), false),
+        ),
+        (
+            "ne1-with-null",
+            pred(Predicate::NotEq(ScalarValue::Float64(1.0)), true),
+        ),
+        (
+            "le1",
+            pred(
+                Predicate::Range {
+                    lower: None,
+                    upper: Some((ScalarValue::Float64(1.0), true)),
+                },
+                false,
+            ),
+        ),
+        ("eq2", pred(Predicate::Eq(ScalarValue::Float64(2.0)), false)),
+        (
+            "gt1.5",
+            pred(
+                Predicate::Range {
+                    lower: Some((ScalarValue::Float64(1.5), false)),
+                    upper: None,
+                },
+                false,
+            ),
+        ),
+        ("is_null", pred(Predicate::IsNull, false)),
+        ("is_not_null", pred(Predicate::IsNotNull, false)),
+    ];
+
+    for (tag, bytes) in [
+        ("explicit-nan-counts", nullable_explicit),
+        ("omitted-nan-counts", nullable_omitted),
+    ] {
+        let meta = ParquetFile::open(
+            &bytes,
+            OpenOptions::default().with_page_index(PageIndexPolicy::Optional),
+        )
+        .unwrap();
+        let ci = meta.page_index().unwrap().column_index(0, 0).unwrap();
+        assert_eq!(ci.num_pages(), 5, "{tag} expected 5 pages");
+        assert!(ci.is_null_page(0), "{tag} page 0 all-null");
+        assert_eq!(ci.min_value(2), Some(neg_nan.to_le_bytes().as_slice()));
+        assert_eq!(ci.max_value(2), Some(pos_nan.to_le_bytes().as_slice()));
+        assert_eq!(ci.min_value(3), Some(neg_nan.to_le_bytes().as_slice()));
+        assert_eq!(ci.max_value(3), Some(neg_nan.to_le_bytes().as_slice()));
+
+        for (name, filter) in &nullable_filters {
+            assert_matches_reference(
+                &bytes,
+                &meta,
+                &ReferenceQuery::new().with_filter(filter.clone()),
+                &[1, 3, 10],
+                &format!("nullable f64 {tag} {name}"),
+            );
+        }
+
+        // Confirm validate_column_index accepted the page index and pruned
+        // all-null, non-overlapping, and all-NaN pages.
+        let mut r = meta
+            .scan(ScanOptions::new().with_filter(nullable_filters[4].1.clone()))
+            .unwrap()
+            .into_reader(bytes.clone());
+        let _: Vec<RecordBatch> = r.by_ref().collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            r.metrics().pages_skipped,
+            4,
+            "{tag} eq2 should skip Pages 0, 1, 2, 3"
+        );
+
+        let mut r_null = meta
+            .scan(ScanOptions::new().with_filter(nullable_filters[6].1.clone()))
+            .unwrap()
+            .into_reader(bytes.clone());
+        let _: Vec<RecordBatch> = r_null.by_ref().collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            r_null.metrics().pages_skipped,
+            2,
+            "{tag} is_null should skip non-null Pages 1 and 2"
+        );
+    }
+
+    // 2) Repeated List<Float64> written by par1-writer where per-page nan_count
+    //    exceeds page row_count (5 NaNs across 2 rows on Page 0; 3 NaNs across
+    //    2 rows on Page 1 with non-NaN bounds [1.0, 2.0]) plus empty/null lists.
+    let item_field = Arc::new(Field::new("item", DataType::Float64, true));
+    let list_values = Float64Array::from(vec![
+        Some(neg_nan),
+        Some(pos_nan),
+        Some(pos_nan), // row 0: 3 NaNs
+        Some(neg_nan),
+        Some(pos_nan), // row 1: 2 NaNs -> Page 0 has 2 rows, 5 NaNs (all-NaN)
+        Some(1.0),
+        Some(pos_nan),
+        Some(pos_nan), // row 2: 1.0 + 2 NaNs
+        Some(2.0),
+        Some(pos_nan), // row 3: 2.0 + 1 NaN -> Page 1 has 2 rows, 3 NaNs, [1.0, 2.0]
+                       // row 4: [], row 5: NULL -> Page 2 is all-null
+    ]);
+    let list_arr = ListArray::try_new(
+        item_field,
+        OffsetBuffer::new(vec![0i32, 3, 5, 8, 10, 10, 10].into()),
+        Arc::new(list_values),
+        Some(NullBuffer::from(vec![true, true, true, true, true, false])),
+    )
+    .unwrap();
+    let k_arr = Int32Array::from(vec![1, 2, 3, 4, 5, 6]);
+    let list_schema = schema_of(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("xs", list_arr.data_type().clone(), true),
+    ]);
+    let list_batch = RecordBatch::try_new(
+        Arc::clone(&list_schema),
+        vec![Arc::new(k_arr), Arc::new(list_arr)],
+    )
+    .unwrap();
+    let list_bytes = write_with_pages(&list_batch, 2);
+    let list_meta = ParquetFile::open(
+        &list_bytes,
+        OpenOptions::default().with_page_index(PageIndexPolicy::Optional),
+    )
+    .unwrap();
+
+    // Verify repeated leaf metadata has IEEE_754_TOTAL_ORDER and per-page
+    // nan_counts > row_count (Page 0: 3 NaNs in 1 row; Page 1: 2 NaNs in 1 row;
+    // Page 2: 2 NaNs + 1.0 in 1 row; Page 3: 1 NaN + 2.0 in 1 row; Page 4: all-null).
+    assert_eq!(
+        list_meta.properties().column_orders().unwrap()[1],
+        ColumnOrder::IEEE_754_TOTAL_ORDER
+    );
+    let xs_ci = list_meta.page_index().unwrap().column_index(0, 1).unwrap();
+    assert_eq!(xs_ci.num_pages(), 5);
+    assert_eq!(xs_ci.nan_counts(), Some(&[3, 2, 2, 1, 0][..]));
+    assert!(xs_ci.is_null_page(4));
+
+    // Verify StatisticsConverter preserves exact (-NaN, +NaN) page bounds on the repeated leaf.
+    let xs_conv = StatisticsConverter::try_new(&list_meta, 1).unwrap();
+    let page_mins = xs_conv.page_mins(0).unwrap().unwrap();
+    let page_maxes = xs_conv.page_maxes(0).unwrap().unwrap();
+    let min_arr = page_mins.as_any().downcast_ref::<Float64Array>().unwrap();
+    let max_arr = page_maxes.as_any().downcast_ref::<Float64Array>().unwrap();
+    for p in [0usize, 1] {
+        assert_eq!(min_arr.value(p).to_bits(), neg_nan.to_bits());
+        assert_eq!(max_arr.value(p).to_bits(), pos_nan.to_bits());
+    }
+    assert_eq!(min_arr.value(2), 1.0);
+    assert_eq!(max_arr.value(2), 1.0);
+    assert_eq!(min_arr.value(3), 2.0);
+    assert_eq!(max_arr.value(3), 2.0);
+    assert!(min_arr.is_null(4));
+    assert!(max_arr.is_null(4));
+
+    // Filtered reads using sibling scalar column + batch filter on `xs` match reference.
+    for (name, query) in [
+        ("unfiltered", ReferenceQuery::new()),
+        (
+            "k>=3",
+            ReferenceQuery::new().with_filter(Filter::Pred {
+                column: ColumnSelector::Name("k".into()),
+                pred: Predicate::Range {
+                    lower: Some((ScalarValue::Int32(3), true)),
+                    upper: None,
+                },
+                null_allowed: false,
+            }),
+        ),
+        (
+            "k<=2",
+            ReferenceQuery::new().with_filter(Filter::Pred {
+                column: ColumnSelector::Name("k".into()),
+                pred: Predicate::Range {
+                    lower: None,
+                    upper: Some((ScalarValue::Int32(2), true)),
+                },
+                null_allowed: false,
+            }),
+        ),
+        (
+            "batch-non-empty-list",
+            ReferenceQuery::new().with_filter(Filter::Batch {
+                columns: Columns::names(["xs"]),
+                filter: Arc::new(|b: &RecordBatch| {
+                    let xs = b.column(0).as_any().downcast_ref::<ListArray>().unwrap();
+                    let out: Vec<Option<bool>> = (0..b.num_rows())
+                        .map(|i| Some(!xs.is_null(i) && !xs.value(i).is_empty()))
+                        .collect();
+                    Ok(BooleanArray::from(out))
+                }),
+            }),
+        ),
+    ] {
+        assert_matches_reference(
+            &list_bytes,
+            &list_meta,
+            &query,
+            &[1, 2, 6],
+            &format!("repeated list<f64> {name}"),
+        );
+    }
+}
