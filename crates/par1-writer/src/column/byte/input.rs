@@ -428,46 +428,118 @@ impl<'data, 'table> Views<'data, 'table> {
     fn len_of(view: u128) -> usize {
         view as u32 as usize
     }
+
+    #[inline(always)]
+    fn is_valid_view(&self, view: u128) -> bool {
+        let len = Self::len_of(view);
+        len <= MAX_INLINE || {
+            let buffer = (view >> 64) as u32 as usize;
+            let offset = (view >> 96) as u32 as usize;
+            self.buffers
+                .get(buffer)
+                .is_some_and(|b| offset.checked_add(len).is_some_and(|end| end <= b.len()))
+        }
+    }
+
+    /// Validates only the view entries referenced by non-null rows of `keyed`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn validate_referenced(&self, keyed: KeyedLeafView<'_>) -> Result<()> {
+        let keys = keyed.keys;
+        let len = keys.len();
+        if keyed.nulls.is_some_and(|mask| mask.len() != len) {
+            return Err(ParquetError::invalid_input(
+                "validity length does not match dictionary keys",
+            ));
+        }
+        let check_key = |&k: &u32| {
+            self.views
+                .get(k as usize)
+                .is_some_and(|&v| self.is_valid_view(v))
+        };
+        let valid = match mask_window(keyed.nulls, 0, len)? {
+            None => keys.iter().all(check_key),
+            Some(mask) => {
+                valid_runs(Some(mask), len).all(|(s, e)| keys[s..e].iter().all(check_key))
+            }
+        };
+        if !valid {
+            return Err(ParquetError::general("invalid byte view"));
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn validate_nullable(&self, views: &[u128], len: usize, nulls: BitSlice<'_>) -> Result<()> {
+        let valid = match mask_window(Some(nulls), 0, len)? {
+            None => false,
+            Some(mask) => valid_runs(Some(mask), len)
+                .all(|(s, e)| views[s..e].iter().all(|&v| self.is_valid_view(v))),
+        };
+        if !valid {
+            return Err(ParquetError::general("invalid byte view"));
+        }
+        Ok(())
+    }
 }
 
 impl<'a> ByteSource<'a> for Views<'a, '_> {
-    fn validate(&self, len: usize, _nulls: Option<BitSlice<'_>>) -> Result<()> {
+    fn validate(&self, len: usize, nulls: Option<BitSlice<'_>>) -> Result<()> {
         let views = self
             .views
             .get(..len)
             .ok_or_else(|| ParquetError::general("byte views shorter than the array"))?;
-        let valid = views.iter().all(|&v| {
-            let len = Self::len_of(v);
-            len <= MAX_INLINE || {
-                let buffer = (v >> 64) as u32 as usize;
-                let offset = (v >> 96) as u32 as usize;
-                self.buffers
-                    .get(buffer)
-                    .is_some_and(|b| offset.checked_add(len).is_some_and(|end| end <= b.len()))
-            }
-        });
-
-        if !valid {
-            return Err(ParquetError::general("invalid byte view"));
+        if nulls.is_some_and(|mask| mask.len() != len) {
+            return Err(ParquetError::invalid_input(
+                "validity length does not match byte views",
+            ));
         }
-
-        Ok(())
+        // Standard Arrow/Parquet byte-view arrays zero NULL slots (`len == 0`),
+        // so one linear scan validates both non-null and normal nullable inputs
+        // without splitting on null runs. Only fall back to valid-run filtering
+        // if an entry fails and a validity bitmap is present.
+        if views.iter().all(|&v| self.is_valid_view(v)) {
+            return Ok(());
+        }
+        if let Some(mask) = nulls {
+            return self.validate_nullable(views, len, mask);
+        }
+        Err(ParquetError::general("invalid byte view"))
     }
 
     #[inline]
     fn data_len(&self, start: usize, end: usize) -> usize {
-        self.views[start..end]
-            .iter()
-            .map(|&v| Self::len_of(v))
-            .sum()
+        let slice = &self.views[start..end];
+        if cfg!(target_pointer_width = "64") && u32::try_from(slice.len()).is_ok() {
+            // Each view length fits in `u32`, so summing up to `u32::MAX`
+            // entries in a 64-bit `usize` cannot overflow and stays
+            // auto-vectorizable on SSE2.
+            slice.iter().map(|&v| Self::len_of(v)).sum()
+        } else {
+            slice
+                .iter()
+                .fold(0usize, |acc, &v| acc.saturating_add(Self::len_of(v)))
+        }
     }
 
     fn fit(&self, start: usize, end: usize, budget: usize) -> usize {
-        let mut total = 0;
-        for (n, &v) in self.views[start..end].iter().enumerate() {
-            total += Self::len_of(v) + LEN_PREFIX;
-            if total > budget {
-                return n;
+        let slice = &self.views[start..end];
+        let max_step = (u32::MAX as usize).saturating_add(LEN_PREFIX);
+        let mut total = 0usize;
+        if cfg!(target_pointer_width = "64") && budget <= usize::MAX - max_step {
+            for (n, &v) in slice.iter().enumerate() {
+                total += Self::len_of(v) + LEN_PREFIX;
+                if total > budget {
+                    return n;
+                }
+            }
+        } else {
+            for (n, &v) in slice.iter().enumerate() {
+                total = total.saturating_add(Self::len_of(v).saturating_add(LEN_PREFIX));
+                if total > budget {
+                    return n;
+                }
             }
         }
 
@@ -645,24 +717,80 @@ impl<'a> ByteSource<'a> for Keyed<'a, '_> {
     /// The keys were checked when the leaf was made; the entries are.
     fn validate(&self, _len: usize, _nulls: Option<BitSlice<'_>>) -> Result<()> {
         let entries = self.array.values;
-        self.values
+        let result = self
+            .values
             .as_source()
-            .validate(entries.len(), entries.validity())
+            .validate(entries.len(), entries.validity());
+        if result.is_err()
+            && let PlainByteSource::Views(views) = self.values
+        {
+            return views.validate_referenced(self.array);
+        }
+        result
     }
 
     fn data_len(&self, start: usize, end: usize) -> usize {
-        let values = self.values.as_source();
-        self.keys[start..end]
-            .iter()
-            .map(|&k| values.data_len(k as usize, k as usize + 1))
-            .sum()
+        let keys = &self.keys[start..end];
+        match &self.values {
+            PlainByteSource::I32(s)
+                if cfg!(target_pointer_width = "64") && u32::try_from(keys.len()).is_ok() =>
+            {
+                keys.iter()
+                    .map(|&k| s.data_len(k as usize, k as usize + 1))
+                    .sum()
+            }
+            PlainByteSource::Views(s)
+                if cfg!(target_pointer_width = "64") && u32::try_from(keys.len()).is_ok() =>
+            {
+                keys.iter()
+                    .map(|&k| Views::len_of(s.views[k as usize]))
+                    .sum()
+            }
+            other => {
+                let values = other.as_source();
+                keys.iter().fold(0usize, |acc, &k| {
+                    acc.saturating_add(values.data_len(k as usize, k as usize + 1))
+                })
+            }
+        }
     }
 
     fn fit(&self, start: usize, end: usize, budget: usize) -> usize {
+        let keys = &self.keys[start..end];
+        let max_step = (u32::MAX as usize).saturating_add(LEN_PREFIX);
+        if cfg!(target_pointer_width = "64") && budget <= usize::MAX - max_step {
+            match &self.values {
+                PlainByteSource::I32(s) => {
+                    let mut total = 0usize;
+                    for (n, &k) in keys.iter().enumerate() {
+                        total += s.data_len(k as usize, k as usize + 1) + LEN_PREFIX;
+                        if total > budget {
+                            return n;
+                        }
+                    }
+                    return end - start;
+                }
+                PlainByteSource::Views(s) => {
+                    let mut total = 0usize;
+                    for (n, &k) in keys.iter().enumerate() {
+                        total += Views::len_of(s.views[k as usize]) + LEN_PREFIX;
+                        if total > budget {
+                            return n;
+                        }
+                    }
+                    return end - start;
+                }
+                PlainByteSource::I64(_) => {}
+            }
+        }
         let values = self.values.as_source();
-        let mut total = 0;
-        for (n, &k) in self.keys[start..end].iter().enumerate() {
-            total += values.data_len(k as usize, k as usize + 1) + LEN_PREFIX;
+        let mut total = 0usize;
+        for (n, &k) in keys.iter().enumerate() {
+            total = total.saturating_add(
+                values
+                    .data_len(k as usize, k as usize + 1)
+                    .saturating_add(LEN_PREFIX),
+            );
             if total > budget {
                 return n;
             }
@@ -840,14 +968,18 @@ pub(crate) fn plan(
         let end = e.min(s.saturating_add(allowed));
         let budget = limits.bytes.saturating_sub(p.bytes);
         let mut n = end - s;
-        let mut run_bytes = src.data_len(offset + s, offset + end) + LEN_PREFIX * n;
+        let mut run_bytes = src
+            .data_len(offset + s, offset + end)
+            .saturating_add(LEN_PREFIX.saturating_mul(n));
 
         if run_bytes > budget {
             n = src.fit(offset + s, offset + end, budget);
             if n == 0 && limits.force_first && p.values == 0 {
                 n = 1;
             }
-            run_bytes = src.data_len(offset + s, offset + s + n) + LEN_PREFIX * n;
+            run_bytes = src
+                .data_len(offset + s, offset + s + n)
+                .saturating_add(LEN_PREFIX.saturating_mul(n));
         }
 
         p.values += n;
@@ -1022,5 +1154,101 @@ mod tests {
             let src = Views::new(views.views(), &buffers);
             assert_eq!(plan(&src, mask(&views), offset, limits).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn views_validate_and_size_skip_null_slots_and_reject_invalid_valid_slots() {
+        let pack_view = |len: u32, prefix: [u8; 4], buf: u32, off: u32| -> u128 {
+            let mut raw = [0u8; 16];
+            raw[0..4].copy_from_slice(&len.to_le_bytes());
+            raw[4..8].copy_from_slice(&prefix);
+            raw[8..12].copy_from_slice(&buf.to_le_bytes());
+            raw[12..16].copy_from_slice(&off.to_le_bytes());
+            u128::from_le_bytes(raw)
+        };
+        let ok_inline = pack_view(2, [b'o', b'k', 0, 0], 0, 0);
+        let oob_buf = pack_view(20, [0; 4], 99, 0);
+        let all_ff = u128::MAX;
+        let long_buf = b"0123456789abcdef_long";
+        let valid_long = pack_view(long_buf.len() as u32, *b"0123", 0, 0);
+        let oob_offset = pack_view(20, [0; 4], 0, 10);
+
+        let views = [ok_inline, oob_buf, valid_long, all_ff, oob_offset];
+        let bufs = [long_buf.as_slice()];
+        let src = Views::new(&views, &bufs);
+
+        // Null mask marks slots 1, 3, 4 as NULL (bits 0 and 2 valid -> 0b00101).
+        let valid_bits = [0b0000_0101u8];
+        let nulls = BitSlice::try_new(&valid_bits, 0, 5).unwrap();
+        assert!(src.validate(5, Some(nulls)).is_ok());
+
+        // Non-null (None or all-valid mask) rejects the garbage slots.
+        assert!(src.validate(5, None).is_err());
+        let all_valid_bits = [0b0001_1111u8];
+        let all_valid = BitSlice::try_new(&all_valid_bits, 0, 5).unwrap();
+        assert!(src.validate(5, Some(all_valid)).is_err());
+
+        // Making any single garbage slot valid fails validation.
+        for bad_bit in [1usize, 3, 4] {
+            let bits = [0b0000_0101u8 | (1u8 << bad_bit)];
+            let mask = BitSlice::try_new(&bits, 0, 5).unwrap();
+            assert!(
+                src.validate(5, Some(mask)).is_err(),
+                "slot {bad_bit} should fail when non-null"
+            );
+        }
+
+        // Mismatched validity length returns an error.
+        let short_mask = BitSlice::try_new(&valid_bits, 0, 4).unwrap();
+        assert!(src.validate(5, Some(short_mask)).is_err());
+
+        // Planning across NULL slots with u32::MAX garbage lengths ignores NULL slots
+        // and sizes only the valid values ("ok" = 2B, long_buf = 21B).
+        let planned = plan(
+            &src,
+            Some(nulls),
+            0,
+            Limits {
+                rows: 5,
+                values: 5,
+                bytes: 100,
+                force_first: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            planned,
+            Planned {
+                rows: 5,
+                values: 2,
+                bytes: (2 + LEN_PREFIX) + (long_buf.len() + LEN_PREFIX),
+            }
+        );
+
+        // Tight budget splits cleanly before the second valid value.
+        let split = plan(
+            &src,
+            Some(nulls),
+            0,
+            Limits {
+                rows: 5,
+                values: 5,
+                bytes: 2 + LEN_PREFIX,
+                force_first: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            split,
+            Planned {
+                rows: 2,
+                values: 1,
+                bytes: 2 + LEN_PREFIX,
+            }
+        );
+
+        // Direct data_len / fit saturate instead of overflowing on u32::MAX lengths.
+        assert_eq!(src.data_len(3, 4), u32::MAX as usize);
+        assert_eq!(src.fit(3, 4, 16), 0);
     }
 }

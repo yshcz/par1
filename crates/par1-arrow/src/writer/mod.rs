@@ -1719,4 +1719,398 @@ mod tests {
         assert_eq!(meta.num_rows(), 10);
         check_read(bytes, &[3, 7]);
     }
+
+    #[cfg(feature = "reader")]
+    #[test]
+    fn byte_view_writer_skips_garbage_null_and_unreachable_slots() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Int16Type, Int32Type};
+        use arrow_array::{
+            Array, ArrayRef, BinaryViewArray, DictionaryArray, Int16Array, Int32Array, ListArray,
+            RunArray, StringViewArray, StructArray,
+        };
+        use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+        use arrow_data::ArrayData;
+        use arrow_schema::Fields;
+        use par1_format::types::Encoding;
+        use par1_writer::StatisticsLevel;
+
+        let pack_view = |len: u32, prefix: [u8; 4], buf: u32, off: u32| -> u128 {
+            let mut raw = [0u8; 16];
+            raw[0..4].copy_from_slice(&len.to_le_bytes());
+            raw[4..8].copy_from_slice(&prefix);
+            raw[8..12].copy_from_slice(&buf.to_le_bytes());
+            raw[12..16].copy_from_slice(&off.to_le_bytes());
+            u128::from_le_bytes(raw)
+        };
+        let inline_ok = pack_view(2, [b'o', b'k', 0, 0], 0, 0);
+        let long_str = b"a_long_out_of_line_string_value";
+        let long_view = pack_view(long_str.len() as u32, *b"a_lo", 0, 0);
+        let oob_buf = pack_view(20, [0; 4], 99, 0);
+        let all_ff = u128::MAX;
+
+        // Helper building an Arrow ByteView array whose raw slots may contain
+        // arbitrary garbage in NULL or unreachable positions.
+        let raw_view_array = |dt: DataType,
+                              views: &[u128],
+                              data_bufs: Vec<Buffer>,
+                              nulls: Option<&[bool]>|
+         -> ArrayData {
+            let mut buffers = Vec::with_capacity(1 + data_bufs.len());
+            buffers.push(Buffer::from_slice_ref(views));
+            buffers.extend(data_bufs);
+            let (null_count, null_buf) = match nulls {
+                None => (0, None),
+                Some(flags) => {
+                    let nb = NullBuffer::from(flags.to_vec());
+                    (nb.null_count(), Some(nb.into_inner().into_inner()))
+                }
+            };
+            #[expect(
+                unsafe_code,
+                reason = "constructs Arrow ByteView test fixture with undefined NULL slots"
+            )]
+            unsafe {
+                ArrayData::new_unchecked(
+                    dt,
+                    views.len(),
+                    Some(null_count),
+                    null_buf,
+                    0,
+                    buffers,
+                    vec![],
+                )
+            }
+        };
+
+        let read_all = |bytes: Vec<u8>| -> Vec<RecordBatch> {
+            let bytes = bytes::Bytes::from(bytes);
+            let file =
+                crate::reader::ParquetFile::open(&bytes, crate::reader::OpenOptions::default())
+                    .unwrap();
+            file.scan(crate::reader::ScanOptions::new())
+                .unwrap()
+                .into_reader(bytes)
+                .map(Result::unwrap)
+                .collect()
+        };
+
+        let bloom = Some(crate::writer::BloomFilterOptions::default());
+        let configs = [
+            (
+                "rle_dict_tiny_page",
+                WriteOptions::new()
+                    .with_dictionary(true)
+                    .with_data_page_bytes(16)
+                    .with_statistics(StatisticsLevel::Page)
+                    .with_bloom_filter(bloom)
+                    .with_bloom_filter_for_dictionary(true),
+            ),
+            (
+                "plain_tiny_page",
+                WriteOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(Encoding::PLAIN)
+                    .with_data_page_bytes(16)
+                    .with_statistics(StatisticsLevel::Page)
+                    .with_bloom_filter(bloom),
+            ),
+            (
+                "dlba",
+                WriteOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(Encoding::DELTA_LENGTH_BYTE_ARRAY)
+                    .with_data_page_bytes(16)
+                    .with_statistics(StatisticsLevel::Page)
+                    .with_bloom_filter(bloom),
+            ),
+            (
+                "dba",
+                WriteOptions::new()
+                    .with_dictionary(false)
+                    .with_encoding(Encoding::DELTA_BYTE_ARRAY)
+                    .with_data_page_bytes(16)
+                    .with_statistics(StatisticsLevel::Page)
+                    .with_bloom_filter(bloom),
+            ),
+        ];
+
+        // 1. Flat Utf8View and BinaryView with empty buffers + OOB garbage NULL slot,
+        //    mixed inline/long + all-0xFF NULL slot, and non-byte-aligned slicing.
+        let sv_minimal = StringViewArray::from(raw_view_array(
+            DataType::Utf8View,
+            &[inline_ok, oob_buf],
+            vec![],
+            Some(&[true, false]),
+        ));
+        let bv_minimal = BinaryViewArray::from(raw_view_array(
+            DataType::BinaryView,
+            &[inline_ok, all_ff],
+            vec![],
+            Some(&[true, false]),
+        ));
+        let sv_mixed = StringViewArray::from(raw_view_array(
+            DataType::Utf8View,
+            &[
+                all_ff, oob_buf, inline_ok, oob_buf, long_view, all_ff, inline_ok, oob_buf,
+                long_view, all_ff,
+            ],
+            vec![Buffer::from_slice_ref(long_str)],
+            Some(&[
+                false, false, true, false, true, false, true, false, true, false,
+            ]),
+        ));
+        // Slice at offset 3 (non-byte-aligned) and take 6 elements.
+        let sv_sliced = sv_mixed.slice(3, 6);
+
+        for (label, schema, batch, expected) in [
+            (
+                "minimal_utf8_and_binary",
+                Arc::new(Schema::new(vec![
+                    Field::new("sv", DataType::Utf8View, true),
+                    Field::new("bv", DataType::BinaryView, true),
+                ])),
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("sv", DataType::Utf8View, true),
+                        Field::new("bv", DataType::BinaryView, true),
+                    ])),
+                    vec![Arc::new(sv_minimal) as ArrayRef, Arc::new(bv_minimal)],
+                )
+                .unwrap(),
+                vec![Some("ok"), None],
+            ),
+            (
+                "sliced_mixed_utf8",
+                Arc::new(Schema::new(vec![Field::new(
+                    "sv",
+                    DataType::Utf8View,
+                    true,
+                )])),
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new(
+                        "sv",
+                        DataType::Utf8View,
+                        true,
+                    )])),
+                    vec![Arc::new(sv_sliced) as ArrayRef],
+                )
+                .unwrap(),
+                vec![
+                    None,
+                    Some("a_long_out_of_line_string_value"),
+                    None,
+                    Some("ok"),
+                    None,
+                    Some("a_long_out_of_line_string_value"),
+                ],
+            ),
+        ] {
+            for (cfg_name, opts) in &configs {
+                let mut w = ParquetWriter::try_new_with(
+                    Vec::new(),
+                    Arc::clone(&schema),
+                    opts.clone().with_embed_arrow_schema(true),
+                )
+                .unwrap();
+                w.write(&batch).unwrap();
+                let (_, bytes) = w.finish_into_inner().unwrap();
+                let back = read_all(bytes);
+                let got: Vec<Option<&str>> = back
+                    .iter()
+                    .flat_map(|b| {
+                        let arr = b.column(0).as_string_view();
+                        (0..arr.len()).map(|i| (!arr.is_null(i)).then(|| arr.value(i)))
+                    })
+                    .collect();
+                assert_eq!(got, expected, "{label}/{cfg_name}");
+                if schema.fields().len() == 2 {
+                    let got_bin: Vec<Option<&[u8]>> = back
+                        .iter()
+                        .flat_map(|b| {
+                            let arr = b.column(1).as_binary_view();
+                            (0..arr.len()).map(|i| (!arr.is_null(i)).then(|| arr.value(i)))
+                        })
+                        .collect();
+                    assert_eq!(got_bin, vec![Some(b"ok".as_slice()), None]);
+                }
+            }
+        }
+
+        // 2. Struct with non-nullable Utf8View child whose slot under a NULL Struct row is garbage.
+        let child_non_null = StringViewArray::from(raw_view_array(
+            DataType::Utf8View,
+            &[inline_ok, all_ff],
+            vec![],
+            None,
+        ));
+        let st_fields = Fields::from(vec![Field::new("s", DataType::Utf8View, false)]);
+        let st_arr = StructArray::try_new(
+            st_fields.clone(),
+            vec![Arc::new(child_non_null.clone()) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false])),
+        )
+        .unwrap();
+        let st_schema = Arc::new(Schema::new(vec![Field::new(
+            "st",
+            DataType::Struct(st_fields),
+            true,
+        )]));
+        let st_batch =
+            RecordBatch::try_new(Arc::clone(&st_schema), vec![Arc::new(st_arr)]).unwrap();
+        let mut w = ParquetWriter::try_new_with(
+            Vec::new(),
+            Arc::clone(&st_schema),
+            WriteOptions::new().with_embed_arrow_schema(true),
+        )
+        .unwrap();
+        w.write(&st_batch).unwrap();
+        let (_, st_bytes) = w.finish_into_inner().unwrap();
+        let st_back = read_all(st_bytes);
+        let got_st = st_back[0].column(0).as_struct();
+        assert!(!got_st.is_null(0));
+        assert!(got_st.is_null(1));
+        assert_eq!(got_st.column(0).as_string_view().value(0), "ok");
+
+        // 3. List with non-nullable Utf8View child whose unreachable slot under a NULL list is garbage.
+        let list_item = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let list_arr = ListArray::try_new(
+            Arc::clone(&list_item),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2])),
+            Arc::new(child_non_null.clone()),
+            Some(NullBuffer::from(vec![true, false])),
+        )
+        .unwrap();
+        let list_schema = Arc::new(Schema::new(vec![Field::new(
+            "xs",
+            DataType::List(list_item),
+            true,
+        )]));
+        let list_batch =
+            RecordBatch::try_new(Arc::clone(&list_schema), vec![Arc::new(list_arr)]).unwrap();
+        let mut w = ParquetWriter::try_new_with(
+            Vec::new(),
+            Arc::clone(&list_schema),
+            WriteOptions::new().with_embed_arrow_schema(true),
+        )
+        .unwrap();
+        w.write(&list_batch).unwrap();
+        let (_, list_bytes) = w.finish_into_inner().unwrap();
+        let list_back = read_all(list_bytes);
+        let got_list = list_back[0].column(0).as_list::<i32>();
+        assert!(!got_list.is_null(0));
+        assert!(got_list.is_null(1));
+        assert_eq!(got_list.value(0).as_string_view().value(0), "ok");
+
+        // 4. Dictionary<Int32, Utf8View>:
+        //    (a) nullable dict values with garbage in NULL dict value slot -> Ok
+        //    (b) non-nullable dict values with garbage in unreferenced slot -> Ok on batch 1,
+        //        and batch 2 sharing the SAME dict values referencing the garbage slot -> Err!
+        let dict_vals_nullable: ArrayRef = Arc::new(StringViewArray::from(raw_view_array(
+            DataType::Utf8View,
+            &[inline_ok, oob_buf],
+            vec![],
+            Some(&[true, false]),
+        )));
+        let dict_a = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), Some(1), None]),
+            dict_vals_nullable,
+        )
+        .unwrap();
+        let dict_schema = Arc::new(Schema::new(vec![Field::new(
+            "d",
+            dict_a.data_type().clone(),
+            true,
+        )]));
+        let dict_batch_a =
+            RecordBatch::try_new(Arc::clone(&dict_schema), vec![Arc::new(dict_a)]).unwrap();
+        for (_, opts) in &configs {
+            let mut w = ParquetWriter::try_new_with(
+                Vec::new(),
+                Arc::clone(&dict_schema),
+                opts.clone().with_embed_arrow_schema(true),
+            )
+            .unwrap();
+            w.write(&dict_batch_a).unwrap();
+            let (_, bytes) = w.finish_into_inner().unwrap();
+            let back = read_all(bytes);
+            assert_eq!(back[0].num_rows(), 3);
+        }
+
+        let shared_dict_vals: ArrayRef = Arc::new(child_non_null);
+        let dict_b1 = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None]),
+            Arc::clone(&shared_dict_vals),
+        )
+        .unwrap();
+        let dict_b2_bad = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(1)]),
+            Arc::clone(&shared_dict_vals),
+        )
+        .unwrap();
+        let mut w = ParquetWriter::try_new_with(
+            Vec::new(),
+            Arc::clone(&dict_schema),
+            WriteOptions::new().with_embed_arrow_schema(true),
+        )
+        .unwrap();
+        w.write(&RecordBatch::try_new(Arc::clone(&dict_schema), vec![Arc::new(dict_b1)]).unwrap())
+            .unwrap();
+        assert!(
+            w.write(
+                &RecordBatch::try_new(Arc::clone(&dict_schema), vec![Arc::new(dict_b2_bad)])
+                    .unwrap()
+            )
+            .is_err(),
+            "batch 2 referencing garbage slot in shared dict must fail"
+        );
+
+        // 5. RunEndEncoded<Int16, Utf8View> with garbage in NULL run value slot.
+        let ree_vals = StringViewArray::from(raw_view_array(
+            DataType::Utf8View,
+            &[inline_ok, oob_buf],
+            vec![],
+            Some(&[true, false]),
+        ));
+        let ree_ends = Int16Array::from(vec![2, 4]);
+        let ree_arr = RunArray::<Int16Type>::try_new(&ree_ends, &ree_vals).unwrap();
+        let ree_schema = Arc::new(Schema::new(vec![Field::new(
+            "r",
+            ree_arr.data_type().clone(),
+            true,
+        )]));
+        let mut w = ParquetWriter::try_new_with(
+            Vec::new(),
+            Arc::clone(&ree_schema),
+            WriteOptions::new().with_embed_arrow_schema(true),
+        )
+        .unwrap();
+        w.write(&RecordBatch::try_new(Arc::clone(&ree_schema), vec![Arc::new(ree_arr)]).unwrap())
+            .unwrap();
+        let (_, ree_bytes) = w.finish_into_inner().unwrap();
+        let ree_back = read_all(ree_bytes);
+        assert_eq!(ree_back[0].num_rows(), 4);
+
+        // 6. Negative controls: garbage in a NON-NULL slot must still be rejected.
+        for (label, bad_view) in [("oob_buf", oob_buf), ("all_ff", all_ff)] {
+            let bad_arr = StringViewArray::from(raw_view_array(
+                DataType::Utf8View,
+                &[inline_ok, bad_view],
+                vec![],
+                Some(&[true, true]),
+            ));
+            let bad_schema = Arc::new(Schema::new(vec![Field::new(
+                "sv",
+                DataType::Utf8View,
+                true,
+            )]));
+            let bad_batch =
+                RecordBatch::try_new(Arc::clone(&bad_schema), vec![Arc::new(bad_arr)]).unwrap();
+            let mut w = ParquetWriter::try_new(Vec::new(), bad_schema).unwrap();
+            assert!(
+                w.write(&bad_batch).is_err(),
+                "non-null garbage view ({label}) must be rejected"
+            );
+        }
+    }
 }

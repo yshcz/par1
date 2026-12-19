@@ -407,6 +407,17 @@ impl DictFallbackBackend for ByteArrayBackend {
 
         if result.is_err() {
             self.checked_entries.clear();
+            // Unreachable entries (under a NULL List parent, unreferenced
+            // Dictionary slots, or sliced RunEndEncoded values) may hold
+            // undefined byte views; validate only keys referenced by valid rows
+            // without caching the dictionary as globally valid.
+            if let crate::leaf::FlatLeafValues::ByteView { views, buffers } = entries.values() {
+                let start = entries.offset();
+                let end = start + entries.len();
+                let buffers = par1_kernel::plain::bytes::ViewSlices::new(buffers);
+                let src = input::Views::new(&views.as_slice()[start..end], &buffers);
+                return src.validate_referenced(keyed);
+            }
         }
 
         result
