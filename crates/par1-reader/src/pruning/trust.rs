@@ -28,8 +28,10 @@ pub(crate) enum TrustedOrder {
     /// floating-point columns, `NaN` is forbidden as min/max and `+0.0` min /
     /// `-0.0` max are widened to `-0.0` / `+0.0`.
     TypeDefined(SortOrder),
-    /// Parquet `IEEE_754_TOTAL_ORDER` (floating-point columns only): stores
-    /// `-NaN < -inf < ... < -0.0 < +0.0 < ... < +inf < +NaN`.
+    /// Parquet `IEEE_754_TOTAL_ORDER` (floating-point columns only): orders
+    /// values by IEEE 754 `totalOrder` (`-0.0 < +0.0`), excluding `NaN` from
+    /// `min`/`max` whenever any non-`NaN` value exists, and storing extreme
+    /// `NaN` bounds only when every non-NULL value is `NaN`.
     IeeeTotalOrder,
 }
 
@@ -98,12 +100,18 @@ impl ResolvedStats<'_> {
             (Some(nv), Some(nc)) if nv > 0 => nc >= nv,
             _ => false,
         };
-        let nan_count = if is_float { nan_count } else { Some(0) };
+        let nan_count = if !is_float {
+            Some(0)
+        } else if nan_count_exceeds_capacity(num_values, null_count, nan_count) {
+            None
+        } else {
+            nan_count
+        };
         let all_non_null_are_nan = is_float
             && match (num_values, null_count, nan_count) {
                 (Some(nv), Some(nc), Some(nans)) => {
                     let non_null = nv.saturating_sub(nc);
-                    non_null > 0 && nans >= non_null
+                    non_null > 0 && nans == non_null
                 }
                 _ => false,
             };
@@ -115,6 +123,20 @@ impl ResolvedStats<'_> {
             all_non_null_are_nan,
             ..Self::unknown(is_float)
         }
+    }
+}
+
+/// Returns `true` iff `nan_count` exceeds the maximum possible non-NULL values
+/// (`num_values - null_count`, or `num_values` when `null_count` is unknown).
+fn nan_count_exceeds_capacity(
+    num_values: Option<u64>,
+    null_count: Option<u64>,
+    nan_count: Option<u64>,
+) -> bool {
+    match (num_values, null_count, nan_count) {
+        (Some(nv), Some(nc), Some(nans)) => nans > nv.saturating_sub(nc),
+        (Some(nv), None, Some(nans)) => nans > nv,
+        _ => false,
     }
 }
 
@@ -305,8 +327,11 @@ pub(crate) fn resolve_row_group_stats<'a>(
     }
 
     let null_count = if is_required { Some(0) } else { raw_null_count };
-    let mut out = ResolvedStats::of_counts(is_float, num_values, null_count, stats.nan_count());
-    if out.all_null {
+    let raw_nan_count = stats.nan_count();
+    let mut out = ResolvedStats::of_counts(is_float, num_values, null_count, raw_nan_count);
+    if out.all_null
+        || (is_float && nan_count_exceeds_capacity(num_values, null_count, raw_nan_count))
+    {
         return out;
     }
 
@@ -356,7 +381,9 @@ pub(crate) fn resolve_page_stats<'a>(
 
     let mut out = ResolvedStats::of_counts(is_float, page_value_count, null_count, nan_count);
     out.all_null |= is_null_page;
-    if out.all_null {
+    if out.all_null
+        || (is_float && nan_count_exceeds_capacity(page_value_count, null_count, nan_count))
+    {
         return out;
     }
 
@@ -459,15 +486,33 @@ fn apply_typed_float_bounds<'a, T: FloatBound>(
     if min_v.is_some() != min_val.is_some() || max_v.is_some() != max_val.is_some() {
         return;
     }
+    let counts_claim_all_nan = out.all_non_null_are_nan
+        || matches!(
+            (out.num_values, out.nan_count),
+            (Some(nv), Some(nans)) if nv > 0 && nans >= nv
+        );
     match order {
         TrustedOrder::TypeDefined(_) => {
+            let any_nan = min_v.is_some_and(T::is_nan) || max_v.is_some_and(T::is_nan);
+            let any_non_nan =
+                min_v.is_some_and(|v| !v.is_nan()) || max_v.is_some_and(|v| !v.is_nan());
+            if any_non_nan && counts_claim_all_nan {
+                out.all_non_null_are_nan = false;
+                out.nan_count = None;
+                return;
+            }
             // TYPE_DEFINED_ORDER forbids NaN in min or max.
-            if min_v.is_some_and(T::is_nan) || max_v.is_some_and(T::is_nan) {
+            if any_nan {
+                if out.nan_count == Some(0) {
+                    out.nan_count = None;
+                }
                 return;
             }
             if let (Some(mn), Some(mx)) = (min_v, max_v)
                 && mn > mx
             {
+                out.nan_count = None;
+                out.all_non_null_are_nan = false;
                 return;
             }
             // Widen min == +0.0 -> -0.0 and max == -0.0 -> +0.0 per Parquet spec.
@@ -493,43 +538,81 @@ fn apply_typed_float_bounds<'a, T: FloatBound>(
             out.converter_max = out.max;
         }
         TrustedOrder::IeeeTotalOrder => {
+            // Under IEEE_754_TOTAL_ORDER, writers exclude NaN from min/max
+            // whenever any non-NaN value exists, and write the total-order
+            // smallest/largest NaN values only when every non-NULL value is
+            // NaN. Non-NaN bounds therefore never prove `nan_count == 0`: an
+            // omitted `nan_count` / `ColumnIndex.nan_counts` must remain
+            // `None` so pruning assumes NaNs may be present.
+            let min_is_nan = min_v.is_some_and(T::is_nan);
+            let max_is_nan = max_v.is_some_and(T::is_nan);
+            let any_nan = min_is_nan || max_is_nan;
+            let any_non_nan =
+                min_v.is_some_and(|v| !v.is_nan()) || max_v.is_some_and(|v| !v.is_nan());
+
+            // Mixing a NaN bound with a non-NaN bound violates
+            // IEEE_754_TOTAL_ORDER; discard bounds and NaN counts.
+            if any_nan && any_non_nan {
+                out.nan_count = None;
+                out.all_non_null_are_nan = false;
+                return;
+            }
+
+            if any_non_nan && counts_claim_all_nan {
+                out.nan_count = None;
+                out.all_non_null_are_nan = false;
+                return;
+            }
+
             if let (Some(mn), Some(mx)) = (min_v, max_v)
                 && mn.total_cmp(&mx) == Ordering::Greater
             {
-                return;
-            }
-            out.converter_min = min_v.map(T::into_stat);
-            out.converter_max = max_v.map(T::into_stat);
-            // In IEEE 754 total order:
-            //   -NaN < -inf < ... < -0.0 < +0.0 < ... < +inf < +NaN.
-            // If min or max is NaN, at least one NaN exists (do not trust a
-            // contradictory `nan_count == Some(0)`). Conversely, if both min
-            // and max are non-NaN under total order, every non-null value lies
-            // between them, proving zero NaNs.
-            let min_is_nan = min_v.is_some_and(T::is_nan);
-            let max_is_nan = max_v.is_some_and(T::is_nan);
-            if (min_is_nan || max_is_nan) && out.nan_count == Some(0) {
                 out.nan_count = None;
-            } else if min_v.is_some()
-                && max_v.is_some()
-                && !min_is_nan
-                && !max_is_nan
-                && out.nan_count.is_none()
-            {
-                out.nan_count = Some(0);
-            }
-            // If min is +NaN (every value >= +NaN) or max is -NaN (every value <= -NaN),
-            // every non-null value is NaN.
-            if min_v.is_some_and(|v| v.is_nan() && !v.is_sign_negative())
-                || max_v.is_some_and(|v| v.is_nan() && v.is_sign_negative())
-            {
-                out.all_non_null_are_nan = true;
+                out.all_non_null_are_nan = false;
                 return;
             }
-            // If min is -NaN, finite/inf values down to -inf may exist, so
-            // regular-value lower bound is unknown; similarly +NaN upper bound.
-            out.min = min_v.filter(|&v| !v.is_nan()).map(T::into_stat);
-            out.max = max_v.filter(|&v| !v.is_nan()).map(T::into_stat);
+
+            if any_nan {
+                // Every present bound is NaN, which under IEEE_754_TOTAL_ORDER
+                // means every non-NULL value is NaN. Discard if counts claim
+                // zero NaNs, disagree with the non-NULL count, or exceed total
+                // values.
+                let counts_contradict_all_nan = out.nan_count == Some(0)
+                    || matches!(
+                        (out.num_values, out.null_count, out.nan_count),
+                        (Some(nv), Some(nc), Some(nans)) if nans != nv.saturating_sub(nc)
+                    )
+                    || matches!(
+                        (out.num_values, out.nan_count),
+                        (Some(nv), Some(nans)) if nans > nv
+                    );
+                if counts_contradict_all_nan {
+                    out.nan_count = None;
+                    out.all_non_null_are_nan = false;
+                    return;
+                }
+                out.converter_min = min_v.map(T::into_stat);
+                out.converter_max = max_v.map(T::into_stat);
+                // Both bounds being NaN (including mixed `-NaN`..`+NaN`), or a
+                // single `+NaN` min / `-NaN` max, proves every non-NULL value
+                // is NaN. Leave an unpaired `-NaN` min or `+NaN` max
+                // conservative unless counts already proved all-NaN.
+                if (min_is_nan && max_is_nan)
+                    || min_v.is_some_and(|v| !v.is_sign_negative())
+                    || max_v.is_some_and(T::is_sign_negative)
+                {
+                    out.all_non_null_are_nan = true;
+                }
+                return;
+            }
+
+            // Preserve `out.nan_count` unchanged (`None` stays `None`,
+            // explicit `Some(0)` stays `Some(0)`). No `±0.0` widening is
+            // needed because IEEE 754 total order orders `-0.0 < +0.0`.
+            out.min = min_v.map(T::into_stat);
+            out.max = max_v.map(T::into_stat);
+            out.converter_min = out.min;
+            out.converter_max = out.max;
         }
     }
 }

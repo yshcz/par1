@@ -1067,89 +1067,929 @@ fn float_nan_not_eq_and_not_in_require_known_zero_nan_count() {
 
 #[test]
 fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
+    struct FloatCase {
+        label: &'static str,
+        phys: PhysicalType,
+        logical: Option<LogicalType>,
+        len: Option<i32>,
+        neg_zero: StatValue,
+        one: StatValue,
+        five: StatValue,
+        neg_nan: StatValue,
+        pos_nan: StatValue,
+        scalar_zero: ScalarValue,
+        scalar_one: ScalarValue,
+        scalar_five: ScalarValue,
+    }
+
+    let cases = [
+        FloatCase {
+            label: "f16",
+            phys: PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            logical: Some(LogicalType::Float16),
+            len: Some(2),
+            neg_zero: StatValue::from(par1_format::F16::NEG_ZERO.to_le_bytes().to_vec()),
+            one: StatValue::from(par1_format::F16::from_f32(1.0).to_le_bytes().to_vec()),
+            five: StatValue::from(par1_format::F16::from_f32(5.0).to_le_bytes().to_vec()),
+            neg_nan: StatValue::from(par1_format::F16::from_bits(0xfe00).to_le_bytes().to_vec()),
+            pos_nan: StatValue::from(par1_format::F16::from_bits(0x7e00).to_le_bytes().to_vec()),
+            scalar_zero: ScalarValue::Float32(0.0),
+            scalar_one: ScalarValue::Float32(1.0),
+            scalar_five: ScalarValue::Float32(5.0),
+        },
+        FloatCase {
+            label: "f32",
+            phys: PhysicalType::FLOAT,
+            logical: None,
+            len: None,
+            neg_zero: StatValue::from(-0.0f32),
+            one: StatValue::from(1.0f32),
+            five: StatValue::from(5.0f32),
+            neg_nan: StatValue::from(f32::from_bits(0xffc0_0000)),
+            pos_nan: StatValue::from(f32::from_bits(0x7fc0_0000)),
+            scalar_zero: ScalarValue::Float32(0.0),
+            scalar_one: ScalarValue::Float32(1.0),
+            scalar_five: ScalarValue::Float32(5.0),
+        },
+        FloatCase {
+            label: "f64",
+            phys: PhysicalType::DOUBLE,
+            logical: None,
+            len: None,
+            neg_zero: StatValue::from(-0.0f64),
+            one: StatValue::from(1.0f64),
+            five: StatValue::from(5.0f64),
+            neg_nan: StatValue::from(f64::from_bits(0xfff8_0000_0000_0000)),
+            pos_nan: StatValue::from(f64::from_bits(0x7ff8_0000_0000_0000)),
+            scalar_zero: ScalarValue::Float64(0.0),
+            scalar_one: ScalarValue::Float64(1.0),
+            scalar_five: ScalarValue::Float64(5.0),
+        },
+    ];
+
+    for c in cases {
+        let schema =
+            schema_with_fields(vec![prim_field("f", c.phys, c.logical, None, c.len, None)]);
+
+        // RG 0: min = -0.0, max = -0.0, nan_count omitted (NaNs may exist!).
+        let rg0_unknown_nan = Statistics::new(Some(c.neg_zero.clone()), Some(c.neg_zero.clone()))
+            .with_null_count(Some(0));
+        // RG 1: min = -0.0, max = -0.0, explicit nan_count = Some(0).
+        let rg1_zero_nan = Statistics::new(Some(c.neg_zero.clone()), Some(c.neg_zero.clone()))
+            .with_null_count(Some(0))
+            .with_nan_count(Some(0));
+        // RG 2: all-NaN (+NaN, +NaN), nan_count omitted.
+        let rg2_pos_nan = Statistics::new(Some(c.pos_nan.clone()), Some(c.pos_nan.clone()))
+            .with_null_count(Some(0));
+        // RG 3: all-NaN mixed signs (-NaN, +NaN), nan_count omitted.
+        let rg3_mixed_nan = Statistics::new(Some(c.neg_nan.clone()), Some(c.pos_nan.clone()))
+            .with_null_count(Some(0));
+        // RG 4: all-NaN (-NaN, -NaN), explicit nan_count = Some(3).
+        let rg4_neg_nan = Statistics::new(Some(c.neg_nan.clone()), Some(c.neg_nan.clone()))
+            .with_null_count(Some(0))
+            .with_nan_count(Some(3));
+        // RG 5: contradictory mixed (-NaN, 5.0), nan_count = Some(0).
+        let rg5_bad_mixed_lo = Statistics::new(Some(c.neg_nan.clone()), Some(c.five.clone()))
+            .with_null_count(Some(0))
+            .with_nan_count(Some(0));
+        // RG 6: contradictory mixed (1.0, +NaN), nan_count = None.
+        let rg6_bad_mixed_hi =
+            Statistics::new(Some(c.one.clone()), Some(c.pos_nan.clone())).with_null_count(Some(0));
+        // RG 7: inverted NaN bounds (+NaN, -NaN).
+        let rg7_inverted_nan = Statistics::new(Some(c.pos_nan.clone()), Some(c.neg_nan.clone()))
+            .with_null_count(Some(0));
+        // RG 8: all-NaN (-NaN, +NaN) contradicted by nan_count = Some(0).
+        let rg8_nan_bounds_zero_count =
+            Statistics::new(Some(c.neg_nan.clone()), Some(c.pos_nan.clone()))
+                .with_null_count(Some(0))
+                .with_nan_count(Some(0));
+        // RG 9: all-NaN (-NaN, +NaN) contradicted by nan_count = Some(1) < 3 non-null.
+        let rg9_nan_bounds_partial_count =
+            Statistics::new(Some(c.neg_nan.clone()), Some(c.pos_nan.clone()))
+                .with_null_count(Some(0))
+                .with_nan_count(Some(1));
+        // RG 10: non-NaN (1.0, 1.0) contradicted by nan_count = Some(3) == num_values.
+        let rg10_non_nan_bounds_all_nan_count =
+            Statistics::new(Some(c.one.clone()), Some(c.one.clone()))
+                .with_null_count(Some(0))
+                .with_nan_count(Some(3));
+
+        let meta = make_reader_metadata(
+            schema,
+            Some("par1"),
+            Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+            vec![
+                single_col_rg(3, Some(rg0_unknown_nan)),
+                single_col_rg(3, Some(rg1_zero_nan)),
+                single_col_rg(3, Some(rg2_pos_nan)),
+                single_col_rg(3, Some(rg3_mixed_nan)),
+                single_col_rg(3, Some(rg4_neg_nan)),
+                single_col_rg(3, Some(rg5_bad_mixed_lo)),
+                single_col_rg(3, Some(rg6_bad_mixed_hi)),
+                single_col_rg(3, Some(rg7_inverted_nan)),
+                single_col_rg(3, Some(rg8_nan_bounds_zero_count)),
+                single_col_rg(3, Some(rg9_nan_bounds_partial_count)),
+                single_col_rg(3, Some(rg10_non_nan_bounds_all_nan_count)),
+            ],
+            SchemaOptions::default(),
+        );
+
+        let eval = |rg: usize, pred: Predicate| {
+            eval_single_predicate(
+                &meta,
+                rg,
+                pred,
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+        };
+
+        // RG 0 (min = max = -0.0, nan_count = None): NaNs may exist, so Eq/NotEq/<=
+        // MUST stay Partial, while > +0.0 and == 5.0 still exclude and != 5.0 still matches.
+        assert_eq!(
+            eval(0, Predicate::Eq(c.scalar_zero.clone())),
+            PruningResult::Partial,
+            "{}: RG 0 Eq(+0.0)",
+            c.label
+        );
+        assert_eq!(
+            eval(0, Predicate::NotEq(c.scalar_zero.clone())),
+            PruningResult::Partial,
+            "{}: RG 0 NotEq(+0.0)",
+            c.label
+        );
+        assert_eq!(
+            eval(
+                0,
+                Predicate::Range {
+                    lower: None,
+                    upper: Some((c.scalar_zero.clone(), true)),
+                }
+            ),
+            PruningResult::Partial,
+            "{}: RG 0 <= +0.0",
+            c.label
+        );
+        assert_eq!(
+            eval(
+                0,
+                Predicate::Range {
+                    lower: Some((c.scalar_zero.clone(), false)),
+                    upper: None,
+                }
+            ),
+            PruningResult::AllExcluded,
+            "{}: RG 0 > +0.0",
+            c.label
+        );
+        assert_eq!(
+            eval(0, Predicate::Eq(c.scalar_five.clone())),
+            PruningResult::AllExcluded,
+            "{}: RG 0 Eq(5.0)",
+            c.label
+        );
+        assert_eq!(
+            eval(0, Predicate::NotEq(c.scalar_five.clone())),
+            PruningResult::AllMatched,
+            "{}: RG 0 NotEq(5.0)",
+            c.label
+        );
+
+        // RG 1 (min = max = -0.0, explicit nan_count = Some(0)): -0.0 == +0.0 in SQL -> AllMatched!
+        assert_eq!(
+            eval(1, Predicate::Eq(c.scalar_zero.clone())),
+            PruningResult::AllMatched,
+            "{}: RG 1 Eq(+0.0)",
+            c.label
+        );
+        assert_eq!(
+            eval(1, Predicate::NotEq(c.scalar_zero.clone())),
+            PruningResult::AllExcluded,
+            "{}: RG 1 NotEq(+0.0)",
+            c.label
+        );
+        assert_eq!(
+            eval(
+                1,
+                Predicate::Range {
+                    lower: Some((c.scalar_zero.clone(), false)),
+                    upper: None,
+                }
+            ),
+            PruningResult::AllExcluded,
+            "{}: RG 1 > +0.0",
+            c.label
+        );
+
+        // RGs 2..=4: all-NaN (+NaN..+NaN, -NaN..+NaN, -NaN..-NaN) with zero nulls.
+        for rg in 2..=4 {
+            assert_eq!(
+                eval(rg, Predicate::Eq(c.scalar_five.clone())),
+                PruningResult::AllExcluded,
+                "{}: RG {rg} Eq(5.0)",
+                c.label
+            );
+            assert_eq!(
+                eval(rg, Predicate::NotEq(c.scalar_five.clone())),
+                PruningResult::AllMatched,
+                "{}: RG {rg} NotEq(5.0)",
+                c.label
+            );
+            assert_eq!(
+                eval(rg, Predicate::IsNotNull),
+                PruningResult::AllMatched,
+                "{}: RG {rg} IsNotNull",
+                c.label
+            );
+        }
+
+        // RGs 5..=10: contradictory / inverted bounds must fall back to Partial
+        // and drop converter bounds.
+        let footer = meta.footer_view();
+        let descr = meta.parquet_schema().column(0);
+        for rg in 5..=10 {
+            let chunk = footer.try_column(rg, 0).unwrap();
+            let resolved = resolve_row_group_stats(
+                footer.properties(),
+                0,
+                descr,
+                &chunk,
+                StatisticsTrustPolicy::SpecCompliant,
+            );
+            assert_eq!(resolved.min, None, "{}: RG {rg} min", c.label);
+            assert_eq!(resolved.max, None, "{}: RG {rg} max", c.label);
+            assert_eq!(
+                resolved.converter_min, None,
+                "{}: RG {rg} converter_min",
+                c.label
+            );
+            assert_eq!(
+                resolved.converter_max, None,
+                "{}: RG {rg} converter_max",
+                c.label
+            );
+            assert_eq!(resolved.nan_count, None, "{}: RG {rg} nan_count", c.label);
+            assert!(
+                !resolved.all_non_null_are_nan,
+                "{}: RG {rg} all_non_null_are_nan",
+                c.label
+            );
+            assert_eq!(
+                eval(rg, Predicate::Eq(c.scalar_one.clone())),
+                PruningResult::Partial,
+                "{}: RG {rg} Eq(1.0)",
+                c.label
+            );
+            assert_eq!(
+                eval(rg, Predicate::NotEq(c.scalar_one.clone())),
+                PruningResult::Partial,
+                "{}: RG {rg} NotEq(1.0)",
+                c.label
+            );
+        }
+    }
+}
+
+#[test]
+fn float_type_defined_and_ieee_contradictory_or_oversized_nan_counts() {
     let schema = schema_with_fields(vec![prim_field(
         "f",
+        PhysicalType::DOUBLE,
+        None,
+        None,
+        None,
+        None,
+    )]);
+    let one = StatValue::from(1.0f64);
+    let two = StatValue::from(2.0f64);
+    let five = StatValue::from(5.0f64);
+    let neg_nan = StatValue::from(f64::from_bits(0xfff8_0000_0000_0001));
+    let pos_nan = StatValue::from(f64::from_bits(0x7ff8_0000_0000_0002));
+
+    let all_finite = Predicate::Range {
+        lower: Some((ScalarValue::Float64(f64::NEG_INFINITY), true)),
+        upper: Some((ScalarValue::Float64(f64::INFINITY), true)),
+    };
+    let eq_1 = Predicate::Eq(ScalarValue::Float64(1.0));
+    let ne_1 = Predicate::NotEq(ScalarValue::Float64(1.0));
+
+    // A) TYPE_DEFINED_ORDER edge cases:
+    // RG 0: non-NaN bounds contradicting all_non_null_are_nan (nv=3, null=1, nan=2).
+    // RG 1: non-NaN bounds with null_count=None and nan_count == num_values (3).
+    // RG 2: NaN bound paired with nan_count=Some(0) -> must clear nan_count.
+    // RG 3: inverted (5.0, 1.0) paired with nan_count=Some(0) -> must clear nan_count.
+    // RG 4: oversized nan_count > non_null (nv=3, null=1, nan=3), no bounds.
+    // RG 5: oversized nan_count > non_null (nv=3, null=1, nan=3), non-NaN bounds.
+    // RG 6: oversized nan_count > num_values (nv=3, null=None, nan=4), no bounds.
+    // RG 7: oversized nan_count > num_values (nv=3, null=None, nan=4), non-NaN bounds.
+    let td_rgs = vec![
+        single_col_rg(
+            3,
+            Some(
+                Statistics::new(Some(one.clone()), Some(two.clone()))
+                    .with_null_count(Some(1))
+                    .with_nan_count(Some(2)),
+            ),
+        ),
+        single_col_rg(
+            3,
+            Some(Statistics::new(Some(one.clone()), Some(two.clone())).with_nan_count(Some(3))),
+        ),
+        single_col_rg(
+            3,
+            Some(
+                Statistics::new(Some(pos_nan.clone()), Some(five.clone()))
+                    .with_null_count(Some(0))
+                    .with_nan_count(Some(0)),
+            ),
+        ),
+        single_col_rg(
+            3,
+            Some(
+                Statistics::new(Some(five.clone()), Some(one.clone()))
+                    .with_null_count(Some(0))
+                    .with_nan_count(Some(0)),
+            ),
+        ),
+        single_col_rg(
+            3,
+            Some(
+                Statistics::new(None, None)
+                    .with_null_count(Some(1))
+                    .with_nan_count(Some(3)),
+            ),
+        ),
+        single_col_rg(
+            3,
+            Some(
+                Statistics::new(Some(one.clone()), Some(two.clone()))
+                    .with_null_count(Some(1))
+                    .with_nan_count(Some(3)),
+            ),
+        ),
+        single_col_rg(3, Some(Statistics::new(None, None).with_nan_count(Some(4)))),
+        single_col_rg(
+            3,
+            Some(Statistics::new(Some(one.clone()), Some(two.clone())).with_nan_count(Some(4))),
+        ),
+    ];
+    let td_meta = make_reader_metadata(
+        Arc::clone(&schema),
+        Some("par1"),
+        Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
+        td_rgs,
+        SchemaOptions::default(),
+    );
+    let td_footer = td_meta.footer_view();
+    let descr = schema.column(0);
+    for rg in 0..8 {
+        let chunk = td_footer.try_column(rg, 0).unwrap();
+        let resolved = resolve_row_group_stats(
+            td_footer.properties(),
+            0,
+            descr,
+            &chunk,
+            StatisticsTrustPolicy::SpecCompliant,
+        );
+        assert_eq!(resolved.min, None, "TD rg {rg} min");
+        assert_eq!(resolved.max, None, "TD rg {rg} max");
+        assert_eq!(resolved.converter_min, None, "TD rg {rg} converter_min");
+        assert_eq!(resolved.converter_max, None, "TD rg {rg} converter_max");
+        assert_eq!(resolved.nan_count, None, "TD rg {rg} nan_count");
+        assert!(
+            !resolved.all_non_null_are_nan,
+            "TD rg {rg} all_non_null_are_nan"
+        );
+        for (tag, pred) in [("[-inf,+inf]", &all_finite), ("eq1", &eq_1), ("ne1", &ne_1)] {
+            assert_eq!(
+                eval_single_predicate(
+                    &td_meta,
+                    rg,
+                    pred.clone(),
+                    false,
+                    false,
+                    StatisticsTrustPolicy::SpecCompliant
+                ),
+                PruningResult::Partial,
+                "TD rg {rg} {tag}"
+            );
+        }
+    }
+
+    // B) IEEE_754_TOTAL_ORDER oversized / null-omitted count contradictions:
+    // RG 0: non-NaN (1.0, 2.0) with null_count=None, nan_count == num_values (3).
+    // RG 1: all-NaN (-NaN, +NaN) with oversized nan_count > non_null (nv=3, null=1, nan=3).
+    // RG 2: all-NaN (-NaN, +NaN) with oversized nan_count > num_values (nv=3, null=None, nan=4).
+    // RG 3: oversized nan_count > non_null with no bounds (nv=3, null=1, nan=3).
+    let ieee_rgs = vec![
+        single_col_rg(
+            3,
+            Some(Statistics::new(Some(one.clone()), Some(two.clone())).with_nan_count(Some(3))),
+        ),
+        single_col_rg(
+            3,
+            Some(
+                Statistics::new(Some(neg_nan.clone()), Some(pos_nan.clone()))
+                    .with_null_count(Some(1))
+                    .with_nan_count(Some(3)),
+            ),
+        ),
+        single_col_rg(
+            3,
+            Some(
+                Statistics::new(Some(neg_nan.clone()), Some(pos_nan.clone()))
+                    .with_nan_count(Some(4)),
+            ),
+        ),
+        single_col_rg(
+            3,
+            Some(
+                Statistics::new(None, None)
+                    .with_null_count(Some(1))
+                    .with_nan_count(Some(3)),
+            ),
+        ),
+    ];
+    let ieee_meta = make_reader_metadata(
+        Arc::clone(&schema),
+        Some("par1"),
+        Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+        ieee_rgs,
+        SchemaOptions::default(),
+    );
+    let ieee_footer = ieee_meta.footer_view();
+    for rg in 0..4 {
+        let chunk = ieee_footer.try_column(rg, 0).unwrap();
+        let resolved = resolve_row_group_stats(
+            ieee_footer.properties(),
+            0,
+            descr,
+            &chunk,
+            StatisticsTrustPolicy::SpecCompliant,
+        );
+        assert_eq!(resolved.min, None, "IEEE rg {rg} min");
+        assert_eq!(resolved.max, None, "IEEE rg {rg} max");
+        assert_eq!(resolved.converter_min, None, "IEEE rg {rg} converter_min");
+        assert_eq!(resolved.converter_max, None, "IEEE rg {rg} converter_max");
+        assert_eq!(resolved.nan_count, None, "IEEE rg {rg} nan_count");
+        assert!(
+            !resolved.all_non_null_are_nan,
+            "IEEE rg {rg} all_non_null_are_nan"
+        );
+        for (tag, pred) in [("[-inf,+inf]", &all_finite), ("eq1", &eq_1), ("ne1", &ne_1)] {
+            assert_eq!(
+                eval_single_predicate(
+                    &ieee_meta,
+                    rg,
+                    pred.clone(),
+                    false,
+                    false,
+                    StatisticsTrustPolicy::SpecCompliant
+                ),
+                PruningResult::Partial,
+                "IEEE rg {rg} {tag}"
+            );
+        }
+    }
+
+    // C) Page-level resolve_page_stats with oversized nan_count > non_null / > page_value_count.
+    let mut cib_with_nulls = ColumnIndexBuilder::new(PhysicalType::DOUBLE);
+    cib_with_nulls.append(
+        false,
+        &f64::from_bits(0xfff8_0000_0000_0001).to_le_bytes(),
+        &f64::from_bits(0x7ff8_0000_0000_0002).to_le_bytes(),
+        Some(1),
+        Some(3),
+    );
+    let ci_with_nulls = cib_with_nulls.build().unwrap();
+    assert_eq!(ci_with_nulls.null_counts(), Some(&[1][..]));
+
+    let mut cib_no_nulls = ColumnIndexBuilder::new(PhysicalType::DOUBLE);
+    cib_no_nulls.append(
+        false,
+        &1.0f64.to_le_bytes(),
+        &2.0f64.to_le_bytes(),
+        None,
+        Some(4),
+    );
+    let ci_no_nulls = cib_no_nulls.build().unwrap();
+    assert_eq!(ci_no_nulls.null_counts(), None);
+
+    for (label, ci) in [
+        ("with-nulls", &ci_with_nulls),
+        ("without-nulls", &ci_no_nulls),
+    ] {
+        let resolved = resolve_page_stats(ieee_footer.properties(), 0, descr, ci, 0, Some(3));
+        assert_eq!(resolved.min, None, "page {label} min");
+        assert_eq!(resolved.max, None, "page {label} max");
+        assert_eq!(resolved.converter_min, None, "page {label} converter_min");
+        assert_eq!(resolved.converter_max, None, "page {label} converter_max");
+        assert_eq!(resolved.nan_count, None, "page {label} nan_count");
+        assert!(
+            !resolved.all_non_null_are_nan,
+            "page {label} all_non_null_are_nan"
+        );
+    }
+}
+
+#[test]
+fn float_ieee_total_order_unpaired_nan_bounds_and_statistics_converter_bits() {
+    let f64_schema = schema_with_fields(vec![prim_field(
+        "f",
+        PhysicalType::DOUBLE,
+        None,
+        None,
+        None,
+        None,
+    )]);
+    let neg_nan_bits = 0xfff8_0000_0000_0015u64;
+    let pos_nan_bits = 0x7ff8_0000_0000_002au64;
+    let neg_nan = StatValue::from(f64::from_bits(neg_nan_bits));
+    let pos_nan = StatValue::from(f64::from_bits(pos_nan_bits));
+
+    // RG 0: (Some(+NaN), None), nan_count = None -> proves all_non_null_are_nan.
+    // RG 1: (None, Some(-NaN)), nan_count = None -> proves all_non_null_are_nan.
+    // RG 2: (Some(-NaN), None), nan_count = None -> stays conservative (false).
+    // RG 3: (None, Some(+NaN)), nan_count = None -> stays conservative (false).
+    // RG 4: (Some(-NaN), None), nan_count = Some(3) (== nv) -> proven via counts.
+    // RG 5: (None, Some(+NaN)), nan_count = Some(3) (== nv) -> proven via counts.
+    // RG 6: (Some(+NaN), None), nan_count = Some(0) -> contradicted, cleared.
+    // RG 7: (None, Some(-NaN)), nan_count = Some(1) (< 3) -> contradicted, cleared.
+    // RG 8: (Some(-NaN), None), nan_count = Some(1) (< 3) -> contradicted, cleared.
+    let meta = make_reader_metadata(
+        Arc::clone(&f64_schema),
+        Some("par1"),
+        Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+        vec![
+            single_col_rg(
+                3,
+                Some(Statistics::new(Some(pos_nan.clone()), None).with_null_count(Some(0))),
+            ),
+            single_col_rg(
+                3,
+                Some(Statistics::new(None, Some(neg_nan.clone())).with_null_count(Some(0))),
+            ),
+            single_col_rg(
+                3,
+                Some(Statistics::new(Some(neg_nan.clone()), None).with_null_count(Some(0))),
+            ),
+            single_col_rg(
+                3,
+                Some(Statistics::new(None, Some(pos_nan.clone())).with_null_count(Some(0))),
+            ),
+            single_col_rg(
+                3,
+                Some(
+                    Statistics::new(Some(neg_nan.clone()), None)
+                        .with_null_count(Some(0))
+                        .with_nan_count(Some(3)),
+                ),
+            ),
+            single_col_rg(
+                3,
+                Some(
+                    Statistics::new(None, Some(pos_nan.clone()))
+                        .with_null_count(Some(0))
+                        .with_nan_count(Some(3)),
+                ),
+            ),
+            single_col_rg(
+                3,
+                Some(
+                    Statistics::new(Some(pos_nan.clone()), None)
+                        .with_null_count(Some(0))
+                        .with_nan_count(Some(0)),
+                ),
+            ),
+            single_col_rg(
+                3,
+                Some(
+                    Statistics::new(None, Some(neg_nan.clone()))
+                        .with_null_count(Some(0))
+                        .with_nan_count(Some(1)),
+                ),
+            ),
+            single_col_rg(
+                3,
+                Some(
+                    Statistics::new(Some(neg_nan.clone()), None)
+                        .with_null_count(Some(0))
+                        .with_nan_count(Some(1)),
+                ),
+            ),
+        ],
+        SchemaOptions::default(),
+    );
+
+    let footer = meta.footer_view();
+    let descr = f64_schema.column(0);
+    let eval = |rg: usize, pred: Predicate| {
+        eval_single_predicate(
+            &meta,
+            rg,
+            pred,
+            false,
+            false,
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+    };
+
+    for (rg, want_all_nan, want_min_bits, want_max_bits) in [
+        (0, true, Some(pos_nan_bits), None),
+        (1, true, None, Some(neg_nan_bits)),
+        (2, false, Some(neg_nan_bits), None),
+        (3, false, None, Some(pos_nan_bits)),
+        (4, true, Some(neg_nan_bits), None),
+        (5, true, None, Some(pos_nan_bits)),
+        (6, false, None, None),
+        (7, false, None, None),
+        (8, false, None, None),
+    ] {
+        let chunk = footer.try_column(rg, 0).unwrap();
+        let resolved = resolve_row_group_stats(
+            footer.properties(),
+            0,
+            descr,
+            &chunk,
+            StatisticsTrustPolicy::SpecCompliant,
+        );
+        assert_eq!(resolved.min, None, "RG {rg} pruning min");
+        assert_eq!(resolved.max, None, "RG {rg} pruning max");
+        assert_eq!(
+            resolved.all_non_null_are_nan, want_all_nan,
+            "RG {rg} all_non_null_are_nan"
+        );
+        assert_eq!(
+            resolved
+                .converter_min
+                .and_then(|v| v.as_f64())
+                .map(f64::to_bits),
+            want_min_bits,
+            "RG {rg} converter_min bits"
+        );
+        assert_eq!(
+            resolved
+                .converter_max
+                .and_then(|v| v.as_f64())
+                .map(f64::to_bits),
+            want_max_bits,
+            "RG {rg} converter_max bits"
+        );
+        if want_all_nan {
+            assert_eq!(
+                eval(rg, Predicate::Eq(ScalarValue::Float64(5.0))),
+                PruningResult::AllExcluded,
+                "RG {rg} Eq(5.0)"
+            );
+            assert_eq!(
+                eval(rg, Predicate::NotEq(ScalarValue::Float64(5.0))),
+                PruningResult::AllMatched,
+                "RG {rg} NotEq(5.0)"
+            );
+        } else {
+            assert_eq!(
+                eval(rg, Predicate::Eq(ScalarValue::Float64(5.0))),
+                PruningResult::Partial,
+                "RG {rg} Eq(5.0)"
+            );
+            assert_eq!(
+                eval(rg, Predicate::NotEq(ScalarValue::Float64(5.0))),
+                PruningResult::Partial,
+                "RG {rg} NotEq(5.0)"
+            );
+        }
+        if rg >= 6 {
+            assert_eq!(resolved.nan_count, None, "RG {rg} contradicted nan_count");
+        }
+    }
+
+    // Verify StatisticsConverter preserves exact (-NaN, +NaN) bit patterns on
+    // valid all-NaN RGs and pages (and NULL on contradictory mixed bounds)
+    // across Float16, Float32, and Float64.
+    let f16_neg_bits = 0xfe05u16;
+    let f16_pos_bits = 0x7e0au16;
+    let f16_one_bytes = par1_format::F16::from_f32(1.0).to_le_bytes().to_vec();
+    let f16_schema = schema_with_fields(vec![prim_field(
+        "h",
+        PhysicalType::FIXED_LEN_BYTE_ARRAY,
+        Some(LogicalType::Float16),
+        None,
+        Some(2),
+        None,
+    )]);
+    let mut f16_cib = ColumnIndexBuilder::new(PhysicalType::FIXED_LEN_BYTE_ARRAY);
+    f16_cib.append(
+        false,
+        &f16_neg_bits.to_le_bytes(),
+        &f16_pos_bits.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    f16_cib.append(
+        false,
+        &f16_neg_bits.to_le_bytes(),
+        &f16_one_bytes,
+        Some(0),
+        None,
+    );
+    let mut f16_pi = TestPageIndex::default();
+    f16_pi
+        .col
+        .insert((0, 0), Arc::new(f16_cib.build().unwrap()));
+    let f16_meta = make_reader_metadata(
+        f16_schema,
+        Some("par1"),
+        Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+        vec![
+            single_col_rg(
+                2,
+                Some(
+                    Statistics::new(
+                        Some(StatValue::from(f16_neg_bits.to_le_bytes().to_vec())),
+                        Some(StatValue::from(f16_pos_bits.to_le_bytes().to_vec())),
+                    )
+                    .with_null_count(Some(0)),
+                ),
+            ),
+            single_col_rg(
+                2,
+                Some(
+                    Statistics::new(
+                        Some(StatValue::from(f16_neg_bits.to_le_bytes().to_vec())),
+                        Some(StatValue::from(f16_one_bytes)),
+                    )
+                    .with_null_count(Some(0)),
+                ),
+            ),
+        ],
+        SchemaOptions::default(),
+    )
+    .with_page_index(Arc::new(f16_pi));
+    let f16_conv = StatisticsConverter::try_new(&f16_meta, 0).unwrap();
+    assert_eq!(
+        stat_lanes!(f16_conv.row_group_mins(&[0, 1]).unwrap(), UInt16),
+        vec![Some(f16_neg_bits), None]
+    );
+    assert_eq!(
+        stat_lanes!(f16_conv.row_group_maxes(&[0, 1]).unwrap(), UInt16),
+        vec![Some(f16_pos_bits), None]
+    );
+    assert_eq!(
+        stat_lanes!(f16_conv.page_mins(0).unwrap().unwrap(), UInt16),
+        vec![Some(f16_neg_bits), None]
+    );
+    assert_eq!(
+        stat_lanes!(f16_conv.page_maxes(0).unwrap().unwrap(), UInt16),
+        vec![Some(f16_pos_bits), None]
+    );
+
+    let f32_neg_bits = 0xffc0_0011u32;
+    let f32_pos_bits = 0x7fc0_0022u32;
+    let f32_schema = schema_with_fields(vec![prim_field(
+        "f32",
         PhysicalType::FLOAT,
         None,
         None,
         None,
         None,
     )]);
-
-    // RG 0: IEEE_754_TOTAL_ORDER with min = -0.0, max = -0.0, nan_count omitted.
-    let neg_zero_stats = Statistics::new(
-        Some(StatValue::from(-0.0f32)),
-        Some(StatValue::from(-0.0f32)),
-    )
-    .with_null_count(Some(0));
-    // RG 1: IEEE_754_TOTAL_ORDER with min = +NaN, max = +NaN (every non-null is NaN).
-    let pos_nan = f32::from_bits(0x7fc0_0000);
-    let all_pos_nan_stats = Statistics::new(
-        Some(StatValue::from(pos_nan)),
-        Some(StatValue::from(pos_nan)),
-    )
-    .with_null_count(Some(0));
-
-    let meta = make_reader_metadata(
-        schema,
+    let mut f32_cib = ColumnIndexBuilder::new(PhysicalType::FLOAT);
+    f32_cib.append(
+        false,
+        &f32_neg_bits.to_le_bytes(),
+        &f32_pos_bits.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    f32_cib.append(
+        false,
+        &1.0f32.to_le_bytes(),
+        &f32_pos_bits.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    let mut f32_pi = TestPageIndex::default();
+    f32_pi
+        .col
+        .insert((0, 0), Arc::new(f32_cib.build().unwrap()));
+    let f32_meta = make_reader_metadata(
+        f32_schema,
         Some("par1"),
         Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
         vec![
-            single_col_rg(3, Some(neg_zero_stats)),
-            single_col_rg(3, Some(all_pos_nan_stats)),
+            single_col_rg(
+                2,
+                Some(
+                    Statistics::new(
+                        Some(StatValue::from(f32::from_bits(f32_neg_bits))),
+                        Some(StatValue::from(f32::from_bits(f32_pos_bits))),
+                    )
+                    .with_null_count(Some(0)),
+                ),
+            ),
+            single_col_rg(
+                2,
+                Some(
+                    Statistics::new(
+                        Some(StatValue::from(1.0f32)),
+                        Some(StatValue::from(f32::from_bits(f32_pos_bits))),
+                    )
+                    .with_null_count(Some(0)),
+                ),
+            ),
         ],
         SchemaOptions::default(),
+    )
+    .with_page_index(Arc::new(f32_pi));
+    let f32_conv = StatisticsConverter::try_new(&f32_meta, 0).unwrap();
+    let f32_bits = |col: par1_ir::IrColumn| {
+        stat_lanes!(col, Float32)
+            .into_iter()
+            .map(|v| v.map(f32::to_bits))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        f32_bits(f32_conv.row_group_mins(&[0, 1]).unwrap()),
+        vec![Some(f32_neg_bits), None]
+    );
+    assert_eq!(
+        f32_bits(f32_conv.row_group_maxes(&[0, 1]).unwrap()),
+        vec![Some(f32_pos_bits), None]
+    );
+    assert_eq!(
+        f32_bits(f32_conv.page_mins(0).unwrap().unwrap()),
+        vec![Some(f32_neg_bits), None]
+    );
+    assert_eq!(
+        f32_bits(f32_conv.page_maxes(0).unwrap().unwrap()),
+        vec![Some(f32_pos_bits), None]
     );
 
-    // -0.0 == +0.0 in SQL -> AllMatched (NEVER AllExcluded!).
+    let mut f64_cib = ColumnIndexBuilder::new(PhysicalType::DOUBLE);
+    f64_cib.append(
+        false,
+        &neg_nan_bits.to_le_bytes(),
+        &pos_nan_bits.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    f64_cib.append(
+        false,
+        &neg_nan_bits.to_le_bytes(),
+        &1.0f64.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    let mut f64_pi = TestPageIndex::default();
+    f64_pi
+        .col
+        .insert((0, 0), Arc::new(f64_cib.build().unwrap()));
+    let f64_conv_meta = make_reader_metadata(
+        f64_schema,
+        Some("par1"),
+        Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+        vec![
+            single_col_rg(
+                2,
+                Some(Statistics::new(Some(neg_nan), Some(pos_nan)).with_null_count(Some(0))),
+            ),
+            single_col_rg(
+                2,
+                Some(
+                    Statistics::new(
+                        Some(StatValue::from(f64::from_bits(neg_nan_bits))),
+                        Some(StatValue::from(1.0f64)),
+                    )
+                    .with_null_count(Some(0)),
+                ),
+            ),
+        ],
+        SchemaOptions::default(),
+    )
+    .with_page_index(Arc::new(f64_pi));
+    let f64_conv = StatisticsConverter::try_new(&f64_conv_meta, 0).unwrap();
+    let f64_bits = |col: par1_ir::IrColumn| {
+        stat_lanes!(col, Float64)
+            .into_iter()
+            .map(|v| v.map(f64::to_bits))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        eval_single_predicate(
-            &meta,
-            0,
-            Predicate::Eq(ScalarValue::Float32(0.0)),
-            false,
-            false,
-            StatisticsTrustPolicy::SpecCompliant,
-        ),
-        PruningResult::AllMatched
+        f64_bits(f64_conv.row_group_mins(&[0, 1]).unwrap()),
+        vec![Some(neg_nan_bits), None]
     );
     assert_eq!(
-        eval_single_predicate(
-            &meta,
-            0,
-            Predicate::Range {
-                lower: Some((ScalarValue::Float32(0.0), false)),
-                upper: None,
-            },
-            false,
-            false,
-            StatisticsTrustPolicy::SpecCompliant,
-        ),
-        PruningResult::AllExcluded
-    );
-
-    // RG 1: all values are +NaN, zero nulls -> Eq(5.0) is AllExcluded, NotEq(5.0) is AllMatched.
-    assert_eq!(
-        eval_single_predicate(
-            &meta,
-            1,
-            Predicate::Eq(ScalarValue::Float32(5.0)),
-            false,
-            false,
-            StatisticsTrustPolicy::SpecCompliant,
-        ),
-        PruningResult::AllExcluded
+        f64_bits(f64_conv.row_group_maxes(&[0, 1]).unwrap()),
+        vec![Some(pos_nan_bits), None]
     );
     assert_eq!(
-        eval_single_predicate(
-            &meta,
-            1,
-            Predicate::NotEq(ScalarValue::Float32(5.0)),
-            false,
-            false,
-            StatisticsTrustPolicy::SpecCompliant,
-        ),
-        PruningResult::AllMatched
+        f64_bits(f64_conv.page_mins(0).unwrap().unwrap()),
+        vec![Some(neg_nan_bits), None]
+    );
+    assert_eq!(
+        f64_bits(f64_conv.page_maxes(0).unwrap().unwrap()),
+        vec![Some(pos_nan_bits), None]
     );
 }
 
@@ -2222,7 +3062,7 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
     let oi = Arc::new(oib.build());
     let mut pi = TestPageIndex::default();
     pi.col.insert((0, 0), ci);
-    pi.off.insert((0, 0), oi);
+    pi.off.insert((0, 0), Arc::clone(&oi));
     let pi: Arc<dyn PageIndexProvider> = Arc::new(pi);
 
     let mut rg = RowGroupMetadata::from_columns([chunk_with_range(8, 100, 150, None)]);
@@ -2251,23 +3091,44 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
         }
     );
 
-    // Under IEEE_754_TOTAL_ORDER:
-    // 1) Non-NaN [5.0, 5.0] proves 0 NaNs -> NotEq(5.0) DOES prune page 0 (keeps page 1)!
+    // Under IEEE_754_TOTAL_ORDER with omitted per-page `nan_counts`:
+    // 1) Non-NaN [5.0, 5.0] does NOT prove 0 NaNs (writers exclude NaN from min/max)
+    //    -> NotEq(5.0) MUST NOT prune page 0!
     // 2) -0.0-only page 1 + Eq(+0.0) MUST NOT prune page 1 (prunes page 0 only)!
-    let ieee_meta = make_reader_metadata(
-        f_schema,
+    let ieee_meta_no_nans = make_reader_metadata(
+        Arc::clone(&f_schema),
         Some("par1"),
         Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
-        vec![rg],
+        vec![rg.clone()],
         SchemaOptions::default(),
     )
     .with_page_index(pi);
-    let compiled_ieee_neq = compile_for_meta(&ieee_meta, &not_eq_5, false);
+    let compiled_ieee_neq = compile_for_meta(&ieee_meta_no_nans, &not_eq_5, false);
     assert_eq!(
         super::page_index::prune_pages_attached(
-            &ieee_meta,
+            &ieee_meta_no_nans,
             0,
             &compiled_ieee_neq,
+            &[false],
+            None,
+            false
+        ),
+        super::page_index::PageIndexPruning::Selection {
+            selection: crate::selection::RowSelection::all(8),
+            pages_skipped: 0,
+        }
+    );
+    let eq_pos_zero = vec![Filter::Pred {
+        column: ColumnSelector::Name("f".into()),
+        pred: Predicate::Eq(ScalarValue::Float32(0.0)),
+        null_allowed: false,
+    }];
+    let compiled_ieee_eq = compile_for_meta(&ieee_meta_no_nans, &eq_pos_zero, false);
+    assert_eq!(
+        super::page_index::prune_pages_attached(
+            &ieee_meta_no_nans,
+            0,
+            &compiled_ieee_eq,
             &[false],
             None,
             false
@@ -2277,17 +3138,43 @@ fn page_index_float_nan_neg_zero_utf8_replace_and_partial_degradation() {
             pages_skipped: 1,
         }
     );
-    let eq_pos_zero = vec![Filter::Pred {
-        column: ColumnSelector::Name("f".into()),
-        pred: Predicate::Eq(ScalarValue::Float32(0.0)),
-        null_allowed: false,
-    }];
-    let compiled_ieee_eq = compile_for_meta(&ieee_meta, &eq_pos_zero, false);
+
+    // Under IEEE_754_TOTAL_ORDER with explicit `nan_counts = Some([0, 0])`:
+    // NotEq(5.0) DOES prune page 0 (keeping page 1).
+    let mut cib_zero_nans = ColumnIndexBuilder::new(PhysicalType::FLOAT);
+    cib_zero_nans.append(
+        false,
+        &5.0f32.to_le_bytes(),
+        &5.0f32.to_le_bytes(),
+        Some(0),
+        Some(0),
+    );
+    cib_zero_nans.append(
+        false,
+        &(-0.0f32).to_le_bytes(),
+        &(-0.0f32).to_le_bytes(),
+        Some(0),
+        Some(0),
+    );
+    let mut pi_zero_nans = TestPageIndex::default();
+    pi_zero_nans
+        .col
+        .insert((0, 0), Arc::new(cib_zero_nans.build().unwrap()));
+    pi_zero_nans.off.insert((0, 0), oi);
+    let ieee_meta_zero_nans = make_reader_metadata(
+        f_schema,
+        Some("par1"),
+        Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+        vec![rg],
+        SchemaOptions::default(),
+    )
+    .with_page_index(Arc::new(pi_zero_nans));
+    let compiled_ieee_zero_neq = compile_for_meta(&ieee_meta_zero_nans, &not_eq_5, false);
     assert_eq!(
         super::page_index::prune_pages_attached(
-            &ieee_meta,
+            &ieee_meta_zero_nans,
             0,
-            &compiled_ieee_eq,
+            &compiled_ieee_zero_neq,
             &[false],
             None,
             false
@@ -4128,6 +5015,34 @@ fn page_index_partial_selection_edge_cases() {
     assert_eq!(
         run(&unknown_nan_meta, &f64_filter).partial_selection,
         Some(RowSelection::all(10))
+    );
+    let (ieee_unknown_nan_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("f", PhysicalType::DOUBLE, None, None, None, None),
+        ColumnOrder::IEEE_754_TOTAL_ORDER,
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &unknown_nan_specs,
+    );
+    assert_eq!(
+        run(&ieee_unknown_nan_meta, &f64_filter).partial_selection,
+        Some(RowSelection::all(10))
+    );
+    let ieee_known_zero_nan_specs = [page(
+        1.0f64.to_le_bytes().to_vec(),
+        5.0f64.to_le_bytes().to_vec(),
+        Some(0),
+        Some(0),
+    )];
+    let (ieee_known_zero_nan_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("f", PhysicalType::DOUBLE, None, None, None, None),
+        ColumnOrder::IEEE_754_TOTAL_ORDER,
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &ieee_known_zero_nan_specs,
+    );
+    assert_eq!(
+        run(&ieee_known_zero_nan_meta, &f64_filter).partial_selection,
+        Some(RowSelection::none(10))
     );
 
     let zero_specs = [

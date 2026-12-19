@@ -16,7 +16,7 @@ use par1_format::metadata::{
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::ColumnOrder;
 
-use crate::stat_bounds::validate_stat_bounds;
+use crate::stat_bounds::{is_float_column, is_float_stat_nan, validate_stat_bounds};
 
 /// The shortest Parquet file: the leading magic, then the footer's length
 /// and the trailing magic.
@@ -272,7 +272,8 @@ pub(crate) fn validate_column_index(
         }
     }
 
-    if let Some(nan_counts) = column_index.nan_counts() {
+    let nan_counts = column_index.nan_counts();
+    if let Some(nan_counts) = nan_counts {
         if nan_counts.len() != n {
             return false;
         }
@@ -302,6 +303,7 @@ pub(crate) fn validate_column_index(
         file_meta.column_order(leaf),
         Some(ColumnOrder::IEEE_754_TOTAL_ORDER)
     );
+    let is_float = is_float_column(descr);
 
     for i in 0..n {
         if column_index.is_null_page(i) {
@@ -313,6 +315,29 @@ pub(crate) fn validate_column_index(
         };
         if !validate_stat_bounds(descr, min_b, max_b, ieee_total) {
             return false;
+        }
+        if is_float && let Some(nan_counts) = nan_counts {
+            let nan_usize = usize::try_from(nan_counts[i]).unwrap_or(usize::MAX);
+            let bounds_are_nan = ieee_total && is_float_stat_nan(descr, min_b);
+            if bounds_are_nan && nan_usize == 0 {
+                return false;
+            }
+            if non_repeated {
+                let row_count = offset_index.pages[i].row_count;
+                let page_nulls = if is_required {
+                    Some(0)
+                } else {
+                    null_counts.and_then(|nc| usize::try_from(nc[i]).ok())
+                };
+                if let Some(null_usize) = page_nulls {
+                    let non_null = row_count.saturating_sub(null_usize);
+                    if non_null > 0 && bounds_are_nan != (nan_usize == non_null) {
+                        return false;
+                    }
+                } else if !bounds_are_nan && nan_usize >= row_count {
+                    return false;
+                }
+            }
         }
     }
 
@@ -583,49 +608,126 @@ mod tests {
             ba_schema.column(0)
         ));
 
-        let (f_td_meta, f_td_schema) = single_col_meta(
-            PhysicalType::FLOAT,
-            None,
-            None,
-            Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
-        );
-        let (f_ieee_meta, f_ieee_schema) = single_col_meta(
-            PhysicalType::FLOAT,
-            None,
-            None,
-            Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
-        );
-        let neg_nan = f32::from_bits(0xffc0_0000);
-        let mut cib_nan = ColumnIndexBuilder::new(PhysicalType::FLOAT);
-        cib_nan.append(
-            false,
-            &neg_nan.to_le_bytes(),
-            &5.0f32.to_le_bytes(),
-            Some(0),
-            None,
-        );
-        cib_nan.append(
-            false,
-            &1.0f32.to_le_bytes(),
-            &2.0f32.to_le_bytes(),
-            Some(0),
-            None,
-        );
-        let ci_nan = cib_nan.build().unwrap();
-        assert!(!validate_column_index(
-            &ci_nan,
-            &voi,
-            &f_td_meta,
-            0,
-            f_td_schema.column(0)
-        ));
-        assert!(validate_column_index(
-            &ci_nan,
-            &voi,
-            &f_ieee_meta,
-            0,
-            f_ieee_schema.column(0)
-        ));
+        struct FloatCase {
+            label: &'static str,
+            phys: PhysicalType,
+            logical: Option<LogicalType>,
+            len: Option<i32>,
+            neg_nan: Vec<u8>,
+            pos_nan: Vec<u8>,
+            one: Vec<u8>,
+            five: Vec<u8>,
+        }
+
+        let float_cases = [
+            FloatCase {
+                label: "f16",
+                phys: PhysicalType::FIXED_LEN_BYTE_ARRAY,
+                logical: Some(LogicalType::Float16),
+                len: Some(2),
+                neg_nan: par1_format::F16::from_bits(0xfe00).to_le_bytes().to_vec(),
+                pos_nan: par1_format::F16::from_bits(0x7e00).to_le_bytes().to_vec(),
+                one: par1_format::F16::from_f32(1.0).to_le_bytes().to_vec(),
+                five: par1_format::F16::from_f32(5.0).to_le_bytes().to_vec(),
+            },
+            FloatCase {
+                label: "f32",
+                phys: PhysicalType::FLOAT,
+                logical: None,
+                len: None,
+                neg_nan: f32::from_bits(0xffc0_0000).to_le_bytes().to_vec(),
+                pos_nan: f32::from_bits(0x7fc0_0000).to_le_bytes().to_vec(),
+                one: 1.0f32.to_le_bytes().to_vec(),
+                five: 5.0f32.to_le_bytes().to_vec(),
+            },
+            FloatCase {
+                label: "f64",
+                phys: PhysicalType::DOUBLE,
+                logical: None,
+                len: None,
+                neg_nan: f64::from_bits(0xfff8_0000_0000_0000).to_le_bytes().to_vec(),
+                pos_nan: f64::from_bits(0x7ff8_0000_0000_0000).to_le_bytes().to_vec(),
+                one: 1.0f64.to_le_bytes().to_vec(),
+                five: 5.0f64.to_le_bytes().to_vec(),
+            },
+        ];
+
+        for FloatCase {
+            label,
+            phys,
+            logical,
+            len,
+            neg_nan,
+            pos_nan,
+            one,
+            five,
+        } in float_cases
+        {
+            let (f_td_meta, f_td_schema) = single_col_meta(
+                phys,
+                logical.clone(),
+                len,
+                Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
+            );
+            let (f_ieee_meta, f_ieee_schema) = single_col_meta(
+                phys,
+                logical,
+                len,
+                Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+            );
+
+            // Mixed (NaN, non-NaN), (non-NaN, NaN), and inverted (+NaN, -NaN)
+            // bounds violate both TYPE_DEFINED_ORDER and IEEE_754_TOTAL_ORDER.
+            for (bad_min, bad_max) in [(&neg_nan, &five), (&one, &pos_nan), (&pos_nan, &neg_nan)] {
+                let mut cib = ColumnIndexBuilder::new(phys);
+                cib.append(false, bad_min, bad_max, Some(0), None);
+                cib.append(false, &one, &five, Some(0), None);
+                let ci = cib.build().unwrap();
+                assert!(
+                    !validate_column_index(&ci, &voi, &f_td_meta, 0, f_td_schema.column(0)),
+                    "{label}: TYPE_DEFINED_ORDER should reject mixed/inverted NaN bounds"
+                );
+                assert!(
+                    !validate_column_index(&ci, &voi, &f_ieee_meta, 0, f_ieee_schema.column(0)),
+                    "{label}: IEEE_754_TOTAL_ORDER should reject mixed/inverted NaN bounds"
+                );
+            }
+
+            // All-NaN page with mixed signs (-NaN..+NaN) is forbidden under
+            // TYPE_DEFINED_ORDER and accepted under IEEE_754_TOTAL_ORDER
+            // (with omitted nan_counts or matching nan_counts).
+            for nan_counts in [(None, None), (Some(5), Some(0))] {
+                let mut cib = ColumnIndexBuilder::new(phys);
+                cib.append(false, &neg_nan, &pos_nan, Some(0), nan_counts.0);
+                cib.append(false, &one, &five, Some(0), nan_counts.1);
+                let ci = cib.build().unwrap();
+                assert!(
+                    !validate_column_index(&ci, &voi, &f_td_meta, 0, f_td_schema.column(0)),
+                    "{label}: TYPE_DEFINED_ORDER should reject all-NaN bounds"
+                );
+                assert!(
+                    validate_column_index(&ci, &voi, &f_ieee_meta, 0, f_ieee_schema.column(0)),
+                    "{label}: IEEE_754_TOTAL_ORDER should accept (-NaN, +NaN) page"
+                );
+            }
+
+            // Contradictory nan_counts on all-NaN page (0 NaNs or fewer NaNs
+            // than non-null values) or non-NaN page (all non-null values NaN).
+            for (p0_min, p0_max, p0_nans) in [
+                (&neg_nan, &pos_nan, 0i64),
+                (&neg_nan, &pos_nan, 2i64),
+                (&one, &five, 5i64),
+            ] {
+                let mut cib = ColumnIndexBuilder::new(phys);
+                cib.append(false, p0_min, p0_max, Some(0), Some(p0_nans));
+                cib.append(false, &one, &five, Some(0), Some(0));
+                let ci = cib.build().unwrap();
+                assert!(
+                    !validate_column_index(&ci, &voi, &f_ieee_meta, 0, f_ieee_schema.column(0)),
+                    "{label}: contradictory nan_counts={p0_nans} should be rejected"
+                );
+            }
+        }
 
         // REQUIRED column (max_def_level == 0) rejects null_pages or non-zero null_counts,
         // while a REQUIRED leaf inside an OPTIONAL struct (max_def_level == 1) accepts them.
@@ -745,6 +847,199 @@ mod tests {
             0,
             opt_struct_schema.column(0)
         ));
+    }
+
+    #[test]
+    fn column_index_float_nan_validation_across_repetition_nullability_and_orders() {
+        let mut oib = OffsetIndexBuilder::new();
+        oib.append(100, 50, 5, None);
+        oib.append(150, 50, 5, None);
+        let voi = validate_offset_index(&oib.build(), 100..250, 10).unwrap();
+
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000).to_le_bytes();
+        let pos_nan = f64::from_bits(0x7ff8_0000_0000_0000).to_le_bytes();
+        let one = 1.0f64.to_le_bytes();
+        let five = 5.0f64.to_le_bytes();
+
+        let make_ci = |p0_min: &[u8],
+                       p0_max: &[u8],
+                       p0_nulls: Option<i64>,
+                       p0_nans: Option<i64>,
+                       p1_nulls: Option<i64>,
+                       p1_nans: Option<i64>| {
+            let mut cib = ColumnIndexBuilder::new(PhysicalType::DOUBLE);
+            cib.append(false, p0_min, p0_max, p0_nulls, p0_nans);
+            cib.append(false, &one, &five, p1_nulls, p1_nans);
+            cib.build().unwrap()
+        };
+
+        let ieee_meta = FileProperties::new(
+            2,
+            100,
+            Some("par1".into()),
+            None,
+            Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+        );
+        let td_meta = FileProperties::new(
+            2,
+            100,
+            Some("par1".into()),
+            None,
+            Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED)]),
+        );
+
+        let schema_for = |rep: Repetition| {
+            let root = SchemaType::group_builder("root")
+                .with_fields(vec![SchemaType::Primitive(Arc::new(
+                    SchemaType::primitive_builder("x", PhysicalType::DOUBLE)
+                        .with_repetition(rep)
+                        .build()
+                        .unwrap(),
+                ))])
+                .build()
+                .unwrap();
+            Arc::new(SchemaDescriptor::new(root))
+        };
+
+        // 1) Repeated float column (max_rep_level > 0): page value count can
+        //    differ from row_count (5), so nan_count > row_count, < row_count,
+        //    and == row_count are all valid; only all-NaN with nan_count == 0
+        //    is rejected.
+        let rep_schema = schema_for(Repetition::REPEATED);
+        assert!(rep_schema.column(0).max_rep_level() > 0);
+        for (p0_min, p0_max, p0_nans, expected, label) in [
+            (&neg_nan, &pos_nan, 9i64, true, "rep all-NaN nans > rows"),
+            (&one, &five, 9i64, true, "rep non-NaN nans > rows"),
+            (&neg_nan, &pos_nan, 2i64, true, "rep all-NaN nans < rows"),
+            (&one, &five, 2i64, true, "rep non-NaN nans < rows"),
+            (&one, &five, 5i64, true, "rep non-NaN nans == rows"),
+            (&neg_nan, &pos_nan, 0i64, false, "rep all-NaN nans == 0"),
+        ] {
+            let ci = make_ci(p0_min, p0_max, None, Some(p0_nans), None, Some(0));
+            assert_eq!(
+                validate_column_index(&ci, &voi, &ieee_meta, 0, rep_schema.column(0)),
+                expected,
+                "{label}"
+            );
+        }
+
+        // 2) Required float column (max_def_level == 0) with null_counts = None:
+        //    non_null == row_count (5) is known even when null_counts is absent.
+        let req_schema = schema_for(Repetition::REQUIRED);
+        assert_eq!(req_schema.column(0).max_def_level(), 0);
+        for (p0_min, p0_max, p0_nans, expected, label) in [
+            (&one, &five, Some(0), true, "req non-NaN nans=0"),
+            (&one, &five, Some(2), true, "req non-NaN nans=2"),
+            (&one, &five, Some(5), false, "req non-NaN nans==rows"),
+            (&neg_nan, &pos_nan, Some(5), true, "req all-NaN nans==rows"),
+            (&neg_nan, &pos_nan, None, true, "req all-NaN nans=None"),
+            (&neg_nan, &pos_nan, Some(0), false, "req all-NaN nans=0"),
+            (&neg_nan, &pos_nan, Some(2), false, "req all-NaN nans<rows"),
+        ] {
+            let ci = make_ci(p0_min, p0_max, None, p0_nans, None, p0_nans.map(|_| 0));
+            assert_eq!(
+                validate_column_index(&ci, &voi, &ieee_meta, 0, req_schema.column(0)),
+                expected,
+                "{label}"
+            );
+        }
+
+        // 3) TYPE_DEFINED_ORDER with nan_counts: mixed non-NaN accepted,
+        //    all-NaN nan_count contradicting non-NaN bounds rejected (both with
+        //    null_counts present and omitted).
+        let opt_schema = schema_for(Repetition::OPTIONAL);
+        assert!(validate_column_index(
+            &make_ci(&one, &five, Some(0), Some(2), Some(0), Some(0)),
+            &voi,
+            &td_meta,
+            0,
+            opt_schema.column(0),
+        ));
+        assert!(!validate_column_index(
+            &make_ci(&one, &five, Some(0), Some(5), Some(0), Some(0)),
+            &voi,
+            &td_meta,
+            0,
+            opt_schema.column(0),
+        ));
+        assert!(!validate_column_index(
+            &make_ci(&one, &five, None, Some(5), None, Some(0)),
+            &voi,
+            &td_meta,
+            0,
+            opt_schema.column(0),
+        ));
+
+        // 4) Nullable non-repeated page: null_counts = Some(2) -> non_null = 3,
+        //    and null_counts = None -> non-NaN bounds reject nan_count == row_count.
+        for (p0_min, p0_max, p0_nulls, p0_nans, expected, label) in [
+            (
+                &neg_nan,
+                &pos_nan,
+                Some(2),
+                3,
+                true,
+                "opt nulls=2 all-NaN nans=3",
+            ),
+            (
+                &neg_nan,
+                &pos_nan,
+                Some(2),
+                2,
+                false,
+                "opt nulls=2 all-NaN nans=2",
+            ),
+            (
+                &neg_nan,
+                &pos_nan,
+                Some(2),
+                4,
+                false,
+                "opt nulls=2 all-NaN nans=4",
+            ),
+            (&one, &five, Some(2), 2, true, "opt nulls=2 non-NaN nans=2"),
+            (&one, &five, Some(2), 3, false, "opt nulls=2 non-NaN nans=3"),
+            (
+                &neg_nan,
+                &pos_nan,
+                None,
+                2,
+                true,
+                "opt nulls=None all-NaN nans=2",
+            ),
+            (
+                &neg_nan,
+                &pos_nan,
+                None,
+                5,
+                true,
+                "opt nulls=None all-NaN nans=5",
+            ),
+            (
+                &neg_nan,
+                &pos_nan,
+                None,
+                0,
+                false,
+                "opt nulls=None all-NaN nans=0",
+            ),
+            (&one, &five, None, 4, true, "opt nulls=None non-NaN nans=4"),
+            (&one, &five, None, 5, false, "opt nulls=None non-NaN nans=5"),
+        ] {
+            let ci = make_ci(
+                p0_min,
+                p0_max,
+                p0_nulls,
+                Some(p0_nans),
+                p0_nulls.map(|_| 0),
+                Some(0),
+            );
+            assert_eq!(
+                validate_column_index(&ci, &voi, &ieee_meta, 0, opt_schema.column(0)),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     fn chunk(
