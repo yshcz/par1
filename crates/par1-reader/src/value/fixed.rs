@@ -2396,15 +2396,10 @@ impl ValueDecoder for Bool {
         section: &[u8],
         _dictionary: DictCtl<'_>,
     ) -> Option<Result<RleBoolState>> {
-        // A page of nulls only may have no values at all, not even the
-        // length of the runs.
-        (encoding == Encoding::RLE).then(|| {
-            if section.is_empty() {
-                Ok(RleBoolState::empty())
-            } else {
-                RleBoolState::new(section)
-            }
-        })
+        // Parquet requires the 4-byte little-endian length prefix on every
+        // `Encoding::RLE` boolean data page, including all-null pages
+        // (`[0, 0, 0, 0]`).
+        (encoding == Encoding::RLE).then(|| RleBoolState::new(section))
     }
 
     fn other(&self, _encoding: Encoding, _section: &[u8]) -> Option<Result<Never>> {
