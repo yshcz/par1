@@ -133,14 +133,14 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     /// The minimum of each of `row_groups`, in that order; NULL where
-    /// unknown or untrusted.
+    /// unknown, untrusted, or shorter than `N` for `FixedSizeBinary(N)`.
     pub fn row_group_mins(&self, row_groups: &[usize]) -> Result<ArrayRef> {
         let column = self.inner.row_group_mins(row_groups)?;
         column_to_arrow(column, self.value_type())
     }
 
     /// The maximum of each of `row_groups`, in that order; NULL where
-    /// unknown or untrusted.
+    /// unknown, untrusted, or shorter than `N` for `FixedSizeBinary(N)`.
     pub fn row_group_maxes(&self, row_groups: &[usize]) -> Result<ArrayRef> {
         let column = self.inner.row_group_maxes(row_groups)?;
         column_to_arrow(column, self.value_type())
@@ -199,7 +199,8 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     /// The minimum of each page of `row_group`, from the page index; `None`
-    /// without one.
+    /// without one. Entries are NULL where unknown, untrusted, or shorter
+    /// than `N` for `FixedSizeBinary(N)`.
     pub fn page_mins(&self, row_group: usize) -> Result<Option<ArrayRef>> {
         self.inner
             .page_mins(row_group)?
@@ -208,7 +209,8 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     /// The maximum of each page of `row_group`, from the page index; `None`
-    /// without one.
+    /// without one. Entries are NULL where unknown, untrusted, or shorter
+    /// than `N` for `FixedSizeBinary(N)`.
     pub fn page_maxes(&self, row_group: usize) -> Result<Option<ArrayRef>> {
         self.inner
             .page_maxes(row_group)?

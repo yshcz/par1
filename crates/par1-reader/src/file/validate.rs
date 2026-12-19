@@ -501,15 +501,69 @@ mod tests {
             Some(4),
             Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)]),
         );
-        let mut cib_flba = ColumnIndexBuilder::new(PhysicalType::FIXED_LEN_BYTE_ARRAY);
-        cib_flba.append(false, b"abc", b"abcd", Some(0), None);
-        cib_flba.append(true, b"", b"", Some(5), None);
-        assert!(!validate_column_index(
-            &cib_flba.build().unwrap(),
+        // Valid prefix-truncated plain FLBA(4) bounds pass ColumnIndex validation
+        // (including a truncated min paired with an untruncated max).
+        let mut cib_flba_trunc = ColumnIndexBuilder::new(PhysicalType::FIXED_LEN_BYTE_ARRAY);
+        cib_flba_trunc.append(false, b"abc", b"abcd", Some(0), None);
+        cib_flba_trunc.append(false, b"ab", b"ac", Some(0), None);
+        assert!(validate_column_index(
+            &cib_flba_trunc.build().unwrap(),
             &voi,
             &flba_meta,
             0,
             flba_schema.column(0)
+        ));
+
+        // Over-length, empty, equal truncated, or all-zero truncated max bounds
+        // on plain FLBA(4) are rejected.
+        for (bad_min, bad_max) in [
+            (b"abcde".as_slice(), b"abcde".as_slice()),
+            (b"".as_slice(), b"abcd".as_slice()),
+            (b"abc".as_slice(), b"abc".as_slice()),
+            (b"\x00".as_slice(), b"\x00\x00".as_slice()),
+        ] {
+            let mut cib_flba = ColumnIndexBuilder::new(PhysicalType::FIXED_LEN_BYTE_ARRAY);
+            cib_flba.append(false, bad_min, bad_max, Some(0), None);
+            cib_flba.append(true, b"", b"", Some(5), None);
+            assert!(
+                !validate_column_index(
+                    &cib_flba.build().unwrap(),
+                    &voi,
+                    &flba_meta,
+                    0,
+                    flba_schema.column(0)
+                ),
+                "expected invalid FLBA(4) ColumnIndex bounds ({bad_min:?}, {bad_max:?})"
+            );
+        }
+
+        // Annotated UUID (FLBA(16)) rejects truncated bounds (< 16 bytes) and
+        // accepts exact 16-byte bounds.
+        let (uuid_meta, uuid_schema) = single_col_meta(
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            Some(LogicalType::Uuid),
+            Some(16),
+            Some(vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::UNSIGNED)]),
+        );
+        let mut cib_uuid_bad = ColumnIndexBuilder::new(PhysicalType::FIXED_LEN_BYTE_ARRAY);
+        cib_uuid_bad.append(false, &[1u8; 8], &[2u8; 8], Some(0), None);
+        cib_uuid_bad.append(true, b"", b"", Some(5), None);
+        assert!(!validate_column_index(
+            &cib_uuid_bad.build().unwrap(),
+            &voi,
+            &uuid_meta,
+            0,
+            uuid_schema.column(0)
+        ));
+        let mut cib_uuid_ok = ColumnIndexBuilder::new(PhysicalType::FIXED_LEN_BYTE_ARRAY);
+        cib_uuid_ok.append(false, &[1u8; 16], &[2u8; 16], Some(0), None);
+        cib_uuid_ok.append(true, b"", b"", Some(5), None);
+        assert!(validate_column_index(
+            &cib_uuid_ok.build().unwrap(),
+            &voi,
+            &uuid_meta,
+            0,
+            uuid_schema.column(0)
         ));
 
         let (ba_meta, ba_schema) = single_col_meta(

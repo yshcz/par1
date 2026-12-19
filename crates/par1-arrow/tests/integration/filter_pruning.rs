@@ -4158,3 +4158,288 @@ fn timestamp_timezone_retargeting_matches_filter_semantics() {
         );
     }
 }
+
+#[test]
+fn uuid_stats_stay_untruncated_and_truncated_flba80_prunes_row_groups_and_pages() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    use arrow_schema::Schema;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+    use par1_format::metadata::{MetadataOptions, decode_footer};
+    use par1_ir::buffer::RawBuf;
+    use par1_ir::schema::{IrField, IrSchema, IrType};
+    use par1_ir::{IrBatch, IrColumn};
+
+    // 1. UUID (FLBA(16)) written with truncate_length = 8 keeps full 16-byte
+    //    exact bounds, readable by StatisticsConverter and prunable per RG & page.
+    let uuid_schema = Arc::new(IrSchema::new(vec![IrField::new("u", IrType::Uuid, false)]));
+    let make_uuid = |hi: u8, lo: u8| -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[0] = hi;
+        b[15] = lo;
+        b
+    };
+    let uuid_batch = |vals: &[[u8; 16]]| {
+        let mut raw = Vec::with_capacity(vals.len() * 16);
+        for v in vals {
+            raw.extend_from_slice(v);
+        }
+        IrBatch::try_new(
+            Arc::clone(&uuid_schema),
+            vec![
+                IrColumn::from_fixed(&IrType::Uuid, RawBuf::from_vec(raw), 0, vals.len(), None)
+                    .unwrap(),
+            ],
+            vals.len(),
+        )
+        .unwrap()
+    };
+
+    let uuid_opts = par1_writer::WriteOptions::new()
+        .with_dictionary(false)
+        .with_max_row_group_rows(Some(8))
+        .with_data_page_rows(4)
+        .with_statistics(par1_writer::StatisticsLevel::Page)
+        .with_statistics_truncate_length(Some(8))
+        .with_column_index_truncate_length(Some(8));
+    let mut u_writer =
+        par1_writer::ParquetWriter::try_new_with(Vec::new(), Arc::clone(&uuid_schema), uuid_opts)
+            .unwrap();
+    // RG 0: page 0 = hi 0x10, page 1 = hi 0x20.
+    // RG 1: page 0 = hi 0x30, page 1 = hi 0x40.
+    let all_uuids: Vec<[u8; 16]> = [0x10u8, 0x20, 0x30, 0x40]
+        .into_iter()
+        .flat_map(|hi| (1u8..=4).map(move |lo| make_uuid(hi, lo)))
+        .collect();
+    u_writer.write(&uuid_batch(&all_uuids[..8])).unwrap();
+    u_writer.write(&uuid_batch(&all_uuids[8..])).unwrap();
+    let (_, u_bytes) = u_writer.finish_into_inner().unwrap();
+    let u_bytes = Bytes::from(u_bytes);
+
+    let u_file = ParquetFile::open(
+        &u_bytes,
+        OpenOptions::default().with_page_index(PageIndexPolicy::Optional),
+    )
+    .unwrap();
+    assert_eq!(u_file.num_row_groups(), 2);
+    let u_conv = StatisticsConverter::for_name(&u_file, "u").unwrap();
+    let u_mins = u_conv.row_group_mins(&[0, 1]).unwrap();
+    let u_maxes = u_conv.row_group_maxes(&[0, 1]).unwrap();
+    assert_eq!(u_mins.null_count(), 0);
+    assert_eq!(u_maxes.null_count(), 0);
+    let u_mins_arr = u_mins.as_fixed_size_binary();
+    let u_maxes_arr = u_maxes.as_fixed_size_binary();
+    assert_eq!(u_mins_arr.value(0), make_uuid(0x10, 1).as_slice());
+    assert_eq!(u_maxes_arr.value(0), make_uuid(0x20, 4).as_slice());
+    assert_eq!(u_mins_arr.value(1), make_uuid(0x30, 1).as_slice());
+    assert_eq!(u_maxes_arr.value(1), make_uuid(0x40, 4).as_slice());
+    assert_eq!(
+        u_conv
+            .row_group_is_min_exact(&[0, 1])
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![Some(true), Some(true)]
+    );
+    let u_page_mins = u_conv.page_mins(0).unwrap().unwrap();
+    assert_eq!(u_page_mins.null_count(), 0);
+    assert_eq!(
+        u_page_mins.as_fixed_size_binary().value(1),
+        make_uuid(0x20, 1).as_slice()
+    );
+
+    // Filter for a UUID in RG 1 / page 1: must prune RG 0 and page 0 of RG 1.
+    let target_u = make_uuid(0x40, 2);
+    let mut u_reader = u_file
+        .scan(ScanOptions::new().with_filter(col("u").eq(target_u.as_slice())))
+        .unwrap()
+        .into_reader(u_bytes.clone());
+    let got_u: Vec<RecordBatch> = u_reader.by_ref().collect::<Result<_, _>>().unwrap();
+    let metrics = u_reader.metrics();
+    assert_eq!(metrics.row_groups_pruned, 1);
+    assert_eq!(metrics.pages_skipped, 1);
+    assert_eq!(got_u.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(
+        got_u[0].column(0).as_fixed_size_binary().value(0),
+        target_u.as_slice()
+    );
+
+    // 2. Plain FixedSizeBinary(80) with default truncation (64B) AND explicit
+    //    truncation (16B): writer truncates bounds and reader prunes both row
+    //    groups and pages accurately, including prefix boundary literals.
+    let make_flba80 = |prefix_byte: u8, tail_byte: u8| -> [u8; 80] {
+        let mut b = [prefix_byte; 80];
+        b[79] = tail_byte;
+        b
+    };
+    let flba_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("f80", DataType::FixedSizeBinary(80), false),
+    ]));
+    // 3 row groups x 2 pages x 4 rows = 24 rows, distinct prefix bytes per page:
+    // RG 0: page 0 = 0x10.., page 1 = 0x20..
+    // RG 1: page 0 = 0x30.., page 1 = 0x40..
+    // RG 2: page 0 = 0x50.., page 1 = 0xFF.. (max all-0xFF stays untruncated!)
+    let page_prefixes = [0x10u8, 0x20, 0x30, 0x40, 0x50, 0xFF];
+    let mut all_ids = Vec::new();
+    let mut all_flba = Vec::new();
+    for (p_idx, &pfx) in page_prefixes.iter().enumerate() {
+        for j in 0..4usize {
+            all_ids.push((p_idx * 4 + j) as i32);
+            let tail = if pfx == 0xFF && j == 3 {
+                0xFF
+            } else {
+                (j as u8) + 1
+            };
+            all_flba.push(make_flba80(pfx, tail));
+        }
+    }
+    let make_flba_batch = |range: std::ops::Range<usize>| {
+        RecordBatch::try_new(
+            Arc::clone(&flba_schema),
+            vec![
+                Arc::new(Int32Array::from(all_ids[range.clone()].to_vec())),
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_iter(
+                        all_flba[range].iter().map(|b| b.as_slice()),
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+
+    for (label, trunc_len) in [("default-64B", None), ("explicit-16B", Some(16))] {
+        let mut opts = WriteOptions::new()
+            .with_dictionary(false)
+            .with_max_row_group_rows(Some(8))
+            .with_data_page_rows(4)
+            .with_statistics(StatisticsLevel::Page);
+        if let Some(len) = trunc_len {
+            opts = opts
+                .with_statistics_truncate_length(Some(len))
+                .with_column_index_truncate_length(Some(len));
+        }
+        let expected_trunc = trunc_len.unwrap_or(64);
+        let mut out = Vec::new();
+        let mut w = ParquetWriter::try_new_with(&mut out, Arc::clone(&flba_schema), opts).unwrap();
+        w.write(&make_flba_batch(0..8)).unwrap();
+        w.write(&make_flba_batch(8..16)).unwrap();
+        w.write(&make_flba_batch(16..24)).unwrap();
+        w.finish().unwrap();
+        let bytes = Bytes::from(out);
+
+        // Verify raw footer bounds were actually truncated (RG 0 & RG 1).
+        let raw_footer = decode_footer(&bytes, &MetadataOptions::new()).unwrap();
+        let rg0_stats = raw_footer.row_group(0).column(1).statistics().unwrap();
+        assert_eq!(
+            rg0_stats.min_bytes().map(<[u8]>::len),
+            Some(expected_trunc),
+            "{label} rg0 min len"
+        );
+        assert_eq!(
+            rg0_stats.max_bytes().map(<[u8]>::len),
+            Some(expected_trunc),
+            "{label} rg0 max len"
+        );
+        assert_eq!(rg0_stats.raw_min_is_exact(), Some(false));
+        assert_eq!(rg0_stats.raw_max_is_exact(), Some(false));
+
+        let file = ParquetFile::open(
+            &bytes,
+            OpenOptions::default().with_page_index(PageIndexPolicy::Optional),
+        )
+        .unwrap();
+
+        // Point lookup in RG 1 / page 1 (0x40..): prunes RG 0, RG 2, and RG 1 page 0!
+        let target = make_flba80(0x40, 3);
+        let mut reader = file
+            .scan(ScanOptions::new().with_filter(col("f80").eq(target.as_slice())))
+            .unwrap()
+            .into_reader(bytes.clone());
+        let got: Vec<RecordBatch> = reader.by_ref().collect::<Result<_, _>>().unwrap();
+        let m = reader.metrics();
+        assert_eq!(m.row_groups_pruned, 2, "{label} Eq RG pruning");
+        assert!(m.pages_skipped >= 1, "{label} Eq page pruning: {m:?}");
+        assert_eq!(got.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(
+            got[0].column(0).as_primitive::<Int32Type>().value(0),
+            14,
+            "{label} Eq matched row id"
+        );
+
+        // Prefix boundary probe: min of RG 0 page 0 is [0x10; expected_trunc];
+        // literal [0x10; expected_trunc] ++ [0x00; ..] is > min_prefix and < real
+        // rows -> must not falsely match, while real row [0x10; 79] ++ [0x01] MUST match!
+        let real_first = make_flba80(0x10, 1);
+        let mut boundary_below = [0x10u8; 80];
+        for b in &mut boundary_below[expected_trunc..] {
+            *b = 0x00;
+        }
+        let mut boundary_after_max = [0x10u8; 80];
+        boundary_after_max[expected_trunc - 1] = 0x11;
+        for b in &mut boundary_after_max[expected_trunc..] {
+            *b = 0x00;
+        }
+
+        for (q_label, filter, want_ids, min_rg_pruned) in [
+            ("eq-first", col("f80").eq(real_first.as_slice()), vec![0], 2),
+            (
+                "eq-boundary-below",
+                col("f80").eq(boundary_below.as_slice()),
+                vec![],
+                2,
+            ),
+            (
+                "eq-boundary-after-max",
+                col("f80").eq(boundary_after_max.as_slice()),
+                vec![],
+                2,
+            ),
+            (
+                "lt-0x20",
+                col("f80").lt(make_flba80(0x20, 0).as_slice()),
+                vec![0, 1, 2, 3],
+                2,
+            ),
+            (
+                "gt-0x50-tail",
+                col("f80").gt(make_flba80(0x50, 4).as_slice()),
+                vec![20, 21, 22, 23],
+                2,
+            ),
+            (
+                "between-0x30-0x40",
+                col("f80").between(
+                    make_flba80(0x30, 1).as_slice(),
+                    make_flba80(0x40, 4).as_slice(),
+                ),
+                (8..16).collect(),
+                2,
+            ),
+        ] {
+            let mut r = file
+                .scan(ScanOptions::new().with_filter(filter))
+                .unwrap()
+                .into_reader(bytes.clone());
+            let batches: Vec<RecordBatch> = r.by_ref().collect::<Result<_, _>>().unwrap();
+            let got_ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(got_ids, want_ids, "{label} {q_label} rows");
+            assert!(
+                r.metrics().row_groups_pruned >= min_rg_pruned,
+                "{label} {q_label} expected >= {min_rg_pruned} RGs pruned, got {}",
+                r.metrics().row_groups_pruned
+            );
+        }
+    }
+}

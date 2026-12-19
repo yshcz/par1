@@ -30,6 +30,46 @@ pub(crate) fn is_decimal_column(descr: &ColumnDescriptor) -> bool {
         || descr.converted_type() == Some(ConvertedType::DECIMAL)
 }
 
+/// Whether `descr` is an unannotated `FIXED_LEN_BYTE_ARRAY` column whose
+/// unsigned lexicographic statistics may be prefix-truncated (`1..=type_length`).
+#[inline]
+pub(crate) fn is_plain_flba(descr: &ColumnDescriptor) -> bool {
+    descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+        && descr.logical_type().is_none()
+        && descr.converted_type().is_none()
+}
+
+/// Validates prefix-truncated upper-bound invariants for plain unannotated
+/// `FIXED_LEN_BYTE_ARRAY(N)` statistics (`max_b.len() < N`).
+///
+/// Because every column value has exact width `N > max_b.len()`, any valid
+/// value `v <= max_b` satisfies `v < max_b` strictly, which requires `max_b`
+/// to contain at least one non-zero byte and (when `min_b` is present)
+/// `min_b < max_b` strictly.
+pub(crate) fn flba_bounds_consistent(
+    descr: &ColumnDescriptor,
+    min_b: Option<&[u8]>,
+    max_b: Option<&[u8]>,
+) -> bool {
+    if !is_plain_flba(descr) {
+        return true;
+    }
+    let Some(expected_len) = descr.type_length().and_then(|l| usize::try_from(l).ok()) else {
+        return false;
+    };
+    if let Some(mx) = max_b
+        && mx.len() < expected_len
+    {
+        if mx.iter().all(|&b| b == 0) {
+            return false;
+        }
+        if min_b.is_some_and(|mn| mn >= mx) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether `descr` has a forbidden/undefined ordering for min/max statistics
 /// (`INT96`, `INTERVAL`, `GEOMETRY`, `GEOGRAPHY`, `VARIANT`, `UNKNOWN`, etc.).
 #[inline]
@@ -183,6 +223,9 @@ pub(crate) fn validate_stat_bounds(
     if has_undefined_order(descr) {
         return true;
     }
+    if !flba_bounds_consistent(descr, Some(min_b), Some(max_b)) {
+        return false;
+    }
     match min_val {
         StatValueRef::Float16(_) => float_bounds_ordered::<F16>(min_val, max_val, ieee_total),
         StatValueRef::Float32(_) => float_bounds_ordered::<f32>(min_val, max_val, ieee_total),
@@ -192,8 +235,10 @@ pub(crate) fn validate_stat_bounds(
 }
 
 /// Decodes raw Parquet statistics bytes into a typed [`StatValueRef`],
-/// validating byte width (including `FIXED_LEN_BYTE_ARRAY` declared length)
-/// and handling empty `BYTE_ARRAY` decimals as `0`.
+/// validating byte width (accepting `1..=type_length` prefix-truncated bounds
+/// for plain unannotated `FIXED_LEN_BYTE_ARRAY`, and requiring exact width for
+/// annotated `FIXED_LEN_BYTE_ARRAY` types such as `UUID`, `DECIMAL`, and
+/// `FLOAT16`) and handling empty `BYTE_ARRAY` decimals as `0`.
 pub(crate) fn decode_stat_bytes<'a>(
     descr: &ColumnDescriptor,
     bytes: &'a [u8],
@@ -240,16 +285,26 @@ pub(crate) fn decode_stat_bytes<'a>(
         }
         PhysicalType::FIXED_LEN_BYTE_ARRAY => {
             let expected_len = usize::try_from(descr.type_length()?).ok()?;
-            if expected_len == 0 || bytes.len() != expected_len {
+            if expected_len == 0 {
                 return None;
             }
             if matches!(descr.logical_type(), Some(LogicalType::Float16)) && expected_len == 2 {
-                Some(StatValueRef::Float16(F16::from_le_bytes([
-                    bytes[0], bytes[1],
-                ])))
+                let arr: [u8; 2] = bytes.try_into().ok()?;
+                Some(StatValueRef::Float16(F16::from_le_bytes(arr)))
             } else if is_decimal {
+                if bytes.len() != expected_len {
+                    return None;
+                }
                 Int256::from_be_signed(bytes).map(StatValueRef::Decimal)
+            } else if is_plain_flba(descr) {
+                if bytes.is_empty() || bytes.len() > expected_len {
+                    return None;
+                }
+                Some(StatValueRef::Bytes(bytes))
             } else {
+                if bytes.len() != expected_len {
+                    return None;
+                }
                 Some(StatValueRef::Bytes(bytes))
             }
         }
