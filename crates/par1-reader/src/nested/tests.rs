@@ -2218,3 +2218,464 @@ fn choose_read_mode_and_pending_skip_cover_all_regimes() {
         ReadMode::WalkMasked
     );
 }
+
+/// Non-null empty lists fail as misaligned when read into `FixedSizeList(T, N)`
+/// with `N > 0`, across top-level optional/required lists, nullable/required
+/// elements, nested `List<FixedSizeList>`, nested `FixedSizeList<FixedSizeList>`,
+/// and `Optional<Struct { f: FixedSizeList }>` (including required `f` under a
+/// null struct), while null lists and `FixedSizeList(T, 0)` continue to succeed.
+#[test]
+fn fixed_size_list_rejects_non_null_empty_lists_and_pads_nulls() {
+    use arrow_array::FixedSizeListArray;
+
+    let open_as = |file: &Bytes, field: Field| {
+        let schema = Arc::new(Schema::new(vec![field]));
+        ParquetFile::open(file, OpenOptions::default())
+            .unwrap()
+            .with_requested_schema(&par1_arrow::schema_from_arrow(&schema).unwrap())
+            .unwrap()
+    };
+    let make_int_list = |elem_nullable: bool, rows: &[Option<&[i32]>]| -> ListArray {
+        let item = Arc::new(Field::new("item", DataType::Int32, elem_nullable));
+        let mut offsets = vec![0i32];
+        let mut vals = Vec::new();
+        let mut valid = Vec::with_capacity(rows.len());
+        for row in rows {
+            match row {
+                Some(elems) => {
+                    vals.extend_from_slice(elems);
+                    valid.push(true);
+                }
+                None => valid.push(false),
+            }
+            offsets.push(vals.len() as i32);
+        }
+        let nulls = valid.iter().any(|&v| !v).then(|| NullBuffer::from(valid));
+        ListArray::new(
+            item,
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(Int32Array::from(vals)),
+            nulls,
+        )
+    };
+
+    // 1. Top-level OPTIONAL LIST `[[1, 2, 3], [], NULL]` and `[[1, 2, 3], []]`
+    //    (nullable and non-nullable element) read as FixedSizeList(Int32, 3).
+    for elem_nullable in [true, false] {
+        let item = Arc::new(Field::new("item", DataType::Int32, elem_nullable));
+        for (tag, rows) in [
+            ("with_null", vec![Some(&[1, 2, 3][..]), Some(&[][..]), None]),
+            ("no_nulls", vec![Some(&[1, 2, 3][..]), Some(&[][..])]),
+        ] {
+            let list = make_int_list(elem_nullable, &rows);
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "l",
+                list.data_type().clone(),
+                true,
+            )]));
+            let batch = RecordBatch::try_new(schema, vec![Arc::new(list) as ArrayRef]).unwrap();
+            let file = arrow_rs_file(&batch);
+            let target = Field::new("l", DataType::FixedSizeList(item.clone(), 3), true);
+            let err = read_par1(open_as(&file, target), &file, 8192, 0, 1 << 20)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("has 0 elements, not 3"),
+                "elem_nullable={elem_nullable} {tag}: {err}"
+            );
+        }
+
+        // Control: OPTIONAL LIST `[[1, 2, 3], NULL]` succeeds with NULL padded.
+        let ok_list = make_int_list(elem_nullable, &[Some(&[1, 2, 3][..]), None]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "l",
+            ok_list.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(ok_list) as ArrayRef]).unwrap();
+        let file = arrow_rs_file(&batch);
+        let target = Field::new("l", DataType::FixedSizeList(item.clone(), 3), true);
+        let batches = read_par1(open_as(&file, target), &file, 8192, 0, 1 << 20).unwrap();
+        assert_eq!(batches.len(), 1);
+        let fsl = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(fsl.len(), 2);
+        assert!(fsl.is_valid(0));
+        assert!(fsl.is_null(1));
+        assert_eq!(
+            fsl.value(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values(),
+            &[1, 2, 3]
+        );
+    }
+
+    // 2. Top-level REQUIRED LIST `[[1, 2, 3], []]` read as FixedSizeList(Int32, 3).
+    {
+        let req_list = make_int_list(true, &[Some(&[1, 2, 3][..]), Some(&[][..])]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "l",
+            req_list.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(req_list) as ArrayRef]).unwrap();
+        let file = arrow_rs_file(&batch);
+        let item = Arc::new(Field::new("item", DataType::Int32, true));
+        let target = Field::new("l", DataType::FixedSizeList(item, 3), false);
+        let err = read_par1(open_as(&file, target), &file, 8192, 0, 1 << 20)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has 0 elements, not 3"), "{err}");
+    }
+
+    // 3. FixedSizeList(Int32, 0): non-null empty lists match size 0 and succeed
+    //    for both optional (`[[], NULL, []]`) and required (`[[], []]`).
+    {
+        let item = Arc::new(Field::new("item", DataType::Int32, true));
+        let opt = make_int_list(true, &[Some(&[][..]), None, Some(&[][..])]);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "l",
+            opt.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(opt) as ArrayRef]).unwrap();
+        let file = arrow_rs_file(&batch);
+        let target = Field::new("l", DataType::FixedSizeList(item.clone(), 0), true);
+        let batches = read_par1(open_as(&file, target), &file, 8192, 0, 1 << 20).unwrap();
+        let fsl = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(fsl.len(), 3);
+        assert!(fsl.is_valid(0) && fsl.is_null(1) && fsl.is_valid(2));
+
+        let req = make_int_list(true, &[Some(&[][..]), Some(&[][..])]);
+        let req_schema = Arc::new(Schema::new(vec![Field::new(
+            "l",
+            req.data_type().clone(),
+            false,
+        )]));
+        let req_batch = RecordBatch::try_new(req_schema, vec![Arc::new(req) as ArrayRef]).unwrap();
+        let req_file = arrow_rs_file(&req_batch);
+        let req_target = Field::new("l", DataType::FixedSizeList(item, 0), false);
+        let req_batches =
+            read_par1(open_as(&req_file, req_target), &req_file, 8192, 0, 1 << 20).unwrap();
+        assert_eq!(req_batches[0].num_rows(), 2);
+    }
+
+    // 4. Nested List<FixedSizeList(Int32, 3)>: variable outer empty list and
+    //    null inner list succeed, while non-null empty inner list fails.
+    {
+        let item = Arc::new(Field::new("item", DataType::Int32, true));
+        let inner_ok = make_int_list(true, &[Some(&[1, 2, 3][..]), None]);
+        let outer_field = Arc::new(Field::new("item", inner_ok.data_type().clone(), true));
+        let outer_ok = ListArray::new(
+            outer_field.clone(),
+            OffsetBuffer::new(vec![0i32, 2, 2, 2].into()),
+            Arc::new(inner_ok),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let batch_ok = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "outer",
+                outer_ok.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(outer_ok) as ArrayRef],
+        )
+        .unwrap();
+        let file_ok = arrow_rs_file(&batch_ok);
+        let target_outer = Field::new(
+            "outer",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::FixedSizeList(item.clone(), 3),
+                true,
+            ))),
+            true,
+        );
+        let batches = read_par1(
+            open_as(&file_ok, target_outer.clone()),
+            &file_ok,
+            8192,
+            0,
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(batches[0].num_rows(), 3);
+
+        let inner_bad = make_int_list(true, &[Some(&[1, 2, 3][..]), Some(&[][..])]);
+        let outer_bad = ListArray::new(
+            outer_field,
+            OffsetBuffer::new(vec![0i32, 2].into()),
+            Arc::new(inner_bad),
+            None,
+        );
+        let batch_bad = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "outer",
+                outer_bad.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(outer_bad) as ArrayRef],
+        )
+        .unwrap();
+        let file_bad = arrow_rs_file(&batch_bad);
+        let err = read_par1(
+            open_as(&file_bad, target_outer),
+            &file_bad,
+            8192,
+            0,
+            1 << 20,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("has 0 elements, not 3"), "{err}");
+    }
+
+    // 5. Nested FixedSizeList(FixedSizeList(Int32, 2), 3): null outer and null
+    //    inner pad cleanly, while empty outer or empty inner fail.
+    {
+        let item = Arc::new(Field::new("item", DataType::Int32, true));
+        let inner_fsl_target = Field::new("item", DataType::FixedSizeList(item.clone(), 2), true);
+        let outer_fsl_target = Field::new(
+            "outer",
+            DataType::FixedSizeList(Arc::new(inner_fsl_target), 3),
+            true,
+        );
+
+        let inner_ok = make_int_list(true, &[None, Some(&[1, 2][..]), None]);
+        let outer_ok = ListArray::new(
+            Arc::new(Field::new("item", inner_ok.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0i32, 0, 3].into()),
+            Arc::new(inner_ok),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let file_ok = arrow_rs_file(
+            &RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "outer",
+                    outer_ok.data_type().clone(),
+                    true,
+                )])),
+                vec![Arc::new(outer_ok) as ArrayRef],
+            )
+            .unwrap(),
+        );
+        let batches = read_par1(
+            open_as(&file_ok, outer_fsl_target.clone()),
+            &file_ok,
+            8192,
+            0,
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(batches[0].num_rows(), 2);
+
+        // Non-null empty outer list `[]` fails with `0 elements, not 3`.
+        let inner_for_empty_outer = make_int_list(true, &[None, Some(&[1, 2][..]), None]);
+        let outer_empty = ListArray::new(
+            Arc::new(Field::new(
+                "item",
+                inner_for_empty_outer.data_type().clone(),
+                true,
+            )),
+            OffsetBuffer::new(vec![0i32, 0, 3].into()),
+            Arc::new(inner_for_empty_outer),
+            Some(NullBuffer::from(vec![true, true])),
+        );
+        let file_empty_outer = arrow_rs_file(
+            &RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "outer",
+                    outer_empty.data_type().clone(),
+                    true,
+                )])),
+                vec![Arc::new(outer_empty) as ArrayRef],
+            )
+            .unwrap(),
+        );
+        let err = read_par1(
+            open_as(&file_empty_outer, outer_fsl_target.clone()),
+            &file_empty_outer,
+            8192,
+            0,
+            1 << 20,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("has 0 elements, not 3"), "{err}");
+
+        // Non-null empty inner list `[]` fails with `0 elements, not 2`.
+        let inner_empty =
+            make_int_list(true, &[Some(&[][..]), Some(&[1, 2][..]), Some(&[3, 4][..])]);
+        let outer_with_empty_inner = ListArray::new(
+            Arc::new(Field::new("item", inner_empty.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0i32, 3].into()),
+            Arc::new(inner_empty),
+            None,
+        );
+        let file_empty_inner = arrow_rs_file(
+            &RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "outer",
+                    outer_with_empty_inner.data_type().clone(),
+                    true,
+                )])),
+                vec![Arc::new(outer_with_empty_inner) as ArrayRef],
+            )
+            .unwrap(),
+        );
+        let err = read_par1(
+            open_as(&file_empty_inner, outer_fsl_target),
+            &file_empty_inner,
+            8192,
+            0,
+            1 << 20,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("has 0 elements, not 2"), "{err}");
+    }
+
+    // 6. Optional<Struct { f: Required<FixedSizeList(Int32, 3)> }> and
+    //    Optional<Struct { f: Optional<FixedSizeList(Int32, 3)> }>:
+    //    a null enclosing struct still pads required `f` without error, while
+    //    a present struct with empty `f = []` fails with `0 elements, not 3`.
+    {
+        let item = Arc::new(Field::new("item", DataType::Int32, true));
+        for f_nullable in [false, true] {
+            let make_struct_file = |rows: &[Option<&[i32]>], struct_valid: &[bool]| -> Bytes {
+                let list = make_int_list(true, rows);
+                let fields =
+                    Fields::from(vec![Field::new("f", list.data_type().clone(), f_nullable)]);
+                let s = StructArray::new(
+                    fields,
+                    vec![Arc::new(list) as ArrayRef],
+                    Some(NullBuffer::from(struct_valid.to_vec())),
+                );
+                let batch = RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new(
+                        "s",
+                        s.data_type().clone(),
+                        true,
+                    )])),
+                    vec![Arc::new(s) as ArrayRef],
+                )
+                .unwrap();
+                arrow_rs_file(&batch)
+            };
+
+            let target_s = |size: i32| {
+                Field::new(
+                    "s",
+                    DataType::Struct(Fields::from(vec![Field::new(
+                        "f",
+                        DataType::FixedSizeList(item.clone(), size),
+                        f_nullable,
+                    )])),
+                    true,
+                )
+            };
+
+            // Row 0 present `[1, 2, 3]`, Row 1 NULL struct -> succeeds!
+            let file_null_struct =
+                make_struct_file(&[Some(&[1, 2, 3][..]), Some(&[][..])], &[true, false]);
+            let batches = read_par1(
+                open_as(&file_null_struct, target_s(3)),
+                &file_null_struct,
+                8192,
+                0,
+                1 << 20,
+            )
+            .unwrap();
+            let s = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            assert_eq!(s.len(), 2);
+            assert!(s.is_valid(0) && s.is_null(1));
+
+            // Row 0 NULL struct, Row 1 present struct with empty `f = []`,
+            // Row 2 present `[1, 2, 3]` -> fails!
+            let file_empty_in_struct = make_struct_file(
+                &[Some(&[][..]), Some(&[][..]), Some(&[1, 2, 3][..])],
+                &[false, true, true],
+            );
+            let err = read_par1(
+                open_as(&file_empty_in_struct, target_s(3)),
+                &file_empty_in_struct,
+                8192,
+                0,
+                1 << 20,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("has 0 elements, not 3"),
+                "f_nullable={f_nullable}: {err}"
+            );
+
+            // Control: `size == 0` with both NULL struct and present `f = []` succeeds.
+            let file_zero = make_struct_file(&[Some(&[][..]), Some(&[][..])], &[true, false]);
+            let batches = read_par1(
+                open_as(&file_zero, target_s(0)),
+                &file_zero,
+                8192,
+                0,
+                1 << 20,
+            )
+            .unwrap();
+            assert_eq!(batches[0].num_rows(), 2);
+        }
+
+        // Optional `f` inside Optional struct: NULL struct + NULL `f` succeeds.
+        let list = make_int_list(true, &[Some(&[][..]), None, Some(&[1, 2, 3][..])]);
+        let fields = Fields::from(vec![Field::new("f", list.data_type().clone(), true)]);
+        let s = StructArray::new(
+            fields,
+            vec![Arc::new(list) as ArrayRef],
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let file = arrow_rs_file(
+            &RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "s",
+                    s.data_type().clone(),
+                    true,
+                )])),
+                vec![Arc::new(s) as ArrayRef],
+            )
+            .unwrap(),
+        );
+        let target = Field::new(
+            "s",
+            DataType::Struct(Fields::from(vec![Field::new(
+                "f",
+                DataType::FixedSizeList(item, 3),
+                true,
+            )])),
+            true,
+        );
+        let batches = read_par1(open_as(&file, target), &file, 8192, 0, 1 << 20).unwrap();
+        let s = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(s.is_null(0) && s.is_valid(1) && s.is_valid(2));
+        let f = s
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert!(f.is_null(1) && f.is_valid(2));
+    }
+}
