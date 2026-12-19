@@ -2841,7 +2841,7 @@ fn bloom_lookahead_caps_inspected_entries_when_no_targets_adoptable() {
     use crate::file::ParquetFile;
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::io::IoHints;
-    use crate::settings::{OpenOptions, Projection, RowGroupSpec};
+    use crate::settings::{FooterMode, OpenOptions, Projection, RowGroupSpec};
 
     const NUM_RGS: usize = MAX_BLOOM_LOOKAHEAD_ROW_GROUPS + 36;
     let schema = Arc::new(Schema::new(vec![
@@ -2901,7 +2901,11 @@ fn bloom_lookahead_caps_inspected_entries_when_no_targets_adoptable() {
     .unwrap();
     let stripped = Bytes::from(stripped_vec);
 
-    let stripped_file = ParquetFile::open(&stripped, OpenOptions::new()).unwrap();
+    let stripped_file = ParquetFile::open(
+        &stripped,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
     let filter = Filter::Pred {
         column: ColumnSelector::Name("k".into()),
         pred: Predicate::Eq(ScalarValue::Int64(51)),
@@ -3009,7 +3013,7 @@ fn lazy_page_index_location_scans_are_single_pass_and_cancel_safe() {
     use crate::file::{PageIndexKind, ParquetFile, SparsePageIndex};
     use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
     use crate::io::RangeKind;
-    use crate::settings::{IndexErrorPolicy, OpenOptions, PageIndexPolicy, Projection};
+    use crate::settings::{FooterMode, IndexErrorPolicy, OpenOptions, PageIndexPolicy, Projection};
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -3046,10 +3050,13 @@ fn lazy_page_index_location_scans_are_single_pass_and_cancel_safe() {
         null_allowed: false,
     };
 
-    // 1. Both CI & OI missing: each distinct leaf (`id`, `val`) scanned at most once.
+    // 1. Both CI & OI missing: filter leaf `id` was already decoded into `rg_chunks`
+    //    during stats pruning (0 location scans), output leaf `val` scanned ONCE.
     let opened = ParquetFile::open(
         &indexed,
-        OpenOptions::new().with_page_index(PageIndexPolicy::Skip),
+        OpenOptions::new()
+            .with_footer_mode(FooterMode::Lazy)
+            .with_page_index(PageIndexPolicy::Skip),
     )
     .unwrap();
     let mut reader = opened
@@ -3079,7 +3086,10 @@ fn lazy_page_index_location_scans_are_single_pass_and_cancel_safe() {
             ScanPoll::Finished => break,
         }
     }
-    assert_eq!(reader.total_page_index_location_scans, 2);
+    assert_eq!(
+        reader.total_page_index_location_scans, 1,
+        "only uncached leaf `val` should scan footer locations once"
+    );
     assert!(index_kinds.contains(&(0, RangeKind::ColumnIndex)));
     assert!(index_kinds.contains(&(0, RangeKind::OffsetIndex)));
     assert!(index_kinds.contains(&(1, RangeKind::OffsetIndex)));
@@ -3238,7 +3248,11 @@ fn lazy_page_index_location_scans_are_single_pass_and_cancel_safe() {
     no_idx_writer.write(&batch).unwrap();
     no_idx_writer.finish().unwrap();
     let no_idx = Bytes::from(no_idx_buf);
-    let opened_no_idx = ParquetFile::open(&no_idx, OpenOptions::new()).unwrap();
+    let opened_no_idx = ParquetFile::open(
+        &no_idx,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
     let mut rep = opened_no_idx
         .scan(
             ScanOptions::new()
@@ -3260,5 +3274,148 @@ fn lazy_page_index_location_scans_are_single_pass_and_cancel_safe() {
             ScanPoll::Finished => break,
         }
     }
-    assert_eq!(rep.total_page_index_location_scans, 2);
+    assert_eq!(rep.total_page_index_location_scans, 1);
+}
+
+#[test]
+fn lazy_unfiltered_row_group_does_not_decode_inactive_filter_chunk() {
+    use arrow_array::{Int64Array, StringArray};
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
+
+    use super::{ScanOptions, ScanPoll};
+    use crate::file::ParquetFile;
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+    use crate::settings::{FooterMode, OpenOptions, Projection, RowGroupSpec};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("bad_filter_col", DataType::Utf8, false),
+    ]));
+    let wide: Vec<String> = (0..32)
+        .map(|i| format!("{i:04}:{}", "x".repeat(256)))
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..32)),
+            Arc::new(StringArray::from(wide)),
+        ],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer =
+        ParquetWriter::try_new_with(&mut out, schema, WriteOptions::new().with_dictionary(false))
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let clean = Bytes::from(out.clone());
+
+    // Baseline: reading `a` with no filter decodes only 1 chunk (`a`).
+    let f_base = ParquetFile::open(
+        &clean,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    let base_batches: Vec<_> = f_base
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["a"]))
+                .with_window_bytes(256),
+        )
+        .unwrap()
+        .into_reader(clean.clone())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(f_base.footer().decoded_chunk_count(), Some(1));
+
+    // Unfiltered RG with filter on `bad_filter_col`: must NOT decode `bad_filter_col`.
+    let f_unfiltered = ParquetFile::open(
+        &clean,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    let unfiltered_batches: Vec<_> = f_unfiltered
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["a"]))
+                .with_row_group_specs(vec![RowGroupSpec::all(0).with_apply_filters(false)])
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("bad_filter_col".into()),
+                    pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
+                    null_allowed: false,
+                })
+                .with_window_bytes(256),
+        )
+        .unwrap()
+        .into_reader(clean)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        f_unfiltered.footer().decoded_chunk_count(),
+        Some(1),
+        "inactive filter-only column must not be decoded during window sizing"
+    );
+    let base_vals: Vec<i64> = base_batches
+        .iter()
+        .flat_map(|b| b.column(0).unwrap().as_scalar_slice::<i64>().unwrap())
+        .copied()
+        .collect();
+    let unfiltered_vals: Vec<i64> = unfiltered_batches
+        .iter()
+        .flat_map(|b| b.column(0).unwrap().as_scalar_slice::<i64>().unwrap())
+        .copied()
+        .collect();
+    assert_eq!(base_vals, unfiltered_vals);
+
+    // Corrupt `bad_filter_col`'s codec in the footer while preserving Thrift framing.
+    let needle = b"\x0ebad_filter_col\x15\x00";
+    let pos = out
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("expected bad_filter_col codec field in footer");
+    out[pos + needle.len() - 1] = 0x7e;
+    let corrupt = Bytes::from(out);
+
+    let f_corrupt = ParquetFile::open(
+        &corrupt,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    // Unfiltered RG succeeds without touching the corrupt filter column.
+    let ok_batches: Vec<_> = f_corrupt
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["a"]))
+                .with_row_group_specs(vec![RowGroupSpec::all(0).with_apply_filters(false)])
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("bad_filter_col".into()),
+                    pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
+                    null_allowed: false,
+                }),
+        )
+        .unwrap()
+        .into_reader(corrupt.clone())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ok_batches.iter().map(|b| b.num_rows()).sum::<usize>(), 32);
+    assert_eq!(f_corrupt.footer().decoded_chunk_count(), Some(1));
+
+    // When the filter IS active, the corrupt filter column error surfaces.
+    let mut filtered = f_corrupt
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["a"]))
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("bad_filter_col".into()),
+                    pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
+                    null_allowed: false,
+                }),
+        )
+        .unwrap();
+    let err = match filtered.poll_batch() {
+        Err(e) => e,
+        Ok(ScanPoll::RowGroupSkipped { .. }) => panic!("expected corrupt chunk error, not skip"),
+        Ok(other) => panic!("expected error, got {other:?}"),
+    };
+    assert!(err.to_string().contains("column 1"), "{err}");
 }

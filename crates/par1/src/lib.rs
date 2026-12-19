@@ -220,13 +220,13 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk, ColumnFilter, DynamicFilter,
-    FetchId, FetchPolicy, Filter, FilterOrder, FooterOptions, IndexErrorPolicy, IoBudget, IoFetch,
-    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
-    PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter,
-    ParquetReader, ParquetScan, Projection, PruningOptions, RangeKind, RequestId, RowGroupSpec,
-    RowSelection, RowSelector, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex,
-    SkipReason, SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode,
-    VirtualColumn, check_bloom_filter,
+    FetchId, FetchPolicy, Filter, FilterOrder, FooterMode, FooterOptions, IndexErrorPolicy,
+    IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader,
+    OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile,
+    ParquetFooter, ParquetReader, ParquetScan, Projection, PruningOptions, RangeKind, RequestId,
+    RowGroupSpec, RowSelection, RowSelector, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions,
+    SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy,
+    Utf8Mode, VirtualColumn, check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -374,7 +374,7 @@ mod reader_tests {
         let _: fn(u64, OpenOptions) -> MetadataLoader = MetadataLoader::new;
         let _: fn(u64, OpenOptions) -> MetadataLoader = ParquetFile::metadata_loader;
         let _ = (
-            OpenOptions::new().with_footer(FooterOptions::new()),
+            OpenOptions::new().with_footer(FooterOptions::new().with_footer_mode(FooterMode::Lazy)),
             SchemaOptions::new(),
             Utf8Mode::Strict,
             FieldMatching::Name,

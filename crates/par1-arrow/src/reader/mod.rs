@@ -1,8 +1,10 @@
 //! Read Parquet files into Arrow record batches.
 //!
-//! Reuse [`ParquetFile`] across scans of the same file. Configure
-//! [`Projection`], [`Filter`] predicates, row selections, offsets, limits, and
-//! batch size for each scan with [`ScanOptions`].
+//! Reuse [`ParquetFile`] across scans of the same file (with
+//! [`FooterMode::Lazy`] available via [`OpenOptions::with_footer_mode`] for
+//! wide files). Configure [`Projection`], [`Filter`] predicates, row
+//! selections, offsets, limits, and batch size for each scan with
+//! [`ScanOptions`].
 //!
 //! - Pull-driven scanning: [`ParquetFile::scan`] builds a [`ParquetScan`] that
 //!   emits [`IoRequest`] byte ranges for [`IoScheduler`] or custom drivers,
@@ -116,8 +118,8 @@ pub use par1_reader::metadata::{BloomFilterLoader, PageIndexLoader};
 pub use par1_reader::scan::{MemoryUsage, ScanMetrics, ScanPoll, SkipReason};
 pub use par1_reader::selection::RowSelector;
 pub use par1_reader::settings::{
-    FetchPolicy, FieldMatching, FooterOptions, IndexErrorPolicy, PageIndexPolicy, Projection,
-    PruningOptions, Utf8Mode,
+    FetchPolicy, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, PageIndexPolicy,
+    Projection, PruningOptions, Utf8Mode,
 };
 
 /// Synchronous and asynchronous Arrow drivers.
@@ -159,8 +161,9 @@ pub mod selection {
 /// Read and open settings.
 pub mod settings {
     pub use super::{
-        FetchPolicy, FieldMatching, FooterOptions, IndexErrorPolicy, OpenOptions, PageIndexPolicy,
-        Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode, VirtualColumn,
+        FetchPolicy, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy, OpenOptions,
+        PageIndexPolicy, Projection, PruningOptions, RowGroupSpec, SchemaOptions, Utf8Mode,
+        VirtualColumn,
     };
 }
 

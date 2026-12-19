@@ -1,5 +1,5 @@
 //! File-opening, footer decoding, page-index error, and schema-mapping options
-//! ([`OpenOptions`], [`FooterOptions`], [`SchemaOptions`],
+//! ([`OpenOptions`], [`FooterOptions`], [`FooterMode`], [`SchemaOptions`],
 //! [`PageIndexPolicy`], [`IndexErrorPolicy`], and [`FieldMatching`]).
 
 use std::sync::Arc;
@@ -10,6 +10,20 @@ use par1_ir::schema::TimeUnit;
 
 use super::Utf8Mode;
 use crate::io::IoHints;
+
+/// Whether opening a file decodes all column-chunk footer entries upfront or
+/// defers per-chunk decoding until first use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FooterMode {
+    /// Decode every row group and column chunk when opening the file (default).
+    #[default]
+    Eager,
+    /// Validate footer framing, schema, column orders, row-group column counts,
+    /// and row-count overflow when opening, and decode individual column chunks
+    /// on demand as readers inspect them.
+    Lazy,
+}
 
 /// Whether opening a file loads its page index upfront.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,20 +186,22 @@ impl Default for SchemaOptions {
 /// and embedded inside [`OpenOptions`] via [`OpenOptions::with_footer`].
 /// Controls known file length ([`Self::with_file_size`]), initial tail read
 /// sizing ([`Self::with_footer_size_hint`]), storage I/O hints
-/// ([`Self::with_io_hints`]), and footer Thrift skipping
+/// ([`Self::with_io_hints`]), eager vs. lazy column-chunk decoding
+/// ([`Self::with_footer_mode`]), and footer Thrift skipping
 /// ([`Self::with_metadata`]).
 ///
 /// Start from [`Self::new`] (or [`Default::default`]) and override fields:
 ///
 /// ```
-/// # use par1_reader::FooterOptions;
-/// let options = FooterOptions::new().with_footer_size_hint(64 * 1024);
+/// # use par1_reader::{FooterMode, FooterOptions};
+/// let options = FooterOptions::new().with_footer_mode(FooterMode::Lazy);
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct FooterOptions {
     file_size: Option<u64>,
     footer_size_hint: Option<u64>,
     io_hints: Option<IoHints>,
+    footer_mode: FooterMode,
     metadata: MetadataOptions,
 }
 
@@ -232,6 +248,13 @@ impl FooterOptions {
         self
     }
 
+    /// Sets whether column-chunk footer entries are decoded eagerly on open or
+    /// lazily on first use (default: [`FooterMode::Eager`]).
+    pub fn with_footer_mode(mut self, footer_mode: FooterMode) -> Self {
+        self.footer_mode = footer_mode;
+        self
+    }
+
     /// Sets [`MetadataOptions`] controlling which footer fields are skipped
     /// while parsing metadata.
     pub fn with_metadata(mut self, metadata: MetadataOptions) -> Self {
@@ -254,6 +277,11 @@ impl FooterOptions {
         self.io_hints
     }
 
+    /// Whether column-chunk footer entries are decoded eagerly or lazily.
+    pub fn footer_mode(&self) -> FooterMode {
+        self.footer_mode
+    }
+
     /// The footer field decoding options.
     pub fn metadata(&self) -> &MetadataOptions {
         &self.metadata
@@ -268,9 +296,10 @@ impl FooterOptions {
 /// [`MetadataLoader::from_suffix`](crate::MetadataLoader::from_suffix).
 /// Embeds [`FooterOptions`] (configurable wholesale via [`Self::with_footer`]
 /// or field by field via [`Self::with_file_size`],
-/// [`Self::with_footer_size_hint`], [`Self::with_io_hints`], and
-/// [`Self::with_metadata`]), eager page-index loading ([`Self::with_page_index`]),
-/// and Parquet-to-native type mapping ([`Self::with_schema`]).
+/// [`Self::with_footer_size_hint`], [`Self::with_io_hints`],
+/// [`Self::with_footer_mode`], and [`Self::with_metadata`]), eager page-index
+/// loading ([`Self::with_page_index`]), and Parquet-to-native type mapping
+/// ([`Self::with_schema`]).
 ///
 /// Start from [`Self::new`] (or [`Default::default`]) and override fields:
 ///
@@ -324,6 +353,13 @@ impl OpenOptions {
         self
     }
 
+    /// Sets whether column-chunk footer entries are decoded eagerly on open or
+    /// lazily on first use (default: [`FooterMode::Eager`]).
+    pub fn with_footer_mode(mut self, footer_mode: FooterMode) -> Self {
+        self.footer = self.footer.with_footer_mode(footer_mode);
+        self
+    }
+
     /// Sets [`MetadataOptions`] controlling which footer fields are skipped
     /// while parsing metadata.
     pub fn with_metadata(mut self, metadata: MetadataOptions) -> Self {
@@ -368,6 +404,11 @@ impl OpenOptions {
     /// Explicit [`IoHints`] override for opening metadata, if set.
     pub fn io_hints(&self) -> Option<IoHints> {
         self.footer.io_hints()
+    }
+
+    /// Whether column-chunk footer entries are decoded eagerly or lazily.
+    pub fn footer_mode(&self) -> FooterMode {
+        self.footer.footer_mode()
     }
 
     /// The footer field decoding options.

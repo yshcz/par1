@@ -2317,81 +2317,108 @@ fn parquet_footer_open_and_from_footer_preserves_embedded_arrow_schema() {
     let batch = wide_batch(40);
     let bytes = arrow_rs_file(&batch, 20, None);
 
-    let footer = ParquetFooter::open(&bytes, FooterOptions::new()).unwrap();
-    let async_footer = block_ready(ParquetFooter::open_async(
-        &ReadyAsync(bytes.clone()),
-        FooterOptions::new(),
-    ))
-    .unwrap();
-    assert!(footer.as_decoded().is_some());
-    assert_eq!(footer.num_rows(), 40);
-    assert_eq!(footer.num_row_groups(), 2);
-    assert_eq!(footer.file_size(), bytes.len() as u64);
-    assert_eq!(async_footer.num_rows(), footer.num_rows());
-    assert_eq!(async_footer.num_row_groups(), footer.num_row_groups());
-    assert_eq!(async_footer.num_columns(), footer.num_columns());
-
-    let mut footer_loader = ParquetFooter::metadata_loader_from_suffix(
-        bytes.len() as u64,
-        bytes.clone(),
-        FooterOptions::new(),
-    )
-    .unwrap();
-    let loaded_footer = footer_loader.poll_metadata().unwrap().unwrap();
-    assert!(footer_loader.poll_metadata().is_err());
-    assert_eq!(loaded_footer.num_rows(), 40);
-
-    let via_open =
-        ParquetFile::open(&bytes, OpenOptions::new().with_footer(FooterOptions::new())).unwrap();
-    let via_footer = ParquetFile::from_footer(footer.clone(), SchemaOptions::default()).unwrap();
-
-    assert_eq!(via_footer.arrow_schema(), via_open.arrow_schema());
-    assert_eq!(via_footer.arrow_schema().fields(), batch.schema().fields());
-    assert_eq!(
-        via_footer.arrow_schema().field(2).data_type(),
-        &DataType::LargeUtf8
-    );
-    assert!(matches!(
-        via_footer.arrow_schema().field(4).data_type(),
-        DataType::Dictionary(_, _)
-    ));
-    assert_eq!(via_footer.num_rows(), 40);
-    assert_eq!(via_footer.num_row_groups(), 2);
-    assert_eq!(via_footer.num_columns(), footer.num_columns());
-    assert_eq!(via_footer.properties(), footer.properties());
-    assert!(Arc::ptr_eq(
-        &via_footer.footer().materialize().unwrap(),
-        &footer.materialize().unwrap()
-    ));
-
-    let no_hints = ParquetFile::from_footer(
-        footer,
-        SchemaOptions::new().with_use_embedded_arrow_schema(false),
-    )
-    .unwrap();
-    assert_eq!(
-        no_hints.arrow_schema().field(2).data_type(),
-        &DataType::Utf8
-    );
-
-    let read_batches: Vec<RecordBatch> = via_footer
-        .scan(ScanOptions::default())
-        .unwrap()
-        .into_reader(bytes.clone())
-        .collect::<Result<_>>()
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer_opts = FooterOptions::new().with_footer_mode(mode);
+        let footer = ParquetFooter::open(&bytes, footer_opts.clone()).unwrap();
+        let async_footer = block_ready(ParquetFooter::open_async(
+            &ReadyAsync(bytes.clone()),
+            footer_opts.clone(),
+        ))
         .unwrap();
-    let total_rows: usize = read_batches.iter().map(RecordBatch::num_rows).sum();
-    assert_eq!(total_rows, 40);
-    assert_eq!(read_batches[0].schema_ref(), via_footer.arrow_schema());
+        assert_eq!(footer.is_lazy(), mode == FooterMode::Lazy);
+        assert_eq!(footer.as_decoded().is_some(), mode == FooterMode::Eager);
+        assert_eq!(
+            footer.decoded_chunk_count(),
+            (mode == FooterMode::Lazy).then_some(0)
+        );
+        assert_eq!(async_footer.is_lazy(), mode == FooterMode::Lazy);
+        assert_eq!(
+            async_footer.as_decoded().is_some(),
+            mode == FooterMode::Eager
+        );
+        assert_eq!(footer.num_rows(), 40);
+        assert_eq!(footer.num_row_groups(), 2);
+        assert_eq!(footer.file_size(), bytes.len() as u64);
+        assert_eq!(async_footer.num_rows(), footer.num_rows());
+        assert_eq!(async_footer.num_row_groups(), footer.num_row_groups());
+        assert_eq!(async_footer.num_columns(), footer.num_columns());
 
-    let mut file_loader = ParquetFile::metadata_loader_from_suffix(
-        bytes.len() as u64,
-        bytes,
-        OpenOptions::new().with_footer(FooterOptions::new()),
-    )
-    .unwrap();
-    let via_loader = file_loader.poll_metadata().unwrap().unwrap();
-    assert_eq!(via_loader.arrow_schema(), via_footer.arrow_schema());
+        let mut footer_loader = ParquetFooter::metadata_loader_from_suffix(
+            bytes.len() as u64,
+            bytes.clone(),
+            footer_opts.clone(),
+        )
+        .unwrap();
+        let loaded_footer = footer_loader.poll_metadata().unwrap().unwrap();
+        assert!(footer_loader.poll_metadata().is_err());
+        assert_eq!(loaded_footer.is_lazy(), mode == FooterMode::Lazy);
+        assert_eq!(loaded_footer.num_rows(), 40);
+
+        let via_open =
+            ParquetFile::open(&bytes, OpenOptions::new().with_footer(footer_opts)).unwrap();
+        let via_footer =
+            ParquetFile::from_footer(footer.clone(), SchemaOptions::default()).unwrap();
+
+        assert_eq!(via_footer.arrow_schema(), via_open.arrow_schema());
+        assert_eq!(via_footer.arrow_schema().fields(), batch.schema().fields());
+        assert_eq!(
+            via_footer.arrow_schema().field(2).data_type(),
+            &DataType::LargeUtf8
+        );
+        assert!(matches!(
+            via_footer.arrow_schema().field(4).data_type(),
+            DataType::Dictionary(_, _)
+        ));
+        assert_eq!(via_footer.num_rows(), 40);
+        assert_eq!(via_footer.num_row_groups(), 2);
+        assert_eq!(via_footer.num_columns(), footer.num_columns());
+        assert_eq!(via_footer.properties(), footer.properties());
+        assert_eq!(via_footer.footer().is_lazy(), mode == FooterMode::Lazy);
+        assert_eq!(
+            via_footer.footer().as_decoded().is_some(),
+            mode == FooterMode::Eager
+        );
+        if mode == FooterMode::Eager {
+            assert!(Arc::ptr_eq(
+                &via_footer.footer().materialize().unwrap(),
+                &footer.materialize().unwrap()
+            ));
+        } else {
+            let materialized = via_footer.footer().materialize().unwrap();
+            assert_eq!(materialized.num_rows(), 40);
+            assert_eq!(materialized.row_groups().len(), 2);
+        }
+
+        let no_hints = ParquetFile::from_footer(
+            footer,
+            SchemaOptions::new().with_use_embedded_arrow_schema(false),
+        )
+        .unwrap();
+        assert_eq!(
+            no_hints.arrow_schema().field(2).data_type(),
+            &DataType::Utf8
+        );
+
+        let read_batches: Vec<RecordBatch> = via_footer
+            .scan(ScanOptions::default())
+            .unwrap()
+            .into_reader(bytes.clone())
+            .collect::<Result<_>>()
+            .unwrap();
+        let total_rows: usize = read_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 40);
+        assert_eq!(read_batches[0].schema_ref(), via_footer.arrow_schema());
+
+        let mut file_loader = ParquetFile::metadata_loader_from_suffix(
+            bytes.len() as u64,
+            bytes.clone(),
+            OpenOptions::new().with_footer_mode(mode),
+        )
+        .unwrap();
+        let via_loader = file_loader.poll_metadata().unwrap().unwrap();
+        assert_eq!(via_loader.arrow_schema(), via_footer.arrow_schema());
+        assert_eq!(via_loader.footer().is_lazy(), mode == FooterMode::Lazy);
+    }
 }
 
 #[test]
@@ -2807,4 +2834,517 @@ fn sub_loader_failures_and_memory_accounting_in_parquet_scan() {
         }
     }
     assert_eq!(got_after_failures, baseline);
+}
+
+#[test]
+fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
+    use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, StatisticsLevel, WriteOptions};
+
+    // Wide 16-column, 4-row-group file with distinct RG key ranges, page indexes,
+    // and bloom filters.
+    let fields: Vec<Field> = (0..16)
+        .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
+        .collect();
+    let schema = Arc::new(Schema::new(fields));
+    let mut out = Vec::new();
+    let write_opts = WriteOptions::new()
+        .with_dictionary(false)
+        .with_data_page_rows(16)
+        .with_max_row_group_rows(Some(32))
+        .with_statistics(StatisticsLevel::Page)
+        .with_bloom_filter(Some(BloomFilterOptions::new()));
+    let mut writer =
+        ParquetWriter::try_new_with(&mut out, Arc::clone(&schema), write_opts).unwrap();
+    for rg in 0..4i64 {
+        let base = rg * 1000;
+        let cols: Vec<ArrayRef> = (0..16i64)
+            .map(|c| {
+                Arc::new(Int64Array::from_iter_values(
+                    (0..32).map(|r| base + r + c * 10_000),
+                )) as ArrayRef
+            })
+            .collect();
+        writer
+            .write(&RecordBatch::try_new(Arc::clone(&schema), cols).unwrap())
+            .unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let bytes = Bytes::from(out);
+
+    let eager_file = ParquetFile::open(&bytes, OpenOptions::new()).unwrap();
+
+    // Open once in Lazy mode through a recording source to verify single footer read.
+    struct OpenCountSource {
+        bytes: Bytes,
+        reads: AtomicUsize,
+    }
+    impl ReadAt for OpenCountSource {
+        fn size(&self) -> std::io::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn read_at(&self, range: Range<u64>) -> std::io::Result<Bytes> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.bytes.read_at(range)
+        }
+    }
+    let open_src = OpenCountSource {
+        bytes: bytes.clone(),
+        reads: AtomicUsize::new(0),
+    };
+    let lazy_file = ParquetFile::open(
+        &open_src,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    let open_reads = open_src.reads.load(Ordering::Relaxed);
+    assert!(
+        open_reads <= 2,
+        "expected single tail/footer open, got {open_reads}"
+    );
+    assert_eq!(lazy_file.footer().decoded_chunk_count(), Some(0));
+    let base_file_mem = lazy_file.memory_size();
+
+    // 1) Concurrent threads sharing one Lazy ParquetFile with distinct projections
+    //    produce identical batches to Eager and never grow ParquetFile::memory_size().
+    let queries = vec![
+        ScanOptions::new().with_projection(Projection::names(["c0"])),
+        ScanOptions::new().with_projection(Projection::names(["c7", "c15"])),
+        ScanOptions::new().with_projection(Projection::none()),
+        ScanOptions::new()
+            .with_projection(Projection::names(["c3", "c12"]))
+            .with_filter(Filter::Pred {
+                column: ColumnSelector::Name("c0".into()),
+                pred: Predicate::Range {
+                    lower: Some((ScalarValue::Int64(2000), true)),
+                    upper: Some((ScalarValue::Int64(3010), true)),
+                },
+                null_allowed: false,
+            }),
+    ];
+    let handles: Vec<_> = queries
+        .into_iter()
+        .map(|opts| {
+            let lf = lazy_file.clone();
+            let ef = eager_file.clone();
+            let src = bytes.clone();
+            std::thread::spawn(move || {
+                let got: Vec<RecordBatch> = lf
+                    .scan(opts.clone())
+                    .unwrap()
+                    .into_reader(src.clone())
+                    .collect::<Result<_>>()
+                    .unwrap();
+                let exp: Vec<RecordBatch> = ef
+                    .scan(opts)
+                    .unwrap()
+                    .into_reader(src)
+                    .collect::<Result<_>>()
+                    .unwrap();
+                assert_eq!(got, exp);
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(lazy_file.memory_size(), base_file_mem);
+
+    // 2) Exact decoded_chunk_count checks on fresh Lazy ParquetFiles:
+    //    (a) Projection::None unfiltered decodes 0 chunks.
+    let lf_none = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    let rows_none: usize = lf_none
+        .scan(ScanOptions::new().with_projection(Projection::none()))
+        .unwrap()
+        .into_reader(bytes.clone())
+        .map(|b| b.unwrap().num_rows())
+        .sum();
+    assert_eq!(rows_none, 128);
+    assert_eq!(lf_none.footer().decoded_chunk_count(), Some(0));
+
+    //    (b) Reading 1 column from 1 of 4 row groups decodes exactly 1 chunk.
+    let lf_single = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    let got_single: Vec<RecordBatch> = lf_single
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["c5"]))
+                .with_row_groups([2]),
+        )
+        .unwrap()
+        .into_reader(bytes.clone())
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(
+        got_single.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        32
+    );
+    assert_eq!(lf_single.footer().decoded_chunk_count(), Some(1));
+
+    //    (c) Stats-pruning filter on c0 (matches only RG 2 & 3) projecting c1:
+    //        decodes c0 across all 4 RGs (4) + c1 only in surviving RGs 2 & 3 (2) = 6 chunks total.
+    let lf_pruned = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    let got_pruned: Vec<RecordBatch> = lf_pruned
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["c1"]))
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("c0".into()),
+                    pred: Predicate::Range {
+                        lower: Some((ScalarValue::Int64(2005), true)),
+                        upper: None,
+                    },
+                    null_allowed: false,
+                }),
+        )
+        .unwrap()
+        .into_reader(bytes.clone())
+        .collect::<Result<_>>()
+        .unwrap();
+    let exp_pruned: Vec<RecordBatch> = eager_file
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["c1"]))
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("c0".into()),
+                    pred: Predicate::Range {
+                        lower: Some((ScalarValue::Int64(2005), true)),
+                        upper: None,
+                    },
+                    null_allowed: false,
+                }),
+        )
+        .unwrap()
+        .into_reader(bytes.clone())
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(got_pruned, exp_pruned);
+    assert_eq!(lf_pruned.footer().decoded_chunk_count(), Some(6));
+
+    //    (d) OFFSET skipping RG 0 & 1 without filter decodes output chunk ONLY for RG 2 & 3 (2 chunks).
+    let lf_offset = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    let got_offset: Vec<RecordBatch> = lf_offset
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["c9"]))
+                .with_offset(64)
+                .with_limit(40),
+        )
+        .unwrap()
+        .into_reader(bytes.clone())
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(
+        got_offset.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        40
+    );
+    assert_eq!(lf_offset.footer().decoded_chunk_count(), Some(2));
+
+    // 3) RG-end memory release via ParquetScan::poll_batch:
+    //    decode_state_bytes returns to 0 after each completed or skipped RG.
+    let lf_batch = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    let mut scan = lf_batch
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["c2", "c8"]))
+                .with_batch_size(32),
+        )
+        .unwrap();
+    let mut total_rows = 0usize;
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(batch) => {
+                assert_eq!(batch.num_rows(), 32);
+                total_rows += batch.num_rows();
+            }
+            ScanPoll::RowGroupSkipped { .. } => {
+                assert_eq!(scan.memory_usage().decode_state_bytes, 0);
+            }
+            ScanPoll::NeedIo => {
+                let mut reqs = Vec::new();
+                scan.drain_requests(&mut reqs);
+                for req in reqs {
+                    scan.complete(
+                        req.id,
+                        bytes.slice(req.range.start as usize..req.range.end as usize),
+                    )
+                    .unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(total_rows, 128);
+    assert_eq!(scan.memory_usage().decode_state_bytes, 0);
+    assert_eq!(lf_batch.footer().decoded_chunk_count(), Some(8));
+    assert_eq!(lf_batch.memory_size(), base_file_mem);
+}
+
+#[test]
+fn lazy_footer_corrupt_unused_column_error_timing() {
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+        Field::new("bad_lazy_col", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..16)),
+            Arc::new(Int64Array::from_iter_values(100..116)),
+            Arc::new(Int64Array::from_iter_values(200..216)),
+        ],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer =
+        ParquetWriter::try_new_with(&mut out, schema, WriteOptions::new().with_dictionary(false))
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+
+    // Corrupt column 2's CompressionCodec inside the footer body while keeping
+    // Thrift struct framing intact: path_in_schema entry "bad_lazy_col" (len 12)
+    // is immediately followed by field 4 (codec, delta 1 -> 0x15) and UNCOMPRESSED (0x00).
+    let needle = b"\x0cbad_lazy_col\x15\x00";
+    let pos = out
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("expected bad_lazy_col codec field in footer");
+    out[pos + needle.len() - 1] = 0x7e;
+    let corrupt_bytes = Bytes::from(out);
+
+    // Eager mode rejects the corrupt column on open.
+    assert!(ParquetFile::open(&corrupt_bytes, OpenOptions::new()).is_err());
+
+    // Lazy mode opens cleanly.
+    let lazy_file = ParquetFile::open(
+        &corrupt_bytes,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    assert_eq!(lazy_file.footer().decoded_chunk_count(), Some(0));
+
+    // Reading only healthy columns (`a`, `b`) succeeds completely.
+    let batches: Vec<RecordBatch> = lazy_file
+        .scan(ScanOptions::new().with_projection(Projection::names(["a", "b"])))
+        .unwrap()
+        .into_reader(corrupt_bytes.clone())
+        .collect::<Result<_>>()
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].num_rows(), 16);
+    assert_eq!(lazy_file.footer().decoded_chunk_count(), Some(2));
+
+    // Projecting the corrupt column fails with (row group 0, column 2) BEFORE issuing I/O.
+    let mut scan_proj = lazy_file
+        .scan(ScanOptions::new().with_projection(Projection::names(["bad_lazy_col"])))
+        .unwrap();
+    let err = scan_proj.poll_batch().unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("row group 0") && msg.contains("column 2"),
+        "{msg}"
+    );
+    let mut reqs = Vec::new();
+    scan_proj.drain_requests(&mut reqs);
+    assert!(reqs.is_empty(), "must fail before issuing data I/O");
+
+    // Filtering on the corrupt column also fails before pruning or I/O.
+    let mut scan_filt = lazy_file
+        .scan(
+            ScanOptions::new()
+                .with_projection(Projection::names(["a"]))
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("bad_lazy_col".into()),
+                    pred: Predicate::Eq(ScalarValue::Int64(999)),
+                    null_allowed: false,
+                }),
+        )
+        .unwrap();
+    let err = match scan_filt.poll_batch() {
+        Err(e) => e,
+        Ok(ScanPoll::RowGroupSkipped { .. }) => {
+            panic!("must not prune row group using corrupt chunk")
+        }
+        Ok(other) => panic!("expected error, got {other:?}"),
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("row group 0") && msg.contains("column 2"),
+        "{msg}"
+    );
+
+    // Explicit materialization also fails naming (row group 0, column 2).
+    let mat_err = lazy_file.footer().materialize().unwrap_err();
+    let mat_msg = mat_err.to_string();
+    assert!(
+        mat_msg.contains("row group 0") && mat_msg.contains("column 2"),
+        "{mat_msg}"
+    );
+}
+
+#[test]
+fn lazy_footer_page_index_preloading_and_lengthless_bloom_filters() {
+    use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, StatisticsLevel, WriteOptions};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v1", DataType::Int64, false),
+        Field::new("v2", DataType::Int64, false),
+        Field::new("v3", DataType::Int64, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(16)
+            .with_max_row_group_rows(Some(32))
+            .with_statistics(StatisticsLevel::Page)
+            .with_bloom_filter(Some(BloomFilterOptions::new())),
+    )
+    .unwrap();
+    for rg in 0..2i64 {
+        let base = rg * 100;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..32).map(|i| base + i * 2))),
+                Arc::new(Int64Array::from_iter_values(0..32)),
+                Arc::new(Int64Array::from_iter_values(100..132)),
+                Arc::new(Int64Array::from_iter_values(200..232)),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let bytes = Bytes::from(out);
+
+    // 1) Lazy + PageIndexPolicy::{Optional, Required}: preloads page indexes
+    //    matching Eager while decoding ZERO ColumnChunkMetadata entries!
+    let eager_req = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    for policy in [PageIndexPolicy::Optional, PageIndexPolicy::Required] {
+        let lazy_pi = ParquetFile::open(
+            &bytes,
+            OpenOptions::new()
+                .with_footer_mode(FooterMode::Lazy)
+                .with_page_index(policy),
+        )
+        .unwrap();
+        assert_eq!(lazy_pi.footer().decoded_chunk_count(), Some(0));
+        let eager_idx = eager_req.page_index().unwrap();
+        let lazy_idx = lazy_pi.page_index().unwrap();
+        for rg in 0..2 {
+            for col in 0..4 {
+                assert_eq!(
+                    lazy_idx.column_index(rg, col),
+                    eager_idx.column_index(rg, col)
+                );
+                assert_eq!(
+                    lazy_idx.offset_index(rg, col),
+                    eager_idx.offset_index(rg, col)
+                );
+            }
+        }
+    }
+
+    // 2) Length-less Bloom filter under FooterMode::Lazy:
+    //    strip `bloom_filter_length` from all chunks and re-frame footer.
+    let mut footer = eager_req.footer().materialize().unwrap().as_ref().clone();
+    let mut rgs = footer.row_groups().to_vec();
+    for rg in &mut rgs {
+        for col in 0..4 {
+            rg.column_mut(col).set_bloom_filter_length(None);
+        }
+    }
+    footer.set_row_groups(rgs.into());
+    let old_footer_total = footer_len(&bytes) as usize;
+    let mut stripped = bytes[..bytes.len() - old_footer_total].to_vec();
+    par1_format::metadata::encode_footer(
+        &mut stripped,
+        footer.properties(),
+        footer.schema(),
+        footer.row_groups(),
+        true,
+    )
+    .unwrap();
+    let stripped = Bytes::from(stripped);
+
+    let eager_bf = ParquetFile::open(&stripped, OpenOptions::new()).unwrap();
+    let lazy_bf = ParquetFile::open(
+        &stripped,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    assert_eq!(lazy_bf.footer().decoded_chunk_count(), Some(0));
+    let mem_before_bloom = lazy_bf.memory_size();
+
+    // Filter for odd value `11` (in stats range [0, 62] of RG 0, absent from Bloom filter!).
+    let opts = ScanOptions::new()
+        .with_projection(Projection::names(["v1"]))
+        .with_filter(Filter::Pred {
+            column: ColumnSelector::Name("k".into()),
+            pred: Predicate::Eq(ScalarValue::Int64(11)),
+            null_allowed: false,
+        });
+    let eager_reader = eager_bf
+        .scan(opts.clone())
+        .unwrap()
+        .into_reader(stripped.clone());
+    let eager_rows: usize = eager_reader.map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(eager_rows, 0);
+
+    let lazy_bf_clone = lazy_bf.clone();
+    let lazy_reader = lazy_bf_clone
+        .scan(opts.clone())
+        .unwrap()
+        .into_reader(stripped.clone());
+    let lazy_rows: usize = lazy_reader.map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(lazy_rows, 0);
+
+    // Building the lazy structure-offset table scanned offsets without decoding
+    // unprojected columns `v1`, `v2`, `v3`: only `k` across 2 RGs was decoded!
+    assert_eq!(lazy_bf.footer().decoded_chunk_count(), Some(2));
+    let mem_after_first = lazy_bf.memory_size();
+    assert!(
+        mem_after_first > mem_before_bloom,
+        "shared bloom structure offset table should be populated once on first use"
+    );
+
+    // Re-running on another clone reuses the shared OnceLock offset table without growing memory.
+    let lazy_reader2 = lazy_bf.scan(opts).unwrap().into_reader(stripped);
+    assert_eq!(
+        lazy_reader2.map(|b| b.unwrap().num_rows()).sum::<usize>(),
+        0
+    );
+    assert_eq!(lazy_bf.memory_size(), mem_after_first);
 }
