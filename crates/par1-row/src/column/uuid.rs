@@ -40,6 +40,11 @@ impl ColumnBuilder<Uuid> for UuidBuilder {
         self.inner.len()
     }
 
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        self.inner.truncate(len);
+    }
+
     fn finish(&mut self) -> Result<IrColumn> {
         self.inner.finish()
     }

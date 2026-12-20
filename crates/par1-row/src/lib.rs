@@ -211,7 +211,12 @@ pub mod __rt {
 
         #[inline]
         fn push(&mut self, value: &T) -> Result<()> {
-            M::push(&mut self.inner, value)
+            let prev = <B as ColumnBuilder<M::Inner>>::len(&self.inner);
+            if let Err(err) = M::push(&mut self.inner, value) {
+                <B as ColumnBuilder<M::Inner>>::truncate(&mut self.inner, prev);
+                return Err(err);
+            }
+            Ok(())
         }
 
         #[inline]
@@ -222,6 +227,11 @@ pub mod __rt {
         #[inline]
         fn len(&self) -> usize {
             <B as ColumnBuilder<M::Inner>>::len(&self.inner)
+        }
+
+        #[inline]
+        fn truncate(&mut self, len: usize) {
+            <B as ColumnBuilder<M::Inner>>::truncate(&mut self.inner, len);
         }
 
         fn finish(&mut self) -> Result<IrColumn> {
@@ -330,6 +340,11 @@ pub mod __rt {
         #[inline]
         fn len(&self) -> usize {
             self.inner.len()
+        }
+
+        #[inline]
+        fn truncate(&mut self, len: usize) {
+            self.inner.truncate(len);
         }
 
         fn finish_columns(&mut self) -> Result<(Vec<IrColumn>, usize)> {
@@ -591,6 +606,9 @@ pub trait ColumnBuilder<T: ?Sized> {
     fn reserve(&mut self, additional: usize);
 
     /// Appends one value.
+    ///
+    /// On error, the builder rolls back any partial writes from this call so
+    /// previously buffered entries remain intact and aligned.
     fn push(&mut self, value: &T) -> Result<()>;
 
     /// Appends one placeholder slot for an enclosing NULL `Option<T>`.
@@ -603,6 +621,13 @@ pub trait ColumnBuilder<T: ?Sized> {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Truncates buffered entries down to `len`, discarding any entries past
+    /// `len` without disturbing earlier entries.
+    ///
+    /// A `len` greater than or equal to [`Self::len`] is a no-op. Composite
+    /// builders call this on error paths to roll back partial writes.
+    fn truncate(&mut self, len: usize);
 
     /// Finalizes accumulated entries into an [`IrColumn`] and resets internal
     /// state for reuse.
@@ -631,16 +656,26 @@ pub trait ParquetValueWrite: ParquetType {
 /// intermediate [`IrBatch`].
 pub trait RowBatchBuilder<T: ?Sized>: Send {
     /// Appends one row.
+    ///
+    /// On error, the builder rolls back any partial field writes from this
+    /// row so previously buffered rows remain intact.
     fn push(&mut self, row: &T) -> Result<()>;
 
     /// Appends a slice of rows. Derived implementations iterate column by
     /// column for cache locality.
+    ///
+    /// On error, the builder rolls back every row from `rows` so previously
+    /// buffered rows remain intact.
     fn push_slice(&mut self, rows: &[T]) -> Result<()>
     where
         T: Sized,
     {
+        let prev_len = self.len();
         for row in rows {
-            self.push(row)?;
+            if let Err(err) = self.push(row) {
+                self.truncate(prev_len);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -652,6 +687,12 @@ pub trait RowBatchBuilder<T: ?Sized>: Send {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Truncates buffered rows down to `len`, discarding any rows past `len`
+    /// across every column without disturbing earlier rows.
+    ///
+    /// A `len` greater than or equal to [`Self::len`] is a no-op.
+    fn truncate(&mut self, len: usize);
 
     /// Finalizes buffered rows into an [`IrBatch`] and resets internal state
     /// for the next batch.
@@ -1359,5 +1400,67 @@ mod tests {
                 "expected={expected}, actual={actual}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn row_batch_builder_default_push_slice_rolls_back_on_error() {
+        struct ManualBatchBuilder {
+            ids: column::PrimitiveBuilder<i32>,
+            amounts: column::DecimalBuilder<i32, 5, 2>,
+        }
+
+        impl RowBatchBuilder<(i32, i32)> for ManualBatchBuilder {
+            fn push(&mut self, row: &(i32, i32)) -> Result<()> {
+                let prev = self.ids.len();
+                self.ids.push(&row.0)?;
+                if let Err(err) = self.amounts.push(&row.1) {
+                    self.truncate(prev);
+                    return Err(err);
+                }
+                Ok(())
+            }
+
+            fn len(&self) -> usize {
+                self.ids.len()
+            }
+
+            fn truncate(&mut self, len: usize) {
+                self.ids.truncate(len);
+                self.amounts.truncate(len);
+            }
+
+            fn finish(&mut self) -> Result<IrBatch> {
+                let schema = Arc::new(IrSchema::new(vec![
+                    IrField::new("id", IrType::Int32, false),
+                    IrField::new("amount", IrType::Decimal32(5, 2), false),
+                ]));
+                let len = self.ids.len();
+                let cols = vec![self.ids.finish()?, self.amounts.finish()?];
+                Ok(IrBatch::try_new(schema, cols, len)?)
+            }
+        }
+
+        let mut builder = ManualBatchBuilder {
+            ids: column::PrimitiveBuilder::default(),
+            amounts: column::DecimalBuilder::default(),
+        };
+        builder.push(&(1, 100)).unwrap();
+        let err = builder
+            .push_slice(&[(2, 200), (3, 100_000), (4, 400)])
+            .unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+        assert_eq!(builder.len(), 1);
+
+        builder.push_slice(&[(5, 500), (6, -600)]).unwrap();
+        let batch = builder.finish().unwrap();
+        assert_eq!(batch.num_rows(), 3);
+        assert_eq!(
+            batch.columns()[0].as_scalar_slice::<i32>(),
+            Some(&[1, 5, 6][..])
+        );
+        assert_eq!(
+            batch.columns()[1].as_scalar_slice::<i32>(),
+            Some(&[100, 500, -600][..])
+        );
     }
 }

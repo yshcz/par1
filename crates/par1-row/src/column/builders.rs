@@ -69,6 +69,11 @@ macro_rules! impl_primitive {
                 self.values.len()
             }
 
+            #[inline]
+            fn truncate(&mut self, len: usize) {
+                self.values.truncate(len);
+            }
+
             fn finish(&mut self) -> Result<IrColumn> {
                 let values = std::mem::take(&mut self.values);
                 let len = values.len();
@@ -162,6 +167,11 @@ macro_rules! impl_decimal_builder {
                 self.values.len()
             }
 
+            #[inline]
+            fn truncate(&mut self, len: usize) {
+                self.values.truncate(len);
+            }
+
             fn finish(&mut self) -> Result<IrColumn> {
                 const {
                     assert!(
@@ -241,6 +251,11 @@ impl ColumnBuilder<bool> for BoolBuilder {
         self.bits.len()
     }
 
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        self.bits.truncate(len);
+    }
+
     fn finish(&mut self) -> Result<IrColumn> {
         let len = self.bits.len();
         let bitmap = std::mem::take(&mut self.bits).finish_bit_buf();
@@ -300,6 +315,15 @@ impl<const UTF8: bool> OffsetBytesBuilder<UTF8> {
         self.offsets.len().saturating_sub(1)
     }
 
+    #[inline]
+    fn truncate_rows(&mut self, len: usize) {
+        if len < self.row_len() {
+            self.offsets.truncate(len + 1);
+            let bytes_len = usize::try_from(self.offsets[len]).unwrap_or(0);
+            self.values.truncate(bytes_len);
+        }
+    }
+
     fn finish_col(&mut self) -> Result<IrColumn> {
         let len = self.row_len();
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
@@ -350,6 +374,11 @@ macro_rules! impl_offset_bytes {
             #[inline]
             fn len(&self) -> usize {
                 self.row_len()
+            }
+
+            #[inline]
+            fn truncate(&mut self, len: usize) {
+                self.truncate_rows(len);
             }
 
             fn finish(&mut self) -> Result<IrColumn> {
@@ -408,6 +437,14 @@ impl<const N: usize> ColumnBuilder<[u8; N]> for FixedBytesBuilder<N> {
     #[inline]
     fn len(&self) -> usize {
         self.len
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.values.truncate(len * N);
+            self.len = len;
+        }
     }
 
     fn finish(&mut self) -> Result<IrColumn> {
@@ -475,7 +512,11 @@ where
     fn push(&mut self, value: &Option<T>) -> Result<()> {
         match value {
             Some(v) => {
-                self.inner.push(v)?;
+                let prev = self.inner.len();
+                if let Err(err) = self.inner.push(v) {
+                    self.inner.truncate(prev);
+                    return Err(err);
+                }
                 self.valid.append(true);
             }
             None => {
@@ -499,10 +540,46 @@ where
         self.inner.len()
     }
 
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        let old_len = self.valid.len();
+        if len < old_len {
+            if self.null_count != 0 {
+                if len == 0 {
+                    self.null_count = 0;
+                } else if len <= old_len - len {
+                    self.null_count = self
+                        .valid
+                        .as_mask()
+                        .window(0, len)
+                        .expect("len < old_len is within bitmap bounds")
+                        .null_count();
+                } else {
+                    let tail_nulls = self
+                        .valid
+                        .as_mask()
+                        .window(len, old_len - len)
+                        .expect("len < old_len is within bitmap bounds")
+                        .null_count();
+                    self.null_count -= tail_nulls;
+                }
+            }
+            self.valid.truncate(len);
+        }
+        self.inner.truncate(len);
+        debug_assert_eq!(self.valid.len(), self.inner.len());
+    }
+
     fn finish(&mut self) -> Result<IrColumn> {
         let null_count = std::mem::take(&mut self.null_count);
         let valid = std::mem::take(&mut self.valid);
-        let inner = self.inner.finish()?;
+        let inner = match self.inner.finish() {
+            Ok(inner) => inner,
+            Err(err) => {
+                self.inner.truncate(0);
+                return Err(err);
+            }
+        };
         if null_count == 0 {
             return Ok(inner);
         }
@@ -547,12 +624,23 @@ impl<B> ListBuilder<B> {
     where
         B: ColumnBuilder<T>,
     {
+        let prev_child = self.child.len();
+        let next = prev_child
+            .checked_add(items.len())
+            .ok_or_else(|| overflow_i32("list column", usize::MAX))?;
+        let _ = i32::try_from(next).map_err(|_| overflow_i32("list column", next))?;
         self.child.reserve(items.len());
         for item in items {
-            self.child.push(item)?;
+            if let Err(err) = self.child.push(item) {
+                self.child.truncate(prev_child);
+                return Err(err);
+            }
         }
-        let end = i32::try_from(self.child.len())
-            .map_err(|_| overflow_i32("list column", self.child.len()))?;
+        let Ok(end) = i32::try_from(self.child.len()) else {
+            let len = self.child.len();
+            self.child.truncate(prev_child);
+            return Err(overflow_i32("list column", len));
+        };
         self.offsets.push(end);
         Ok(())
     }
@@ -562,13 +650,31 @@ impl<B> ListBuilder<B> {
         self.offsets.push(last);
     }
 
+    fn truncate_rows<T>(&mut self, len: usize)
+    where
+        B: ColumnBuilder<T>,
+    {
+        let cur = self.offsets.len().saturating_sub(1);
+        if len < cur {
+            self.offsets.truncate(len + 1);
+            let child_len = usize::try_from(self.offsets[len]).unwrap_or(0);
+            self.child.truncate(child_len);
+        }
+    }
+
     fn finish_col<T>(&mut self) -> Result<IrColumn>
     where
         B: ColumnBuilder<T>,
     {
         let len = self.offsets.len().saturating_sub(1);
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
-        let child = self.child.finish()?;
+        let child = match self.child.finish() {
+            Ok(child) => child,
+            Err(err) => {
+                self.child.truncate(0);
+                return Err(err);
+            }
+        };
         let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
         Ok(IrColumn::from_list(offsets, child, None)?)
     }
@@ -601,6 +707,10 @@ where
 
     fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.truncate_rows::<T>(len);
     }
 
     fn finish(&mut self) -> Result<IrColumn> {
@@ -639,6 +749,10 @@ where
 
     fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.truncate_rows::<T>(len);
     }
 
     fn finish(&mut self) -> Result<IrColumn> {
@@ -688,14 +802,31 @@ impl<KB, VB> MapBuilder<KB, VB> {
         KB: ColumnBuilder<K>,
         VB: ColumnBuilder<V>,
     {
+        let prev = self.keys.len();
+        let next = prev
+            .checked_add(len)
+            .ok_or_else(|| overflow_i32("map column", usize::MAX))?;
+        let _ = i32::try_from(next).map_err(|_| overflow_i32("map column", next))?;
         self.keys.reserve(len);
         self.values.reserve(len);
         for (k, v) in iter {
-            self.keys.push(k)?;
-            self.values.push(v)?;
+            if let Err(err) = self.keys.push(k) {
+                self.keys.truncate(prev);
+                self.values.truncate(prev);
+                return Err(err);
+            }
+            if let Err(err) = self.values.push(v) {
+                self.keys.truncate(prev);
+                self.values.truncate(prev);
+                return Err(err);
+            }
         }
-        let end = i32::try_from(self.keys.len())
-            .map_err(|_| overflow_i32("map column", self.keys.len()))?;
+        let Ok(end) = i32::try_from(self.keys.len()) else {
+            let len = self.keys.len();
+            self.keys.truncate(prev);
+            self.values.truncate(prev);
+            return Err(overflow_i32("map column", len));
+        };
         self.offsets.push(end);
         Ok(())
     }
@@ -705,6 +836,20 @@ impl<KB, VB> MapBuilder<KB, VB> {
         self.offsets.push(last);
     }
 
+    fn truncate_rows<K, V>(&mut self, len: usize)
+    where
+        KB: ColumnBuilder<K>,
+        VB: ColumnBuilder<V>,
+    {
+        let cur = self.offsets.len().saturating_sub(1);
+        if len < cur {
+            self.offsets.truncate(len + 1);
+            let entries_len = usize::try_from(self.offsets[len]).unwrap_or(0);
+            self.keys.truncate(entries_len);
+            self.values.truncate(entries_len);
+        }
+    }
+
     fn finish_col<K: ParquetType, V: ParquetType>(&mut self) -> Result<IrColumn>
     where
         KB: ColumnBuilder<K>,
@@ -712,8 +857,21 @@ impl<KB, VB> MapBuilder<KB, VB> {
     {
         let len = self.offsets.len().saturating_sub(1);
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
-        let keys = self.keys.finish()?;
-        let values = self.values.finish()?;
+        let keys = match self.keys.finish() {
+            Ok(keys) => keys,
+            Err(err) => {
+                self.keys.truncate(0);
+                self.values.truncate(0);
+                return Err(err);
+            }
+        };
+        let values = match self.values.finish() {
+            Ok(values) => values,
+            Err(err) => {
+                self.values.truncate(0);
+                return Err(err);
+            }
+        };
         let entries_len = keys.len();
         let entries = IrColumn::from_struct(vec![keys, values], 0, entries_len, None)?;
         let offsets = Offsets::try_new(IrBuf::from_vec(offsets), 0, len)?;
@@ -750,6 +908,10 @@ where
 
     fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.truncate_rows::<K, V>(len);
     }
 
     fn finish(&mut self) -> Result<IrColumn> {
@@ -791,6 +953,10 @@ where
 
     fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.truncate_rows::<K, V>(len);
     }
 
     fn finish(&mut self) -> Result<IrColumn> {
@@ -904,5 +1070,587 @@ mod tests {
         assert_eq!(col.len(), 3);
         assert_eq!(col.null_count(), 1);
         assert_eq!(col.as_scalar_slice::<i128>(), Some(&[-max38, 0, max38][..]));
+    }
+
+    #[test]
+    fn leaf_builders_truncate_and_ignore_noop_lengths() {
+        let mut prim = PrimitiveBuilder::<i32>::default();
+        for v in [10, 20, 30, 40] {
+            prim.push(&v).unwrap();
+        }
+        prim.truncate(usize::MAX);
+        prim.truncate(4);
+        assert_eq!(prim.len(), 4);
+        prim.truncate(2);
+        prim.push(&50).unwrap();
+        assert_eq!(
+            prim.finish().unwrap().as_scalar_slice::<i32>(),
+            Some(&[10, 20, 50][..])
+        );
+
+        let mut dec = DecimalBuilder::<i64, 10, 2>::default();
+        for v in [1, 2, 3] {
+            dec.push(&v).unwrap();
+        }
+        dec.truncate(1);
+        dec.push(&9).unwrap();
+        assert_eq!(
+            dec.finish().unwrap().as_scalar_slice::<i64>(),
+            Some(&[1, 9][..])
+        );
+
+        // BoolBuilder across byte and 64-bit word boundaries: truncating must clear
+        // stale bits in the partial trailing byte so subsequent pushes stay exact.
+        let mut bools = BoolBuilder::default();
+        for i in 0..70 {
+            bools.push(&(i % 3 != 0)).unwrap();
+        }
+        bools.truncate(usize::MAX);
+        assert_eq!(bools.len(), 70);
+        bools.truncate(13);
+        assert_eq!(bools.len(), 13);
+        bools.push(&false).unwrap();
+        bools.push(&true).unwrap();
+        bools.push(&false).unwrap();
+        let col = bools.finish().unwrap();
+        assert_eq!(col.len(), 16);
+        let expected: Vec<bool> = (0..13)
+            .map(|i| i % 3 != 0)
+            .chain([false, true, false])
+            .collect();
+        let par1_ir::IrData::Boolean {
+            values,
+            offset,
+            len,
+        } = col.data()
+        else {
+            panic!("expected boolean column");
+        };
+        assert_eq!(*len, 16);
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(par1_ir::bit::get_bit(values.as_slice(), offset + i), *want);
+        }
+
+        // StrBuilder & BytesBuilder: truncating must roll back both offsets and payload bytes.
+        let mut strs = StrBuilder::default();
+        for s in ["alpha", "beta", "gamma"] {
+            strs.push(&s).unwrap();
+        }
+        ColumnBuilder::<&str>::truncate(&mut strs, usize::MAX);
+        assert_eq!(ColumnBuilder::<&str>::len(&strs), 3);
+        ColumnBuilder::<&str>::truncate(&mut strs, 1);
+        strs.push(&"delta").unwrap();
+        let col = ColumnBuilder::<&str>::finish(&mut strs).unwrap();
+        let par1_ir::IrData::Utf8(utf8) = col.data() else {
+            panic!("expected utf8 column");
+        };
+        assert_eq!(utf8.len(), 2);
+        assert_eq!(utf8.value(0), "alpha");
+        assert_eq!(utf8.value(1), "delta");
+
+        let mut bytes = BytesBuilder::default();
+        bytes.push(&&b"abc"[..]).unwrap();
+        bytes.push(&&b"defg"[..]).unwrap();
+        ColumnBuilder::<&[u8]>::truncate(&mut bytes, 0);
+        bytes.push(&&b"xy"[..]).unwrap();
+        let col = ColumnBuilder::<&[u8]>::finish(&mut bytes).unwrap();
+        let par1_ir::IrData::Binary(bin) = col.data() else {
+            panic!("expected binary column");
+        };
+        assert_eq!(bin.len(), 1);
+        assert_eq!(bin.value(0), b"xy");
+
+        // FixedBytesBuilder (non-zero width and zero width).
+        let mut fixed = FixedBytesBuilder::<3>::default();
+        fixed.push(&[1, 2, 3]).unwrap();
+        fixed.push(&[4, 5, 6]).unwrap();
+        fixed.truncate(usize::MAX);
+        fixed.truncate(1);
+        fixed.push(&[7, 8, 9]).unwrap();
+        let col = fixed.finish().unwrap();
+        let par1_ir::IrData::Fixed {
+            values, width, len, ..
+        } = col.data()
+        else {
+            panic!("expected fixed-size binary");
+        };
+        assert_eq!((*width, *len), (3, 2));
+        assert_eq!(values.as_bytes(), &[1, 2, 3, 7, 8, 9]);
+
+        let mut zero_fixed = FixedBytesBuilder::<0>::default();
+        zero_fixed.push(&[]).unwrap();
+        zero_fixed.push(&[]).unwrap();
+        zero_fixed.truncate(1);
+        assert_eq!(zero_fixed.len(), 1);
+        assert_eq!(zero_fixed.finish().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn option_builder_truncate_preserves_validity_and_null_count() {
+        let is_null_at = |col: &IrColumn, i: usize| col.mask().is_some_and(|m| !m.is_valid(i));
+
+        // 1. Tail-scan branch (len > old_len - len) across 64-bit & 8-bit boundaries.
+        let mut opt = OptionBuilder::<PrimitiveBuilder<i32>>::default();
+        for i in 0..70 {
+            if i == 1 || i == 7 || i == 63 || i == 66 || i == 69 {
+                opt.push(&None).unwrap();
+            } else {
+                opt.push(&Some(i)).unwrap();
+            }
+        }
+        assert_eq!(opt.null_count, 5);
+        opt.truncate(usize::MAX);
+        assert_eq!(opt.len(), 70);
+        assert_eq!(opt.null_count, 5);
+
+        // Truncating 70 -> 65 drops nulls at 66 and 69, keeping nulls at 1, 7, 63.
+        opt.truncate(65);
+        assert_eq!(opt.len(), 65);
+        assert_eq!(opt.null_count, 3);
+        opt.push(&Some(650)).unwrap();
+        opt.push(&None).unwrap();
+        let col = opt.finish().unwrap();
+        assert_eq!(col.len(), 67);
+        assert_eq!(col.null_count(), 4);
+        for i in 0..67 {
+            let want_null = matches!(i, 1 | 7 | 63 | 66);
+            assert_eq!(is_null_at(&col, i), want_null, "index {i}");
+        }
+        let slice = col.as_scalar_slice::<i32>().unwrap();
+        assert_eq!(slice[65], 650);
+
+        // 2. Prefix-scan branch (len <= old_len - len): 70 -> 5 keeps only null at 1.
+        let mut opt = OptionBuilder::<PrimitiveBuilder<i32>>::default();
+        for i in 0..70 {
+            if i == 1 || i == 7 || i == 15 || i == 64 {
+                opt.push(&None).unwrap();
+            } else {
+                opt.push(&Some(i)).unwrap();
+            }
+        }
+        opt.truncate(5);
+        assert_eq!(opt.len(), 5);
+        assert_eq!(opt.null_count, 1);
+        opt.push(&Some(55)).unwrap();
+        opt.push(&None).unwrap();
+        let col = opt.finish().unwrap();
+        assert_eq!(col.len(), 7);
+        assert_eq!(col.null_count(), 2);
+        for i in 0..7 {
+            assert_eq!(is_null_at(&col, i), i == 1 || i == 6, "index {i}");
+        }
+
+        // 3. Truncating away every null restores the all-valid fast path (validity == None).
+        let mut opt = OptionBuilder::<PrimitiveBuilder<i32>>::default();
+        opt.push(&Some(1)).unwrap();
+        opt.push(&Some(2)).unwrap();
+        opt.push(&None).unwrap();
+        opt.push(&Some(4)).unwrap();
+        assert_eq!(opt.null_count, 1);
+        opt.truncate(2);
+        assert_eq!(opt.null_count, 0);
+        opt.push(&Some(3)).unwrap();
+        let col = opt.finish().unwrap();
+        assert_eq!(col.len(), 3);
+        assert_eq!(col.null_count(), 0);
+        assert!(col.validity().is_none());
+        assert_eq!(col.as_scalar_slice::<i32>(), Some(&[1, 2, 3][..]));
+
+        // 4. Truncate to 0 clears null_count and stale bits completely.
+        let mut opt = OptionBuilder::<PrimitiveBuilder<i32>>::default();
+        opt.push(&None).unwrap();
+        opt.push(&Some(10)).unwrap();
+        opt.truncate(0);
+        assert_eq!(opt.null_count, 0);
+        assert_eq!(opt.len(), 0);
+        opt.push(&Some(42)).unwrap();
+        let col = opt.finish().unwrap();
+        assert_eq!(col.len(), 1);
+        assert!(col.validity().is_none());
+        assert_eq!(col.as_scalar_slice::<i32>(), Some(&[42][..]));
+
+        // 5. Some -> None -> Err on nested ListBuilder, followed by Some and None.
+        let mut opt_list = OptionBuilder::<ListBuilder<DecimalBuilder<i128, 38, 0>>>::default();
+        opt_list.push(&Some(vec![1])).unwrap();
+        opt_list.push(&None::<Vec<i128>>).unwrap();
+        assert_invalid_input(opt_list.push(&Some(vec![999, i128::MAX])).unwrap_err(), 38);
+        opt_list.push(&Some(vec![2])).unwrap();
+        opt_list.push(&None::<Vec<i128>>).unwrap();
+        let col = ColumnBuilder::<Option<Vec<i128>>>::finish(&mut opt_list).unwrap();
+        assert_eq!(col.len(), 4);
+        assert_eq!(col.null_count(), 2);
+        assert!(!is_null_at(&col, 0));
+        assert!(is_null_at(&col, 1));
+        assert!(!is_null_at(&col, 2));
+        assert!(is_null_at(&col, 3));
+        let par1_ir::IrData::List { offsets, child } = col.data() else {
+            panic!("expected list column");
+        };
+        assert_eq!(offsets.as_slice(), &[0, 1, 1, 2, 2]);
+        assert_eq!(child.as_scalar_slice::<i128>(), Some(&[1, 2][..]));
+
+        // 6. Custom child builder that pushes before returning Err is still rolled back.
+        #[derive(Default)]
+        struct LeakyInner {
+            vals: Vec<i32>,
+        }
+        impl ColumnBuilder<i32> for LeakyInner {
+            fn reserve(&mut self, additional: usize) {
+                self.vals.reserve(additional);
+            }
+            fn push(&mut self, value: &i32) -> Result<()> {
+                self.vals.push(*value);
+                if *value < 0 {
+                    return Err(ParquetError::invalid_input("negative value"));
+                }
+                Ok(())
+            }
+            fn push_null_slot(&mut self) {
+                self.vals.push(0);
+            }
+            fn len(&self) -> usize {
+                self.vals.len()
+            }
+            fn truncate(&mut self, len: usize) {
+                self.vals.truncate(len);
+            }
+            fn finish(&mut self) -> Result<IrColumn> {
+                let vals = std::mem::take(&mut self.vals);
+                let len = vals.len();
+                Ok(IrColumn::from_typed(
+                    &IrType::Int32,
+                    IrBuf::from_vec(vals),
+                    0,
+                    len,
+                    None,
+                )?)
+            }
+        }
+        let mut opt_leaky = OptionBuilder::<LeakyInner>::default();
+        opt_leaky.push(&Some(1)).unwrap();
+        assert!(opt_leaky.push(&Some(-5)).is_err());
+        opt_leaky.push(&Some(2)).unwrap();
+        let col = opt_leaky.finish().unwrap();
+        assert_eq!(col.len(), 2);
+        assert_eq!(col.as_scalar_slice::<i32>(), Some(&[1, 2][..]));
+    }
+
+    #[test]
+    fn list_builder_rolls_back_on_element_error_and_overflow() {
+        // Vec<i128>: mid-list error must not leak prior elements into the next row.
+        let mut lists = ListBuilder::<DecimalBuilder<i128, 38, 0>>::default();
+        lists.push(&vec![1_i128]).unwrap();
+        assert_invalid_input(lists.push(&vec![999, i128::MAX]).unwrap_err(), 38);
+        lists.push(&vec![2_i128]).unwrap();
+        let col = ColumnBuilder::<Vec<i128>>::finish(&mut lists).unwrap();
+        let par1_ir::IrData::List { offsets, child } = col.data() else {
+            panic!("expected list column");
+        };
+        assert_eq!(offsets.as_slice(), &[0, 1, 2]);
+        assert_eq!(child.as_scalar_slice::<i128>(), Some(&[1, 2][..]));
+
+        // &[i128] slice impl.
+        let mut slices = ListBuilder::<DecimalBuilder<i128, 38, 0>>::default();
+        slices.push(&&[10_i128, 20][..]).unwrap();
+        assert_invalid_input(slices.push(&&[30, 40, i128::MIN][..]).unwrap_err(), 38);
+        slices.push(&&[50_i128][..]).unwrap();
+        let col = ColumnBuilder::<&[i128]>::finish(&mut slices).unwrap();
+        let par1_ir::IrData::List { offsets, child } = col.data() else {
+            panic!("expected list column");
+        };
+        assert_eq!(offsets.as_slice(), &[0, 2, 3]);
+        assert_eq!(child.as_scalar_slice::<i128>(), Some(&[10, 20, 50][..]));
+
+        // Nested Vec<Vec<i128>>.
+        let mut nested = ListBuilder::<ListBuilder<DecimalBuilder<i128, 38, 0>>>::default();
+        nested.push(&vec![vec![1_i128, 2]]).unwrap();
+        assert_invalid_input(
+            nested.push(&vec![vec![3], vec![4, i128::MAX]]).unwrap_err(),
+            38,
+        );
+        nested.push(&vec![vec![5_i128]]).unwrap();
+        let col = ColumnBuilder::<Vec<Vec<i128>>>::finish(&mut nested).unwrap();
+        let par1_ir::IrData::List { offsets, child } = col.data() else {
+            panic!("expected outer list");
+        };
+        assert_eq!(offsets.as_slice(), &[0, 1, 2]);
+        let par1_ir::IrData::List {
+            offsets: inner_offsets,
+            child: leaf,
+        } = child.data()
+        else {
+            panic!("expected inner list");
+        };
+        assert_eq!(inner_offsets.as_slice(), &[0, 2, 3]);
+        assert_eq!(leaf.as_scalar_slice::<i128>(), Some(&[1, 2, 5][..]));
+
+        // Synthetic offset overflow (both pre-check and post-loop jump) without large allocations.
+        #[derive(Default)]
+        struct SyntheticLenBuilder {
+            len: usize,
+            step: usize,
+            pushes: usize,
+            truncates: Vec<usize>,
+            fail_finish: bool,
+        }
+        impl ColumnBuilder<i32> for SyntheticLenBuilder {
+            fn reserve(&mut self, _additional: usize) {}
+            fn push(&mut self, _value: &i32) -> Result<()> {
+                self.pushes += 1;
+                self.len += self.step;
+                Ok(())
+            }
+            fn push_null_slot(&mut self) {
+                self.len += 1;
+            }
+            fn len(&self) -> usize {
+                self.len
+            }
+            fn truncate(&mut self, len: usize) {
+                self.truncates.push(len);
+                self.len = self.len.min(len);
+            }
+            fn finish(&mut self) -> Result<IrColumn> {
+                if self.fail_finish {
+                    return Err(ParquetError::invalid_input("synthetic finish failure"));
+                }
+                self.len = 0;
+                Ok(IrColumn::from_typed(
+                    &IrType::Int32,
+                    IrBuf::from_vec(Vec::<i32>::new()),
+                    0,
+                    0,
+                    None,
+                )?)
+            }
+        }
+
+        // Pre-check overflow: rejects before pushing any element.
+        let mut pre = ListBuilder {
+            offsets: vec![0, i32::MAX - 1],
+            child: SyntheticLenBuilder {
+                len: (i32::MAX - 1) as usize,
+                step: 1,
+                ..Default::default()
+            },
+        };
+        let err = pre.push(&vec![1, 2]).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+        assert_eq!(pre.child.pushes, 0);
+        assert_eq!(pre.offsets, vec![0, i32::MAX - 1]);
+
+        // Post-loop overflow: pushes elements, hits i32 overflow, and rolls child back.
+        let mut post = ListBuilder {
+            offsets: vec![0, i32::MAX - 2],
+            child: SyntheticLenBuilder {
+                len: (i32::MAX - 2) as usize,
+                step: 2,
+                ..Default::default()
+            },
+        };
+        let err = post.push(&vec![1, 2]).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+        assert_eq!(post.child.len, (i32::MAX - 2) as usize);
+        assert_eq!(post.child.truncates, vec![(i32::MAX - 2) as usize]);
+        assert_eq!(post.offsets, vec![0, i32::MAX - 2]);
+
+        // finish_col failure resets child to 0.
+        let mut fail_fin = ListBuilder {
+            offsets: vec![0, 2],
+            child: SyntheticLenBuilder {
+                len: 2,
+                step: 1,
+                fail_finish: true,
+                ..Default::default()
+            },
+        };
+        assert!(ColumnBuilder::<Vec<i32>>::finish(&mut fail_fin).is_err());
+        assert_eq!(fail_fin.child.len, 0);
+        assert_eq!(fail_fin.offsets, vec![0]);
+    }
+
+    #[test]
+    fn map_builder_rolls_back_on_key_value_error_and_overflow() {
+        // Mid-key failure in BTreeMap<i128, i32>.
+        let mut maps = MapBuilder::<DecimalBuilder<i128, 38, 0>, PrimitiveBuilder<i32>>::default();
+        maps.push(&BTreeMap::from([(1_i128, 10_i32)])).unwrap();
+        assert_invalid_input(
+            maps.push(&BTreeMap::from([(2_i128, 20), (i128::MAX, 99)]))
+                .unwrap_err(),
+            38,
+        );
+        maps.push(&BTreeMap::from([(3_i128, 30_i32)])).unwrap();
+        let col = ColumnBuilder::<BTreeMap<i128, i32>>::finish(&mut maps).unwrap();
+        let par1_ir::IrData::List { offsets, child } = col.data() else {
+            panic!("expected map list storage");
+        };
+        assert_eq!(offsets.as_slice(), &[0, 1, 2]);
+        let par1_ir::IrData::Struct { fields, .. } = child.data() else {
+            panic!("expected map entries struct");
+        };
+        assert_eq!(fields[0].as_scalar_slice::<i128>(), Some(&[1, 3][..]));
+        assert_eq!(fields[1].as_scalar_slice::<i32>(), Some(&[10, 30][..]));
+
+        // Mid-value failure in BTreeMap<i32, i128> (key pushed before value errors).
+        let mut val_maps =
+            MapBuilder::<PrimitiveBuilder<i32>, DecimalBuilder<i128, 38, 0>>::default();
+        val_maps.push(&BTreeMap::from([(1_i32, 10_i128)])).unwrap();
+        assert_invalid_input(
+            val_maps
+                .push(&BTreeMap::from([(2_i32, 20), (3, i128::MAX)]))
+                .unwrap_err(),
+            38,
+        );
+        val_maps.push(&BTreeMap::from([(4_i32, 40_i128)])).unwrap();
+        let col = ColumnBuilder::<BTreeMap<i32, i128>>::finish(&mut val_maps).unwrap();
+        let par1_ir::IrData::List { offsets, child } = col.data() else {
+            panic!("expected map list storage");
+        };
+        assert_eq!(offsets.as_slice(), &[0, 1, 2]);
+        let par1_ir::IrData::Struct { fields, .. } = child.data() else {
+            panic!("expected map entries struct");
+        };
+        assert_eq!(fields[0].as_scalar_slice::<i32>(), Some(&[1, 4][..]));
+        assert_eq!(fields[1].as_scalar_slice::<i128>(), Some(&[10, 40][..]));
+
+        // HashMap<String, Vec<i128>> nested mid-value failure.
+        let mut hash_maps =
+            MapBuilder::<StrBuilder, ListBuilder<DecimalBuilder<i128, 38, 0>>>::default();
+        hash_maps
+            .push(&HashMap::from([("a".to_string(), vec![1_i128])]))
+            .unwrap();
+        assert_invalid_input(
+            hash_maps
+                .push(&HashMap::from([
+                    ("b".to_string(), vec![2_i128]),
+                    ("c".to_string(), vec![3, i128::MAX]),
+                ]))
+                .unwrap_err(),
+            38,
+        );
+        hash_maps
+            .push(&HashMap::from([("d".to_string(), vec![4_i128])]))
+            .unwrap();
+        let col = ColumnBuilder::<HashMap<String, Vec<i128>>>::finish(&mut hash_maps).unwrap();
+        let par1_ir::IrData::List { offsets, child } = col.data() else {
+            panic!("expected map list storage");
+        };
+        assert_eq!(offsets.as_slice(), &[0, 1, 2]);
+        let par1_ir::IrData::Struct { fields, .. } = child.data() else {
+            panic!("expected map entries struct");
+        };
+        let par1_ir::IrData::Utf8(keys) = fields[0].data() else {
+            panic!("expected utf8 keys");
+        };
+        assert_eq!(keys.value(0), "a");
+        assert_eq!(keys.value(1), "d");
+        let par1_ir::IrData::List {
+            offsets: val_offsets,
+            child: val_leaf,
+        } = fields[1].data()
+        else {
+            panic!("expected list values");
+        };
+        assert_eq!(val_offsets.as_slice(), &[0, 1, 2]);
+        assert_eq!(val_leaf.as_scalar_slice::<i128>(), Some(&[1, 4][..]));
+
+        // Synthetic map offset overflow (pre-check and post-loop) + finish_col cleanup.
+        #[derive(Default)]
+        struct SyntheticMapChild {
+            len: usize,
+            step: usize,
+            pushes: usize,
+            fail_finish: bool,
+        }
+        impl ColumnBuilder<i32> for SyntheticMapChild {
+            fn reserve(&mut self, _additional: usize) {}
+            fn push(&mut self, _value: &i32) -> Result<()> {
+                self.pushes += 1;
+                self.len += self.step;
+                Ok(())
+            }
+            fn push_null_slot(&mut self) {
+                self.len += 1;
+            }
+            fn len(&self) -> usize {
+                self.len
+            }
+            fn truncate(&mut self, len: usize) {
+                self.len = self.len.min(len);
+            }
+            fn finish(&mut self) -> Result<IrColumn> {
+                if self.fail_finish {
+                    return Err(ParquetError::invalid_input("synthetic key finish failure"));
+                }
+                self.len = 0;
+                Ok(IrColumn::from_typed(
+                    &IrType::Int32,
+                    IrBuf::from_vec(Vec::<i32>::new()),
+                    0,
+                    0,
+                    None,
+                )?)
+            }
+        }
+
+        // Pre-check overflow.
+        let mut pre = MapBuilder {
+            offsets: vec![0, i32::MAX - 1],
+            keys: SyntheticMapChild {
+                len: (i32::MAX - 1) as usize,
+                step: 1,
+                ..Default::default()
+            },
+            values: SyntheticMapChild {
+                len: (i32::MAX - 1) as usize,
+                step: 1,
+                ..Default::default()
+            },
+        };
+        let err = pre.push(&BTreeMap::from([(1, 10), (2, 20)])).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+        assert_eq!(pre.keys.pushes, 0);
+        assert_eq!(pre.values.pushes, 0);
+        assert_eq!(pre.offsets, vec![0, i32::MAX - 1]);
+
+        // Post-loop overflow rolls back both keys and values.
+        let mut post = MapBuilder {
+            offsets: vec![0, i32::MAX - 2],
+            keys: SyntheticMapChild {
+                len: (i32::MAX - 2) as usize,
+                step: 2,
+                ..Default::default()
+            },
+            values: SyntheticMapChild {
+                len: (i32::MAX - 2) as usize,
+                step: 2,
+                ..Default::default()
+            },
+        };
+        let err = post.push(&BTreeMap::from([(1, 10), (2, 20)])).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+        assert_eq!(post.keys.len, (i32::MAX - 2) as usize);
+        assert_eq!(post.values.len, (i32::MAX - 2) as usize);
+        assert_eq!(post.offsets, vec![0, i32::MAX - 2]);
+
+        // finish_col failure on keys resets values too.
+        let mut fail_fin = MapBuilder {
+            offsets: vec![0, 2],
+            keys: SyntheticMapChild {
+                len: 2,
+                step: 1,
+                fail_finish: true,
+                ..Default::default()
+            },
+            values: SyntheticMapChild {
+                len: 2,
+                step: 1,
+                ..Default::default()
+            },
+        };
+        assert!(ColumnBuilder::<BTreeMap<i32, i32>>::finish(&mut fail_fin).is_err());
+        assert_eq!(fail_fin.keys.len, 0);
+        assert_eq!(fail_fin.values.len, 0);
+        assert_eq!(fail_fin.offsets, vec![0]);
     }
 }

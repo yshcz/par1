@@ -529,7 +529,12 @@ fn expand_named_struct_write(
         .map(|f| {
             let ident = f.ident;
             quote! {
-                #krate::ColumnBuilder::push(&mut self.#ident, &value.#ident)?;
+                if let ::std::result::Result::Err(__err) =
+                    #krate::ColumnBuilder::push(&mut self.#ident, &value.#ident)
+                {
+                    <Self as #krate::ColumnBuilder<#name #ty_generics>>::truncate(self, __prev_len);
+                    return ::std::result::Result::Err(__err);
+                }
             }
         })
         .collect();
@@ -544,6 +549,17 @@ fn expand_named_struct_write(
             }
         })
         .collect();
+    let truncate_stmts: Vec<TokenStream> = active
+        .iter()
+        .map(|f| {
+            let ident = f.ident;
+            let ty = f.ty;
+            let builder_ty = field_builder_ty(krate, ty, f.attrs.logical.as_ref());
+            quote! {
+                <#builder_ty as #krate::ColumnBuilder<#ty>>::truncate(&mut self.#ident, __len);
+            }
+        })
+        .collect();
     let push_slice_stmts: Vec<TokenStream> = active
         .iter()
         .map(|f| {
@@ -553,19 +569,34 @@ fn expand_named_struct_write(
             quote! {
                 <#builder_ty as #krate::ColumnBuilder<#ty>>::reserve(&mut self.#ident, rows.len());
                 for row in rows {
-                    #krate::ColumnBuilder::push(&mut self.#ident, &row.#ident)?;
+                    if let ::std::result::Result::Err(__err) =
+                        #krate::ColumnBuilder::push(&mut self.#ident, &row.#ident)
+                    {
+                        <Self as #krate::ColumnBuilder<#name #ty_generics>>::truncate(
+                            self,
+                            __prev_len,
+                        );
+                        return ::std::result::Result::Err(__err);
+                    }
                 }
             }
         })
         .collect();
-    let finish_cols: Vec<TokenStream> = active
+    let active_count = active.len();
+    let finish_col_stmts: Vec<TokenStream> = active
         .iter()
         .map(|f| {
             let ident = f.ident;
             let static_ty = replace_lifetimes_with_static(f.ty);
             let builder_ty = field_builder_ty(krate, &static_ty, f.attrs.logical.as_ref());
             quote! {
-                <#builder_ty as #krate::ColumnBuilder<#static_ty>>::finish(&mut self.#ident)?
+                match <#builder_ty as #krate::ColumnBuilder<#static_ty>>::finish(&mut self.#ident) {
+                    ::std::result::Result::Ok(__col) => cols.push(__col),
+                    ::std::result::Result::Err(__err) => {
+                        <Self as #krate::ColumnBuilder<#name #ty_generics>>::truncate(self, 0);
+                        return ::std::result::Result::Err(__err);
+                    }
+                }
             }
         })
         .collect();
@@ -592,8 +623,9 @@ fn expand_named_struct_write(
             }
 
             fn push(&mut self, value: &#name #ty_generics) -> #krate::__rt::Result<()> {
+                let __prev_len = self.__len;
                 #(#push_stmts)*
-                self.__len += 1;
+                self.__len = __prev_len + 1;
                 ::std::result::Result::Ok(())
             }
 
@@ -604,6 +636,13 @@ fn expand_named_struct_write(
 
             fn len(&self) -> usize {
                 self.__len
+            }
+
+            fn truncate(&mut self, __len: usize) {
+                if __len < self.__len {
+                    self.__len = __len;
+                }
+                #(#truncate_stmts)*
             }
 
             fn finish(&mut self) -> #krate::__rt::Result<#krate::__rt::ir::IrColumn> {
@@ -623,8 +662,9 @@ fn expand_named_struct_write(
                 if rows.is_empty() {
                     return ::std::result::Result::Ok(());
                 }
+                let __prev_len = self.__len;
                 #(#push_slice_stmts)*
-                self.__len += rows.len();
+                self.__len = __prev_len + rows.len();
                 ::std::result::Result::Ok(())
             }
 
@@ -632,7 +672,8 @@ fn expand_named_struct_write(
                 &mut self,
             ) -> #krate::__rt::Result<(::std::vec::Vec<#krate::__rt::ir::IrColumn>, usize)> {
                 let len = ::std::mem::take(&mut self.__len);
-                let cols = ::std::vec![#(#finish_cols),*];
+                let mut cols = ::std::vec::Vec::with_capacity(#active_count);
+                #(#finish_col_stmts)*
                 ::std::result::Result::Ok((cols, len))
             }
         }

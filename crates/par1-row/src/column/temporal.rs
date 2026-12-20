@@ -156,6 +156,11 @@ impl<T: DateRepr> ColumnBuilder<T> for DateBuilder<T> {
         self.inner.len()
     }
 
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        self.inner.truncate(len);
+    }
+
     fn finish(&mut self) -> Result<IrColumn> {
         self.inner.finish()
     }
@@ -256,6 +261,11 @@ impl<T: TimeRepr> ColumnBuilder<T> for TimeMillisBuilder<T> {
         self.inner.len()
     }
 
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        self.inner.truncate(len);
+    }
+
     fn finish(&mut self) -> Result<IrColumn> {
         self.inner.finish()
     }
@@ -308,6 +318,11 @@ impl<T: TimeRepr, U: SubSecUnit> ColumnBuilder<T> for Time64Builder<T, U> {
     #[inline]
     fn len(&self) -> usize {
         self.inner.len()
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        self.inner.truncate(len);
     }
 
     fn finish(&mut self) -> Result<IrColumn> {
@@ -491,6 +506,11 @@ impl<T: TimestampRepr, U: SubSecUnit> ColumnBuilder<T> for TimestampBuilder<T, U
     #[inline]
     fn len(&self) -> usize {
         self.inner.len()
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        self.inner.truncate(len);
     }
 
     fn finish(&mut self) -> Result<IrColumn> {

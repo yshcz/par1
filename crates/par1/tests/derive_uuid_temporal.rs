@@ -1254,3 +1254,57 @@ fn naive_time_readers_reject_utc_adjusted_time_columns() {
         "Vec<JiffTime> on LIST<TIME(MICROS, utc)>",
     );
 }
+
+#[test]
+fn temporal_partial_push_errors_roll_back_struct_and_list() {
+    use chrono::NaiveTime;
+    use jiff::Timestamp;
+    use par1::row::RowWriter;
+
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct TemporalRollbackRow {
+        id: i32,
+        times: Vec<NaiveTime>,
+        #[parquet(timestamp_ns)]
+        ts_ns: Option<Timestamp>,
+    }
+
+    let ok_time = NaiveTime::from_hms_opt(12, 30, 0).unwrap();
+    let leap_time = NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000).unwrap();
+    let ok_ts = Timestamp::from_second(1_700_000_000).unwrap();
+    // Year 3000 overflows signed i64 nanoseconds since 1970.
+    let overflow_ts: Timestamp = "3000-01-01T00:00:00Z".parse().unwrap();
+
+    let row0 = TemporalRollbackRow {
+        id: 1,
+        times: vec![ok_time],
+        ts_ns: Some(ok_ts),
+    };
+    let bad_leap = TemporalRollbackRow {
+        id: 2,
+        times: vec![ok_time, leap_time],
+        ts_ns: Some(ok_ts),
+    };
+    let bad_ts = TemporalRollbackRow {
+        id: 3,
+        times: vec![ok_time],
+        ts_ns: Some(overflow_ts),
+    };
+    let row1 = TemporalRollbackRow {
+        id: 4,
+        times: vec![NaiveTime::from_hms_opt(6, 0, 0).unwrap()],
+        ts_ns: None,
+    };
+
+    let mut w = RowWriter::<TemporalRollbackRow, _>::try_new(Vec::new()).unwrap();
+    w.write(&row0).unwrap();
+    assert!(w.write(&bad_leap).is_err());
+    assert!(w.write(&bad_ts).is_err());
+    assert!(w.write_slice(&[row1.clone(), bad_leap]).is_err());
+    assert_eq!(w.pending_rows(), 1);
+    w.write(&row1).unwrap();
+
+    let (_, buf) = w.finish_into_inner().unwrap();
+    let got: Vec<TemporalRollbackRow> = read_from_bytes(buf).unwrap();
+    assert_eq!(got, vec![row0, row1]);
+}
