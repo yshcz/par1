@@ -3,6 +3,7 @@
 use std::{io, sync::Arc};
 
 use crate::convert::{field_to_arrow, schema_to_arrow};
+use crate::schema::arrow_to_ir::hint_schema_from_arrow;
 use crate::schema::read::embedded_hint_schema;
 use crate::schema_from_arrow;
 use arrow_schema::{FieldRef, SchemaRef, TimeUnit};
@@ -592,6 +593,22 @@ impl ParquetFile {
         Self::from_native(self.native.with_requested_schema(&requested)?)
     }
 
+    /// Remaps the file's Parquet schema using `hint` as a non-binding Arrow
+    /// type and metadata hint, retaining the underlying footer, page indexes,
+    /// and [`SchemaOptions`] without copying them.
+    ///
+    /// Unlike [`Self::with_requested_schema`], this preserves the file's
+    /// Parquet schema structure and ignores incompatible field hints or
+    /// unsupported Arrow subtrees (such as unions) while applying compatible
+    /// leaf types, schema metadata, and field metadata (for example
+    /// `PARQUET:field_id` on Parquet files written without Thrift field ids)
+    /// to matching sibling fields. Any prior embedded `ARROW:schema` hint is
+    /// replaced by `hint`.
+    pub fn with_schema_hint(&self, hint: SchemaRef) -> Result<Self> {
+        let hint = hint_schema_from_arrow(&hint)?;
+        Self::from_native(self.native.with_hint_schema(&hint)?)
+    }
+
     /// The size in bytes of the file.
     pub fn file_size(&self) -> u64 {
         self.native.file_size()
@@ -685,5 +702,385 @@ impl MetadataLoader {
             .poll_metadata()?
             .map(|native| ParquetFile::from_opened(native, self.use_embedded_arrow_schema))
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use arrow_array::{
+        Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray, StructArray,
+    };
+    use arrow_schema::{DataType, Field, Fields, Schema, UnionFields, UnionMode};
+    use bytes::Bytes;
+    use par1_format::errors::ParquetErrorKind;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_writer::ArrowWriterOptions;
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+
+    use super::*;
+    use crate::reader::{ScanOptions, SparsePageIndex};
+    use crate::schema::PARQUET_FIELD_ID_META_KEY;
+    use crate::schema::depth::MAX_TYPE_DEPTH;
+
+    fn write_parquet_file(batch: &RecordBatch, skip_arrow_metadata: bool) -> Bytes {
+        let mut out = Vec::new();
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                "file.origin".to_owned(),
+                Some("parquet-kv".to_owned()),
+            )]))
+            .build();
+        let options = ArrowWriterOptions::new()
+            .with_properties(props)
+            .with_skip_arrow_metadata(skip_arrow_metadata);
+        let mut writer =
+            ArrowWriter::try_new_with_options(&mut out, batch.schema(), options).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+        Bytes::from(out)
+    }
+
+    fn sample_nested_batch() -> RecordBatch {
+        let meta_fields = Fields::from(vec![Field::new("tag", DataType::Utf8, true)]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("meta", DataType::Struct(meta_fields.clone()), true),
+        ]));
+        let meta_array = StructArray::try_new(
+            meta_fields,
+            vec![Arc::new(StringArray::from(vec![Some("alpha"), None]))],
+            None,
+        )
+        .unwrap();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(StringArray::from(vec![Some("alice"), Some("bob")])),
+                Arc::new(meta_array),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn with_schema_hint_attaches_field_ids_types_and_metadata_without_thrift_ids() {
+        let input = sample_nested_batch();
+        let bytes = write_parquet_file(&input, true);
+
+        let page_index = Arc::new(SparsePageIndex::default());
+        let file = ParquetFile::open(
+            &bytes,
+            OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+        )
+        .unwrap()
+        .with_page_index(Arc::clone(&page_index) as Arc<dyn PageIndexProvider>);
+
+        // The source file has no Thrift field ids and no embedded ARROW:schema.
+        assert!(file.arrow_schema().field(0).metadata().is_empty());
+        assert_eq!(file.arrow_schema().field(1).data_type(), &DataType::Utf8);
+        assert_eq!(file.footer().decoded_chunk_count(), Some(0));
+
+        let hint = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    "1".to_owned(),
+                )])),
+                Field::new("name", DataType::Utf8View, true).with_metadata(HashMap::from([
+                    (PARQUET_FIELD_ID_META_KEY.to_owned(), "2".to_owned()),
+                    ("custom.col".to_owned(), "yes".to_owned()),
+                ])),
+                Field::new(
+                    "meta",
+                    DataType::Struct(Fields::from(vec![
+                        Field::new("tag", DataType::LargeUtf8, true).with_metadata(HashMap::from(
+                            [(PARQUET_FIELD_ID_META_KEY.to_owned(), "4".to_owned())],
+                        )),
+                    ])),
+                    true,
+                )
+                .with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    "3".to_owned(),
+                )])),
+            ],
+            HashMap::from([
+                ("iceberg.schema".to_owned(), "v2".to_owned()),
+                // Parquet KV metadata takes precedence on collision.
+                ("file.origin".to_owned(), "hint-ignored".to_owned()),
+            ]),
+        ));
+
+        let hinted = file.with_schema_hint(hint).unwrap();
+
+        // Applying a schema hint decodes zero column chunks and shares footer + page index.
+        assert_eq!(hinted.footer().decoded_chunk_count(), Some(0));
+        assert_eq!(hinted.file_size(), file.file_size());
+        assert!(Arc::ptr_eq(
+            hinted.page_index().unwrap(),
+            file.page_index().unwrap()
+        ));
+
+        // Schema and field metadata + hinted Arrow types are preserved.
+        let schema = hinted.arrow_schema();
+        assert_eq!(
+            schema.metadata().get("iceberg.schema").map(String::as_str),
+            Some("v2")
+        );
+        assert_eq!(
+            schema.metadata().get("file.origin").map(String::as_str),
+            Some("parquet-kv")
+        );
+        assert_eq!(
+            schema
+                .field(0)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8View);
+        assert_eq!(
+            schema
+                .field(1)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            schema
+                .field(1)
+                .metadata()
+                .get("custom.col")
+                .map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            schema
+                .field(2)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("3")
+        );
+        let DataType::Struct(meta_children) = schema.field(2).data_type() else {
+            panic!("expected struct field");
+        };
+        assert_eq!(meta_children[0].data_type(), &DataType::LargeUtf8);
+        assert_eq!(
+            meta_children[0]
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("4")
+        );
+
+        // LeafMapping reflects the updated Arrow leaf fields as well.
+        assert_eq!(
+            hinted
+                .leaf_mapping()
+                .arrow_field_for_leaf(1)
+                .unwrap()
+                .data_type(),
+            &DataType::Utf8View
+        );
+        assert_eq!(
+            hinted
+                .leaf_mapping()
+                .arrow_field_for_leaf(2)
+                .unwrap()
+                .data_type(),
+            &DataType::LargeUtf8
+        );
+
+        // Reading through the hinted ParquetFile produces batches with the hinted types & metadata.
+        let batches: Vec<RecordBatch> = hinted
+            .scan(ScanOptions::default())
+            .unwrap()
+            .into_reader(bytes)
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert!(Arc::ptr_eq(batches[0].schema_ref(), hinted.arrow_schema()));
+        let names = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(names.value(0), "alice");
+        assert_eq!(names.value(1), "bob");
+        let meta = batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let tags = meta
+            .column(0)
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .unwrap();
+        assert_eq!(tags.value(0), "alpha");
+        assert!(tags.is_null(1));
+    }
+
+    #[test]
+    fn with_schema_hint_overrides_embedded_arrow_schema_and_keeps_schema_options() {
+        let embedded_schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::LargeUtf8, true),
+            ],
+            HashMap::from([("embedded.only".to_owned(), "old".to_owned())]),
+        ));
+        let input = RecordBatch::try_new(
+            Arc::clone(&embedded_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(LargeStringArray::from(vec![Some("x"), Some("y")])),
+            ],
+        )
+        .unwrap();
+        let bytes = write_parquet_file(&input, false);
+
+        let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+        if cfg!(feature = "ipc") {
+            assert_eq!(
+                file.arrow_schema().field(1).data_type(),
+                &DataType::LargeUtf8
+            );
+            assert_eq!(
+                file.arrow_schema()
+                    .metadata()
+                    .get("embedded.only")
+                    .map(String::as_str),
+                Some("old")
+            );
+        }
+
+        let override_hint = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8View, true),
+            ],
+            HashMap::from([("caller.hint".to_owned(), "new".to_owned())]),
+        ));
+        let hinted = file.with_schema_hint(override_hint).unwrap();
+        assert!(std::ptr::eq(
+            hinted.footer().as_decoded().unwrap(),
+            file.footer().as_decoded().unwrap()
+        ));
+        assert_eq!(
+            hinted.arrow_schema().field(1).data_type(),
+            &DataType::Utf8View
+        );
+        assert_eq!(
+            hinted
+                .arrow_schema()
+                .metadata()
+                .get("caller.hint")
+                .map(String::as_str),
+            Some("new")
+        );
+        assert!(
+            !hinted
+                .arrow_schema()
+                .metadata()
+                .contains_key("embedded.only")
+        );
+        assert!(
+            !hinted
+                .arrow_schema()
+                .metadata()
+                .contains_key(crate::schema::ARROW_SCHEMA_META_KEY)
+        );
+
+        // SchemaOptions (such as force_view_types) remain active when applying a hint.
+        let forced_view = ParquetFile::open(
+            &bytes,
+            OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true)),
+        )
+        .unwrap();
+        let plain_hint = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let still_view = forced_view.with_schema_hint(plain_hint).unwrap();
+        assert_eq!(
+            still_view.arrow_schema().field(1).data_type(),
+            &DataType::Utf8View
+        );
+    }
+
+    #[test]
+    fn with_schema_hint_ignores_unsupported_subtrees_incompatible_types_and_mismatched_names() {
+        let input = sample_nested_batch();
+        let bytes = write_parquet_file(&input, true);
+        let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+        // Unsupported Union on field 0 and incompatible Int64 on field 2 do not prevent
+        // sibling field 1 from receiving its Utf8View type and field-id hint.
+        let union_fields =
+            UnionFields::try_new([0], [Field::new("v", DataType::Int64, false)]).unwrap();
+        let mixed_hint = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Union(union_fields, UnionMode::Dense), false),
+            Field::new("name", DataType::Utf8View, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_owned(),
+                "42".to_owned(),
+            )])),
+            Field::new("meta", DataType::Int64, true),
+        ]));
+        let hinted = file.with_schema_hint(mixed_hint).unwrap();
+        assert_eq!(hinted.arrow_schema().field(0).data_type(), &DataType::Int64);
+        assert_eq!(
+            hinted.arrow_schema().field(1).data_type(),
+            &DataType::Utf8View
+        );
+        assert_eq!(
+            hinted
+                .arrow_schema()
+                .field(1)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("42")
+        );
+        assert!(matches!(
+            hinted.arrow_schema().field(2).data_type(),
+            DataType::Struct(_)
+        ));
+
+        // Mismatched top-level field count / names are ignored without error.
+        let mismatched = Arc::new(Schema::new(vec![Field::new(
+            "different",
+            DataType::Utf8View,
+            true,
+        )]));
+        let unchanged = file.with_schema_hint(mismatched).unwrap();
+        assert_eq!(unchanged.arrow_schema(), file.arrow_schema());
+    }
+
+    #[test]
+    fn with_schema_hint_rejects_excessive_nesting_depth() {
+        let input = sample_nested_batch();
+        let bytes = write_parquet_file(&input, true);
+        let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+        let mut deep = Field::new("leaf", DataType::Int64, true);
+        for _ in 0..MAX_TYPE_DEPTH {
+            deep = Field::new("wrap", DataType::List(Arc::new(deep)), true);
+        }
+        let deep_hint = Arc::new(Schema::new(vec![deep]));
+        let err = file.with_schema_hint(deep_hint).unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "expected InvalidInput for deep hint, got {err:?}"
+        );
     }
 }
