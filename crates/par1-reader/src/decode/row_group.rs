@@ -110,6 +110,7 @@ impl DecodeState {
         &mut self,
         win: RowWindow,
         budget: &mut RowBudget,
+        pool: Option<&mut BufPool>,
     ) -> Result<WindowOutcome> {
         let cur_len = win.sel.len();
         let survivors = win.sel.selected_count();
@@ -119,26 +120,32 @@ impl DecodeState {
         }
         let (skip_off, take_n) =
             self.commit_window_survivors(survivors, win.filter_accounted, budget);
-        self.skip_undecoded_and_advance(&win, cur_len, survivors);
+        let accounted = self.skip_undecoded_and_advance(&win, cur_len, survivors);
         if take_n == 0 {
             return Ok(WindowOutcome::Skipped);
         }
         if self.is_zero_column() {
             return Ok(WindowOutcome::ProjectionNone(take_n));
         }
-        let batch = self.emit_window(win, skip_off, take_n, survivors)?;
+        if !accounted {
+            self.metrics.decode.rows_decoded += take_n as u64;
+        }
+        let batch = self.emit_window(win, skip_off, take_n, survivors, pool)?;
         Ok(WindowOutcome::Batch(batch))
     }
 
-    /// Takes decoded columns and compacts them once into a native batch.
+    /// Takes decoded columns and compacts them once into a native batch,
+    /// appending any configured virtual columns.
     fn emit_window(
         &self,
         win: RowWindow,
         skip: usize,
         take: usize,
         survivors: usize,
+        pool: Option<&mut BufPool>,
     ) -> Result<IrBatch> {
         let RowWindow {
+            rg_start,
             sel,
             columns: win_columns,
             ..
@@ -153,7 +160,7 @@ impl DecodeState {
         debug_assert_eq!(emit_sel.selected_count(), take);
 
         let output_columns = self.output_columns();
-        let mut columns = Vec::with_capacity(output_columns);
+        let mut columns = Vec::with_capacity(self.output_plan.total_columns());
         for (win_col, column) in win_columns
             .into_iter()
             .zip(&*self.columns)
@@ -176,6 +183,16 @@ impl DecodeState {
                 }
             };
             columns.push(column);
+        }
+        if let Some(vplan) = self.output_plan.virtual_columns() {
+            vplan.materialize_into(
+                self.row_group,
+                rg_start,
+                emit_sel,
+                output_columns,
+                pool,
+                &mut columns,
+            )?;
         }
         Ok(IrBatch::try_new(Arc::clone(self.schema()), columns, take)?)
     }
@@ -259,6 +276,10 @@ impl RowGroupDecoder {
             init.batch_size.max(1)
         };
         let window_rows = init.window_rows.max(1);
+        let estimated_decode_state_bytes = init
+            .output_plan
+            .virtual_columns()
+            .map_or(0, |v| v.row_bytes().saturating_mul(initial_batch_rows));
 
         Self {
             state: DecodeState {
@@ -269,7 +290,7 @@ impl RowGroupDecoder {
                 selected_ordinal: 0,
                 cursor,
                 output_plan: init.output_plan,
-                estimated_decode_state_bytes: 0,
+                estimated_decode_state_bytes,
                 estimated_leaves: Vec::new(),
                 started: false,
                 metrics: RowGroupMetrics::default(),
@@ -323,7 +344,7 @@ impl RowGroupDecoder {
         let mut decoder = Self::new(RowGroupInit {
             row_group: 0,
             selection: RowSelection::all(len),
-            output_plan: OutputPlan::new(schema, col_count),
+            output_plan: OutputPlan::new(schema, col_count, None),
             columns,
             batch_size,
             batch_bytes: 16 * 1024 * 1024,
@@ -382,8 +403,21 @@ impl RowGroupDecoder {
     /// delivery.
     pub(crate) fn replace_unstarted_selection(&mut self, selection: &RowSelection) {
         debug_assert!(!self.state.started && self.active_window.is_none());
+        let old_batch_rows = self.state.initial_batch_rows;
         let cursor = SelectionCursor::new(selection.clone());
-        self.state.initial_batch_rows = cursor.remaining_selected().min(self.state.batch_size);
+        let new_batch_rows = cursor.remaining_selected().min(self.state.batch_size);
+        if new_batch_rows != old_batch_rows
+            && let Some(vplan) = self.state.output_plan.virtual_columns()
+        {
+            let old_vbytes = vplan.row_bytes().saturating_mul(old_batch_rows);
+            let new_vbytes = vplan.row_bytes().saturating_mul(new_batch_rows);
+            self.state.estimated_decode_state_bytes = self
+                .state
+                .estimated_decode_state_bytes
+                .saturating_sub(old_vbytes)
+                .saturating_add(new_vbytes);
+        }
+        self.state.initial_batch_rows = new_batch_rows;
         self.state.cursor = cursor;
     }
 
@@ -901,7 +935,10 @@ impl RowGroupDecoder {
                 )?;
             }
 
-            let batch = match self.state.commit_and_emit_window(win, budget)? {
+            let batch = match self
+                .state
+                .commit_and_emit_window(win, budget, pool.as_deref_mut())?
+            {
                 WindowOutcome::Empty | WindowOutcome::Skipped => continue,
                 WindowOutcome::ProjectionNone(rows) => {
                     self.state.output.carry_projection_none(rows);

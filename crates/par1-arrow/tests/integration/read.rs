@@ -785,30 +785,12 @@ fn simple_file_with(rows: usize, row_group_rows: usize, dictionary: bool) -> Byt
     Bytes::from(out)
 }
 
-fn nyi_message(metadata: ParquetFile, options: ScanOptions) -> String {
-    match metadata.scan(options) {
-        Err(e) => match e.into_kind() {
-            par1_arrow::reader::ParquetErrorKind::NYI(m) => m.into_owned(),
-            other => panic!("not NYI: {other:?}"),
-        },
-        other => panic!("not NYI: {other:?}"),
-    }
-}
-
 #[test]
-fn settings_not_built_yet_are_nyi() {
+fn supported_and_invalid_scan_options() {
     let meta = ParquetFile::open(&simple_file(10, 4), OpenOptions::default()).unwrap();
-    let cases = [(
-        ScanOptions::new().with_virtual_columns(vec![VirtualColumn::row_number("rn")]),
-        "with_virtual_columns",
-    )];
-    for (options, named) in cases {
-        let m = nyi_message(meta.clone(), options);
-        assert!(m.contains(named), "{m}");
-    }
 
-    // Supported settings, including filters, partial row selections,
-    // FilterFirst, and byte budgets, build.
+    // Supported settings, including virtual columns, filters, partial row
+    // selections, FilterFirst, and byte budgets, build cleanly.
     let filter = Filter::Pred {
         column: ColumnSelector::Name("id".into()),
         pred: Predicate::IsNotNull,
@@ -816,6 +798,10 @@ fn settings_not_built_yet_are_nyi() {
     };
     let decoder = meta.scan(
         ScanOptions::new()
+            .with_virtual_columns(vec![
+                VirtualColumn::row_number("rn"),
+                VirtualColumn::row_group_index("rg"),
+            ])
             .with_filter(filter.clone())
             .with_filters([filter])
             .with_rows(Rows::builder().row_group(0, [1..2, 3..4]).build())

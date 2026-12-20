@@ -118,16 +118,16 @@ impl ParquetFile {
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
     /// when `options` does not fit the file: a [`Columns`](crate::Columns)
     /// selection or [`Rows`](crate::Rows) row group that does not exist, an
-    /// out-of-bounds row index or mismatched mask length, an invalid
-    /// [`Filter`](crate::Filter) target or scalar, or a zero
+    /// out-of-bounds row index or mismatched mask length, a
+    /// [`VirtualColumn`](crate::VirtualColumn) field with a mismatched type,
+    /// an invalid [`Filter`](crate::Filter) target or scalar, or a zero
     /// [`ScanOptions::with_batch_size`], [`ScanOptions::with_batch_bytes`], or
     /// [`ScanOptions::with_window_bytes`].
     ///
     /// Returns
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
-    /// naming it, for unimplemented features: a projected or filter column with
-    /// definition or repetition levels deeper than 255, or
-    /// [`ScanOptions::with_virtual_columns`].
+    /// naming it, for unimplemented features such as a projected or filter
+    /// column with definition or repetition levels deeper than 255.
     pub fn scan(&self, options: ScanOptions) -> Result<ParquetScan> {
         ParquetScan::try_new(self.clone(), options)
     }
@@ -203,9 +203,12 @@ impl ParquetFile {
 /// only the dictionary prefix (if any) and selected data pages are fetched.
 ///
 /// A read that projects no column ([`Columns::None`](crate::Columns::None))
-/// yields one batch of no columns per surviving row group (decoding only
-/// filter-referenced columns when filters are active):
-/// [`ScanOptions::with_batch_size`] does not split zero-column batches.
+/// without virtual columns yields one batch of no columns per surviving row
+/// group (decoding only filter-referenced columns when filters are active):
+/// [`ScanOptions::with_batch_size`] does not split zero-column batches. When
+/// virtual columns are configured alongside [`Columns::None`](crate::Columns::None),
+/// [`ScanOptions::with_batch_size`] and [`ScanOptions::with_batch_bytes`] split
+/// synthesized batches as usual while performing zero physical output column I/O.
 ///
 /// # Errors
 ///

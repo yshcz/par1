@@ -86,8 +86,13 @@ pub enum Columns {
     #[default]
     All,
     /// No column of the file: for a row count, or virtual columns only.
-    /// The read yields one batch of no columns per surviving row group,
-    /// whatever the batch size (see [`ParquetScan`](crate::ParquetScan)).
+    /// Without virtual columns, the read yields one batch of no columns per
+    /// surviving row group, whatever the batch size (see
+    /// [`ParquetScan`](crate::ParquetScan)). When virtual columns are
+    /// configured, batches follow
+    /// [`ScanOptions::with_batch_size`](crate::ScanOptions::with_batch_size)
+    /// and [`ScanOptions::with_batch_bytes`](crate::ScanOptions::with_batch_bytes)
+    /// with zero physical output column I/O.
     None,
     /// Top-level fields of the output schema by name (the Parquet names,
     /// unless a requested schema renamed them).
@@ -407,19 +412,23 @@ fn read_leaves(mapping: &SchemaMapping, found: Vec<usize>, out: &mut Vec<usize>)
     out.len() > before
 }
 
-/// A column the reader synthesizes instead of reading from the file, appended
-/// after the file's columns.
+/// A column synthesized by the reader instead of read from Parquet column
+/// chunks, appended in registration order after the projected physical
+/// columns.
 ///
-/// Not implemented yet: configuring virtual columns on
-/// [`ScanOptions`](crate::ScanOptions) currently returns
-/// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
+/// Coordinates are file-global and 0-based, derived from the file's row-group
+/// metadata regardless of pruning, [`Rows`] subsetting or reordering, or row
+/// selections. Values are always non-null; the field's name, nullability flag,
+/// and metadata (such as extension type metadata) are preserved in the output
+/// schema, while its [`IrType`] must match the variant's fixed type
+/// ([`IrType::Int64`] for [`Self::RowNumber`], [`IrType::Int32`] for
+/// [`Self::RowGroupIndex`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {
-    /// The 0-based row number in the file, a non-null [`IrType::Int64`] column.
-    /// The field may carry caller metadata (such as an extension type).
+    /// The file-global 0-based row number ([`IrType::Int64`]).
     RowNumber(IrField),
-    /// The 0-based row group index, a non-null [`IrType::Int32`] column.
+    /// The file-global 0-based row group index ([`IrType::Int32`]).
     RowGroupIndex(IrField),
 }
 
@@ -432,6 +441,14 @@ impl VirtualColumn {
     /// [`VirtualColumn::RowGroupIndex`] named `name`.
     pub fn row_group_index(name: impl Into<String>) -> Self {
         Self::RowGroupIndex(IrField::new(name, IrType::Int32, false))
+    }
+
+    /// The output schema field declared for this virtual column.
+    #[inline]
+    pub(crate) fn field(&self) -> &IrField {
+        match self {
+            Self::RowNumber(field) | Self::RowGroupIndex(field) => field,
+        }
     }
 }
 

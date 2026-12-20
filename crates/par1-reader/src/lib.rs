@@ -98,10 +98,11 @@
 //! codecs. `flate2-rust_backend` is also available for GZIP.
 //!
 //! The reader supports data pages v1 and v2, nested projection, dictionary
-//! and view output, optional page CRC-32 checks, strict or lossy UTF-8
-//! handling ([`Utf8Mode`]), and `PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_*`,
-//! and `BYTE_STREAM_SPLIT` encodings. Encryption, Variant, Geometry,
-//! Geography, `ALP`, and virtual columns are currently unsupported.
+//! and view output, virtual columns ([`VirtualColumn`]), optional page CRC-32
+//! checks, strict or lossy UTF-8 handling ([`Utf8Mode`]), and `PLAIN`,
+//! `RLE_DICTIONARY`, `RLE`, `DELTA_*`, and `BYTE_STREAM_SPLIT` encodings.
+//! Encryption, Variant, Geometry, Geography, and `ALP` are currently
+//! unsupported.
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 
@@ -189,6 +190,8 @@ const _: () = {
     send::<ScanOptions>();
     clone::<Columns>();
     send_sync_static::<Columns>();
+    clone::<VirtualColumn>();
+    send_sync_static::<VirtualColumn>();
     clone::<Rows>();
     send_sync_static::<Rows>();
     clone::<RowsBuilder>();

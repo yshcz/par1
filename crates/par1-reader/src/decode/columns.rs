@@ -645,14 +645,15 @@ impl DecodeState {
 
     /// Accounts `pending_skips += cur_len` for every column NOT decoded in
     /// `win`, updates `orig_rg_cursor`, `selected_ordinal`, and `rows_decoded`,
-    /// and reclaims compressed bytes of sparse pages now behind every active
-    /// cursor.
+    /// reclaims compressed bytes of sparse pages now behind every active
+    /// cursor, and returns whether `rows_decoded` was already accounted for
+    /// this window.
     pub(super) fn skip_undecoded_and_advance(
         &mut self,
         win: &RowWindow,
         cur_len: usize,
         survivors: usize,
-    ) {
+    ) -> bool {
         if let Some(open) = self.stage.as_open_mut() {
             for (cursor, col) in open.columns.iter_mut().zip(&win.columns) {
                 if col.is_undecoded() {
@@ -660,15 +661,19 @@ impl DecodeState {
                 }
             }
         }
-        if !win.filter_accounted {
+        let accounted = if win.filter_accounted {
+            true
+        } else {
             let any_decoded = win.peeked || win.columns.iter().any(|c| !c.is_undecoded());
             if any_decoded {
                 self.metrics.decode.rows_decoded += cur_len as u64;
             }
-        }
+            any_decoded
+        };
         self.orig_rg_cursor += cur_len;
         self.selected_ordinal += survivors;
         self.reclaim_consumed_sparse_pages();
+        accounted
     }
 
     /// Keeps the supplied bounds, preserving filter progress in any tail.
