@@ -1766,4 +1766,40 @@ mod tests {
                 .unwrap_or_else(|err| panic!("unexpected error for `{valid}`: {err}"));
         }
     }
+
+    #[test]
+    fn default_expr_parses_string_prefixed_and_stringified_expressions() {
+        let valid = [
+            "struct R { id: i32, #[parquet(default = \"unknown\".to_string())] s: String }",
+            "struct R { id: i32, #[parquet(default = \"fallback\".into())] s: String }",
+            "struct R { id: i32, #[parquet(default = \"a\".to_owned())] s: String }",
+            "struct R { id: i32, #[parquet(default = \"a\".to_string() + \"b\")] s: String }",
+            "struct R { id: i32, #[parquet(default = \"abc\".len() as i32)] n: i32 }",
+            "struct R { id: i32, #[parquet(default = \"hello\" == \"world\")] b: bool }",
+            "struct R { id: i32, #[parquet(default = \"unknown\".to_string(), rename = \"lbl\", field_id = 5)] s: String }",
+            "struct R<'a> { id: i32, #[parquet(default = (\"hello\"))] s: &'a str }",
+            "struct R { id: i32, #[parquet(default = r#\"raw\"#.to_string())] s: String }",
+            "struct R { id: i32, #[parquet(default = \"my_fn()\")] n: i32 }",
+            "struct R { id: i32, #[parquet(default = \"42\")] n: i32 }",
+            "struct R<'a> { id: i32, #[parquet(default = \"\\\"literal\\\"\")] s: &'a str }",
+            "struct R { id: i32, #[parquet(default = \"String::from(\\\"x\\\")\")] s: String }",
+            "struct R { id: i32, #[parquet(skip, default = \"skipped\".to_owned())] s: String }",
+        ];
+
+        for src in valid {
+            for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+                expand_src(src, mode)
+                    .unwrap_or_else(|err| panic!("unexpected error for `{src}`: {err}"));
+            }
+        }
+
+        // Invalid standalone stringified expression still fails with a parse error.
+        let invalid = "struct R { id: i32, #[parquet(default = \"not valid @@\")] n: i32 }";
+        for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+            assert!(
+                expand_src(invalid, mode).is_err(),
+                "expected parse error for `{invalid}`"
+            );
+        }
+    }
 }

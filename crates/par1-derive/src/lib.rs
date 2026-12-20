@@ -104,9 +104,10 @@
 //!   Reads resolve the column by `field_id` and `T::cols()` addresses it by
 //!   `field_id`.
 //! - `default` or `default = <expr>`: if the column is missing when reading a
-//!   file, populates the field with `Default::default()` or `<expr>` (also
-//!   accepts a stringified expression `default = "<expr>"`). Also supplies the
-//!   value for `skip` fields on read.
+//!   file, populates the field with `Default::default()` or `<expr>` (a
+//!   standalone string literal `default = "<expr>"` is parsed as a stringified
+//!   expression; parenthesize `default = ("...")` for a literal `&'static str`).
+//!   Also supplies the value for `skip` fields on read.
 //! - `skip`: excludes the field from the Parquet schema, writes, and
 //!   `T::cols()`; populated via `Default::default()` or `default = <expr>` on
 //!   read. Cannot be combined with `rename`, `field_id`, logical types, or
