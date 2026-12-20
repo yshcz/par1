@@ -189,8 +189,8 @@
 //! separate [`par1-arrow`] and [`par1-object-store`] crates rather than
 //! feature flags on `par1`.
 //!
-//! Parquet Modular Encryption, `ALP`, Variant, Geometry, Geography, virtual
-//! columns, and content-defined chunking are currently unsupported.
+//! Parquet Modular Encryption, `ALP`, Variant, Geometry, Geography, and
+//! content-defined chunking are currently unsupported.
 //!
 //! # Modules
 //!

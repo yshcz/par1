@@ -206,6 +206,7 @@ const _: () = {
     send_sync_static::<SchemaOptions>();
     send_static::<ScanOptions>();
     send_sync_static::<Columns>();
+    send_sync_static::<VirtualColumn>();
     send_sync_static::<Rows>();
     send_sync_static::<RowsBuilder>();
     send_sync_static::<GroupRows>();
@@ -219,6 +220,7 @@ const _: () = {
     clone::<SchemaOptions>();
     clone::<ScanOptions>();
     clone::<Columns>();
+    clone::<VirtualColumn>();
     clone::<Rows>();
     clone::<RowsBuilder>();
     clone::<GroupRows>();

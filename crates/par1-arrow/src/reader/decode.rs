@@ -27,15 +27,16 @@ impl ParquetFile {
     /// when `options` does not fit the file: a [`Columns`] selection or
     /// [`Rows`] row group that does not exist, an out-of-bounds row index or
     /// mismatched [`BooleanBuffer`](arrow_buffer::BooleanBuffer) mask length,
-    /// an invalid [`Filter`] target or scalar, or a zero
-    /// [`ScanOptions::with_batch_size`], [`ScanOptions::with_batch_bytes`], or
+    /// a [`VirtualColumn`] field with a mismatched
+    /// [`DataType`](arrow_schema::DataType), an invalid [`Filter`] target or
+    /// scalar, or a zero [`ScanOptions::with_batch_size`],
+    /// [`ScanOptions::with_batch_bytes`], or
     /// [`ScanOptions::with_window_bytes`].
     ///
     /// Returns
     /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
-    /// naming it, for unimplemented features: a projected or filter column with
-    /// definition or repetition levels deeper than 255, or
-    /// [`ScanOptions::with_virtual_columns`].
+    /// naming it, for unimplemented features such as a projected or filter
+    /// column with definition or repetition levels deeper than 255.
     pub fn scan(&self, options: ScanOptions) -> Result<ParquetScan> {
         ParquetScan::try_new(self.clone(), options)
     }
@@ -123,8 +124,12 @@ impl ParquetScan {
     fn try_new(file: ParquetFile, options: ScanOptions) -> Result<Self> {
         let native = file.native.scan(options.try_into_native()?)?;
 
-        // An unprojected read retains the native file's schema. Its Arrow
-        // counterpart was already assembled when opening that file.
+        // An unprojected read without virtual columns retains the native file's
+        // schema, whose Arrow counterpart was already assembled when opening
+        // that file. When projected or extended with virtual columns, rebuild
+        // the converter from `native.schema()`, which already incorporates
+        // embedded Arrow schema hints and preserves physical field and schema
+        // metadata alongside the appended virtual fields.
         let converter = if Arc::ptr_eq(native.schema(), file.native.schema()) {
             ArrowBatchConverter::with_schemas(
                 Arc::clone(native.schema()),
@@ -356,6 +361,7 @@ impl ParquetScan {
 pub struct ScanOptions {
     native: par1_reader::ScanOptions,
     rows: Rows,
+    virtual_columns: Vec<VirtualColumn>,
     filters: Vec<Filter>,
 }
 
@@ -377,15 +383,19 @@ impl ScanOptions {
         self
     }
 
-    /// Appends virtual `columns` after the file's columns.
+    /// Appends virtual `columns` in registration order after the projected file
+    /// columns.
     ///
-    /// Not implemented yet: passing any virtual column causes reader
-    /// construction to return
-    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
+    /// Coordinates are file-global and 0-based regardless of pruning, [`Rows`]
+    /// subsetting or reordering, or row selections. Each column's
+    /// [`Field`](arrow_schema::Field) must match the variant's fixed
+    /// [`DataType`](arrow_schema::DataType) (`Int64` for
+    /// [`VirtualColumn::RowNumber`], `Int32` for
+    /// [`VirtualColumn::RowGroupIndex`]); otherwise [`ParquetFile::scan`]
+    /// returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
-        self.native = self
-            .native
-            .with_virtual_columns(columns.into_iter().map(Into::into).collect());
+        self.virtual_columns = columns;
         self
     }
 
@@ -439,8 +449,8 @@ impl ScanOptions {
     /// The most rows per batch (default: 8192). Passing `0` fails
     /// [`ParquetFile::scan`] with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
-    /// Does not apply to a read of no columns ([`Columns::None`]), which
-    /// yields one batch per surviving row group.
+    /// Does not apply to a read of no columns ([`Columns::None`] without
+    /// virtual columns), which yields one batch per surviving row group.
     pub fn with_batch_size(mut self, rows: usize) -> Self {
         self.native = self.native.with_batch_size(rows);
         self
@@ -490,6 +500,14 @@ impl ScanOptions {
 
     fn try_into_native(self) -> Result<par1_reader::ScanOptions> {
         let mut native = self.native.with_rows(self.rows.try_into_native()?);
+        if !self.virtual_columns.is_empty() {
+            let virtual_columns = self
+                .virtual_columns
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<Vec<_>>>()?;
+            native = native.with_virtual_columns(virtual_columns);
+        }
         if !self.filters.is_empty() {
             native = native.with_filters(self.filters.into_iter().map(Filter::into_native));
         }

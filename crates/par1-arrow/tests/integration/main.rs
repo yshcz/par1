@@ -16,3 +16,4 @@ mod read_corpus;
 mod reference_eval;
 mod selective_decode;
 mod traps;
+mod virtual_columns;

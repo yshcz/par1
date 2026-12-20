@@ -24,7 +24,7 @@ The project is in early development. Public APIs may change.
 - [x] Column projection and pruning via statistics, page indexes, and Bloom filters
 - [x] Filter pushdown with late materialization
 - [x] Zero-copy string/binary views and byte-budgeted batching
-- [ ] Virtual columns
+- [x] Virtual columns
 
 ### Writer
 
