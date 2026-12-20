@@ -289,6 +289,7 @@ impl ContainerAttrs {
 #[derive(Default)]
 pub struct VariantAttrs {
     pub rename: Option<String>,
+    pub rename_span: Option<Span>,
 }
 
 impl VariantAttrs {
@@ -297,15 +298,19 @@ impl VariantAttrs {
         for_each_parquet_arg(attrs, |input: ParseStream<'_>| {
             let key: Ident = input.parse()?;
             match key.to_string().as_str() {
-                "rename" => parse_once(
-                    &mut out.rename,
-                    key.span(),
-                    "duplicate `rename` attribute",
-                    || {
-                        let _: Token![=] = input.parse()?;
-                        Ok(input.parse::<LitStr>()?.value())
-                    },
-                ),
+                "rename" => {
+                    parse_once(
+                        &mut out.rename,
+                        key.span(),
+                        "duplicate `rename` attribute",
+                        || {
+                            let _: Token![=] = input.parse()?;
+                            Ok(input.parse::<LitStr>()?.value())
+                        },
+                    )?;
+                    out.rename_span = Some(key.span());
+                    Ok(())
+                }
                 other => Err(Error::new(
                     key.span(),
                     format!("unknown enum variant attribute `parquet({other})`"),

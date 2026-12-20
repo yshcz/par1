@@ -232,6 +232,41 @@ fn expand_named_struct(
         ));
     }
 
+    let mut seen_names: std::collections::HashMap<&str, &Ident> =
+        std::collections::HashMap::with_capacity(active.len());
+    let mut seen_field_ids: std::collections::HashMap<i32, &Ident> =
+        std::collections::HashMap::new();
+    for field in &active {
+        if let Some(prev) = seen_names.insert(field.col_name.as_str(), field.ident) {
+            let span = field
+                .attrs
+                .rename_span
+                .unwrap_or_else(|| field.ident.span());
+            return Err(Error::new(
+                span,
+                format!(
+                    "duplicate Parquet column name {:?} on field `{}` (already used by `{prev}`)",
+                    field.col_name, field.ident
+                ),
+            ));
+        }
+        if let Some(id) = field.attrs.field_id
+            && let Some(prev) = seen_field_ids.insert(id, field.ident)
+        {
+            let span = field
+                .attrs
+                .field_id_span
+                .unwrap_or_else(|| field.ident.span());
+            return Err(Error::new(
+                span,
+                format!(
+                    "duplicate Parquet field_id {id} on field `{}` (already used by `{prev}`)",
+                    field.ident
+                ),
+            ));
+        }
+    }
+
     // Validate `sort_by` top-level field names and map to Parquet column names.
     let mut sort_column_tokens = Vec::with_capacity(container.sort_by.len());
     for item in &container.sort_by {
@@ -1105,6 +1140,8 @@ fn expand_unit_enum(
         ));
     }
     let mut variants = Vec::with_capacity(data_enum.variants.len());
+    let mut seen_wires: std::collections::HashMap<String, &Ident> =
+        std::collections::HashMap::with_capacity(data_enum.variants.len());
     for variant in &data_enum.variants {
         if !matches!(variant.fields, Fields::Unit) {
             return Err(Error::new(
@@ -1118,6 +1155,16 @@ fn expand_unit_enum(
             vattrs.rename.as_deref(),
             container.rename_all,
         );
+        if let Some(prev) = seen_wires.insert(wire.clone(), &variant.ident) {
+            let span = vattrs.rename_span.unwrap_or_else(|| variant.ident.span());
+            return Err(Error::new(
+                span,
+                format!(
+                    "duplicate Parquet enum wire name {wire:?} on variant `{}` (already used by `{prev}`)",
+                    variant.ident
+                ),
+            ));
+        }
         variants.push((&variant.ident, wire));
     }
 
@@ -1605,6 +1652,118 @@ mod tests {
                 expand_src(src, mode)
                     .unwrap_or_else(|err| panic!("unexpected error for `{src}`: {err}"));
             }
+        }
+    }
+
+    #[test]
+    fn named_struct_rejects_duplicate_wire_names_and_sibling_field_ids() {
+        let cases = [
+            (
+                "#[parquet(rename_all = \"lowercase\")] struct Dup { foo_bar: i32, foobar: i32 }",
+                "duplicate Parquet column name \"foobar\"",
+            ),
+            (
+                "#[parquet(rename_all = \"camelCase\")] struct Dup { foo_bar: i32, fooBar: i32 }",
+                "duplicate Parquet column name \"fooBar\"",
+            ),
+            (
+                "struct Dup { #[parquet(rename = \"x\")] a: i32, x: i32 }",
+                "duplicate Parquet column name \"x\"",
+            ),
+            (
+                "struct Dup { x: i32, #[parquet(rename = \"x\")] a: i32 }",
+                "duplicate Parquet column name \"x\"",
+            ),
+            (
+                "struct Dup { #[parquet(rename = \"same\")] a: i32, #[parquet(rename = \"same\")] b: i32 }",
+                "duplicate Parquet column name \"same\"",
+            ),
+            (
+                "struct Dup { r#type: i32, #[parquet(rename = \"type\")] kind: i32 }",
+                "duplicate Parquet column name \"type\"",
+            ),
+            (
+                "struct Dup { #[parquet(field_id = 7)] a: i32, #[parquet(field_id = 7)] b: i32 }",
+                "duplicate Parquet field_id 7",
+            ),
+            (
+                "struct Dup { #[parquet(rename = \"x\", field_id = 1)] a: i32, #[parquet(rename = \"x\", field_id = 2)] b: i32 }",
+                "duplicate Parquet column name \"x\"",
+            ),
+        ];
+
+        for (src, expected) in cases {
+            for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+                let err = expand_src(src, mode)
+                    .expect_err(&format!("expected error for `{src}`"))
+                    .to_string();
+                assert!(
+                    err.contains(expected),
+                    "for `{src}`, expected error containing `{expected}`, got `{err}`"
+                );
+            }
+        }
+
+        // Skipped fields do not participate in wire-name collision checks.
+        let allowed = [
+            "struct OkSkip { #[parquet(skip)] x: i32, #[parquet(rename = \"x\")] y: i32 }",
+            "#[parquet(rename_all = \"lowercase\")] struct OkSkipRenameAll { #[parquet(skip)] foo_bar: i32, foobar: i32 }",
+            "struct OkRaw { r#type: i32, kind: i32 }",
+        ];
+        for src in allowed {
+            for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+                expand_src(src, mode)
+                    .unwrap_or_else(|err| panic!("unexpected error for `{src}`: {err}"));
+            }
+        }
+    }
+
+    #[test]
+    fn unit_enum_rejects_duplicate_wire_names() {
+        let cases = [
+            (
+                "#[parquet(rename_all = \"lowercase\")] enum Dup { FooBar, Foobar }",
+                "duplicate Parquet enum wire name \"foobar\"",
+            ),
+            (
+                "#[parquet(rename_all = \"snake_case\")] enum Dup { FooBar, Foo_Bar }",
+                "duplicate Parquet enum wire name \"foo_bar\"",
+            ),
+            (
+                "enum Dup { #[parquet(rename = \"B\")] A, B }",
+                "duplicate Parquet enum wire name \"B\"",
+            ),
+            (
+                "enum Dup { A, #[parquet(rename = \"A\")] B }",
+                "duplicate Parquet enum wire name \"A\"",
+            ),
+            (
+                "enum Dup { #[parquet(rename = \"same\")] A, #[parquet(rename = \"same\")] B }",
+                "duplicate Parquet enum wire name \"same\"",
+            ),
+            (
+                "enum Dup { r#type, #[parquet(rename = \"type\")] Kind }",
+                "duplicate Parquet enum wire name \"type\"",
+            ),
+        ];
+
+        for (src, expected) in cases {
+            for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+                let err = expand_src(src, mode)
+                    .expect_err(&format!("expected error for `{src}`"))
+                    .to_string();
+                assert!(
+                    err.contains(expected),
+                    "for `{src}`, expected error containing `{expected}`, got `{err}`"
+                );
+            }
+        }
+
+        // Distinct wire names remain valid.
+        let valid = "#[parquet(rename_all = \"lowercase\")] enum OkEnum { Foo, #[parquet(rename = \"bar_custom\")] Bar }";
+        for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+            expand_src(valid, mode)
+                .unwrap_or_else(|err| panic!("unexpected error for `{valid}`: {err}"));
         }
     }
 }
