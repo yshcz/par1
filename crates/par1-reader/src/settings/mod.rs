@@ -349,6 +349,13 @@ pub(crate) fn resolve_columns(
                                 )));
                             }
                         }
+                        ColumnSelector::RowNumber | ColumnSelector::RowGroupIndex => {
+                            return Err(ParquetError::invalid_input_fmt(format_args!(
+                                "Virtual column selector {selector:?} cannot be used in output \
+                                 Columns; configure it with ScanOptions::with_virtual_columns \
+                                 instead"
+                            )));
+                        }
                         _ => {
                             return crate::nyi(format_args!("ColumnSelector variant {selector:?}"));
                         }

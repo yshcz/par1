@@ -134,7 +134,7 @@ pub use file::{
 };
 pub use filter::{
     BatchFilter, ColumnCondition, ColumnFilter, ColumnSelector, ColumnStep, DynamicFilter, Filter,
-    FilterOrder, Predicate, ScalarValue, col,
+    FilterOrder, Predicate, ScalarValue, col, row_group_index, row_number,
 };
 pub use io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,

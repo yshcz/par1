@@ -302,7 +302,11 @@ pub(super) fn active_column_index_leaves(filters: &FilterRuntime) -> Vec<usize> 
         match prog {
             FilterProg::Pred { pred, .. } => leaves.push(pred.target.leaf),
             FilterProg::Dynamic { target, .. } => leaves.push(target.leaf),
-            FilterProg::Column { .. } | FilterProg::Batch { .. } => {}
+            FilterProg::Column { .. }
+            | FilterProg::Batch { .. }
+            | FilterProg::VirtualPred { .. }
+            | FilterProg::VirtualDynamic { .. }
+            | FilterProg::VirtualColumn { .. } => {}
         }
     }
     par1_ir::sort::sort_usize(&mut leaves);

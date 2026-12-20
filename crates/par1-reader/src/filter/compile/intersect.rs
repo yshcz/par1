@@ -7,8 +7,8 @@ use par1_ir::column::Int256;
 
 use super::bind_float::{canonical_zero_f16, canonical_zero_f32};
 use super::{
-    BytesPred, CmpPred, CompiledPred, CompiledPredKind, F16, FloatPred, OrdPred, PruneCaps,
-    TypedPred, fixed_byte_width, for_each_int_pred,
+    BytesPred, CmpPred, CompiledPred, CompiledPredKind, CompiledVirtualPred, F16, FloatPred,
+    OrdPred, PruneCaps, TypedPred, VirtualPredKind, fixed_byte_width, for_each_int_pred,
 };
 
 impl CompiledPred {
@@ -191,6 +191,43 @@ impl CompiledPred {
         }
 
         for_each_int_pred!(intersect_i256_arms)
+    }
+}
+
+impl CompiledVirtualPred {
+    /// Conjunction (`self AND other`) when `self.target == other.target`.
+    pub(crate) fn intersect(&self, other: &Self) -> Option<Self> {
+        if self.target != other.target {
+            return None;
+        }
+        let (a, b) = match (&self.kind, &other.kind) {
+            (VirtualPredKind::AlwaysFalse, _) | (_, VirtualPredKind::AlwaysFalse) => {
+                return Some(Self {
+                    target: self.target,
+                    kind: VirtualPredKind::AlwaysFalse,
+                });
+            }
+            (VirtualPredKind::AlwaysTrue, _) => return Some(other.clone()),
+            (_, VirtualPredKind::AlwaysTrue) => return Some(self.clone()),
+            (VirtualPredKind::Ord(a), VirtualPredKind::Ord(b)) => (a, b),
+        };
+        let wa = a.map(|v| Int256::from_i128(i128::from(v)));
+        let wb = b.map(|v| Int256::from_i128(i128::from(v)));
+        let merged = intersect_ord_i256(
+            &wa,
+            &wb,
+            Int256::from_i128(i128::from(i64::MIN)),
+            Int256::from_i128(i128::from(i64::MAX)),
+        )?;
+        let kind = match merged {
+            CmpMerge::Empty => VirtualPredKind::AlwaysFalse,
+            CmpMerge::Full => VirtualPredKind::AlwaysTrue,
+            CmpMerge::Pred(p) => VirtualPredKind::Ord(p.map(|v| v.low as i64)),
+        };
+        Some(Self {
+            target: self.target,
+            kind,
+        })
     }
 }
 

@@ -14,6 +14,7 @@ pub(crate) mod page_index;
 mod stat_columns;
 pub(crate) mod stats;
 pub(crate) mod trust;
+pub(crate) mod virtual_cols;
 
 #[cfg(test)]
 mod tests;

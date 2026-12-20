@@ -146,7 +146,10 @@ pub use par1_derive::{ParquetRead, ParquetRow, ParquetSchema, ParquetWrite};
 pub use par1_format::F16;
 pub use par1_format::errors::{ParquetError, Result};
 pub use par1_ir::pred;
-pub use par1_ir::pred::{ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col};
+pub use par1_ir::pred::{
+    ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col, row_group_index,
+    row_number,
+};
 #[cfg(feature = "reader")]
 pub use reader::{AsyncRowReader, RowReader, read_file, read_from_bytes, resolve_columns};
 #[cfg(feature = "writer")]

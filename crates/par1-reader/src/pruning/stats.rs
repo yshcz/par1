@@ -92,12 +92,26 @@ pub(crate) fn prune_stats_pred(
 }
 
 /// Prunes `row_group` against footer statistics for every filter in `plan`.
+#[cfg(test)]
 pub(crate) fn prune_row_group(
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
     plan: &FilterPlan,
     policy: StatisticsTrustPolicy,
+) -> Result<RowGroupStatsPrune> {
+    prune_row_group_with_matched(footer, row_group, rg_chunks, plan, policy, &[])
+}
+
+/// Prunes `row_group` against footer statistics for every filter in `plan`,
+/// honoring `pre_matched` flags already proven by zero-I/O virtual pruning.
+pub(crate) fn prune_row_group_with_matched(
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
+    plan: &FilterPlan,
+    policy: StatisticsTrustPolicy,
+    pre_matched: &[bool],
 ) -> Result<RowGroupStatsPrune> {
     let filter_count = plan.filters().len();
     let mut matched_filters = vec![false; filter_count];
@@ -178,7 +192,17 @@ pub(crate) fn prune_row_group(
                     }
                 }
             }
-            FilterProg::Column { .. } | FilterProg::Batch { .. } => {
+            FilterProg::VirtualPred { id, .. } => {
+                if pre_matched.get(*id).copied().unwrap_or(false) {
+                    matched_filters[*id] = true;
+                } else {
+                    all_matched = false;
+                }
+            }
+            FilterProg::VirtualDynamic { .. }
+            | FilterProg::VirtualColumn { .. }
+            | FilterProg::Column { .. }
+            | FilterProg::Batch { .. } => {
                 all_matched = false;
             }
         }

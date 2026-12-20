@@ -230,6 +230,11 @@ pub struct ParquetScan {
     columns: Arc<[BoundColumn]>,
     filter_plan: Option<Arc<FilterPlan>>,
     filter_bindings: Arc<[FilterBinding]>,
+    /// Fallback 0-based file row offsets `0..=max_planned_rg` populated ONLY
+    /// when virtual row-number filters are active AND whole-file caching on
+    /// `ParquetFooter::row_index_offsets()` fails (e.g. corrupt unplanned
+    /// trailing row group); empty on all normal paths.
+    filter_row_offsets: Box<[i64]>,
     chunk_options: ChunkOptions,
     /// Whether chunk ranges get the PARQUET-816 padding.
     pad_chunks: bool,
@@ -278,6 +283,7 @@ impl ParquetScan {
             columns,
             filter_plan,
             filter_bindings,
+            filter_row_offsets,
             plan,
         } = build_scan(file, options)?;
 
@@ -302,6 +308,7 @@ impl ParquetScan {
             columns,
             filter_plan,
             filter_bindings,
+            filter_row_offsets,
             chunk_options,
             pad_chunks,
             plan,
@@ -834,6 +841,29 @@ impl ParquetScan {
         }
         self.rg_chunks.clear();
         self.lazy_page_index.clear();
+    }
+
+    /// Returns the 0-based file-global starting row index of `row_group` when
+    /// virtual row-number filters are active, or `0` when none exist.
+    pub(super) fn filter_file_row_offset(&self, row_group: usize) -> i64 {
+        if !self
+            .filter_plan
+            .as_ref()
+            .is_some_and(|plan| plan.has_row_number_filters())
+        {
+            return 0;
+        }
+        if let Some(&offset) = self.filter_row_offsets.get(row_group) {
+            return offset;
+        }
+        if let Ok(offsets) = self.file.footer().row_index_offsets()
+            && let Some(&offset) = offsets.get(row_group)
+        {
+            return offset;
+        }
+        self.output_plan
+            .virtual_columns()
+            .map_or(0, |vc| vc.file_row_offset(row_group))
     }
 
     /// The number of rows of `row_group`, per the footer.

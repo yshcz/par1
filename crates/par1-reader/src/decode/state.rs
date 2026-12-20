@@ -199,13 +199,17 @@ impl BoundColumn {
 /// Pre-resolved column index binding for one compiled filter program.
 #[derive(Debug, Clone)]
 pub(crate) enum FilterBinding {
-    /// Single-column filter (`Pred`, `Column`, `Dynamic`): reads
+    /// Single-column physical filter (`Pred`, `Column`, `Dynamic`): reads
     /// `BoundColumn[col_idx]` and walks `struct_path` (empty for flat leaves).
     Single {
         col_idx: usize,
         struct_path: Vec<usize>,
     },
-    /// Multi-column `Filter::Batch`: assembles a native batch in projection order.
+    /// Single-column virtual filter (`VirtualPred`, `VirtualDynamic`,
+    /// `VirtualColumn`): references no physical [`BoundColumn`].
+    Virtual,
+    /// Multi-column `Filter::Batch`: assembles a native batch with physical
+    /// `col_indices` followed by any virtual columns stored on `FilterProg::Batch`.
     Batch {
         schema: Arc<IrSchema>,
         col_indices: Vec<usize>,
