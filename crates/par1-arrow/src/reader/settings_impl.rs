@@ -12,7 +12,8 @@ use arrow_schema::{DataType, Field, FieldRef};
 use par1_ir::schema::{IrField, IrType};
 
 use super::{
-    ColumnCondition, ColumnSelector, Columns, DynamicFilter, Predicate, Result, filter_adapter,
+    ColumnCondition, ColumnSelector, Columns, DynamicFilter, ParquetError, Predicate, Result,
+    filter_adapter,
 };
 
 /// Opaque single-column filter hook evaluated over an Arrow array or its
@@ -173,46 +174,66 @@ impl fmt::Debug for Filter {
     }
 }
 
-/// A column supplied by the reader rather than read from the file.
+/// A column synthesized by the reader instead of read from Parquet column
+/// chunks, appended in registration order after the projected physical
+/// columns.
 ///
-/// Not implemented yet: configuring virtual columns on
-/// [`ScanOptions::with_virtual_columns`](super::ScanOptions::with_virtual_columns)
-/// currently returns
-/// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
+/// Coordinates are file-global and 0-based, derived from the file's row-group
+/// metadata regardless of pruning, [`Rows`] subsetting or reordering, or row
+/// selections. Values are always non-null; the field's name, nullability flag,
+/// and metadata (such as extension metadata or `PARQUET:field_id`) are
+/// preserved in the output schema, while its [`DataType`] must match the
+/// variant (`DataType::Int64` for [`Self::RowNumber`], `DataType::Int32` for
+/// [`Self::RowGroupIndex`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {
-    /// The 0-based row number in the file, a non-null `Int64` column.
+    /// The file-global 0-based row number (`DataType::Int64`).
     RowNumber(FieldRef),
-    /// The 0-based row group index, a non-null `Int32` column.
+    /// The file-global 0-based row group index (`DataType::Int32`).
     RowGroupIndex(FieldRef),
 }
 
 impl VirtualColumn {
-    /// Names a virtual row-number column.
+    /// Names a non-null virtual row-number column (`DataType::Int64`).
     pub fn row_number(name: impl Into<String>) -> Self {
         Self::RowNumber(Arc::new(Field::new(name, DataType::Int64, false)))
     }
 
-    /// Names a virtual row-group index column.
+    /// Names a non-null virtual row-group index column (`DataType::Int32`).
     pub fn row_group_index(name: impl Into<String>) -> Self {
         Self::RowGroupIndex(Arc::new(Field::new(name, DataType::Int32, false)))
     }
 }
 
-impl From<VirtualColumn> for par1_reader::settings::VirtualColumn {
-    fn from(value: VirtualColumn) -> Self {
-        // The two virtual columns have fixed physical types; retain the
-        // caller's name, nullability and extension metadata.
-        let field = |field: &Field, ty| {
-            IrField::new(field.name(), ty, field.is_nullable())
-                .with_metadata(field.metadata().clone())
+impl TryFrom<VirtualColumn> for par1_reader::settings::VirtualColumn {
+    type Error = ParquetError;
+
+    fn try_from(value: VirtualColumn) -> Result<Self> {
+        let checked = |field: &Field, expected: &DataType, ir_ty: IrType, variant: &str| {
+            if field.data_type() != expected {
+                return Err(ParquetError::invalid_input_fmt(format_args!(
+                    "VirtualColumn::{variant} field {:?} must have type {expected}, got {}",
+                    field.name(),
+                    field.data_type()
+                )));
+            }
+            Ok(IrField::new(field.name(), ir_ty, field.is_nullable())
+                .with_metadata(field.metadata().clone()))
         };
         match value {
-            VirtualColumn::RowNumber(arrow) => Self::RowNumber(field(&arrow, IrType::Int64)),
-            VirtualColumn::RowGroupIndex(arrow) => {
-                Self::RowGroupIndex(field(&arrow, IrType::Int32))
-            }
+            VirtualColumn::RowNumber(arrow) => Ok(Self::RowNumber(checked(
+                &arrow,
+                &DataType::Int64,
+                IrType::Int64,
+                "RowNumber",
+            )?)),
+            VirtualColumn::RowGroupIndex(arrow) => Ok(Self::RowGroupIndex(checked(
+                &arrow,
+                &DataType::Int32,
+                IrType::Int32,
+                "RowGroupIndex",
+            )?)),
         }
     }
 }
