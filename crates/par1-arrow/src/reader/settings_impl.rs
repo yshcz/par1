@@ -11,6 +11,7 @@ use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, FieldRef};
 use par1_ir::schema::{IrField, IrType};
 
+use super::virtual_type::{ParsedVirtualColumn, parse_virtual_column_field};
 use super::{
     ColumnCondition, ColumnSelector, Columns, DynamicFilter, ParquetError, Predicate, Result,
     filter_adapter,
@@ -178,31 +179,78 @@ impl fmt::Debug for Filter {
 /// chunks, appended in registration order after the projected physical
 /// columns.
 ///
-/// Coordinates are file-global and 0-based, derived from the file's row-group
-/// metadata regardless of pruning, [`Rows`] subsetting or reordering, or row
-/// selections. Values are always non-null; the field's name, nullability flag,
-/// and metadata (such as extension metadata or `PARQUET:field_id`) are
-/// preserved in the output schema, while its [`DataType`] must match the
-/// variant (`DataType::Int64` for [`Self::RowNumber`], `DataType::Int32` for
-/// [`Self::RowGroupIndex`]).
+/// Coordinates are file-global and 0-based (shifted by `offset` for
+/// [`Self::RowNumber`]), derived from the file's row-group metadata regardless
+/// of pruning, [`Rows`] subsetting or reordering, or row selections. Values are
+/// always non-null; the field's name, nullability flag, and metadata (such as
+/// `parquet.virtual.*` extension metadata or `PARQUET:field_id`) are preserved
+/// in the output schema, while its [`DataType`] must be [`DataType::Int64`] for
+/// both [`Self::RowNumber`] and [`Self::RowGroupIndex`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {
-    /// The file-global 0-based row number (`DataType::Int64`).
-    RowNumber(FieldRef),
-    /// The file-global 0-based row group index (`DataType::Int32`).
+    /// The file-global row number (`DataType::Int64`), shifted by `offset`
+    /// (`0` yields 0-based file-global row indices).
+    RowNumber {
+        /// Output Arrow schema field (must have [`DataType::Int64`]).
+        field: FieldRef,
+        /// Signed starting offset added to every 0-based file row index.
+        offset: i64,
+    },
+    /// The file-global 0-based row group index (`DataType::Int64`).
     RowGroupIndex(FieldRef),
 }
 
 impl VirtualColumn {
-    /// Names a non-null virtual row-number column (`DataType::Int64`).
+    /// Names a non-null 0-based virtual row-number column (`DataType::Int64`).
     pub fn row_number(name: impl Into<String>) -> Self {
-        Self::RowNumber(Arc::new(Field::new(name, DataType::Int64, false)))
+        Self::row_number_with_offset(name, 0)
     }
 
-    /// Names a non-null virtual row-group index column (`DataType::Int32`).
+    /// Names a non-null virtual row-number column (`DataType::Int64`) shifted
+    /// by `offset`.
+    pub fn row_number_with_offset(name: impl Into<String>, offset: i64) -> Self {
+        Self::RowNumber {
+            field: Arc::new(Field::new(name, DataType::Int64, false)),
+            offset,
+        }
+    }
+
+    /// Names a non-null virtual row-group index column (`DataType::Int64`).
     pub fn row_group_index(name: impl Into<String>) -> Self {
-        Self::RowGroupIndex(Arc::new(Field::new(name, DataType::Int32, false)))
+        Self::RowGroupIndex(Arc::new(Field::new(name, DataType::Int64, false)))
+    }
+
+    /// Returns the output schema field declared for this virtual column.
+    #[inline]
+    pub fn field(&self) -> &FieldRef {
+        match self {
+            Self::RowNumber { field, .. } | Self::RowGroupIndex(field) => field,
+        }
+    }
+
+    /// Returns the starting offset for [`Self::RowNumber`], or `None` for
+    /// [`Self::RowGroupIndex`].
+    #[inline]
+    pub const fn row_number_offset(&self) -> Option<i64> {
+        match self {
+            Self::RowNumber { offset, .. } => Some(*offset),
+            Self::RowGroupIndex(_) => None,
+        }
+    }
+}
+
+impl TryFrom<&FieldRef> for VirtualColumn {
+    type Error = ParquetError;
+
+    fn try_from(field: &FieldRef) -> Result<Self> {
+        match parse_virtual_column_field(field.as_ref())? {
+            ParsedVirtualColumn::RowNumber => Ok(Self::RowNumber {
+                field: Arc::clone(field),
+                offset: 0,
+            }),
+            ParsedVirtualColumn::RowGroupIndex => Ok(Self::RowGroupIndex(Arc::clone(field))),
+        }
     }
 }
 
@@ -210,30 +258,27 @@ impl TryFrom<VirtualColumn> for par1_reader::settings::VirtualColumn {
     type Error = ParquetError;
 
     fn try_from(value: VirtualColumn) -> Result<Self> {
-        let checked = |field: &Field, expected: &DataType, ir_ty: IrType, variant: &str| {
-            if field.data_type() != expected {
+        let checked = |field: &Field, variant: &str| {
+            if *field.data_type() != DataType::Int64 {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
-                    "VirtualColumn::{variant} field {:?} must have type {expected}, got {}",
+                    "VirtualColumn::{variant} field {:?} must have type Int64, got {}",
                     field.name(),
                     field.data_type()
                 )));
             }
-            Ok(IrField::new(field.name(), ir_ty, field.is_nullable())
-                .with_metadata(field.metadata().clone()))
+            Ok(
+                IrField::new(field.name(), IrType::Int64, field.is_nullable())
+                    .with_metadata(field.metadata().clone()),
+            )
         };
         match value {
-            VirtualColumn::RowNumber(arrow) => Ok(Self::RowNumber(checked(
-                &arrow,
-                &DataType::Int64,
-                IrType::Int64,
-                "RowNumber",
-            )?)),
-            VirtualColumn::RowGroupIndex(arrow) => Ok(Self::RowGroupIndex(checked(
-                &arrow,
-                &DataType::Int32,
-                IrType::Int32,
-                "RowGroupIndex",
-            )?)),
+            VirtualColumn::RowNumber { field, offset } => Ok(Self::RowNumber {
+                field: checked(&field, "RowNumber")?,
+                offset,
+            }),
+            VirtualColumn::RowGroupIndex(field) => {
+                Ok(Self::RowGroupIndex(checked(&field, "RowGroupIndex")?))
+            }
         }
     }
 }

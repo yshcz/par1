@@ -416,38 +416,109 @@ fn read_leaves(mapping: &SchemaMapping, found: Vec<usize>, out: &mut Vec<usize>)
 /// chunks, appended in registration order after the projected physical
 /// columns.
 ///
-/// Coordinates are file-global and 0-based, derived from the file's row-group
-/// metadata regardless of pruning, [`Rows`] subsetting or reordering, or row
-/// selections. Values are always non-null; the field's name, nullability flag,
-/// and metadata (such as extension type metadata) are preserved in the output
-/// schema, while its [`IrType`] must match the variant's fixed type
-/// ([`IrType::Int64`] for [`Self::RowNumber`], [`IrType::Int32`] for
-/// [`Self::RowGroupIndex`]).
+/// Underlying coordinates are file-global and 0-based, derived from the file's
+/// row-group metadata regardless of pruning, [`Rows`] subsetting or reordering,
+/// or row selections. For [`Self::RowNumber`], `offset` shifts only the
+/// materialized row-number values (`offset + file_row_offset + row_in_group`),
+/// while [`Rows`] coordinates remain 0-based and file-local. Any signed `i64`
+/// `offset` is permitted as long as every planned row's shifted value stays
+/// within `i64::MIN..=i64::MAX`.
+///
+/// Values are always non-null; the field's name, nullability flag, and
+/// metadata (such as extension type metadata) are preserved in the output
+/// schema, while its [`IrType`] must be [`IrType::Int64`] for both
+/// [`Self::RowNumber`] and [`Self::RowGroupIndex`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {
-    /// The file-global 0-based row number ([`IrType::Int64`]).
-    RowNumber(IrField),
-    /// The file-global 0-based row group index ([`IrType::Int32`]).
+    /// The file-global row number ([`IrType::Int64`]), shifted by `offset`
+    /// (`0` yields 0-based file-global row indices).
+    RowNumber {
+        /// Output schema field (must have [`IrType::Int64`]).
+        field: IrField,
+        /// Signed starting offset added to each 0-based file-global row number.
+        offset: i64,
+    },
+    /// The file-global 0-based row group index ([`IrType::Int64`]).
     RowGroupIndex(IrField),
 }
 
 impl VirtualColumn {
-    /// [`VirtualColumn::RowNumber`] named `name`.
+    /// [`VirtualColumn::RowNumber`] named `name` with starting offset `0`.
     pub fn row_number(name: impl Into<String>) -> Self {
-        Self::RowNumber(IrField::new(name, IrType::Int64, false))
+        Self::row_number_with_offset(name, 0)
+    }
+
+    /// [`VirtualColumn::RowNumber`] named `name` with starting `offset`.
+    pub fn row_number_with_offset(name: impl Into<String>, offset: i64) -> Self {
+        Self::RowNumber {
+            field: IrField::new(name, IrType::Int64, false),
+            offset,
+        }
     }
 
     /// [`VirtualColumn::RowGroupIndex`] named `name`.
     pub fn row_group_index(name: impl Into<String>) -> Self {
-        Self::RowGroupIndex(IrField::new(name, IrType::Int32, false))
+        Self::RowGroupIndex(IrField::new(name, IrType::Int64, false))
     }
 
     /// The output schema field declared for this virtual column.
     #[inline]
-    pub(crate) fn field(&self) -> &IrField {
+    pub fn field(&self) -> &IrField {
         match self {
-            Self::RowNumber(field) | Self::RowGroupIndex(field) => field,
+            Self::RowNumber { field, .. } | Self::RowGroupIndex(field) => field,
+        }
+    }
+
+    /// The starting offset for [`Self::RowNumber`], or `None` for
+    /// [`Self::RowGroupIndex`].
+    #[inline]
+    pub fn row_number_offset(&self) -> Option<i64> {
+        match self {
+            Self::RowNumber { offset, .. } => Some(*offset),
+            Self::RowGroupIndex(_) => None,
+        }
+    }
+
+    /// Compact runtime discriminant for this virtual column.
+    #[inline]
+    pub(crate) const fn kind(&self) -> VirtualColumnKind {
+        match self {
+            Self::RowNumber { offset, .. } => VirtualColumnKind::RowNumber { offset: *offset },
+            Self::RowGroupIndex(_) => VirtualColumnKind::RowGroupIndex,
+        }
+    }
+}
+
+/// Compact runtime discriminant for one synthesized [`VirtualColumn`] (its
+/// field name, nullability, and metadata live in the output [`IrSchema`]).
+///
+/// Defined in `settings` so filter compilation, metadata pruning, decode, and
+/// scan planning share one canonical type without adapter conversions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum VirtualColumnKind {
+    /// File-global 0-based row number shifted by `offset`.
+    RowNumber { offset: i64 },
+    /// File-global 0-based row group index.
+    RowGroupIndex,
+}
+
+impl VirtualColumnKind {
+    /// Width in bytes of one materialized scalar value of this kind.
+    #[inline]
+    pub(crate) const fn value_bytes(self) -> usize {
+        match self {
+            Self::RowNumber { .. } | Self::RowGroupIndex => size_of::<i64>(),
+        }
+    }
+
+    /// Starting offset for [`Self::RowNumber`], or `None` for
+    /// [`Self::RowGroupIndex`].
+    #[inline]
+    pub(crate) const fn row_number_offset(self) -> Option<i64> {
+        match self {
+            Self::RowNumber { offset } => Some(offset),
+            Self::RowGroupIndex => None,
         }
     }
 }

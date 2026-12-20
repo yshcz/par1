@@ -164,7 +164,6 @@ pub fn is_virtual_column(field: &Field) -> bool {
         .is_some_and(|name| name.starts_with(VIRTUAL_PREFIX))
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 mod parse {
     use arrow_schema::Field;
     use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType};
@@ -226,7 +225,6 @@ mod parse {
     }
 }
 
-#[cfg_attr(not(test), expect(unused_imports))]
 pub(crate) use parse::{ParsedVirtualColumn, parse_virtual_column_field};
 
 #[cfg(test)]

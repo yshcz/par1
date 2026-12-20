@@ -4239,12 +4239,11 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
 
     use super::ScanOptions;
     use crate::decode::{
-        OutputPlan, Resident, RowBudget, RowGroupDecoder, RowGroupInit, VirtualColumnKind,
-        VirtualColumnPlan,
+        OutputPlan, Resident, RowBudget, RowGroupDecoder, RowGroupInit, VirtualColumnPlan,
     };
     use crate::file::{ParquetFile, ParquetFooter};
     use crate::selection::RowSelection;
-    use crate::settings::{Columns, Rows, SchemaOptions, VirtualColumn};
+    use crate::settings::{Columns, Rows, SchemaOptions, VirtualColumn, VirtualColumnKind};
     use crate::value::ChunkOptions;
 
     let make_file = |rg_row_counts: &[i64]| {
@@ -4275,13 +4274,37 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
         ParquetFile::from_footer(footer, SchemaOptions::default()).unwrap()
     };
 
-    // 1. Mismatched IrType on RowNumber and RowGroupIndex -> InvalidInput.
+    // 1. Mismatched IrType on RowNumber and RowGroupIndex -> InvalidInput,
+    //    and public VirtualColumn accessors report field & offset accurately.
+    let rn_default = VirtualColumn::row_number("rn");
+    assert_eq!(rn_default.field().name(), "rn");
+    assert_eq!(*rn_default.field().data_type(), IrType::Int64);
+    assert_eq!(rn_default.row_number_offset(), Some(0));
+    let rn_shifted = VirtualColumn::row_number_with_offset("row_id", 42);
+    assert_eq!(rn_shifted.field().name(), "row_id");
+    assert_eq!(*rn_shifted.field().data_type(), IrType::Int64);
+    assert_eq!(rn_shifted.row_number_offset(), Some(42));
+    let rg_default = VirtualColumn::row_group_index("rg");
+    assert_eq!(rg_default.field().name(), "rg");
+    assert_eq!(*rg_default.field().data_type(), IrType::Int64);
+    assert_eq!(rg_default.row_number_offset(), None);
+
     let small = make_file(&[10, 20]);
     for invalid in [
-        VirtualColumn::RowNumber(IrField::new("rn", IrType::Int32, false)),
-        VirtualColumn::RowNumber(IrField::new("rn", IrType::UInt64, false)),
-        VirtualColumn::RowNumber(IrField::new("rn", IrType::Utf8, true)),
-        VirtualColumn::RowGroupIndex(IrField::new("rg", IrType::Int64, false)),
+        VirtualColumn::RowNumber {
+            field: IrField::new("rn", IrType::Int32, false),
+            offset: 0,
+        },
+        VirtualColumn::RowNumber {
+            field: IrField::new("rn", IrType::UInt64, false),
+            offset: 100,
+        },
+        VirtualColumn::RowNumber {
+            field: IrField::new("rn", IrType::Utf8, true),
+            offset: -1,
+        },
+        VirtualColumn::RowGroupIndex(IrField::new("rg", IrType::Int32, false)),
+        VirtualColumn::RowGroupIndex(IrField::new("rg", IrType::UInt64, false)),
         VirtualColumn::RowGroupIndex(IrField::new("rg", IrType::UInt32, false)),
         VirtualColumn::RowGroupIndex(IrField::new("rg", IrType::Utf8, true)),
     ] {
@@ -4343,6 +4366,164 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
             .is_err()
     );
 
+    // 3b. Starting offset boundaries (positive near i64::MAX, negative down to
+    //     i64::MIN, trailing/unplanned RGs, multiple RowNumber columns, and
+    //     VirtualColumnPlan::row_group_row_bounds / kinds helpers).
+    //     `small` has [10, 20] = 30 rows total.
+    assert!(
+        small
+            .scan(ScanOptions::new().with_virtual_columns(vec![
+                VirtualColumn::row_number_with_offset("rn", i64::MAX - 29,)
+            ]),)
+            .is_ok()
+    );
+    let err =
+        small
+            .scan(ScanOptions::new().with_virtual_columns(vec![
+                VirtualColumn::row_number_with_offset("rn", i64::MAX - 28),
+            ]))
+            .unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::General(_)),
+        "expected General error on offset overflow, got {err:?}"
+    );
+    // Restricting the plan to RG 0 (10 rows) allows offset up to i64::MAX - 9.
+    assert!(
+        small
+            .scan(
+                ScanOptions::new()
+                    .with_rows(Rows::row_group(0))
+                    .with_virtual_columns(vec![VirtualColumn::row_number_with_offset(
+                        "rn",
+                        i64::MAX - 9,
+                    )]),
+            )
+            .is_ok()
+    );
+    // Trailing 0-row RG after RG 0 ends at i64::MAX does not spuriously fail.
+    let trailing_empty = make_file(&[10, 0]);
+    assert!(
+        trailing_empty
+            .scan(ScanOptions::new().with_virtual_columns(vec![
+                VirtualColumn::row_number_with_offset("rn", i64::MAX - 9,)
+            ]),)
+            .is_ok()
+    );
+    // Unplanned middle RG + planned trailing 0-row RG does not spuriously fail.
+    let skipped_mid_trailing_empty = make_file(&[10, 100, 0]);
+    assert!(
+        skipped_mid_trailing_empty
+            .scan(
+                ScanOptions::new()
+                    .with_rows(Rows::row_groups([0, 2]))
+                    .with_virtual_columns(vec![VirtualColumn::row_number_with_offset(
+                        "rn",
+                        i64::MAX - 9,
+                    )]),
+            )
+            .is_ok()
+    );
+    // All-empty RGs accept i64::MAX offset without failing.
+    assert!(
+        make_file(&[0, 0])
+            .scan(
+                ScanOptions::new().with_virtual_columns(vec![
+                    VirtualColumn::row_number_with_offset("rn", i64::MAX,)
+                ]),
+            )
+            .is_ok()
+    );
+    // Negative offsets work down to i64::MIN and can keep shifted rows in range.
+    assert!(
+        small
+            .scan(
+                ScanOptions::new().with_virtual_columns(vec![
+                    VirtualColumn::row_number_with_offset("rn", i64::MIN,)
+                ]),
+            )
+            .is_ok()
+    );
+    assert!(
+        overflow_file
+            .scan(
+                ScanOptions::new()
+                    .with_virtual_columns(vec![VirtualColumn::row_number_with_offset("rn", -5)]),
+            )
+            .is_ok()
+    );
+    assert!(
+        overflow_file
+            .scan(
+                ScanOptions::new()
+                    .with_virtual_columns(vec![VirtualColumn::row_number_with_offset("rn", -3)]),
+            )
+            .is_err()
+    );
+    // Multiple RowNumber columns with distinct offsets validate against the max offset.
+    assert!(
+        small
+            .scan(ScanOptions::new().with_virtual_columns(vec![
+                VirtualColumn::row_number("rn0"),
+                VirtualColumn::row_number_with_offset("rn_neg", -100),
+                VirtualColumn::row_number_with_offset("rn_hi", i64::MAX - 29),
+            ]))
+            .is_ok()
+    );
+    assert!(
+        small
+            .scan(ScanOptions::new().with_virtual_columns(vec![
+                VirtualColumn::row_number("rn0"),
+                VirtualColumn::row_number_with_offset("rn_neg", -100),
+                VirtualColumn::row_number_with_offset("rn_hi", i64::MAX - 28),
+            ]))
+            .is_err()
+    );
+
+    // Direct checks on VirtualColumnPlan::kinds() and row_group_row_bounds().
+    let plan = VirtualColumnPlan::build(
+        &[
+            VirtualColumn::row_number_with_offset("rn_a", 100),
+            VirtualColumn::row_group_index("rg"),
+            VirtualColumn::row_number_with_offset("rn_b", -5),
+        ],
+        small.footer_view(),
+        [0, 1],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        plan.kinds(),
+        &[
+            VirtualColumnKind::RowNumber { offset: 100 },
+            VirtualColumnKind::RowGroupIndex,
+            VirtualColumnKind::RowNumber { offset: -5 },
+        ]
+    );
+    assert_eq!(plan.row_bytes(), 24);
+    assert_eq!(plan.row_group_row_bounds(0, 10, 100), Some((100, 109)));
+    assert_eq!(plan.row_group_row_bounds(1, 20, 100), Some((110, 129)));
+    assert_eq!(plan.row_group_row_bounds(0, 10, -5), Some((-5, 4)));
+    assert_eq!(plan.row_group_row_bounds(1, 20, -5), Some((5, 24)));
+    assert_eq!(
+        plan.row_group_row_bounds(0, 1, i64::MAX),
+        Some((i64::MAX, i64::MAX))
+    );
+    assert_eq!(plan.row_group_row_bounds(0, 2, i64::MAX), None);
+    assert_eq!(plan.row_group_row_bounds(1, 1, i64::MAX - 9), None);
+    assert_eq!(plan.row_group_row_bounds(0, 0, 100), None);
+    assert_eq!(plan.row_group_row_bounds(0, -1, 100), None);
+    assert_eq!(plan.row_group_row_bounds(2, 10, 0), None);
+    let rg_only_plan = VirtualColumnPlan::build(
+        &[VirtualColumn::row_group_index("rg")],
+        small.footer_view(),
+        [0, 1],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rg_only_plan.kinds(), &[VirtualColumnKind::RowGroupIndex]);
+    assert_eq!(rg_only_plan.row_bytes(), 8);
+    assert_eq!(rg_only_plan.row_group_row_bounds(0, 10, 0), None);
+
     // 4. Corrupt negative row-group num_rows fails when RowNumber is requested.
     let negative_rg = make_file(&[-1]);
     let err = negative_rg
@@ -4395,72 +4576,133 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
     }
 
     // 6. Direct RowGroupDecoder materialization right up to i64::MAX (both All
-    //    and Mask selections) succeeds with zero overflow, and row_group > i32::MAX
-    //    fails cleanly for RowGroupIndex.
+    //    and Mask selections, with positive and negative offsets), empty windows
+    //    at overflowing offsets, and RowGroupIndex Int64 > i32::MAX / > i64::MAX.
     let rn_schema = Arc::new(IrSchema::new(vec![IrField::new(
         "rn",
         IrType::Int64,
         false,
     )]));
-    for sel in [
-        RowSelection::all(3),
-        RowSelection::from_ranges(3, [0..1, 2..3]),
+    for (file_offset, col_offset, expected_all, expected_mask) in [
+        (
+            i64::MAX - 2,
+            0i64,
+            vec![i64::MAX - 2, i64::MAX - 1, i64::MAX],
+            vec![i64::MAX - 2, i64::MAX],
+        ),
+        (
+            10i64,
+            i64::MAX - 12,
+            vec![i64::MAX - 2, i64::MAX - 1, i64::MAX],
+            vec![i64::MAX - 2, i64::MAX],
+        ),
+        (
+            0i64,
+            i64::MIN,
+            vec![i64::MIN, i64::MIN + 1, i64::MIN + 2],
+            vec![i64::MIN, i64::MIN + 2],
+        ),
+        (
+            i64::MAX - 1,
+            -5i64,
+            vec![i64::MAX - 6, i64::MAX - 5, i64::MAX - 4],
+            vec![i64::MAX - 6, i64::MAX - 4],
+        ),
     ] {
-        let want: Vec<i64> = if sel.selects_all() {
-            vec![i64::MAX - 2, i64::MAX - 1, i64::MAX]
-        } else {
-            vec![i64::MAX - 2, i64::MAX]
-        };
-        let mut decoder = RowGroupDecoder::new(RowGroupInit {
-            row_group: 0,
-            selection: sel,
-            output_plan: OutputPlan::new(
-                Arc::clone(&rn_schema),
-                0,
-                Some(VirtualColumnPlan::for_test(
-                    vec![VirtualColumnKind::RowNumber],
-                    vec![i64::MAX - 2],
-                )),
-            ),
-            columns: Arc::from([]),
-            batch_size: 8,
-            batch_bytes: 1024,
-            window_rows: 8,
-            options: ChunkOptions::default(),
-            filters: None,
-            leaf_page_indexes: Vec::new(),
-            payload_page_indexes: Vec::new(),
-            dictionary_pruning: false,
-            dict_filter_budget: 0,
-        });
-        let mut budget = RowBudget::default();
-        let batch = decoder
-            .step_resident(Resident::no_leaves(), &mut budget, None)
-            .unwrap()
-            .unwrap();
-        let got = batch
-            .column(0)
-            .unwrap()
-            .as_scalar_slice::<i64>()
-            .unwrap()
-            .to_vec();
-        assert_eq!(got, want);
+        for sel in [
+            RowSelection::all(3),
+            RowSelection::from_ranges(3, [0..1, 2..3]),
+        ] {
+            let want = if sel.selects_all() {
+                expected_all.clone()
+            } else {
+                expected_mask.clone()
+            };
+            let mut decoder = RowGroupDecoder::new(RowGroupInit {
+                row_group: 0,
+                selection: sel,
+                output_plan: OutputPlan::new(
+                    Arc::clone(&rn_schema),
+                    0,
+                    Some(VirtualColumnPlan::for_test(
+                        vec![VirtualColumnKind::RowNumber { offset: col_offset }],
+                        vec![file_offset],
+                    )),
+                ),
+                columns: Arc::from([]),
+                batch_size: 8,
+                batch_bytes: 1024,
+                window_rows: 8,
+                options: ChunkOptions::default(),
+                filters: None,
+                leaf_page_indexes: Vec::new(),
+                payload_page_indexes: Vec::new(),
+                dictionary_pruning: false,
+                dict_filter_budget: 0,
+            });
+            let mut budget = RowBudget::default();
+            let batch = decoder
+                .step_resident(Resident::no_leaves(), &mut budget, None)
+                .unwrap()
+                .unwrap();
+            let got = batch
+                .column(0)
+                .unwrap()
+                .as_scalar_slice::<i64>()
+                .unwrap()
+                .to_vec();
+            assert_eq!(got, want);
+        }
     }
 
-    let rg_schema = Arc::new(IrSchema::new(vec![IrField::new(
-        "rg",
-        IrType::Int32,
-        false,
-    )]));
-    let mut bad_rg = RowGroupDecoder::new(RowGroupInit {
-        row_group: (i32::MAX as usize) + 1,
-        selection: RowSelection::all(2),
+    // Per-window checked_view_row_base adds offset before win_start, so a
+    // negative offset near file_row_offset == i64::MAX - 2 succeeds across
+    // multiple windows (rg_start = 0, 5, 10) where file_row_offset + rg_start
+    // alone would overflow i64::MAX.
+    let mut neg_multi = RowGroupDecoder::new(RowGroupInit {
+        row_group: 0,
+        selection: RowSelection::all(12),
         output_plan: OutputPlan::new(
-            rg_schema,
+            Arc::clone(&rn_schema),
             0,
             Some(VirtualColumnPlan::for_test(
-                vec![VirtualColumnKind::RowGroupIndex],
-                Vec::new(),
+                vec![VirtualColumnKind::RowNumber { offset: -20 }],
+                vec![i64::MAX - 2],
+            )),
+        ),
+        columns: Arc::from([]),
+        batch_size: 5,
+        batch_bytes: 1024,
+        window_rows: 5,
+        options: ChunkOptions::default(),
+        filters: None,
+        leaf_page_indexes: Vec::new(),
+        payload_page_indexes: Vec::new(),
+        dictionary_pruning: false,
+        dict_filter_budget: 0,
+    });
+    let mut budget = RowBudget::default();
+    let mut neg_multi_got = Vec::new();
+    while let Some(batch) = neg_multi.step_resident(Resident::no_leaves(), &mut budget, None) {
+        let batch = batch.unwrap();
+        neg_multi_got.extend_from_slice(batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+    }
+    let neg_multi_want: Vec<i64> = (0..12i64).map(|i| (i64::MAX - 22) + i).collect();
+    assert_eq!(neg_multi_got, neg_multi_want);
+
+    // Per-window checked_view_row_base rejects overflow when take > 0, and
+    // skips overflow checks on empty windows (take == 0).
+    let mut bad_rn = RowGroupDecoder::new(RowGroupInit {
+        row_group: 0,
+        selection: RowSelection::all(3),
+        output_plan: OutputPlan::new(
+            Arc::clone(&rn_schema),
+            0,
+            Some(VirtualColumnPlan::for_test(
+                vec![VirtualColumnKind::RowNumber {
+                    offset: i64::MAX - 1,
+                }],
+                vec![0],
             )),
         ),
         columns: Arc::from([]),
@@ -4475,7 +4717,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
         dict_filter_budget: 0,
     });
     let mut budget = RowBudget::default();
-    let err = bad_rg
+    let err = bad_rn
         .step_resident(Resident::no_leaves(), &mut budget, None)
         .unwrap()
         .unwrap_err();
@@ -4483,6 +4725,100 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
         matches!(err.kind(), ParquetErrorKind::General(_)),
         "{err:?}"
     );
+    let empty_window_plan = VirtualColumnPlan::for_test(
+        vec![VirtualColumnKind::RowNumber {
+            offset: i64::MAX - 9,
+        }],
+        vec![10],
+    );
+    let mut empty_out = Vec::new();
+    empty_window_plan
+        .materialize_into(
+            0,
+            0,
+            &crate::selection::WindowSelection::All(0),
+            0,
+            None,
+            &mut empty_out,
+        )
+        .unwrap();
+    assert_eq!(empty_out.len(), 1);
+    assert_eq!(empty_out[0].len(), 0);
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let rg_schema = Arc::new(IrSchema::new(vec![IrField::new(
+            "rg",
+            IrType::Int64,
+            false,
+        )]));
+        // Row group index > i32::MAX succeeds now that RowGroupIndex is Int64.
+        let past_i32 = (i32::MAX as usize) + 1;
+        let mut wide_rg = RowGroupDecoder::new(RowGroupInit {
+            row_group: past_i32,
+            selection: RowSelection::all(2),
+            output_plan: OutputPlan::new(
+                Arc::clone(&rg_schema),
+                0,
+                Some(VirtualColumnPlan::for_test(
+                    vec![VirtualColumnKind::RowGroupIndex],
+                    Vec::new(),
+                )),
+            ),
+            columns: Arc::from([]),
+            batch_size: 8,
+            batch_bytes: 1024,
+            window_rows: 8,
+            options: ChunkOptions::default(),
+            filters: None,
+            leaf_page_indexes: Vec::new(),
+            payload_page_indexes: Vec::new(),
+            dictionary_pruning: false,
+            dict_filter_budget: 0,
+        });
+        let mut budget = RowBudget::default();
+        let batch = wide_rg
+            .step_resident(Resident::no_leaves(), &mut budget, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap(),
+            &[past_i32 as i64; 2]
+        );
+
+        // Row group index > i64::MAX fails cleanly for RowGroupIndex.
+        let mut bad_rg = RowGroupDecoder::new(RowGroupInit {
+            row_group: (i64::MAX as usize) + 1,
+            selection: RowSelection::all(2),
+            output_plan: OutputPlan::new(
+                rg_schema,
+                0,
+                Some(VirtualColumnPlan::for_test(
+                    vec![VirtualColumnKind::RowGroupIndex],
+                    Vec::new(),
+                )),
+            ),
+            columns: Arc::from([]),
+            batch_size: 8,
+            batch_bytes: 1024,
+            window_rows: 8,
+            options: ChunkOptions::default(),
+            filters: None,
+            leaf_page_indexes: Vec::new(),
+            payload_page_indexes: Vec::new(),
+            dictionary_pruning: false,
+            dict_filter_budget: 0,
+        });
+        let mut budget = RowBudget::default();
+        let err = bad_rg
+            .step_resident(Resident::no_leaves(), &mut budget, None)
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::General(_)),
+            "{err:?}"
+        );
+    }
 
     // 7. Columns::None without virtual columns still has an empty schema.
     let scan = small
@@ -4544,7 +4880,7 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
         for (i, &id) in ids.iter().enumerate() {
             all_ids.push(id);
             all_rns.push(rn + i as i64);
-            all_rgs.push(rg_idx as i32);
+            all_rgs.push(rg_idx as i64);
         }
         let batch =
             RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
@@ -4578,7 +4914,7 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
         let batch = slot.as_ref().unwrap();
         let ids = batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
         let rns = batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
-        let rgs = batch.column(2).unwrap().as_scalar_slice::<i32>().unwrap();
+        let rgs = batch.column(2).unwrap().as_scalar_slice::<i64>().unwrap();
         rn_ptrs.push(rns.as_ptr() as usize);
         rg_ptrs.push(rgs.as_ptr() as usize);
         for ((&id, &r), &g) in ids.iter().zip(rns).zip(rgs) {
@@ -4616,7 +4952,7 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
                 let batch = scan_slot.as_ref().unwrap();
                 let ids = batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
                 let rns = batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
-                let rgs = batch.column(2).unwrap().as_scalar_slice::<i32>().unwrap();
+                let rgs = batch.column(2).unwrap().as_scalar_slice::<i64>().unwrap();
                 scan_rn_ptrs.push(rns.as_ptr() as usize);
                 for ((&id, &r), &g) in ids.iter().zip(rns).zip(rgs) {
                     scan_got.push((id, r, g));
@@ -4675,13 +5011,13 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
         let batch = async_slot.as_ref().unwrap();
         assert_eq!(batch.num_columns(), 2);
         let rns = batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
-        let rgs = batch.column(1).unwrap().as_scalar_slice::<i32>().unwrap();
+        let rgs = batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
         for (&r, &g) in rns.iter().zip(rgs) {
             async_got.push((r, g));
         }
     }
     assert!(async_slot.is_none());
-    let async_want: Vec<(i64, i32)> = want
+    let async_want: Vec<(i64, i64)> = want
         .iter()
         .filter(|&&(id, _, _)| (20..100).contains(&id))
         .skip(3)
@@ -4696,10 +5032,10 @@ fn virtual_columns_mask_word_patterns_zero_all_ones_and_sparse() {
     use par1_ir::schema::{IrField, IrSchema, IrType};
 
     use crate::decode::{
-        OutputPlan, Resident, RowBudget, RowGroupDecoder, RowGroupInit, VirtualColumnKind,
-        VirtualColumnPlan,
+        OutputPlan, Resident, RowBudget, RowGroupDecoder, RowGroupInit, VirtualColumnPlan,
     };
     use crate::selection::RowSelection;
+    use crate::settings::VirtualColumnKind;
     use crate::value::ChunkOptions;
 
     // 260 rows spanning >4 u64 words:
@@ -4724,7 +5060,7 @@ fn virtual_columns_mask_word_patterns_zero_all_ones_and_sparse() {
     let rg_idx = 7usize;
     let schema = Arc::new(IrSchema::new(vec![
         IrField::new("rn", IrType::Int64, false),
-        IrField::new("rg", IrType::Int32, false),
+        IrField::new("rg", IrType::Int64, false),
     ]));
     let expected_all: Vec<i64> = ranges
         .into_iter()
@@ -4750,7 +5086,7 @@ fn virtual_columns_mask_word_patterns_zero_all_ones_and_sparse() {
                 0,
                 Some(VirtualColumnPlan::for_test(
                     vec![
-                        VirtualColumnKind::RowNumber,
+                        VirtualColumnKind::RowNumber { offset: 0 },
                         VirtualColumnKind::RowGroupIndex,
                     ],
                     offsets,
@@ -4773,7 +5109,7 @@ fn virtual_columns_mask_word_patterns_zero_all_ones_and_sparse() {
         while let Some(batch) = decoder.step_resident(Resident::no_leaves(), &mut budget, None) {
             let batch = batch.unwrap();
             got_rn.extend_from_slice(batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
-            got_rg.extend_from_slice(batch.column(1).unwrap().as_scalar_slice::<i32>().unwrap());
+            got_rg.extend_from_slice(batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap());
         }
         let want_rn: Vec<i64> = expected_all
             .iter()
@@ -4785,7 +5121,7 @@ fn virtual_columns_mask_word_patterns_zero_all_ones_and_sparse() {
             got_rn, want_rn,
             "batch={batch_size} off={offset} lim={limit:?}"
         );
-        assert_eq!(got_rg, vec![rg_idx as i32; want_rn.len()]);
+        assert_eq!(got_rg, vec![rg_idx as i64; want_rn.len()]);
     }
 }
 
@@ -4814,11 +5150,11 @@ fn virtual_columns_memory_estimation_and_tighten_limit() {
     let vcols = || {
         vec![
             VirtualColumn::row_number("rn"),      // 8 bytes/row
-            VirtualColumn::row_group_index("rg"), // 4 bytes/row
+            VirtualColumn::row_group_index("rg"), // 8 bytes/row
         ]
     };
 
-    // 1. Virtual-only read with batch_size = 4 -> 4 * (8 + 4) = 48 bytes.
+    // 1. Virtual-only read with batch_size = 4 -> 4 * (8 + 8) = 64 bytes.
     let mut scan = pf
         .scan(
             ScanOptions::new()
@@ -4832,17 +5168,17 @@ fn virtual_columns_memory_estimation_and_tighten_limit() {
         other => panic!("expected first batch, got {other:?}"),
     };
     assert_eq!(first.num_rows(), 4);
-    assert_eq!(scan.memory_usage().decode_state_bytes, 48);
+    assert_eq!(scan.memory_usage().decode_state_bytes, 64);
 
     // 2. Virtual-only no_leaves path respects batch_bytes:
-    //    12 bytes/row with batch_size = 100, batch_bytes = 24 -> at most 2 rows/batch, 0 I/O.
+    //    16 bytes/row with batch_size = 100, batch_bytes = 32 -> at most 2 rows/batch, 0 I/O.
     let mut byte_capped = pf
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::None)
                 .with_virtual_columns(vcols())
                 .with_batch_size(100)
-                .with_batch_bytes(24),
+                .with_batch_bytes(32),
         )
         .unwrap();
     let mut capped_lens = Vec::new();
@@ -4863,7 +5199,7 @@ fn virtual_columns_memory_estimation_and_tighten_limit() {
     assert_eq!(capped_rns, (0..8i64).collect::<Vec<_>>());
     assert_eq!(byte_capped.metrics().compressed_bytes_consumed, 0);
 
-    // 3. Physical + virtual estimates exceed physical-only by exactly 48 bytes
+    // 3. Physical + virtual estimates exceed physical-only by exactly 64 bytes
     //    after delivering the chunk and emitting the first of two batches.
     let measure_after_first_batch = |opts: ScanOptions| {
         let mut s = pf.scan(opts).unwrap();
@@ -4887,7 +5223,7 @@ fn virtual_columns_memory_estimation_and_tighten_limit() {
             .with_virtual_columns(vcols())
             .with_batch_size(4),
     );
-    assert_eq!(phys_plus_virt, phys_only + 48);
+    assert_eq!(phys_plus_virt, phys_only + 64);
 
     // 4. tighten_limit() before static chunk delivery shrinks virtual estimate
     //    via RowGroupDecoder::replace_unstarted_selection.
@@ -4905,7 +5241,7 @@ fn virtual_columns_memory_estimation_and_tighten_limit() {
         }
         other => panic!("expected Reading phase, got {other:?}"),
     };
-    assert_eq!(before_tighten_est, 48);
+    assert_eq!(before_tighten_est, 64);
     scan_tight.tighten_limit(2);
     let after_tighten_est = match &scan_tight.active {
         super::row_group::ScanPhase::Reading(active) => {
@@ -4914,8 +5250,8 @@ fn virtual_columns_memory_estimation_and_tighten_limit() {
         other => panic!("expected Reading phase, got {other:?}"),
     };
     assert_eq!(
-        after_tighten_est, 24,
-        "tighten_limit(2) before chunk delivery must shrink virtual estimate from 48 to 24 bytes"
+        after_tighten_est, 32,
+        "tighten_limit(2) before chunk delivery must shrink virtual estimate from 64 to 32 bytes"
     );
     let mut reqs = Vec::new();
     scan_tight.drain_requests(&mut reqs);
@@ -4959,7 +5295,7 @@ fn virtual_columns_memory_estimation_and_tighten_limit() {
         }
         other => panic!("expected Reading phase, got {other:?}"),
     };
-    assert_eq!(tight_after_delivery, phys_only_2 + 24);
+    assert_eq!(tight_after_delivery, phys_only_2 + 32);
     assert!(matches!(
         scan_tight.poll_batch().unwrap(),
         ScanPoll::Finished
@@ -5128,6 +5464,230 @@ fn virtual_columns_rows_decoded_metrics_with_zero_column_filters() {
 }
 
 #[test]
+fn virtual_columns_row_number_offsets_multiple_and_lazy_footer() {
+    use std::collections::BTreeMap;
+
+    use arrow_array::Int64Array;
+    use par1_ir::IrBatch;
+    use par1_ir::schema::{IrField, IrType};
+
+    use super::ScanOptions;
+    use crate::file::ParquetFile;
+    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+    use crate::settings::{Columns, FooterMode, OpenOptions, PageIndexPolicy, Rows, VirtualColumn};
+
+    let rg_sizes = [10usize, 14, 12];
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let mut out = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(&schema), None).unwrap();
+    let mut all_rows = Vec::new();
+    let mut global_rn = 0i64;
+    for (rg_idx, &count) in rg_sizes.iter().enumerate() {
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = global_rn * 3;
+            ids.push(id);
+            all_rows.push((id, global_rn, rg_idx as i64));
+            global_rn += 1;
+        }
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+
+    let lazy_pf = ParquetFile::open(
+        &file,
+        OpenOptions::new()
+            .with_footer_mode(FooterMode::Lazy)
+            .with_page_index(PageIndexPolicy::Skip),
+    )
+    .unwrap();
+    assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
+
+    let first_row_id = 1_000_000_000_000i64;
+    let neg_offset = -100i64;
+    let custom_meta = BTreeMap::from([("PARQUET:field_id".to_string(), "2147483540".to_string())]);
+    let vcols = || {
+        vec![
+            VirtualColumn::row_number("pos"),
+            VirtualColumn::row_number_with_offset("row_id", first_row_id),
+            VirtualColumn::RowNumber {
+                field: IrField::new("shifted", IrType::Int64, true)
+                    .with_metadata(custom_meta.clone()),
+                offset: neg_offset,
+            },
+            VirtualColumn::row_group_index("rg"),
+        ]
+    };
+
+    // 1. Multiple RowNumber columns with distinct offsets + Int64 RowGroupIndex
+    //    under FooterMode::Lazy + Columns::None decode 0 chunks, preserve custom
+    //    field metadata/nullability, and reuse BufPool buffers across batches.
+    let scan = lazy_pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_virtual_columns(vcols())
+                .with_batch_size(6),
+        )
+        .unwrap();
+    assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
+    let fields = scan.schema().fields();
+    assert_eq!(fields.len(), 4);
+    assert_eq!(fields[0].name(), "pos");
+    assert_eq!(*fields[0].data_type(), IrType::Int64);
+    assert_eq!(fields[1].name(), "row_id");
+    assert_eq!(*fields[1].data_type(), IrType::Int64);
+    assert_eq!(fields[2].name(), "shifted");
+    assert!(fields[2].is_nullable());
+    assert_eq!(fields[2].metadata(), &custom_meta);
+    assert_eq!(fields[3].name(), "rg");
+    assert_eq!(*fields[3].data_type(), IrType::Int64);
+
+    let mut reader = scan.into_reader(file.clone());
+    let mut slot: Option<IrBatch> = None;
+    let mut got = Vec::new();
+    let mut pos_ptrs = Vec::new();
+    let mut rid_ptrs = Vec::new();
+    let mut sh_ptrs = Vec::new();
+    let mut rg_ptrs = Vec::new();
+    while reader.next_batch_into(&mut slot).unwrap() {
+        let batch = slot.as_ref().unwrap();
+        let pos = batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
+        let rid = batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
+        let sh = batch.column(2).unwrap().as_scalar_slice::<i64>().unwrap();
+        let rg = batch.column(3).unwrap().as_scalar_slice::<i64>().unwrap();
+        if batch.num_rows() == 6 {
+            pos_ptrs.push(pos.as_ptr() as usize);
+            rid_ptrs.push(rid.as_ptr() as usize);
+            sh_ptrs.push(sh.as_ptr() as usize);
+            rg_ptrs.push(rg.as_ptr() as usize);
+        }
+        for i in 0..batch.num_rows() {
+            got.push((pos[i], rid[i], sh[i], rg[i]));
+        }
+    }
+    assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
+    let want: Vec<(i64, i64, i64, i64)> = all_rows
+        .iter()
+        .map(|&(_, rn, rg)| (rn, rn + first_row_id, rn + neg_offset, rg))
+        .collect();
+    assert_eq!(got, want);
+    assert!(pos_ptrs.len() >= 4);
+    assert!(pos_ptrs.windows(2).all(|w| w[0] == w[1]), "{pos_ptrs:?}");
+    assert!(rid_ptrs.windows(2).all(|w| w[0] == w[1]), "{rid_ptrs:?}");
+    assert!(sh_ptrs.windows(2).all(|w| w[0] == w[1]), "{sh_ptrs:?}");
+    assert!(rg_ptrs.windows(2).all(|w| w[0] == w[1]), "{rg_ptrs:?}");
+
+    // 2. Rows coordinates stay 0-based file-local while offsets shift only the
+    //    materialized RowNumber values (including reordered row groups).
+    let read_rows = |rows: Rows| -> Vec<(i64, i64, i64, i64)> {
+        let mut res = Vec::new();
+        for batch in lazy_pf
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::None)
+                    .with_virtual_columns(vcols())
+                    .with_rows(rows)
+                    .with_batch_size(5),
+            )
+            .unwrap()
+            .into_reader(file.clone())
+        {
+            let batch = batch.unwrap();
+            let pos = batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
+            let rid = batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
+            let sh = batch.column(2).unwrap().as_scalar_slice::<i64>().unwrap();
+            let rg = batch.column(3).unwrap().as_scalar_slice::<i64>().unwrap();
+            for i in 0..batch.num_rows() {
+                res.push((pos[i], rid[i], sh[i], rg[i]));
+            }
+        }
+        res
+    };
+    assert_eq!(read_rows(Rows::range(8..26)), want[8..26].to_vec());
+    assert_eq!(
+        read_rows(Rows::indices([0, 9, 10, 24, 35])),
+        [0usize, 9, 10, 24, 35]
+            .into_iter()
+            .map(|i| want[i])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read_rows(Rows::row_groups([2, 0])),
+        want[24..36]
+            .iter()
+            .chain(&want[0..10])
+            .copied()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
+
+    // 3. Batch-bytes cap accounts for all 4 virtual Int64 columns (32 bytes/row).
+    let capped_lens: Vec<usize> = lazy_pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_virtual_columns(vcols())
+                .with_rows(Rows::row_group(0))
+                .with_batch_size(100)
+                .with_batch_bytes(64),
+        )
+        .unwrap()
+        .into_reader(file.clone())
+        .map(|b| b.unwrap().num_rows())
+        .collect();
+    assert_eq!(capped_lens, vec![2, 2, 2, 2, 2]);
+    assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
+
+    // 4. Physical column + filter + offset + limit with shifted RowNumber offsets.
+    let mut filtered_got = Vec::new();
+    for batch in lazy_pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_virtual_columns(vcols())
+                .with_filter(Filter::Pred {
+                    column: ColumnSelector::Name("id".into()),
+                    pred: Predicate::Range {
+                        lower: Some((ScalarValue::Int64(15), true)),
+                        upper: Some((ScalarValue::Int64(90), false)),
+                    },
+                    null_allowed: false,
+                })
+                .with_offset(2)
+                .with_limit(10)
+                .with_batch_size(4),
+        )
+        .unwrap()
+        .into_reader(file)
+    {
+        let batch = batch.unwrap();
+        let ids = batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
+        let pos = batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
+        let rid = batch.column(2).unwrap().as_scalar_slice::<i64>().unwrap();
+        let sh = batch.column(3).unwrap().as_scalar_slice::<i64>().unwrap();
+        let rg = batch.column(4).unwrap().as_scalar_slice::<i64>().unwrap();
+        for i in 0..batch.num_rows() {
+            filtered_got.push((ids[i], pos[i], rid[i], sh[i], rg[i]));
+        }
+    }
+    let filtered_want: Vec<(i64, i64, i64, i64, i64)> = all_rows
+        .iter()
+        .filter(|&&(id, _, _)| (15..90).contains(&id))
+        .skip(2)
+        .take(10)
+        .map(|&(id, rn, rg)| (id, rn, rn + first_row_id, rn + neg_offset, rg))
+        .collect();
+    assert_eq!(filtered_got, filtered_want);
+}
+
+#[test]
 fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
     use arrow_array::Int64Array;
     use par1_ir::BitBuf;
@@ -5157,7 +5717,7 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
             let val = (local % 2) as i64;
             ids.push(id);
             vals.push(val);
-            all_rows.push((id, val, global_rn, rg_idx as i32));
+            all_rows.push((id, val, global_rn, rg_idx as i64));
             global_rn += 1;
         }
         let batch = RecordBatch::try_new(
@@ -5205,19 +5765,19 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
     for batch in scan.into_reader(file.clone()) {
         let batch = batch.unwrap();
         let rns = batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
-        let rgs = batch.column(1).unwrap().as_scalar_slice::<i32>().unwrap();
+        let rgs = batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
         for (&rn, &rg) in rns.iter().zip(rgs) {
             got.push((rn, rg));
         }
     }
     assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
-    let want_all: Vec<(i64, i32)> = all_rows.iter().map(|&(_, _, rn, rg)| (rn, rg)).collect();
+    let want_all: Vec<(i64, i64)> = all_rows.iter().map(|&(_, _, rn, rg)| (rn, rg)).collect();
     assert_eq!(got, want_all);
 
     // 2. File-coordinate Rows constructors (range, ranges, indices, sliced mask
     //    with non-zero bit offset, none) emit exact RowNumber coordinates with
     //    zero lazy chunk decodes.
-    let read_rn_rg = |rows: Rows| -> Vec<(i64, i32)> {
+    let read_rn_rg = |rows: Rows| -> Vec<(i64, i64)> {
         let mut out = Vec::new();
         for batch in lazy_pf
             .scan(
@@ -5232,7 +5792,7 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
         {
             let batch = batch.unwrap();
             let rns = batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
-            let rgs = batch.column(1).unwrap().as_scalar_slice::<i32>().unwrap();
+            let rgs = batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
             for (&rn, &rg) in rns.iter().zip(rgs) {
                 out.push((rn, rg));
             }
@@ -5305,7 +5865,7 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
             ScanPoll::Ready(b) => {
                 let ids = b.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
                 let rns = b.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
-                let rgs = b.column(2).unwrap().as_scalar_slice::<i32>().unwrap();
+                let rgs = b.column(2).unwrap().as_scalar_slice::<i64>().unwrap();
                 for ((&id, &rn), &rg) in ids.iter().zip(rns).zip(rgs) {
                     got_mut.push((id, rn, rg));
                 }
@@ -5324,7 +5884,7 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
     }
     assert_eq!(skips, vec![(1, SkipReason::CallerSkipped)]);
     // RG 0 filtered (`val == 1`), RG 1 skipped, RG 2 unfiltered (all rows starting at rn 24).
-    let want_mut: Vec<(i64, i64, i32)> = all_rows
+    let want_mut: Vec<(i64, i64, i64)> = all_rows
         .iter()
         .filter(|&&(_, val, _, rg)| (rg == 0 && val == 1) || rg == 2)
         .map(|&(id, _, rn, rg)| (id, rn, rg))
