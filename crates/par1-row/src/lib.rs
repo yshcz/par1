@@ -58,7 +58,7 @@
 //! | `i8`, `i16`, `i32`, `i64` | `Int8`, `Int16`, `Int32`, `Int64` | `i32`/`i64` also read temporal and decimal columns |
 //! | `u8`, `u16`, `u32`, `u64` | `UInt8`, `UInt16`, `UInt32`, `UInt64` | `u16` also reads/writes `Float16` (`#[parquet(float16)]`) |
 //! | `f32`, `f64` | `Float32`, `Float64` | IEEE 754 single/double |
-//! | `i128` | `Decimal128(38, 0)` | Override with `#[parquet(decimal(p, s))]` |
+//! | `i128` | `Decimal128(38, 0)` | Validates `\|v\| < 10^p`; override with `#[parquet(decimal(p, s))]` |
 //! | `String`, `&str` | `Utf8` | Reads `Utf8`, `LargeUtf8`, `Utf8View`, `Dict` |
 //! | `Vec<u8>`, `&[u8]`, `bytes::Bytes` | `Binary` | Raw bytes, not `List(UInt8)` |
 //! | `[u8; N]` | `FixedSizeBinary(N)` | `[u8; 16]` + `#[parquet(uuid)]` maps to `Uuid` |
@@ -1064,17 +1064,21 @@ pub trait Float16Target: ParquetType {}
 impl Float16Target for u16 {}
 impl Float16Target for Option<u16> {}
 
-/// Compile-time check and [`IrType`] constructor for
+/// Compile-time check, [`IrType`] constructor, and writer builder selector for
 /// `#[parquet(decimal(precision, scale))]`.
 ///
 /// Implemented for `i32` (`MAX_PRECISION = 9`, `Decimal32`), `i64`
 /// (`MAX_PRECISION = 18`, `Decimal64`), `i128` (`MAX_PRECISION = 38`,
 /// `Decimal128`), and their `Option` wrappers. Enforces
 /// `1 <= precision <= MAX_PRECISION` and `0 <= scale <= precision` at compile
-/// time.
+/// time, and validates `|v| < 10^precision` for non-null values on write.
 pub trait DecimalTarget: ParquetType {
     /// Maximum supported decimal precision for this integer width.
     const MAX_PRECISION: u8;
+
+    /// Column builder writing values as `Decimal32` / `Decimal64` / `Decimal128`
+    /// while validating `|v| < 10^P`.
+    type Builder<const P: u8, const S: i8>: ColumnBuilder<Self> + Default;
 
     /// Builds the matching `Decimal32` / `Decimal64` / `Decimal128` data type.
     fn decimal_type(precision: u8, scale: i8) -> IrType;
@@ -1082,6 +1086,7 @@ pub trait DecimalTarget: ParquetType {
 
 impl DecimalTarget for i32 {
     const MAX_PRECISION: u8 = 9;
+    type Builder<const P: u8, const S: i8> = column::DecimalBuilder<i32, P, S>;
 
     fn decimal_type(precision: u8, scale: i8) -> IrType {
         IrType::Decimal32(precision, scale)
@@ -1090,6 +1095,7 @@ impl DecimalTarget for i32 {
 
 impl DecimalTarget for i64 {
     const MAX_PRECISION: u8 = 18;
+    type Builder<const P: u8, const S: i8> = column::DecimalBuilder<i64, P, S>;
 
     fn decimal_type(precision: u8, scale: i8) -> IrType {
         IrType::Decimal64(precision, scale)
@@ -1098,6 +1104,7 @@ impl DecimalTarget for i64 {
 
 impl DecimalTarget for i128 {
     const MAX_PRECISION: u8 = 38;
+    type Builder<const P: u8, const S: i8> = column::DecimalBuilder<i128, P, S>;
 
     fn decimal_type(precision: u8, scale: i8) -> IrType {
         IrType::Decimal128(precision, scale)
@@ -1106,6 +1113,7 @@ impl DecimalTarget for i128 {
 
 impl<T: DecimalTarget> DecimalTarget for Option<T> {
     const MAX_PRECISION: u8 = T::MAX_PRECISION;
+    type Builder<const P: u8, const S: i8> = column::OptionBuilder<T::Builder<P, S>>;
 
     fn decimal_type(precision: u8, scale: i8) -> IrType {
         T::decimal_type(precision, scale)

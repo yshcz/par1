@@ -24,8 +24,8 @@ fn overflow_i32(what: &str, len: usize) -> ParquetError {
     ParquetError::invalid_input(format!("{what} length {len} exceeds i32::MAX"))
 }
 
-/// Builder for contiguous primitive values (`i8`..`i64`, `u8`..`u64`, `i128`,
-/// `f32`, `f64`).
+/// Builder for contiguous non-decimal primitive values (`i8`..`i64`,
+/// `u8`..`u64`, `f32`, `f64`).
 #[derive(Debug)]
 pub struct PrimitiveBuilder<T> {
     values: Vec<T>,
@@ -100,8 +100,110 @@ impl_primitive!(
     u64  => (IrType::UInt64, yes),
     f32  => (IrType::Float32, yes),
     f64  => (IrType::Float64, yes),
-    i128 => (IrType::Decimal128(38, 0), yes),
 );
+
+/// Builder for Parquet decimal values (`Decimal32` on `i32`, `Decimal64` on
+/// `i64`, `Decimal128` on `i128`), rejecting non-null values with `|v| >= 10^P`
+/// with [`ParquetError::invalid_input`].
+#[derive(Debug)]
+pub struct DecimalBuilder<T, const P: u8, const S: i8> {
+    values: Vec<T>,
+}
+
+impl<T, const P: u8, const S: i8> Default for DecimalBuilder<T, P, S> {
+    fn default() -> Self {
+        Self { values: Vec::new() }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn decimal_precision_overflow(value: impl std::fmt::Display, precision: u8) -> ParquetError {
+    ParquetError::invalid_input_fmt(format_args!(
+        "decimal value {value} exceeds precision {precision} (must satisfy |v| < 10^{precision})"
+    ))
+}
+
+macro_rules! impl_decimal_builder {
+    ($($ty:ty => ($unsigned:ty, $max_p:literal, $ctor:path)),+ $(,)?) => {$(
+        impl<const P: u8, const S: i8> ColumnBuilder<$ty> for DecimalBuilder<$ty, P, S> {
+            #[inline]
+            fn reserve(&mut self, additional: usize) {
+                self.values.reserve(additional);
+            }
+
+            #[inline]
+            fn push(&mut self, value: &$ty) -> Result<()> {
+                let max_exclusive: $unsigned = const {
+                    assert!(
+                        P >= 1 && P <= $max_p,
+                        "decimal precision out of range for integer width"
+                    );
+                    assert!(
+                        S >= 0 && S <= P as i8,
+                        "decimal scale must be in 0..=precision"
+                    );
+                    <$unsigned>::pow(10, P as u32)
+                };
+                if value.unsigned_abs() >= max_exclusive {
+                    return Err(decimal_precision_overflow(*value, P));
+                }
+                self.values.push(*value);
+                Ok(())
+            }
+
+            #[inline]
+            fn push_null_slot(&mut self) {
+                self.values.push(0);
+            }
+
+            #[inline]
+            fn len(&self) -> usize {
+                self.values.len()
+            }
+
+            fn finish(&mut self) -> Result<IrColumn> {
+                const {
+                    assert!(
+                        P >= 1 && P <= $max_p,
+                        "decimal precision out of range for integer width"
+                    );
+                    assert!(
+                        S >= 0 && S <= P as i8,
+                        "decimal scale must be in 0..=precision"
+                    );
+                }
+                let values = std::mem::take(&mut self.values);
+                let len = values.len();
+                Ok(IrColumn::from_typed(
+                    &$ctor(P, S),
+                    IrBuf::from_vec(values),
+                    0,
+                    len,
+                    None,
+                )?)
+            }
+        }
+    )+};
+}
+
+impl_decimal_builder!(
+    i32  => (u32,  9,  IrType::Decimal32),
+    i64  => (u64,  18, IrType::Decimal64),
+    i128 => (u128, 38, IrType::Decimal128),
+);
+
+impl ParquetType for i128 {
+    fn data_type() -> IrType {
+        IrType::Decimal128(38, 0)
+    }
+}
+
+impl ParquetListElement for i128 {}
+
+impl ParquetValueWrite for i128 {
+    type Builder = DecimalBuilder<i128, 38, 0>;
+}
 
 /// Builder for packed LSB-first boolean values.
 #[derive(Debug, Default)]
@@ -700,4 +802,107 @@ impl<K: ParquetValueWrite, V: ParquetValueWrite, S: BuildHasher> ParquetValueWri
     for HashMap<K, V, S>
 {
     type Builder = MapBuilder<K::Builder, V::Builder>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use par1_format::errors::ParquetErrorKind;
+
+    fn assert_invalid_input(err: ParquetError, precision: u8) {
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("precision {precision}")),
+            "unexpected error message: {msg}"
+        );
+    }
+
+    #[test]
+    fn decimal_builder_enforces_precision_bounds() {
+        // Decimal32 (p = 5)
+        let mut b32 = DecimalBuilder::<i32, 5, 2>::default();
+        b32.push(&-99_999).unwrap();
+        b32.push(&0).unwrap();
+        b32.push(&99_999).unwrap();
+        for bad in [-100_000, 100_000, i32::MIN, i32::MAX] {
+            assert_invalid_input(b32.push(&bad).unwrap_err(), 5);
+        }
+        // Failed pushes leave buffered values intact.
+        assert_eq!(b32.len(), 3);
+        let col32 = b32.finish().unwrap();
+        assert_eq!(
+            col32.as_scalar_slice::<i32>(),
+            Some(&[-99_999, 0, 99_999][..])
+        );
+
+        // Decimal32 (p = 9, max for i32)
+        let mut b32_max = DecimalBuilder::<i32, 9, 0>::default();
+        b32_max.push(&-999_999_999).unwrap();
+        b32_max.push(&999_999_999).unwrap();
+        assert_invalid_input(b32_max.push(&1_000_000_000).unwrap_err(), 9);
+        assert_invalid_input(b32_max.push(&-1_000_000_000).unwrap_err(), 9);
+        assert_invalid_input(b32_max.push(&i32::MIN).unwrap_err(), 9);
+        assert_eq!(b32_max.finish().unwrap().len(), 2);
+
+        // Decimal64 (p = 10 and p = 18)
+        let mut b64 = DecimalBuilder::<i64, 10, 2>::default();
+        b64.push(&-9_999_999_999).unwrap();
+        b64.push(&9_999_999_999).unwrap();
+        for bad in [-10_000_000_000, 10_000_000_000, i64::MIN, i64::MAX] {
+            assert_invalid_input(b64.push(&bad).unwrap_err(), 10);
+        }
+        assert_eq!(b64.finish().unwrap().len(), 2);
+
+        let mut b64_max = DecimalBuilder::<i64, 18, 4>::default();
+        let max18 = 10_i64.pow(18) - 1;
+        b64_max.push(&-max18).unwrap();
+        b64_max.push(&max18).unwrap();
+        assert_invalid_input(b64_max.push(&(max18 + 1)).unwrap_err(), 18);
+        assert_invalid_input(b64_max.push(&(-max18 - 1)).unwrap_err(), 18);
+        assert_invalid_input(b64_max.push(&i64::MIN).unwrap_err(), 18);
+        assert_eq!(b64_max.finish().unwrap().len(), 2);
+
+        // Decimal128 (p = 19 and default p = 38)
+        let mut b128_19 = DecimalBuilder::<i128, 19, 2>::default();
+        let max19 = 10_i128.pow(19) - 1;
+        b128_19.push(&-max19).unwrap();
+        b128_19.push(&max19).unwrap();
+        assert_invalid_input(b128_19.push(&(max19 + 1)).unwrap_err(), 19);
+        assert_invalid_input(b128_19.push(&(-max19 - 1)).unwrap_err(), 19);
+        assert_eq!(b128_19.finish().unwrap().len(), 2);
+
+        let mut b128 = <i128 as ParquetValueWrite>::Builder::default();
+        let max38 = 10_i128.pow(38) - 1;
+        b128.push(&-max38).unwrap();
+        b128.push(&0).unwrap();
+        b128.push(&max38).unwrap();
+        for bad in [-max38 - 1, max38 + 1, i128::MIN, i128::MAX] {
+            assert_invalid_input(b128.push(&bad).unwrap_err(), 38);
+        }
+        assert_eq!(b128.len(), 3);
+        let col128 = b128.finish().unwrap();
+        assert_eq!(
+            col128.as_scalar_slice::<i128>(),
+            Some(&[-max38, 0, max38][..])
+        );
+    }
+
+    #[test]
+    fn option_decimal_builder_skips_null_slots_and_preserves_alignment_on_error() {
+        let mut opt = OptionBuilder::<DecimalBuilder<i128, 38, 0>>::default();
+        let max38 = 10_i128.pow(38) - 1;
+        opt.push(&Some(-max38)).unwrap();
+        opt.push(&None).unwrap();
+        assert_invalid_input(opt.push(&Some(i128::MIN)).unwrap_err(), 38);
+        opt.push(&Some(max38)).unwrap();
+        assert_eq!(opt.len(), 3);
+        let col = opt.finish().unwrap();
+        assert_eq!(col.len(), 3);
+        assert_eq!(col.null_count(), 1);
+        assert_eq!(col.as_scalar_slice::<i128>(), Some(&[-max38, 0, max38][..]));
+    }
 }

@@ -989,3 +989,204 @@ fn row_reader_open_with_forwards_io_hints_to_footer_reads() -> Result<()> {
     assert_eq!(row_async_src.read_lens(), expected_async);
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct Decimal38Row {
+    v: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct OptDecimal38Row {
+    v: Option<i128>,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+#[parquet(transparent)]
+struct TransparentMoney(i128);
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct NestedDecimalChild {
+    #[parquet(decimal(5, 2))]
+    small: i32,
+    wide: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct AllDecimalsRow {
+    #[parquet(decimal(5, 2))]
+    d32: i32,
+    #[parquet(decimal(10, 2))]
+    d64: Option<i64>,
+    #[parquet(decimal(19, 2))]
+    d128_narrow: i128,
+    raw_i128: i128,
+    opt_i128: Option<i128>,
+    list_i128: Vec<i128>,
+    map_i128: BTreeMap<String, i128>,
+    money: TransparentMoney,
+    nested: Option<NestedDecimalChild>,
+}
+
+#[test]
+fn decimal_precision_bounds_roundtrip_and_reject_overflow() -> Result<()> {
+    use par1::format::errors::ParquetErrorKind;
+    use par1::row::{AsyncRowWriter, RowWriter};
+
+    let max5 = 99_999_i32;
+    let max10 = 9_999_999_999_i64;
+    let max19 = 10_i128.pow(19) - 1;
+    let max38 = 10_i128.pow(38) - 1;
+
+    // 1. Exact boundary values across every decimal shape roundtrip losslessly.
+    let mut map = BTreeMap::new();
+    map.insert("lo".to_string(), -max38);
+    map.insert("hi".to_string(), max38);
+    let valid_rows = vec![
+        AllDecimalsRow {
+            d32: -max5,
+            d64: Some(-max10),
+            d128_narrow: -max19,
+            raw_i128: -max38,
+            opt_i128: Some(-max38),
+            list_i128: vec![-max38, 0, max38],
+            map_i128: map,
+            money: TransparentMoney(-max38),
+            nested: Some(NestedDecimalChild {
+                small: -max5,
+                wide: max38,
+            }),
+        },
+        AllDecimalsRow {
+            d32: max5,
+            d64: None,
+            d128_narrow: max19,
+            raw_i128: max38,
+            opt_i128: None,
+            list_i128: vec![],
+            map_i128: BTreeMap::new(),
+            money: TransparentMoney(max38),
+            nested: None,
+        },
+        AllDecimalsRow {
+            d32: 0,
+            d64: Some(max10),
+            d128_narrow: 0,
+            raw_i128: 0,
+            opt_i128: Some(max38),
+            list_i128: vec![0],
+            map_i128: BTreeMap::new(),
+            money: TransparentMoney(0),
+            nested: Some(NestedDecimalChild {
+                small: max5,
+                wide: -max38,
+            }),
+        },
+    ];
+
+    let bytes = write_to_bytes(&valid_rows)?;
+    let back: Vec<AllDecimalsRow> = read_from_bytes(bytes)?;
+    assert_eq!(back, valid_rows);
+
+    let assert_invalid = |err: par1::ParquetError, label: &str| {
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{label}: expected InvalidInput, got {err:?}"
+        );
+    };
+
+    // 2. Default i128 (DECIMAL(38, 0)) rejects i128::MIN, i128::MAX, and +/-10^38.
+    for bad in [i128::MIN, i128::MAX, -max38 - 1, max38 + 1] {
+        assert_invalid(
+            write_to_bytes(&[Decimal38Row { v: bad }]).unwrap_err(),
+            "Decimal38Row write_to_bytes",
+        );
+        assert_invalid(
+            write_to_bytes(&[OptDecimal38Row { v: Some(bad) }]).unwrap_err(),
+            "OptDecimal38Row write_to_bytes",
+        );
+
+        let mut async_w = AsyncRowWriter::<Decimal38Row, _>::try_new(Vec::new())?;
+        assert_invalid(
+            block_ready(async_w.write(&Decimal38Row { v: bad })).unwrap_err(),
+            "AsyncRowWriter write",
+        );
+    }
+
+    // 3. Single-column RowWriter remains usable after rejecting an out-of-range row.
+    let mut rw = RowWriter::<Decimal38Row, _>::try_new(Vec::new())?;
+    rw.write(&Decimal38Row { v: -max38 })?;
+    assert_invalid(
+        rw.write(&Decimal38Row { v: i128::MIN }).unwrap_err(),
+        "RowWriter single write i128::MIN",
+    );
+    rw.write(&Decimal38Row { v: max38 })?;
+    let (_, buf) = rw.finish_into_inner()?;
+    let recovered: Vec<Decimal38Row> = read_from_bytes(Bytes::from(buf))?;
+    assert_eq!(
+        recovered,
+        vec![Decimal38Row { v: -max38 }, Decimal38Row { v: max38 }]
+    );
+
+    // 4. Every explicit decimal(p, s) and nested decimal field rejects overflow.
+    let base = valid_rows[1].clone();
+
+    let mut bad_d32_hi = base.clone();
+    bad_d32_hi.d32 = max5 + 1;
+    assert_invalid(write_to_bytes(&[bad_d32_hi]).unwrap_err(), "d32 +10^5");
+
+    let mut bad_d32_lo = base.clone();
+    bad_d32_lo.d32 = -max5 - 1;
+    assert_invalid(write_to_bytes(&[bad_d32_lo]).unwrap_err(), "d32 -10^5");
+
+    let mut bad_d64 = base.clone();
+    bad_d64.d64 = Some(max10 + 1);
+    assert_invalid(write_to_bytes(&[bad_d64]).unwrap_err(), "d64 +10^10");
+
+    let mut bad_d64_min = base.clone();
+    bad_d64_min.d64 = Some(i64::MIN);
+    assert_invalid(write_to_bytes(&[bad_d64_min]).unwrap_err(), "d64 i64::MIN");
+
+    let mut bad_d128_narrow = base.clone();
+    bad_d128_narrow.d128_narrow = max19 + 1;
+    assert_invalid(
+        write_to_bytes(&[bad_d128_narrow]).unwrap_err(),
+        "d128_narrow +10^19",
+    );
+
+    let mut bad_list = base.clone();
+    bad_list.list_i128 = vec![0, i128::MIN];
+    assert_invalid(write_to_bytes(&[bad_list]).unwrap_err(), "list i128::MIN");
+
+    let mut bad_map = base.clone();
+    bad_map.map_i128.insert("bad".to_string(), max38 + 1);
+    assert_invalid(write_to_bytes(&[bad_map]).unwrap_err(), "map +10^38");
+
+    let mut bad_transparent = base.clone();
+    bad_transparent.money = TransparentMoney(i128::MAX);
+    assert_invalid(
+        write_to_bytes(&[bad_transparent]).unwrap_err(),
+        "transparent i128::MAX",
+    );
+
+    let mut bad_nested_small = base.clone();
+    bad_nested_small.nested = Some(NestedDecimalChild {
+        small: -max5 - 1,
+        wide: 0,
+    });
+    assert_invalid(
+        write_to_bytes(&[bad_nested_small]).unwrap_err(),
+        "nested decimal(5, 2)",
+    );
+
+    let mut bad_nested_wide = base;
+    bad_nested_wide.nested = Some(NestedDecimalChild {
+        small: 0,
+        wide: i128::MIN,
+    });
+    assert_invalid(
+        write_to_bytes(&[bad_nested_wide]).unwrap_err(),
+        "nested wide i128::MIN",
+    );
+
+    Ok(())
+}

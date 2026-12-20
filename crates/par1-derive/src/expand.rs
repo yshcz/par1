@@ -1098,6 +1098,9 @@ fn field_builder_ty(krate: &Path, ty: &Type, logical: Option<&LogicalAttr>) -> T
         Some(LogicalAttr::TimestampNs) => {
             quote! { <#ty as #krate::TimestampTarget>::NanosBuilder }
         }
+        Some(LogicalAttr::Decimal { precision, scale }) => {
+            quote! { <#ty as #krate::DecimalTarget>::Builder<#precision, #scale> }
+        }
         _ => quote! { <#ty as #krate::ParquetValueWrite>::Builder },
     }
 }
