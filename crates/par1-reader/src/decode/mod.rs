@@ -21,6 +21,4 @@ pub(crate) use state::{
     BoundColumn, BoundLeaf, ChunkBytes, ChunkInput, ColumnUsage, DecodeState, DecodeStep,
     FilterBinding, LeafDemand, PROJECTION_NONE_FILTER_WINDOW, ResidencySource, Resident, RowBudget,
 };
-#[cfg(test)]
-pub(crate) use virtual_columns::VirtualColumnKind;
 pub(crate) use virtual_columns::VirtualColumnPlan;

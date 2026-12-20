@@ -182,17 +182,17 @@ fn settings_values() {
     assert_eq!(Columns::none(), Columns::None);
     assert_eq!(Columns::field_ids([4]), Columns::FieldIds(vec![4]));
     assert_eq!(Columns::roots([1]), Columns::Roots(vec![1]));
-    let VirtualColumn::RowNumber(field) = VirtualColumn::row_number("rn") else {
+    let VirtualColumn::RowNumber { field, offset } = VirtualColumn::row_number("rn") else {
         panic!()
     };
     assert_eq!(
-        (field.name().as_str(), field.data_type()),
-        ("rn", &DataType::Int64)
+        (field.name().as_str(), field.data_type(), offset),
+        ("rn", &DataType::Int64, 0)
     );
     let VirtualColumn::RowGroupIndex(field) = VirtualColumn::row_group_index("rg") else {
         panic!()
     };
-    assert_eq!(field.data_type(), &DataType::Int32);
+    assert_eq!(field.data_type(), &DataType::Int64);
     let _rows = Rows::builder()
         .row_group(0, ..)
         .row_group(2, 10..20)

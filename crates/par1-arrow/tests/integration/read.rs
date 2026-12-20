@@ -827,9 +827,10 @@ fn supported_and_invalid_scan_options() {
                 .row_group(0, arrow_buffer::BooleanBuffer::new_set(5))
                 .build(),
         ),
-        ScanOptions::new().with_virtual_columns(vec![VirtualColumn::RowNumber(Arc::new(
-            Field::new("rn", DataType::Int32, false),
-        ))]),
+        ScanOptions::new().with_virtual_columns(vec![VirtualColumn::RowNumber {
+            field: Arc::new(Field::new("rn", DataType::Int32, false)),
+            offset: 0,
+        }]),
     ] {
         let e = meta.scan(options).unwrap_err();
         assert!(

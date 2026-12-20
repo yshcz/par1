@@ -389,9 +389,9 @@ impl ScanOptions {
     /// Coordinates are file-global and 0-based regardless of pruning, [`Rows`]
     /// subsetting or reordering, or row selections. Each column's
     /// [`Field`](arrow_schema::Field) must match the variant's fixed
-    /// [`DataType`](arrow_schema::DataType) (`Int64` for
-    /// [`VirtualColumn::RowNumber`], `Int32` for
-    /// [`VirtualColumn::RowGroupIndex`]); otherwise [`ParquetFile::scan`]
+    /// [`DataType`](arrow_schema::DataType) (`Int64` for both
+    /// [`VirtualColumn::RowNumber`] and [`VirtualColumn::RowGroupIndex`]);
+    /// otherwise [`ParquetFile::scan`]
     /// returns
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {

@@ -116,22 +116,12 @@ fn i64_col(batch: &RecordBatch, idx: usize) -> Vec<i64> {
     arr.values().to_vec()
 }
 
-fn i32_col(batch: &RecordBatch, idx: usize) -> Vec<i32> {
-    let arr = batch
-        .column(idx)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .unwrap();
-    assert_eq!(arr.null_count(), 0);
-    arr.values().to_vec()
-}
-
-fn collect_id_rn_rg(batches: &[RecordBatch]) -> Vec<(i64, i64, i32)> {
+fn collect_id_rn_rg(batches: &[RecordBatch]) -> Vec<(i64, i64, i64)> {
     let mut out = Vec::new();
     for b in batches {
         let ids = i64_col(b, 0);
         let rns = i64_col(b, 1);
-        let rgs = i32_col(b, 2);
+        let rgs = i64_col(b, 2);
         for ((id, rn), rg) in ids.into_iter().zip(rns).zip(rgs) {
             out.push((id, rn, rg));
         }
@@ -139,11 +129,11 @@ fn collect_id_rn_rg(batches: &[RecordBatch]) -> Vec<(i64, i64, i32)> {
     out
 }
 
-fn collect_rn_rg(batches: &[RecordBatch]) -> Vec<(i64, i32)> {
+fn collect_rn_rg(batches: &[RecordBatch]) -> Vec<(i64, i64)> {
     let mut out = Vec::new();
     for b in batches {
         let rns = i64_col(b, 0);
-        let rgs = i32_col(b, 1);
+        let rgs = i64_col(b, 1);
         for (rn, rg) in rns.into_iter().zip(rgs) {
             out.push((rn, rg));
         }
@@ -159,7 +149,7 @@ struct TestRow {
     tag: String,
     plain_text: String,
     rn: i64,
-    rg: i32,
+    rg: i64,
 }
 
 /// Builds a multi-row-group Parquet file with unequal RG sizes, schema + field
@@ -237,7 +227,7 @@ fn build_multi_rg_file(rg_sizes: &[usize]) -> (Bytes, Vec<TestRow>) {
                 tag: tag.unwrap_or_default(),
                 plain_text,
                 rn: global_rn,
-                rg: rg_idx as i32,
+                rg: rg_idx as i64,
             });
             global_rn += 1;
         }
@@ -321,10 +311,10 @@ fn virtual_columns_schema_metadata_duplicates_and_nullability() {
         .into_reader(file.clone());
     assert_eq!(reader.schema().fields().len(), 2);
     assert_eq!(reader.schema().field(1).name(), "rg");
-    assert_eq!(reader.schema().field(1).data_type(), &DataType::Int32);
+    assert_eq!(reader.schema().field(1).data_type(), &DataType::Int64);
     assert!(!reader.schema().field(1).is_nullable());
     let batches: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
-    let got_rg: Vec<i32> = batches.iter().flat_map(|b| i32_col(b, 1)).collect();
+    let got_rg: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 1)).collect();
     assert_eq!(got_rg, rows.iter().map(|r| r.rg).collect::<Vec<_>>());
 
     // Duplicated, custom-named, nullable: true, and metadata-carrying fields.
@@ -335,7 +325,7 @@ fn virtual_columns_schema_metadata_duplicates_and_nullability() {
         ]),
     ));
     let custom_rg = Arc::new(
-        Field::new("_rg_idx", DataType::Int32, true)
+        Field::new("_rg_idx", DataType::Int64, true)
             .with_metadata(HashMap::from([("custom_key".into(), "rg_meta".into())])),
     );
     // Also duplicate name with physical column `"id"` to ensure no collision.
@@ -346,9 +336,15 @@ fn virtual_columns_schema_metadata_duplicates_and_nullability() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_virtual_columns(vec![
-                    VirtualColumn::RowNumber(Arc::clone(&custom_rn)),
+                    VirtualColumn::RowNumber {
+                        field: Arc::clone(&custom_rn),
+                        offset: 0,
+                    },
                     VirtualColumn::RowGroupIndex(Arc::clone(&custom_rg)),
-                    VirtualColumn::RowNumber(Arc::clone(&dup_rn)),
+                    VirtualColumn::RowNumber {
+                        field: Arc::clone(&dup_rn),
+                        offset: 0,
+                    },
                     VirtualColumn::RowGroupIndex(Arc::clone(&custom_rg)),
                 ]),
         )
@@ -380,12 +376,12 @@ fn virtual_columns_schema_metadata_duplicates_and_nullability() {
     let batches: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
     let got_ids: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 0)).collect();
     let got_rn1: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 1)).collect();
-    let got_rg1: Vec<i32> = batches.iter().flat_map(|b| i32_col(b, 2)).collect();
+    let got_rg1: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 2)).collect();
     let got_rn2: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 3)).collect();
-    let got_rg2: Vec<i32> = batches.iter().flat_map(|b| i32_col(b, 4)).collect();
+    let got_rg2: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 4)).collect();
     let want_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let want_rns: Vec<i64> = rows.iter().map(|r| r.rn).collect();
-    let want_rgs: Vec<i32> = rows.iter().map(|r| r.rg).collect();
+    let want_rgs: Vec<i64> = rows.iter().map(|r| r.rg).collect();
     assert_eq!(got_ids, want_ids);
     assert_eq!(got_rn1, want_rns);
     assert_eq!(got_rn2, want_rns);
@@ -521,7 +517,7 @@ fn virtual_columns_multi_rg_pruning_reordering_and_selections() {
         .into_reader(file.clone())
         .collect::<Result<_, _>>()
         .unwrap();
-    let want_rgs: Vec<(i64, i64, i32)> = [2usize, 0, 2]
+    let want_rgs: Vec<(i64, i64, i64)> = [2usize, 0, 2]
         .into_iter()
         .flat_map(|rg| {
             let base = rg_offsets[rg];
@@ -543,7 +539,7 @@ fn virtual_columns_multi_rg_pruning_reordering_and_selections() {
         .row_group(0, 5..9)
         .build();
     let rows_ref = &rows;
-    let expected_full: Vec<(i64, i64, i32)> = [
+    let expected_full: Vec<(i64, i64, i64)> = [
         (3usize, vec![2, 3, 4, 14, 15, 16, 17]),
         (1, vec![0, 1, 2, 10, 20, 21, 22]),
         (3, vec![0, 1, 18]),
@@ -606,7 +602,7 @@ fn virtual_columns_multi_rg_pruning_reordering_and_selections() {
         .into_reader(file)
         .collect::<Result<_, _>>()
         .unwrap();
-    let want_mixed: Vec<(i64, i64, i32)> = rows[0..5]
+    let want_mixed: Vec<(i64, i64, i64)> = rows[0..5]
         .iter()
         .chain(&rows[40..45])
         .map(|r| (r.id, r.rn, r.rg))
@@ -725,7 +721,7 @@ fn virtual_columns_filters_offset_limit_and_filter_first() {
     ];
 
     for (name, filters, expected_pred) in &filter_cases {
-        let all_expected: Vec<(i64, i64, i32)> = rows
+        let all_expected: Vec<(i64, i64, i64)> = rows
             .iter()
             .filter(|r| expected_pred(r))
             .map(|r| (r.id, r.rn, r.rg))
@@ -813,11 +809,11 @@ fn virtual_columns_columns_none_zero_physical_io_and_batch_sizing() {
     assert_eq!(m.rows_decoded, rows.len() as u64);
     let batch_lens: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
     assert_eq!(batch_lens, vec![10, 10, 5, 10, 9]);
-    let want: Vec<(i64, i32)> = rows.iter().map(|r| (r.rn, r.rg)).collect();
+    let want: Vec<(i64, i64)> = rows.iter().map(|r| (r.rn, r.rg)).collect();
     assert_eq!(collect_rn_rg(&batches), want);
 
     // 2. Unfiltered Columns::None + virtual columns honors batch_bytes too:
-    //    RowNumber (8B) + RowGroupIndex (4B) = 12B/row -> batch_bytes=24 caps at 2 rows, 0 I/O.
+    //    RowNumber (8B) + RowGroupIndex (8B) = 16B/row -> batch_bytes=32 caps at 2 rows, 0 I/O.
     let (counting, reads, bytes_read) = CountingReadAt::new(file.clone());
     let batches: Vec<RecordBatch> = pf
         .scan(
@@ -825,7 +821,7 @@ fn virtual_columns_columns_none_zero_physical_io_and_batch_sizing() {
                 .with_columns(Columns::None)
                 .with_virtual_columns(vcols())
                 .with_batch_size(100)
-                .with_batch_bytes(24),
+                .with_batch_bytes(32),
         )
         .unwrap()
         .into_reader(counting)
@@ -876,7 +872,7 @@ fn virtual_columns_columns_none_zero_physical_io_and_batch_sizing() {
         }
     }
     let total_expected = first_batch_rows.unwrap() + 8;
-    let expected_seq: Vec<(i64, i32)> = [
+    let expected_seq: Vec<(i64, i64)> = [
         (1usize, vec![1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17]),
         (0, vec![3, 4, 5, 6, 7, 8, 9]),
     ]
@@ -885,7 +881,7 @@ fn virtual_columns_columns_none_zero_physical_io_and_batch_sizing() {
         let base = if rg == 0 { 0 } else { 25 };
         locals
             .into_iter()
-            .map(move |l| ((base + l) as i64, rg as i32))
+            .map(move |l| ((base + l) as i64, rg as i64))
     })
     .skip(2)
     .take(total_expected)
@@ -935,7 +931,7 @@ fn virtual_columns_columns_none_zero_physical_io_and_batch_sizing() {
             "policy={policy:?}: expected only filter leaf {filter_leaf}, got {requested_cols:?}"
         );
         assert!(batches.iter().all(|b| b.num_rows() <= 5));
-        let want: Vec<(i64, i32)> = rows
+        let want: Vec<(i64, i64)> = rows
             .iter()
             .filter(|r| (5..=1015).contains(&r.group_val))
             .skip(3)
@@ -991,18 +987,18 @@ fn virtual_columns_coalescing_window_joining_and_short_read_splits() {
         .unwrap();
     // Should coalesce into 1 batch per row group (2 batches total, each < 64 rows).
     assert_eq!(batches.len(), 2, "expected coalesced/joined batch per RG");
-    let got: Vec<(String, i64, i32)> = batches
+    let got: Vec<(String, i64, i64)> = batches
         .iter()
         .flat_map(|b| {
             let texts = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
             let rns = i64_col(b, 1);
-            let rgs = i32_col(b, 2);
+            let rgs = i64_col(b, 2);
             (0..b.num_rows())
                 .map(|i| (texts.value(i).to_owned(), rns[i], rgs[i]))
                 .collect::<Vec<_>>()
         })
         .collect();
-    let want: Vec<(String, i64, i32)> = rows
+    let want: Vec<(String, i64, i64)> = rows
         .iter()
         .filter(|r| r.group_val % 17 == 0)
         .map(|r| (r.plain_text.clone(), r.rn, r.rg))
@@ -1043,7 +1039,7 @@ fn virtual_columns_coalescing_window_joining_and_short_read_splits() {
                     .append_value(format!("rg{rg_idx}-row{local}-elem{j}-{}", "x".repeat(64)));
             }
             list_builder.append(true);
-            expected_nested.push((id, k, global_rn, rg_idx as i32));
+            expected_nested.push((id, k, global_rn, rg_idx as i64));
             global_rn += 1;
         }
         let batch = RecordBatch::try_new(
@@ -1086,13 +1082,13 @@ fn virtual_columns_coalescing_window_joining_and_short_read_splits() {
         "expected tight batch_bytes to split nested batches, got {}",
         batches.len()
     );
-    let got: Vec<(i64, i64, i32)> = batches
+    let got: Vec<(i64, i64, i64)> = batches
         .iter()
         .flat_map(|b| {
             i64_col(b, 0)
                 .into_iter()
                 .zip(i64_col(b, 3))
-                .zip(i32_col(b, 4))
+                .zip(i64_col(b, 4))
                 .map(|((id, rn), rg)| (id, rn, rg))
                 .collect::<Vec<_>>()
         })
@@ -1121,13 +1117,13 @@ fn virtual_columns_coalescing_window_joining_and_short_read_splits() {
         .into_reader(nested_file)
         .collect::<Result<_, _>>()
         .unwrap();
-    let got: Vec<(i64, i64, i32)> = batches
+    let got: Vec<(i64, i64, i64)> = batches
         .iter()
         .flat_map(|b| {
             i64_col(b, 0)
                 .into_iter()
                 .zip(i64_col(b, 3))
-                .zip(i32_col(b, 4))
+                .zip(i64_col(b, 4))
                 .map(|((id, rn), rg)| (id, rn, rg))
                 .collect::<Vec<_>>()
         })
@@ -1405,7 +1401,7 @@ fn virtual_columns_pull_scan_and_async_reader() {
         .with_limit(35);
     let pull3 = run_pull_scan(opts3_unfiltered.clone());
     let async3 = read_async_all(file.clone(), &pf, opts3_unfiltered);
-    let want3: Vec<(i64, i32)> = rows.iter().skip(4).take(35).map(|r| (r.rn, r.rg)).collect();
+    let want3: Vec<(i64, i64)> = rows.iter().skip(4).take(35).map(|r| (r.rn, r.rg)).collect();
     assert_eq!(collect_rn_rg(&pull3), want3);
     assert_eq!(collect_rn_rg(&async3), want3);
 
@@ -1421,7 +1417,7 @@ fn virtual_columns_pull_scan_and_async_reader() {
         .with_limit(18);
     let pull3f = run_pull_scan(opts3_filtered.clone());
     let async3f = read_async_all(file, &pf, opts3_filtered);
-    let want3f: Vec<(i64, i32)> = rows
+    let want3f: Vec<(i64, i64)> = rows
         .iter()
         .filter(|r| !r.tag.is_empty() && r.tag != "beta")
         .skip(3)
@@ -1470,12 +1466,12 @@ fn virtual_columns_lazy_footer_file_coordinates_and_plan_mutations() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
-    let want_all: Vec<(i64, i32)> = rows.iter().map(|r| (r.rn, r.rg)).collect();
+    let want_all: Vec<(i64, i64)> = rows.iter().map(|r| (r.rn, r.rg)).collect();
     assert_eq!(collect_rn_rg(&batches), want_all);
 
     // 2. File-coordinate Arrow Rows constructors (range, ranges, none, indices,
     //    and sliced BooleanBuffer mask with non-zero bit offset).
-    let read_rows = |r: Rows| -> Vec<(i64, i32)> {
+    let read_rows = |r: Rows| -> Vec<(i64, i64)> {
         let batches: Vec<RecordBatch> = lazy_pf
             .scan(
                 ScanOptions::new()
@@ -1572,7 +1568,7 @@ fn virtual_columns_lazy_footer_file_coordinates_and_plan_mutations() {
         }
     }
     assert_eq!(skips, vec![(1, SkipReason::CallerSkipped)]);
-    let want_mut: Vec<(i64, i64, i32)> = rows
+    let want_mut: Vec<(i64, i64, i64)> = rows
         .iter()
         .filter(|r| (r.rg == 0 && r.tag == "alpha") || r.rg == 2)
         .map(|r| (r.id, r.rn, r.rg))
@@ -1590,13 +1586,25 @@ fn virtual_columns_arrow_type_validation_errors() {
         UnionMode::Sparse,
     );
     let invalid_cases = [
-        VirtualColumn::RowNumber(Arc::new(Field::new("rn", DataType::Utf8, false))),
-        VirtualColumn::RowNumber(Arc::new(Field::new("rn", DataType::Int32, false))),
-        VirtualColumn::RowNumber(Arc::new(Field::new("rn", DataType::UInt64, false))),
-        VirtualColumn::RowNumber(Arc::new(Field::new("rn", union_ty, false))),
+        VirtualColumn::RowNumber {
+            field: Arc::new(Field::new("rn", DataType::Utf8, false)),
+            offset: 0,
+        },
+        VirtualColumn::RowNumber {
+            field: Arc::new(Field::new("rn", DataType::Int32, false)),
+            offset: 0,
+        },
+        VirtualColumn::RowNumber {
+            field: Arc::new(Field::new("rn", DataType::UInt64, false)),
+            offset: 0,
+        },
+        VirtualColumn::RowNumber {
+            field: Arc::new(Field::new("rn", union_ty, false)),
+            offset: 0,
+        },
         VirtualColumn::RowGroupIndex(Arc::new(Field::new("rg", DataType::Utf8, false))),
-        VirtualColumn::RowGroupIndex(Arc::new(Field::new("rg", DataType::Int64, false))),
-        VirtualColumn::RowGroupIndex(Arc::new(Field::new("rg", DataType::UInt32, false))),
+        VirtualColumn::RowGroupIndex(Arc::new(Field::new("rg", DataType::Int32, false))),
+        VirtualColumn::RowGroupIndex(Arc::new(Field::new("rg", DataType::UInt64, false))),
     ];
     for vc in invalid_cases {
         // Direct TryFrom rejects mismatched Arrow DataType instead of coercing.
