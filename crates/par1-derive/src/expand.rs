@@ -141,9 +141,9 @@ pub fn expand(input: &DeriveInput, mode: Mode) -> Result<TokenStream> {
             fields: Fields::Named(fields),
             ..
         }) => {
-            if container.transparent {
+            if let Some(span) = container.transparent_span {
                 return Err(Error::new(
-                    input.ident.span(),
+                    span,
                     "`#[parquet(transparent)]` requires a single-field tuple struct",
                 ));
             }
@@ -169,15 +169,15 @@ pub fn expand(input: &DeriveInput, mode: Mode) -> Result<TokenStream> {
             "Parquet does not support unit structs with zero fields",
         )),
         Data::Enum(data_enum) => {
-            if container.transparent {
+            if let Some(span) = container.transparent_span {
                 return Err(Error::new(
-                    input.ident.span(),
+                    span,
                     "`#[parquet(transparent)]` is only valid on single-field tuple structs",
                 ));
             }
-            if !container.sort_by.is_empty() {
+            if let Some(span) = container.sort_by_span {
                 return Err(Error::new(
-                    input.ident.span(),
+                    span,
                     "`#[parquet(sort_by(...))]` is only valid on named structs",
                 ));
             }
@@ -899,25 +899,82 @@ fn expand_transparent_struct(
             "`#[parquet(transparent)]` requires exactly one field",
         ));
     }
-    if !container.sort_by.is_empty() {
+    if let Some(span) = container.sort_by_span {
         return Err(Error::new(
-            input.ident.span(),
+            span,
             "`#[parquet(sort_by(...))]` is only valid on named structs",
         ));
     }
+    if let Some(span) = container.rename_all_span {
+        return Err(Error::new(
+            span,
+            "`#[parquet(rename_all = ...)]` is not valid on `#[parquet(transparent)]` structs",
+        ));
+    }
     let inner_field = &fields.unnamed[0];
+    let inner_attrs = FieldAttrs::parse(&inner_field.attrs)?;
+    if let Some(span) = inner_attrs.rename_span {
+        return Err(Error::new(
+            span,
+            "`rename` is not valid on `#[parquet(transparent)]` fields; place it on the enclosing struct field",
+        ));
+    }
+    if let Some(span) = inner_attrs.field_id_span {
+        return Err(Error::new(
+            span,
+            "`field_id` is not valid on `#[parquet(transparent)]` fields; place it on the enclosing struct field",
+        ));
+    }
+    if let Some(span) = inner_attrs.default_span {
+        return Err(Error::new(
+            span,
+            "`default` is not valid on `#[parquet(transparent)]` fields; place it on the enclosing struct field",
+        ));
+    }
+    if let Some(span) = inner_attrs.skip_span {
+        return Err(Error::new(
+            span,
+            "`skip` is not valid on `#[parquet(transparent)]` fields",
+        ));
+    }
+    if let Some(span) = inner_attrs.storage_span {
+        return Err(Error::new(
+            span,
+            "writer storage attributes are not valid on `#[parquet(transparent)]` fields; place them on the enclosing struct field",
+        ));
+    }
     let inner_ty = &inner_field.ty;
     let static_inner_ty = replace_lifetimes_with_static(inner_ty);
     let name = &input.ident;
     let krate = &container.crate_path;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
+    let data_type_body = if inner_attrs.logical.is_some() {
+        let field_expr = build_field_expr_with_ty(krate, inner_ty, "", &inner_attrs);
+        quote! { (#field_expr).data_type().clone() }
+    } else {
+        quote! { <#inner_ty as #krate::ParquetType>::data_type() }
+    };
+
+    let (handle_ty, make_handle_body) = if matches!(inner_attrs.logical, Some(LogicalAttr::Float16))
+    {
+        (
+            quote! { #krate::Col<#krate::F16> },
+            quote! { #krate::Col::<#krate::F16>::from_steps(steps) },
+        )
+    } else {
+        (
+            quote! { <#static_inner_ty as #krate::ParquetFieldCol>::Handle },
+            quote! { <#static_inner_ty as #krate::ParquetFieldCol>::make_handle(steps) },
+        )
+    };
+
     let schema_tokens = quote! {
         impl #impl_generics #krate::ParquetType for #name #ty_generics #where_clause {
             const NULLABLE: bool = <#inner_ty as #krate::ParquetType>::NULLABLE;
 
             fn data_type() -> #krate::__rt::ir::schema::IrType {
-                <#inner_ty as #krate::ParquetType>::data_type()
+                #data_type_body
             }
 
             fn collect_fields(
@@ -938,16 +995,16 @@ fn expand_transparent_struct(
         impl #impl_generics #krate::ParquetListElement for #name #ty_generics #where_clause {}
 
         impl #impl_generics #krate::ParquetFieldCol for #name #ty_generics #where_clause {
-            type Handle = <#static_inner_ty as #krate::ParquetFieldCol>::Handle;
+            type Handle = #handle_ty;
 
             fn make_handle(steps: ::std::vec::Vec<#krate::ColumnStep>) -> Self::Handle {
-                <#static_inner_ty as #krate::ParquetFieldCol>::make_handle(steps)
+                #make_handle_body
             }
         }
     };
 
     let write_tokens = if mode.write {
-        let builder_ty = quote! { <#static_inner_ty as #krate::ParquetValueWrite>::Builder };
+        let builder_ty = field_builder_ty(krate, &static_inner_ty, inner_attrs.logical.as_ref());
         expand_delegating_builder(
             name,
             &input.generics,
@@ -963,14 +1020,61 @@ fn expand_transparent_struct(
     let read_tokens = if mode.read {
         let lt = single_lifetime(&input.generics)?
             .unwrap_or_else(|| Lifetime::new("'__par1", Span::call_site()));
-        expand_delegating_reader(
-            name,
-            &input.generics,
-            &lt,
-            krate,
-            quote! { #inner_ty },
-            quote! { ::std::result::Result::Ok(#name(__value)) },
-        )
+        if inner_attrs.logical.is_some() {
+            let reader_ty = match inner_attrs.logical {
+                Some(LogicalAttr::Uuid) => {
+                    quote! { <#inner_ty as #krate::UuidRead<#lt>>::UuidReader }
+                }
+                Some(LogicalAttr::Decimal { .. }) => {
+                    quote! { <#inner_ty as #krate::DecimalRead<#lt>>::DecimalReader }
+                }
+                _ => quote! { <#inner_ty as #krate::ParquetValueRead<#lt>>::Reader },
+            };
+            let bind_inner = match inner_attrs.logical {
+                Some(LogicalAttr::Uuid) => {
+                    quote! { <#inner_ty as #krate::UuidRead<#lt>>::bind_uuid(field, column)? }
+                }
+                Some(LogicalAttr::Decimal { .. }) => {
+                    quote! { <#inner_ty as #krate::DecimalRead<#lt>>::bind_decimal(field, column)? }
+                }
+                _ => quote! { <#inner_ty as #krate::ParquetValueRead<#lt>>::bind(field, column)? },
+            };
+            quote! {
+                impl<#lt> #krate::__rt::MapRead<#lt> for #name #ty_generics #where_clause {
+                    type Inner = #inner_ty;
+
+                    #[inline]
+                    fn map_read(__value: #inner_ty) -> #krate::__rt::Result<Self> {
+                        ::std::result::Result::Ok(#name(__value))
+                    }
+                }
+
+                impl<#lt> #krate::ParquetValueRead<#lt> for #name #ty_generics #where_clause {
+                    type Reader = #krate::__rt::MapReader<#reader_ty, Self>;
+
+                    fn bind(
+                        field: &#lt #krate::__rt::ir::schema::IrField,
+                        column: &#lt #krate::__rt::ir::IrColumn,
+                    ) -> #krate::__rt::Result<Self::Reader> {
+                        #krate::check_expected_type(
+                            field.name(),
+                            &<Self as #krate::ParquetType>::data_type(),
+                            field.data_type(),
+                        )?;
+                        ::std::result::Result::Ok(#krate::__rt::MapReader::new(#bind_inner))
+                    }
+                }
+            }
+        } else {
+            expand_delegating_reader(
+                name,
+                &input.generics,
+                &lt,
+                krate,
+                quote! { #inner_ty },
+                quote! { ::std::result::Result::Ok(#name(__value)) },
+            )
+        }
     } else {
         quote! {}
     };
@@ -1388,4 +1492,119 @@ fn tokens_mention_lifetime(stream: TokenStream, ident: &syn::Ident) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand_src(src: &str, mode: Mode) -> Result<TokenStream> {
+        let input: DeriveInput = syn::parse_str(src)?;
+        expand(&input, mode)
+    }
+
+    #[test]
+    fn transparent_rejects_unknown_unsupported_field_and_container_attrs() {
+        let cases = [
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(totally_nonexistent_attr_xyz)] i32);",
+                "unknown field attribute `parquet(totally_nonexistent_attr_xyz)`",
+            ),
+            (
+                "#[parquet(transparent, rename_all = \"camelCase\")] struct Bad(i32);",
+                "`#[parquet(rename_all = ...)]` is not valid on `#[parquet(transparent)]` structs",
+            ),
+            (
+                "#[parquet(transparent, sort_by(x))] struct Bad(i32);",
+                "`#[parquet(sort_by(...))]` is only valid on named structs",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(rename = \"x\")] i32);",
+                "`rename` is not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(field_id = 1)] i32);",
+                "`field_id` is not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(default)] i32);",
+                "`default` is not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(default = 5)] i32);",
+                "`default` is not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(skip)] i32);",
+                "`skip` is not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(zstd = 3)] i32);",
+                "writer storage attributes are not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(plain)] i32);",
+                "writer storage attributes are not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(dict)] i32);",
+                "writer storage attributes are not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(bloom)] i32);",
+                "writer storage attributes are not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(stats = \"page\")] i32);",
+                "writer storage attributes are not valid on `#[parquet(transparent)]` fields",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(tz = \"UTC\")] i64);",
+                "`tz` requires `timestamp_ms`, `timestamp_us`, or `timestamp_ns`",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(decimal(0, 0))] i32);",
+                "decimal precision must be in 1..=38",
+            ),
+            (
+                "#[parquet(transparent)] struct Bad(#[parquet(date, uuid)] i32);",
+                "conflicting or duplicate logical type attribute",
+            ),
+        ];
+
+        for (src, expected) in cases {
+            for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+                let err = expand_src(src, mode)
+                    .expect_err(&format!("expected error for `{src}`"))
+                    .to_string();
+                assert!(
+                    err.contains(expected),
+                    "for `{src}`, expected error containing `{expected}`, got `{err}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transparent_accepts_logical_attrs_in_all_modes() {
+        let valid = [
+            "#[parquet(transparent)] struct Plain(i32);",
+            "#[parquet(transparent)] struct Price(#[parquet(decimal(9, 2))] i32);",
+            "#[parquet(transparent)] struct OptPrice(#[parquet(decimal(9, 2))] Option<i32>);",
+            "#[parquet(transparent)] struct Day(#[parquet(date)] i32);",
+            "#[parquet(transparent)] struct Tms(#[parquet(time_ms)] i32);",
+            "#[parquet(transparent)] struct Tus(#[parquet(time_us)] i64);",
+            "#[parquet(transparent)] struct Tns(#[parquet(time_ns)] i64);",
+            "#[parquet(transparent)] struct Ts(#[parquet(timestamp_ms, tz = \"UTC\")] i64);",
+            "#[parquet(transparent)] struct Half(#[parquet(float16)] u16);",
+            "#[parquet(transparent)] struct Id(#[parquet(uuid)] [u8; 16]);",
+        ];
+
+        for src in valid {
+            for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+                expand_src(src, mode)
+                    .unwrap_or_else(|err| panic!("unexpected error for `{src}`: {err}"));
+            }
+        }
+    }
 }

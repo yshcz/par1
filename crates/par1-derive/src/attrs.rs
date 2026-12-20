@@ -177,8 +177,11 @@ impl Parse for SortItem {
 pub struct ContainerAttrs {
     pub crate_path: Path,
     pub transparent: bool,
+    pub transparent_span: Option<Span>,
     pub rename_all: Option<RenameRule>,
+    pub rename_all_span: Option<Span>,
     pub sort_by: Vec<SortItem>,
+    pub sort_by_span: Option<Span>,
 }
 
 impl Default for ContainerAttrs {
@@ -186,8 +189,11 @@ impl Default for ContainerAttrs {
         Self {
             crate_path: syn::parse_quote!(::par1::row),
             transparent: false,
+            transparent_span: None,
             rename_all: None,
+            rename_all_span: None,
             sort_by: Vec::new(),
+            sort_by_span: None,
         }
     }
 }
@@ -224,35 +230,44 @@ impl ContainerAttrs {
                             ));
                         }
                         out.transparent = true;
+                        out.transparent_span = Some(key.span());
                         Ok(())
                     }
-                    "rename_all" => parse_once(
-                        &mut out.rename_all,
-                        key.span(),
-                        "duplicate `rename_all` attribute",
-                        || {
-                            let _: Token![=] = input.parse()?;
-                            let lit: LitStr = input.parse()?;
-                            RenameRule::parse(&lit)
-                        },
-                    ),
-                    "sort_by" => parse_once(
-                        &mut sort_by,
-                        key.span(),
-                        "duplicate `sort_by` attribute",
-                        || {
-                            let content;
-                            parenthesized!(content in input);
-                            let items = content.parse_terminated(SortItem::parse, Token![,])?;
-                            if items.is_empty() {
-                                return Err(Error::new(
-                                    key.span(),
-                                    "`sort_by(...)` requires at least one column",
-                                ));
-                            }
-                            Ok(items.into_iter().collect())
-                        },
-                    ),
+                    "rename_all" => {
+                        parse_once(
+                            &mut out.rename_all,
+                            key.span(),
+                            "duplicate `rename_all` attribute",
+                            || {
+                                let _: Token![=] = input.parse()?;
+                                let lit: LitStr = input.parse()?;
+                                RenameRule::parse(&lit)
+                            },
+                        )?;
+                        out.rename_all_span = Some(key.span());
+                        Ok(())
+                    }
+                    "sort_by" => {
+                        parse_once(
+                            &mut sort_by,
+                            key.span(),
+                            "duplicate `sort_by` attribute",
+                            || {
+                                let content;
+                                parenthesized!(content in input);
+                                let items = content.parse_terminated(SortItem::parse, Token![,])?;
+                                if items.is_empty() {
+                                    return Err(Error::new(
+                                        key.span(),
+                                        "`sort_by(...)` requires at least one column",
+                                    ));
+                                }
+                                Ok(items.into_iter().collect())
+                            },
+                        )?;
+                        out.sort_by_span = Some(key.span());
+                        Ok(())
+                    }
                     other => Err(Error::new(
                         key.span(),
                         format!("unknown container attribute `parquet({other})`"),
@@ -379,9 +394,13 @@ pub struct BloomAttr {
 /// Field-level `#[parquet(...)]` attributes.
 pub struct FieldAttrs {
     pub rename: Option<String>,
+    pub rename_span: Option<Span>,
     pub field_id: Option<i32>,
+    pub field_id_span: Option<Span>,
     pub default: FieldDefault,
+    pub default_span: Option<Span>,
     pub skip: bool,
+    pub skip_span: Option<Span>,
     pub logical: Option<LogicalAttr>,
     pub tz: Option<String>,
     pub compression: Option<CompressionAttr>,
@@ -389,15 +408,20 @@ pub struct FieldAttrs {
     pub dictionary: Option<bool>,
     pub bloom: Option<BloomAttr>,
     pub stats: Option<StatsAttr>,
+    pub storage_span: Option<Span>,
 }
 
 impl Default for FieldAttrs {
     fn default() -> Self {
         Self {
             rename: None,
+            rename_span: None,
             field_id: None,
+            field_id_span: None,
             default: FieldDefault::None,
+            default_span: None,
             skip: false,
+            skip_span: None,
             logical: None,
             tz: None,
             compression: None,
@@ -405,6 +429,7 @@ impl Default for FieldAttrs {
             dictionary: None,
             bloom: None,
             stats: None,
+            storage_span: None,
         }
     }
 }
@@ -421,20 +446,22 @@ impl FieldAttrs {
     pub fn parse(attrs: &[Attribute]) -> Result<Self> {
         let mut out = Self::default();
         let mut tz_span = None;
-        let mut skip_span = None;
         for_each_parquet_arg(attrs, |input: ParseStream<'_>| {
             let key: Ident = input.parse()?;
             let span = key.span();
             match key.to_string().as_str() {
-                "rename" => parse_once(
-                    &mut out.rename,
-                    span,
-                    "duplicate `rename` attribute",
-                    || {
-                        let _: Token![=] = input.parse()?;
-                        Ok(input.parse::<LitStr>()?.value())
-                    },
-                )?,
+                "rename" => {
+                    parse_once(
+                        &mut out.rename,
+                        span,
+                        "duplicate `rename` attribute",
+                        || {
+                            let _: Token![=] = input.parse()?;
+                            Ok(input.parse::<LitStr>()?.value())
+                        },
+                    )?;
+                    out.rename_span = Some(span);
+                }
                 "field_id" => {
                     parse_once(
                         &mut out.field_id,
@@ -445,6 +472,7 @@ impl FieldAttrs {
                             input.parse::<LitInt>()?.base10_parse()
                         },
                     )?;
+                    out.field_id_span = Some(span);
                 }
                 "default" => {
                     if out.default.is_some() {
@@ -461,13 +489,14 @@ impl FieldAttrs {
                     } else {
                         out.default = FieldDefault::Trait;
                     }
+                    out.default_span = Some(span);
                 }
                 "skip" => {
                     if out.skip {
                         return Err(Error::new(span, "duplicate `skip` attribute"));
                     }
                     out.skip = true;
-                    skip_span = Some(span);
+                    out.skip_span = Some(span);
                 }
                 "date" => set_once(&mut out.logical, LogicalAttr::Date, span, DUP_LOGICAL)?,
                 "time_ms" => set_once(&mut out.logical, LogicalAttr::TimeMs, span, DUP_LOGICAL)?,
@@ -548,6 +577,7 @@ impl FieldAttrs {
                         span,
                         DUP_COMPRESSION,
                     )?;
+                    out.storage_span.get_or_insert(span);
                 }
                 "snappy" => {
                     set_once(
@@ -556,6 +586,7 @@ impl FieldAttrs {
                         span,
                         DUP_COMPRESSION,
                     )?;
+                    out.storage_span.get_or_insert(span);
                 }
                 "lz4" => {
                     set_once(
@@ -564,6 +595,7 @@ impl FieldAttrs {
                         span,
                         DUP_COMPRESSION,
                     )?;
+                    out.storage_span.get_or_insert(span);
                 }
                 "lz4_raw" => {
                     set_once(
@@ -572,30 +604,46 @@ impl FieldAttrs {
                         span,
                         DUP_COMPRESSION,
                     )?;
+                    out.storage_span.get_or_insert(span);
                 }
-                "zstd" => parse_once(&mut out.compression, span, DUP_COMPRESSION, || {
-                    Ok(CompressionAttr::Zstd(parse_opt_level(
-                        input,
-                        "zstd",
-                        -131_072..=22,
-                    )?))
-                })?,
-                "gzip" => parse_once(&mut out.compression, span, DUP_COMPRESSION, || {
-                    Ok(CompressionAttr::Gzip(parse_opt_level(
-                        input,
-                        "gzip",
-                        0..=9,
-                    )?))
-                })?,
-                "brotli" => parse_once(&mut out.compression, span, DUP_COMPRESSION, || {
-                    Ok(CompressionAttr::Brotli(parse_opt_level(
-                        input,
-                        "brotli",
-                        0..=11,
-                    )?))
-                })?,
-                "plain" => set_once(&mut out.encoding, EncodingAttr::Plain, span, DUP_ENCODING)?,
-                "rle" => set_once(&mut out.encoding, EncodingAttr::Rle, span, DUP_ENCODING)?,
+                "zstd" => {
+                    parse_once(&mut out.compression, span, DUP_COMPRESSION, || {
+                        Ok(CompressionAttr::Zstd(parse_opt_level(
+                            input,
+                            "zstd",
+                            -131_072..=22,
+                        )?))
+                    })?;
+                    out.storage_span.get_or_insert(span);
+                }
+                "gzip" => {
+                    parse_once(&mut out.compression, span, DUP_COMPRESSION, || {
+                        Ok(CompressionAttr::Gzip(parse_opt_level(
+                            input,
+                            "gzip",
+                            0..=9,
+                        )?))
+                    })?;
+                    out.storage_span.get_or_insert(span);
+                }
+                "brotli" => {
+                    parse_once(&mut out.compression, span, DUP_COMPRESSION, || {
+                        Ok(CompressionAttr::Brotli(parse_opt_level(
+                            input,
+                            "brotli",
+                            0..=11,
+                        )?))
+                    })?;
+                    out.storage_span.get_or_insert(span);
+                }
+                "plain" => {
+                    set_once(&mut out.encoding, EncodingAttr::Plain, span, DUP_ENCODING)?;
+                    out.storage_span.get_or_insert(span);
+                }
+                "rle" => {
+                    set_once(&mut out.encoding, EncodingAttr::Rle, span, DUP_ENCODING)?;
+                    out.storage_span.get_or_insert(span);
+                }
                 "delta" => {
                     set_once(
                         &mut out.encoding,
@@ -603,6 +651,7 @@ impl FieldAttrs {
                         span,
                         DUP_ENCODING,
                     )?;
+                    out.storage_span.get_or_insert(span);
                 }
                 "delta_length" => {
                     set_once(
@@ -611,6 +660,7 @@ impl FieldAttrs {
                         span,
                         DUP_ENCODING,
                     )?;
+                    out.storage_span.get_or_insert(span);
                 }
                 "delta_byte_array" => {
                     set_once(
@@ -619,6 +669,7 @@ impl FieldAttrs {
                         span,
                         DUP_ENCODING,
                     )?;
+                    out.storage_span.get_or_insert(span);
                 }
                 "byte_stream_split" => {
                     set_once(
@@ -627,85 +678,98 @@ impl FieldAttrs {
                         span,
                         DUP_ENCODING,
                     )?;
+                    out.storage_span.get_or_insert(span);
                 }
-                "dict" => set_once(&mut out.dictionary, true, span, DUP_DICT)?,
-                "no_dict" => set_once(&mut out.dictionary, false, span, DUP_DICT)?,
-                "bloom" => parse_once(&mut out.bloom, span, "duplicate `bloom` attribute", || {
-                    let mut bloom = BloomAttr::default();
-                    if input.peek(syn::token::Paren) {
-                        let content;
-                        parenthesized!(content in input);
-                        while !content.is_empty() {
-                            let bkey: Ident = content.parse()?;
-                            let _: Token![=] = content.parse()?;
-                            match bkey.to_string().as_str() {
-                                "fpp" => parse_once(
-                                    &mut bloom.fpp,
-                                    bkey.span(),
-                                    "duplicate `fpp` in `bloom(...)`",
-                                    || {
-                                        let lit: LitFloat = content.parse()?;
-                                        let fpp: f64 = lit.base10_parse()?;
-                                        if !(fpp > 0.0 && fpp < 1.0 && fpp.is_finite()) {
-                                            return Err(Error::new(
-                                                lit.span(),
-                                                "bloom `fpp` must satisfy 0.0 < fpp < 1.0",
-                                            ));
-                                        }
-                                        Ok(fpp)
-                                    },
-                                )?,
-                                "ndv" => parse_once(
-                                    &mut bloom.ndv,
-                                    bkey.span(),
-                                    "duplicate `ndv` in `bloom(...)`",
-                                    || {
-                                        let lit: LitInt = content.parse()?;
-                                        let ndv: u64 = lit.base10_parse()?;
-                                        if ndv == 0 {
-                                            return Err(Error::new(
-                                                lit.span(),
-                                                "bloom `ndv` must be at least 1",
-                                            ));
-                                        }
-                                        Ok(ndv)
-                                    },
-                                )?,
-                                other => {
-                                    return Err(Error::new(
+                "dict" => {
+                    set_once(&mut out.dictionary, true, span, DUP_DICT)?;
+                    out.storage_span.get_or_insert(span);
+                }
+                "no_dict" => {
+                    set_once(&mut out.dictionary, false, span, DUP_DICT)?;
+                    out.storage_span.get_or_insert(span);
+                }
+                "bloom" => {
+                    parse_once(&mut out.bloom, span, "duplicate `bloom` attribute", || {
+                        let mut bloom = BloomAttr::default();
+                        if input.peek(syn::token::Paren) {
+                            let content;
+                            parenthesized!(content in input);
+                            while !content.is_empty() {
+                                let bkey: Ident = content.parse()?;
+                                let _: Token![=] = content.parse()?;
+                                match bkey.to_string().as_str() {
+                                    "fpp" => parse_once(
+                                        &mut bloom.fpp,
                                         bkey.span(),
-                                        format!(
-                                            "unknown `bloom` option {other:?}; expected \
-                                             `fpp` or `ndv`"
-                                        ),
-                                    ));
+                                        "duplicate `fpp` in `bloom(...)`",
+                                        || {
+                                            let lit: LitFloat = content.parse()?;
+                                            let fpp: f64 = lit.base10_parse()?;
+                                            if !(fpp > 0.0 && fpp < 1.0 && fpp.is_finite()) {
+                                                return Err(Error::new(
+                                                    lit.span(),
+                                                    "bloom `fpp` must satisfy 0.0 < fpp < 1.0",
+                                                ));
+                                            }
+                                            Ok(fpp)
+                                        },
+                                    )?,
+                                    "ndv" => parse_once(
+                                        &mut bloom.ndv,
+                                        bkey.span(),
+                                        "duplicate `ndv` in `bloom(...)`",
+                                        || {
+                                            let lit: LitInt = content.parse()?;
+                                            let ndv: u64 = lit.base10_parse()?;
+                                            if ndv == 0 {
+                                                return Err(Error::new(
+                                                    lit.span(),
+                                                    "bloom `ndv` must be at least 1",
+                                                ));
+                                            }
+                                            Ok(ndv)
+                                        },
+                                    )?,
+                                    other => {
+                                        return Err(Error::new(
+                                            bkey.span(),
+                                            format!(
+                                                "unknown `bloom` option {other:?}; expected \
+                                                 `fpp` or `ndv`"
+                                            ),
+                                        ));
+                                    }
+                                }
+                                if content.peek(Token![,]) {
+                                    let _: Token![,] = content.parse()?;
+                                } else if !content.is_empty() {
+                                    return Err(content.error("expected `,` in `bloom(...)`"));
                                 }
                             }
-                            if content.peek(Token![,]) {
-                                let _: Token![,] = content.parse()?;
-                            } else if !content.is_empty() {
-                                return Err(content.error("expected `,` in `bloom(...)`"));
-                            }
                         }
-                    }
-                    Ok(bloom)
-                })?,
-                "stats" => parse_once(&mut out.stats, span, "duplicate `stats` attribute", || {
-                    let _: Token![=] = input.parse()?;
-                    let lit: LitStr = input.parse()?;
-                    match lit.value().as_str() {
-                        "none" => Ok(StatsAttr::None),
-                        "chunk" => Ok(StatsAttr::Chunk),
-                        "page" => Ok(StatsAttr::Page),
-                        other => Err(Error::new(
-                            lit.span(),
-                            format!(
-                                "unknown stats level {other:?}; expected \"none\", \
-                                 \"chunk\", or \"page\""
-                            ),
-                        )),
-                    }
-                })?,
+                        Ok(bloom)
+                    })?;
+                    out.storage_span.get_or_insert(span);
+                }
+                "stats" => {
+                    parse_once(&mut out.stats, span, "duplicate `stats` attribute", || {
+                        let _: Token![=] = input.parse()?;
+                        let lit: LitStr = input.parse()?;
+                        match lit.value().as_str() {
+                            "none" => Ok(StatsAttr::None),
+                            "chunk" => Ok(StatsAttr::Chunk),
+                            "page" => Ok(StatsAttr::Page),
+                            other => Err(Error::new(
+                                lit.span(),
+                                format!(
+                                    "unknown stats level {other:?}; expected \"none\", \
+                                     \"chunk\", or \"page\""
+                                ),
+                            )),
+                        }
+                    })?;
+                    out.storage_span.get_or_insert(span);
+                }
                 other => {
                     return Err(Error::new(
                         span,
@@ -725,7 +789,7 @@ impl FieldAttrs {
             ));
         }
 
-        if let Some(span) = skip_span
+        if let Some(span) = out.skip_span
             && (out.rename.is_some()
                 || out.field_id.is_some()
                 || out.logical.is_some()
