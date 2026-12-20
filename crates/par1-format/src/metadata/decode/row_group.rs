@@ -134,6 +134,9 @@ fn read_row_group(
                 rg.set_sorting_columns(Some(sorting?));
             }
             (FIELD_RG_FILE_OFFSET, FieldType::I64) => rg.set_file_offset(Some(r.i64()?)),
+            (FIELD_RG_TOTAL_COMPRESSED_SIZE, FieldType::I64) => {
+                rg.set_total_compressed_size(Some(r.i64()?));
+            }
             (FIELD_RG_ORDINAL, FieldType::I16) => rg.set_ordinal(Some(r.i16()?)),
             _ => r.skip(f.ty)?,
         }

@@ -63,8 +63,7 @@
 //! - Validated but not stored: `ColumnMetaData.type` (checked against the
 //!   schema leaf).
 //! - Skipped: `path_in_schema` (optional for writers), column key-value
-//!   metadata, geospatial statistics, `RowGroup.total_compressed_size` (sum of
-//!   its chunks), and footer encryption fields.
+//!   metadata, geospatial statistics, and footer encryption fields.
 //! - Rejected: encrypted column chunks return
 //!   [`ParquetErrorKind::NYI`](crate::errors::ParquetErrorKind::NYI).
 //!

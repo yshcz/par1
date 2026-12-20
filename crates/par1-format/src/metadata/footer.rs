@@ -372,8 +372,9 @@ enum RowGroupViewInner<'a> {
 /// Borrowed read-only view of one row group across eager and lazy footers.
 ///
 /// Scalar metadata (`num_rows`, `total_byte_size`, `sorting_columns`,
-/// `file_offset`, `ordinal`) is always available without decoding column
-/// chunks. Call [`Self::try_column`] to access one column chunk.
+/// `file_offset`, `total_compressed_size`, `ordinal`) is always available
+/// without decoding column chunks. Call [`Self::try_column`] to access one
+/// column chunk.
 #[derive(Debug, Clone, Copy)]
 pub struct RowGroupView<'a>(RowGroupViewInner<'a>);
 
@@ -418,6 +419,16 @@ impl<'a> RowGroupView<'a> {
         match self.0 {
             RowGroupViewInner::Eager(rg) => rg.file_offset(),
             RowGroupViewInner::Lazy { summary, .. } => summary.file_offset(),
+        }
+    }
+
+    /// Optional total compressed byte size recorded on this row group
+    /// (`RowGroup.total_compressed_size`).
+    #[inline]
+    pub fn total_compressed_size(&self) -> Option<i64> {
+        match self.0 {
+            RowGroupViewInner::Eager(rg) => rg.total_compressed_size(),
+            RowGroupViewInner::Lazy { summary, .. } => summary.total_compressed_size(),
         }
     }
 

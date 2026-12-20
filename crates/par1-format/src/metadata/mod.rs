@@ -20,7 +20,7 @@
 //!                   │             ├── file_path, file_offset
 //!                   │             ├── meta_data: ColumnMetaData (stats, encodings, offsets)
 //!                   │             └── offset_index / column_index file ranges
-//!                   └── total_byte_size, num_rows, sorting_columns, ordinal
+//!                   └── total_byte_size, num_rows, sorting_columns, file_offset, total_compressed_size, ordinal
 //! ```
 //!
 //! Because `row_groups` stores `G * C` variable-length `ColumnChunk` entries

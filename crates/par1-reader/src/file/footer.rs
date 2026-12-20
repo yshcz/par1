@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 use std::iter::FusedIterator;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{
@@ -24,6 +25,7 @@ enum FooterStorage {
 struct FooterInner {
     storage: FooterStorage,
     file_size: u64,
+    row_offsets: OnceLock<Box<[i64]>>,
 }
 
 /// Shared Parquet footer metadata backed by either a materialized
@@ -52,6 +54,7 @@ impl ParquetFooter {
             inner: Arc::new(FooterInner {
                 storage: FooterStorage::Materialized(footer),
                 file_size,
+                row_offsets: OnceLock::new(),
             }),
         }
     }
@@ -63,6 +66,7 @@ impl ParquetFooter {
             inner: Arc::new(FooterInner {
                 storage: FooterStorage::Thrift(footer),
                 file_size,
+                row_offsets: OnceLock::new(),
             }),
         }
     }
@@ -148,7 +152,12 @@ impl ParquetFooter {
             FooterStorage::Materialized(footer) => size_of::<DecodedFooter>() + footer.heap_size(),
             FooterStorage::Thrift(footer) => size_of::<ThriftFooter>() + footer.heap_size(),
         };
-        size_of::<FooterInner>() + storage_size
+        let row_offsets_size = self
+            .inner
+            .row_offsets
+            .get()
+            .map_or(0, |offsets| size_of_val(offsets.as_ref()));
+        size_of::<FooterInner>() + storage_size + row_offsets_size
     }
 
     /// Resolves `selector` unambiguously to a single Parquet leaf column and
@@ -206,6 +215,153 @@ impl ParquetFooter {
             front: 0,
             back: self.num_row_groups(),
         }
+    }
+
+    /// Selects row groups whose compressed byte midpoint falls within the
+    /// half-open byte range `[range.start, range.end)`.
+    ///
+    /// A row group's midpoint is `start + compressed_size / 2` (integer floor
+    /// division), matching Parquet, Spark, and Iceberg split assignment so
+    /// contiguous disjoint byte ranges partition a file's row groups without
+    /// duplicates or gaps.
+    ///
+    /// When a row group records non-negative `file_offset` and
+    /// `total_compressed_size` in its Thrift `RowGroup` header, its midpoint is
+    /// computed directly without decoding any column chunks (even in
+    /// [`FooterMode::Lazy`](crate::FooterMode::Lazy)). If either field is
+    /// absent or negative, the missing component falls back to column-chunk
+    /// metadata: the start offset from column `0` (`dictionary_page_offset`
+    /// when positive and less than `data_page_offset`, otherwise
+    /// `data_page_offset`) and the compressed span from the checked sum of
+    /// column chunks' `total_compressed_size`.
+    pub fn row_groups_in_byte_range(&self, range: Range<u64>) -> Result<Vec<usize>> {
+        if range.start >= range.end || self.num_row_groups() == 0 {
+            return Ok(Vec::new());
+        }
+        let mut selected = Vec::new();
+        for rg_idx in 0..self.num_row_groups() {
+            let midpoint = self.row_group_byte_midpoint(rg_idx)?;
+            if range.contains(&midpoint) {
+                selected.push(rg_idx);
+            }
+        }
+        Ok(selected)
+    }
+
+    /// Returns the cached 0-based file-global starting row index for every row
+    /// group, computed lazily from row-group row counts without decoding column
+    /// chunks.
+    ///
+    /// Errors do not poison the cache.
+    pub(crate) fn row_index_offsets(&self) -> Result<&[i64]> {
+        if let Some(offsets) = self.inner.row_offsets.get() {
+            return Ok(offsets);
+        }
+        let computed = self.compute_row_index_offsets()?;
+        Ok(self.inner.row_offsets.get_or_init(|| computed))
+    }
+
+    fn compute_row_index_offsets(&self) -> Result<Box<[i64]>> {
+        let num_rgs = self.num_row_groups();
+        let mut offsets = Vec::with_capacity(num_rgs);
+        let mut acc = 0i64;
+        for rg_idx in 0..num_rgs {
+            let num_rows = match &self.inner.storage {
+                FooterStorage::Materialized(footer) => footer.row_group(rg_idx).num_rows(),
+                FooterStorage::Thrift(footer) => footer.row_group_summary(rg_idx).num_rows(),
+            };
+            if num_rows < 0 {
+                return Err(ParquetError::general_fmt(format_args!(
+                    "Row group {rg_idx} has negative row count {num_rows}"
+                )));
+            }
+            offsets.push(acc);
+            acc = acc.checked_add(num_rows).ok_or_else(|| {
+                ParquetError::general_fmt(format_args!(
+                    "Row group {rg_idx} cumulative row count overflows i64"
+                ))
+            })?;
+        }
+        Ok(offsets.into_boxed_slice())
+    }
+
+    fn row_group_byte_midpoint(&self, rg_idx: usize) -> Result<u64> {
+        let (file_offset, total_compressed_size) = match &self.inner.storage {
+            FooterStorage::Materialized(footer) => {
+                let rg = footer.row_group(rg_idx);
+                (rg.file_offset(), rg.total_compressed_size())
+            }
+            FooterStorage::Thrift(footer) => {
+                let summary = footer.row_group_summary(rg_idx);
+                (summary.file_offset(), summary.total_compressed_size())
+            }
+        };
+        let fast_start = file_offset.and_then(|v| u64::try_from(v).ok());
+        let fast_size = total_compressed_size.and_then(|v| u64::try_from(v).ok());
+        let num_columns = self.num_columns();
+
+        let (start, compressed_size) = match (fast_start, fast_size) {
+            (Some(start), Some(size)) => (start, size),
+            (Some(start), None) => {
+                let size = self.sum_chunk_compressed_sizes(rg_idx, num_columns, None)?;
+                (start, size)
+            }
+            (None, Some(size)) => {
+                let first = self.first_chunk_for_midpoint(rg_idx, num_columns)?;
+                let start = chunk_start_offset(rg_idx, &first)?;
+                (start, size)
+            }
+            (None, None) => {
+                let first = self.first_chunk_for_midpoint(rg_idx, num_columns)?;
+                let start = chunk_start_offset(rg_idx, &first)?;
+                let size = self.sum_chunk_compressed_sizes(rg_idx, num_columns, Some(&first))?;
+                (start, size)
+            }
+        };
+
+        start.checked_add(compressed_size / 2).ok_or_else(|| {
+            ParquetError::general_fmt(format_args!(
+                "Row group {rg_idx} byte midpoint overflows u64 (start {start}, compressed size {compressed_size})"
+            ))
+        })
+    }
+
+    fn first_chunk_for_midpoint(
+        &self,
+        rg_idx: usize,
+        num_columns: usize,
+    ) -> Result<ColumnChunk<'_>> {
+        if num_columns == 0 {
+            return Err(ParquetError::general_fmt(format_args!(
+                "Row group {rg_idx} has no file_offset and no column chunks to derive a byte midpoint"
+            )));
+        }
+        self.try_chunk(rg_idx, 0)
+    }
+
+    fn sum_chunk_compressed_sizes(
+        &self,
+        rg_idx: usize,
+        num_columns: usize,
+        first_chunk: Option<&ColumnChunk<'_>>,
+    ) -> Result<u64> {
+        let mut total = 0u64;
+        let start_col = if let Some(first) = first_chunk {
+            total = checked_chunk_compressed_size(rg_idx, 0, first)?;
+            1
+        } else {
+            0
+        };
+        for col in start_col..num_columns {
+            let chunk = self.try_chunk(rg_idx, col)?;
+            let size = checked_chunk_compressed_size(rg_idx, col, &chunk)?;
+            total = total.checked_add(size).ok_or_else(|| {
+                ParquetError::general_fmt(format_args!(
+                    "Row group {rg_idx} column chunk compressed size sum overflows u64"
+                ))
+            })?;
+        }
+        Ok(total)
     }
 
     /// Returns a shared handle to the complete [`DecodedFooter`], cloning the
@@ -350,12 +506,45 @@ impl<'a> RowGroup<'a> {
         }
     }
 
+    /// Zero-based file-global starting row index of this row group (the sum of
+    /// preceding row groups' `num_rows`).
+    ///
+    /// Computed lazily from row-group metadata without decoding column chunks
+    /// and cached on the [`ParquetFooter`]. Fails with
+    /// [`ParquetErrorKind::General`](par1_format::errors::ParquetErrorKind::General)
+    /// if any row group in the footer has a negative row count or if the
+    /// cumulative row count overflows `i64`.
+    #[inline]
+    pub fn row_index_offset(&self) -> Result<i64> {
+        let offsets = self.footer.row_index_offsets()?;
+        Ok(offsets[self.index])
+    }
+
     /// Total uncompressed byte size of this row group.
     #[inline]
     pub fn total_byte_size(&self) -> i64 {
         match &self.footer.inner.storage {
             FooterStorage::Materialized(footer) => footer.row_group(self.index).total_byte_size(),
             FooterStorage::Thrift(footer) => footer.row_group_summary(self.index).total_byte_size(),
+        }
+    }
+
+    /// Optional total compressed byte size recorded on this row group
+    /// (`RowGroup.total_compressed_size`).
+    ///
+    /// Available in both eager and
+    /// [`FooterMode::Lazy`](crate::FooterMode::Lazy) modes without decoding
+    /// column chunks. Returns `None` when the file writer omitted
+    /// `RowGroup.total_compressed_size`.
+    #[inline]
+    pub fn compressed_size(&self) -> Option<i64> {
+        match &self.footer.inner.storage {
+            FooterStorage::Materialized(footer) => {
+                footer.row_group(self.index).total_compressed_size()
+            }
+            FooterStorage::Thrift(footer) => {
+                footer.row_group_summary(self.index).total_compressed_size()
+            }
         }
     }
 
@@ -757,6 +946,34 @@ impl ExactSizeIterator for RowGroupChunksIter<'_> {
 }
 
 impl FusedIterator for RowGroupChunksIter<'_> {}
+
+/// Returns the starting file offset of column chunk 0 (`dictionary_page_offset`
+/// when positive and less than `data_page_offset`, else `data_page_offset`).
+fn chunk_start_offset(rg_idx: usize, chunk: &ColumnChunk<'_>) -> Result<u64> {
+    let data = chunk.data_page_offset();
+    let start = match chunk.dictionary_page_offset() {
+        Some(dict) if dict > 0 && dict < data => dict,
+        _ => data,
+    };
+    u64::try_from(start).map_err(|_| {
+        ParquetError::general_fmt(format_args!(
+            "Row group {rg_idx} column 0 has negative page offset {start}"
+        ))
+    })
+}
+
+fn checked_chunk_compressed_size(
+    rg_idx: usize,
+    col_idx: usize,
+    chunk: &ColumnChunk<'_>,
+) -> Result<u64> {
+    let size = chunk.total_compressed_size();
+    u64::try_from(size).map_err(|_| {
+        ParquetError::general_fmt(format_args!(
+            "Row group {rg_idx} column {col_idx} has negative compressed size {size}"
+        ))
+    })
+}
 
 /// Resolves `selector` unambiguously to a single leaf column index in `schema`.
 fn resolve_leaf(schema: &SchemaDescriptor, selector: &ColumnSelector) -> Result<usize> {
