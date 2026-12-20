@@ -337,9 +337,14 @@ fn expand_named_struct(
             let ident = f.ident;
             let static_ty = replace_lifetimes_with_static(f.ty);
             let doc = format!("Typed handle for column `{}`.", f.col_name);
+            let handle_ty = if matches!(f.attrs.logical, Some(LogicalAttr::Float16)) {
+                quote! { #krate::Col<#krate::F16> }
+            } else {
+                quote! { <#static_ty as #krate::ParquetFieldCol>::Handle }
+            };
             quote! {
                 #[doc = #doc]
-                pub #ident: <#static_ty as #krate::ParquetFieldCol>::Handle
+                pub #ident: #handle_ty
             }
         })
         .collect();
@@ -350,11 +355,21 @@ fn expand_named_struct(
             let static_ty = replace_lifetimes_with_static(f.ty);
             let col_name = &f.col_name;
             let fid = opt_tokens(f.attrs.field_id);
+            let make_handle = if matches!(f.attrs.logical, Some(LogicalAttr::Float16)) {
+                quote! {
+                    match #fid {
+                        ::std::option::Option::Some(id) => #krate::Col::<#krate::F16>::from_field_id(id),
+                        ::std::option::Option::None => #krate::Col::<#krate::F16>::from_path(p),
+                    }
+                }
+            } else {
+                quote! { <#static_ty as #krate::ParquetFieldCol>::make_handle(p, #fid) }
+            };
             quote! {
                 #ident: {
                     let mut p = prefix.clone();
                     p.push(::std::string::String::from(#col_name));
-                    <#static_ty as #krate::ParquetFieldCol>::make_handle(p, #fid)
+                    #make_handle
                 }
             }
         })
