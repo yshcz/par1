@@ -200,9 +200,8 @@ pub(crate) trait DeltaSource<'a>: ByteSource<'a> {
     ) -> Result<()>;
 }
 
-#[inline(never)]
-pub(super) fn extremes_erased<'a>(
-    src: &dyn ByteSource<'a>,
+fn extremes_for<'a, S: ByteSource<'a>>(
+    src: &S,
     nulls: Option<BitSlice<'_>>,
     start: usize,
     len: usize,
@@ -283,7 +282,7 @@ impl<'a, O: par1_ir::Offset> DeltaSource<'a> for Offsets<'a, O> {
         len: usize,
         acc: &mut Option<Extremes<'a>>,
     ) -> Result<()> {
-        extremes_erased(self, nulls, start, len, acc)
+        extremes_for(self, nulls, start, len, acc)
     }
 }
 
@@ -353,7 +352,7 @@ macro_rules! impl_slice_delta_source {
                 len: usize,
                 acc: &mut Option<Extremes<'a>>,
             ) -> Result<()> {
-                extremes_erased(self, nulls, start, len, acc)
+                extremes_for(self, nulls, start, len, acc)
             }
         }
     )+};
