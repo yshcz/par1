@@ -83,36 +83,111 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
+use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrBatch;
-use par1_ir::schema::IrSchema;
+use par1_ir::schema::{IrSchema, ParquetField, ParquetFieldKind};
 use par1_reader::{
     AsyncParquetReader, AsyncReadAt, Columns, OpenOptions, ParquetFile, ParquetReader, ReadAt,
     ScanMetrics, ScanOptions,
 };
 
-use crate::{BatchRows, ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, iter_batch};
+use crate::{
+    BatchRows, ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, RowFieldStep, iter_batch,
+};
+
+fn find_parquet_field<'a>(
+    fields: &'a [ParquetField],
+    step: &RowFieldStep,
+) -> Option<&'a ParquetField> {
+    if let Some(id) = step.field_id {
+        fields.iter().find(|f| f.field().field_id() == Some(id))
+    } else {
+        fields.iter().find(|f| f.field().name() == step.name)
+    }
+}
+
+fn first_leaf(node: &ParquetField) -> Option<usize> {
+    match node.kind() {
+        ParquetFieldKind::Primitive { leaf } => Some(*leaf),
+        ParquetFieldKind::Struct { children } => children.iter().find_map(first_leaf),
+        ParquetFieldKind::List { element } => first_leaf(element),
+        ParquetFieldKind::Map { key, value } => first_leaf(key).or_else(|| first_leaf(value)),
+    }
+}
+
+fn missing_field_error(steps: &[RowFieldStep]) -> ParquetError {
+    let last = steps.last().expect("non-empty field steps");
+    if let Some(id) = last.field_id {
+        if steps.len() == 1 {
+            ParquetError::invalid_input(format!("The schema has no column with field id {id}"))
+        } else {
+            let path: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
+            ParquetError::invalid_input(format!(
+                "The schema has no column with field id {id} at path {path:?}"
+            ))
+        }
+    } else {
+        let path: Vec<&str> = steps.iter().map(|s| s.name.as_str()).collect();
+        ParquetError::invalid_input(format!("The schema has no column at path {path:?}"))
+    }
+}
 
 /// Resolves the Parquet [`Columns`] required to read `T` from
-/// `file`, honoring `field_id`, nested partial struct paths, and
-/// `#[parquet(default)]` fields absent from older files.
+/// `file`, walking the mapped schema tree step by step to honor per-level
+/// `field_id`, nested partial struct projection, and `#[parquet(default)]`
+/// fields absent from older files.
 pub fn resolve_columns<T: ParquetSchema>(file: &ParquetFile) -> Result<Columns> {
-    let mapping = file.leaf_mapping();
+    let root_fields = file.leaf_mapping().fields();
     let mut leaves = Vec::new();
+    let mut fallback_structs: Vec<(usize, &ParquetField)> = Vec::new();
+
     for field in T::fields() {
-        let sub = if let Some(id) = field.field_id {
-            Columns::FieldIds(vec![id])
-        } else {
-            Columns::Paths(vec![field.path.clone()])
+        let Some((first, rest)) = field.steps.split_first() else {
+            continue;
         };
-        match mapping.resolve_columns(&sub) {
-            Ok(found) => leaves.extend(found),
-            Err(err)
-                if field.has_default && matches!(err.kind(), ParquetErrorKind::InvalidInput(_)) => {
+        let Some(mut current) = find_parquet_field(root_fields, first) else {
+            if first.has_default {
+                continue;
             }
-            Err(err) => return Err(err),
+            return Err(missing_field_error(&field.steps[..1]));
+        };
+        let mut defaulted_child = false;
+        for (idx, step) in rest.iter().enumerate() {
+            let ParquetFieldKind::Struct { children } = current.kind() else {
+                return Err(ParquetError::invalid_input(format!(
+                    "column {:?}: expected Struct column, found {}",
+                    current.field().name(),
+                    current.field().data_type(),
+                )));
+            };
+            let Some(next) = find_parquet_field(children, step) else {
+                if step.has_default {
+                    fallback_structs.push((idx + 1, current));
+                    defaulted_child = true;
+                    break;
+                }
+                return Err(missing_field_error(&field.steps[..=idx + 1]));
+            };
+            current = next;
+        }
+        if !defaulted_child {
+            current.leaves(&mut leaves);
         }
     }
+
+    // If a present parent struct had every declared child omitted via
+    // `#[parquet(default)]`, retain one leaf beneath it (deepest structs first
+    // so an inner fallback also satisfies its ancestors) so `bind_parts` still
+    // sees the struct column and its nullability bitmap.
+    fallback_structs.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, parent) in fallback_structs {
+        if !leaves.iter().any(|&leaf| parent.contains_leaf(leaf))
+            && let Some(leaf) = first_leaf(parent)
+        {
+            leaves.push(leaf);
+        }
+    }
+
     leaves.sort_unstable();
     leaves.dedup();
     if leaves.is_empty() {
@@ -201,7 +276,7 @@ pub fn read_from_bytes<T: for<'a> ParquetRead<'a>>(bytes: impl Into<Bytes>) -> R
 /// error, any partially decoded rows from the failing batch are discarded and
 /// subsequent calls report end-of-stream (`Ok(None)` / `None`). Calling
 /// [`Self::next_batch`] while [`Iterator::next`] still holds unread buffered
-/// rows returns a recoverable [`ParquetErrorKind::InvalidInput`] error without
+/// rows returns a recoverable [`par1_format::errors::ParquetErrorKind::InvalidInput`] error without
 /// ending the reader.
 pub struct RowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
@@ -310,7 +385,7 @@ impl<T: ParquetRowView, R: ReadAt> RowReader<T, R> {
     /// Works for both zero-copy borrowed views (`struct RowView<'a>`) and owned
     /// structs. Returns `Ok(None)` when finished (or after a prior error).
     ///
-    /// Returns a recoverable [`ParquetErrorKind::InvalidInput`] if called while
+    /// Returns a recoverable [`par1_format::errors::ParquetErrorKind::InvalidInput`] if called while
     /// [`Iterator::next`] still holds buffered rows from an earlier batch
     /// (without terminating the reader).
     pub fn next_batch(&mut self) -> Result<Option<BatchRows<'_, T::View<'_>>>> {
@@ -454,7 +529,7 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> Iterator for RowReader<T, R> {
 /// error, any partially decoded rows from the failing batch are discarded and
 /// subsequent calls return `Ok(None)`. Calling [`Self::next_batch`] while
 /// [`Self::next`] still holds unread buffered rows returns a recoverable
-/// [`ParquetErrorKind::InvalidInput`] error without ending the reader.
+/// [`par1_format::errors::ParquetErrorKind::InvalidInput`] error without ending the reader.
 pub struct AsyncRowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
     slot: Option<IrBatch>,
@@ -555,7 +630,7 @@ impl<T: ParquetRowView, R: AsyncReadAt> AsyncRowReader<T, R> {
     /// Works for both zero-copy borrowed views (`struct RowView<'a>`) and owned
     /// structs. Returns `Ok(None)` when finished (or after a prior error).
     ///
-    /// Returns a recoverable [`ParquetErrorKind::InvalidInput`] if called while
+    /// Returns a recoverable [`par1_format::errors::ParquetErrorKind::InvalidInput`] if called while
     /// [`Self::next`] still holds buffered rows from an earlier batch (without
     /// terminating the reader).
     pub async fn next_batch(&mut self) -> Result<Option<BatchRows<'_, T::View<'_>>>> {

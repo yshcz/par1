@@ -237,7 +237,7 @@ pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 pub use par1_io as io;
 pub use par1_io::{AsyncReadAt, AsyncWriteSink, IoFuture, IoHints, ReadAt, WriteFuture};
 pub use par1_ir as ir;
-pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
+pub use par1_ir::pred::{ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col};
 pub use par1_ir::schema::FieldMatching;
 #[cfg(feature = "kernel")]
 pub use par1_kernel as kernel;

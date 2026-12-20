@@ -35,7 +35,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use par1_format::errors::Result;
-pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
+pub use par1_ir::pred::{ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col};
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, IrBatch, IrColumn};
 

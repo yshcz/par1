@@ -146,7 +146,7 @@ pub use par1_derive::{ParquetRead, ParquetRow, ParquetSchema, ParquetWrite};
 pub use par1_format::F16;
 pub use par1_format::errors::{ParquetError, Result};
 pub use par1_ir::pred;
-pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
+pub use par1_ir::pred::{ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col};
 #[cfg(feature = "reader")]
 pub use reader::{AsyncRowReader, RowReader, read_file, read_from_bytes, resolve_columns};
 #[cfg(feature = "writer")]
@@ -470,17 +470,11 @@ pub trait ParquetType {
     ///
     /// Primitive, byte, list, and map types emit a single [`RowField`] for
     /// `prefix` itself. Derived structs override this to recurse into child
-    /// fields so partial nested structs project only the declared sub-fields.
-    fn collect_fields(
-        prefix: &[&str],
-        field_id: Option<i32>,
-        has_default: bool,
-        out: &mut Vec<RowField>,
-    ) {
+    /// fields so partial nested structs project only the declared sub-fields
+    /// while preserving each ancestor's `name`, `field_id`, and `has_default`.
+    fn collect_fields(prefix: &[RowFieldStep], out: &mut Vec<RowField>) {
         out.push(RowField {
-            path: prefix.iter().map(|s| (*s).to_string()).collect(),
-            field_id,
-            has_default,
+            steps: prefix.to_vec(),
         });
     }
 
@@ -505,15 +499,44 @@ pub trait ParquetType {
 ///   `IrType::List`.
 pub trait ParquetListElement: ParquetType {}
 
+/// One segment along a [`RowField`] projection path from the root schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowFieldStep {
+    /// Parquet field name at this nesting level.
+    pub name: String,
+    /// Optional Parquet `field_id` (`#[parquet(field_id = ...)]`) at this level.
+    pub field_id: Option<i32>,
+    /// Whether this field may be absent from the file (`#[parquet(default)]`).
+    pub has_default: bool,
+}
+
 /// One field or subtree requested when resolving a struct's read projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowField {
-    /// Parquet column path segments from the root schema.
-    pub path: Vec<String>,
-    /// Optional Parquet `field_id` (`#[parquet(field_id = ...)]`).
-    pub field_id: Option<i32>,
-    /// Whether the field may be absent from the file (`#[parquet(default)]`).
-    pub has_default: bool,
+    /// Ordered path steps from the root schema to this field or subtree,
+    /// preserving each level's name, optional `field_id`, and default flag.
+    pub steps: Vec<RowFieldStep>,
+}
+
+impl RowField {
+    /// Parquet column path segment names from the root schema.
+    #[must_use]
+    pub fn path(&self) -> Vec<&str> {
+        self.steps.iter().map(|step| step.name.as_str()).collect()
+    }
+
+    /// Optional Parquet `field_id` on the innermost step, if any.
+    #[must_use]
+    pub fn field_id(&self) -> Option<i32> {
+        let step = self.steps.last()?;
+        step.field_id
+    }
+
+    /// Whether any step along this path carries `#[parquet(default)]`.
+    #[must_use]
+    pub fn has_default(&self) -> bool {
+        self.steps.iter().any(|step| step.has_default)
+    }
 }
 
 /// Statistics level declared on a struct field via `#[parquet(stats = "...")]`.
@@ -1462,5 +1485,44 @@ mod tests {
             batch.columns()[1].as_scalar_slice::<i32>(),
             Some(&[100, 500, -600][..])
         );
+    }
+
+    #[test]
+    fn row_field_helpers_expose_path_leaf_field_id_and_default_flag() {
+        let field = RowField {
+            steps: vec![
+                RowFieldStep {
+                    name: "outer".to_string(),
+                    field_id: Some(10),
+                    has_default: false,
+                },
+                RowFieldStep {
+                    name: "inner".to_string(),
+                    field_id: None,
+                    has_default: true,
+                },
+            ],
+        };
+        assert_eq!(field.path(), vec!["outer", "inner"]);
+        assert_eq!(field.field_id(), None);
+        assert!(field.has_default());
+
+        let with_leaf_id = RowField {
+            steps: vec![
+                RowFieldStep {
+                    name: "outer".to_string(),
+                    field_id: Some(10),
+                    has_default: false,
+                },
+                RowFieldStep {
+                    name: "a".to_string(),
+                    field_id: Some(11),
+                    has_default: false,
+                },
+            ],
+        };
+        assert_eq!(with_leaf_id.path(), vec!["outer", "a"]);
+        assert_eq!(with_leaf_id.field_id(), Some(11));
+        assert!(!with_leaf_id.has_default());
     }
 }

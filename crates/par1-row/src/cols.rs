@@ -14,13 +14,54 @@ use bytes::Bytes;
 use par1_format::F16;
 
 use crate::ParquetListElement;
-use crate::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue};
+use crate::pred::{ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue};
 
 /// Internal column key backing [`Col`] and [`OpaqueCol`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FieldKey {
     Path(Vec<String>),
     FieldId(i32),
+    Steps(Vec<ColumnStep>),
+}
+
+impl FieldKey {
+    fn from_steps(steps: Vec<ColumnStep>) -> Self {
+        if steps.iter().all(|s| s.field_id.is_none()) {
+            return Self::Path(steps.into_iter().map(|s| s.name).collect());
+        }
+        Self::Steps(steps)
+    }
+
+    fn path(&self) -> Option<&[String]> {
+        match self {
+            Self::Path(p) => Some(p),
+            Self::FieldId(_) | Self::Steps(_) => None,
+        }
+    }
+
+    fn field_id(&self) -> Option<i32> {
+        match self {
+            Self::FieldId(id) => Some(*id),
+            Self::Steps(steps) => steps.last()?.field_id,
+            Self::Path(_) => None,
+        }
+    }
+
+    fn steps(&self) -> Option<&[ColumnStep]> {
+        match self {
+            Self::Steps(steps) => Some(steps),
+            Self::Path(_) | Self::FieldId(_) => None,
+        }
+    }
+
+    fn selector(&self) -> ColumnSelector {
+        match self {
+            Self::FieldId(id) => ColumnSelector::FieldId(*id),
+            Self::Path(path) if path.len() == 1 => ColumnSelector::Name(path[0].clone()),
+            Self::Path(path) => ColumnSelector::Path(path.clone()),
+            Self::Steps(steps) => ColumnSelector::Steps(steps.clone()),
+        }
+    }
 }
 
 /// A compile-time typed handle to a Parquet leaf column (`max_rep == 0`).
@@ -120,32 +161,38 @@ impl<T> Col<T> {
         }
     }
 
-    /// Returns the Parquet path segments if addressed by path.
+    /// Creates a handle referencing a column by step-by-step path segments and
+    /// per-level `field_id`s.
     #[must_use]
-    pub fn path(&self) -> Option<&[String]> {
-        match &self.key {
-            FieldKey::Path(p) => Some(p),
-            FieldKey::FieldId(_) => None,
+    pub fn from_steps(steps: Vec<ColumnStep>) -> Self {
+        Self {
+            key: FieldKey::from_steps(steps),
+            _ty: PhantomData,
         }
     }
 
-    /// Returns the Parquet `field_id` if addressed by id.
+    /// Returns the Parquet path segments if addressed purely by name path.
+    #[must_use]
+    pub fn path(&self) -> Option<&[String]> {
+        self.key.path()
+    }
+
+    /// Returns the leaf's Parquet `field_id` if one is configured.
     #[must_use]
     pub fn field_id(&self) -> Option<i32> {
-        match &self.key {
-            FieldKey::FieldId(id) => Some(*id),
-            FieldKey::Path(_) => None,
-        }
+        self.key.field_id()
+    }
+
+    /// Returns the step-by-step path if addressed via `field_id` steps.
+    #[must_use]
+    pub fn steps(&self) -> Option<&[ColumnStep]> {
+        self.key.steps()
     }
 
     /// Converts this column handle into a [`ColumnSelector`].
     #[must_use]
     pub fn selector(&self) -> ColumnSelector {
-        match &self.key {
-            FieldKey::FieldId(id) => ColumnSelector::FieldId(*id),
-            FieldKey::Path(path) if path.len() == 1 => ColumnSelector::Name(path[0].clone()),
-            FieldKey::Path(path) => ColumnSelector::Path(path.clone()),
-        }
+        self.key.selector()
     }
 
     fn pred(&self, pred: Predicate) -> ColumnCondition {
@@ -382,22 +429,49 @@ impl OpaqueCol {
         }
     }
 
-    /// Returns the Parquet path segments if addressed by path.
+    /// Creates an opaque handle referencing a column by step-by-step path
+    /// segments and per-level `field_id`s.
     #[must_use]
-    pub fn path(&self) -> Option<&[String]> {
-        match &self.key {
-            FieldKey::Path(p) => Some(p),
-            FieldKey::FieldId(_) => None,
+    pub fn from_steps(steps: Vec<ColumnStep>) -> Self {
+        Self {
+            key: FieldKey::from_steps(steps),
         }
     }
 
-    /// Returns the Parquet `field_id` if addressed by id.
+    /// Returns the Parquet path segments if addressed purely by name path.
+    #[must_use]
+    pub fn path(&self) -> Option<&[String]> {
+        self.key.path()
+    }
+
+    /// Returns the column's Parquet `field_id` if one is configured.
     #[must_use]
     pub fn field_id(&self) -> Option<i32> {
-        match &self.key {
-            FieldKey::FieldId(id) => Some(*id),
-            FieldKey::Path(_) => None,
-        }
+        self.key.field_id()
+    }
+
+    /// Returns the step-by-step path if addressed via `field_id` steps.
+    #[must_use]
+    pub fn steps(&self) -> Option<&[ColumnStep]> {
+        self.key.steps()
+    }
+
+    /// Converts this opaque column handle into a [`ColumnSelector`].
+    #[must_use]
+    pub fn selector(&self) -> ColumnSelector {
+        self.key.selector()
+    }
+}
+
+impl From<&OpaqueCol> for ColumnSelector {
+    fn from(col: &OpaqueCol) -> Self {
+        col.selector()
+    }
+}
+
+impl From<OpaqueCol> for ColumnSelector {
+    fn from(col: OpaqueCol) -> Self {
+        col.selector()
     }
 }
 
@@ -415,16 +489,13 @@ pub trait ParquetFieldCol {
     /// Handle type placed in `<Struct>Cols`.
     type Handle;
 
-    /// Builds a handle given the field's full Parquet path and optional
-    /// `field_id`.
-    fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle;
+    /// Builds a handle given the field's step-by-step Parquet path and
+    /// per-level `field_id`s from the root struct.
+    fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle;
 }
 
-pub(crate) fn leaf_col<T>(path: Vec<String>, field_id: Option<i32>) -> Col<T> {
-    match field_id {
-        Some(id) => Col::from_field_id(id),
-        None => Col::from_path(path),
-    }
+pub(crate) fn leaf_col<T>(steps: Vec<ColumnStep>) -> Col<T> {
+    Col::from_steps(steps)
 }
 
 macro_rules! impl_scalar_field_col {
@@ -432,8 +503,8 @@ macro_rules! impl_scalar_field_col {
         impl ParquetFieldCol for $ty {
             type Handle = Col<$handle>;
 
-            fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-                leaf_col(path, field_id)
+            fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+                leaf_col(steps)
             }
         }
     )+};
@@ -463,60 +534,48 @@ impl_scalar_field_col!(
 impl<const N: usize> ParquetFieldCol for [u8; N] {
     type Handle = Col<[u8; N]>;
 
-    fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-        leaf_col(path, field_id)
+    fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+        leaf_col(steps)
     }
 }
 
 impl<T: ParquetFieldCol> ParquetFieldCol for Option<T> {
     type Handle = T::Handle;
 
-    fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-        T::make_handle(path, field_id)
+    fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+        T::make_handle(steps)
     }
 }
 
 impl<T: ParquetListElement> ParquetFieldCol for Vec<T> {
     type Handle = OpaqueCol;
 
-    fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-        match field_id {
-            Some(id) => OpaqueCol::from_field_id(id),
-            None => OpaqueCol::from_path(path),
-        }
+    fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+        OpaqueCol::from_steps(steps)
     }
 }
 
 impl<T: ParquetListElement> ParquetFieldCol for &[T] {
     type Handle = OpaqueCol;
 
-    fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-        match field_id {
-            Some(id) => OpaqueCol::from_field_id(id),
-            None => OpaqueCol::from_path(path),
-        }
+    fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+        OpaqueCol::from_steps(steps)
     }
 }
 
 impl<K, V> ParquetFieldCol for BTreeMap<K, V> {
     type Handle = OpaqueCol;
 
-    fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-        match field_id {
-            Some(id) => OpaqueCol::from_field_id(id),
-            None => OpaqueCol::from_path(path),
-        }
+    fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+        OpaqueCol::from_steps(steps)
     }
 }
 
 impl<K, V, S> ParquetFieldCol for HashMap<K, V, S> {
     type Handle = OpaqueCol;
 
-    fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-        match field_id {
-            Some(id) => OpaqueCol::from_field_id(id),
-            None => OpaqueCol::from_path(path),
-        }
+    fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+        OpaqueCol::from_steps(steps)
     }
 }
 

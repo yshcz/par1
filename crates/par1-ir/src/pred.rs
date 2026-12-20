@@ -11,6 +11,49 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+/// One level in a [`ColumnSelector::Steps`] path.
+///
+/// Matches a sibling field by Parquet `field_id` when [`Self::field_id`] is
+/// `Some`, or by [`Self::name`] otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ColumnStep {
+    /// Parquet field name at this level (used when `field_id` is `None` and
+    /// for diagnostics).
+    pub name: String,
+    /// Optional Parquet `field_id` at this level.
+    pub field_id: Option<i32>,
+}
+
+impl ColumnStep {
+    /// Creates a step matching a field by name.
+    #[must_use]
+    pub fn name(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            field_id: None,
+        }
+    }
+
+    /// Creates a step matching a field by Parquet `field_id`, retaining `name`
+    /// for diagnostics.
+    #[must_use]
+    pub fn field_id(name: impl Into<String>, field_id: i32) -> Self {
+        Self {
+            name: name.into(),
+            field_id: Some(field_id),
+        }
+    }
+
+    /// Creates a step with an explicit name and optional `field_id`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, field_id: Option<i32>) -> Self {
+        Self {
+            name: name.into(),
+            field_id,
+        }
+    }
+}
+
 /// Identifies a column for metadata lookup, projection, or single-column
 /// filtering.
 ///
@@ -33,6 +76,9 @@ pub enum ColumnSelector {
     Path(Vec<String>),
     /// A leaf column by Parquet `field_id`.
     FieldId(i32),
+    /// A column addressed step by step from the root schema, matching each
+    /// level by `field_id` when present or by `name` otherwise.
+    Steps(Vec<ColumnStep>),
 }
 
 /// Shorthand for [`ColumnSelector::name`].
@@ -71,6 +117,16 @@ impl ColumnSelector {
     #[must_use]
     pub const fn leaf(leaf: usize) -> Self {
         Self::Leaf(leaf)
+    }
+
+    /// Selects a column step by step from the root schema, honoring per-level
+    /// `field_id`s where present and falling back to field names otherwise.
+    #[must_use]
+    pub fn steps<I>(steps: I) -> Self
+    where
+        I: IntoIterator<Item = ColumnStep>,
+    {
+        Self::Steps(steps.into_iter().collect())
     }
 
     fn cond(&self, pred: Predicate) -> ColumnCondition {

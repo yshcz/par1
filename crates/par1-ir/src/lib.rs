@@ -107,7 +107,7 @@ pub use column::{DictKeys, DictKeysRef, Dictionary, IrColumn, IrData, SharedDict
 pub use error::{IrError, IrErrorKind, Result};
 pub use mask::BitSlice;
 pub use offset::{ListViewRanges, Offset, OffsetSlice, Offsets};
-pub use pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
+pub use pred::{ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col};
 pub use scalar::{Pod, Scalar};
 pub use schema::{DictKey, FieldMatching, IrField, IrMap, IrSchema, IrType};
 pub use validity::Validity;

@@ -483,13 +483,8 @@ impl<T: ParquetType> ParquetType for Option<T> {
         T::data_type()
     }
 
-    fn collect_fields(
-        prefix: &[&str],
-        field_id: Option<i32>,
-        has_default: bool,
-        out: &mut Vec<crate::RowField>,
-    ) {
-        T::collect_fields(prefix, field_id, has_default, out);
+    fn collect_fields(prefix: &[crate::RowFieldStep], out: &mut Vec<crate::RowField>) {
+        T::collect_fields(prefix, out);
     }
 
     fn collect_column_settings(prefix: &[&str], out: &mut Vec<crate::ColumnSetting>) {

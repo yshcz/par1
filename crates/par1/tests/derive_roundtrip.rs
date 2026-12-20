@@ -1978,3 +1978,1090 @@ fn partial_push_errors_roll_back_cleanly_across_lists_maps_structs_and_writers()
 
     Ok(())
 }
+
+#[test]
+fn nested_mixed_field_id_projection_and_pruning_across_depths() -> Result<()> {
+    use par1::row::{AsyncRowReader, RowReader, resolve_columns};
+
+    // --- 1. Parent field_id + rename with mixed children (field_id + plain name) + pruning ---
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct InnerV1 {
+        #[parquet(field_id = 11)]
+        a: i32,
+        b: i32,
+        unused: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct OuterV1 {
+        #[parquet(field_id = 10)]
+        old_meta: InnerV1,
+        top_unused: i64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct InnerV2Default {
+        #[parquet(field_id = 11)]
+        a: i32,
+        #[parquet(default)]
+        b: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct OuterV2Default {
+        #[parquet(field_id = 10)]
+        new_meta: InnerV2Default,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct InnerV2Req {
+        #[parquet(field_id = 11)]
+        a: i32,
+        b: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct OuterV2Req {
+        #[parquet(field_id = 10)]
+        new_meta: InnerV2Req,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct InnerV2NameOnly {
+        b: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct OuterV2NameOnly {
+        #[parquet(field_id = 10)]
+        new_meta: InnerV2NameOnly,
+    }
+
+    let bytes = write_to_bytes(&[
+        OuterV1 {
+            old_meta: InnerV1 {
+                a: 1,
+                b: 42,
+                unused: "pruned".into(),
+            },
+            top_unused: 999,
+        },
+        OuterV1 {
+            old_meta: InnerV1 {
+                a: 2,
+                b: 84,
+                unused: "also-pruned".into(),
+            },
+            top_unused: 1000,
+        },
+    ])?;
+
+    let file = ParquetFile::open(&bytes, OpenOptions::default())?;
+    assert_eq!(
+        resolve_columns::<OuterV2Default>(&file)?,
+        par1::reader::Columns::Leaves(vec![0, 1])
+    );
+    assert_eq!(
+        resolve_columns::<OuterV2Req>(&file)?,
+        par1::reader::Columns::Leaves(vec![0, 1])
+    );
+    // Parent field_id with name-only child must still prune unread siblings (`a` and `unused`).
+    assert_eq!(
+        resolve_columns::<OuterV2NameOnly>(&file)?,
+        par1::reader::Columns::Leaves(vec![1])
+    );
+
+    let reader_def = RowReader::<OuterV2Default, _>::open(bytes.clone())?;
+    assert_eq!(reader_def.schema().fields().len(), 1);
+    let IrType::Struct(meta_fields) = reader_def.schema().field(0).unwrap().data_type() else {
+        panic!("expected struct");
+    };
+    assert_eq!(meta_fields.len(), 2);
+    assert_eq!(meta_fields[0].name(), "a");
+    assert_eq!(meta_fields[1].name(), "b");
+
+    let got_def: Vec<OuterV2Default> = reader_def.collect::<Result<_>>()?;
+    assert_eq!(
+        got_def,
+        vec![
+            OuterV2Default {
+                new_meta: InnerV2Default { a: 1, b: 42 },
+            },
+            OuterV2Default {
+                new_meta: InnerV2Default { a: 2, b: 84 },
+            },
+        ]
+    );
+
+    let got_req: Vec<OuterV2Req> = read_from_bytes(bytes.clone())?;
+    assert_eq!(
+        got_req,
+        vec![
+            OuterV2Req {
+                new_meta: InnerV2Req { a: 1, b: 42 },
+            },
+            OuterV2Req {
+                new_meta: InnerV2Req { a: 2, b: 84 },
+            },
+        ]
+    );
+
+    let got_name_only: Vec<OuterV2NameOnly> = read_from_bytes(bytes.clone())?;
+    assert_eq!(
+        got_name_only,
+        vec![
+            OuterV2NameOnly {
+                new_meta: InnerV2NameOnly { b: 42 },
+            },
+            OuterV2NameOnly {
+                new_meta: InnerV2NameOnly { b: 84 },
+            },
+        ]
+    );
+
+    // AsyncRowReader resolves the exact same projection and values.
+    let mut async_req = block_ready(AsyncRowReader::<OuterV2Req, _>::open(MemAsyncSource(
+        bytes.clone(),
+    )))?;
+    let mut async_rows = Vec::new();
+    while let Some(row) = block_ready(async_req.next())? {
+        async_rows.push(row);
+    }
+    assert_eq!(async_rows, got_req);
+
+    // --- 2. 3-level nesting with mixed field_ids and plain names at every depth ---
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct LeafAV1 {
+        #[parquet(field_id = 301)]
+        old_a: i32,
+        b: i32,
+        drop_a: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct LeafBV1 {
+        #[parquet(field_id = 302)]
+        old_c: i32,
+        d: i32,
+        drop_b: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct DropMid {
+        z: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct MidV1 {
+        #[parquet(field_id = 200)]
+        old_mid: LeafAV1,
+        plain_mid: LeafBV1,
+        drop_mid: DropMid,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct DeepV1 {
+        #[parquet(field_id = 100)]
+        old_outer: MidV1,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct LeafAV2 {
+        #[parquet(field_id = 301)]
+        new_a: i32,
+        b: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct LeafBV2 {
+        #[parquet(field_id = 302)]
+        new_c: i32,
+        d: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct MidV2 {
+        #[parquet(field_id = 200)]
+        new_mid: LeafAV2,
+        plain_mid: LeafBV2,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct DeepV2 {
+        #[parquet(field_id = 100)]
+        new_outer: MidV2,
+    }
+
+    let deep_bytes = write_to_bytes(&[DeepV1 {
+        old_outer: MidV1 {
+            old_mid: LeafAV1 {
+                old_a: 10,
+                b: 20,
+                drop_a: 99,
+            },
+            plain_mid: LeafBV1 {
+                old_c: 30,
+                d: 40,
+                drop_b: 98,
+            },
+            drop_mid: DropMid { z: 97 },
+        },
+    }])?;
+    let deep_file = ParquetFile::open(&deep_bytes, OpenOptions::default())?;
+    // Leaves in DeepV1: 0=old_a, 1=b, 2=drop_a, 3=old_c, 4=d, 5=drop_b, 6=drop_mid.z
+    assert_eq!(
+        resolve_columns::<DeepV2>(&deep_file)?,
+        par1::reader::Columns::Leaves(vec![0, 1, 3, 4])
+    );
+    let deep_got: Vec<DeepV2> = read_from_bytes(deep_bytes.clone())?;
+    assert_eq!(
+        deep_got,
+        vec![DeepV2 {
+            new_outer: MidV2 {
+                new_mid: LeafAV2 { new_a: 10, b: 20 },
+                plain_mid: LeafBV2 { new_c: 30, d: 40 },
+            },
+        }]
+    );
+    let mut async_deep = block_ready(AsyncRowReader::<DeepV2, _>::open(MemAsyncSource(
+        deep_bytes,
+    )))?;
+    assert_eq!(block_ready(async_deep.next())?, Some(deep_got[0].clone()));
+    assert_eq!(block_ready(async_deep.next())?, None);
+
+    // --- 3. Option<Inner>, #[parquet(transparent)], Vec<Inner>, BTreeMap & HashMap inside renamed parents ---
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    #[parquet(transparent)]
+    struct WrapInnerV1(InnerV1);
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    #[parquet(transparent)]
+    struct WrapInnerV2(InnerV2Req);
+
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct ElemV1 {
+        #[parquet(field_id = 51)]
+        old_k: i32,
+        v: String,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ElemV2 {
+        #[parquet(field_id = 51)]
+        new_k: i32,
+        v: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct ContainerV1 {
+        items: Vec<ElemV1>,
+        by_tree: BTreeMap<String, ElemV1>,
+        by_hash: HashMap<String, ElemV1>,
+        drop_sibling: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ContainerV2 {
+        items: Vec<ElemV2>,
+        by_tree: BTreeMap<String, ElemV2>,
+        by_hash: HashMap<String, ElemV2>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct ComboV1 {
+        #[parquet(field_id = 10)]
+        old_opt: Option<InnerV1>,
+        #[parquet(field_id = 20)]
+        old_wrap: WrapInnerV1,
+        #[parquet(field_id = 30)]
+        old_container: ContainerV1,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ComboV2 {
+        #[parquet(field_id = 10)]
+        new_opt: Option<InnerV2Req>,
+        #[parquet(field_id = 20)]
+        new_wrap: WrapInnerV2,
+        #[parquet(field_id = 30)]
+        new_container: ContainerV2,
+    }
+
+    let combo_bytes = write_to_bytes(&[
+        ComboV1 {
+            old_opt: Some(InnerV1 {
+                a: 1,
+                b: 2,
+                unused: "u1".into(),
+            }),
+            old_wrap: WrapInnerV1(InnerV1 {
+                a: 3,
+                b: 4,
+                unused: "u2".into(),
+            }),
+            old_container: ContainerV1 {
+                items: vec![ElemV1 {
+                    old_k: 5,
+                    v: "five".into(),
+                }],
+                by_tree: BTreeMap::from([(
+                    "t".into(),
+                    ElemV1 {
+                        old_k: 6,
+                        v: "six".into(),
+                    },
+                )]),
+                by_hash: HashMap::from([(
+                    "h".into(),
+                    ElemV1 {
+                        old_k: 7,
+                        v: "seven".into(),
+                    },
+                )]),
+                drop_sibling: 999,
+            },
+        },
+        ComboV1 {
+            old_opt: None,
+            old_wrap: WrapInnerV1(InnerV1 {
+                a: 8,
+                b: 9,
+                unused: "u3".into(),
+            }),
+            old_container: ContainerV1 {
+                items: vec![],
+                by_tree: BTreeMap::new(),
+                by_hash: HashMap::new(),
+                drop_sibling: 1000,
+            },
+        },
+    ])?;
+
+    let combo_file = ParquetFile::open(&combo_bytes, OpenOptions::default())?;
+    let par1::reader::Columns::Leaves(combo_leaves) = resolve_columns::<ComboV2>(&combo_file)?
+    else {
+        panic!("expected leaves projection");
+    };
+    // Total leaves in ComboV1 = 3 (opt) + 3 (wrap) + 2 (items) + 3 (by_tree) + 3 (by_hash) + 1 (drop) = 15.
+    // Unused leaves pruned: opt.unused (2), wrap.unused (5), container.drop_sibling (14) -> 12 leaves left.
+    assert_eq!(combo_leaves.len(), 12);
+    assert!(!combo_leaves.contains(&2));
+    assert!(!combo_leaves.contains(&5));
+    assert!(!combo_leaves.contains(&14));
+
+    let combo_got: Vec<ComboV2> = read_from_bytes(combo_bytes)?;
+    assert_eq!(
+        combo_got,
+        vec![
+            ComboV2 {
+                new_opt: Some(InnerV2Req { a: 1, b: 2 }),
+                new_wrap: WrapInnerV2(InnerV2Req { a: 3, b: 4 }),
+                new_container: ContainerV2 {
+                    items: vec![ElemV2 {
+                        new_k: 5,
+                        v: "five".into(),
+                    }],
+                    by_tree: BTreeMap::from([(
+                        "t".into(),
+                        ElemV2 {
+                            new_k: 6,
+                            v: "six".into(),
+                        },
+                    )]),
+                    by_hash: HashMap::from([(
+                        "h".into(),
+                        ElemV2 {
+                            new_k: 7,
+                            v: "seven".into(),
+                        },
+                    )]),
+                },
+            },
+            ComboV2 {
+                new_opt: None,
+                new_wrap: WrapInnerV2(InnerV2Req { a: 8, b: 9 }),
+                new_container: ContainerV2 {
+                    items: vec![],
+                    by_tree: BTreeMap::new(),
+                    by_hash: HashMap::new(),
+                },
+            },
+        ]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn nested_projection_defaults_type_mismatch_duplicate_ids_and_requested_schema() -> Result<()> {
+    use par1::format::errors::ParquetErrorKind;
+    use par1::ir::schema::{IrField, IrSchema};
+    use par1::reader::SchemaOptions;
+    use par1::row::{RowReader, resolve_columns};
+
+    let assert_invalid = |err: par1::ParquetError, label: &str| {
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{label}: expected InvalidInput, got {err:?}"
+        );
+    };
+
+    // --- 1. Per-level default propagation matches bind_parts ---
+    #[derive(Debug, Clone, PartialEq, Default, ParquetRow)]
+    struct OnlyIdFile {
+        id: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct PartialInnerFile {
+        a: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct WithPartialMeta {
+        id: i32,
+        #[parquet(field_id = 10)]
+        old_meta: PartialInnerFile,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Default, ParquetRead)]
+    struct ReqInner {
+        a: i32,
+        b: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ParentDefaultReqChild {
+        id: i32,
+        #[parquet(default, field_id = 10)]
+        new_meta: ReqInner,
+    }
+
+    // Absent parent with #[parquet(default)] succeeds with Default::default().
+    let no_meta_bytes = write_to_bytes(&[OnlyIdFile { id: 1 }])?;
+    let got: Vec<ParentDefaultReqChild> = read_from_bytes(no_meta_bytes.clone())?;
+    assert_eq!(
+        got,
+        vec![ParentDefaultReqChild {
+            id: 1,
+            new_meta: ReqInner { a: 0, b: 0 },
+        }]
+    );
+
+    // Present parent missing a REQUIRED child fails immediately (even when parent has default).
+    let partial_meta_bytes = write_to_bytes(&[WithPartialMeta {
+        id: 1,
+        old_meta: PartialInnerFile { a: 7 },
+    }])?;
+    assert_invalid(
+        read_from_bytes::<ParentDefaultReqChild>(partial_meta_bytes).unwrap_err(),
+        "present parent missing required child",
+    );
+
+    // Required parent with defaulted child must fail when parent is absent (even on 0-row file).
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct AllDefaultInner {
+        #[parquet(default = 77)]
+        new_col: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ReqParentDefaultChild {
+        id: i32,
+        #[parquet(field_id = 10)]
+        new_meta: AllDefaultInner,
+    }
+    let empty_no_meta = write_to_bytes::<OnlyIdFile>(&[])?;
+    assert_invalid(
+        RowReader::<ReqParentDefaultChild, _>::open(empty_no_meta).unwrap_err(),
+        "missing required parent on 0-row file",
+    );
+    assert_invalid(
+        read_from_bytes::<ReqParentDefaultChild>(no_meta_bytes).unwrap_err(),
+        "missing required parent on non-empty file",
+    );
+
+    // --- 2. Present struct whose declared children are ALL missing defaults ---
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct OptMetaFile {
+        id: i32,
+        #[parquet(field_id = 10)]
+        old_meta: Option<PartialInnerFile>,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct OptMetaAllDefaultRead {
+        id: i32,
+        #[parquet(field_id = 10)]
+        new_meta: Option<AllDefaultInner>,
+    }
+    fn custom_default_inner() -> AllDefaultInner {
+        AllDefaultInner { new_col: 999 }
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct CustomDefaultParentRead {
+        id: i32,
+        #[parquet(default = custom_default_inner(), field_id = 10)]
+        new_meta: AllDefaultInner,
+    }
+
+    let opt_meta_bytes = write_to_bytes(&[
+        OptMetaFile {
+            id: 1,
+            old_meta: Some(PartialInnerFile { a: 10 }),
+        },
+        OptMetaFile {
+            id: 2,
+            old_meta: None,
+        },
+    ])?;
+    // Preserves presence and NULL bitmap on `new_meta` even though `new_col` is absent.
+    let got_opt: Vec<OptMetaAllDefaultRead> = read_from_bytes(opt_meta_bytes)?;
+    assert_eq!(
+        got_opt,
+        vec![
+            OptMetaAllDefaultRead {
+                id: 1,
+                new_meta: Some(AllDefaultInner { new_col: 77 }),
+            },
+            OptMetaAllDefaultRead {
+                id: 2,
+                new_meta: None,
+            },
+        ]
+    );
+    // When parent IS present in file, child default (77) wins over parent default (999).
+    let non_null_meta = write_to_bytes(&[WithPartialMeta {
+        id: 1,
+        old_meta: PartialInnerFile { a: 10 },
+    }])?;
+    let got_custom: Vec<CustomDefaultParentRead> = read_from_bytes(non_null_meta)?;
+    assert_eq!(
+        got_custom,
+        vec![CustomDefaultParentRead {
+            id: 1,
+            new_meta: AllDefaultInner { new_col: 77 },
+        }]
+    );
+
+    // 3-level nested fallback: deepest fallback leaf satisfies ancestor too (only 1 leaf read).
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct DeepLegacySub {
+        legacy_inner: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct DeepLegacyMid {
+        legacy_outer: i32,
+        sub: DeepLegacySub,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct DeepLegacyFile {
+        mid: DeepLegacyMid,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct DeepFallbackSub {
+        #[parquet(default = 5)]
+        missing_inner: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct DeepFallbackMid {
+        #[parquet(default = 3)]
+        missing_outer: i32,
+        sub: DeepFallbackSub,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct DeepFallbackRead {
+        mid: DeepFallbackMid,
+    }
+    let deep_legacy_bytes = write_to_bytes(&[DeepLegacyFile {
+        mid: DeepLegacyMid {
+            legacy_outer: 1,
+            sub: DeepLegacySub { legacy_inner: 2 },
+        },
+    }])?;
+    let deep_legacy_file = ParquetFile::open(&deep_legacy_bytes, OpenOptions::default())?;
+    assert_eq!(
+        resolve_columns::<DeepFallbackRead>(&deep_legacy_file)?,
+        par1::reader::Columns::Leaves(vec![1])
+    );
+    let deep_fallback_got: Vec<DeepFallbackRead> = read_from_bytes(deep_legacy_bytes)?;
+    assert_eq!(
+        deep_fallback_got,
+        vec![DeepFallbackRead {
+            mid: DeepFallbackMid {
+                missing_outer: 3,
+                sub: DeepFallbackSub { missing_inner: 5 },
+            },
+        }]
+    );
+
+    // --- 3. Non-struct intermediate node fails even with #[parquet(default)] ---
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct PrimitiveAtId10 {
+        id: i32,
+        #[parquet(field_id = 10)]
+        old_meta: i32,
+    }
+    let prim_bytes = write_to_bytes(&[PrimitiveAtId10 {
+        id: 1,
+        old_meta: 42,
+    }])?;
+    let err = read_from_bytes::<CustomDefaultParentRead>(prim_bytes).unwrap_err();
+    assert_invalid(err, "non-struct intermediate node");
+
+    // --- 4. Duplicate field_ids across distinct subtrees stay scoped to their parent ---
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct BranchA {
+        #[parquet(field_id = 100)]
+        x: i32,
+        other: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct BranchB {
+        #[parquet(field_id = 100)]
+        y: i32,
+        #[parquet(field_id = 200)]
+        z: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct TwoBranchFile {
+        #[parquet(field_id = 10)]
+        branch_a: BranchA,
+        #[parquet(field_id = 20)]
+        branch_b: BranchB,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ReadSubA {
+        #[parquet(field_id = 100)]
+        val: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ReadBranchA {
+        #[parquet(field_id = 10)]
+        a: ReadSubA,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ReadSubAMissing {
+        #[parquet(field_id = 200)]
+        z: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ReadBranchAMissing {
+        #[parquet(field_id = 10)]
+        a: ReadSubAMissing,
+    }
+
+    let dup_bytes = write_to_bytes(&[TwoBranchFile {
+        branch_a: BranchA { x: 111, other: 222 },
+        branch_b: BranchB { y: 333, z: 444 },
+    }])?;
+    let dup_file = ParquetFile::open(&dup_bytes, OpenOptions::default())?;
+    assert_eq!(
+        resolve_columns::<ReadBranchA>(&dup_file)?,
+        par1::reader::Columns::Leaves(vec![0])
+    );
+    let got_a: Vec<ReadBranchA> = read_from_bytes(dup_bytes.clone())?;
+    assert_eq!(
+        got_a,
+        vec![ReadBranchA {
+            a: ReadSubA { val: 111 },
+        }]
+    );
+    assert_invalid(
+        resolve_columns::<ReadBranchAMissing>(&dup_file).unwrap_err(),
+        "field_id in sibling subtree must not match",
+    );
+
+    // --- 5. ParquetFile::with_requested_schema + RowReader::from_file ---
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct OrigRow {
+        orig_a: i32,
+        orig_b: String,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct RemappedRow {
+        renamed_b: String,
+    }
+    let remap_bytes = write_to_bytes(&[OrigRow {
+        orig_a: 7,
+        orig_b: "hello".into(),
+    }])?;
+    let requested = IrSchema::new(vec![
+        IrField::new("renamed_a", IrType::Int32, false),
+        IrField::new("renamed_b", IrType::Utf8, false),
+    ]);
+    let remapped_file = ParquetFile::open(
+        &remap_bytes,
+        OpenOptions::default()
+            .with_schema(SchemaOptions::new().with_field_matching(par1::FieldMatching::Position)),
+    )?
+    .with_requested_schema(&requested)?;
+    let got_remapped: Vec<RemappedRow> =
+        RowReader::<RemappedRow, _>::from_file(remapped_file, remap_bytes, ScanOptions::default())?
+            .collect::<Result<_>>()?;
+    assert_eq!(
+        got_remapped,
+        vec![RemappedRow {
+            renamed_b: "hello".into(),
+        }]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn nested_field_id_cols_filters_projections_and_footer_match_row_binding() -> Result<()> {
+    use par1::ColumnStep;
+    use par1::reader::Columns;
+    use par1::row::{AsyncRowReader, RowReader};
+
+    // 1. Disambiguate renamed parent `field_id = 10` against another sibling
+    //    struct whose Parquet name happens to match the new Rust field name.
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct MetaPairInner {
+        b: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct WrittenPair {
+        #[parquet(field_id = 10)]
+        old_meta: MetaPairInner,
+        #[parquet(field_id = 20)]
+        new_meta: MetaPairInner,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ReadRenamedParent {
+        #[parquet(field_id = 10)]
+        new_meta: MetaPairInner,
+    }
+
+    let pair_bytes = write_to_bytes(&[
+        WrittenPair {
+            old_meta: MetaPairInner { b: 42 },
+            new_meta: MetaPairInner { b: 84 },
+        },
+        WrittenPair {
+            old_meta: MetaPairInner { b: 84 },
+            new_meta: MetaPairInner { b: 42 },
+        },
+    ])?;
+
+    let cols = ReadRenamedParent::cols();
+    assert_eq!(
+        cols.new_meta.b.steps(),
+        Some(&[ColumnStep::field_id("new_meta", 10), ColumnStep::name("b"),][..])
+    );
+    assert_eq!(
+        cols.new_meta.b.selector(),
+        ColumnSelector::steps([ColumnStep::field_id("new_meta", 10), ColumnStep::name("b")])
+    );
+
+    // Sync RowReader filter must evaluate `old_meta.b == 42` (ID 10), not `new_meta.b` (ID 20).
+    let got_sync: Vec<ReadRenamedParent> = RowReader::<ReadRenamedParent, _>::open_with(
+        pair_bytes.clone(),
+        ScanOptions::new().with_filter(cols.new_meta.b.eq(42)),
+    )?
+    .collect::<Result<_>>()?;
+    assert_eq!(
+        got_sync,
+        vec![ReadRenamedParent {
+            new_meta: MetaPairInner { b: 42 },
+        }]
+    );
+
+    // AsyncRowReader filter must match identically.
+    let mut async_reader = block_ready(AsyncRowReader::<ReadRenamedParent, _>::open_with(
+        MemAsyncSource(pair_bytes.clone()),
+        ScanOptions::new().with_filter(cols.new_meta.b.eq(42)),
+    ))?;
+    let mut got_async = Vec::new();
+    while let Some(batch) = block_ready(async_reader.next_batch())? {
+        for row in batch {
+            got_async.push(row?);
+        }
+    }
+    assert_eq!(got_async, got_sync);
+
+    // Direct Columns::from and footer column lookup resolve the exact same leaf (old_meta.b = leaf 0).
+    let pair_file = ParquetFile::open(&pair_bytes, OpenOptions::default())?;
+    assert_eq!(
+        pair_file.footer().column(&cols.new_meta.b)?.leaf_index(),
+        0,
+        "footer lookup must resolve old_meta.b via parent field_id 10"
+    );
+    let projected_batches: Vec<_> = pair_file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::from([cols.new_meta.b.selector()]))
+                .with_filter(cols.new_meta.b.eq(42)),
+        )?
+        .into_reader(pair_bytes.clone())
+        .collect::<Result<_>>()?;
+    assert_eq!(projected_batches.len(), 1);
+    assert_eq!(projected_batches[0].num_rows(), 1);
+
+    // 2. Renamed parent when the new name does not exist in the file at all,
+    //    across 3 levels + Option + transparent wrapper + float16.
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct DeepLeafV1 {
+        b: i32,
+        #[parquet(float16)]
+        score: u16,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct DeepMidV1 {
+        #[parquet(field_id = 11)]
+        old_inner: DeepLeafV1,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    #[parquet(transparent)]
+    struct DeepMidWrapV1(DeepMidV1);
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct DeepOuterV1 {
+        id: i32,
+        #[parquet(field_id = 10)]
+        old_mid: Option<DeepMidWrapV1>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct DeepMidV2 {
+        #[parquet(field_id = 11)]
+        new_inner: DeepLeafV1,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    #[parquet(transparent)]
+    struct DeepMidWrapV2(DeepMidV2);
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct DeepOuterV2 {
+        id: i32,
+        #[parquet(field_id = 10)]
+        new_mid: Option<DeepMidWrapV2>,
+    }
+
+    let deep_bytes = write_to_bytes(&[
+        DeepOuterV1 {
+            id: 1,
+            old_mid: Some(DeepMidWrapV1(DeepMidV1 {
+                old_inner: DeepLeafV1 {
+                    b: 10,
+                    score: 0x3c00, // 1.0_f16
+                },
+            })),
+        },
+        DeepOuterV1 {
+            id: 2,
+            old_mid: Some(DeepMidWrapV1(DeepMidV1 {
+                old_inner: DeepLeafV1 {
+                    b: 20,
+                    score: 0x4200, // 3.0_f16
+                },
+            })),
+        },
+        DeepOuterV1 {
+            id: 3,
+            old_mid: None,
+        },
+    ])?;
+
+    let deep_cols = DeepOuterV2::cols();
+    let by_b: Vec<DeepOuterV2> = RowReader::<DeepOuterV2, _>::open_with(
+        deep_bytes.clone(),
+        ScanOptions::new().with_filter(deep_cols.new_mid.new_inner.b.eq(20)),
+    )?
+    .collect::<Result<_>>()?;
+    assert_eq!(by_b.len(), 1);
+    assert_eq!(by_b[0].id, 2);
+
+    let by_f16: Vec<DeepOuterV2> = RowReader::<DeepOuterV2, _>::open_with(
+        deep_bytes,
+        ScanOptions::new().with_filter(deep_cols.new_mid.new_inner.score.gt(2.0_f32)),
+    )?
+    .collect::<Result<_>>()?;
+    assert_eq!(by_f16.len(), 1);
+    assert_eq!(by_f16[0].id, 2);
+
+    // 3. Sibling nested structs sharing the same child field_id must filter
+    //    their respective subtrees without global field_id ambiguity.
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct SharedChildId {
+        #[parquet(field_id = 1)]
+        x: i32,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct SiblingDupId {
+        id: i32,
+        left: SharedChildId,
+        right: SharedChildId,
+    }
+
+    let dup_bytes = write_to_bytes(&[
+        SiblingDupId {
+            id: 1,
+            left: SharedChildId { x: 100 },
+            right: SharedChildId { x: 999 },
+        },
+        SiblingDupId {
+            id: 2,
+            left: SharedChildId { x: 999 },
+            right: SharedChildId { x: 200 },
+        },
+    ])?;
+    let dup_cols = SiblingDupId::cols();
+    assert_eq!(dup_cols.left.x.field_id(), Some(1));
+    assert_eq!(dup_cols.right.x.field_id(), Some(1));
+
+    let left_match: Vec<SiblingDupId> = RowReader::<SiblingDupId, _>::open_with(
+        dup_bytes.clone(),
+        ScanOptions::new().with_filter(dup_cols.left.x.eq(100)),
+    )?
+    .collect::<Result<_>>()?;
+    assert_eq!(left_match.len(), 1);
+    assert_eq!(left_match[0].id, 1);
+
+    let right_match: Vec<SiblingDupId> = RowReader::<SiblingDupId, _>::open_with(
+        dup_bytes,
+        ScanOptions::new().with_filter(dup_cols.right.x.eq(200)),
+    )?
+    .collect::<Result<_>>()?;
+    assert_eq!(right_match.len(), 1);
+    assert_eq!(right_match[0].id, 2);
+
+    // 4. Top-level field sharing the same field_id with a nested field must
+    //    stay root-scoped across filters, projections, and footer lookups
+    //    (both for scalar Col and list OpaqueCol handles).
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct NestedSameId {
+        #[parquet(field_id = 1)]
+        x: i32,
+        #[parquet(field_id = 2)]
+        tag: String,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct TopAndNestedSameId {
+        #[parquet(field_id = 1)]
+        top: i32,
+        #[parquet(field_id = 2)]
+        tags: Vec<String>,
+        nested: NestedSameId,
+    }
+
+    let top_nested_bytes = write_to_bytes(&[
+        TopAndNestedSameId {
+            top: 42,
+            tags: vec!["a".into()],
+            nested: NestedSameId {
+                x: 99,
+                tag: "nested_a".into(),
+            },
+        },
+        TopAndNestedSameId {
+            top: 99,
+            tags: vec!["b".into()],
+            nested: NestedSameId {
+                x: 42,
+                tag: "nested_b".into(),
+            },
+        },
+    ])?;
+
+    let tn_cols = TopAndNestedSameId::cols();
+    assert_eq!(tn_cols.top.field_id(), Some(1));
+    assert_eq!(
+        tn_cols.top.selector(),
+        ColumnSelector::steps([ColumnStep::field_id("top", 1)])
+    );
+    assert_eq!(
+        tn_cols.tags.selector(),
+        ColumnSelector::steps([ColumnStep::field_id("tags", 2)])
+    );
+
+    let top_sync: Vec<TopAndNestedSameId> = RowReader::<TopAndNestedSameId, _>::open_with(
+        top_nested_bytes.clone(),
+        ScanOptions::new().with_filter(tn_cols.top.eq(42)),
+    )?
+    .collect::<Result<_>>()?;
+    assert_eq!(top_sync.len(), 1);
+    assert_eq!(top_sync[0].top, 42);
+    assert_eq!(top_sync[0].nested.x, 99);
+
+    let mut top_async_reader = block_ready(AsyncRowReader::<TopAndNestedSameId, _>::open_with(
+        MemAsyncSource(top_nested_bytes.clone()),
+        ScanOptions::new().with_filter(tn_cols.top.eq(42)),
+    ))?;
+    let mut top_async = Vec::new();
+    while let Some(batch) = block_ready(top_async_reader.next_batch())? {
+        for row in batch {
+            top_async.push(row?);
+        }
+    }
+    assert_eq!(top_async, top_sync);
+
+    let nested_sync: Vec<TopAndNestedSameId> = RowReader::<TopAndNestedSameId, _>::open_with(
+        top_nested_bytes.clone(),
+        ScanOptions::new().with_filter(tn_cols.nested.x.eq(42)),
+    )?
+    .collect::<Result<_>>()?;
+    assert_eq!(nested_sync.len(), 1);
+    assert_eq!(nested_sync[0].top, 99);
+    assert_eq!(nested_sync[0].nested.x, 42);
+
+    let tn_file = ParquetFile::open(&top_nested_bytes, OpenOptions::default())?;
+    assert_eq!(tn_file.footer().column(&tn_cols.top)?.leaf_index(), 0);
+    assert_eq!(tn_file.footer().column(&tn_cols.nested.x)?.leaf_index(), 2);
+    let top_proj_scan = tn_file.scan(
+        ScanOptions::new()
+            .with_columns(Columns::from([tn_cols.top.selector()]))
+            .with_filter(tn_cols.top.eq(42)),
+    )?;
+    assert_eq!(top_proj_scan.schema().fields().len(), 1);
+    assert_eq!(top_proj_scan.schema().fields()[0].name(), "top");
+    let tags_proj_scan =
+        tn_file.scan(ScanOptions::new().with_columns(Columns::from([tn_cols.tags.selector()])))?;
+    assert_eq!(tags_proj_scan.schema().fields().len(), 1);
+    assert_eq!(tags_proj_scan.schema().fields()[0].name(), "tags");
+
+    // 5. Missing top-level defaulted field whose field_id matches a nested
+    //    field must never silently filter or project the nested field.
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct OnlyNestedId {
+        nested: SharedChildId,
+    }
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ReadMissingTopWithSameId {
+        #[parquet(field_id = 1, default)]
+        top: i32,
+        nested: SharedChildId,
+    }
+
+    let only_nested_bytes = write_to_bytes(&[OnlyNestedId {
+        nested: SharedChildId { x: 42 },
+    }])?;
+
+    let unfiltered: Vec<ReadMissingTopWithSameId> =
+        RowReader::<ReadMissingTopWithSameId, _>::open(only_nested_bytes.clone())?
+            .collect::<Result<_>>()?;
+    assert_eq!(
+        unfiltered,
+        vec![ReadMissingTopWithSameId {
+            top: 0,
+            nested: SharedChildId { x: 42 },
+        }]
+    );
+
+    let miss_cols = ReadMissingTopWithSameId::cols();
+    let filter_err = RowReader::<ReadMissingTopWithSameId, _>::open_with(
+        only_nested_bytes.clone(),
+        ScanOptions::new().with_filter(miss_cols.top.eq(42)),
+    )
+    .expect_err("filtering missing top-level field_id must fail instead of matching nested.x");
+    assert!(
+        matches!(
+            filter_err.kind(),
+            par1::format::errors::ParquetErrorKind::InvalidInput(_)
+        ),
+        "expected InvalidInput, got {filter_err:?}"
+    );
+
+    let only_nested_file = ParquetFile::open(&only_nested_bytes, OpenOptions::default())?;
+    assert!(matches!(
+        only_nested_file
+            .footer()
+            .column(&miss_cols.top)
+            .unwrap_err()
+            .kind(),
+        par1::format::errors::ParquetErrorKind::InvalidInput(_)
+    ));
+    assert!(matches!(
+        only_nested_file
+            .scan(ScanOptions::new().with_columns(Columns::from([miss_cols.top.selector()])))
+            .expect_err("projecting missing top-level field_id must fail")
+            .kind(),
+        par1::format::errors::ParquetErrorKind::InvalidInput(_)
+    ));
+
+    Ok(())
+}

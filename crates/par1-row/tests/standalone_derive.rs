@@ -5,8 +5,8 @@
 #![cfg(feature = "derive")]
 
 use par1_row::{
-    ColumnCondition, ColumnSelector, ParquetRead, ParquetRow, ParquetSchema, ParquetWrite,
-    Predicate, ScalarValue, col, iter_batch,
+    ColumnCondition, ColumnSelector, ColumnStep, ParquetRead, ParquetRow, ParquetSchema,
+    ParquetWrite, Predicate, ScalarValue, col, iter_batch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
@@ -127,15 +127,15 @@ fn standalone_batch_roundtrip_and_cols() {
     assert_eq!(Record::sort_columns().len(), 1);
 
     let cols = Record::cols();
-    assert_eq!(cols.id.selector(), ColumnSelector::field_id(1));
-    assert_eq!(ColumnSelector::from(&cols.id), ColumnSelector::field_id(1));
+    let expected_id_selector = ColumnSelector::steps([ColumnStep::field_id("id", 1)]);
+    assert_eq!(cols.id.field_id(), Some(1));
+    assert_eq!(cols.id.steps(), Some(&[ColumnStep::field_id("id", 1)][..]));
+    assert_eq!(cols.id.selector(), expected_id_selector);
+    assert_eq!(ColumnSelector::from(&cols.id), expected_id_selector);
     assert_eq!(ColumnSelector::from(cols.name.clone()), col("name"));
     assert_eq!(
         cols.id.eq(42),
-        ColumnCondition::new(
-            ColumnSelector::FieldId(1),
-            Predicate::Eq(ScalarValue::Int64(42))
-        )
+        ColumnCondition::new(expected_id_selector, Predicate::Eq(ScalarValue::Int64(42)))
     );
     assert_eq!(
         cols.status.eq(Status::Completed).or_null(),
