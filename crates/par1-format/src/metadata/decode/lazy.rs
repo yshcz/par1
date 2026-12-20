@@ -41,6 +41,7 @@ pub struct RowGroupSummary {
     num_rows: i64,
     total_byte_size: i64,
     file_offset: Option<i64>,
+    total_compressed_size: Option<i64>,
     ordinal: Option<i16>,
     sorting_columns: Option<Vec<SortingColumn>>,
 }
@@ -62,6 +63,13 @@ impl RowGroupSummary {
     #[inline]
     pub const fn file_offset(&self) -> Option<i64> {
         self.file_offset
+    }
+
+    /// Optional total compressed byte size recorded on this row group
+    /// (`RowGroup.total_compressed_size`).
+    #[inline]
+    pub const fn total_compressed_size(&self) -> Option<i64> {
+        self.total_compressed_size
     }
 
     /// Optional ordinal of this row group.
@@ -249,6 +257,7 @@ impl ThriftFooter {
         rg.set_num_rows(summary.num_rows);
         rg.set_total_byte_size(summary.total_byte_size);
         rg.set_file_offset(summary.file_offset);
+        rg.set_total_compressed_size(summary.total_compressed_size);
         rg.set_ordinal(summary.ordinal);
         rg.set_sorting_columns(summary.sorting_columns.clone());
 
@@ -523,6 +532,7 @@ fn index_row_group(
         num_rows: 0,
         total_byte_size: 0,
         file_offset: None,
+        total_compressed_size: None,
         ordinal: None,
         sorting_columns: None,
     };
@@ -564,6 +574,9 @@ fn index_row_group(
                 summary.sorting_columns = Some(sorting);
             }
             (FIELD_RG_FILE_OFFSET, FieldType::I64) => summary.file_offset = Some(r.i64()?),
+            (FIELD_RG_TOTAL_COMPRESSED_SIZE, FieldType::I64) => {
+                summary.total_compressed_size = Some(r.i64()?);
+            }
             (FIELD_RG_ORDINAL, FieldType::I16) => summary.ordinal = Some(r.i16()?),
             _ => r.skip(f.ty)?,
         }
@@ -770,6 +783,14 @@ mod tests {
                 assert_eq!(
                     lazy_view.row_group(rg).num_rows(),
                     eager.row_group(rg).num_rows()
+                );
+                assert_eq!(
+                    lazy_view.row_group(rg).total_compressed_size(),
+                    eager.row_group(rg).total_compressed_size()
+                );
+                assert_eq!(
+                    lazy_view.row_group(rg).total_compressed_size(),
+                    Some(eager.row_group(rg).compressed_size())
                 );
                 assert_eq!(
                     lazy_view.row_group(rg).sorting_columns(),

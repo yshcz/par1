@@ -484,6 +484,7 @@ fn footer_bidirectional_navigation_matches_across_eager_and_lazy_modes() {
     assert_eq!(lazy_footer.decoded_chunk_count(), Some(0));
     assert_eq!(lazy_file.footer().decoded_chunk_count(), Some(0));
 
+    let mut expected_row_offset = 0i64;
     for rg_idx in 0..num_rgs {
         let e_rg = eager_file.row_group(rg_idx).unwrap();
         let l_rg = lazy_file.row_group(rg_idx).unwrap();
@@ -491,8 +492,16 @@ fn footer_bidirectional_navigation_matches_across_eager_and_lazy_modes() {
         assert_eq!(l_rg.index(), rg_idx);
         assert_eq!(e_rg.num_rows(), (rg_idx as i64 + 1) * 10);
         assert_eq!(l_rg.num_rows(), e_rg.num_rows());
+        assert_eq!(e_rg.row_index_offset().unwrap(), expected_row_offset);
+        assert_eq!(l_rg.row_index_offset().unwrap(), expected_row_offset);
+        expected_row_offset += e_rg.num_rows();
         assert_eq!(e_rg.total_byte_size(), e_rg.num_rows() * 32);
         assert_eq!(l_rg.total_byte_size(), e_rg.total_byte_size());
+        let expected_comp: i64 = (0..num_cols)
+            .map(|col_idx| ((rg_idx + 1) * 16 + col_idx * 8) as i64)
+            .sum();
+        assert_eq!(e_rg.compressed_size(), Some(expected_comp));
+        assert_eq!(l_rg.compressed_size(), Some(expected_comp));
         assert_eq!(e_rg.file_offset(), Some((rg_idx as i64 + 1) * 1000));
         assert_eq!(l_rg.file_offset(), e_rg.file_offset());
         assert_eq!(e_rg.ordinal(), Some(rg_idx as i16));
@@ -1199,4 +1208,607 @@ fn explicit_int96_nanosecond_override_is_distinct_from_default() {
             timezone: Some("America/New_York".into()),
         })
     );
+}
+
+/// Rewrites each `RowGroup` struct inside an encoded Thrift `FileMetaData`
+/// body, replacing optional field 5 (`file_offset`) and field 6
+/// (`total_compressed_size`) with caller-supplied `Option<i64>` overrides so
+/// tests can exercise wire footers that omit or negate either field.
+fn rewrite_footer_row_group_header_fields(
+    framed: &[u8],
+    file_offsets: &[Option<i64>],
+    compressed_sizes: &[Option<i64>],
+) -> bytes::Bytes {
+    use par1_format::metadata::PARQUET_MAGIC;
+    use par1_format::thrift::{Decoder, ElementType, FieldType, encode_varint, encode_zigzag};
+
+    assert_eq!(&framed[framed.len() - 4..], PARQUET_MAGIC);
+    let body_len = u32::from_le_bytes(
+        framed[framed.len() - 8..framed.len() - 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let body = &framed[framed.len() - 8 - body_len..framed.len() - 8];
+
+    fn write_long_field_header(out: &mut Vec<u8>, id: i16, ty: FieldType) {
+        out.push(ty as u8);
+        encode_zigzag(out, i64::from(id));
+    }
+
+    let mut out_body = Vec::with_capacity(body.len());
+    let mut r = Decoder::new(body);
+    let mut last = 0i16;
+    while let Some(f) = r.next_field(&mut last).unwrap() {
+        if f.id == 4 && f.ty == FieldType::List {
+            write_long_field_header(&mut out_body, 4, FieldType::List);
+            let h = r.list_header().unwrap();
+            let count = h.expect(ElementType::Struct).unwrap();
+            assert_eq!(count, file_offsets.len());
+            assert_eq!(count, compressed_sizes.len());
+            if count < 15 {
+                out_body.push(((count as u8) << 4) | (ElementType::Struct as u8));
+            } else {
+                out_body.push(0xf0 | (ElementType::Struct as u8));
+                encode_varint(&mut out_body, count as u64);
+            }
+            for rg_idx in 0..count {
+                let mut rg_last = 0i16;
+                while let Some(rf) = r.next_field(&mut rg_last).unwrap() {
+                    let val_start = body.len() - r.remaining();
+                    r.skip(rf.ty).unwrap();
+                    let val_end = body.len() - r.remaining();
+                    if rf.id == 5 || rf.id == 6 {
+                        continue;
+                    }
+                    write_long_field_header(&mut out_body, rf.id, rf.ty);
+                    out_body.extend_from_slice(&body[val_start..val_end]);
+                }
+                if let Some(fo) = file_offsets[rg_idx] {
+                    write_long_field_header(&mut out_body, 5, FieldType::I64);
+                    encode_zigzag(&mut out_body, fo);
+                }
+                if let Some(cs) = compressed_sizes[rg_idx] {
+                    write_long_field_header(&mut out_body, 6, FieldType::I64);
+                    encode_zigzag(&mut out_body, cs);
+                }
+                out_body.push(0); // RowGroup stop
+            }
+        } else {
+            let val_start = body.len() - r.remaining();
+            r.skip(f.ty).unwrap();
+            let val_end = body.len() - r.remaining();
+            write_long_field_header(&mut out_body, f.id, f.ty);
+            out_body.extend_from_slice(&body[val_start..val_end]);
+        }
+    }
+    out_body.push(0); // FileMetaData stop
+
+    let mut out = PARQUET_MAGIC.to_vec();
+    out.extend_from_slice(&out_body);
+    out.extend_from_slice(&(out_body.len() as u32).to_le_bytes());
+    out.extend_from_slice(PARQUET_MAGIC);
+    bytes::Bytes::from(out)
+}
+
+#[test]
+fn footer_row_index_offset_caching_zero_row_groups_empty_and_errors() {
+    use std::sync::{Arc, Barrier};
+
+    use bytes::Bytes;
+    use par1_format::errors::ParquetErrorKind;
+    use par1_format::metadata::{
+        ColumnChunkMetadata, DecodedFooter, FileProperties, PARQUET_MAGIC, RowGroupMetadata,
+        encode_footer,
+    };
+
+    use crate::file::ParquetFooter;
+    use crate::settings::{FooterMode, FooterOptions};
+
+    let leaf = PrimitiveType::builder("x", Physical::INT64)
+        .with_repetition(Repetition::REQUIRED)
+        .build()
+        .unwrap();
+    let root = GroupType::builder("root")
+        .with_fields(vec![leaf.into()])
+        .build()
+        .unwrap();
+    let schema = Arc::new(SchemaDescriptor::new(root));
+
+    let make_bytes = |row_counts: &[i64]| -> Bytes {
+        let mut rgs = Vec::with_capacity(row_counts.len());
+        let mut offset = 4i64;
+        for &rows in row_counts {
+            let rg = RowGroupMetadata::from_columns([ColumnChunkMetadata::new()
+                .with_num_values(rows.max(0))
+                .with_data_page_offset(offset)
+                .with_total_compressed_size(64)
+                .with_total_uncompressed_size(64)])
+            .with_num_rows(rows)
+            .with_total_byte_size(64)
+            .with_file_offset(Some(offset));
+            offset += 64;
+            rgs.push(rg);
+        }
+        let total = row_counts.iter().copied().fold(0i64, i64::saturating_add);
+        let props = FileProperties::new(2, total, None, None, None);
+        let mut buf = PARQUET_MAGIC.to_vec();
+        encode_footer(&mut buf, &props, &schema, &rgs, false).unwrap();
+        Bytes::from(buf)
+    };
+
+    // 1. Empty file (0 row groups): empty offset table and empty byte-range result.
+    let empty_bytes = make_bytes(&[]);
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer =
+            ParquetFooter::open(&empty_bytes, FooterOptions::new().with_footer_mode(mode)).unwrap();
+        assert_eq!(footer.row_index_offsets().unwrap(), &[]);
+        assert_eq!(
+            footer.row_groups_in_byte_range(0..u64::MAX).unwrap(),
+            vec![]
+        );
+        if mode == FooterMode::Lazy {
+            assert_eq!(footer.decoded_chunk_count(), Some(0));
+        }
+    }
+
+    // 2. Multi-RG file with 0-row row groups, memory accounting, and concurrent caching.
+    let multi_bytes = make_bytes(&[10, 0, 25, 0, 5]);
+    let expected = [0i64, 10, 10, 35, 35];
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer =
+            ParquetFooter::open(&multi_bytes, FooterOptions::new().with_footer_mode(mode)).unwrap();
+        let mem_before = footer.memory_size();
+        for (rg_idx, &want) in expected.iter().enumerate() {
+            assert_eq!(
+                footer
+                    .row_group(rg_idx)
+                    .unwrap()
+                    .row_index_offset()
+                    .unwrap(),
+                want
+            );
+        }
+        let mem_after = footer.memory_size();
+        assert_eq!(mem_after - mem_before, expected.len() * size_of::<i64>());
+        assert_eq!(footer.row_index_offsets().unwrap(), &expected);
+        assert_eq!(footer.memory_size(), mem_after);
+        if mode == FooterMode::Lazy {
+            assert_eq!(footer.decoded_chunk_count(), Some(0));
+        }
+
+        // Concurrent access across cloned handles shares the cached table.
+        let fresh =
+            ParquetFooter::open(&multi_bytes, FooterOptions::new().with_footer_mode(mode)).unwrap();
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let f = fresh.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                (0..expected.len())
+                    .map(|i| f.row_group(i).unwrap().row_index_offset().unwrap())
+                    .collect::<Vec<_>>()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), expected);
+        }
+        if mode == FooterMode::Lazy {
+            assert_eq!(fresh.decoded_chunk_count(), Some(0));
+        }
+    }
+
+    // 3. Exact `i64::MAX` boundary (including trailing 0-row RG) succeeds.
+    let max_bytes = make_bytes(&[i64::MAX, 0]);
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer =
+            ParquetFooter::open(&max_bytes, FooterOptions::new().with_footer_mode(mode)).unwrap();
+        assert_eq!(footer.row_group(0).unwrap().row_index_offset().unwrap(), 0);
+        assert_eq!(
+            footer.row_group(1).unwrap().row_index_offset().unwrap(),
+            i64::MAX
+        );
+        if mode == FooterMode::Lazy {
+            assert_eq!(footer.decoded_chunk_count(), Some(0));
+        }
+    }
+
+    // 4. `i64` overflow errors cleanly and never poisons the cache.
+    for overflow_counts in [
+        &[i64::MAX, 1][..],
+        &[i64::MAX / 2 + 1, i64::MAX / 2 + 1][..],
+    ] {
+        let rgs: Vec<_> = overflow_counts
+            .iter()
+            .map(|&n| {
+                RowGroupMetadata::from_columns([ColumnChunkMetadata::default()]).with_num_rows(n)
+            })
+            .collect();
+        let decoded = Arc::new(DecodedFooter::new(
+            FileProperties::new(2, i64::MAX, None, None, None),
+            Arc::clone(&schema),
+            rgs.into(),
+        ));
+        let footer = ParquetFooter::from_decoded(decoded, 1024);
+        let err1 = footer.row_group(1).unwrap().row_index_offset().unwrap_err();
+        assert!(
+            matches!(err1.kind(), ParquetErrorKind::General(_))
+                && err1.to_string().contains("overflow"),
+            "unexpected overflow error: {err1:?}"
+        );
+        // Repeated call still returns an error cleanly (cache uninitialized).
+        let err2 = footer.row_group(0).unwrap().row_index_offset().unwrap_err();
+        assert!(matches!(err2.kind(), ParquetErrorKind::General(_)));
+    }
+
+    // 5. Negative `num_rows` errors cleanly in both eager and lazy modes.
+    for neg_counts in [&[-1i64][..], &[10, -5, 20][..]] {
+        let bytes = make_bytes(neg_counts);
+        for mode in [FooterMode::Eager, FooterMode::Lazy] {
+            let footer =
+                ParquetFooter::open(&bytes, FooterOptions::new().with_footer_mode(mode)).unwrap();
+            let err = footer.row_group(0).unwrap().row_index_offset().unwrap_err();
+            assert!(
+                matches!(err.kind(), ParquetErrorKind::General(_))
+                    && err.to_string().contains("negative"),
+                "{mode:?}: unexpected negative-row error: {err:?}"
+            );
+            if mode == FooterMode::Lazy {
+                assert_eq!(footer.decoded_chunk_count(), Some(0));
+            }
+        }
+    }
+}
+
+#[test]
+fn footer_row_groups_in_byte_range_fast_lazy_and_fallbacks() {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
+    use par1_format::errors::ParquetErrorKind;
+    use par1_format::metadata::{
+        ColumnChunkMetadata, DecodedFooter, FileProperties, PARQUET_MAGIC, RowGroupMetadata,
+        encode_footer,
+    };
+
+    use crate::file::ParquetFooter;
+    use crate::settings::{FooterMode, FooterOptions};
+
+    let fields: Vec<_> = ["c0", "c1", "c2"]
+        .into_iter()
+        .map(|name| {
+            PrimitiveType::builder(name, Physical::INT64)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .unwrap()
+                .into()
+        })
+        .collect();
+    let root = GroupType::builder("root")
+        .with_fields(fields)
+        .build()
+        .unwrap();
+    let schema = Arc::new(SchemaDescriptor::new(root));
+
+    // Four row groups covering distinct column-0 dict/data patterns and sizes:
+    // - RG 0: dict=Some(100), data=140 -> start=100; chunks=[40, 80, 80] sum=200 -> midpoint=200
+    // - RG 1: dict=Some(0) (legacy sentinel), data=400 -> start=400; chunks=[50, 50, 101] sum=201 -> midpoint=500 (floor div)
+    // - RG 2: dict=Some(950) (dict > data), data=800 -> start=800; chunks=[0, 0, 0] sum=0 -> midpoint=800
+    // - RG 3: dict=None, data=1200 -> start=1200; chunks=[100, 150, 150] sum=400 -> midpoint=1400
+    let rg_specs: &[(Option<i64>, i64, [i64; 3], i64)] = &[
+        (Some(100), 140, [40, 80, 80], 100),
+        (Some(0), 400, [50, 50, 101], 400),
+        (Some(950), 800, [0, 0, 0], 800),
+        (None, 1200, [100, 150, 150], 1200),
+    ];
+    let expected_midpoints = [200u64, 500, 800, 1400];
+
+    let mut rgs = Vec::with_capacity(rg_specs.len());
+    for &(dict_off, data_off, chunk_sizes, file_off) in rg_specs {
+        let mut rg = RowGroupMetadata::new()
+            .with_num_rows(10)
+            .with_total_byte_size(512)
+            .with_file_offset(Some(file_off));
+        for (col_idx, &sz) in chunk_sizes.iter().enumerate() {
+            let mut chunk = ColumnChunkMetadata::new()
+                .with_num_values(10)
+                .with_data_page_offset(data_off + (col_idx as i64) * 10)
+                .with_total_compressed_size(sz)
+                .with_total_uncompressed_size(sz);
+            if col_idx == 0 {
+                chunk.set_dictionary_page_offset(dict_off);
+            }
+            rg.push_column(chunk);
+        }
+        rgs.push(rg);
+    }
+    let props = FileProperties::new(2, 40, None, None, None);
+    let mut base_framed = PARQUET_MAGIC.to_vec();
+    encode_footer(&mut base_framed, &props, &schema, &rgs, false).unwrap();
+
+    let assert_splits = |footer: &ParquetFooter| {
+        // Exact midpoint half-open boundary checks for every row group.
+        for (rg_idx, &mid) in expected_midpoints.iter().enumerate() {
+            assert_eq!(
+                footer.row_groups_in_byte_range(mid..mid + 1).unwrap(),
+                vec![rg_idx]
+            );
+            assert!(
+                !footer
+                    .row_groups_in_byte_range(0..mid)
+                    .unwrap()
+                    .contains(&rg_idx)
+            );
+        }
+        assert_eq!(footer.row_groups_in_byte_range(200..500).unwrap(), vec![0]);
+        assert_eq!(
+            footer.row_groups_in_byte_range(200..501).unwrap(),
+            vec![0, 1]
+        );
+        assert_eq!(footer.row_groups_in_byte_range(500..800).unwrap(), vec![1]);
+        assert_eq!(
+            footer.row_groups_in_byte_range(0..2000).unwrap(),
+            vec![0, 1, 2, 3]
+        );
+        // Empty and inverted ranges.
+        assert_eq!(footer.row_groups_in_byte_range(0..0).unwrap(), vec![]);
+        assert_eq!(footer.row_groups_in_byte_range(500..500).unwrap(), vec![]);
+        let inverted = std::ops::Range {
+            start: 900,
+            end: 400,
+        };
+        assert_eq!(footer.row_groups_in_byte_range(inverted).unwrap(), vec![]);
+
+        // Contiguous disjoint splits partition all row groups without gaps or duplicates.
+        let split_bounds = [0u64, 200, 500, 800, 1400, 2000];
+        let mut partitioned = Vec::new();
+        for win in split_bounds.windows(2) {
+            partitioned.extend(footer.row_groups_in_byte_range(win[0]..win[1]).unwrap());
+        }
+        assert_eq!(partitioned, vec![0, 1, 2, 3]);
+    };
+
+    // 1. Fast path: both `file_offset` and `total_compressed_size` present -> 0 lazy chunks decoded.
+    let full_bytes = Bytes::from(base_framed.clone());
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer =
+            ParquetFooter::open(&full_bytes, FooterOptions::new().with_footer_mode(mode)).unwrap();
+        assert_splits(&footer);
+        if mode == FooterMode::Lazy {
+            assert_eq!(footer.decoded_chunk_count(), Some(0));
+        }
+    }
+
+    // 2. Partial fallback: `file_offset` omitted, `total_compressed_size` present -> decodes only col 0.
+    let no_file_offset = rewrite_footer_row_group_header_fields(
+        &base_framed,
+        &[None, None, None, None],
+        &[Some(200), Some(201), Some(0), Some(400)],
+    );
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer =
+            ParquetFooter::open(&no_file_offset, FooterOptions::new().with_footer_mode(mode))
+                .unwrap();
+        for rg_idx in 0..4 {
+            assert_eq!(footer.row_group(rg_idx).unwrap().file_offset(), None);
+            assert!(
+                footer
+                    .row_group(rg_idx)
+                    .unwrap()
+                    .compressed_size()
+                    .is_some()
+            );
+        }
+        if mode == FooterMode::Lazy {
+            assert_eq!(footer.decoded_chunk_count(), Some(0));
+            // Empty range short-circuits before decoding any chunk.
+            assert_eq!(footer.row_groups_in_byte_range(500..500).unwrap(), vec![]);
+            assert_eq!(footer.decoded_chunk_count(), Some(0));
+            // One scan decodes only column 0 of each row group (4 chunks, not 4 * 3 = 12).
+            assert_eq!(
+                footer.row_groups_in_byte_range(0..2000).unwrap(),
+                vec![0, 1, 2, 3]
+            );
+            assert_eq!(footer.decoded_chunk_count(), Some(4));
+        }
+        assert_splits(&footer);
+    }
+
+    // 3. Partial fallback: `file_offset` present, `total_compressed_size` omitted -> sums chunks.
+    let no_comp_size = rewrite_footer_row_group_header_fields(
+        &base_framed,
+        &[Some(100), Some(400), Some(800), Some(1200)],
+        &[None, None, None, None],
+    );
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer =
+            ParquetFooter::open(&no_comp_size, FooterOptions::new().with_footer_mode(mode))
+                .unwrap();
+        for rg_idx in 0..4 {
+            assert!(footer.row_group(rg_idx).unwrap().file_offset().is_some());
+            assert_eq!(footer.row_group(rg_idx).unwrap().compressed_size(), None);
+        }
+        if mode == FooterMode::Lazy {
+            assert_eq!(footer.decoded_chunk_count(), Some(0));
+        }
+        assert_splits(&footer);
+    }
+
+    // 4. Full fallback: BOTH `file_offset` and `total_compressed_size` omitted (e.g. older parquet-cpp-arrow).
+    //    Column 0 must be decoded at most once per RG (4 * 3 = 12, not 16).
+    let both_omitted = rewrite_footer_row_group_header_fields(
+        &base_framed,
+        &[None, None, None, None],
+        &[None, None, None, None],
+    );
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer =
+            ParquetFooter::open(&both_omitted, FooterOptions::new().with_footer_mode(mode))
+                .unwrap();
+        if mode == FooterMode::Lazy {
+            assert_eq!(footer.decoded_chunk_count(), Some(0));
+            assert_eq!(
+                footer.row_groups_in_byte_range(0..2000).unwrap(),
+                vec![0, 1, 2, 3]
+            );
+            assert_eq!(footer.decoded_chunk_count(), Some(4 * 3));
+        }
+        assert_splits(&footer);
+    }
+
+    // 5. Negative `file_offset` / `total_compressed_size` fall back cleanly to valid column chunks.
+    let neg_headers = rewrite_footer_row_group_header_fields(
+        &base_framed,
+        &[Some(-1), Some(-7), Some(-9), Some(-11)],
+        &[Some(-10), Some(-20), Some(-30), Some(-40)],
+    );
+    for mode in [FooterMode::Eager, FooterMode::Lazy] {
+        let footer =
+            ParquetFooter::open(&neg_headers, FooterOptions::new().with_footer_mode(mode)).unwrap();
+        assert_eq!(footer.row_group(0).unwrap().file_offset(), Some(-1));
+        assert_eq!(footer.row_group(0).unwrap().compressed_size(), Some(-10));
+        assert_splits(&footer);
+    }
+
+    // 6. Fallback error cases: negative col-0 offset, negative chunk size, chunk sum overflow,
+    //    and 0-column RG without `file_offset`.
+    let make_eager_single = |rg: RowGroupMetadata, s: Arc<SchemaDescriptor>| -> ParquetFooter {
+        let decoded = Arc::new(DecodedFooter::new(
+            FileProperties::new(2, rg.num_rows(), None, None, None),
+            s,
+            Arc::from([rg]),
+        ));
+        ParquetFooter::from_decoded(decoded, 10_000)
+    };
+
+    let mut neg_page_rg = RowGroupMetadata::new()
+        .with_num_rows(1)
+        .with_total_compressed_size(Some(100));
+    for _ in 0..3 {
+        neg_page_rg.push_column(
+            ColumnChunkMetadata::new()
+                .with_data_page_offset(-5)
+                .with_total_compressed_size(10),
+        );
+    }
+    let err = make_eager_single(neg_page_rg, Arc::clone(&schema))
+        .row_groups_in_byte_range(0..1000)
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::General(_))
+            && err.to_string().contains("negative page offset"),
+        "{err:?}"
+    );
+
+    let mut neg_chunk_sz_rg = RowGroupMetadata::new()
+        .with_num_rows(1)
+        .with_file_offset(Some(100));
+    neg_chunk_sz_rg.push_column(ColumnChunkMetadata::new().with_total_compressed_size(10));
+    neg_chunk_sz_rg.push_column(ColumnChunkMetadata::new().with_total_compressed_size(-3));
+    neg_chunk_sz_rg.push_column(ColumnChunkMetadata::new().with_total_compressed_size(10));
+    let err = make_eager_single(neg_chunk_sz_rg, Arc::clone(&schema))
+        .row_groups_in_byte_range(0..1000)
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::General(_))
+            && err.to_string().contains("negative compressed size"),
+        "{err:?}"
+    );
+
+    let mut overflow_sum_rg = RowGroupMetadata::new()
+        .with_num_rows(1)
+        .with_file_offset(Some(100));
+    for _ in 0..3 {
+        overflow_sum_rg
+            .push_column(ColumnChunkMetadata::new().with_total_compressed_size(i64::MAX));
+    }
+    let err = make_eager_single(overflow_sum_rg, Arc::clone(&schema))
+        .row_groups_in_byte_range(0..1000)
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::General(_)) && err.to_string().contains("overflow"),
+        "{err:?}"
+    );
+
+    let empty_schema = Arc::new(SchemaDescriptor::new(
+        GroupType::builder("empty").build().unwrap(),
+    ));
+    let no_col_no_off = RowGroupMetadata::new().with_num_rows(5);
+    let err = make_eager_single(no_col_no_off, Arc::clone(&empty_schema))
+        .row_groups_in_byte_range(0..100)
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::General(_)),
+        "{err:?}"
+    );
+    let no_col_with_off = RowGroupMetadata::new()
+        .with_num_rows(5)
+        .with_file_offset(Some(4));
+    assert_eq!(
+        make_eager_single(no_col_with_off, empty_schema)
+            .row_groups_in_byte_range(4..5)
+            .unwrap(),
+        vec![0]
+    );
+
+    // 7. Real multi-RG file written by `ParquetWriter`: fast lazy path with 0 decoded chunks.
+    let arrow_schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&arrow_schema),
+        WriteOptions::new().with_max_row_group_rows(Some(16)),
+    )
+    .unwrap();
+    for base in [0i64, 16, 32, 48] {
+        let a: Int64Array = (base..base + 16).collect();
+        let b: Int64Array = (base..base + 16).map(|v| v * 3).collect();
+        let batch = RecordBatch::try_new(Arc::clone(&arrow_schema), vec![Arc::new(a), Arc::new(b)])
+            .unwrap();
+        writer.write(&batch).unwrap();
+    }
+    writer.finish().unwrap();
+    let real_bytes = Bytes::from(out);
+    let file_size = real_bytes.len() as u64;
+
+    let eager = ParquetFooter::open(
+        &real_bytes,
+        FooterOptions::new().with_footer_mode(FooterMode::Eager),
+    )
+    .unwrap();
+    let lazy = ParquetFooter::open(
+        &real_bytes,
+        FooterOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    assert_eq!(eager.num_row_groups(), 4);
+    let step = (file_size / 3).max(1);
+    let ranges = [0..step, step..2 * step, 2 * step..file_size];
+    let mut eager_all = Vec::new();
+    let mut lazy_all = Vec::new();
+    for range in ranges {
+        let e = eager.row_groups_in_byte_range(range.clone()).unwrap();
+        let l = lazy.row_groups_in_byte_range(range).unwrap();
+        assert_eq!(e, l);
+        eager_all.extend(e);
+        lazy_all.extend(l);
+    }
+    assert_eq!(eager_all, vec![0, 1, 2, 3]);
+    assert_eq!(lazy_all, vec![0, 1, 2, 3]);
+    for rg_idx in 0..4 {
+        assert_eq!(
+            lazy.row_group(rg_idx).unwrap().row_index_offset().unwrap(),
+            (rg_idx as i64) * 16
+        );
+        assert!(lazy.row_group(rg_idx).unwrap().compressed_size().unwrap() > 0);
+    }
+    assert_eq!(lazy.decoded_chunk_count(), Some(0));
 }

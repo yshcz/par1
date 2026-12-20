@@ -893,3 +893,100 @@ fn many_row_groups() {
         33_000
     );
 }
+
+#[test]
+fn row_group_total_compressed_size_preserved_across_eager_lazy_and_view() {
+    let (original, base_tree) = small_tree();
+    let chunk_sum = original.row_group(0).compressed_size();
+    assert_eq!(chunk_sum, 240);
+    assert_eq!(original.row_group(0).total_compressed_size(), Some(240));
+
+    let decode_both = |tree: &[(i16, V)]| -> (DecodedFooter, ThriftFooter) {
+        let bytes = emit(tree, Quirks::default());
+        let eager = decode_footer_body(&bytes, &MetadataOptions::new()).unwrap();
+        let lazy =
+            decode_lazy_footer_body(bytes.into_boxed_slice(), MetadataOptions::new()).unwrap();
+        (eager, lazy)
+    };
+
+    // 1. Custom value distinct from the column-chunk sum is preserved verbatim.
+    let mut custom = base_tree.clone();
+    let rg_fields = fields_of(&mut items_of(get(&mut custom, 4))[0]);
+    *get(rg_fields, 6) = V::I64(12_345);
+    let (eager, lazy) = decode_both(&custom);
+    assert_eq!(eager.row_group(0).total_compressed_size(), Some(12_345));
+    assert_eq!(eager.row_group(0).compressed_size(), chunk_sum);
+    assert_eq!(
+        lazy.row_group_summary(0).total_compressed_size(),
+        Some(12_345)
+    );
+    assert_eq!(
+        FooterView::from_eager(&eager)
+            .row_group(0)
+            .total_compressed_size(),
+        Some(12_345)
+    );
+    assert_eq!(
+        FooterView::from_lazy(&lazy)
+            .row_group(0)
+            .total_compressed_size(),
+        Some(12_345)
+    );
+    assert_eq!(lazy.decoded_chunk_count(), 0);
+    assert_eq!(lazy.materialize().unwrap().row_groups(), eager.row_groups());
+
+    // 2. Omitted field 6 decodes as `None` in eager, lazy, view, and materialize.
+    let mut omitted = base_tree.clone();
+    let rg_fields = fields_of(&mut items_of(get(&mut omitted, 4))[0]);
+    rg_fields.retain(|(id, _)| *id != 6);
+    let (eager, lazy) = decode_both(&omitted);
+    assert_eq!(eager.row_group(0).total_compressed_size(), None);
+    assert_eq!(eager.row_group(0).compressed_size(), chunk_sum);
+    assert_eq!(lazy.row_group_summary(0).total_compressed_size(), None);
+    assert_eq!(
+        FooterView::from_eager(&eager)
+            .row_group(0)
+            .total_compressed_size(),
+        None
+    );
+    assert_eq!(
+        FooterView::from_lazy(&lazy)
+            .row_group(0)
+            .total_compressed_size(),
+        None
+    );
+    assert_eq!(lazy.decoded_chunk_count(), 0);
+    assert_eq!(lazy.materialize().unwrap().row_groups(), eager.row_groups());
+
+    // 3. Negative value is preserved as `Some(-42)`, not conflated with `None`.
+    let mut negative = base_tree.clone();
+    let rg_fields = fields_of(&mut items_of(get(&mut negative, 4))[0]);
+    *get(rg_fields, 6) = V::I64(-42);
+    let (eager, lazy) = decode_both(&negative);
+    assert_eq!(eager.row_group(0).total_compressed_size(), Some(-42));
+    assert_eq!(lazy.row_group_summary(0).total_compressed_size(), Some(-42));
+    assert_eq!(lazy.decoded_chunk_count(), 0);
+    assert_eq!(lazy.materialize().unwrap().row_groups(), eager.row_groups());
+
+    // 4. Wrong wire type (I32 instead of I64) is skipped and reads as `None`.
+    let mut wrong_type = base_tree.clone();
+    let rg_fields = fields_of(&mut items_of(get(&mut wrong_type, 4))[0]);
+    *get(rg_fields, 6) = V::I32(99);
+    let (eager, lazy) = decode_both(&wrong_type);
+    assert_eq!(eager.row_group(0).total_compressed_size(), None);
+    assert_eq!(lazy.row_group_summary(0).total_compressed_size(), None);
+    assert_eq!(lazy.decoded_chunk_count(), 0);
+
+    // 5. Duplicate field 6 is rejected in both eager and lazy decoders.
+    let mut dup = base_tree;
+    fields_of(&mut items_of(get(&mut dup, 4))[0]).push((6, V::I64(1)));
+    let dup_bytes = emit(&dup, Quirks::default());
+    let eager_err = decode_footer_body(&dup_bytes, &MetadataOptions::new())
+        .unwrap_err()
+        .to_string();
+    let lazy_err = decode_lazy_footer_body(dup_bytes.into_boxed_slice(), MetadataOptions::new())
+        .unwrap_err()
+        .to_string();
+    assert!(eager_err.contains("twice"), "{eager_err}");
+    assert!(lazy_err.contains("twice"), "{lazy_err}");
+}

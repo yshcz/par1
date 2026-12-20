@@ -734,8 +734,11 @@ impl RowGroupPools {
 ///   row-group buffers.
 /// - External `file_path` overrides in a sparse `(column_index, String)` list.
 ///
-/// `total_compressed_size` is not stored separately; [`Self::compressed_size`]
-/// sums the column chunks and is always written on encode.
+/// `total_compressed_size` preserves the optional Thrift
+/// `RowGroup.total_compressed_size` field on decode (and defaults to the sum of
+/// the chunks in [`Self::from_columns`]). [`Self::compressed_size`] sums the
+/// column chunks' compressed sizes, which is what
+/// [`encode_footer`](super::encode_footer) writes.
 #[derive(Clone, Default)]
 pub struct RowGroupMetadata {
     columns: Vec<ColumnChunkCore>,
@@ -744,6 +747,7 @@ pub struct RowGroupMetadata {
     num_rows: i64,
     sorting_columns: Option<Vec<SortingColumn>>,
     file_offset: Option<i64>,
+    total_compressed_size: Option<i64>,
     ordinal: Option<i16>,
 }
 
@@ -793,6 +797,13 @@ impl RowGroupMetadata {
         self.file_offset
     }
 
+    /// The total compressed byte size recorded on the row group
+    /// (`RowGroup.total_compressed_size`), if present.
+    #[inline]
+    pub const fn total_compressed_size(&self) -> Option<i64> {
+        self.total_compressed_size
+    }
+
     /// The position of the row group in the file. Written only when the
     /// number of row groups of the file fits an `i16`.
     #[inline]
@@ -822,6 +833,12 @@ impl RowGroupMetadata {
     #[inline]
     pub fn set_file_offset(&mut self, file_offset: Option<i64>) {
         self.file_offset = file_offset;
+    }
+
+    /// Sets the recorded total compressed byte size of the row group.
+    #[inline]
+    pub fn set_total_compressed_size(&mut self, total_compressed_size: Option<i64>) {
+        self.total_compressed_size = total_compressed_size;
     }
 
     /// Sets the ordinal position of the row group in the file.
@@ -858,6 +875,13 @@ impl RowGroupMetadata {
         self
     }
 
+    /// Returns this row group with `total_compressed_size` set.
+    #[inline]
+    pub fn with_total_compressed_size(mut self, total_compressed_size: Option<i64>) -> Self {
+        self.total_compressed_size = total_compressed_size;
+        self
+    }
+
     /// Returns this row group with `ordinal` set.
     #[inline]
     pub fn with_ordinal(mut self, ordinal: Option<i16>) -> Self {
@@ -865,7 +889,9 @@ impl RowGroupMetadata {
         self
     }
 
-    /// A row group containing `columns` and default row-group-level fields.
+    /// A row group containing `columns`, with `total_compressed_size`
+    /// initialized to the sum of the chunks' compressed sizes and default
+    /// values for the other row-group-level fields.
     pub fn from_columns(columns: impl IntoIterator<Item = ColumnChunkMetadata>) -> Self {
         let iter = columns.into_iter();
         let (lower, _) = iter.size_hint();
@@ -873,6 +899,7 @@ impl RowGroupMetadata {
         for chunk in iter {
             rg.push_column(chunk);
         }
+        rg.total_compressed_size = Some(rg.compressed_size());
         rg
     }
 
@@ -1044,7 +1071,8 @@ impl RowGroupMetadata {
         }
     }
 
-    /// The sum of the chunks' compressed sizes, `total_compressed_size`.
+    /// The sum of the chunks' compressed sizes (`ColumnMetaData.total_compressed_size`),
+    /// which is written as `RowGroup.total_compressed_size` on encode.
     pub fn compressed_size(&self) -> i64 {
         self.columns
             .iter()
@@ -1099,6 +1127,7 @@ impl PartialEq for RowGroupMetadata {
             && self.num_rows == other.num_rows
             && self.sorting_columns == other.sorting_columns
             && self.file_offset == other.file_offset
+            && self.total_compressed_size == other.total_compressed_size
             && self.ordinal == other.ordinal
             && self.columns.len() == other.columns.len()
             && self.chunks().eq(other.chunks())
@@ -1115,6 +1144,7 @@ impl fmt::Debug for RowGroupMetadata {
             .field("num_rows", &self.num_rows)
             .field("sorting_columns", &self.sorting_columns)
             .field("file_offset", &self.file_offset)
+            .field("total_compressed_size", &self.total_compressed_size)
             .field("ordinal", &self.ordinal)
             .finish()
     }
@@ -2111,5 +2141,31 @@ mod tests {
         assert_eq!(r1.unencoded_byte_array_data_bytes(), Some(-9));
 
         assert!(rg.chunks_heap_size() >= 3 * std::mem::size_of::<ColumnChunkCore>());
+    }
+
+    #[test]
+    fn row_group_total_compressed_size_accessors_and_equality() {
+        assert_eq!(RowGroupMetadata::new().total_compressed_size(), None);
+        assert_eq!(
+            RowGroupMetadata::with_capacity(2).total_compressed_size(),
+            None
+        );
+
+        let c0 = ColumnChunkMetadata::new().with_total_compressed_size(40);
+        let c1 = ColumnChunkMetadata::new().with_total_compressed_size(60);
+        let rg = RowGroupMetadata::from_columns([c0.clone(), c1.clone()]);
+        assert_eq!(rg.compressed_size(), 100);
+        assert_eq!(rg.total_compressed_size(), Some(100));
+
+        let cleared = rg.clone().with_total_compressed_size(None);
+        assert_eq!(cleared.total_compressed_size(), None);
+        assert_eq!(cleared.compressed_size(), 100);
+        assert_ne!(rg, cleared);
+
+        let mut negative = rg.clone();
+        negative.set_total_compressed_size(Some(-7));
+        assert_eq!(negative.total_compressed_size(), Some(-7));
+        assert_ne!(negative, cleared);
+        assert_ne!(negative, rg);
     }
 }
