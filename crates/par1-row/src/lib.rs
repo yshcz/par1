@@ -1148,7 +1148,7 @@ pub fn time64_field<T: Time64Target>(name: &str, unit: TimeUnit) -> IrField {
 }
 
 /// Builds a `Timestamp` [`IrField`] after checking `T: TimestampTarget` at
-/// compile time, falling back to `T::DEFAULT_TZ` when `tz` is `None`.
+/// compile time, falling back to `T::DEFAULT_TZ` when `tz` is `None` or empty.
 #[doc(hidden)]
 #[must_use]
 pub fn timestamp_field<T: TimestampTarget>(
@@ -1156,15 +1156,15 @@ pub fn timestamp_field<T: TimestampTarget>(
     unit: TimeUnit,
     tz: Option<&str>,
 ) -> IrField {
-    IrField::new(
-        name,
-        IrType::Timestamp(unit, tz.or(T::DEFAULT_TZ).map(Arc::<str>::from)),
-        T::NULLABLE,
-    )
+    let tz = tz
+        .filter(|s| !s.is_empty())
+        .or(T::DEFAULT_TZ)
+        .map(Arc::<str>::from);
+    IrField::new(name, IrType::Timestamp(unit, tz), T::NULLABLE)
 }
 
-/// Builds a `Timestamp` [`IrField`] with an explicit timezone string after
-/// checking `T: ZonedTimestampTarget` at compile time.
+/// Builds a `Timestamp` [`IrField`] with an explicit non-empty timezone string
+/// after checking `T: ZonedTimestampTarget` at compile time.
 #[doc(hidden)]
 #[must_use]
 pub fn timestamp_field_tz<T: ZonedTimestampTarget>(
@@ -1172,6 +1172,10 @@ pub fn timestamp_field_tz<T: ZonedTimestampTarget>(
     unit: TimeUnit,
     tz: &str,
 ) -> IrField {
+    assert!(
+        !tz.is_empty(),
+        "`tz` must not be empty; omit `tz` for a timezone-naive timestamp"
+    );
     IrField::new(
         name,
         IrType::Timestamp(unit, Some(Arc::<str>::from(tz))),
@@ -1216,6 +1220,11 @@ pub fn decimal_field<T: DecimalTarget, const P: u8, const S: i8>(name: &str) -> 
 
 /// Verifies that `actual` matches `expected` when a field declares an explicit
 /// logical type annotation (unwrapping `Dictionary` value types).
+///
+/// For `Timestamp`, matches on exact unit and UTC-adjustment semantics
+/// (non-empty timezone vs `None` / empty) because Parquet's native
+/// `LogicalType::Timestamp` records `isAdjustedToUTC: bool` rather than an
+/// IANA timezone name.
 #[doc(hidden)]
 pub fn check_expected_type(name: &str, expected: &IrType, actual: &IrType) -> Result<()> {
     let mut inner = actual;
@@ -1224,7 +1233,9 @@ pub fn check_expected_type(name: &str, expected: &IrType, actual: &IrType) -> Re
     }
     let matches = match (expected, inner) {
         (IrType::Timestamp(eu, etz), IrType::Timestamp(au, atz)) => {
-            eu == au && (etz.is_none() || etz == atz)
+            let expected_utc = etz.as_deref().is_some_and(|s| !s.is_empty());
+            let actual_utc = atz.as_deref().is_some_and(|s| !s.is_empty());
+            eu == au && expected_utc == actual_utc
         }
         (
             IrType::Decimal32(ep, es) | IrType::Decimal64(ep, es) | IrType::Decimal128(ep, es),
@@ -1243,4 +1254,85 @@ pub fn check_expected_type(name: &str, expected: &IrType, actual: &IrType) -> Re
 /// Checks that a `Map` key type is non-nullable at compile time.
 pub(crate) const fn assert_non_null_map_key<K: ParquetType>() {
     assert!(!K::NULLABLE, "Parquet map keys must be non-nullable");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use par1_format::errors::ParquetErrorKind;
+
+    #[test]
+    fn check_expected_type_matches_timestamp_utc_semantics() {
+        let ts =
+            |unit: TimeUnit, tz: Option<&str>| IrType::Timestamp(unit, tz.map(Arc::<str>::from));
+
+        // Any non-empty timezone matches any other non-empty timezone of the same unit.
+        check_expected_type(
+            "ts",
+            &ts(TimeUnit::Microsecond, Some("America/New_York")),
+            &ts(TimeUnit::Microsecond, Some("UTC")),
+        )
+        .unwrap();
+        check_expected_type(
+            "ts",
+            &ts(TimeUnit::Millisecond, Some("America/New_York")),
+            &ts(TimeUnit::Millisecond, Some("Asia/Tokyo")),
+        )
+        .unwrap();
+        // Dictionary-wrapped UTC timestamps also match.
+        check_expected_type(
+            "ts",
+            &ts(TimeUnit::Nanosecond, Some("Europe/Berlin")),
+            &IrType::Dict {
+                key: par1_ir::schema::DictKey::I32,
+                value: Box::new(ts(TimeUnit::Nanosecond, Some("UTC"))),
+                ordered: false,
+            },
+        )
+        .unwrap();
+
+        // Naive matches naive (None or empty string).
+        check_expected_type(
+            "ts",
+            &ts(TimeUnit::Microsecond, None),
+            &ts(TimeUnit::Microsecond, None),
+        )
+        .unwrap();
+        check_expected_type(
+            "ts",
+            &ts(TimeUnit::Microsecond, None),
+            &ts(TimeUnit::Microsecond, Some("")),
+        )
+        .unwrap();
+
+        // UTC vs naive mismatches and unit mismatches are rejected.
+        for (expected, actual) in [
+            (
+                ts(TimeUnit::Microsecond, Some("America/New_York")),
+                ts(TimeUnit::Microsecond, None),
+            ),
+            (
+                ts(TimeUnit::Microsecond, Some("America/New_York")),
+                ts(TimeUnit::Microsecond, Some("")),
+            ),
+            (
+                ts(TimeUnit::Microsecond, None),
+                ts(TimeUnit::Microsecond, Some("UTC")),
+            ),
+            (
+                ts(TimeUnit::Microsecond, None),
+                ts(TimeUnit::Microsecond, Some("America/New_York")),
+            ),
+            (
+                ts(TimeUnit::Microsecond, Some("America/New_York")),
+                ts(TimeUnit::Millisecond, Some("UTC")),
+            ),
+        ] {
+            let err = check_expected_type("ts", &expected, &actual).unwrap_err();
+            assert!(
+                matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+                "expected={expected}, actual={actual}: {err:?}"
+            );
+        }
+    }
 }

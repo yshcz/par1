@@ -588,3 +588,201 @@ fn temporal_filters_apply_exact_euclidean_bounds_across_units() {
         .is_err()
     );
 }
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct NestedIanaTz {
+    #[parquet(timestamp_us, tz = "America/New_York")]
+    at: JiffTimestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct IanaTzRow {
+    id: i32,
+    #[parquet(timestamp_ms, tz = "America/New_York")]
+    ts_ms_i64: i64,
+    #[parquet(timestamp_us, tz = "America/New_York")]
+    ts_us_opt_i64: Option<i64>,
+    #[parquet(timestamp_us, tz = "America/New_York")]
+    ts_us_jiff: JiffTimestamp,
+    #[parquet(timestamp_ns, tz = "America/New_York")]
+    ts_ns_chrono: Option<DateTime<Utc>>,
+    nested: NestedIanaTz,
+    events: Vec<NestedIanaTz>,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct TokyoTzRow {
+    id: i32,
+    #[parquet(timestamp_ms, tz = "Asia/Tokyo")]
+    ts_ms_i64: i64,
+    #[parquet(timestamp_us, tz = "Asia/Tokyo")]
+    ts_us_opt_i64: Option<i64>,
+    #[parquet(timestamp_us, tz = "Asia/Tokyo")]
+    ts_us_jiff: JiffTimestamp,
+    #[parquet(timestamp_ns, tz = "Asia/Tokyo")]
+    ts_ns_chrono: Option<DateTime<Utc>>,
+    nested: NestedIanaTz,
+    events: Vec<NestedIanaTz>,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct NaiveTsI64Row {
+    #[parquet(timestamp_us)]
+    ts_us_jiff: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct NaiveTsDateTimeRow {
+    #[parquet(timestamp_us)]
+    ts_us_jiff: JiffDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct ZonedTsI64Read {
+    #[parquet(timestamp_us, tz = "America/New_York")]
+    ts_us_jiff: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct ZonedTsJiffRead {
+    #[parquet(timestamp_us, tz = "America/New_York")]
+    ts_us_jiff: JiffTimestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct WrongUnitIanaRead {
+    #[parquet(timestamp_ms, tz = "America/New_York")]
+    ts_us_jiff: JiffTimestamp,
+}
+
+#[test]
+fn non_utc_iana_tz_roundtrips_filters_and_enforces_utc_vs_naive() {
+    use par1::ir::schema::TimeUnit;
+
+    let t0 = JiffTimestamp::from_microsecond(1_700_000_000_000_000).unwrap();
+    let t1 = JiffTimestamp::from_microsecond(1_700_000_060_500_000).unwrap();
+    let c0 = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+
+    let rows = vec![
+        IanaTzRow {
+            id: 1,
+            ts_ms_i64: 1_700_000_000_000,
+            ts_us_opt_i64: Some(1_700_000_000_000_000),
+            ts_us_jiff: t0,
+            ts_ns_chrono: Some(c0),
+            nested: NestedIanaTz { at: t0 },
+            events: vec![NestedIanaTz { at: t0 }, NestedIanaTz { at: t1 }],
+        },
+        IanaTzRow {
+            id: 2,
+            ts_ms_i64: 1_700_000_060_500,
+            ts_us_opt_i64: None,
+            ts_us_jiff: t1,
+            ts_ns_chrono: None,
+            nested: NestedIanaTz { at: t1 },
+            events: vec![],
+        },
+    ];
+
+    // 1. Self-roundtrip of non-UTC IANA timezone (no ARROW:schema embedded,
+    //    so par1-reader decodes Parquet isAdjustedToUTC=true as Some("UTC")).
+    let bytes = write_to_bytes(&rows).unwrap();
+    let back: Vec<IanaTzRow> = read_from_bytes(bytes.clone()).unwrap();
+    assert_eq!(back, rows);
+
+    // 2. Typed cols() filters work on every non-UTC IANA timezone field.
+    let c = IanaTzRow::cols();
+    let read_ids = |filter: par1::Filter| -> Vec<i32> {
+        RowReader::<IanaTzRow, _>::open_with(
+            bytes.clone(),
+            ScanOptions::default().with_filter(filter),
+        )
+        .unwrap()
+        .map(|r| r.unwrap().id)
+        .collect()
+    };
+    assert_eq!(
+        read_ids(c.ts_ms_i64.eq(1_700_000_000_000_i64).into()),
+        vec![1]
+    );
+    assert_eq!(read_ids(c.ts_us_opt_i64.is_null().into()), vec![2]);
+    assert_eq!(read_ids(c.ts_us_jiff.eq(t1).into()), vec![2]);
+    assert_eq!(read_ids(c.ts_us_jiff.ge(t0).into()), vec![1, 2]);
+    assert_eq!(read_ids(c.ts_ns_chrono.eq(c0).into()), vec![1]);
+    assert_eq!(read_ids(c.nested.at.gt(t0).into()), vec![2]);
+
+    // 3. Cross-IANA-timezone read: Tokyo -> New York (same UTC instant ticks).
+    let tokyo_rows = vec![TokyoTzRow {
+        id: 1,
+        ts_ms_i64: rows[0].ts_ms_i64,
+        ts_us_opt_i64: rows[0].ts_us_opt_i64,
+        ts_us_jiff: rows[0].ts_us_jiff,
+        ts_ns_chrono: rows[0].ts_ns_chrono,
+        nested: rows[0].nested.clone(),
+        events: rows[0].events.clone(),
+    }];
+    let tokyo_bytes = write_to_bytes(&tokyo_rows).unwrap();
+    let from_tokyo: Vec<IanaTzRow> = read_from_bytes(tokyo_bytes).unwrap();
+    assert_eq!(from_tokyo, vec![rows[0].clone()]);
+
+    // 4. Direct IrBatch with explicit Asia/Tokyo metadata (as if decoded from
+    //    ARROW:schema) also binds into an America/New_York struct.
+    let tokyo_schema = Arc::new(IrSchema::new(vec![IrField::new(
+        "ts_us_jiff",
+        IrType::Timestamp(TimeUnit::Microsecond, Some("Asia/Tokyo".into())),
+        false,
+    )]));
+    let col = IrColumn::from_typed(
+        &IrType::Timestamp(TimeUnit::Microsecond, Some("Asia/Tokyo".into())),
+        par1::ir::IrBuf::from_vec(vec![1_700_000_000_000_000_i64]),
+        0,
+        1,
+        None,
+    )
+    .unwrap();
+    let batch = IrBatch::try_new(tokyo_schema, vec![col], 1).unwrap();
+    let reader = ZonedTsJiffRead::bind_batch(&batch).unwrap();
+    assert_eq!(
+        par1::row::RowBatchReader::read_row(&reader, 0).unwrap(),
+        ZonedTsJiffRead { ts_us_jiff: t0 }
+    );
+
+    // 5. Negative controls: UTC file into naive fields (both i64 and DateTime)
+    //    and naive file into IANA-zoned fields (both i64 and Timestamp) fail,
+    //    and unit mismatch fails.
+    fn assert_invalid<T: std::fmt::Debug>(res: Result<Vec<T>, par1::ParquetError>, label: &str) {
+        let err = res.unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                par1::format::errors::ParquetErrorKind::InvalidInput(_)
+            ),
+            "{label}: expected InvalidInput, got {err:?}"
+        );
+    }
+    assert_invalid(
+        read_from_bytes::<NaiveTsI64Row>(bytes.clone()),
+        "UTC file into naive #[parquet(timestamp_us)] i64",
+    );
+    assert_invalid(
+        read_from_bytes::<NaiveTsDateTimeRow>(bytes.clone()),
+        "UTC file into naive #[parquet(timestamp_us)] DateTime",
+    );
+    assert_invalid(
+        read_from_bytes::<WrongUnitIanaRead>(bytes),
+        "us file into ms IANA tz field",
+    );
+
+    let naive_bytes = write_to_bytes(&[NaiveTsI64Row {
+        ts_us_jiff: 1_700_000_000_000_000,
+    }])
+    .unwrap();
+    assert_invalid(
+        read_from_bytes::<ZonedTsI64Read>(naive_bytes.clone()),
+        "naive file into IANA tz i64",
+    );
+    assert_invalid(
+        read_from_bytes::<ZonedTsJiffRead>(naive_bytes),
+        "naive file into IANA tz Timestamp",
+    );
+}
