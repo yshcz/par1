@@ -25,7 +25,7 @@
 //!
 //! All primary types are re-exported flat at `par1_arrow::reader::*` and also
 //! organized under [`driver`], [`scan`], [`metadata`], [`file`](mod@file),
-//! [`filter`], [`settings`], [`io`], and [`pruning`].
+//! [`filter`], [`settings`], [`io`], [`pruning`], and [`virtual_type`].
 //!
 //! # Examples
 //!
@@ -119,6 +119,7 @@ mod fields;
 mod filter_adapter;
 pub mod pruning;
 mod settings_impl;
+pub mod virtual_type;
 
 pub use decode::{AsyncParquetReader, ParquetReader, ParquetScan, ScanOptions};
 pub use fields::{LeafMapping, MetadataLoader, OpenOptions, ParquetFile, SchemaOptions};
@@ -127,6 +128,7 @@ pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter
 pub use settings_impl::{
     ArrayFilter, BatchFilter, Filter, GroupRows, IntoGroupRows, Rows, RowsBuilder, VirtualColumn,
 };
+pub use virtual_type::{RowGroupIndex, RowNumber, is_virtual_column};
 
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 pub use par1_reader::file::{
@@ -195,6 +197,7 @@ const _: () = {
     const fn send_static<T: Send + 'static>() {}
     const fn send_sync_static<T: Send + Sync + 'static + ?Sized>() {}
     const fn clone<T: Clone>() {}
+    const fn copy<T: Copy>() {}
 
     send_static::<ParquetScan>();
     send_static::<ParquetReader<std::fs::File>>();
@@ -207,6 +210,8 @@ const _: () = {
     send_static::<ScanOptions>();
     send_sync_static::<Columns>();
     send_sync_static::<VirtualColumn>();
+    send_sync_static::<RowNumber>();
+    send_sync_static::<RowGroupIndex>();
     send_sync_static::<Rows>();
     send_sync_static::<RowsBuilder>();
     send_sync_static::<GroupRows>();
@@ -221,6 +226,10 @@ const _: () = {
     clone::<ScanOptions>();
     clone::<Columns>();
     clone::<VirtualColumn>();
+    clone::<RowNumber>();
+    clone::<RowGroupIndex>();
+    copy::<RowNumber>();
+    copy::<RowGroupIndex>();
     clone::<Rows>();
     clone::<RowsBuilder>();
     clone::<GroupRows>();
