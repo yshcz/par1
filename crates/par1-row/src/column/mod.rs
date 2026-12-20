@@ -26,6 +26,9 @@
 //! - [`ColumnBuilder::push_null_slot`](crate::ColumnBuilder::push_null_slot)
 //!   appends a placeholder entry so an enclosing [`OptionBuilder`] stays
 //!   aligned with its validity bitmap.
+//! - [`ColumnBuilder::truncate`](crate::ColumnBuilder::truncate) discards
+//!   trailing buffered entries so composite builders can roll back partial
+//!   writes on error without disturbing earlier rows.
 //! - [`ColumnBuilder::finish`](crate::ColumnBuilder::finish) emits an
 //!   [`par1_ir::IrColumn`] and resets the builder for reuse (including the
 //!   leading `0` offset on variable-width, list, and map builders), returning

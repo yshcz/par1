@@ -1540,3 +1540,441 @@ fn unannotated_integers_reject_scaled_decimals_while_annotated_fields_succeed() 
 
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct RollbackListRow {
+    xs: Vec<i128>,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct RollbackMapKeyRow {
+    m: BTreeMap<i128, i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct RollbackMapValRow {
+    m: BTreeMap<i32, i128>,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct RollbackOrderRow {
+    id: i32,
+    tag: String,
+    amount: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+enum RollbackTier {
+    Free,
+    Pro,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+#[parquet(transparent)]
+struct RollbackPrice(i128);
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct RollbackItem {
+    sku: String,
+    qty: i32,
+    unit_price: RollbackPrice,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct RollbackDeepRow {
+    id: i64,
+    active: bool,
+    label: Option<String>,
+    tier: Option<RollbackTier>,
+    matrix: Vec<Vec<i128>>,
+    items: Vec<RollbackItem>,
+    by_key: HashMap<String, Vec<i128>>,
+    opt_list: Option<Vec<i128>>,
+    opt_item: Option<RollbackItem>,
+    total: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetWrite)]
+struct RollbackBorrowedWrite<'a> {
+    label: &'a str,
+    nums: &'a [i128],
+    note: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRead)]
+struct RollbackBorrowedRead {
+    label: String,
+    nums: Vec<i128>,
+    note: Option<String>,
+}
+
+#[test]
+fn partial_push_errors_roll_back_cleanly_across_lists_maps_structs_and_writers() -> Result<()> {
+    use par1::format::errors::ParquetErrorKind;
+
+    let assert_invalid = |err: par1::ParquetError, label: &str| {
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{label}: expected InvalidInput, got {err:?}"
+        );
+    };
+
+    // 1. List mid-element error: rejected prefix elements must not leak into the next row.
+    {
+        let mut w = RowWriter::<RollbackListRow, _>::try_new(Vec::new())?;
+        w.write(&RollbackListRow { xs: vec![1] })?;
+        assert_invalid(
+            w.write(&RollbackListRow {
+                xs: vec![999, i128::MAX],
+            })
+            .unwrap_err(),
+            "ListRow mid-element error",
+        );
+        w.write(&RollbackListRow { xs: vec![2] })?;
+        let (_, buf) = w.finish_into_inner()?;
+        let got: Vec<RollbackListRow> = read_from_bytes(Bytes::from(buf))?;
+        assert_eq!(
+            got,
+            vec![
+                RollbackListRow { xs: vec![1] },
+                RollbackListRow { xs: vec![2] },
+            ]
+        );
+    }
+
+    // 2. Map mid-key error: earlier entries must not leak into the next row.
+    {
+        let mut w = RowWriter::<RollbackMapKeyRow, _>::try_new(Vec::new())?;
+        w.write(&RollbackMapKeyRow {
+            m: BTreeMap::from([(1, 10)]),
+        })?;
+        assert_invalid(
+            w.write(&RollbackMapKeyRow {
+                m: BTreeMap::from([(2, 20), (i128::MAX, 99)]),
+            })
+            .unwrap_err(),
+            "MapKeyRow mid-key error",
+        );
+        w.write(&RollbackMapKeyRow {
+            m: BTreeMap::from([(3, 30)]),
+        })?;
+        let (_, buf) = w.finish_into_inner()?;
+        let got: Vec<RollbackMapKeyRow> = read_from_bytes(Bytes::from(buf))?;
+        assert_eq!(
+            got,
+            vec![
+                RollbackMapKeyRow {
+                    m: BTreeMap::from([(1, 10)]),
+                },
+                RollbackMapKeyRow {
+                    m: BTreeMap::from([(3, 30)]),
+                },
+            ]
+        );
+    }
+
+    // 3. Map mid-value error: keys and values stay synchronized without poisoning finish.
+    {
+        let mut w = RowWriter::<RollbackMapValRow, _>::try_new(Vec::new())?;
+        w.write(&RollbackMapValRow {
+            m: BTreeMap::from([(1, 10)]),
+        })?;
+        assert_invalid(
+            w.write(&RollbackMapValRow {
+                m: BTreeMap::from([(2, 20), (3, i128::MAX)]),
+            })
+            .unwrap_err(),
+            "MapValRow mid-value error",
+        );
+        w.write(&RollbackMapValRow {
+            m: BTreeMap::from([(4, 40)]),
+        })?;
+        let (_, buf) = w.finish_into_inner()?;
+        let got: Vec<RollbackMapValRow> = read_from_bytes(Bytes::from(buf))?;
+        assert_eq!(
+            got,
+            vec![
+                RollbackMapValRow {
+                    m: BTreeMap::from([(1, 10)]),
+                },
+                RollbackMapValRow {
+                    m: BTreeMap::from([(4, 40)]),
+                },
+            ]
+        );
+    }
+
+    // 4. Multi-field struct rollback across write, write_slice (single & multi-chunk), write_iter.
+    {
+        let mut w = RowWriter::<RollbackOrderRow, _>::try_new(Vec::new())?.with_batch_size(3)?;
+        let r0 = RollbackOrderRow {
+            id: 1,
+            tag: "a".into(),
+            amount: 10,
+        };
+        let bad = RollbackOrderRow {
+            id: 99,
+            tag: "bad".into(),
+            amount: i128::MAX,
+        };
+        let r1 = RollbackOrderRow {
+            id: 2,
+            tag: "b".into(),
+            amount: 20,
+        };
+        let r2 = RollbackOrderRow {
+            id: 3,
+            tag: "c".into(),
+            amount: 30,
+        };
+        let r3 = RollbackOrderRow {
+            id: 4,
+            tag: "d".into(),
+            amount: 40,
+        };
+        let r4 = RollbackOrderRow {
+            id: 5,
+            tag: "e".into(),
+            amount: 50,
+        };
+
+        w.write(&r0)?;
+        assert_eq!(w.pending_rows(), 1);
+        assert_invalid(w.write(&bad).unwrap_err(), "OrderRow write mid-field error");
+        assert_eq!(w.pending_rows(), 1);
+
+        // Single-chunk write_slice failure rolls back the entire slice, preserving staged r0.
+        assert_invalid(
+            w.write_slice(&[r1.clone(), bad.clone()]).unwrap_err(),
+            "OrderRow single-chunk write_slice error",
+        );
+        assert_eq!(w.pending_rows(), 1);
+
+        // Multi-chunk write_slice: first chunk [r1, r2] fills batch_size=3 and flushes [r0, r1, r2];
+        // second chunk [r3, bad] rolls back cleanly to 0 pending rows.
+        assert_invalid(
+            w.write_slice(&[r1.clone(), r2.clone(), r3.clone(), bad.clone()])
+                .unwrap_err(),
+            "OrderRow multi-chunk write_slice error",
+        );
+        assert_eq!(w.pending_rows(), 0);
+
+        // write_iter commits items before the failing item and rolls back the failing item.
+        assert_invalid(
+            w.write_iter([r3.clone(), bad, r4.clone()]).unwrap_err(),
+            "OrderRow write_iter error",
+        );
+        assert_eq!(w.pending_rows(), 1);
+
+        w.write(&r4)?;
+        let (_, buf) = w.finish_into_inner()?;
+        let got: Vec<RollbackOrderRow> = read_from_bytes(Bytes::from(buf))?;
+        assert_eq!(got, vec![r0, r1, r2, r3, r4]);
+    }
+
+    // 5. AsyncRowWriter rollback across write, write_slice, and write_iter.
+    {
+        let mut aw =
+            AsyncRowWriter::<RollbackOrderRow, _>::try_new(Vec::new())?.with_batch_size(2)?;
+        let r0 = RollbackOrderRow {
+            id: 10,
+            tag: "x".into(),
+            amount: 100,
+        };
+        let r1 = RollbackOrderRow {
+            id: 11,
+            tag: "y".into(),
+            amount: 200,
+        };
+        let r2 = RollbackOrderRow {
+            id: 12,
+            tag: "z".into(),
+            amount: 300,
+        };
+        let bad = RollbackOrderRow {
+            id: 99,
+            tag: "bad".into(),
+            amount: i128::MIN,
+        };
+
+        block_ready(aw.write(&r0))?;
+        assert_invalid(
+            block_ready(aw.write(&bad)).unwrap_err(),
+            "AsyncRowWriter write error",
+        );
+        assert_eq!(aw.pending_rows(), 1);
+
+        // First chunk [r1] completes batch_size=2 and flushes [r0, r1];
+        // second chunk [r2, bad] rolls back cleanly.
+        assert_invalid(
+            block_ready(aw.write_slice(&[r1.clone(), r2.clone(), bad.clone()])).unwrap_err(),
+            "AsyncRowWriter write_slice error",
+        );
+        assert_eq!(aw.pending_rows(), 0);
+
+        assert_invalid(
+            block_ready(aw.write_iter([r2.clone(), bad])).unwrap_err(),
+            "AsyncRowWriter write_iter error",
+        );
+        assert_eq!(aw.pending_rows(), 1);
+
+        let (_, buf) = block_ready(aw.finish_into_inner())?;
+        let got: Vec<RollbackOrderRow> = read_from_bytes(Bytes::from(buf))?;
+        assert_eq!(got, vec![r0, r1, r2]);
+    }
+
+    // 6. Deeply nested struct/list/map/option/transparent/enum rollback crossing byte boundaries.
+    {
+        let make_good = |i: i64| RollbackDeepRow {
+            id: i,
+            active: i % 2 == 0,
+            label: if i % 3 == 0 {
+                None
+            } else {
+                Some(format!("row-{i}"))
+            },
+            tier: if i % 4 == 0 {
+                None
+            } else if i % 2 == 0 {
+                Some(RollbackTier::Pro)
+            } else {
+                Some(RollbackTier::Free)
+            },
+            matrix: vec![vec![i128::from(i), i128::from(i + 1)]],
+            items: vec![RollbackItem {
+                sku: format!("sku-{i}"),
+                qty: i as i32,
+                unit_price: RollbackPrice(i128::from(i * 10)),
+            }],
+            by_key: HashMap::from([(format!("k{i}"), vec![i128::from(i)])]),
+            opt_list: if i % 5 == 0 {
+                None
+            } else {
+                Some(vec![i128::from(i)])
+            },
+            opt_item: if i % 2 == 0 {
+                Some(RollbackItem {
+                    sku: format!("opt-{i}"),
+                    qty: 1,
+                    unit_price: RollbackPrice(i128::from(i)),
+                })
+            } else {
+                None
+            },
+            total: i128::from(i * 100),
+        };
+
+        let mut expected = Vec::new();
+        let mut w = RowWriter::<RollbackDeepRow, _>::try_new(Vec::new())?;
+
+        // Push 10 rows (crossing the 8-bit validity byte boundary) with alternating nulls.
+        for i in 0..10 {
+            let row = make_good(i);
+            w.write(&row)?;
+            expected.push(row);
+        }
+
+        // Fail in nested matrix (Vec<Vec<i128>>).
+        let mut bad_matrix = make_good(100);
+        bad_matrix.matrix = vec![vec![1, 2], vec![3, i128::MAX]];
+        assert_invalid(w.write(&bad_matrix).unwrap_err(), "deep bad matrix");
+
+        // Fail in nested struct list (Vec<RollbackItem> via transparent RollbackPrice).
+        let mut bad_items = make_good(101);
+        bad_items.items.push(RollbackItem {
+            sku: "bad".into(),
+            qty: 1,
+            unit_price: RollbackPrice(i128::MIN),
+        });
+        assert_invalid(w.write(&bad_items).unwrap_err(), "deep bad items");
+
+        // Fail in nested HashMap<String, Vec<i128>>.
+        let mut bad_map = make_good(102);
+        bad_map.by_key.insert("bad".into(), vec![7, i128::MAX]);
+        assert_invalid(w.write(&bad_map).unwrap_err(), "deep bad map");
+
+        // Fail in Option<Vec<i128>>.
+        let mut bad_opt_list = make_good(103);
+        bad_opt_list.opt_list = Some(vec![8, i128::MAX]);
+        assert_invalid(w.write(&bad_opt_list).unwrap_err(), "deep bad opt_list");
+
+        // Fail in Option<RollbackItem>.
+        let mut bad_opt_item = make_good(104);
+        bad_opt_item.opt_item = Some(RollbackItem {
+            sku: "bad-opt".into(),
+            qty: 2,
+            unit_price: RollbackPrice(i128::MAX),
+        });
+        assert_invalid(w.write(&bad_opt_item).unwrap_err(), "deep bad opt_item");
+
+        // Fail in write_slice after valid rows with None fields, rolling back validity bits too.
+        let mut bad_tail = make_good(105);
+        bad_tail.total = i128::MAX;
+        assert_invalid(
+            w.write_slice(&[make_good(12), make_good(15), bad_tail])
+                .unwrap_err(),
+            "deep write_slice bad tail",
+        );
+
+        assert_eq!(w.pending_rows(), 10);
+
+        // Append more valid rows with mixed Some/None and verify exact roundtrip.
+        for i in 10..18 {
+            let row = make_good(i);
+            w.write(&row)?;
+            expected.push(row);
+        }
+
+        let (_, buf) = w.finish_into_inner()?;
+        let got: Vec<RollbackDeepRow> = read_from_bytes(Bytes::from(buf))?;
+        assert_eq!(got, expected);
+    }
+
+    // 7. Borrowed struct with lifetimes rolls back cleanly on write and write_slice.
+    {
+        let mut w = RowWriter::<RollbackBorrowedWrite<'_>, _>::try_new(Vec::new())?;
+        let good0 = RollbackBorrowedWrite {
+            label: "first",
+            nums: &[1, 2],
+            note: Some("ok"),
+        };
+        let bad = RollbackBorrowedWrite {
+            label: "bad",
+            nums: &[9, i128::MAX],
+            note: None,
+        };
+        let good1 = RollbackBorrowedWrite {
+            label: "second",
+            nums: &[3],
+            note: None,
+        };
+
+        w.write(&good0)?;
+        assert_invalid(w.write(&bad).unwrap_err(), "borrowed write error");
+        assert_invalid(
+            w.write_slice(&[good1.clone(), bad]).unwrap_err(),
+            "borrowed write_slice error",
+        );
+        w.write(&good1)?;
+
+        let (_, buf) = w.finish_into_inner()?;
+        let got: Vec<RollbackBorrowedRead> = read_from_bytes(Bytes::from(buf))?;
+        assert_eq!(
+            got,
+            vec![
+                RollbackBorrowedRead {
+                    label: "first".into(),
+                    nums: vec![1, 2],
+                    note: Some("ok".into()),
+                },
+                RollbackBorrowedRead {
+                    label: "second".into(),
+                    nums: vec![3],
+                    note: None,
+                },
+            ]
+        );
+    }
+
+    Ok(())
+}
