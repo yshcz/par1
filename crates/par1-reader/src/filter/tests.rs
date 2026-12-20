@@ -2945,3 +2945,96 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         );
     }
 }
+
+#[test]
+fn resolve_target_steps_honors_per_level_field_ids_and_rejects_invalid_paths() {
+    use par1_ir::pred::ColumnStep;
+
+    let make_struct = |name: &str, id: Option<i32>, child_name: &str, child_id: Option<i32>| {
+        let mut child = SchemaType::primitive_builder(child_name, PhysicalType::INT32)
+            .with_repetition(Repetition::OPTIONAL);
+        if let Some(cid) = child_id {
+            child = child.with_id(cid);
+        }
+        let mut group = SchemaType::group_builder(name)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![SchemaType::Primitive(Arc::new(
+                child.build().unwrap(),
+            ))]);
+        if let Some(gid) = id {
+            group = group.with_id(gid);
+        }
+        SchemaType::Group(group.build().unwrap())
+    };
+
+    let (descr, mapping) = make_schema(vec![
+        make_struct("old_meta", Some(10), "b", Some(1)),
+        make_struct("new_meta", Some(20), "b", Some(1)),
+    ]);
+    let ctx = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        utf8_replace: false,
+    };
+
+    // Parent field_id 10 selects old_meta.b (leaf 0) even though new_meta.b exists by name.
+    let leaf0 = resolve_target(
+        &ctx,
+        &ColumnSelector::steps([ColumnStep::field_id("new_meta", 10), ColumnStep::name("b")]),
+    )
+    .unwrap();
+    assert_eq!(leaf0.leaf, 0);
+
+    // Subtree-scoped child field_id 1 resolves unambiguously inside new_meta (leaf 1).
+    let leaf1 = resolve_target(
+        &ctx,
+        &ColumnSelector::steps([ColumnStep::name("new_meta"), ColumnStep::field_id("b", 1)]),
+    )
+    .unwrap();
+    assert_eq!(leaf1.leaf, 1);
+
+    // Invalid step selectors: empty, group-not-leaf, missing root field_id (even
+    // though nested children carry field_id 1), missing intermediate, missing leaf.
+    for bad in [
+        ColumnSelector::Steps(vec![]),
+        ColumnSelector::steps([ColumnStep::field_id("new_meta", 10)]),
+        ColumnSelector::steps([ColumnStep::field_id("top", 1)]),
+        ColumnSelector::steps([ColumnStep::field_id("missing", 99), ColumnStep::name("b")]),
+        ColumnSelector::steps([
+            ColumnStep::field_id("new_meta", 10),
+            ColumnStep::name("nope"),
+        ]),
+    ] {
+        let err = resolve_target(&ctx, &bad).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::InvalidInput(_)
+            ),
+            "expected InvalidInput for {bad:?}, got {err:?}"
+        );
+    }
+
+    // Ambiguous sibling field_id at the same level fails cleanly.
+    let (amb_descr, amb_mapping) = make_schema(vec![
+        make_struct("a", Some(7), "b", None),
+        make_struct("c", Some(7), "b", None),
+    ]);
+    let amb_ctx = CompileCtl {
+        parquet_schema: &amb_descr,
+        mapping: &amb_mapping,
+        utf8_replace: false,
+    };
+    let amb_err = resolve_target(
+        &amb_ctx,
+        &ColumnSelector::steps([ColumnStep::field_id("a", 7), ColumnStep::name("b")]),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            amb_err.kind(),
+            par1_format::errors::ParquetErrorKind::InvalidInput(msg) if msg.contains("ambiguous")
+        ),
+        "expected ambiguous InvalidInput, got {amb_err:?}"
+    );
+}

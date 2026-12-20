@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{FixedBytesBuilder, FixedBytesReader};
 use crate::cols::leaf_col;
-use crate::pred::ScalarValue;
+use crate::pred::{ColumnStep, ScalarValue};
 use crate::{
     Col, ColumnBuilder, ColumnReader, IntoColScalar, ParquetFieldCol, ParquetListElement,
     ParquetType, ParquetValueRead, ParquetValueWrite, UuidRead, UuidTarget,
@@ -108,8 +108,8 @@ impl<'a> UuidRead<'a> for Uuid {
 impl ParquetFieldCol for Uuid {
     type Handle = Col<Self>;
 
-    fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-        leaf_col(path, field_id)
+    fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+        leaf_col(steps)
     }
 }
 

@@ -94,6 +94,14 @@ impl LeafMapping {
         self.mapping.field_for_leaf(leaf)
     }
 
+    /// Mapped assembly trees for the top-level fields of
+    /// [`ParquetFile::schema`](super::ParquetFile::schema).
+    #[inline]
+    #[must_use]
+    pub fn fields(&self) -> &[ir::ParquetField] {
+        self.mapping.fields()
+    }
+
     /// The leaves `columns` selects, sorted and without repeats, for
     /// [`Columns::Leaves`]. Fails if it names a field, a path, a field id
     /// or a leaf that does not exist or that the schema does not read.

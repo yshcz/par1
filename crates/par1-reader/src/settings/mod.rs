@@ -18,9 +18,9 @@ pub(crate) use rows::{GroupRowsRepr, RowsRepr};
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::pred::ColumnSelector;
+use par1_ir::pred::{ColumnSelector, ColumnStep};
 use par1_ir::schema::read::SchemaMapping;
-use par1_ir::schema::{IrField, IrSchema, IrType};
+use par1_ir::schema::{IrField, IrSchema, IrType, ParquetField, ParquetFieldKind};
 
 /// How strings are checked: the values of a column read as `Utf8`,
 /// `LargeUtf8`, `Utf8View` or a dictionary of them, in every encoding. A
@@ -327,6 +327,23 @@ pub(crate) fn resolve_columns(
                             }
                             leaves.push(*leaf);
                         }
+                        ColumnSelector::Steps(steps) => {
+                            if steps.is_empty() {
+                                return Err(ParquetError::invalid_input(
+                                    "Column steps cannot be empty",
+                                ));
+                            }
+                            let matched = match_steps(mapping.fields(), steps);
+                            let mut found = Vec::new();
+                            for node in matched {
+                                node.leaves(&mut found);
+                            }
+                            if !read_leaves(mapping, found, &mut leaves) {
+                                return Err(ParquetError::invalid_input_fmt(format_args!(
+                                    "The schema has no column at steps {steps:?}"
+                                )));
+                            }
+                        }
                         _ => {
                             return crate::nyi(format_args!("ColumnSelector variant {selector:?}"));
                         }
@@ -340,6 +357,42 @@ pub(crate) fn resolve_columns(
         leaves: projected.leaves(),
         mapping: projected,
     })
+}
+
+/// Matches every mapped schema node reachable by walking `steps` from
+/// `root_fields`, matching each level by `field_id` when present or by `name`
+/// otherwise within immediate `Struct` children.
+pub(crate) fn match_steps<'a>(
+    root_fields: &'a [ParquetField],
+    steps: &[ColumnStep],
+) -> Vec<&'a ParquetField> {
+    let Some((first, rest)) = steps.split_first() else {
+        return Vec::new();
+    };
+    let matches_step = |field: &ParquetField, step: &ColumnStep| -> bool {
+        if let Some(id) = step.field_id {
+            field.field().field_id() == Some(id)
+        } else {
+            field.field().name() == step.name
+        }
+    };
+    let mut current: Vec<&'a ParquetField> = root_fields
+        .iter()
+        .filter(|f| matches_step(f, first))
+        .collect();
+    for step in rest {
+        let mut next = Vec::new();
+        for node in current {
+            if let ParquetFieldKind::Struct { children } = node.kind() {
+                next.extend(children.iter().filter(|f| matches_step(f, step)));
+            }
+        }
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+    current
 }
 
 /// Appends to `out` the leaves of `found` that `mapping` reads; whether

@@ -12,6 +12,7 @@ use super::{
     BytesPred, CmpPred, CompileCtl, CompiledPred, CompiledPredKind, PruneCaps, ResolvedTarget,
     TypedPred,
 };
+use crate::settings::match_steps;
 
 /// Resolves `target` against `ctl`, rejecting missing/ambiguous targets and
 /// repeated leaves (`max_rep_level > 0`) with
@@ -122,6 +123,47 @@ pub(crate) fn resolve_target(
                     return Err(ParquetError::invalid_input_fmt(format_args!(
                         "Filter target field_id {id} is ambiguous ({} matching leaves)",
                         exact.len()
+                    )));
+                }
+            }
+        }
+        ColumnSelector::Steps(steps) => {
+            if steps.is_empty() {
+                return Err(ParquetError::invalid_input(
+                    "Filter target steps cannot be empty",
+                ));
+            }
+            let matched = match_steps(mapping.fields(), steps);
+            let mut leaves = Vec::new();
+            let mut group_matches = 0usize;
+            for node in matched {
+                match node.kind() {
+                    ParquetFieldKind::Primitive { leaf }
+                        if mapping.root_for_leaf(*leaf).is_some() =>
+                    {
+                        leaves.push(*leaf);
+                    }
+                    ParquetFieldKind::Primitive { .. } => {}
+                    _ => group_matches += 1,
+                }
+            }
+            match (leaves.as_slice(), group_matches) {
+                ([leaf], 0) => *leaf,
+                ([], g) if g > 0 => {
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "Filter target steps {steps:?} names a group, not a leaf column"
+                    )));
+                }
+                ([], 0) => {
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "The schema has no leaf column at steps {steps:?}"
+                    )));
+                }
+                (ls, g) => {
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "Filter target steps {steps:?} is ambiguous ({} matching nodes: {} leaf, {g} group)",
+                        ls.len() + g,
+                        ls.len()
                     )));
                 }
             }

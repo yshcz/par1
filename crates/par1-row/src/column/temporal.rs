@@ -20,7 +20,7 @@ use par1_ir::schema::{IrField, IrType, TimeUnit, time_adjusted_to_utc};
 use super::readers::type_mismatch;
 use super::{PrimitiveBuilder, PrimitiveReader};
 use crate::cols::leaf_col;
-use crate::pred::ScalarValue;
+use crate::pred::{ColumnStep, ScalarValue};
 use crate::{
     Col, ColumnBuilder, ColumnReader, DateTarget, IntoColScalar, ParquetFieldCol,
     ParquetListElement, ParquetType, ParquetValueRead, ParquetValueWrite, Time32Target,
@@ -611,8 +611,8 @@ macro_rules! impl_date_type {
         impl ParquetFieldCol for $ty {
             type Handle = Col<Self>;
 
-            fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-                leaf_col(path, field_id)
+            fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+                leaf_col(steps)
             }
         }
 
@@ -664,8 +664,8 @@ macro_rules! impl_time_type {
         impl ParquetFieldCol for $ty {
             type Handle = Col<Self>;
 
-            fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-                leaf_col(path, field_id)
+            fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+                leaf_col(steps)
             }
         }
 
@@ -722,8 +722,8 @@ macro_rules! impl_timestamp_type {
         impl ParquetFieldCol for $ty {
             type Handle = Col<Self>;
 
-            fn make_handle(path: Vec<String>, field_id: Option<i32>) -> Self::Handle {
-                leaf_col(path, field_id)
+            fn make_handle(steps: Vec<ColumnStep>) -> Self::Handle {
+                leaf_col(steps)
             }
         }
 

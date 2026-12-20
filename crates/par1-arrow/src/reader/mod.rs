@@ -134,7 +134,8 @@ pub use par1_reader::file::{
     ParquetFooter, RowGroup, RowGroupChunksIter, RowGroupsIter, SharedPageIndex, SparsePageIndex,
 };
 pub use par1_reader::filter::{
-    ColumnCondition, ColumnSelector, DynamicFilter, FilterOrder, Predicate, ScalarValue, col,
+    ColumnCondition, ColumnSelector, ColumnStep, DynamicFilter, FilterOrder, Predicate,
+    ScalarValue, col,
 };
 pub use par1_reader::io;
 pub use par1_reader::io::{
@@ -175,8 +176,8 @@ pub mod file {
 /// Column and batch filters.
 pub mod filter {
     pub use super::{
-        ArrayFilter, BatchFilter, ColumnCondition, ColumnSelector, DynamicFilter, Filter,
-        FilterOrder, Predicate, ScalarValue, col,
+        ArrayFilter, BatchFilter, ColumnCondition, ColumnSelector, ColumnStep, DynamicFilter,
+        Filter, FilterOrder, Predicate, ScalarValue, col,
     };
 }
 

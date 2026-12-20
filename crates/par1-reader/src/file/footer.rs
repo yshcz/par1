@@ -12,7 +12,7 @@ use par1_format::metadata::{
     SortingColumn, ThriftFooter,
 };
 use par1_format::schema::{ColumnDescriptor, GroupType, SchemaDescriptor, SchemaType};
-use par1_ir::pred::ColumnSelector;
+use par1_ir::pred::{ColumnSelector, ColumnStep};
 
 #[derive(Debug)]
 enum FooterStorage {
@@ -854,8 +854,79 @@ fn resolve_leaf(schema: &SchemaDescriptor, selector: &ColumnSelector) -> Result<
                 ))),
             }
         }
+        ColumnSelector::Steps(steps) => {
+            if steps.is_empty() {
+                return Err(ParquetError::invalid_input("Column steps cannot be empty"));
+            }
+            let (leaf_matches, group_matches) = resolve_step_nodes(schema.root(), steps);
+            match (leaf_matches.as_slice(), group_matches) {
+                ([leaf], 0) => Ok(*leaf),
+                ([], 0) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "No column at steps {steps:?} exists in the schema"
+                ))),
+                ([], _) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Column steps {steps:?} refers to a group, not a leaf column"
+                ))),
+                (ls, g) => Err(ParquetError::invalid_input_fmt(format_args!(
+                    "Column steps {steps:?} is ambiguous: matches {} schema nodes ({} leaf, {g} group)",
+                    ls.len() + g,
+                    ls.len()
+                ))),
+            }
+        }
         _ => crate::nyi(format_args!("ColumnSelector variant {selector:?}")),
     }
+}
+
+/// Counts primitive leaves beneath `node`.
+fn count_schema_leaves(node: &SchemaType) -> usize {
+    match node {
+        SchemaType::Primitive(_) => 1,
+        SchemaType::Group(group) => group.fields().iter().map(count_schema_leaves).sum(),
+    }
+}
+
+/// Walks `root` step by step according to `steps`, returning matching leaf
+/// column indices and matching group count at the final step.
+fn resolve_step_nodes(root: &GroupType, steps: &[ColumnStep]) -> (Vec<usize>, usize) {
+    let matches_step = |field: &SchemaType, step: &ColumnStep| -> bool {
+        if let Some(id) = step.field_id {
+            field.field_id() == Some(id)
+        } else {
+            field.name() == step.name
+        }
+    };
+    let mut current = vec![(root, 0usize)];
+    for (i, step) in steps.iter().enumerate() {
+        let is_last = i + 1 == steps.len();
+        let mut leaves = Vec::new();
+        let mut groups = 0usize;
+        let mut next = Vec::new();
+        for (group, mut leaf_offset) in current {
+            for field in group.fields() {
+                let n = count_schema_leaves(field);
+                if matches_step(field, step) {
+                    if is_last {
+                        match field {
+                            SchemaType::Primitive(_) => leaves.push(leaf_offset),
+                            SchemaType::Group(_) => groups += 1,
+                        }
+                    } else if let SchemaType::Group(child) = field {
+                        next.push((child, leaf_offset));
+                    }
+                }
+                leaf_offset += n;
+            }
+        }
+        if is_last {
+            return (leaves, groups);
+        }
+        if next.is_empty() {
+            return (Vec::new(), 0);
+        }
+        current = next;
+    }
+    (Vec::new(), 0)
 }
 
 /// Counts group nodes (including empty groups) matching `path` under `root`.

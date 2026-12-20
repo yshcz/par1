@@ -263,8 +263,8 @@ fn expand_named_struct(
     let schema_field_exprs: Vec<TokenStream> =
         active.iter().map(|f| build_field_expr(krate, f)).collect();
 
-    // Projected fields (for automatic projection including nested partial structs and defaults).
-    let any_child_field_id = active.iter().any(|f| f.attrs.field_id.is_some());
+    // Projected fields (for automatic projection including nested partial structs,
+    // per-level field_ids, and defaults).
     let collect_field_stmts: Vec<TokenStream> = active
         .iter()
         .map(|f| {
@@ -276,13 +276,12 @@ fn expand_named_struct(
                 {
                     let mut child_prefix = ::std::vec::Vec::with_capacity(prefix.len() + 1);
                     child_prefix.extend_from_slice(prefix);
-                    child_prefix.push(#col_name);
-                    <#ty as #krate::ParquetType>::collect_fields(
-                        &child_prefix,
-                        #fid,
-                        has_default || #has_default,
-                        out,
-                    );
+                    child_prefix.push(#krate::RowFieldStep {
+                        name: ::std::string::String::from(#col_name),
+                        field_id: #fid,
+                        has_default: #has_default,
+                    });
+                    <#ty as #krate::ParquetType>::collect_fields(&child_prefix, out);
                 }
             }
         })
@@ -356,19 +355,17 @@ fn expand_named_struct(
             let col_name = &f.col_name;
             let fid = opt_tokens(f.attrs.field_id);
             let make_handle = if matches!(f.attrs.logical, Some(LogicalAttr::Float16)) {
-                quote! {
-                    match #fid {
-                        ::std::option::Option::Some(id) => #krate::Col::<#krate::F16>::from_field_id(id),
-                        ::std::option::Option::None => #krate::Col::<#krate::F16>::from_path(p),
-                    }
-                }
+                quote! { #krate::Col::<#krate::F16>::from_steps(steps) }
             } else {
-                quote! { <#static_ty as #krate::ParquetFieldCol>::make_handle(p, #fid) }
+                quote! { <#static_ty as #krate::ParquetFieldCol>::make_handle(steps) }
             };
             quote! {
                 #ident: {
-                    let mut p = prefix.clone();
-                    p.push(::std::string::String::from(#col_name));
+                    let mut steps = prefix.clone();
+                    steps.push(#krate::ColumnStep {
+                        name: ::std::string::String::from(#col_name),
+                        field_id: #fid,
+                    });
                     #make_handle
                 }
             }
@@ -383,9 +380,9 @@ fn expand_named_struct(
         }
 
         impl #cols_ident {
-            /// Builds column handles rooted at Parquet path `prefix`.
+            /// Builds column handles rooted at Parquet steps `prefix`.
             #[must_use]
-            pub fn from_prefix(prefix: ::std::vec::Vec<::std::string::String>) -> Self {
+            pub fn from_prefix(prefix: ::std::vec::Vec<#krate::ColumnStep>) -> Self {
                 Self {
                     #(#cols_inits,)*
                 }
@@ -404,11 +401,8 @@ fn expand_named_struct(
         impl #impl_generics #krate::ParquetFieldCol for #name #ty_generics #where_clause {
             type Handle = #cols_ident;
 
-            fn make_handle(
-                path: ::std::vec::Vec<::std::string::String>,
-                _field_id: ::std::option::Option<i32>,
-            ) -> Self::Handle {
-                #cols_ident::from_prefix(path)
+            fn make_handle(steps: ::std::vec::Vec<#krate::ColumnStep>) -> Self::Handle {
+                #cols_ident::from_prefix(steps)
             }
         }
 
@@ -418,19 +412,9 @@ fn expand_named_struct(
             }
 
             fn collect_fields(
-                prefix: &[&str],
-                field_id: ::std::option::Option<i32>,
-                has_default: bool,
+                prefix: &[#krate::RowFieldStep],
                 out: &mut ::std::vec::Vec<#krate::RowField>,
             ) {
-                if field_id.is_some() && !#any_child_field_id {
-                    out.push(#krate::RowField {
-                        path: prefix.iter().map(|s| (*s).to_string()).collect(),
-                        field_id,
-                        has_default,
-                    });
-                    return;
-                }
                 #(#collect_field_stmts)*
             }
 
@@ -451,7 +435,7 @@ fn expand_named_struct(
 
             fn fields() -> ::std::vec::Vec<#krate::RowField> {
                 let mut out = ::std::vec::Vec::new();
-                <Self as #krate::ParquetType>::collect_fields(&[], ::std::option::Option::None, false, &mut out);
+                <Self as #krate::ParquetType>::collect_fields(&[], &mut out);
                 out
             }
 
@@ -937,17 +921,10 @@ fn expand_transparent_struct(
             }
 
             fn collect_fields(
-                prefix: &[&str],
-                field_id: ::std::option::Option<i32>,
-                has_default: bool,
+                prefix: &[#krate::RowFieldStep],
                 out: &mut ::std::vec::Vec<#krate::RowField>,
             ) {
-                <#inner_ty as #krate::ParquetType>::collect_fields(
-                    prefix,
-                    field_id,
-                    has_default,
-                    out,
-                );
+                <#inner_ty as #krate::ParquetType>::collect_fields(prefix, out);
             }
 
             fn collect_column_settings(
@@ -963,11 +940,8 @@ fn expand_transparent_struct(
         impl #impl_generics #krate::ParquetFieldCol for #name #ty_generics #where_clause {
             type Handle = <#static_inner_ty as #krate::ParquetFieldCol>::Handle;
 
-            fn make_handle(
-                path: ::std::vec::Vec<::std::string::String>,
-                field_id: ::std::option::Option<i32>,
-            ) -> Self::Handle {
-                <#static_inner_ty as #krate::ParquetFieldCol>::make_handle(path, field_id)
+            fn make_handle(steps: ::std::vec::Vec<#krate::ColumnStep>) -> Self::Handle {
+                <#static_inner_ty as #krate::ParquetFieldCol>::make_handle(steps)
             }
         }
     };
@@ -1078,14 +1052,8 @@ fn expand_unit_enum(
         impl #krate::ParquetFieldCol for #name {
             type Handle = #krate::Col<Self>;
 
-            fn make_handle(
-                path: ::std::vec::Vec<::std::string::String>,
-                field_id: ::std::option::Option<i32>,
-            ) -> Self::Handle {
-                match field_id {
-                    ::std::option::Option::Some(id) => #krate::Col::from_field_id(id),
-                    ::std::option::Option::None => #krate::Col::from_path(path),
-                }
+            fn make_handle(steps: ::std::vec::Vec<#krate::ColumnStep>) -> Self::Handle {
+                #krate::Col::from_steps(steps)
             }
         }
 

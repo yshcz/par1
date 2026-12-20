@@ -132,8 +132,8 @@ pub use file::{
     SharedPageIndex, SparsePageIndex,
 };
 pub use filter::{
-    BatchFilter, ColumnCondition, ColumnFilter, ColumnSelector, DynamicFilter, Filter, FilterOrder,
-    Predicate, ScalarValue, col,
+    BatchFilter, ColumnCondition, ColumnFilter, ColumnSelector, ColumnStep, DynamicFilter, Filter,
+    FilterOrder, Predicate, ScalarValue, col,
 };
 pub use io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
