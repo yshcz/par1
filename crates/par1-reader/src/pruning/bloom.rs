@@ -212,7 +212,7 @@ fn scalar_temporal_tick<T: TryFrom<i128>>(
     dom_max: i128,
 ) -> Result<TemporalTick<T>> {
     let (nanos, scale) = match *value {
-        ScalarValue::TimeNanos(_) => {
+        ScalarValue::TimeNanos(_) | ScalarValue::TimeLeapSecond { .. } => {
             let unit = match (descr.logical_type(), descr.converted_type()) {
                 (Some(LogicalType::Time(t)), _) => Some(t.unit),
                 (None, Some(ConvertedType::TIME_MILLIS)) => Some(TimeUnit::MILLIS),
@@ -226,7 +226,7 @@ fn scalar_temporal_tick<T: TryFrom<i128>>(
             };
             scalar_as_time_scaled(value, format_time_unit_nanos(unit))?
         }
-        ScalarValue::TimestampNanos { .. } => {
+        ScalarValue::TimestampNanos { .. } | ScalarValue::TimestampLeapSecond { .. } => {
             let info = match (descr.logical_type(), descr.converted_type()) {
                 (Some(LogicalType::Timestamp(t)), _) => Some((t.unit, t.is_adjusted_to_utc)),
                 (None, Some(ConvertedType::TIMESTAMP_MILLIS)) => Some((TimeUnit::MILLIS, true)),

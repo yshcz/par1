@@ -55,7 +55,7 @@
 //! | Rust type | Default IR / Parquet type | Notes |
 //! | --- | --- | --- |
 //! | `bool` | `Boolean` | Packed LSB-first bitmap |
-//! | `i8`, `i16`, `i32`, `i64` | `Int8`, `Int16`, `Int32`, `Int64` | `i32`/`i64` also read temporal and decimal columns |
+//! | `i8`, `i16`, `i32`, `i64` | `Int8`, `Int16`, `Int32`, `Int64` | `i32`/`i64` also read temporal and scale-`0` decimal columns (or scaled via `#[parquet(decimal(p, s))]`) |
 //! | `u8`, `u16`, `u32`, `u64` | `UInt8`, `UInt16`, `UInt32`, `UInt64` | `u16` also reads/writes `Float16` (`#[parquet(float16)]`) |
 //! | `f32`, `f64` | `Float32`, `Float64` | IEEE 754 single/double |
 //! | `i128` | `Decimal128(38, 0)` | Validates `\|v\| < 10^p`; override with `#[parquet(decimal(p, s))]` |
@@ -68,7 +68,7 @@
 //! | `HashMap<K, V, S>` | `Map(K, V)` (`keys_sorted = false`) | `K` must be non-nullable (checked at compile time) |
 //! | `uuid::Uuid` (`uuid` feature) | `Uuid` | Strict `IrType::Uuid` check on read |
 //! | `jiff::civil::Date`, `chrono::NaiveDate` | `Date32` | Requires `jiff` or `chrono` feature |
-//! | `jiff::civil::Time`, `chrono::NaiveTime` | `Time64(Nanosecond)` | Override with `time_ms`/`time_us`/`time_ns` |
+//! | `jiff::civil::Time`, `chrono::NaiveTime` | `Time64(Nanosecond)` | Timezone-naive; override with `time_ms`/`time_us`/`time_ns` |
 //! | `jiff::civil::DateTime`, `chrono::NaiveDateTime` | `Timestamp(Microsecond, None)` | Timezone-naive; override unit with `timestamp_*` |
 //! | `jiff::Timestamp`, `chrono::DateTime<chrono::Utc>` | `Timestamp(Microsecond, Some("UTC"))` | UTC-adjusted; override with `timestamp_*`, `tz` |
 //! | Derived named struct | `Struct(...)` | Top-level record or nested field |
@@ -1121,6 +1121,31 @@ impl<T: DecimalTarget> DecimalTarget for Option<T> {
 
     fn decimal_type(precision: u8, scale: i8) -> IrType {
         T::decimal_type(precision, scale)
+    }
+}
+
+/// Per-batch decimal reader binder used for fields annotated with
+/// `#[parquet(decimal(precision, scale))]`.
+///
+/// Implemented for `i32`, `i64`, `i128`, and their `Option` wrappers. Unlike
+/// plain unannotated integer reads ([`ParquetValueRead`]), which require
+/// scale `0` on decimal columns so fractional decimal points are never
+/// silently dropped, this trait decodes scaled `Decimal32` / `Decimal64` /
+/// `Decimal128` columns of any scale after the field's declared
+/// `(precision, scale)` check passes.
+pub trait DecimalRead<'a>: DecimalTarget + Sized {
+    /// Bound column reader decoding decimal ticks into `Self`.
+    type DecimalReader: ColumnReader<'a, Self>;
+
+    /// Binds a `Decimal32` / `Decimal64` / `Decimal128` column of any scale.
+    fn bind_decimal(field: &'a IrField, column: &'a IrColumn) -> Result<Self::DecimalReader>;
+}
+
+impl<'a, T: DecimalRead<'a>> DecimalRead<'a> for Option<T> {
+    type DecimalReader = column::OptionReader<T::DecimalReader>;
+
+    fn bind_decimal(field: &'a IrField, column: &'a IrColumn) -> Result<Self::DecimalReader> {
+        Ok(column::OptionReader::new(T::bind_decimal(field, column)?))
     }
 }
 

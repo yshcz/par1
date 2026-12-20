@@ -19,7 +19,7 @@ use par1_ir::{
     BinaryValues, BinaryViews, BitSlice, DictKeysRef, IrColumn, IrData, Utf8Values, Utf8Views,
 };
 
-use crate::{ColumnReader, ParquetListElement, ParquetValueRead};
+use crate::{ColumnReader, DecimalRead, ParquetListElement, ParquetValueRead};
 
 pub(super) fn type_mismatch(field: &IrField, expected: &str) -> ParquetError {
     ParquetError::invalid_input(format!(
@@ -322,12 +322,17 @@ impl<'a, T: Scalar> LeafAccess<'a, T> for DecimalLeaf<'a, T> {
 /// integer, raw temporal, and cross-width decimal reads (including
 /// dictionary-encoded columns).
 ///
-/// Accepted IR column types per target:
-/// - `i32`: `Int32`, `Date32`, `Time32`, and
+/// Unannotated reads via [`ParquetValueRead`] only accept scale-`0` decimal
+/// columns so fractional decimal points are never silently dropped:
+/// - `i32`: `Int32`, `Date32`, `Time32`, and scale-`0`
 ///   `Decimal32`/`Decimal64`/`Decimal128`.
 /// - `i64`: `Int64`, `Date64`, `Time64`, `Timestamp`, `Duration`, and
-///   `Decimal32`/`Decimal64`/`Decimal128`.
-/// - `i128`: `Decimal32`, `Decimal64`, and `Decimal128`.
+///   scale-`0` `Decimal32`/`Decimal64`/`Decimal128`.
+/// - `i128`: scale-`0` `Decimal32`, `Decimal64`, and `Decimal128`.
+///
+/// Fields annotated with `#[parquet(decimal(p, s))]` bind via [`DecimalRead`],
+/// accepting matching scaled `Decimal32`/`Decimal64`/`Decimal128` columns of
+/// any scale.
 ///
 /// Narrowing decimal conversions (`Decimal64`/`Decimal128` into `i32`, or
 /// `Decimal128` into `i64`) fail per row with [`ParquetError::invalid_input`]
@@ -358,7 +363,11 @@ impl<'a, T: Scalar> ColumnReader<'a, T> for DecimalReader<'a, T> {
 }
 
 macro_rules! impl_decimal_read {
-    ($($ty:ty => ($label:literal, $native_pat:pat, { $($extra_pat:pat => $src_ty:ty => $variant:ident($convert:expr $(,)?)),+ $(,)? })),+ $(,)?) => {$(
+    ($($ty:ty => (
+        $label:literal,
+        unannotated: $native_pat:pat, { $($extra_pat:pat => $src_ty:ty => $variant:ident($convert:expr $(,)?)),+ $(,)? },
+        annotated: $dec_native_pat:pat, { $($dec_extra_pat:pat => $dec_src_ty:ty => $dec_variant:ident($dec_convert:expr $(,)?)),+ $(,)? }
+    )),+ $(,)?) => {$(
         impl<'a> ParquetValueRead<'a> for $ty {
             type Reader = DecimalReader<'a, $ty>;
 
@@ -375,14 +384,38 @@ macro_rules! impl_decimal_read {
                 })
             }
         }
+
+        impl<'a> DecimalRead<'a> for $ty {
+            type DecimalReader = DecimalReader<'a, $ty>;
+
+            fn bind_decimal(field: &'a IrField, column: &'a IrColumn) -> Result<Self::DecimalReader> {
+                DecimalReader::bind_with(field, column, $label, |ty, col| match ty {
+                    $dec_native_pat => Some(DecimalLeaf::Native(col.as_scalar_slice::<$ty>()?)),
+                    $(
+                        $dec_extra_pat => Some(DecimalLeaf::$dec_variant {
+                            values: col.as_scalar_slice::<$dec_src_ty>()?,
+                            convert: $dec_convert,
+                        }),
+                    )+
+                    _ => None,
+                })
+            }
+        }
     )+};
 }
 
 impl_decimal_read!(
     i32 => (
         "i32",
-        IrType::Int32 | IrType::Date32 | IrType::Time32(_) | IrType::Decimal32(..),
-        {
+        unannotated: IrType::Int32 | IrType::Date32 | IrType::Time32(_) | IrType::Decimal32(_, 0), {
+            IrType::Decimal64(_, 0) => i64 => FromI64(
+                |n, i, x| i32::try_from(x).map_err(|_| decimal_overflow(n, i, x, "i32")),
+            ),
+            IrType::Decimal128(_, 0) => i128 => FromI128(
+                |n, i, x| i32::try_from(x).map_err(|_| decimal_overflow(n, i, x, "i32")),
+            ),
+        },
+        annotated: IrType::Decimal32(..), {
             IrType::Decimal64(..) => i64 => FromI64(
                 |n, i, x| i32::try_from(x).map_err(|_| decimal_overflow(n, i, x, "i32")),
             ),
@@ -393,13 +426,18 @@ impl_decimal_read!(
     ),
     i64 => (
         "i64",
-        IrType::Int64
+        unannotated: IrType::Int64
             | IrType::Date64
             | IrType::Time64(_)
             | IrType::Timestamp(..)
             | IrType::Duration(_)
-            | IrType::Decimal64(..),
-        {
+            | IrType::Decimal64(_, 0), {
+            IrType::Decimal32(_, 0) => i32 => FromI32(|_, _, x| Ok(i64::from(x))),
+            IrType::Decimal128(_, 0) => i128 => FromI128(
+                |n, i, x| i64::try_from(x).map_err(|_| decimal_overflow(n, i, x, "i64")),
+            ),
+        },
+        annotated: IrType::Decimal64(..), {
             IrType::Decimal32(..) => i32 => FromI32(|_, _, x| Ok(i64::from(x))),
             IrType::Decimal128(..) => i128 => FromI128(
                 |n, i, x| i64::try_from(x).map_err(|_| decimal_overflow(n, i, x, "i64")),
@@ -408,8 +446,11 @@ impl_decimal_read!(
     ),
     i128 => (
         "i128",
-        IrType::Decimal128(..),
-        {
+        unannotated: IrType::Decimal128(_, 0), {
+            IrType::Decimal32(_, 0) => i32 => FromI32(|_, _, x| Ok(i128::from(x))),
+            IrType::Decimal64(_, 0) => i64 => FromI64(|_, _, x| Ok(i128::from(x))),
+        },
+        annotated: IrType::Decimal128(..), {
             IrType::Decimal32(..) => i32 => FromI32(|_, _, x| Ok(i128::from(x))),
             IrType::Decimal64(..) => i64 => FromI64(|_, _, x| Ok(i128::from(x))),
         }
@@ -1162,5 +1203,132 @@ mod tests {
         let bad_col = IrColumn::from_dict(bad_dict, None).unwrap();
         let bad_field = IrField::new("flag", dict_bool_type(IrType::Int32), false);
         assert!(<bool as ParquetValueRead<'_>>::bind(&bad_field, &bad_col).is_err());
+    }
+
+    #[test]
+    fn unannotated_integer_readers_require_scale_zero_while_decimal_read_allows_scaled() {
+        let col32 = IrColumn::from_typed(
+            &IrType::Decimal32(9, 2),
+            IrBuf::from_vec(vec![1234i32, -9876]),
+            0,
+            2,
+            None,
+        )
+        .unwrap();
+        let col64 = IrColumn::from_typed(
+            &IrType::Decimal64(18, 4),
+            IrBuf::from_vec(vec![12_3456i64, -98_7654]),
+            0,
+            2,
+            None,
+        )
+        .unwrap();
+        let col128 = IrColumn::from_typed(
+            &IrType::Decimal128(30, 6),
+            IrBuf::from_vec(vec![12_345_678_i128, -98_765_432]),
+            0,
+            2,
+            None,
+        )
+        .unwrap();
+
+        let f32_scaled = IrField::new("d32", IrType::Decimal32(9, 2), false);
+        let f64_scaled = IrField::new("d64", IrType::Decimal64(18, 4), false);
+        let f128_scaled = IrField::new("d128", IrType::Decimal128(30, 6), false);
+
+        // Unannotated i32/i64/i128 and Option wrappers reject non-zero scale across all widths.
+        for (field, col) in [
+            (&f32_scaled, &col32),
+            (&f64_scaled, &col64),
+            (&f128_scaled, &col128),
+        ] {
+            assert!(<i32 as ParquetValueRead<'_>>::bind(field, col).is_err());
+            assert!(<Option<i32> as ParquetValueRead<'_>>::bind(field, col).is_err());
+            assert!(<i64 as ParquetValueRead<'_>>::bind(field, col).is_err());
+            assert!(<Option<i64> as ParquetValueRead<'_>>::bind(field, col).is_err());
+            assert!(<i128 as ParquetValueRead<'_>>::bind(field, col).is_err());
+            assert!(<Option<i128> as ParquetValueRead<'_>>::bind(field, col).is_err());
+        }
+
+        // Dictionary-encoded scaled decimals are also rejected by unannotated integers.
+        let dict_col = IrColumn::from_dict(
+            Dictionary::try_new(
+                DictKeys::U8(IrBuf::from_vec(vec![0u8, 1])),
+                SharedDict::new(col32.clone()),
+                0,
+                2,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let dict_field = IrField::new("d32_dict", dict_bool_type(IrType::Decimal32(9, 2)), false);
+        assert!(<i32 as ParquetValueRead<'_>>::bind(&dict_field, &dict_col).is_err());
+        assert!(<i64 as ParquetValueRead<'_>>::bind(&dict_field, &dict_col).is_err());
+        assert!(<i128 as ParquetValueRead<'_>>::bind(&dict_field, &dict_col).is_err());
+
+        // Annotated DecimalRead accepts scaled decimals (including cross-width and dictionary).
+        let r32 = <i32 as DecimalRead<'_>>::bind_decimal(&f32_scaled, &col32).unwrap();
+        assert_eq!(r32.read(0).unwrap(), 1234);
+        assert_eq!(r32.read(1).unwrap(), -9876);
+        let r32_dict = <i32 as DecimalRead<'_>>::bind_decimal(&dict_field, &dict_col).unwrap();
+        assert_eq!(r32_dict.read(0).unwrap(), 1234);
+        assert_eq!(r32_dict.read(1).unwrap(), -9876);
+        let r64_from_32 = <i64 as DecimalRead<'_>>::bind_decimal(&f32_scaled, &col32).unwrap();
+        assert_eq!(r64_from_32.read(0).unwrap(), 1234);
+        let r128 = <Option<i128> as DecimalRead<'_>>::bind_decimal(&f128_scaled, &col128).unwrap();
+        assert_eq!(r128.read(0).unwrap(), Some(12_345_678));
+
+        // Scale-0 decimals continue to bind into unannotated i32/i64/i128 across widths.
+        let f32_zero = IrField::new("d32z", IrType::Decimal32(9, 0), false);
+        let f64_zero = IrField::new("d64z", IrType::Decimal64(18, 0), false);
+        let f128_zero = IrField::new("d128z", IrType::Decimal128(38, 0), false);
+        let c32z = IrColumn::from_typed(
+            &IrType::Decimal32(9, 0),
+            IrBuf::from_vec(vec![42i32]),
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        let c64z = IrColumn::from_typed(
+            &IrType::Decimal64(18, 0),
+            IrBuf::from_vec(vec![42i64]),
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        let c128z = IrColumn::from_typed(
+            &IrType::Decimal128(38, 0),
+            IrBuf::from_vec(vec![42i128]),
+            0,
+            1,
+            None,
+        )
+        .unwrap();
+        for (field, col) in [(&f32_zero, &c32z), (&f64_zero, &c64z), (&f128_zero, &c128z)] {
+            assert_eq!(
+                <i32 as ParquetValueRead<'_>>::bind(field, col)
+                    .unwrap()
+                    .read(0)
+                    .unwrap(),
+                42
+            );
+            assert_eq!(
+                <i64 as ParquetValueRead<'_>>::bind(field, col)
+                    .unwrap()
+                    .read(0)
+                    .unwrap(),
+                42
+            );
+            assert_eq!(
+                <i128 as ParquetValueRead<'_>>::bind(field, col)
+                    .unwrap()
+                    .read(0)
+                    .unwrap(),
+                42
+            );
+        }
     }
 }

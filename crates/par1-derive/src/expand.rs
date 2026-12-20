@@ -695,10 +695,12 @@ fn expand_named_struct_read(
         .map(|f| {
             let ident = f.ident;
             let ty = f.ty;
-            let reader_ty = if matches!(f.attrs.logical, Some(LogicalAttr::Uuid)) {
-                quote! { <#ty as #krate::UuidRead<#lt>>::UuidReader }
-            } else {
-                quote! { <#ty as #krate::ParquetValueRead<#lt>>::Reader }
+            let reader_ty = match f.attrs.logical {
+                Some(LogicalAttr::Uuid) => quote! { <#ty as #krate::UuidRead<#lt>>::UuidReader },
+                Some(LogicalAttr::Decimal { .. }) => {
+                    quote! { <#ty as #krate::DecimalRead<#lt>>::DecimalReader }
+                }
+                _ => quote! { <#ty as #krate::ParquetValueRead<#lt>>::Reader },
             };
             if f.attrs.default.is_some() {
                 quote! { #ident: ::std::option::Option<#reader_ty> }
@@ -715,10 +717,14 @@ fn expand_named_struct_read(
             let ty = f.ty;
             let col_name = &f.col_name;
             let fid = opt_tokens(f.attrs.field_id);
-            let bind_expr = if matches!(f.attrs.logical, Some(LogicalAttr::Uuid)) {
-                quote! { <#ty as #krate::UuidRead<#lt>>::bind_uuid(__field, __col)? }
-            } else {
-                quote! { <#ty as #krate::ParquetValueRead<#lt>>::bind(__field, __col)? }
+            let bind_expr = match f.attrs.logical {
+                Some(LogicalAttr::Uuid) => {
+                    quote! { <#ty as #krate::UuidRead<#lt>>::bind_uuid(__field, __col)? }
+                }
+                Some(LogicalAttr::Decimal { .. }) => {
+                    quote! { <#ty as #krate::DecimalRead<#lt>>::bind_decimal(__field, __col)? }
+                }
+                _ => quote! { <#ty as #krate::ParquetValueRead<#lt>>::bind(__field, __col)? },
             };
             let logical_check = if f.attrs.logical.is_some() {
                 let expected = build_field_expr(krate, f);
