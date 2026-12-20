@@ -59,7 +59,7 @@ The examples below use `full`, which enables reading, writing, derive macros, an
 
 ```toml
 [dependencies]
-par1 = { version = "0.1.0", features = ["full"] }
+par1 = { version = "0.2.0", features = ["full"] }
 ```
 
 For a smaller build, choose individual [feature flags](https://docs.rs/par1#feature-flags). The [par1-arrow](https://docs.rs/par1-arrow) and [par1-object-store](https://docs.rs/par1-object-store) crates provide Arrow and `object_store` integration.

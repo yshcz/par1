@@ -16,7 +16,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! par1 = { version = "0.1.0", features = ["full"] }
+//! par1 = { version = "0.2.0", features = ["full"] }
 //! ```
 //!
 //! # Rust structs

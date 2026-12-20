@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "par1"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "par1-arrow"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "par1-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "arrow",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "par1-compress"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brotli",
  "flate2",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "par1-derive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "par1-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "bytes",
@@ -1187,14 +1187,14 @@ dependencies = [
 
 [[package]]
 name = "par1-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "par1-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "par1-format",
@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "par1-kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "par1-object-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "par1-reader"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "par1-row"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "par1-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "par1-writer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow",
  "arrow-array",

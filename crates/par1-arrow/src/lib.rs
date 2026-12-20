@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! par1-arrow = { version = "0.1.0", features = ["full"] }
+//! par1-arrow = { version = "0.2.0", features = ["full"] }
 //! ```
 //!
 //! # Reading Arrow record batches
