@@ -41,7 +41,11 @@
 //!   implement only the value and column-handle traits (`ParquetType`,
 //!   `ParquetListElement`, `ParquetFieldCol`, and
 //!   `ParquetValueRead`/`ParquetValueWrite`) by delegating to their inner
-//!   field. They do not implement `ParquetSchema`, `cols()`, `ParquetRead`,
+//!   field. The inner field accepts logical type attributes (`date`, `time_*`,
+//!   `timestamp_*`, `tz`, `decimal(p, s)`, `float16`, `uuid`), while
+//!   field-naming, default, skip, and writer storage attributes belong on the
+//!   enclosing struct field and are rejected at compile time. Transparent
+//!   structs do not implement `ParquetSchema`, `cols()`, `ParquetRead`,
 //!   `ParquetWrite`, or `ParquetRowView`; use them as fields inside named
 //!   structs or elements of lists and maps.
 //! - Unit enums (`enum Status { Open, Closed }`) are stored as UTF-8 strings
@@ -75,9 +79,10 @@
 //! - `transparent`: marks a single-field tuple struct as a transparent wrapper
 //!   over its inner column type (invalid on named structs and enums).
 //! - `rename_all = "<rule>"`: transforms field or variant wire names unless
-//!   overridden by `rename`. Valid rules: `"lowercase"`, `"UPPERCASE"`,
-//!   `"PascalCase"`, `"camelCase"`, `"snake_case"`, `"SCREAMING_SNAKE_CASE"`,
-//!   and `"kebab-case"`.
+//!   overridden by `rename` (valid on named structs and unit enums only;
+//!   rejected on `#[parquet(transparent)]` tuple structs). Valid rules:
+//!   `"lowercase"`, `"UPPERCASE"`, `"PascalCase"`, `"camelCase"`,
+//!   `"snake_case"`, `"SCREAMING_SNAKE_CASE"`, and `"kebab-case"`.
 //! - `sort_by(<col> [asc|desc] [nulls_first|nulls_last], ...)`: valid on named
 //!   structs only; requires at least one column. Defaults are `asc` and
 //!   `nulls_last`. Each `<col>` starts with a non-skipped Rust field name

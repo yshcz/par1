@@ -3065,3 +3065,276 @@ fn nested_field_id_cols_filters_projections_and_footer_match_row_binding() -> Re
 
     Ok(())
 }
+
+#[test]
+fn transparent_logical_type_attrs_roundtrip_validate_and_match_named_fields() -> Result<()> {
+    use par1::format::errors::ParquetErrorKind;
+    use par1::format::types::{DecimalType, LogicalType};
+    use par1::row::{F16, ParquetType, RowReader};
+
+    let assert_invalid = |err: par1::ParquetError, label: &str| {
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{label}: expected InvalidInput, got {err:?}"
+        );
+    };
+
+    // 1. Transparent decimal newtype matches named #[parquet(decimal(9, 2))] in schema,
+    //    write validation, cross-read, Option, Vec, BTreeMap, and nested transparent wrappers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransparentPrice(#[parquet(decimal(9, 2))] i32);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct OuterPrice(TransparentPrice);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransparentOptPrice(#[parquet(decimal(9, 2))] Option<i32>);
+
+    #[derive(Debug, Clone, PartialEq, Eq, ParquetRow)]
+    struct WrapperTransparent {
+        price: TransparentPrice,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, ParquetRow)]
+    struct WrapperNamed {
+        #[parquet(decimal(9, 2))]
+        price: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, ParquetRow)]
+    struct WrapperWrongScale {
+        #[parquet(decimal(9, 3))]
+        price: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, ParquetRow)]
+    struct WrapperPlainI32 {
+        price: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, ParquetRow)]
+    struct TransparentPriceContainers {
+        direct: TransparentPrice,
+        nested: OuterPrice,
+        opt_wrap: Option<TransparentPrice>,
+        opt_inner: TransparentOptPrice,
+        list: Vec<TransparentPrice>,
+        map: BTreeMap<TransparentPrice, TransparentPrice>,
+    }
+
+    assert_eq!(TransparentPrice::data_type(), IrType::Decimal32(9, 2));
+    const { assert!(!TransparentPrice::NULLABLE) };
+    assert_eq!(OuterPrice::data_type(), IrType::Decimal32(9, 2));
+    assert_eq!(TransparentOptPrice::data_type(), IrType::Decimal32(9, 2));
+    const { assert!(TransparentOptPrice::NULLABLE) };
+
+    // Parquet schema matches named decimal field identically.
+    let named_bytes = write_to_bytes(&[WrapperNamed { price: 12_345 }])?;
+    let trans_bytes = write_to_bytes(&[WrapperTransparent {
+        price: TransparentPrice(12_345),
+    }])?;
+    let named_file = ParquetFile::open(&named_bytes, OpenOptions::default())?;
+    let trans_file = ParquetFile::open(&trans_bytes, OpenOptions::default())?;
+    assert_eq!(
+        trans_file.parquet_schema().column(0).logical_type(),
+        Some(&LogicalType::Decimal(DecimalType {
+            scale: 2,
+            precision: 9
+        }))
+    );
+    assert_eq!(
+        trans_file.parquet_schema().column(0).logical_type(),
+        named_file.parquet_schema().column(0).logical_type()
+    );
+
+    // Cross-read named <-> transparent succeeds; wrong scale and plain INT32 are rejected.
+    let from_named: Vec<WrapperTransparent> = read_from_bytes(named_bytes)?;
+    assert_eq!(
+        from_named,
+        vec![WrapperTransparent {
+            price: TransparentPrice(12_345),
+        }]
+    );
+    let from_trans: Vec<WrapperNamed> = read_from_bytes(trans_bytes)?;
+    assert_eq!(from_trans, vec![WrapperNamed { price: 12_345 }]);
+
+    let wrong_scale_bytes = write_to_bytes(&[WrapperWrongScale { price: 12_345 }])?;
+    assert_invalid(
+        read_from_bytes::<WrapperTransparent>(wrong_scale_bytes).unwrap_err(),
+        "transparent decimal(9, 2) rejects decimal(9, 3)",
+    );
+    let plain_i32_bytes = write_to_bytes(&[WrapperPlainI32 { price: 12_345 }])?;
+    assert_invalid(
+        read_from_bytes::<WrapperTransparent>(plain_i32_bytes).unwrap_err(),
+        "transparent decimal(9, 2) rejects plain INT32",
+    );
+
+    // Precision validation runs across direct, nested, Option, Vec, and Map usages.
+    for bad in [1_000_000_000, -1_000_000_000, i32::MIN] {
+        assert_invalid(
+            write_to_bytes(&[WrapperTransparent {
+                price: TransparentPrice(bad),
+            }])
+            .unwrap_err(),
+            "direct transparent decimal overflow",
+        );
+    }
+
+    let valid_containers = vec![
+        TransparentPriceContainers {
+            direct: TransparentPrice(-999_999_999),
+            nested: OuterPrice(TransparentPrice(42)),
+            opt_wrap: Some(TransparentPrice(100)),
+            opt_inner: TransparentOptPrice(Some(250)),
+            list: vec![TransparentPrice(1), TransparentPrice(2)],
+            map: BTreeMap::from([(TransparentPrice(10), TransparentPrice(20))]),
+        },
+        TransparentPriceContainers {
+            direct: TransparentPrice(999_999_999),
+            nested: OuterPrice(TransparentPrice(0)),
+            opt_wrap: None,
+            opt_inner: TransparentOptPrice(None),
+            list: vec![],
+            map: BTreeMap::new(),
+        },
+    ];
+    let c_bytes = write_to_bytes(&valid_containers)?;
+    let c_back: Vec<TransparentPriceContainers> = read_from_bytes(c_bytes)?;
+    assert_eq!(c_back, valid_containers);
+
+    let mut bad_opt_inner = valid_containers[0].clone();
+    bad_opt_inner.opt_inner = TransparentOptPrice(Some(1_000_000_000));
+    assert_invalid(
+        write_to_bytes(&[bad_opt_inner]).unwrap_err(),
+        "transparent Option<i32> decimal overflow",
+    );
+    let mut bad_list = valid_containers[0].clone();
+    bad_list.list = vec![TransparentPrice(1), TransparentPrice(1_000_000_000)];
+    assert_invalid(
+        write_to_bytes(&[bad_list]).unwrap_err(),
+        "Vec<TransparentPrice> decimal overflow",
+    );
+
+    // 2. Float16, Date, Time, Timestamp+tz, and Uuid transparent newtypes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransparentHalf(#[parquet(float16)] u16);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransparentOptHalf(#[parquet(float16)] Option<u16>);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransparentDate(#[parquet(date)] i32);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransparentTimeMs(#[parquet(time_ms)] i32);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransparentTsUtc(#[parquet(timestamp_ms, tz = "UTC")] i64);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransparentUuid(#[parquet(uuid)] [u8; 16]);
+
+    #[derive(Debug, Clone, PartialEq, Eq, ParquetRow)]
+    struct LogicalTransRow {
+        id: i32,
+        half: TransparentHalf,
+        opt_half: TransparentOptHalf,
+        day: TransparentDate,
+        t_ms: TransparentTimeMs,
+        ts_utc: TransparentTsUtc,
+        uid: TransparentUuid,
+    }
+
+    let uid_bytes = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc,
+        0xfe,
+    ];
+    let logical_rows = vec![
+        LogicalTransRow {
+            id: 1,
+            half: TransparentHalf(0xbc00), // -1.0
+            opt_half: TransparentOptHalf(Some(0x3c00)),
+            day: TransparentDate(19_000),
+            t_ms: TransparentTimeMs(3_600_000),
+            ts_utc: TransparentTsUtc(1_700_000_000_000),
+            uid: TransparentUuid(uid_bytes),
+        },
+        LogicalTransRow {
+            id: 2,
+            half: TransparentHalf(0x4000), // 2.0
+            opt_half: TransparentOptHalf(None),
+            day: TransparentDate(19_001),
+            t_ms: TransparentTimeMs(7_200_000),
+            ts_utc: TransparentTsUtc(1_700_000_060_000),
+            uid: TransparentUuid([0u8; 16]),
+        },
+    ];
+    let l_bytes = write_to_bytes(&logical_rows)?;
+    let l_back: Vec<LogicalTransRow> = read_from_bytes(l_bytes.clone())?;
+    assert_eq!(l_back, logical_rows);
+
+    // Float16 transparent handle is Col<F16> and evaluates float ordering properly.
+    let cols = LogicalTransRow::cols();
+    let filtered: Vec<LogicalTransRow> = RowReader::<LogicalTransRow, _>::open_with(
+        l_bytes,
+        ScanOptions::new().with_filter(cols.half.gt(0.0_f64)),
+    )?
+    .collect::<Result<_>>()?;
+    assert_eq!(filtered, vec![logical_rows[1].clone()]);
+    assert!(!cols.half.eq(F16::from_bits(0x4000)).null_allowed);
+
+    // Strict logical read checks reject mismatched unannotated columns.
+    #[derive(Debug, PartialEq, ParquetRow)]
+    struct PlainFixed16 {
+        uid: [u8; 16],
+    }
+    #[derive(Debug, PartialEq, ParquetRead)]
+    struct ReadTransparentUuid {
+        uid: TransparentUuid,
+    }
+    let plain_fixed_bytes = write_to_bytes(&[PlainFixed16 { uid: uid_bytes }])?;
+    assert_invalid(
+        read_from_bytes::<ReadTransparentUuid>(plain_fixed_bytes).unwrap_err(),
+        "transparent uuid rejects unannotated FixedSizeBinary(16)",
+    );
+
+    #[derive(Debug, PartialEq, ParquetRow)]
+    struct PlainU16 {
+        half: u16,
+    }
+    #[derive(Debug, PartialEq, ParquetRead)]
+    struct ReadTransparentHalf {
+        half: TransparentHalf,
+    }
+    let plain_u16_bytes = write_to_bytes(&[PlainU16 { half: 0x3c00 }])?;
+    assert_invalid(
+        read_from_bytes::<ReadTransparentHalf>(plain_u16_bytes).unwrap_err(),
+        "transparent float16 rejects plain UInt16",
+    );
+
+    #[derive(Debug, PartialEq, ParquetRow)]
+    struct NaiveTsMs {
+        #[parquet(timestamp_ms)]
+        ts_utc: i64,
+    }
+    #[derive(Debug, PartialEq, ParquetRead)]
+    struct ReadTransparentTsUtc {
+        ts_utc: TransparentTsUtc,
+    }
+    let naive_ts_bytes = write_to_bytes(&[NaiveTsMs { ts_utc: 1000 }])?;
+    assert_invalid(
+        read_from_bytes::<ReadTransparentTsUtc>(naive_ts_bytes).unwrap_err(),
+        "transparent UTC timestamp rejects naive timestamp",
+    );
+
+    Ok(())
+}

@@ -1308,3 +1308,55 @@ fn temporal_partial_push_errors_roll_back_struct_and_list() {
     let got: Vec<TemporalRollbackRow> = read_from_bytes(buf).unwrap();
     assert_eq!(got, vec![row0, row1]);
 }
+
+#[test]
+fn transparent_temporal_and_uuid_attrs_roundtrip() {
+    use chrono::NaiveTime;
+    use jiff::Timestamp;
+    use par1::ir::schema::{IrType, TimeUnit};
+    use par1::row::ParquetType;
+    use uuid::Uuid;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransJiffMs(#[parquet(timestamp_ms)] Timestamp);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransChronoMs(#[parquet(time_ms)] NaiveTime);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
+    #[parquet(transparent)]
+    struct TransUuid(#[parquet(uuid)] Uuid);
+
+    #[derive(Debug, Clone, PartialEq, Eq, ParquetRow)]
+    struct Row {
+        ts: TransJiffMs,
+        t: TransChronoMs,
+        id: TransUuid,
+        ts_list: Vec<TransJiffMs>,
+    }
+
+    assert_eq!(
+        TransJiffMs::data_type(),
+        IrType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+    );
+    assert_eq!(
+        TransChronoMs::data_type(),
+        IrType::Time32(TimeUnit::Millisecond)
+    );
+    assert_eq!(TransUuid::data_type(), IrType::Uuid);
+
+    let ts = Timestamp::from_millisecond(1_700_000_000_123).unwrap();
+    let t = NaiveTime::from_hms_milli_opt(9, 15, 30, 456).unwrap();
+    let id = Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+    let rows = vec![Row {
+        ts: TransJiffMs(ts),
+        t: TransChronoMs(t),
+        id: TransUuid(id),
+        ts_list: vec![TransJiffMs(ts)],
+    }];
+    let bytes = write_to_bytes(&rows).unwrap();
+    let back: Vec<Row> = read_from_bytes(bytes).unwrap();
+    assert_eq!(back, rows);
+}
