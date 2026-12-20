@@ -1277,3 +1277,107 @@ fn selection_cursor_release_storage_and_finish_preserve_counters() {
         assert_eq!(cur2.remaining_selected(), 0);
     }
 }
+
+#[test]
+fn from_excluded_bit_buf_inverts_every_window_shape_and_collapses_uniform() {
+    // 1. Lengths spanning 0, partial word (<64), exact word multiples (64, 128),
+    //    and multi-word + remainder (65, 127, 129, 195), with uniform prefixes,
+    //    suffix flips, and mixed patterns across non-zero bit offsets and dirty
+    //    outer bits.
+    for len in [0usize, 1, 2, 7, 63, 64, 65, 127, 128, 129, 195] {
+        let mut patterns: Vec<Vec<bool>> = vec![vec![false; len], vec![true; len]];
+        if len > 0 {
+            let mut only_first = vec![false; len];
+            only_first[0] = true;
+            patterns.push(only_first);
+
+            let mut only_last = vec![false; len];
+            only_last[len - 1] = true;
+            patterns.push(only_last);
+
+            let mut all_but_first = vec![true; len];
+            all_but_first[0] = false;
+            patterns.push(all_but_first);
+
+            let mut all_but_last = vec![true; len];
+            all_but_last[len - 1] = false;
+            patterns.push(all_but_last);
+
+            patterns.push((0..len).map(|i| i % 2 == 0).collect());
+            patterns.push((0..len).map(|i| i == len / 2).collect());
+            patterns.push((0..len).map(|i| i != len / 2).collect());
+        }
+
+        for excluded in &patterns {
+            let expected: Vec<bool> = excluded.iter().map(|&b| !b).collect();
+            let all_excluded = excluded.iter().all(|&b| b);
+            let none_excluded = excluded.iter().all(|&b| !b);
+
+            for offset in [0usize, 1, 7, 63, 65] {
+                for outer in [false, true] {
+                    let unverified = dirty_offset_bit_buf(excluded, offset, outer);
+                    assert!(unverified.known_set_count().is_none() || len == 0);
+                    let verified = unverified.clone().verify();
+
+                    for buf in [unverified, verified] {
+                        let sel = RowSelection::from_excluded_bit_buf(&buf);
+                        check(&sel, &expected);
+                        if len == 0 || all_excluded {
+                            assert!(matches!(sel.repr(), SelectionRepr::None(n) if *n == len));
+                        } else if none_excluded {
+                            assert!(matches!(sel.repr(), SelectionRepr::All(n) if *n == len));
+                        } else {
+                            assert!(
+                                matches!(sel.repr(), SelectionRepr::Bitmap(b) if b.known_set_count().is_some())
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn from_excluded_ranges_handles_unsorted_overlapping_adjacent_inverted_and_oob() {
+    assert_eq!(
+        RowSelection::from_excluded_ranges(0, std::iter::once(0..5)),
+        RowSelection::none(0)
+    );
+    assert!(matches!(
+        RowSelection::from_excluded_ranges(10, []).repr(),
+        SelectionRepr::All(10)
+    ));
+    let inverted = Range { start: 8, end: 3 };
+    assert!(matches!(
+        RowSelection::from_excluded_ranges(10, [inverted.clone(), 4..4, 10..20]).repr(),
+        SelectionRepr::All(10)
+    ));
+    assert!(matches!(
+        RowSelection::from_excluded_ranges(10, [0..4, 2..6, 6..15]).repr(),
+        SelectionRepr::None(10)
+    ));
+
+    // Boundary single-row exclusions collapse to Range.
+    let drop_first = RowSelection::from_excluded_ranges(10, std::iter::once(0..1));
+    assert!(matches!(
+        drop_first.repr(),
+        SelectionRepr::Range { len: 10, rows } if *rows == (1..10)
+    ));
+    let drop_last = RowSelection::from_excluded_ranges(10, std::iter::once(9..100));
+    assert!(matches!(
+        drop_last.repr(),
+        SelectionRepr::Range { len: 10, rows } if *rows == (0..9)
+    ));
+
+    // Unsorted, overlapping, contained, adjacent, and equal-start ranges.
+    let sel = RowSelection::from_excluded_ranges(
+        20,
+        [14..16, inverted, 5..8, 5..10, 6..7, 10..12, 15..17, 25..30],
+    );
+    let expected: Vec<bool> = (0..20)
+        .map(|i| !(5..12).contains(&i) && !(14..17).contains(&i))
+        .collect();
+    check(&sel, &expected);
+    assert!(matches!(sel.repr(), SelectionRepr::Ranges { .. }));
+}

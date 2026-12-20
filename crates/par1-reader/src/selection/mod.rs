@@ -187,6 +187,94 @@ impl RowSelection {
         }
     }
 
+    /// Selects every row whose bit in `excluded` is clear (`0`), respecting
+    /// `excluded`'s bit offset and length.
+    ///
+    /// Scans `excluded` at most once and allocates no bitmap when every row
+    /// survives (all-zero) or every row is excluded (all-one).
+    pub(crate) fn from_excluded_bit_buf(excluded: &BitBuf) -> Self {
+        let len = excluded.len();
+        if len == 0 {
+            return Self::none(0);
+        }
+        match excluded.known_set_count() {
+            Some(0) => return Self::all(len),
+            Some(n) if n == len => return Self::none(len),
+            _ => {}
+        }
+
+        let chunks = BitChunks::new(excluded.bits().as_bytes(), excluded.offset(), len);
+        let rem_len = chunks.remainder_len();
+        let rem_bits = chunks.remainder_bits();
+        let rem_all_ones = low_bits(rem_len as u32);
+        let mut iter = chunks.iter();
+
+        let Some(first) = iter.next() else {
+            if rem_bits == 0 {
+                return Self::all(len);
+            }
+            if rem_bits == rem_all_ones {
+                return Self::none(len);
+            }
+            let mut builder = BitBuilder::new(len);
+            builder.append_counted(len, |w| {
+                w.push(!rem_bits, rem_len);
+            });
+            return Self::from_bit_buf(builder.finish_bit_buf());
+        };
+
+        // Fast path for uniform prefixes so all-zero (untouched) and all-one
+        // (fully excluded) slices avoid allocating an inverted bitmap.
+        let (prefix_fill, prefix_words, diverged_word) = if first == 0 {
+            let mut words = 1usize;
+            let mut found = None;
+            for w in iter.by_ref() {
+                if w != 0 {
+                    found = Some(w);
+                    break;
+                }
+                words += 1;
+            }
+            if found.is_none() && rem_bits == 0 {
+                return Self::all(len);
+            }
+            (true, words, found)
+        } else if first == u64::MAX {
+            let mut words = 1usize;
+            let mut found = None;
+            for w in iter.by_ref() {
+                if w != u64::MAX {
+                    found = Some(w);
+                    break;
+                }
+                words += 1;
+            }
+            if found.is_none() && rem_bits == rem_all_ones {
+                return Self::none(len);
+            }
+            (false, words, found)
+        } else {
+            (false, 0, Some(first))
+        };
+
+        let mut builder = BitBuilder::new(len);
+        builder.append_counted(len, |w| {
+            if prefix_words > 0 {
+                w.fill(prefix_fill, prefix_words * 64);
+            }
+            if let Some(word) = diverged_word {
+                w.push_word(!word);
+                for rest in iter {
+                    w.push_word(!rest);
+                }
+            }
+            if rem_len > 0 {
+                w.push(!rem_bits, rem_len);
+            }
+        });
+        Self::from_bit_buf(builder.finish_bit_buf())
+    }
+
     /// Computes and caches the exact set-bit count of an unverified bitmap
     /// selection once, collapsing all-zero bitmaps to [`Self::none`] and
     /// all-one bitmaps to [`Self::all`] so downstream checks run in O(1).
@@ -236,6 +324,144 @@ impl RowSelection {
             }
         }
         Self::from_normalized_ranges(total_rows, merged)
+    }
+
+    /// Every row of `0..total_rows` not covered by `ranges`. The ranges may
+    /// come in any order and overlap; empty, inverted, or out-of-bounds parts
+    /// are ignored.
+    pub(crate) fn from_excluded_ranges(
+        total_rows: usize,
+        ranges: impl IntoIterator<Item = Range<usize>>,
+    ) -> Self {
+        if total_rows == 0 {
+            return Self::none(0);
+        }
+        let surviving = complement_ranges(ranges.into_iter().collect(), 0usize, total_rows);
+        Self::from_normalized_ranges(total_rows, surviving)
+    }
+
+    /// Coalesces strictly ascending row-group-local `indices` (`< total_rows`)
+    /// into a [`RowSelection`], switching directly to a `Bitmap` once the run
+    /// count crosses the 16-byte-per-range vs 1-bit-per-row break-even
+    /// (`runs > 1 && runs * 128 > total_rows`).
+    pub(crate) fn from_sorted_indices(
+        total_rows: usize,
+        indices: impl Iterator<Item = usize>,
+    ) -> Self {
+        Self::from_sorted_indices_with_cap(total_rows, indices).0
+    }
+
+    /// Streaming implementation of [`Self::from_sorted_indices`] that also
+    /// returns the peak temporary `Vec<Range<usize>>` capacity for tests.
+    pub(crate) fn from_sorted_indices_with_cap(
+        total_rows: usize,
+        mut indices: impl Iterator<Item = usize>,
+    ) -> (Self, usize) {
+        // Equivalent to keeping `runs <= 1 || runs * 128 <= total_rows`: adding
+        // a new disjoint run when `ranges.len() == max_ranges` yields
+        // `runs = max_ranges + 1 > 1` with `runs * 128 > total_rows`.
+        let max_ranges = (total_rows / 128).max(1);
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        while let Some(idx) = indices.next() {
+            debug_assert!(idx < total_rows);
+            if let Some(last) = ranges.last_mut()
+                && last.end == idx
+            {
+                last.end = idx + 1;
+                continue;
+            }
+            if ranges.len() == max_ranges {
+                let max_ranges_cap = ranges.capacity();
+                let mut builder = BitBuilder::new(total_rows);
+                let mut at = 0usize;
+                for r in ranges {
+                    builder.append_n(r.start - at, false);
+                    builder.append_n(r.len(), true);
+                    at = r.end;
+                }
+                let mut run_start = idx;
+                let mut run_end = idx + 1;
+                for next_idx in indices {
+                    debug_assert!(next_idx >= run_end && next_idx < total_rows);
+                    if next_idx != run_end {
+                        builder.append_n(run_start - at, false);
+                        builder.append_n(run_end - run_start, true);
+                        at = run_end;
+                        run_start = next_idx;
+                    }
+                    run_end = next_idx + 1;
+                }
+                builder.append_n(run_start - at, false);
+                builder.append_n(run_end - run_start, true);
+                at = run_end;
+                builder.append_n(total_rows - at, false);
+                return (Self::from_bit_buf(builder.finish_bit_buf()), max_ranges_cap);
+            }
+            ranges.push(idx..idx + 1);
+        }
+        let max_ranges_cap = ranges.capacity();
+        (
+            Self::from_normalized_ranges(total_rows, ranges),
+            max_ranges_cap,
+        )
+    }
+
+    /// Complements strictly ascending row-group-local `excluded` indices
+    /// (`< total_rows`) into a [`RowSelection`], switching directly to a
+    /// `Bitmap` once the surviving run count crosses the 16-byte-per-range vs
+    /// 1-bit-per-row break-even (`runs > 1 && runs * 128 > total_rows`).
+    pub(crate) fn from_excluded_sorted_indices(
+        total_rows: usize,
+        excluded: impl Iterator<Item = usize>,
+    ) -> Self {
+        Self::from_excluded_sorted_indices_with_cap(total_rows, excluded).0
+    }
+
+    /// Streaming implementation of [`Self::from_excluded_sorted_indices`] that
+    /// also returns the peak temporary `Vec<Range<usize>>` capacity for tests.
+    pub(crate) fn from_excluded_sorted_indices_with_cap(
+        total_rows: usize,
+        mut excluded: impl Iterator<Item = usize>,
+    ) -> (Self, usize) {
+        if total_rows == 0 {
+            return (Self::none(0), 0);
+        }
+        let max_ranges = (total_rows / 128).max(1);
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        let mut at = 0usize;
+        while let Some(idx) = excluded.next() {
+            debug_assert!(idx >= at && idx < total_rows);
+            if idx > at {
+                if ranges.len() == max_ranges {
+                    return spill_excluded_to_bitmap(
+                        total_rows,
+                        ranges,
+                        at..idx,
+                        idx + 1,
+                        excluded,
+                    );
+                }
+                ranges.push(at..idx);
+            }
+            at = idx + 1;
+        }
+        if at < total_rows {
+            if ranges.len() == max_ranges {
+                return spill_excluded_to_bitmap(
+                    total_rows,
+                    ranges,
+                    at..total_rows,
+                    total_rows,
+                    std::iter::empty(),
+                );
+            }
+            ranges.push(at..total_rows);
+        }
+        let max_ranges_cap = ranges.capacity();
+        (
+            Self::from_normalized_ranges(total_rows, ranges),
+            max_ranges_cap,
+        )
     }
 
     /// The rows set in `mask`, in its logical bit window.
@@ -732,6 +958,84 @@ impl RowSelection {
         }
         Self::from_normalized_ranges(total_rows, ranges)
     }
+}
+
+/// Returns sorted, non-empty, non-adjacent surviving ranges in `zero..total`
+/// obtained by excluding `ranges` (clamped to `zero..total`; empty and
+/// inverted ranges are ignored).
+pub(crate) fn complement_ranges<T: Ord + Copy>(
+    ranges: Vec<Range<T>>,
+    zero: T,
+    total: T,
+) -> Vec<Range<T>> {
+    if total <= zero {
+        return Vec::new();
+    }
+    let mut clamped: Vec<Range<T>> = ranges
+        .into_iter()
+        .map(|r| r.start..r.end.min(total))
+        .filter(|r| r.start < r.end)
+        .collect();
+    if clamped.is_empty() {
+        return vec![zero..total];
+    }
+    if clamped.len() > 1 {
+        clamped.sort_unstable_by_key(|r| r.start);
+    }
+    let mut surviving = Vec::new();
+    let mut cursor = zero;
+    for r in clamped {
+        if r.start > cursor {
+            surviving.push(cursor..r.start);
+        }
+        if r.end > cursor {
+            cursor = r.end;
+        }
+    }
+    if cursor < total {
+        surviving.push(cursor..total);
+    }
+    surviving
+}
+
+fn spill_excluded_to_bitmap(
+    total_rows: usize,
+    ranges: Vec<Range<usize>>,
+    first_run: Range<usize>,
+    next_at: usize,
+    rest: impl Iterator<Item = usize>,
+) -> (RowSelection, usize) {
+    let max_ranges_cap = ranges.capacity();
+    let mut builder = BitBuilder::new(total_rows);
+    let mut written = 0usize;
+    for r in ranges {
+        builder.append_n(r.start - written, false);
+        builder.append_n(r.len(), true);
+        written = r.end;
+    }
+    builder.append_n(first_run.start - written, false);
+    builder.append_n(first_run.len(), true);
+    written = first_run.end;
+    let mut cur = next_at;
+    for idx in rest {
+        debug_assert!(idx >= cur && idx < total_rows);
+        if idx > cur {
+            builder.append_n(cur - written, false);
+            builder.append_n(idx - cur, true);
+            written = idx;
+        }
+        cur = idx + 1;
+    }
+    if cur < total_rows {
+        builder.append_n(cur - written, false);
+        builder.append_n(total_rows - cur, true);
+    } else {
+        builder.append_n(total_rows - written, false);
+    }
+    (
+        RowSelection::from_bit_buf(builder.finish_bit_buf()),
+        max_ranges_cap,
+    )
 }
 
 /// Whether `buf` has at least one set bit inside `range` (clamped by caller to `0..buf.len()`).
