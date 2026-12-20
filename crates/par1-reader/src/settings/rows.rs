@@ -24,6 +24,14 @@ pub(crate) enum RowsRepr {
     Indices(Vec<u64>),
     /// File-wide selection bitmap (length must equal `file_rows`).
     Mask(BitBuf),
+    /// File-wide row ranges to exclude (clamped, sorted, merged, and complemented on bind).
+    ExcludeRanges(Vec<Range<u64>>),
+    /// File-wide 0-based row indices to exclude (validated `< file_rows`, sorted,
+    /// deduplicated, and complemented on bind).
+    ExcludeIndices(Vec<u64>),
+    /// File-wide exclusion bitmap (bit `i == true` excludes file row `i`; length
+    /// must equal `file_rows`).
+    ExcludeMask(BitBuf),
     /// Physical row groups in caller order (duplicates allowed), every row of each.
     RowGroups(Vec<usize>),
     /// Explicit row-group entries constructed via [`RowsBuilder`].
@@ -48,6 +56,9 @@ pub(crate) enum GroupRowsRepr {
     Ranges(Vec<Range<usize>>),
     Indices(Vec<usize>),
     Mask(BitBuf),
+    ExcludeRanges(Vec<Range<usize>>),
+    ExcludeIndices(Vec<usize>),
+    ExcludeMask(BitBuf),
 }
 
 /// The rows of a Parquet file to read, passed to
@@ -63,12 +74,16 @@ pub(crate) enum GroupRowsRepr {
 /// Constructors fall into two models:
 ///
 /// - **File-coordinate selection** ([`Self::range`], [`Self::ranges`],
-///   [`Self::indices`], [`Self::mask`]): addresses 0-based original file rows
-///   in file order. Row groups with zero selected rows are omitted from the
-///   plan (they do not emit [`ScanPoll::RowGroupSkipped`](crate::ScanPoll::RowGroupSkipped)).
+///   [`Self::indices`], [`Self::mask`], [`Self::exclude_ranges`],
+///   [`Self::exclude_indices`], [`Self::exclude_mask`]): addresses 0-based
+///   original file rows in file order. Exclusion constructors select the
+///   complement of the named rows and compile sparse exclusions directly into
+///   surviving runs without allocating a file-sized bitmap. Row groups with
+///   zero surviving rows are omitted from the plan (they decode zero column
+///   chunks and do not emit [`ScanPoll::RowGroupSkipped`](crate::ScanPoll::RowGroupSkipped)).
 ///   Ranges past the end of the file are clamped, while out-of-bounds
-///   `indices` or a mismatched `mask` length fail
-///   [`ParquetFile::scan`](crate::ParquetFile::scan) with
+///   `indices`/`exclude_indices` or a mismatched `mask`/`exclude_mask` length
+///   fail [`ParquetFile::scan`](crate::ParquetFile::scan) with
 ///   [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
 /// - **Explicit row-group scheduling** ([`Self::row_group`],
 ///   [`Self::row_groups`], [`Self::builder`]): schedules physical row-group
@@ -84,6 +99,7 @@ pub(crate) enum GroupRowsRepr {
 /// use par1_reader::Rows;
 ///
 /// let file_slice = Rows::range(800..1200);
+/// let deleted = Rows::exclude_indices([5, 42, 10_000]);
 /// let groups = Rows::row_groups([2, 0, 2]);
 /// let per_group = Rows::builder()
 ///     .row_group(0, ..)
@@ -91,7 +107,7 @@ pub(crate) enum GroupRowsRepr {
 ///     .row_group(2, [0..10, 20..30])
 ///     .row_group_unfiltered(5, ..)
 ///     .build();
-/// # let _ = (file_slice, groups, per_group);
+/// # let _ = (file_slice, deleted, groups, per_group);
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Rows {
@@ -149,6 +165,45 @@ impl Rows {
     pub fn mask(mask: BitBuf) -> Self {
         Self {
             repr: RowsRepr::Mask(mask),
+        }
+    }
+
+    /// All original file rows except those falling inside any range of `ranges`.
+    ///
+    /// Excluded ranges are clamped to `0..file_rows`, sorted, and merged on bind;
+    /// empty or inverted ranges are ignored. Completely excluded row groups are
+    /// omitted from the scan plan without decoding column chunks.
+    pub fn exclude_ranges(ranges: impl IntoIterator<Item = Range<u64>>) -> Self {
+        Self {
+            repr: RowsRepr::ExcludeRanges(ranges.into_iter().collect()),
+        }
+    }
+
+    /// All original file rows except the 0-based file row indices in `indices`.
+    ///
+    /// Indices are sorted, deduplicated, and complemented into surviving runs on
+    /// bind without allocating a file-sized bitmap. Completely excluded row
+    /// groups are omitted from the scan plan without decoding column chunks. Any
+    /// index `>= file_rows` fails [`ParquetFile::scan`](crate::ParquetFile::scan)
+    /// with [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    pub fn exclude_indices(indices: impl IntoIterator<Item = u64>) -> Self {
+        Self {
+            repr: RowsRepr::ExcludeIndices(indices.into_iter().collect()),
+        }
+    }
+
+    /// All original file rows whose bit in `mask` is `false` (bit `i == true`
+    /// excludes file row `i`).
+    ///
+    /// Respects any bit offset on `mask`. Completely excluded row groups are
+    /// omitted from the scan plan without decoding column chunks. The mask
+    /// length must equal the file's total row count; otherwise
+    /// [`ParquetFile::scan`](crate::ParquetFile::scan) returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    #[inline]
+    pub fn exclude_mask(mask: BitBuf) -> Self {
+        Self {
+            repr: RowsRepr::ExcludeMask(mask),
         }
     }
 
@@ -345,6 +400,46 @@ impl GroupRows {
         }
     }
 
+    /// All rows in the row group except those falling inside any 0-based
+    /// row-group-local range of `ranges`.
+    ///
+    /// Excluded ranges are clamped to `0..rg_rows`, sorted, and merged on bind;
+    /// empty or inverted ranges are ignored. An explicit entry whose rows are
+    /// all excluded reports [`SkipReason::Empty`](crate::SkipReason::Empty).
+    pub fn exclude_ranges(ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
+        Self {
+            repr: GroupRowsRepr::ExcludeRanges(ranges.into_iter().collect()),
+        }
+    }
+
+    /// All rows in the row group except the 0-based row-group-local `indices`.
+    ///
+    /// Indices are sorted, deduplicated, and complemented into surviving runs on
+    /// bind. Any index `>= rg_rows` fails [`ParquetFile::scan`](crate::ParquetFile::scan)
+    /// with [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// An explicit entry whose rows are all excluded reports
+    /// [`SkipReason::Empty`](crate::SkipReason::Empty).
+    pub fn exclude_indices(indices: impl IntoIterator<Item = usize>) -> Self {
+        Self {
+            repr: GroupRowsRepr::ExcludeIndices(indices.into_iter().collect()),
+        }
+    }
+
+    /// All rows in the row group whose bit in `mask` is `false` (bit
+    /// `i == true` excludes row-group-local row `i`).
+    ///
+    /// Respects any bit offset on `mask`. Its length must match `rg_rows`;
+    /// otherwise [`ParquetFile::scan`](crate::ParquetFile::scan) returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// An explicit entry whose rows are all excluded reports
+    /// [`SkipReason::Empty`](crate::SkipReason::Empty).
+    #[inline]
+    pub fn exclude_mask(mask: BitBuf) -> Self {
+        Self {
+            repr: GroupRowsRepr::ExcludeMask(mask),
+        }
+    }
+
     /// Moves out the internal representation during read-plan binding.
     #[inline]
     pub(crate) fn into_repr(self) -> GroupRowsRepr {
@@ -470,5 +565,63 @@ impl IntoGroupRows for BitBuf {
     #[inline]
     fn into_group_rows(self) -> GroupRows {
         GroupRows::mask(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use par1_ir::BitBuilder;
+
+    use super::*;
+
+    #[test]
+    fn exclude_constructors_store_expected_representations() {
+        assert!(matches!(
+            Rows::exclude_indices([5, 1, 5]).into_repr(),
+            RowsRepr::ExcludeIndices(v) if v == vec![5, 1, 5]
+        ));
+        assert!(matches!(
+            Rows::exclude_ranges([10..20, 0..3]).into_repr(),
+            RowsRepr::ExcludeRanges(v) if v == vec![10..20, 0..3]
+        ));
+        let mut b = BitBuilder::new(4);
+        b.append_slice(&[true, false, true, false]);
+        let buf = b.finish_bit_buf();
+        assert!(matches!(
+            Rows::exclude_mask(buf.clone()).into_repr(),
+            RowsRepr::ExcludeMask(m) if m.len() == 4
+        ));
+
+        assert!(matches!(
+            GroupRows::exclude_indices([3, 0, 3]).into_repr(),
+            GroupRowsRepr::ExcludeIndices(v) if v == vec![3, 0, 3]
+        ));
+        assert!(matches!(
+            GroupRows::exclude_ranges([2..5, 8..9]).into_repr(),
+            GroupRowsRepr::ExcludeRanges(v) if v == vec![2..5, 8..9]
+        ));
+        assert!(matches!(
+            GroupRows::exclude_mask(buf).into_repr(),
+            GroupRowsRepr::ExcludeMask(m) if m.len() == 4
+        ));
+
+        let built = Rows::builder()
+            .row_group(0, GroupRows::exclude_indices([1, 2]))
+            .row_group_unfiltered(1, GroupRows::exclude_ranges(std::iter::once(0..4)))
+            .build();
+        let RowsRepr::Entries(entries) = built.into_repr() else {
+            panic!("expected RowsRepr::Entries");
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].apply_filters);
+        assert!(!entries[1].apply_filters);
+        assert!(matches!(
+            entries[0].rows.clone().into_repr(),
+            GroupRowsRepr::ExcludeIndices(_)
+        ));
+        assert!(matches!(
+            entries[1].rows.clone().into_repr(),
+            GroupRowsRepr::ExcludeRanges(_)
+        ));
     }
 }
