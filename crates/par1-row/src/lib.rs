@@ -143,6 +143,7 @@ use par1_ir::{IrBatch, IrColumn};
 pub use cols::{BytesColType, Col, IntoColScalar, OpaqueCol, ParquetEnumStr, ParquetFieldCol};
 #[cfg(feature = "derive")]
 pub use par1_derive::{ParquetRead, ParquetRow, ParquetSchema, ParquetWrite};
+pub use par1_format::F16;
 pub use par1_format::errors::{ParquetError, Result};
 pub use par1_ir::pred;
 pub use par1_ir::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue, col};
@@ -162,6 +163,7 @@ pub mod __rt {
     use std::sync::Arc;
 
     pub use par1_format as format;
+    pub use par1_format::F16;
     pub use par1_format::errors::{ParquetError, Result};
     pub use par1_ir as ir;
     use par1_ir::schema::{IrField, IrSchema, IrType};
@@ -1059,7 +1061,9 @@ impl<'a, T: UuidRead<'a>> UuidRead<'a> for Option<T> {
 /// Compile-time check for `#[parquet(float16)]` (`IrType::Float16`, stored as
 /// raw IEEE 754 binary16 bit patterns).
 ///
-/// Implemented for `u16` and `Option<u16>`.
+/// Implemented for `u16` and `Option<u16>`. Derived `<Struct>Cols` handles for
+/// `#[parquet(float16)]` fields have type [`Col<F16>`](Col), accepting [`F16`],
+/// raw IEEE 754 binary16 `u16` bits, `f32`, and `f64` literals in filters.
 pub trait Float16Target: ParquetType {}
 impl Float16Target for u16 {}
 impl Float16Target for Option<u16> {}

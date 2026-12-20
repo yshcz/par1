@@ -1190,3 +1190,219 @@ fn decimal_precision_bounds_roundtrip_and_reject_overflow() -> Result<()> {
 
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct Float16Inner {
+    #[parquet(float16)]
+    score: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct Float16Row {
+    id: i32,
+    #[parquet(float16, field_id = 11, bloom)]
+    val: u16,
+    #[parquet(float16)]
+    opt: Option<u16>,
+    inner: Float16Inner,
+}
+
+#[test]
+fn float16_cols_filters_and_pruning_match_ieee754_semantics() -> Result<()> {
+    use par1::row::{F16, RowReader, RowWriter, write_options};
+
+    // Row groups split every 3 rows so row-group statistics, page indexes,
+    // and Bloom filters all exercise Float16 pruning.
+    let rows = vec![
+        Float16Row {
+            id: 0,
+            val: 0xfc00, // -inf
+            opt: Some(0xfc00),
+            inner: Float16Inner {
+                score: Some(0xc000),
+            }, // -2.0
+        },
+        Float16Row {
+            id: 1,
+            val: 0xc000,       // -2.0
+            opt: Some(0xbc00), // -1.0
+            inner: Float16Inner {
+                score: Some(0x8000),
+            }, // -0.0
+        },
+        Float16Row {
+            id: 2,
+            val: 0xbc00, // -1.0
+            opt: None,
+            inner: Float16Inner { score: None },
+        },
+        Float16Row {
+            id: 3,
+            val: 0x8000,       // -0.0
+            opt: Some(0x0000), // +0.0
+            inner: Float16Inner {
+                score: Some(0x0000),
+            }, // +0.0
+        },
+        Float16Row {
+            id: 4,
+            val: 0x0000,       // +0.0
+            opt: Some(0x3c00), // 1.0
+            inner: Float16Inner {
+                score: Some(0x3c00),
+            }, // 1.0
+        },
+        Float16Row {
+            id: 5,
+            val: 0x3c00,       // 1.0
+            opt: Some(0x4000), // 2.0
+            inner: Float16Inner {
+                score: Some(0x4000),
+            }, // 2.0
+        },
+        Float16Row {
+            id: 6,
+            val: 0x4000,       // 2.0
+            opt: Some(0x7c00), // +inf
+            inner: Float16Inner {
+                score: Some(0x7c00),
+            }, // +inf
+        },
+        Float16Row {
+            id: 7,
+            val: 0x7c00,       // +inf
+            opt: Some(0x7e00), // NaN
+            inner: Float16Inner {
+                score: Some(0x7e00),
+            }, // NaN
+        },
+        Float16Row {
+            id: 8,
+            val: 0x7e00, // NaN
+            opt: None,
+            inner: Float16Inner { score: None },
+        },
+    ];
+
+    let opts = write_options::<Float16Row>()
+        .with_max_row_group_rows(Some(3))
+        .with_data_page_rows(2)
+        .with_bloom_filter_for_dictionary(true);
+    let mut writer = RowWriter::<Float16Row, _>::try_new_with(Vec::new(), opts)?;
+    writer.write_slice(&rows)?;
+    let (meta, buf) = writer.finish_into_inner()?;
+    assert_eq!(meta.row_groups().len(), 3);
+    let bytes = Bytes::from(buf);
+
+    let read_ids = |filter: par1::Filter| -> Result<Vec<i32>> {
+        let reader = RowReader::<Float16Row, _>::open_with(
+            bytes.clone(),
+            ScanOptions::new().with_filter(filter),
+        )?;
+        reader.map(|r| Ok(r?.id)).collect::<Result<Vec<_>>>()
+    };
+
+    let c = Float16Row::cols();
+    assert_eq!(c.val.field_id(), Some(11));
+    assert_eq!(c.opt.path(), Some(&["opt".to_string()][..]));
+    assert_eq!(
+        c.inner.score.path(),
+        Some(&["inner".to_string(), "score".to_string()][..])
+    );
+
+    // Unfiltered baseline.
+    let all: Vec<Float16Row> = read_from_bytes(bytes.clone())?;
+    assert_eq!(all, rows);
+
+    // eq with u16 raw bits, F16, &F16, f32, f64, and unsuffixed literals.
+    let one_f16 = F16::from_bits(0x3c00);
+    let one_f16_ref: &F16 = &one_f16;
+    assert_eq!(read_ids(c.val.eq(0x3c00u16).into())?, vec![5]);
+    assert_eq!(read_ids(c.val.eq(0x3c00).into())?, vec![5]);
+    assert_eq!(read_ids(c.val.eq(one_f16).into())?, vec![5]);
+    assert_eq!(read_ids(c.val.eq(one_f16_ref).into())?, vec![5]);
+    assert_eq!(read_ids(c.val.eq(1.0_f32).into())?, vec![5]);
+    assert_eq!(read_ids(c.val.eq(1.0_f64).into())?, vec![5]);
+    assert_eq!(read_ids(c.val.eq(1.0).into())?, vec![5]);
+
+    // -0.0 == +0.0 under SQL IEEE-754 float semantics.
+    assert_eq!(read_ids(c.val.eq(0x0000u16).into())?, vec![3, 4]);
+    assert_eq!(read_ids(c.val.eq(F16::NEG_ZERO).into())?, vec![3, 4]);
+    assert_eq!(read_ids(c.val.eq(-0.0_f64).into())?, vec![3, 4]);
+
+    // NaN never matches eq or range; ne matches everything except NaN? (In SQL
+    // IEEE-754 float semantics: NaN != x is true for non-NaN, and NaN != NaN is true.)
+    assert_eq!(read_ids(c.val.eq(0x7e00u16).into())?, Vec::<i32>::new());
+    assert_eq!(read_ids(c.val.eq(f64::NAN).into())?, Vec::<i32>::new());
+    assert_eq!(
+        read_ids(c.val.ne(0x3c00u16).into())?,
+        vec![0, 1, 2, 3, 4, 6, 7, 8]
+    );
+    assert_eq!(
+        read_ids(c.val.ne(0x7e00u16).into())?,
+        vec![0, 1, 2, 3, 4, 5, 6, 7, 8]
+    );
+
+    // Ordering (verifies negative half-floats sort below +0.0, unlike unsigned u16!).
+    assert_eq!(read_ids(c.val.lt(0x0000u16).into())?, vec![0, 1, 2]);
+    assert_eq!(read_ids(c.val.le(0xbc00u16).into())?, vec![0, 1, 2]);
+    assert_eq!(read_ids(c.val.gt(0x0000u16).into())?, vec![5, 6, 7]);
+    assert_eq!(
+        read_ids(c.val.ge(F16::from_bits(0x3c00)).into())?,
+        vec![5, 6, 7]
+    );
+    assert_eq!(read_ids(c.val.gt(1.5_f32).into())?, vec![6, 7]);
+    assert_eq!(
+        read_ids(c.val.between(0xbc00u16, 0x3c00u16).into())?,
+        vec![2, 3, 4, 5]
+    );
+    assert_eq!(
+        read_ids(c.val.in_range(-1.0_f64..2.0_f64).into())?,
+        vec![2, 3, 4, 5]
+    );
+
+    // is_in / not_in.
+    assert_eq!(
+        read_ids(c.val.is_in([0xbc00u16, 0x4000u16]).into())?,
+        vec![2, 6]
+    );
+    assert_eq!(
+        read_ids(c.val.is_in([F16::NEG_INFINITY, F16::INFINITY]).into())?,
+        vec![0, 7]
+    );
+    assert_eq!(
+        read_ids(c.val.not_in([0x0000u16, 0x3c00u16, 0x4000u16]).into())?,
+        vec![0, 1, 2, 7, 8]
+    );
+
+    // Optional Float16 column: NULL exclusion, or_null, is_null, is_not_null.
+    assert_eq!(read_ids(c.opt.is_null().into())?, vec![2, 8]);
+    assert_eq!(
+        read_ids(c.opt.is_not_null().into())?,
+        vec![0, 1, 3, 4, 5, 6, 7]
+    );
+    assert_eq!(read_ids(c.opt.ge(1.0_f64).into())?, vec![4, 5, 6]);
+    assert_eq!(
+        read_ids(c.opt.ge(1.0_f64).or_null().into())?,
+        vec![2, 4, 5, 6, 8]
+    );
+
+    // Nested struct Float16 column.
+    assert_eq!(read_ids(c.inner.score.eq(0x0000u16).into())?, vec![1, 3]);
+    assert_eq!(read_ids(c.inner.score.gt(1.0_f32).into())?, vec![5, 6]);
+    assert_eq!(read_ids(c.inner.score.is_null().into())?, vec![2, 8]);
+
+    // Confirm row-group pruning actually skips non-matching row groups.
+    let file = ParquetFile::open(&bytes, OpenOptions::default())?;
+    let mut reader = file
+        .scan(ScanOptions::new().with_filter(c.val.eq(0x4000u16)))?
+        .into_reader(bytes);
+    let mut total_rows = 0usize;
+    for batch in &mut reader {
+        total_rows += batch?.num_rows();
+    }
+    assert_eq!(total_rows, 1);
+    assert!(reader.metrics().row_groups_pruned >= 2);
+
+    Ok(())
+}

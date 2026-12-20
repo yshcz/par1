@@ -11,6 +11,7 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use par1_format::F16;
 
 use crate::ParquetListElement;
 use crate::pred::{ColumnCondition, ColumnSelector, Predicate, ScalarValue};
@@ -48,8 +49,10 @@ enum FieldKey {
 /// byte (binary) with no escape character (`escape: None`).
 ///
 /// Derived unit enums accept enum values and references directly via
-/// [`ParquetEnumStr`]; with the `uuid`, `jiff`, or `chrono` features enabled,
-/// handles also accept `uuid::Uuid` and temporal values by value or reference.
+/// [`ParquetEnumStr`]; `#[parquet(float16)]` fields expose [`Col<F16>`]
+/// accepting [`F16`], raw binary16 `u16` bits, `f32`, and `f64` literals; with
+/// the `uuid`, `jiff`, or `chrono` features enabled, handles also accept
+/// `uuid::Uuid` and temporal values by value or reference.
 ///
 /// # Example
 ///
@@ -447,6 +450,7 @@ impl_scalar_field_col!(
     u32     => u32,
     u64     => u64,
     i128    => i128,
+    F16     => F16,
     f32     => f32,
     f64     => f64,
     String  => String,
@@ -556,6 +560,11 @@ impl_scalar_conv!(
     u32     => u32     : |v| ScalarValue::Int64(i64::from(v)),
     u64     => u64     : |v| ScalarValue::Int128(i128::from(v)),
     i128    => i128    : |v| ScalarValue::Int128(v),
+    F16     => F16     : |v| ScalarValue::Bytes(Bytes::copy_from_slice(&v.to_le_bytes())),
+    &F16    => F16     : |v| ScalarValue::Bytes(Bytes::copy_from_slice(&v.to_le_bytes())),
+    u16     => F16     : |v| ScalarValue::Bytes(Bytes::copy_from_slice(&v.to_le_bytes())),
+    f32     => F16     : |v| ScalarValue::Float32(v),
+    f64     => F16     : |v| ScalarValue::Float64(v),
     f32     => f32     : |v| ScalarValue::Float32(v),
     f64     => f64     : |v| ScalarValue::Float64(v),
     &str    => String  : |v| ScalarValue::Bytes(Bytes::copy_from_slice(v.as_bytes())),
@@ -593,5 +602,41 @@ impl<const N: usize> IntoColScalar<[u8; N]> for [u8; N] {
 impl<const N: usize> IntoColScalar<[u8; N]> for &[u8; N] {
     fn into_scalar(self) -> ScalarValue {
         ScalarValue::Bytes(Bytes::copy_from_slice(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float16_col_converts_f16_bits_and_floats_to_float_scalars() {
+        let c: Col<F16> = Col::from_path(vec!["val".to_string()]);
+        let one_bits: u16 = 0x3c00;
+        let one_f16 = F16::from_bits(one_bits);
+        let one_ref: &F16 = &one_f16;
+        let expected_le = ScalarValue::Bytes(Bytes::copy_from_slice(&one_bits.to_le_bytes()));
+
+        assert_eq!(c.eq(one_f16).pred, Predicate::Eq(expected_le.clone()));
+        assert_eq!(c.eq(one_ref).pred, Predicate::Eq(expected_le.clone()));
+        assert_eq!(c.eq(one_bits).pred, Predicate::Eq(expected_le.clone()));
+        // Unsuffixed integer infers to u16 (the sole integer impl for F16).
+        assert_eq!(c.eq(0x3c00).pred, Predicate::Eq(expected_le));
+        assert_eq!(
+            c.gt(1.5_f32).pred,
+            Predicate::Range {
+                lower: Some((ScalarValue::Float32(1.5), false)),
+                upper: None,
+            }
+        );
+        assert_eq!(
+            c.le(-2.0_f64).pred,
+            Predicate::Range {
+                lower: None,
+                upper: Some((ScalarValue::Float64(-2.0), true)),
+            }
+        );
+        // Unsuffixed float falls back to f64.
+        assert_eq!(c.eq(1.0).pred, Predicate::Eq(ScalarValue::Float64(1.0)));
     }
 }
