@@ -7,7 +7,7 @@
 //!
 //! # Export groups
 //!
-//! - Core builders: [`PrimitiveBuilder`], [`BoolBuilder`],
+//! - Core builders: [`PrimitiveBuilder`], [`DecimalBuilder`], [`BoolBuilder`],
 //!   [`OffsetBytesBuilder`] ([`StrBuilder`], [`BytesBuilder`]),
 //!   [`FixedBytesBuilder`], [`OptionBuilder`], [`ListBuilder`], and
 //!   [`MapBuilder`].
@@ -64,8 +64,8 @@ mod temporal;
 mod uuid;
 
 pub use builders::{
-    BoolBuilder, BytesBuilder, FixedBytesBuilder, ListBuilder, MapBuilder, OffsetBytesBuilder,
-    OptionBuilder, PrimitiveBuilder, StrBuilder,
+    BoolBuilder, BytesBuilder, DecimalBuilder, FixedBytesBuilder, ListBuilder, MapBuilder,
+    OffsetBytesBuilder, OptionBuilder, PrimitiveBuilder, StrBuilder,
 };
 pub use readers::{
     BoolReader, BytesReader, DecimalReader, FixedBytesReader, ListReader, MapReader, OptionReader,
