@@ -786,3 +786,471 @@ fn non_utc_iana_tz_roundtrips_filters_and_enforces_utc_vs_naive() {
         "naive file into IANA tz Timestamp",
     );
 }
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct ChronoLeapFilterRow {
+    id: i32,
+    #[parquet(time_ms, bloom)]
+    t_ms: Option<NaiveTime>,
+    #[parquet(time_us)]
+    t_us: NaiveTime,
+    #[parquet(time_ns)]
+    t_ns: NaiveTime,
+    #[parquet(timestamp_ms, bloom)]
+    dt_ms: Option<NaiveDateTime>,
+    #[parquet(timestamp_us, bloom)]
+    ts_us: Option<DateTime<Utc>>,
+}
+
+#[test]
+fn chrono_leap_second_filters_never_panic_and_match_chrono_ordering() {
+    let dt = |y, m, d, h, min, s, ms| {
+        NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_milli_opt(h, min, s, ms)
+            .unwrap()
+    };
+    let utc = |y, m, d, h, min, s, ms| dt(y, m, d, h, min, s, ms).and_utc();
+    let tm = |h, m, s, ms| NaiveTime::from_hms_milli_opt(h, m, s, ms).unwrap();
+
+    let rows = vec![
+        ChronoLeapFilterRow {
+            id: 1,
+            t_ms: Some(tm(12, 34, 59, 0)),
+            t_us: tm(12, 34, 59, 0),
+            t_ns: tm(12, 34, 59, 0),
+            dt_ms: Some(dt(1969, 12, 31, 23, 59, 59, 999)),
+            ts_us: Some(utc(1969, 12, 31, 23, 59, 59, 999)),
+        },
+        ChronoLeapFilterRow {
+            id: 2,
+            t_ms: Some(tm(12, 34, 59, 999)),
+            t_us: tm(12, 34, 59, 999),
+            t_ns: tm(12, 34, 59, 999),
+            dt_ms: Some(dt(1970, 1, 1, 0, 0, 0, 0)),
+            ts_us: Some(utc(1970, 1, 1, 0, 0, 0, 0)),
+        },
+        ChronoLeapFilterRow {
+            id: 3,
+            t_ms: Some(tm(12, 35, 0, 0)),
+            t_us: tm(12, 35, 0, 0),
+            t_ns: tm(12, 35, 0, 0),
+            dt_ms: Some(dt(1970, 1, 1, 0, 0, 0, 500)),
+            ts_us: Some(utc(1970, 1, 1, 0, 0, 0, 500)),
+        },
+        ChronoLeapFilterRow {
+            id: 4,
+            t_ms: Some(tm(12, 35, 0, 500)),
+            t_us: tm(12, 35, 0, 500),
+            t_ns: tm(12, 35, 0, 500),
+            dt_ms: Some(dt(2016, 12, 31, 23, 59, 59, 999)),
+            ts_us: Some(utc(2016, 12, 31, 23, 59, 59, 999)),
+        },
+        ChronoLeapFilterRow {
+            id: 5,
+            t_ms: Some(tm(23, 59, 59, 999)),
+            t_us: tm(23, 59, 59, 999),
+            t_ns: tm(23, 59, 59, 999),
+            dt_ms: Some(dt(2017, 1, 1, 0, 0, 0, 0)),
+            ts_us: Some(utc(2017, 1, 1, 0, 0, 0, 0)),
+        },
+        ChronoLeapFilterRow {
+            id: 6,
+            t_ms: None,
+            t_us: tm(23, 59, 59, 500),
+            t_ns: tm(23, 59, 59, 500),
+            dt_ms: Some(dt(2017, 1, 1, 0, 0, 0, 500)),
+            ts_us: Some(utc(2017, 1, 1, 0, 0, 0, 500)),
+        },
+        ChronoLeapFilterRow {
+            id: 7,
+            t_ms: None,
+            t_us: tm(0, 0, 0, 0),
+            t_ns: tm(0, 0, 0, 0),
+            dt_ms: None,
+            ts_us: None,
+        },
+    ];
+    let bytes = write_to_bytes(&rows).unwrap();
+    let c = ChronoLeapFilterRow::cols();
+
+    let query_ids = |filter: par1::row::ColumnCondition| -> Vec<i32> {
+        RowReader::<ChronoLeapFilterRow, _>::open_with(
+            bytes.clone(),
+            ScanOptions::default().with_filter(filter),
+        )
+        .unwrap()
+        .map(|r| r.unwrap().id)
+        .collect()
+    };
+
+    // 1. End-of-day NaiveTime leap second (23:59:60.500): no panic, sound across ms/us/ns.
+    let eod_leap = tm(23, 59, 59, 1500);
+    let eod_leap_ref: &NaiveTime = &eod_leap;
+    assert_eq!(query_ids(c.t_ms.eq(eod_leap)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.t_ms.eq(eod_leap_ref).or_null()), vec![6, 7]);
+    assert_eq!(query_ids(c.t_ms.ne(eod_leap)), vec![1, 2, 3, 4, 5]);
+    assert_eq!(query_ids(c.t_ms.lt(eod_leap)), vec![1, 2, 3, 4, 5]);
+    assert_eq!(query_ids(c.t_ms.le(eod_leap)), vec![1, 2, 3, 4, 5]);
+    assert_eq!(query_ids(c.t_ms.gt(eod_leap)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.t_ms.ge(eod_leap)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.t_us.eq(eod_leap)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.t_us.lt(eod_leap)), vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(query_ids(c.t_ns.eq(eod_leap)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.t_ns.gt(eod_leap)), Vec::<i32>::new());
+
+    // 2. Mid-day NaiveTime leap second (12:34:60.500) must NOT alias 12:35:00.500 (row 4).
+    let mid_leap = tm(12, 34, 59, 1500);
+    assert_eq!(query_ids(c.t_ms.eq(mid_leap)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.t_ms.lt(mid_leap)), vec![1, 2]);
+    assert_eq!(query_ids(c.t_ms.le(mid_leap)), vec![1, 2]);
+    assert_eq!(query_ids(c.t_ms.gt(mid_leap)), vec![3, 4, 5]);
+    assert_eq!(query_ids(c.t_ms.ge(mid_leap)), vec![3, 4, 5]);
+    assert_eq!(
+        query_ids(c.t_ms.is_in([mid_leap, tm(12, 35, 0, 0)])),
+        vec![3]
+    );
+    assert_eq!(query_ids(c.t_ms.not_in([mid_leap])), vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        query_ids(c.t_ms.between(tm(12, 34, 59, 1100), tm(12, 34, 59, 1900))),
+        Vec::<i32>::new()
+    );
+    assert_eq!(
+        query_ids(c.t_ms.between(tm(12, 34, 59, 500), mid_leap)),
+        vec![2]
+    );
+    assert_eq!(query_ids(c.t_us.lt(mid_leap)), vec![1, 2, 7]);
+    assert_eq!(query_ids(c.t_ns.ge(mid_leap)), vec![3, 4, 5, 6]);
+
+    // 3. NaiveDateTime & DateTime<Utc> leap seconds (both pre-1970 and post-1970)
+    //    must never panic and never alias 1970-01-01T00:00:00.500 or 2017-01-01T00:00:00.500.
+    let pre_leap_dt = dt(1969, 12, 31, 23, 59, 59, 1500);
+    let post_leap_dt = dt(2016, 12, 31, 23, 59, 59, 1500);
+    assert_eq!(query_ids(c.dt_ms.eq(pre_leap_dt)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.dt_ms.lt(pre_leap_dt)), vec![1]);
+    assert_eq!(query_ids(c.dt_ms.ge(pre_leap_dt)), vec![2, 3, 4, 5, 6]);
+    assert_eq!(query_ids(c.dt_ms.eq(post_leap_dt)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.dt_ms.le(post_leap_dt)), vec![1, 2, 3, 4]);
+    assert_eq!(query_ids(c.dt_ms.gt(post_leap_dt)), vec![5, 6]);
+    assert_eq!(
+        query_ids(c.dt_ms.between(pre_leap_dt, post_leap_dt)),
+        vec![2, 3, 4]
+    );
+    assert_eq!(
+        query_ids(c.dt_ms.is_in([post_leap_dt, dt(2017, 1, 1, 0, 0, 0, 500)])),
+        vec![6]
+    );
+
+    let pre_leap_utc = pre_leap_dt.and_utc();
+    let post_leap_utc = post_leap_dt.and_utc();
+    assert_eq!(query_ids(c.ts_us.eq(pre_leap_utc)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.ts_us.lt(pre_leap_utc)), vec![1]);
+    assert_eq!(query_ids(c.ts_us.ge(pre_leap_utc)), vec![2, 3, 4, 5, 6]);
+    assert_eq!(query_ids(c.ts_us.eq(post_leap_utc)), Vec::<i32>::new());
+    assert_eq!(query_ids(c.ts_us.le(post_leap_utc)), vec![1, 2, 3, 4]);
+    assert_eq!(query_ids(c.ts_us.gt(post_leap_utc)), vec![5, 6]);
+    assert_eq!(
+        query_ids(c.ts_us.between(pre_leap_utc, post_leap_utc)),
+        vec![2, 3, 4]
+    );
+
+    // 4. Extreme chrono datetime bounds do not panic in IntoColScalar.
+    assert_eq!(
+        query_ids(c.dt_ms.gt(NaiveDateTime::MIN)),
+        vec![1, 2, 3, 4, 5, 6]
+    );
+    assert_eq!(query_ids(c.dt_ms.gt(NaiveDateTime::MAX)), Vec::<i32>::new());
+    assert_eq!(
+        query_ids(c.ts_us.lt(DateTime::<Utc>::MAX_UTC)),
+        vec![1, 2, 3, 4, 5, 6]
+    );
+    assert_eq!(
+        query_ids(c.ts_us.lt(DateTime::<Utc>::MIN_UTC)),
+        Vec::<i32>::new()
+    );
+
+    // 5. Standalone check_bloom_filter agrees: leap seconds are absent on matching columns
+    //    and error on mismatched UTC flags or non-matching column types.
+    let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+    let load_bloom = |leaf: usize| -> Sbbf {
+        let chunk = meta
+            .row_group(0)
+            .unwrap()
+            .column(ColumnSelector::leaf(leaf))
+            .unwrap();
+        let off = usize::try_from(chunk.bloom_filter_offset().unwrap()).unwrap();
+        let len = usize::try_from(chunk.bloom_filter_length().unwrap()).unwrap();
+        Sbbf::from_bytes(&bytes[off..off + len]).unwrap()
+    };
+    let time_bloom = load_bloom(1);
+    let dt_bloom = load_bloom(4);
+    let ts_bloom = load_bloom(5);
+    assert!(
+        !check_bloom_filter(
+            &time_bloom,
+            &ScalarValue::TimeLeapSecond { after_sec: 45_299 },
+            meta.parquet_schema().column(1),
+        )
+        .unwrap()
+    );
+    assert!(
+        !check_bloom_filter(
+            &dt_bloom,
+            &ScalarValue::TimestampLeapSecond {
+                after_sec: 1_483_228_799,
+                utc: false,
+            },
+            meta.parquet_schema().column(4),
+        )
+        .unwrap()
+    );
+    assert!(
+        !check_bloom_filter(
+            &ts_bloom,
+            &ScalarValue::TimestampLeapSecond {
+                after_sec: 1_483_228_799,
+                utc: true,
+            },
+            meta.parquet_schema().column(5),
+        )
+        .unwrap()
+    );
+    assert!(
+        check_bloom_filter(
+            &ts_bloom,
+            &ScalarValue::TimestampLeapSecond {
+                after_sec: 1_483_228_799,
+                utc: false,
+            },
+            meta.parquet_schema().column(5),
+        )
+        .is_err()
+    );
+    assert!(
+        check_bloom_filter(
+            &ts_bloom,
+            &ScalarValue::TimeLeapSecond { after_sec: 86_399 },
+            meta.parquet_schema().column(5),
+        )
+        .is_err()
+    );
+}
+
+#[derive(Debug, PartialEq, DeriveRead)]
+struct ReadChronoTime {
+    t: NaiveTime,
+}
+
+#[derive(Debug, PartialEq, DeriveRead)]
+struct ReadChronoOptTime {
+    t: Option<NaiveTime>,
+}
+
+#[derive(Debug, PartialEq, DeriveRead)]
+struct ReadChronoTimeUs {
+    #[parquet(time_us)]
+    t: NaiveTime,
+}
+
+#[derive(Debug, PartialEq, DeriveRead)]
+struct ReadJiffTime {
+    t: JiffTime,
+}
+
+#[derive(Debug, PartialEq, DeriveRead)]
+struct ReadJiffOptTime {
+    t: Option<JiffTime>,
+}
+
+#[derive(Debug, PartialEq, DeriveRead)]
+struct ReadRawTimeI64 {
+    t: i64,
+}
+
+#[test]
+fn naive_time_readers_reject_utc_adjusted_time_columns() {
+    use par1::ir::schema::{ADJUSTED_TO_UTC_META_KEY, TimeUnit};
+    use par1::writer::{ParquetWriter, WriteOptions};
+
+    let write_time_file = |ty: IrType, adjusted_to_utc: Option<&str>| -> Vec<u8> {
+        let mut field = IrField::new("t", ty.clone(), true);
+        if let Some(val) = adjusted_to_utc {
+            field
+                .metadata_mut()
+                .insert(ADJUSTED_TO_UTC_META_KEY.to_string(), val.to_string());
+        }
+        let schema = Arc::new(IrSchema::new(vec![field]));
+        let col = match ty {
+            IrType::Time32(_) => IrColumn::from_typed(
+                &ty,
+                par1::ir::IrBuf::from_vec(vec![3_600_000_i32]),
+                0,
+                1,
+                None,
+            )
+            .unwrap(),
+            IrType::Time64(_) => IrColumn::from_typed(
+                &ty,
+                par1::ir::IrBuf::from_vec(vec![3_600_000_000_i64]),
+                0,
+                1,
+                None,
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        };
+        let batch = IrBatch::try_new(schema.clone(), vec![col], 1).unwrap();
+        let mut out = Vec::new();
+        let mut writer =
+            ParquetWriter::try_new_with(&mut out, schema, WriteOptions::default()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        out
+    };
+
+    fn assert_invalid<T: std::fmt::Debug>(res: Result<Vec<T>, par1::ParquetError>, label: &str) {
+        let err = res.unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                par1::format::errors::ParquetErrorKind::InvalidInput(_)
+            ),
+            "{label}: expected InvalidInput, got {err:?}"
+        );
+    }
+
+    // 1. UTC-adjusted TIME (MILLIS, MICROS, NANOS) must be rejected by NaiveTime & JiffTime.
+    for (label, ty) in [
+        ("TIME(MILLIS, utc)", IrType::Time32(TimeUnit::Millisecond)),
+        ("TIME(MICROS, utc)", IrType::Time64(TimeUnit::Microsecond)),
+        ("TIME(NANOS, utc)", IrType::Time64(TimeUnit::Nanosecond)),
+    ] {
+        let bytes = write_time_file(ty.clone(), Some("true"));
+        assert_invalid(
+            read_from_bytes::<ReadChronoTime>(bytes.clone()),
+            &format!("NaiveTime on {label}"),
+        );
+        assert_invalid(
+            read_from_bytes::<ReadChronoOptTime>(bytes.clone()),
+            &format!("Option<NaiveTime> on {label}"),
+        );
+        assert_invalid(
+            read_from_bytes::<ReadJiffTime>(bytes.clone()),
+            &format!("JiffTime on {label}"),
+        );
+        assert_invalid(
+            read_from_bytes::<ReadJiffOptTime>(bytes.clone()),
+            &format!("Option<JiffTime> on {label}"),
+        );
+        if ty == IrType::Time64(TimeUnit::Microsecond) {
+            assert_invalid(
+                read_from_bytes::<ReadChronoTimeUs>(bytes.clone()),
+                "#[parquet(time_us)] NaiveTime on TIME(MICROS, utc)",
+            );
+            // Raw i64 still decodes the raw UTC tick count.
+            let raw: Vec<ReadRawTimeI64> = read_from_bytes(bytes).unwrap();
+            assert_eq!(raw, vec![ReadRawTimeI64 { t: 3_600_000_000 }]);
+        }
+    }
+
+    // 2. Naive TIME (absent metadata and explicit adjusted_to_utc = "false") reads cleanly.
+    for meta in [None, Some("false")] {
+        let bytes = write_time_file(IrType::Time64(TimeUnit::Microsecond), meta);
+        let as_chrono: Vec<ReadChronoTime> = read_from_bytes(bytes.clone()).unwrap();
+        assert_eq!(
+            as_chrono,
+            vec![ReadChronoTime {
+                t: NaiveTime::from_hms_opt(1, 0, 0).unwrap(),
+            }]
+        );
+        let as_jiff: Vec<ReadJiffTime> = read_from_bytes(bytes).unwrap();
+        assert_eq!(
+            as_jiff,
+            vec![ReadJiffTime {
+                t: time(1, 0, 0, 0),
+            }]
+        );
+    }
+
+    // 3. Dictionary-encoded UTC TIME batch is also rejected directly at bind.
+    let dict_vals = IrColumn::from_typed(
+        &IrType::Time64(TimeUnit::Microsecond),
+        par1::ir::IrBuf::from_vec(vec![3_600_000_000_i64]),
+        0,
+        1,
+        None,
+    )
+    .unwrap();
+    let dict = par1::ir::Dictionary::try_new(
+        par1::ir::DictKeys::U8(par1::ir::IrBuf::from_vec(vec![0u8])),
+        par1::ir::SharedDict::new(dict_vals),
+        0,
+        1,
+    )
+    .unwrap();
+    let mut dict_field = IrField::new(
+        "t",
+        IrType::Dict {
+            key: par1::ir::DictKey::U8,
+            value: Box::new(IrType::Time64(TimeUnit::Microsecond)),
+            ordered: false,
+        },
+        false,
+    );
+    dict_field
+        .metadata_mut()
+        .insert(ADJUSTED_TO_UTC_META_KEY.to_string(), "true".to_string());
+    let dict_batch = IrBatch::try_new(
+        Arc::new(IrSchema::new(vec![dict_field])),
+        vec![IrColumn::from_dict(dict, None).unwrap()],
+        1,
+    )
+    .unwrap();
+    assert!(ReadChronoTime::bind_batch(&dict_batch).is_err());
+    assert!(ReadJiffTime::bind_batch(&dict_batch).is_err());
+
+    // 4. Nested Vec<NaiveTime> / Vec<JiffTime> rejects UTC-adjusted TIME elements too.
+    #[derive(Debug, DeriveRead)]
+    struct ReadChronoTimeList {
+        #[expect(dead_code, reason = "read fails on UTC-adjusted TIME list element")]
+        ts: Vec<NaiveTime>,
+    }
+    #[derive(Debug, DeriveRead)]
+    struct ReadJiffTimeList {
+        #[expect(dead_code, reason = "read fails on UTC-adjusted TIME list element")]
+        ts: Vec<JiffTime>,
+    }
+    let mut elem_field = IrField::new("element", IrType::Time64(TimeUnit::Microsecond), false);
+    elem_field
+        .metadata_mut()
+        .insert(ADJUSTED_TO_UTC_META_KEY.to_string(), "true".to_string());
+    let list_field = IrField::new("ts", IrType::List(Box::new(elem_field)), false);
+    let list_schema = Arc::new(IrSchema::new(vec![list_field]));
+    let list_col = IrColumn::from_list(
+        par1::ir::Offsets::try_new(par1::ir::IrBuf::from_vec(vec![0i32, 1]), 0, 1).unwrap(),
+        IrColumn::from_typed(
+            &IrType::Time64(TimeUnit::Microsecond),
+            par1::ir::IrBuf::from_vec(vec![3_600_000_000_i64]),
+            0,
+            1,
+            None,
+        )
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    let list_batch = IrBatch::try_new(list_schema.clone(), vec![list_col], 1).unwrap();
+    let mut list_out = Vec::new();
+    let mut list_writer =
+        ParquetWriter::try_new_with(&mut list_out, list_schema, WriteOptions::default()).unwrap();
+    list_writer.write(&list_batch).unwrap();
+    list_writer.finish().unwrap();
+    assert_invalid(
+        read_from_bytes::<ReadChronoTimeList>(list_out.clone()),
+        "Vec<NaiveTime> on LIST<TIME(MICROS, utc)>",
+    );
+    assert_invalid(
+        read_from_bytes::<ReadJiffTimeList>(list_out),
+        "Vec<JiffTime> on LIST<TIME(MICROS, utc)>",
+    );
+}

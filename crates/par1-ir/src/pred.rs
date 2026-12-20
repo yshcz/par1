@@ -325,11 +325,36 @@ pub enum ScalarValue {
         /// Whether this timestamp represents a UTC-adjusted instant.
         utc: bool,
     },
+    /// A timestamp leap second strictly after `after_sec` and strictly before
+    /// `after_sec + 1` seconds relative to `1970-01-01T00:00:00`.
+    ///
+    /// Parquet `TIMESTAMP` columns cannot store leap seconds, so equality
+    /// predicates never match and ordered bounds tighten strictly between
+    /// `after_sec` and `after_sec + 1` (while still checking `utc` against the
+    /// column's UTC-adjustment flag).
+    TimestampLeapSecond {
+        /// Whole seconds relative to `1970-01-01T00:00:00` of the regular
+        /// second immediately preceding the leap second.
+        after_sec: i64,
+        /// Whether this timestamp represents a UTC-adjusted instant.
+        utc: bool,
+    },
     /// A wall-clock time of day in nanoseconds since midnight (`0..86_400_000_000_000`).
     ///
     /// Converted to the target `Time32` / `Time64` column's unit using exact
     /// Euclidean bound tightening during filter compilation.
     TimeNanos(i64),
+    /// A wall-clock leap second strictly after `after_sec` and strictly before
+    /// `after_sec + 1` seconds since midnight.
+    ///
+    /// Parquet `TIME` columns cannot store leap seconds, so equality predicates
+    /// never match and ordered bounds tighten strictly between `after_sec` and
+    /// `after_sec + 1`.
+    TimeLeapSecond {
+        /// Whole seconds since midnight of the regular second immediately
+        /// preceding the leap second (`0..86_400`).
+        after_sec: i64,
+    },
 }
 
 macro_rules! impl_from_scalar {

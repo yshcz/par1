@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::IrColumn;
-use par1_ir::schema::{IrField, IrType, TimeUnit};
+use par1_ir::schema::{IrField, IrType, TimeUnit, time_adjusted_to_utc};
 
 use super::readers::type_mismatch;
 use super::{PrimitiveBuilder, PrimitiveReader};
@@ -35,6 +35,8 @@ const NANOS_PER_DAY: i64 = 86_400 * NANOS_PER_SEC;
 mod sealed {
     use par1_format::errors::Result;
 
+    use crate::pred::ScalarValue;
+
     pub trait SubSecUnit {
         const SCALE: i128;
         const UNIT: par1_ir::schema::TimeUnit;
@@ -52,6 +54,7 @@ mod sealed {
         const LABEL: &'static str;
 
         fn to_nanos_since_midnight(&self) -> Result<i64>;
+        fn to_scalar(&self) -> ScalarValue;
         fn from_nanos_since_midnight(nanos: i64) -> Option<Self>;
     }
 
@@ -60,6 +63,7 @@ mod sealed {
         const UTC: bool;
 
         fn to_epoch_nanos(&self) -> Result<i128>;
+        fn to_scalar(&self) -> ScalarValue;
         fn from_epoch_nanos(nanos: i128) -> Option<Self>;
     }
 }
@@ -323,12 +327,14 @@ enum TimeReaderKind<'a> {
     },
 }
 
-/// Per-batch bound reader decoding `Time32` (`Second` or `Millisecond`) and
-/// `Time64` (`Microsecond` or `Nanosecond`) columns losslessly into `T`,
-/// including dictionary-encoded columns.
+/// Per-batch bound reader decoding timezone-naive `Time32` (`Second` or
+/// `Millisecond`) and `Time64` (`Microsecond` or `Nanosecond`) columns
+/// losslessly into `T`, including dictionary-encoded columns.
 ///
-/// Dispatches once on the column's [`TimeUnit`] during bind and widens to
-/// nanoseconds since midnight. Rejects values outside
+/// Rejects UTC-adjusted `TIME` columns (`adjusted_to_utc` truthy in field
+/// metadata) during bind so UTC-adjusted values are never silently decoded as
+/// local wall-clock times. Dispatches once on the column's [`TimeUnit`] during
+/// bind and widens to nanoseconds since midnight, rejecting values outside
 /// `0..86_400_000_000_000` ns (or `i64` scaling overflow) with
 /// [`ParquetError::invalid_input`].
 #[derive(Debug)]
@@ -340,6 +346,18 @@ pub struct TimeReader<'a, T> {
 
 impl<'a, T: TimeRepr> TimeReader<'a, T> {
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self> {
+        let ty = unwrap_dict(field.data_type());
+        if !matches!(ty, IrType::Time32(_) | IrType::Time64(_)) {
+            return Err(type_mismatch(field, T::LABEL));
+        }
+        if time_adjusted_to_utc(field.metadata()) {
+            return Err(ParquetError::invalid_input(format!(
+                "column {:?} is UTC-adjusted TIME ({:?}), which cannot be read as timezone-naive {}",
+                field.name(),
+                field.data_type(),
+                T::LABEL
+            )));
+        }
         let bind_i32 = || {
             PrimitiveReader::bind_with(field, column, T::LABEL, |ty, col| {
                 if matches!(ty, IrType::Time32(_)) {
@@ -358,7 +376,7 @@ impl<'a, T: TimeRepr> TimeReader<'a, T> {
                 }
             })
         };
-        let kind = match unwrap_dict(field.data_type()) {
+        let kind = match ty {
             IrType::Time32(TimeUnit::Second) => TimeReaderKind::I32 {
                 inner: bind_i32()?,
                 scale: NANOS_PER_SEC,
@@ -375,7 +393,7 @@ impl<'a, T: TimeRepr> TimeReader<'a, T> {
                 inner: bind_i64()?,
                 scale: 1,
             },
-            _ => return Err(type_mismatch(field, T::LABEL)),
+            _ => unreachable!("checked above"),
         };
         Ok(Self {
             name: field.name(),
@@ -633,10 +651,7 @@ macro_rules! impl_time_type {
 
         impl IntoColScalar<$ty> for $ty {
             fn into_scalar(self) -> ScalarValue {
-                let nanos = self
-                    .to_nanos_since_midnight()
-                    .expect("Parquet TIME predicates do not support leap seconds");
-                ScalarValue::TimeNanos(nanos)
+                self.to_scalar()
             }
         }
 
@@ -694,10 +709,7 @@ macro_rules! impl_timestamp_type {
 
         impl IntoColScalar<$ty> for $ty {
             fn into_scalar(self) -> ScalarValue {
-                let nanos = self
-                    .to_epoch_nanos()
-                    .expect("Parquet TIMESTAMP predicates do not support leap seconds");
-                ScalarValue::TimestampNanos { nanos, utc: $utc }
+                self.to_scalar()
             }
         }
 
@@ -716,9 +728,21 @@ mod jiff_impl {
     use par1_format::errors::Result;
 
     use super::{DateRepr, NANOS_PER_DAY, NANOS_PER_SEC, TimeRepr, TimestampRepr};
+    use crate::pred::ScalarValue;
 
     const UNIX_EPOCH_DATE: Date = date(1970, 1, 1);
     const SECS_PER_DAY: i64 = 86_400;
+
+    fn jiff_time_nanos(t: Time) -> i64 {
+        let secs = i64::from(t.hour()) * 3_600 + i64::from(t.minute()) * 60 + i64::from(t.second());
+        secs * NANOS_PER_SEC + i64::from(t.subsec_nanosecond())
+    }
+
+    fn jiff_datetime_nanos(dt: DateTime) -> i128 {
+        let days = i128::from(dt.date().to_epoch_days());
+        let time_ns = i128::from(jiff_time_nanos(dt.time()));
+        days * i128::from(NANOS_PER_DAY) + time_ns
+    }
 
     impl DateRepr for Date {
         const LABEL: &'static str = "jiff::civil::Date";
@@ -742,10 +766,12 @@ mod jiff_impl {
 
         #[inline]
         fn to_nanos_since_midnight(&self) -> Result<i64> {
-            let secs = i64::from(self.hour()) * 3_600
-                + i64::from(self.minute()) * 60
-                + i64::from(self.second());
-            Ok(secs * NANOS_PER_SEC + i64::from(self.subsec_nanosecond()))
+            Ok(jiff_time_nanos(*self))
+        }
+
+        #[inline]
+        fn to_scalar(&self) -> ScalarValue {
+            ScalarValue::TimeNanos(jiff_time_nanos(*self))
         }
 
         #[inline]
@@ -765,9 +791,15 @@ mod jiff_impl {
 
         #[inline]
         fn to_epoch_nanos(&self) -> Result<i128> {
-            let days = i128::from(self.date().to_epoch_days());
-            let time_ns = i128::from(self.time().to_nanos_since_midnight()?);
-            Ok(days * i128::from(NANOS_PER_DAY) + time_ns)
+            Ok(jiff_datetime_nanos(*self))
+        }
+
+        #[inline]
+        fn to_scalar(&self) -> ScalarValue {
+            ScalarValue::TimestampNanos {
+                nanos: jiff_datetime_nanos(*self),
+                utc: false,
+            }
         }
 
         #[inline]
@@ -792,6 +824,14 @@ mod jiff_impl {
         }
 
         #[inline]
+        fn to_scalar(&self) -> ScalarValue {
+            ScalarValue::TimestampNanos {
+                nanos: self.as_nanosecond(),
+                utc: true,
+            }
+        }
+
+        #[inline]
         fn from_epoch_nanos(nanos: i128) -> Option<Self> {
             Self::from_nanosecond(nanos).ok()
         }
@@ -813,6 +853,7 @@ mod chrono_impl {
     use par1_format::errors::{ParquetError, Result};
 
     use super::{DateRepr, NANOS_PER_SEC, TimeRepr, TimestampRepr};
+    use crate::pred::ScalarValue;
 
     /// `NaiveDate::from_ymd_opt(1970, 1, 1).unwrap().num_days_from_ce()`.
     const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
@@ -828,6 +869,22 @@ mod chrono_impl {
             return Err(reject_leap_second(what));
         }
         Ok(i128::from(dt.timestamp()) * i128::from(NANOS_PER_SEC) + i128::from(subsec))
+    }
+
+    fn utc_to_scalar(dt: DateTime<Utc>, utc: bool) -> ScalarValue {
+        let secs = dt.timestamp();
+        let subsec = dt.timestamp_subsec_nanos();
+        if subsec >= SUBSEC_NANOS_LIMIT {
+            ScalarValue::TimestampLeapSecond {
+                after_sec: secs,
+                utc,
+            }
+        } else {
+            ScalarValue::TimestampNanos {
+                nanos: i128::from(secs) * i128::from(NANOS_PER_SEC) + i128::from(subsec),
+                utc,
+            }
+        }
     }
 
     fn utc_from_epoch_nanos(nanos: i128) -> Option<DateTime<Utc>> {
@@ -865,6 +922,17 @@ mod chrono_impl {
         }
 
         #[inline]
+        fn to_scalar(&self) -> ScalarValue {
+            let secs = i64::from(self.num_seconds_from_midnight());
+            let subsec = self.nanosecond();
+            if subsec >= SUBSEC_NANOS_LIMIT {
+                ScalarValue::TimeLeapSecond { after_sec: secs }
+            } else {
+                ScalarValue::TimeNanos(secs * NANOS_PER_SEC + i64::from(subsec))
+            }
+        }
+
+        #[inline]
         fn from_nanos_since_midnight(nanos: i64) -> Option<Self> {
             let secs = u32::try_from(nanos / NANOS_PER_SEC).ok()?;
             let subsec = u32::try_from(nanos % NANOS_PER_SEC).ok()?;
@@ -882,6 +950,11 @@ mod chrono_impl {
         }
 
         #[inline]
+        fn to_scalar(&self) -> ScalarValue {
+            utc_to_scalar(self.and_utc(), false)
+        }
+
+        #[inline]
         fn from_epoch_nanos(nanos: i128) -> Option<Self> {
             utc_from_epoch_nanos(nanos).map(|dt| dt.naive_utc())
         }
@@ -894,6 +967,11 @@ mod chrono_impl {
         #[inline]
         fn to_epoch_nanos(&self) -> Result<i128> {
             utc_to_epoch_nanos(*self, "TIMESTAMP")
+        }
+
+        #[inline]
+        fn to_scalar(&self) -> ScalarValue {
+            utc_to_scalar(*self, true)
         }
 
         #[inline]

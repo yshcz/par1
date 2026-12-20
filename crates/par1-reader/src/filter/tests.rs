@@ -2580,3 +2580,368 @@ fn interval_filter_compilation_and_evaluation() {
         vec![false, false, false, true, false]
     );
 }
+
+#[test]
+fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
+    use par1_format::types::TimeUnit as FormatTimeUnit;
+    use par1_ir::schema::TimeUnit;
+
+    let (descr, mapping) = make_schema(vec![
+        prim(
+            "t_ms",
+            Repetition::OPTIONAL,
+            PhysicalType::INT32,
+            Some(LogicalType::time(false, FormatTimeUnit::MILLIS)),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "t_us",
+            Repetition::OPTIONAL,
+            PhysicalType::INT64,
+            Some(LogicalType::time(false, FormatTimeUnit::MICROS)),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "t_ns",
+            Repetition::OPTIONAL,
+            PhysicalType::INT64,
+            Some(LogicalType::time(false, FormatTimeUnit::NANOS)),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "ts_naive",
+            Repetition::OPTIONAL,
+            PhysicalType::INT64,
+            Some(LogicalType::timestamp(false, FormatTimeUnit::MILLIS)),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "ts_utc",
+            Repetition::OPTIONAL,
+            PhysicalType::INT64,
+            Some(LogicalType::timestamp(true, FormatTimeUnit::NANOS)),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "n",
+            Repetition::OPTIONAL,
+            PhysicalType::INT64,
+            None,
+            None,
+            None,
+            None,
+        ),
+    ]);
+    let ctx = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        utf8_replace: false,
+    };
+
+    // 1. Mid-day leap second (12:34:60.xxx, after_sec = 45_299) on TIME_MILLIS.
+    let t_ms = resolve_target(&ctx, &ColumnSelector::Name("t_ms".into())).unwrap();
+    let mid_leap = ScalarValue::TimeLeapSecond { after_sec: 45_299 };
+    assert_eq!(
+        compile_pred(
+            &t_ms,
+            descr.column(0),
+            false,
+            &Predicate::Eq(mid_leap.clone()),
+            false,
+        )
+        .unwrap()
+        .kind,
+        CompiledPredKind::AlwaysFalse
+    );
+    assert_eq!(
+        compile_pred(
+            &t_ms,
+            descr.column(0),
+            false,
+            &Predicate::Eq(mid_leap.clone()),
+            true,
+        )
+        .unwrap()
+        .kind,
+        CompiledPredKind::IsNull
+    );
+    assert_eq!(
+        compile_pred(
+            &t_ms,
+            descr.column(0),
+            false,
+            &Predicate::NotEq(mid_leap.clone()),
+            false,
+        )
+        .unwrap()
+        .kind,
+        CompiledPredKind::IsNotNull
+    );
+    let lt_mid = compile_pred(
+        &t_ms,
+        descr.column(0),
+        false,
+        &Predicate::Range {
+            lower: None,
+            upper: Some((mid_leap.clone(), false)),
+        },
+        false,
+    )
+    .unwrap();
+    let le_mid = compile_pred(
+        &t_ms,
+        descr.column(0),
+        false,
+        &Predicate::Range {
+            lower: None,
+            upper: Some((mid_leap.clone(), true)),
+        },
+        false,
+    )
+    .unwrap();
+    let gt_mid = compile_pred(
+        &t_ms,
+        descr.column(0),
+        false,
+        &Predicate::Range {
+            lower: Some((mid_leap.clone(), false)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    let ge_mid = compile_pred(
+        &t_ms,
+        descr.column(0),
+        false,
+        &Predicate::Range {
+            lower: Some((mid_leap.clone(), true)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    let ms_col = lanes(
+        &[
+            Some(45_299_999i32),
+            Some(45_300_000),
+            Some(45_300_500),
+            None,
+        ],
+        IrType::Time32(TimeUnit::Millisecond),
+    );
+    assert_eq!(
+        bools(&filter_column(&ms_col, None, &lt_mid).unwrap()),
+        vec![true, false, false, false]
+    );
+    assert_eq!(
+        bools(&filter_column(&ms_col, None, &le_mid).unwrap()),
+        vec![true, false, false, false]
+    );
+    assert_eq!(
+        bools(&filter_column(&ms_col, None, &gt_mid).unwrap()),
+        vec![false, true, true, false]
+    );
+    assert_eq!(
+        bools(&filter_column(&ms_col, None, &ge_mid).unwrap()),
+        vec![false, true, true, false]
+    );
+
+    // Between two leap seconds inside the same second folds to AlwaysFalse.
+    let empty_between = compile_pred(
+        &t_ms,
+        descr.column(0),
+        false,
+        &Predicate::Range {
+            lower: Some((mid_leap.clone(), true)),
+            upper: Some((mid_leap.clone(), true)),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(empty_between.kind, CompiledPredKind::AlwaysFalse);
+
+    // 2. Extreme i64::MIN / i64::MAX after_sec must not overflow i128 arithmetic.
+    for (col_name, leaf_idx, leap_min, leap_max) in [
+        (
+            "t_ms",
+            0,
+            ScalarValue::TimeLeapSecond {
+                after_sec: i64::MIN,
+            },
+            ScalarValue::TimeLeapSecond {
+                after_sec: i64::MAX,
+            },
+        ),
+        (
+            "t_us",
+            1,
+            ScalarValue::TimeLeapSecond {
+                after_sec: i64::MIN,
+            },
+            ScalarValue::TimeLeapSecond {
+                after_sec: i64::MAX,
+            },
+        ),
+        (
+            "t_ns",
+            2,
+            ScalarValue::TimeLeapSecond {
+                after_sec: i64::MIN,
+            },
+            ScalarValue::TimeLeapSecond {
+                after_sec: i64::MAX,
+            },
+        ),
+        (
+            "ts_naive",
+            3,
+            ScalarValue::TimestampLeapSecond {
+                after_sec: i64::MIN,
+                utc: false,
+            },
+            ScalarValue::TimestampLeapSecond {
+                after_sec: i64::MAX,
+                utc: false,
+            },
+        ),
+        (
+            "ts_utc",
+            4,
+            ScalarValue::TimestampLeapSecond {
+                after_sec: i64::MIN,
+                utc: true,
+            },
+            ScalarValue::TimestampLeapSecond {
+                after_sec: i64::MAX,
+                utc: true,
+            },
+        ),
+    ] {
+        let target = resolve_target(&ctx, &ColumnSelector::Name(col_name.into())).unwrap();
+        assert_eq!(
+            compile_pred(
+                &target,
+                descr.column(leaf_idx),
+                false,
+                &Predicate::Eq(leap_min.clone()),
+                false,
+            )
+            .unwrap()
+            .kind,
+            CompiledPredKind::AlwaysFalse
+        );
+        assert_eq!(
+            compile_pred(
+                &target,
+                descr.column(leaf_idx),
+                false,
+                &Predicate::Range {
+                    lower: None,
+                    upper: Some((leap_min, true)),
+                },
+                false,
+            )
+            .unwrap()
+            .kind,
+            CompiledPredKind::AlwaysFalse
+        );
+        assert_eq!(
+            compile_pred(
+                &target,
+                descr.column(leaf_idx),
+                false,
+                &Predicate::Range {
+                    lower: Some((leap_max.clone(), true)),
+                    upper: None,
+                },
+                false,
+            )
+            .unwrap()
+            .kind,
+            CompiledPredKind::AlwaysFalse
+        );
+        assert_eq!(
+            compile_pred(
+                &target,
+                descr.column(leaf_idx),
+                false,
+                &Predicate::Range {
+                    lower: None,
+                    upper: Some((leap_max, true)),
+                },
+                false,
+            )
+            .unwrap()
+            .kind,
+            CompiledPredKind::IsNotNull
+        );
+    }
+
+    // 3. Type and UTC mismatches still return InvalidInput.
+    let ts_naive = resolve_target(&ctx, &ColumnSelector::Name("ts_naive".into())).unwrap();
+    let ts_utc = resolve_target(&ctx, &ColumnSelector::Name("ts_utc".into())).unwrap();
+    let int_col = resolve_target(&ctx, &ColumnSelector::Name("n".into())).unwrap();
+    for (target, leaf_idx, scalar) in [
+        (
+            &ts_naive,
+            3,
+            ScalarValue::TimestampLeapSecond {
+                after_sec: 1_483_228_799,
+                utc: true,
+            },
+        ),
+        (
+            &ts_utc,
+            4,
+            ScalarValue::TimestampLeapSecond {
+                after_sec: 1_483_228_799,
+                utc: false,
+            },
+        ),
+        (&ts_utc, 4, mid_leap.clone()),
+        (
+            &t_ms,
+            0,
+            ScalarValue::TimestampLeapSecond {
+                after_sec: 0,
+                utc: false,
+            },
+        ),
+        (&int_col, 5, mid_leap),
+        (
+            &int_col,
+            5,
+            ScalarValue::TimestampLeapSecond {
+                after_sec: 0,
+                utc: true,
+            },
+        ),
+    ] {
+        let err = compile_pred(
+            target,
+            descr.column(leaf_idx),
+            false,
+            &Predicate::Eq(scalar),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::InvalidInput(_)
+            ),
+            "expected InvalidInput, got {err:?}"
+        );
+    }
+}

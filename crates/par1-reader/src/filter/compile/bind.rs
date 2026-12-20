@@ -230,11 +230,36 @@ pub(crate) fn format_time_unit_nanos(unit: FormatTimeUnit) -> i128 {
     })
 }
 
+/// Places a leap second at a half-nanosecond strictly between
+/// `after_sec.999_999_999` and `(after_sec + 1).000_000_000`, matching
+/// `scale * 2` as denominator.
+#[inline]
+fn leap_second_half_nanos(after_sec: i64) -> i128 {
+    (i128::from(after_sec) + 1) * 2_000_000_000 - 1
+}
+
+fn check_timestamp_utc(scalar_utc: bool, col_utc: bool, s: &ScalarValue) -> Result<()> {
+    if scalar_utc != col_utc {
+        let expected = if col_utc {
+            "UTC-adjusted timestamp"
+        } else {
+            "timezone-naive timestamp"
+        };
+        return Err(ParquetError::invalid_input_fmt(format_args!(
+            "Cannot compare {expected} column against scalar {s:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Interprets `s` against a `Time` column whose tick duration is `scale`
 /// nanoseconds, returning `(numerator, divisor)`.
 pub(crate) fn scalar_as_time_scaled(s: &ScalarValue, scale: i128) -> Result<(i128, i128)> {
     match s {
         ScalarValue::TimeNanos(ns) => Ok((i128::from(*ns), scale)),
+        ScalarValue::TimeLeapSecond { after_sec } => {
+            Ok((leap_second_half_nanos(*after_sec), scale * 2))
+        }
         _ => Ok((scalar_as_i128(s)?, 1)),
     }
 }
@@ -248,17 +273,12 @@ pub(crate) fn scalar_as_timestamp_scaled(
 ) -> Result<(i128, i128)> {
     match s {
         ScalarValue::TimestampNanos { nanos, utc } => {
-            if *utc != col_utc {
-                let expected = if col_utc {
-                    "UTC-adjusted timestamp"
-                } else {
-                    "timezone-naive timestamp"
-                };
-                return Err(ParquetError::invalid_input_fmt(format_args!(
-                    "Cannot compare {expected} column against scalar {s:?}"
-                )));
-            }
+            check_timestamp_utc(*utc, col_utc, s)?;
             Ok((*nanos, scale))
+        }
+        ScalarValue::TimestampLeapSecond { after_sec, utc } => {
+            check_timestamp_utc(*utc, col_utc, s)?;
+            Ok((leap_second_half_nanos(*after_sec), scale * 2))
         }
         _ => Ok((scalar_as_i128(s)?, 1)),
     }
@@ -502,6 +522,9 @@ fn bind_scaled_int_domain(
                     }
                     q.saturating_add(1).max(dom_min)
                 } else {
+                    if q > dom_max {
+                        return Ok(None);
+                    }
                     q.max(dom_min)
                 };
                 Ok(Some(Int256::from_i128(lo)))
@@ -517,6 +540,9 @@ fn bind_scaled_int_domain(
                     }
                     q.saturating_sub(1).min(dom_max)
                 } else {
+                    if q < dom_min {
+                        return Ok(None);
+                    }
                     q.min(dom_max)
                 };
                 Ok(Some(Int256::from_i128(hi)))

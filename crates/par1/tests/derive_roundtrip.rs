@@ -1406,3 +1406,137 @@ fn float16_cols_filters_and_pruning_match_ieee754_semantics() -> Result<()> {
 
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq, ParquetRow)]
+struct ScaledAndZeroDecimals {
+    #[parquet(decimal(9, 2))]
+    dec9_s2: i32,
+    #[parquet(decimal(9, 2))]
+    opt_dec9_s2: Option<i32>,
+    #[parquet(decimal(18, 4))]
+    dec18_s4: i64,
+    #[parquet(decimal(30, 6))]
+    dec30_s6: i128,
+    #[parquet(decimal(9, 0))]
+    dec9_s0: i32,
+    #[parquet(decimal(18, 0))]
+    dec18_s0: i64,
+    dec38_s0: i128,
+}
+
+#[derive(Debug, ParquetRead)]
+struct UnannotatedI32Scaled {
+    #[expect(dead_code, reason = "read fails on scaled decimal")]
+    dec9_s2: i32,
+}
+
+#[derive(Debug, ParquetRead)]
+struct UnannotatedOptI32Scaled {
+    #[expect(dead_code, reason = "read fails on scaled decimal")]
+    opt_dec9_s2: Option<i32>,
+}
+
+#[derive(Debug, ParquetRead)]
+struct UnannotatedI64Scaled {
+    #[expect(dead_code, reason = "read fails on scaled decimal")]
+    dec18_s4: i64,
+}
+
+#[derive(Debug, ParquetRead)]
+struct UnannotatedI128Scaled {
+    #[expect(dead_code, reason = "read fails on scaled decimal")]
+    dec30_s6: i128,
+}
+
+#[derive(Debug, PartialEq, ParquetRead)]
+struct UnannotatedZeroDecimals {
+    dec9_s0: i32,
+    dec18_s0: i64,
+    dec38_s0: i128,
+}
+
+#[derive(Debug, ParquetRead)]
+struct WrongScaleAnnotated {
+    #[expect(dead_code, reason = "read fails on mismatched scale")]
+    #[parquet(decimal(9, 3))]
+    dec9_s2: i32,
+}
+
+#[test]
+fn unannotated_integers_reject_scaled_decimals_while_annotated_fields_succeed() -> par1::Result<()>
+{
+    let rows = vec![
+        ScaledAndZeroDecimals {
+            dec9_s2: 1234,
+            opt_dec9_s2: Some(-9876),
+            dec18_s4: 123_4567,
+            dec30_s6: -987_654_321,
+            dec9_s0: 42,
+            dec18_s0: -100,
+            dec38_s0: 10_i128.pow(37),
+        },
+        ScaledAndZeroDecimals {
+            dec9_s2: -50,
+            opt_dec9_s2: None,
+            dec18_s4: 0,
+            dec30_s6: 1,
+            dec9_s0: -7,
+            dec18_s0: 99,
+            dec38_s0: -10_i128.pow(37),
+        },
+    ];
+    let bytes = write_to_bytes(&rows)?;
+
+    // Explicit #[parquet(decimal(p, s))] roundtrips cleanly.
+    let roundtrip: Vec<ScaledAndZeroDecimals> = read_from_bytes(bytes.clone())?;
+    assert_eq!(roundtrip, rows);
+
+    // Unannotated integers still read scale-0 decimals cleanly.
+    let zero_only: Vec<UnannotatedZeroDecimals> = read_from_bytes(bytes.clone())?;
+    assert_eq!(
+        zero_only,
+        vec![
+            UnannotatedZeroDecimals {
+                dec9_s0: 42,
+                dec18_s0: -100,
+                dec38_s0: 10_i128.pow(37),
+            },
+            UnannotatedZeroDecimals {
+                dec9_s0: -7,
+                dec18_s0: 99,
+                dec38_s0: -10_i128.pow(37),
+            },
+        ]
+    );
+
+    // Unannotated integers must reject scaled decimals rather than silently dropping scale.
+    fn assert_invalid<T: std::fmt::Debug>(res: par1::Result<Vec<T>>, label: &str) {
+        let err = res.unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{label}: expected InvalidInput, got {err:?}"
+        );
+    }
+    assert_invalid(
+        read_from_bytes::<UnannotatedI32Scaled>(bytes.clone()),
+        "unannotated i32 on decimal(9, 2)",
+    );
+    assert_invalid(
+        read_from_bytes::<UnannotatedOptI32Scaled>(bytes.clone()),
+        "unannotated Option<i32> on decimal(9, 2)",
+    );
+    assert_invalid(
+        read_from_bytes::<UnannotatedI64Scaled>(bytes.clone()),
+        "unannotated i64 on decimal(18, 4)",
+    );
+    assert_invalid(
+        read_from_bytes::<UnannotatedI128Scaled>(bytes.clone()),
+        "unannotated i128 on decimal(30, 6)",
+    );
+    assert_invalid(
+        read_from_bytes::<WrongScaleAnnotated>(bytes),
+        "annotated decimal(9, 3) on decimal(9, 2)",
+    );
+
+    Ok(())
+}

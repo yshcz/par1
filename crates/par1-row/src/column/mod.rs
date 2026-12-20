@@ -51,10 +51,13 @@
 //! - Reads dispatch once on the column's [`par1_ir::schema::TimeUnit`] during
 //!   bind and widen losslessly across units (`Second`, `Millisecond`,
 //!   `Microsecond`, `Nanosecond`), while strictly checking the UTC-adjustment
-//!   flag (non-empty timezone vs none/empty) and target calendar bounds.
+//!   flag (both for `TIMESTAMP` timezone strings and for `TIME`
+//!   `adjusted_to_utc` metadata) and target calendar bounds.
 //! - [`IntoColScalar`](crate::IntoColScalar) for `chrono` time and datetime
-//!   types panics on leap-second inputs, because Parquet `TIME` and
-//!   `TIMESTAMP` predicates cannot represent leap seconds.
+//!   types converts leap-second inputs without panicking into
+//!   [`ScalarValue::TimeLeapSecond`](crate::ScalarValue::TimeLeapSecond) and
+//!   [`ScalarValue::TimestampLeapSecond`](crate::ScalarValue::TimestampLeapSecond),
+//!   positioned strictly between the preceding and following whole seconds.
 
 mod builders;
 pub(crate) mod readers;
