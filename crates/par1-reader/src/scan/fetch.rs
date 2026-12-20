@@ -119,10 +119,22 @@ impl ParquetScan {
         let rg_rows = self.row_count(row_group)?;
         if no_leaves {
             self.rg_chunks.clear();
-            let eff_batch = if self.output_plan.is_zero_column() {
-                usize::MAX
+            let (eff_batch, win_rows) = if self.output_plan.is_zero_column() {
+                (usize::MAX, usize::MAX)
             } else {
-                self.exec.batch_size.max(1)
+                let row_bytes = self
+                    .output_plan
+                    .virtual_columns()
+                    .map_or(0, |v| v.row_bytes());
+                let eff_batch = match self.exec.batch_bytes.checked_div(row_bytes) {
+                    Some(by_bytes) => self.exec.batch_size.min(by_bytes.max(1)).max(1),
+                    None => self.exec.batch_size.max(1),
+                };
+                let win_rows = match self.exec.window_bytes.checked_div(row_bytes) {
+                    Some(by_bytes) => by_bytes.clamp(1, eff_batch),
+                    None => eff_batch,
+                };
+                (eff_batch, win_rows)
             };
             self.plan.pop_front();
             let decoder = RowGroupDecoder::new(self.build_row_group_init(
@@ -130,7 +142,7 @@ impl ParquetScan {
                 selection,
                 filters,
                 eff_batch,
-                eff_batch,
+                win_rows,
                 Vec::new(),
                 Vec::new(),
             ));
@@ -149,6 +161,7 @@ impl ParquetScan {
             row_group,
             &mut self.rg_chunks,
             &self.columns[..output_columns],
+            self.output_plan.virtual_columns(),
             self.exec.batch_size,
             self.exec.batch_bytes,
         )?;
@@ -184,6 +197,7 @@ impl ParquetScan {
             &mut self.rg_chunks,
             active_cols,
             output_columns,
+            self.output_plan.virtual_columns(),
             strategy == FetchStrategy::FilterFirst,
             self.exec.window_bytes,
             eff_batch,

@@ -3,7 +3,15 @@
 
 use std::ops::Range;
 
-use super::mask::{MaskSlice, MaskSliceRuns};
+use super::mask::{MaskSlice, MaskSliceRuns, tail_mask};
+
+/// Contiguous range or single selected index yielded by
+/// [`SelectionView::for_each_selected_chunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelectedIndexChunk {
+    Range(Range<usize>),
+    Index(usize),
+}
 
 /// Canonical zero-allocation borrowed view over a row (or level) selection.
 ///
@@ -90,6 +98,85 @@ impl<'a> SelectionView<'a> {
             Self::Empty(_) => 0.0,
             Self::All(n) => n as f64,
             Self::Mask(mask) => mask.avg_run_len(),
+        }
+    }
+
+    /// Tight `[first_selected, last_selected + 1)` bounds in view-local
+    /// coordinates, or `None` when empty.
+    #[inline]
+    pub(crate) fn selected_bounds(self) -> Option<Range<usize>> {
+        match self {
+            Self::Empty(_) => None,
+            Self::All(n) => (n > 0).then_some(0..n),
+            Self::Mask(mask) => mask.selected_bounds(),
+        }
+    }
+
+    /// Visits selected view-local indices in ascending order without exposing
+    /// [`MaskSlice`]'s packed word layout, yielding dense ranges for
+    /// [`Self::All`] and aligned all-ones 64-bit words and single indices for
+    /// sparse set bits.
+    #[inline]
+    pub(crate) fn for_each_selected_chunk(self, mut visit: impl FnMut(SelectedIndexChunk)) {
+        match self {
+            Self::Empty(_) => {}
+            Self::All(n) => {
+                if n > 0 {
+                    visit(SelectedIndexChunk::Range(0..n));
+                }
+            }
+            Self::Mask(mask) => {
+                if mask.selected == 0 {
+                    return;
+                }
+                if mask.bit_offset.is_multiple_of(64) {
+                    let base_word = mask.bit_offset / 64;
+                    let first_w = mask.first_set / 64;
+                    let last_w = mask.last_set / 64;
+                    for (rel_w, &word) in mask.words[base_word + first_w..=base_word + last_w]
+                        .iter()
+                        .enumerate()
+                    {
+                        let word_base = (first_w + rel_w) * 64;
+                        let mut w = word;
+                        if word_base + 64 > mask.len {
+                            w &= tail_mask(mask.len - word_base);
+                        }
+                        if w == 0 {
+                            continue;
+                        }
+                        if w == u64::MAX {
+                            visit(SelectedIndexChunk::Range(word_base..word_base + 64));
+                        } else {
+                            while w != 0 {
+                                let bit = w.trailing_zeros() as usize;
+                                visit(SelectedIndexChunk::Index(word_base + bit));
+                                w &= w - 1;
+                            }
+                        }
+                    }
+                } else {
+                    let mut pos = mask.first_set;
+                    let end = mask.last_set + 1;
+                    while pos < end {
+                        let (mut w, width) = mask.word_at(pos);
+                        if w == 0 {
+                            pos += width;
+                            continue;
+                        }
+                        if width == 64 && w == u64::MAX {
+                            visit(SelectedIndexChunk::Range(pos..pos + 64));
+                        } else {
+                            while w != 0 {
+                                let bit = w.trailing_zeros() as usize;
+                                visit(SelectedIndexChunk::Index(pos + bit));
+                                w &= w - 1;
+                            }
+                        }
+                        pos += width;
+                    }
+                }
+            }
         }
     }
 
@@ -190,5 +277,47 @@ mod tests {
         );
         let sliced = WindowSelection::All(130).slice_selected(3, 70);
         assert_eq!(sliced.iter_runs().collect::<Vec<_>>(), vec![3..73]);
+    }
+
+    #[test]
+    fn for_each_selected_chunk_and_selected_bounds_match_model_across_offsets() {
+        let mut words = [0u64; 5];
+        // Populate word 0 sparse, word 1 all-ones, word 2 zero, word 3 mixed, word 4 all-ones.
+        words[0] = (1u64 << 0) | (1u64 << 5) | (1u64 << 63);
+        words[1] = u64::MAX;
+        words[2] = 0;
+        words[3] = (1u64 << 0) | (1u64 << 31) | (1u64 << 62);
+        words[4] = u64::MAX;
+        let full = MaskSlice::from_words(&words, 320);
+
+        assert_eq!(SelectionView::Empty(10).selected_bounds(), None);
+        assert_eq!(SelectionView::All(7).selected_bounds(), Some(0..7));
+
+        for bit_off in [0usize, 1, 17, 63, 64, 65, 128, 191] {
+            for len in [0usize, 1, 7, 63, 64, 65, 130, 195] {
+                if bit_off + len > 320 {
+                    continue;
+                }
+                let sub = full.subslice(bit_off, len);
+                let view = SelectionView::from_mask_slice(sub);
+                let want: Vec<usize> = (0..len).filter(|&i| sub.bit(i)).collect();
+                let want_bounds = want
+                    .first()
+                    .zip(want.last())
+                    .map(|(&first, &last)| first..last + 1);
+                assert_eq!(
+                    view.selected_bounds(),
+                    want_bounds,
+                    "bounds bit_off={bit_off} len={len}"
+                );
+
+                let mut got = Vec::new();
+                view.for_each_selected_chunk(|chunk| match chunk {
+                    SelectedIndexChunk::Range(r) => got.extend(r),
+                    SelectedIndexChunk::Index(i) => got.push(i),
+                });
+                assert_eq!(got, want, "chunks bit_off={bit_off} len={len}");
+            }
+        }
     }
 }

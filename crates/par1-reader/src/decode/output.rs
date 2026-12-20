@@ -8,20 +8,28 @@ use par1_format::errors::Result;
 use par1_ir::IrBatch;
 use par1_ir::schema::IrSchema;
 
+use super::virtual_columns::VirtualColumnPlan;
+
 /// Immutable output-column shape shared by a row-group decode: final output
-/// schema and physical output column count.
+/// schema, physical output column count, and optional virtual-column plan.
 #[derive(Debug, Clone)]
 pub(crate) struct OutputPlan {
     schema: Arc<IrSchema>,
     physical_columns: usize,
+    virtual_columns: Option<Arc<VirtualColumnPlan>>,
 }
 
 impl OutputPlan {
     #[inline]
-    pub(crate) fn new(schema: Arc<IrSchema>, physical_columns: usize) -> Self {
+    pub(crate) fn new(
+        schema: Arc<IrSchema>,
+        physical_columns: usize,
+        virtual_columns: Option<Arc<VirtualColumnPlan>>,
+    ) -> Self {
         Self {
             schema,
             physical_columns,
+            virtual_columns,
         }
     }
 
@@ -35,11 +43,27 @@ impl OutputPlan {
         self.physical_columns
     }
 
-    /// Whether emitted batches carry zero columns (`Columns::None`),
-    /// enabling the single-batch-per-row-group row-count shortcut.
+    #[inline]
+    pub(crate) fn virtual_columns(&self) -> Option<&VirtualColumnPlan> {
+        self.virtual_columns.as_deref()
+    }
+
+    /// Total output columns emitted per batch (`physical + virtual`).
+    #[inline]
+    pub(crate) fn total_columns(&self) -> usize {
+        self.physical_columns
+            + self
+                .virtual_columns
+                .as_deref()
+                .map_or(0, VirtualColumnPlan::len)
+    }
+
+    /// Whether emitted batches carry zero columns (`Columns::None` without
+    /// virtual columns), enabling the single-batch-per-row-group row-count
+    /// shortcut.
     #[inline]
     pub(crate) fn is_zero_column(&self) -> bool {
-        self.physical_columns == 0
+        self.physical_columns == 0 && self.virtual_columns.is_none()
     }
 }
 

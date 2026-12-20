@@ -9,7 +9,9 @@ use par1_format::metadata::FooterView;
 
 use super::metrics::SkipReason;
 use super::ranges::{chunk_range, dict_prefix_range, pad_range};
-use crate::decode::{BoundColumn, ColumnUsage, FilterRuntime, PROJECTION_NONE_FILTER_WINDOW};
+use crate::decode::{
+    BoundColumn, ColumnUsage, FilterRuntime, PROJECTION_NONE_FILTER_WINDOW, VirtualColumnPlan,
+};
 use crate::file::footer::RowGroupChunkCache;
 use crate::file::validate::{ValidatedOffsetIndex, validate_offset_index};
 use crate::file::{PageIndexProvider, ParquetFile};
@@ -232,6 +234,7 @@ pub(super) fn compute_window_rows(
     rg_chunks: &mut RowGroupChunkCache,
     active_cols: &[BoundColumn],
     output_columns: usize,
+    virtual_columns: Option<&VirtualColumnPlan>,
     filter_only_estimate: bool,
     window_bytes: usize,
     batch_size: usize,
@@ -239,11 +242,17 @@ pub(super) fn compute_window_rows(
     if footer.row_group(row_group).num_rows() <= 0 {
         return Ok(batch_size.max(1));
     }
+    let virtual_bytes = if filter_only_estimate {
+        0
+    } else {
+        virtual_columns.map_or(0, |v| v.row_bytes() as u64)
+    };
     let est_row_bytes =
         estimate_footer_row_bytes(footer, row_group, rg_chunks, active_cols, |_, col| {
             !filter_only_estimate || !col.usage.is_output_only()
-        })?;
-    let upper = if output_columns == 0 {
+        })?
+        .saturating_add(virtual_bytes);
+    let upper = if output_columns == 0 && virtual_columns.is_none() {
         PROJECTION_NONE_FILTER_WINDOW
     } else {
         batch_size.max(1)
@@ -256,20 +265,24 @@ pub(super) fn compute_window_rows(
 }
 
 /// Computes effective output batch row cap from `batch_size` and `batch_bytes`
-/// using footer byte estimates across `output_cols`.
+/// using footer byte estimates across `output_cols` and any configured virtual
+/// columns.
 pub(super) fn compute_footer_batch_rows(
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
     output_cols: &[BoundColumn],
+    virtual_columns: Option<&VirtualColumnPlan>,
     batch_size: usize,
     batch_bytes: usize,
 ) -> Result<usize> {
-    if output_cols.is_empty() {
+    if output_cols.is_empty() && virtual_columns.is_none() {
         return Ok(usize::MAX);
     }
+    let virtual_bytes = virtual_columns.map_or(0, |v| v.row_bytes() as u64);
     let est_row_bytes =
-        estimate_footer_row_bytes(footer, row_group, rg_chunks, output_cols, |_, _| true)?;
+        estimate_footer_row_bytes(footer, row_group, rg_chunks, output_cols, |_, _| true)?
+            .saturating_add(virtual_bytes);
     if est_row_bytes == 0 {
         return Ok(batch_size.max(1));
     }

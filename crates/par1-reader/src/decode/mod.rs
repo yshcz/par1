@@ -6,6 +6,7 @@ mod join;
 mod output;
 mod row_group;
 mod state;
+mod virtual_columns;
 mod window;
 
 pub(crate) use filters::{AdaptiveFeedback, FilterRuntime};
@@ -20,3 +21,6 @@ pub(crate) use state::{
     BoundColumn, BoundLeaf, ChunkBytes, ChunkInput, ColumnUsage, DecodeState, DecodeStep,
     FilterBinding, LeafDemand, PROJECTION_NONE_FILTER_WINDOW, ResidencySource, Resident, RowBudget,
 };
+#[cfg(test)]
+pub(crate) use virtual_columns::VirtualColumnKind;
+pub(crate) use virtual_columns::VirtualColumnPlan;

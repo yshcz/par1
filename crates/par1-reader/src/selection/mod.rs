@@ -14,7 +14,7 @@ pub(crate) use nullable::{
     NullableChunkOp, NullableFilterOp, NullableWord, for_each_nullable_chunk,
     for_each_nullable_filter_chunk,
 };
-pub(crate) use view::SelectionView;
+pub(crate) use view::{SelectedIndexChunk, SelectionView};
 pub(crate) use window::WindowSelection;
 
 use std::ops::Range;

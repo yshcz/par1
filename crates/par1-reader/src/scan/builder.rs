@@ -16,7 +16,9 @@ use par1_ir::schema::{IrSchema, ParquetField, ParquetFieldKind};
 use super::metrics::SkipReason;
 use super::plan::PlannedRowGroup;
 use super::state::{ExecSettings, ScanPlan, ScanSettings};
-use crate::decode::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding, OutputPlan, RowBudget};
+use crate::decode::{
+    BoundColumn, BoundLeaf, ColumnUsage, FilterBinding, OutputPlan, RowBudget, VirtualColumnPlan,
+};
 use crate::file::ParquetFile;
 use crate::filter::compile::{CompileCtl, FilterPlan, FilterProg};
 use crate::filter::{Filter, FilterOrder};
@@ -24,7 +26,6 @@ use crate::io::IoHints;
 use crate::leaf::FlatLeafDecoder;
 use crate::nested::NestedField;
 use crate::nested::leaf::NestedLeafDecoder;
-use crate::nyi;
 use crate::selection::RowSelection;
 use crate::settings::{
     Columns, FetchPolicy, GroupRowsRepr, PruningOptions, ResolvedColumns, Rows, RowsRepr, Utf8Mode,
@@ -88,11 +89,15 @@ impl ScanOptions {
         self
     }
 
-    /// Appends `columns`, synthesized by the reader, after the file's columns.
+    /// Appends `columns`, synthesized by the reader, in registration order
+    /// after the projected file columns.
     ///
-    /// Not implemented yet: passing any column causes [`ParquetFile::scan`]
-    /// to return
-    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI).
+    /// Coordinates are file-global and 0-based regardless of pruning, [`Rows`]
+    /// subsetting or reordering, or row selections. Each column's [`IrField`](par1_ir::schema::IrField)
+    /// must match the variant's fixed [`IrType`](par1_ir::schema::IrType)
+    /// (`Int64` for [`VirtualColumn::RowNumber`], `Int32` for
+    /// [`VirtualColumn::RowGroupIndex`]); otherwise [`ParquetFile::scan`]
+    /// returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
         self.settings.virtual_columns = columns;
         self
@@ -150,8 +155,8 @@ impl ScanOptions {
     /// The most rows per batch (default: 8192). Passing `0` fails
     /// [`ParquetFile::scan`] with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
-    /// Does not apply to a read of no columns ([`Columns::None`]), which
-    /// yields one batch per surviving row group.
+    /// Does not apply to a read of no columns ([`Columns::None`] without
+    /// virtual columns), which yields one batch per surviving row group.
     pub fn with_batch_size(mut self, rows: usize) -> Self {
         self.settings.batch_size = rows;
         self
@@ -252,8 +257,10 @@ impl ScanBuilder {
             resolved = self.resolve_columns()?;
             &resolved.mapping
         };
-        let ir_schema: Arc<IrSchema> = Arc::clone(projection.schema());
-        self.check_supported()?;
+        let ir_schema: Arc<IrSchema> = VirtualColumnPlan::validate_and_extend_schema(
+            projection.schema(),
+            &self.settings.virtual_columns,
+        )?;
         if self.settings.batch_size == 0 {
             return Err(ParquetError::invalid_input(
                 "The batch size must be at least 1 row",
@@ -288,6 +295,11 @@ impl ScanBuilder {
         let (columns, output_columns, filter_bindings) =
             self.build_columns_and_bindings(projection, filter_plan.as_deref())?;
         let planned = self.plan()?;
+        let virtual_columns = VirtualColumnPlan::build(
+            &self.settings.virtual_columns,
+            self.file.footer_view(),
+            planned.iter().map(|p| p.row_group),
+        )?;
         let exec = ExecSettings::from_scan_settings(&self.settings);
         let budget = RowBudget {
             offset: self.settings.offset,
@@ -296,21 +308,13 @@ impl ScanBuilder {
         let plan = ScanPlan::new(self.file.num_row_groups(), planned, budget);
         Ok(BuiltScan {
             file: self.file,
-            output_plan: OutputPlan::new(ir_schema, output_columns),
+            output_plan: OutputPlan::new(ir_schema, output_columns, virtual_columns),
             exec,
             columns: columns.into(),
             filter_plan,
             filter_bindings: filter_bindings.into(),
             plan,
         })
-    }
-
-    /// Fails with [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) on a setting not built yet.
-    fn check_supported(&self) -> Result<()> {
-        if !self.settings.virtual_columns.is_empty() {
-            return nyi("Virtual columns (ScanOptions::with_virtual_columns)");
-        }
-        Ok(())
     }
 
     /// Builds the unified column list (`0..output_columns` output,
