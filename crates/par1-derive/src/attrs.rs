@@ -485,10 +485,24 @@ impl FieldAttrs {
                     }
                     if input.peek(Token![=]) {
                         let _: Token![=] = input.parse()?;
-                        let expr = if input.peek(LitStr) {
-                            input.parse::<LitStr>()?.parse::<Expr>()?
-                        } else {
-                            input.parse::<Expr>()?
+                        let expr = match input.parse::<Expr>()? {
+                            Expr::Lit(syn::ExprLit {
+                                attrs,
+                                lit: syn::Lit::Str(lit),
+                            }) if attrs.is_empty() => lit.parse::<Expr>()?,
+                            Expr::Paren(syn::ExprParen { attrs, expr, .. })
+                                if attrs.is_empty()
+                                    && matches!(
+                                        *expr,
+                                        Expr::Lit(syn::ExprLit {
+                                            lit: syn::Lit::Str(_),
+                                            ..
+                                        })
+                                    ) =>
+                            {
+                                *expr
+                            }
+                            expr => expr,
                         };
                         out.default = FieldDefault::Expr(expr);
                     } else {

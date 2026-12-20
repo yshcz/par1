@@ -3338,3 +3338,79 @@ fn transparent_logical_type_attrs_roundtrip_validate_and_match_named_fields() ->
 
     Ok(())
 }
+
+#[test]
+fn default_expr_supports_string_prefixed_and_stringified_forms() -> Result<()> {
+    use par1::row::RowReader;
+
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct BaseRow {
+        id: i32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRow)]
+    struct OwnedDefaultRow {
+        id: i32,
+        #[parquet(default = "unknown".to_string())]
+        label: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, ParquetRead)]
+    struct ExtendedRow<'a> {
+        id: i32,
+        #[parquet(default = "unknown".to_string())]
+        label: String,
+        #[parquet(default = "fallback".into(), rename = "lbl")]
+        renamed: String,
+        #[parquet(default = "a".to_string() + "b")]
+        concat: String,
+        #[parquet(default = "abc".len() as i32)]
+        str_len: i32,
+        #[parquet(default = "hello" == "world")]
+        eq_flag: bool,
+        #[parquet(default = ("static_str"))]
+        borrowed: &'a str,
+        #[parquet(default = "42")]
+        legacy_int: i32,
+        #[parquet(default = "String::from(\"legacy\")")]
+        legacy_str: String,
+        #[parquet(skip, default = "skipped".to_owned())]
+        local_only: String,
+    }
+
+    let bytes = write_to_bytes(&[BaseRow { id: 1 }, BaseRow { id: 2 }])?;
+    let owned: Vec<OwnedDefaultRow> = read_from_bytes(bytes.clone())?;
+    assert_eq!(
+        owned,
+        vec![
+            OwnedDefaultRow {
+                id: 1,
+                label: "unknown".into(),
+            },
+            OwnedDefaultRow {
+                id: 2,
+                label: "unknown".into(),
+            },
+        ]
+    );
+    let mut reader = RowReader::<ExtendedRow<'_>, _>::open(bytes)?;
+    let mut ids = Vec::new();
+    while let Some(batch) = reader.next_batch()? {
+        for row in batch {
+            let row = row?;
+            ids.push(row.id);
+            assert_eq!(row.label, "unknown");
+            assert_eq!(row.renamed, "fallback");
+            assert_eq!(row.concat, "ab");
+            assert_eq!(row.str_len, 3);
+            assert!(!row.eq_flag);
+            assert_eq!(row.borrowed, "static_str");
+            assert_eq!(row.legacy_int, 42);
+            assert_eq!(row.legacy_str, "legacy");
+            assert_eq!(row.local_only, "skipped");
+        }
+    }
+    assert_eq!(ids, vec![1, 2]);
+
+    Ok(())
+}
