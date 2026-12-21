@@ -19,10 +19,11 @@ use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, UnionFields, UnionMode};
 use bytes::Bytes;
 use par1_arrow::reader::{
-    ArrayFilter, AsyncReadAt, ColumnSelector, Columns, FetchPolicy, Filter, FooterMode, IoFuture,
-    IoHints, OpenOptions, PageIndexPolicy, ParquetErrorKind, ParquetFile, ParquetReader, Predicate,
-    PruningOptions, ReadAt, Rows, ScalarValue, ScanOptions, ScanPoll, SkipReason, VirtualColumn,
-    col,
+    ArrayFilter, AsyncReadAt, ColumnSelector, Columns, DynamicFilter, FetchPolicy, Filter,
+    FooterMode, IoFuture, IoHints, OpenOptions, PageIndexPolicy, ParquetErrorKind, ParquetFile,
+    ParquetReader, Predicate, PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue,
+    ScanOptions, ScanPoll, SkipReason, VirtualColumn, col, is_virtual_column, row_group_index,
+    row_number,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -1632,4 +1633,286 @@ fn virtual_columns_arrow_type_validation_errors() {
             "expected InvalidInput from ParquetReader::open_with, got {reader_err:?}"
         );
     }
+}
+
+#[test]
+fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metadata() {
+    use arrow_schema::FieldRef;
+
+    let rg_sizes = [12usize, 18, 15];
+    let (file, rows) = build_multi_rg_file(&rg_sizes);
+    let lazy_pf = ParquetFile::open(
+        &file,
+        OpenOptions::new()
+            .with_footer_mode(FooterMode::Lazy)
+            .with_page_index(PageIndexPolicy::Skip),
+    )
+    .unwrap();
+    assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
+
+    // 1. RowGroup::{compressed_size, row_index_offset} and ParquetFooter::row_groups_in_byte_range
+    //    are directly accessible through `par1_arrow::reader`.
+    assert_eq!(lazy_pf.row_group(0).unwrap().row_index_offset().unwrap(), 0);
+    assert_eq!(
+        lazy_pf.row_group(1).unwrap().row_index_offset().unwrap(),
+        12
+    );
+    assert_eq!(
+        lazy_pf.row_group(2).unwrap().row_index_offset().unwrap(),
+        30
+    );
+    assert!(lazy_pf.row_group(0).unwrap().compressed_size().unwrap() > 0);
+    let all_rgs_in_file = lazy_pf
+        .footer()
+        .row_groups_in_byte_range(0..file.len() as u64)
+        .unwrap();
+    assert_eq!(all_rgs_in_file, vec![0, 1, 2]);
+
+    // 2. TryFrom<&FieldRef> for VirtualColumn preserves extension & custom metadata.
+    let rn_field: FieldRef = Arc::new(
+        Field::new("_pos", DataType::Int64, true)
+            .with_metadata(HashMap::from([(
+                "PARQUET:field_id".to_owned(),
+                "2147483540".to_owned(),
+            )]))
+            .with_extension_type(RowNumber),
+    );
+    let rg_field: FieldRef =
+        Arc::new(Field::new("_rg", DataType::Int64, false).with_extension_type(RowGroupIndex));
+    assert!(is_virtual_column(rn_field.as_ref()));
+    assert!(is_virtual_column(rg_field.as_ref()));
+    let vc_rn = VirtualColumn::try_from(&rn_field).unwrap();
+    let vc_rg = VirtualColumn::try_from(&rg_field).unwrap();
+    assert_eq!(vc_rn.row_number_offset(), Some(0));
+    assert_eq!(vc_rg.row_number_offset(), None);
+
+    let plain_field: FieldRef = Arc::new(Field::new("plain", DataType::Int64, false));
+    assert!(matches!(
+        VirtualColumn::try_from(&plain_field).unwrap_err().kind(),
+        ParquetErrorKind::InvalidInput(_)
+    ));
+
+    let batches: Vec<RecordBatch> = lazy_pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_virtual_columns(vec![vc_rn, vc_rg]),
+        )
+        .unwrap()
+        .into_reader(file.clone())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let out_schema = batches[0].schema();
+    assert_eq!(out_schema.field(1), rn_field.as_ref());
+    assert_eq!(out_schema.field(2), rg_field.as_ref());
+    assert_eq!(
+        out_schema
+            .field(1)
+            .try_extension_type::<RowNumber>()
+            .unwrap(),
+        RowNumber
+    );
+    assert_eq!(
+        out_schema
+            .field(2)
+            .try_extension_type::<RowGroupIndex>()
+            .unwrap(),
+        RowGroupIndex
+    );
+    let want_all: Vec<(i64, i64, i64)> = rows.iter().map(|r| (r.id, r.rn, r.rg)).collect();
+    assert_eq!(collect_id_rn_rg(&batches), want_all);
+
+    // 3. Unprojected static virtual filters (`row_number()` + `row_group_index()`)
+    //    and `planned_row_range()` under `FooterMode::Lazy` (0 chunk decodes!).
+    let fresh_lazy =
+        ParquetFile::open(&file, OpenOptions::new().with_footer_mode(FooterMode::Lazy)).unwrap();
+    let mut scan = fresh_lazy
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filter(row_number().between(15i64, 25i64))
+                .with_filter(row_group_index().eq(1i64)),
+        )
+        .unwrap();
+    assert_eq!(scan.planned_row_range().unwrap(), Some(15..26));
+    assert_eq!(fresh_lazy.footer().decoded_chunk_count(), Some(0));
+
+    let mut skips = Vec::new();
+    let mut filtered_ids = Vec::new();
+    let mut reqs = Vec::new();
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => filtered_ids.extend(i64_col(&b, 0)),
+            ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            ScanPoll::NeedIo => {
+                scan.drain_requests(&mut reqs);
+                for req in std::mem::take(&mut reqs) {
+                    scan.complete(req.id, slice_bytes(&file, &req.range))
+                        .unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(
+        skips,
+        vec![(0, SkipReason::StatsPruned), (2, SkipReason::StatsPruned)]
+    );
+    assert_eq!(
+        filtered_ids,
+        rows[15..=25].iter().map(|r| r.id).collect::<Vec<_>>()
+    );
+
+    // 4. `VirtualColumn::row_number_with_offset` (positive & negative offsets):
+    //    filtering by registered name applies offset, while `planned_row_range()` stays 0-based.
+    let pos_scan = fresh_lazy
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_virtual_columns(vec![
+                    VirtualColumn::row_number_with_offset("row_id", 10_000),
+                    VirtualColumn::row_group_index("rg"),
+                ])
+                .with_filter(col("row_id").ge(10_032i64)),
+        )
+        .unwrap();
+    assert_eq!(pos_scan.planned_row_range().unwrap(), Some(32..45));
+    let pos_batches: Vec<RecordBatch> = pos_scan
+        .into_reader(file.clone())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let want_pos: Vec<(i64, i64, i64)> = rows[32..45]
+        .iter()
+        .map(|r| (r.id, r.rn + 10_000, r.rg))
+        .collect();
+    assert_eq!(collect_id_rn_rg(&pos_batches), want_pos);
+
+    let neg_scan = fresh_lazy
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_virtual_columns(vec![
+                    VirtualColumn::row_number_with_offset("neg_rn", -100),
+                    VirtualColumn::row_group_index("rg"),
+                ])
+                .with_filter(col("neg_rn").between(-95i64, -90i64)),
+        )
+        .unwrap();
+    assert_eq!(neg_scan.planned_row_range().unwrap(), Some(5..11));
+    let neg_batches: Vec<RecordBatch> = neg_scan
+        .into_reader(file.clone())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let want_neg: Vec<(i64, i64, i64)> = rows[5..=10]
+        .iter()
+        .map(|r| (r.id, r.rn - 100, r.rg))
+        .collect();
+    assert_eq!(collect_id_rn_rg(&neg_batches), want_neg);
+
+    // 5. `planned_row_range()` edge cases: Rows::none, limit=0, reordered RGs, skip_row_group.
+    let empty_scan = fresh_lazy
+        .scan(ScanOptions::new().with_rows(Rows::none()))
+        .unwrap();
+    assert_eq!(empty_scan.planned_row_range().unwrap(), None);
+
+    let zero_lim = fresh_lazy.scan(ScanOptions::new().with_limit(0)).unwrap();
+    assert_eq!(zero_lim.planned_row_range().unwrap(), None);
+
+    let mut reordered = fresh_lazy
+        .scan(ScanOptions::new().with_rows(Rows::row_groups([2, 0])))
+        .unwrap();
+    assert_eq!(reordered.planned_row_range().unwrap(), Some(0..45));
+    assert!(reordered.skip_row_group(0));
+    assert_eq!(reordered.planned_row_range().unwrap(), Some(30..45));
+
+    // Failed Arrow scan surfaces Err from `planned_row_range()`.
+    let mut failing = fresh_lazy
+        .scan(ScanOptions::new().with_columns(Columns::names(["id"])))
+        .unwrap();
+    assert!(matches!(failing.poll_batch().unwrap(), ScanPoll::NeedIo));
+    reqs.clear();
+    failing.drain_requests(&mut reqs);
+    assert!(!reqs.is_empty());
+    failing.fail(
+        reqs[0].id,
+        io::Error::new(io::ErrorKind::UnexpectedEof, "injected"),
+    );
+    assert!(matches!(
+        failing.planned_row_range().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+
+    // 6. Dynamic virtual filter pruning all RGs (`DynamicFilterPruned` + `planned_row_range == None`),
+    //    ambiguity rejection, and compile-time wiring of virtual Column/Batch filters.
+    struct AlwaysEmptyRg;
+    impl DynamicFilter for AlwaysEmptyRg {
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn current(&self) -> Option<Predicate> {
+            Some(Predicate::Eq(ScalarValue::Int64(99)))
+        }
+    }
+
+    let mut dyn_scan = fresh_lazy
+        .scan(ScanOptions::new().with_filter(Filter::Dynamic {
+            column: row_group_index(),
+            source: Arc::new(AlwaysEmptyRg),
+        }))
+        .unwrap();
+    assert_eq!(dyn_scan.planned_row_range().unwrap(), None);
+    let mut dyn_skips = Vec::new();
+    loop {
+        match dyn_scan.poll_batch().unwrap() {
+            ScanPoll::RowGroupSkipped { row_group, reason } => dyn_skips.push((row_group, reason)),
+            ScanPoll::Finished => break,
+            other => panic!("unexpected poll for pruned dynamic virtual filter: {other:?}"),
+        }
+    }
+    assert_eq!(
+        dyn_skips,
+        vec![
+            (0, SkipReason::DynamicFilterPruned),
+            (1, SkipReason::DynamicFilterPruned),
+            (2, SkipReason::DynamicFilterPruned),
+        ]
+    );
+
+    // Physical vs virtual column name ambiguity fails scan construction.
+    let ambig = fresh_lazy
+        .scan(
+            ScanOptions::new()
+                .with_virtual_columns(vec![VirtualColumn::row_number("id")])
+                .with_filter(col("id").eq(0i64)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(ambig.kind(), ParquetErrorKind::InvalidInput(_)),
+        "expected InvalidInput for ambiguous physical/virtual filter target, got {ambig:?}"
+    );
+
+    // Virtual Filter::Column and pure-virtual / mixed Filter::Batch compile cleanly through scan().
+    assert!(
+        fresh_lazy
+            .scan(
+                ScanOptions::new()
+                    .with_filter(Filter::Column {
+                        column: row_number(),
+                        filter: Arc::new(ModFilter),
+                    })
+                    .with_filter(Filter::Batch {
+                        columns: Columns::from([col("id"), row_number()]),
+                        filter: Arc::new(|batch: &RecordBatch| {
+                            Ok(BooleanArray::from(vec![true; batch.num_rows()]))
+                        }),
+                    })
+                    .with_filter(Filter::Batch {
+                        columns: Columns::from([row_number(), row_group_index()]),
+                        filter: Arc::new(|batch: &RecordBatch| {
+                            Ok(BooleanArray::from(vec![true; batch.num_rows()]))
+                        }),
+                    }),
+            )
+            .is_ok()
+    );
 }

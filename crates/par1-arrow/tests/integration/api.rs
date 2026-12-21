@@ -189,16 +189,54 @@ fn settings_values() {
         (field.name().as_str(), field.data_type(), offset),
         ("rn", &DataType::Int64, 0)
     );
-    let VirtualColumn::RowGroupIndex(field) = VirtualColumn::row_group_index("rg") else {
+    let shifted = VirtualColumn::row_number_with_offset("rn_off", 100);
+    assert_eq!(shifted.field().name(), "rn_off");
+    assert_eq!(shifted.row_number_offset(), Some(100));
+    let rg_vc = VirtualColumn::row_group_index("rg");
+    assert_eq!(rg_vc.field().data_type(), &DataType::Int64);
+    assert_eq!(rg_vc.row_number_offset(), None);
+    let VirtualColumn::RowGroupIndex(field) = rg_vc else {
         panic!()
     };
     assert_eq!(field.data_type(), &DataType::Int64);
+    let ext_rn: arrow_schema::FieldRef = Arc::new(
+        arrow_schema::Field::new("_rn", DataType::Int64, false).with_extension_type(RowNumber),
+    );
+    let ext_rg: arrow_schema::FieldRef = Arc::new(
+        arrow_schema::Field::new("_rg", DataType::Int64, false).with_extension_type(RowGroupIndex),
+    );
+    assert!(is_virtual_column(ext_rn.as_ref()));
+    assert!(is_virtual_column(ext_rg.as_ref()));
+    assert_eq!(
+        VirtualColumn::try_from(&ext_rn).unwrap(),
+        VirtualColumn::RowNumber {
+            field: Arc::clone(&ext_rn),
+            offset: 0,
+        }
+    );
+    assert_eq!(
+        VirtualColumn::try_from(&ext_rg).unwrap(),
+        VirtualColumn::RowGroupIndex(Arc::clone(&ext_rg))
+    );
+    assert_eq!(row_number(), ColumnSelector::RowNumber);
+    assert_eq!(row_group_index(), ColumnSelector::RowGroupIndex);
     let _rows = Rows::builder()
         .row_group(0, ..)
+        .row_group(1, GroupRows::exclude_indices([0, 2]))
+        .row_group(1, GroupRows::exclude_ranges([3..5, 7..9]))
+        .row_group(
+            1,
+            GroupRows::exclude_mask(arrow_buffer::BooleanBuffer::new_unset(4)),
+        )
         .row_group(2, 10..20)
         .row_group(2, [0..5, 10..15])
         .row_group_unfiltered(3, ..)
         .build();
+    let _ = (
+        Rows::exclude_indices([1, 3]),
+        Rows::exclude_ranges([0..2, 5..8]),
+        Rows::exclude_mask(arrow_buffer::BooleanBuffer::new_unset(4)),
+    );
     assert_eq!(PruningOptions::default(), PruningOptions::ALL);
     const {
         assert!(
@@ -222,11 +260,14 @@ fn settings_values() {
 #[test]
 fn reader_module_paths_and_signatures() {
     use std::fs::File;
+    use std::ops::Range;
 
     use arrow_array::ArrayRef;
     use arrow_buffer::BooleanBuffer;
-    use arrow_schema::{FieldRef, SchemaRef};
-    use par1_arrow::reader::{self, driver, file, filter, io, metadata, pruning, scan, settings};
+    use arrow_schema::{Field, FieldRef, SchemaRef};
+    use par1_arrow::reader::{
+        self, driver, file, filter, io, metadata, pruning, scan, settings, virtual_type,
+    };
 
     macro_rules! same_types {
         ($left:path, $right:path; $($name:ident),+ $(,)?) => {{
@@ -258,7 +299,14 @@ fn reader_module_paths_and_signatures() {
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     let _: fn(&'static str) -> filter::ColumnSelector = filter::col;
+    let _: fn() -> reader::ColumnSelector = reader::row_number;
+    let _: fn() -> filter::ColumnSelector = filter::row_number;
+    let _: fn() -> reader::ColumnSelector = reader::row_group_index;
+    let _: fn() -> filter::ColumnSelector = filter::row_group_index;
     same_traits!(reader, filter; ArrayFilter, BatchFilter, DynamicFilter);
+    same_types!(reader, virtual_type; RowNumber, RowGroupIndex);
+    let _: fn(&Field) -> bool = reader::is_virtual_column;
+    let _: fn(&Field) -> bool = virtual_type::is_virtual_column;
     same_types!(reader, io;
         FetchId, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, RangeKind,
         RequestId,
@@ -297,8 +345,12 @@ fn reader_module_paths_and_signatures() {
     type NextBatch = Option<reader::Result<RecordBatch>>;
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
     let _: fn(&mut reader::ParquetScan) -> DecodeBatch = reader::ParquetScan::poll_batch;
+    let _: fn(&reader::ParquetScan) -> reader::Result<Option<Range<u64>>> =
+        reader::ParquetScan::planned_row_range;
     let _: fn(&File, settings::FooterOptions) -> reader::Result<file::ParquetFooter> =
         file::ParquetFooter::open;
+    let _: fn(&file::ParquetFooter, Range<u64>) -> reader::Result<Vec<usize>> =
+        file::ParquetFooter::row_groups_in_byte_range;
     let _: fn(file::ParquetFooter, settings::SchemaOptions) -> reader::Result<file::ParquetFile> =
         file::ParquetFile::from_footer;
     let _: fn(&file::ParquetFile) -> &file::ParquetFooter = file::ParquetFile::footer;
@@ -314,6 +366,8 @@ fn reader_module_paths_and_signatures() {
     let _: fn(&file::ParquetFile) -> file::ColumnsIter<'_> = file::ParquetFile::columns;
     let _: fn(&file::ParquetFile, usize) -> reader::Result<file::RowGroup<'_>> =
         file::ParquetFile::row_group;
+    let _: fn(&file::RowGroup<'_>) -> Option<i64> = |rg| rg.compressed_size();
+    let _: fn(&file::RowGroup<'_>) -> reader::Result<i64> = |rg| rg.row_index_offset();
     let _: fn(&file::ParquetFile) -> file::RowGroupsIter<'_> = file::ParquetFile::row_groups;
     let _: fn(settings::OpenOptions, settings::FooterOptions) -> settings::OpenOptions =
         settings::OpenOptions::with_footer;
@@ -323,10 +377,24 @@ fn reader_module_paths_and_signatures() {
     let _: fn(&reader::ParquetFile) -> &SchemaRef = file::ParquetFile::arrow_schema;
     let _: fn(&reader::ParquetFile, SchemaRef) -> reader::Result<reader::ParquetFile> =
         file::ParquetFile::with_requested_schema;
+    let _: fn(&reader::ParquetFile, SchemaRef) -> reader::Result<reader::ParquetFile> =
+        file::ParquetFile::with_schema_hint;
     let _: fn(&reader::LeafMapping, usize) -> Option<&FieldRef> =
         file::LeafMapping::arrow_field_for_leaf;
     let _: fn(BooleanBuffer) -> reader::Rows = settings::Rows::mask;
+    let _: fn([u64; 0]) -> reader::Rows = settings::Rows::exclude_indices;
+    let _: fn([Range<u64>; 0]) -> reader::Rows = settings::Rows::exclude_ranges;
+    let _: fn(BooleanBuffer) -> reader::Rows = settings::Rows::exclude_mask;
     let _: fn(BooleanBuffer) -> reader::GroupRows = settings::GroupRows::mask;
+    let _: fn([usize; 0]) -> reader::GroupRows = settings::GroupRows::exclude_indices;
+    let _: fn([Range<usize>; 0]) -> reader::GroupRows = settings::GroupRows::exclude_ranges;
+    let _: fn(BooleanBuffer) -> reader::GroupRows = settings::GroupRows::exclude_mask;
+    let _: fn(&'static str, i64) -> reader::VirtualColumn =
+        settings::VirtualColumn::row_number_with_offset;
+    let _: fn(&reader::VirtualColumn) -> &FieldRef = settings::VirtualColumn::field;
+    let _: fn(&reader::VirtualColumn) -> Option<i64> = settings::VirtualColumn::row_number_offset;
+    let _: fn(&FieldRef) -> reader::Result<reader::VirtualColumn> =
+        |field| settings::VirtualColumn::try_from(field);
 
     type ArrayFn = fn(&dyn filter::ArrayFilter, &dyn Array) -> reader::Result<BooleanArray>;
     type BatchFn = fn(&dyn filter::BatchFilter, &RecordBatch) -> reader::Result<BooleanArray>;

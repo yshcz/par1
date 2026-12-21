@@ -11,8 +11,10 @@
 //! Both types store an empty string (`""`) in `ARROW:extension:metadata`.
 //! Annotate fields with [`Field::with_extension_type`] or
 //! [`Field::try_with_extension_type`], detect the `parquet.virtual.` prefix
-//! with [`is_virtual_column`], and validate the full extension contract with
-//! [`Field::try_extension_type`].
+//! with [`is_virtual_column`], validate the full extension contract with
+//! [`Field::try_extension_type`], and convert a tagged
+//! [`FieldRef`](arrow_schema::FieldRef) into a [`VirtualColumn`](super::VirtualColumn)
+//! via `VirtualColumn::try_from(&field_ref)`.
 //!
 //! # Example
 //!

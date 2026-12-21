@@ -16,12 +16,14 @@
 //! | [`ParquetScan`] | Pull-driven scan emitting byte-range [`IoRequest`]s for custom I/O loops |
 //! | [`pruning`] | Arrow-typed statistics ([`StatisticsConverter`]) and Bloom filters ([`check_bloom_filter`]) |
 //!
-//! Configure column projection ([`Columns`]), row or row-group selection
-//! ([`Rows`]), pushdown predicates ([`col`], [`Filter`], [`ArrayFilter`],
-//! [`BatchFilter`]), fetch strategy ([`FetchPolicy`]), offset, limit, and
-//! batch sizing through [`ScanOptions`]. To decode row groups in parallel
-//! across threads or tasks, clone [`ParquetFile`] and run independent
-//! [`ParquetScan`]s with disjoint [`Rows::row_groups`] selections.
+//! Configure column projection ([`Columns`]), virtual columns
+//! ([`VirtualColumn`]), row inclusion/exclusion or row-group selection
+//! ([`Rows`]), pushdown predicates ([`col`], [`row_number`],
+//! [`row_group_index`], [`Filter`], [`ArrayFilter`], [`BatchFilter`]), fetch
+//! strategy ([`FetchPolicy`]), offset, limit, and batch sizing through
+//! [`ScanOptions`]. To decode row groups in parallel across threads or tasks,
+//! clone [`ParquetFile`] and run independent [`ParquetScan`]s with disjoint
+//! [`Rows::row_groups`] selections.
 //!
 //! All primary types are re-exported flat at `par1_arrow::reader::*` and also
 //! organized under [`driver`], [`scan`], [`metadata`], [`file`](mod@file),
@@ -137,7 +139,7 @@ pub use par1_reader::file::{
 };
 pub use par1_reader::filter::{
     ColumnCondition, ColumnSelector, ColumnStep, DynamicFilter, FilterOrder, Predicate,
-    ScalarValue, col,
+    ScalarValue, col, row_group_index, row_number,
 };
 pub use par1_reader::io;
 pub use par1_reader::io::{
@@ -179,7 +181,7 @@ pub mod file {
 pub mod filter {
     pub use super::{
         ArrayFilter, BatchFilter, ColumnCondition, ColumnSelector, ColumnStep, DynamicFilter,
-        Filter, FilterOrder, Predicate, ScalarValue, col,
+        Filter, FilterOrder, Predicate, ScalarValue, col, row_group_index, row_number,
     };
 }
 

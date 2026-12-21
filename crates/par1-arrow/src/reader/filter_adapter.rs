@@ -170,4 +170,176 @@ mod tests {
             BooleanArray::from(vec![false, true])
         );
     }
+
+    #[test]
+    fn adapters_handle_virtual_columns_mixed_batches_and_zero_column_batches() {
+        use std::collections::BTreeMap;
+
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        use super::super::virtual_type::{RowGroupIndex, RowNumber};
+        use crate::reader::is_virtual_column;
+        use arrow_schema::extension::ExtensionType;
+
+        // Single-column ArrayFilter targeting virtual Int64 values (row_number / row_group_index).
+        struct EvenInt64;
+        impl ArrayFilter for EvenInt64 {
+            fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
+                let ints = values
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("virtual column must convert to Int64Array");
+                assert_eq!(ints.null_count(), 0);
+                Ok(BooleanArray::from(
+                    ints.values()
+                        .iter()
+                        .map(|&v| v % 2 == 0)
+                        .collect::<Vec<_>>(),
+                ))
+            }
+        }
+
+        let rn_col = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(vec![10_i64, 11, 12, 13]),
+            0,
+            4,
+            None,
+        )
+        .unwrap();
+        let rg_col = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(vec![1_i64, 1, 2, 2]),
+            0,
+            4,
+            None,
+        )
+        .unwrap();
+        let col_adapter = column_filter(Arc::new(EvenInt64));
+        assert_eq!(
+            bitmap_to_boolean_array(col_adapter.filter(&rn_col, &IrType::Int64).unwrap()),
+            BooleanArray::from(vec![true, false, true, false])
+        );
+        assert_eq!(
+            bitmap_to_boolean_array(col_adapter.filter(&rg_col, &IrType::Int64).unwrap()),
+            BooleanArray::from(vec![false, false, true, true])
+        );
+
+        // Pure-virtual BatchFilter preserving extension metadata & nullable=true.
+        let rn_meta = BTreeMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                RowNumber::NAME.to_owned(),
+            ),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+        ]);
+        let rg_meta = BTreeMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                RowGroupIndex::NAME.to_owned(),
+            ),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+        ]);
+        let pure_virtual_schema = Arc::new(IrSchema::new(vec![
+            IrField::new("row_number", IrType::Int64, true).with_metadata(rn_meta),
+            IrField::new("row_group_index", IrType::Int64, false).with_metadata(rg_meta),
+        ]));
+        let pure_virtual_batch =
+            IrBatch::try_new(pure_virtual_schema, vec![rn_col.clone(), rg_col], 4).unwrap();
+        let pure_virtual_adapter = batch_filter(Arc::new(|batch: &RecordBatch| {
+            assert_eq!(batch.num_columns(), 2);
+            assert_eq!(batch.schema().field(0).name(), "row_number");
+            assert!(batch.schema().field(0).is_nullable());
+            assert!(is_virtual_column(batch.schema().field(0)));
+            assert_eq!(
+                batch
+                    .schema()
+                    .field(0)
+                    .try_extension_type::<RowNumber>()
+                    .unwrap(),
+                RowNumber
+            );
+            assert_eq!(
+                batch
+                    .schema()
+                    .field(1)
+                    .try_extension_type::<RowGroupIndex>()
+                    .unwrap(),
+                RowGroupIndex
+            );
+            let rns = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let rgs = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let mask: Vec<bool> = rns
+                .values()
+                .iter()
+                .zip(rgs.values())
+                .map(|(&rn, &rg)| rn >= 11 && rg == 2)
+                .collect();
+            Ok(BooleanArray::from(mask))
+        }));
+        assert_eq!(
+            bitmap_to_boolean_array(pure_virtual_adapter.filter(&pure_virtual_batch).unwrap()),
+            BooleanArray::from(vec![false, false, true, true])
+        );
+
+        // Mixed physical + virtual BatchFilter (e.g., COALESCE(physical_id, row_number)).
+        let phys_col = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(vec![100_i64, 0, 12, 50]),
+            0,
+            4,
+            None,
+        )
+        .unwrap();
+        let mixed_schema = Arc::new(IrSchema::new(vec![
+            IrField::new("id", IrType::Int64, false),
+            IrField::new("row_number", IrType::Int64, false),
+        ]));
+        let mixed_batch = IrBatch::try_new(mixed_schema, vec![phys_col, rn_col], 4).unwrap();
+        let mixed_adapter = batch_filter(Arc::new(|batch: &RecordBatch| {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let rns = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let mask: Vec<bool> = ids
+                .values()
+                .iter()
+                .zip(rns.values())
+                .map(|(&id, &rn)| id == rn || id > 60)
+                .collect();
+            Ok(BooleanArray::from(mask))
+        }));
+        assert_eq!(
+            bitmap_to_boolean_array(mixed_adapter.filter(&mixed_batch).unwrap()),
+            BooleanArray::from(vec![true, false, true, false])
+        );
+
+        // Zero-column BatchFilter (`Columns::None`) preserves row count.
+        let empty_schema = Arc::new(IrSchema::new(vec![]));
+        let zero_col_batch = IrBatch::try_new(empty_schema, vec![], 3).unwrap();
+        let zero_col_adapter = batch_filter(Arc::new(|batch: &RecordBatch| {
+            assert_eq!(batch.num_columns(), 0);
+            assert_eq!(batch.num_rows(), 3);
+            Ok(BooleanArray::from(vec![true, false, true]))
+        }));
+        assert_eq!(
+            bitmap_to_boolean_array(zero_col_adapter.filter(&zero_col_batch).unwrap()),
+            BooleanArray::from(vec![true, false, true])
+        );
+    }
 }
