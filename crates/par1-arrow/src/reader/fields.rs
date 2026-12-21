@@ -412,7 +412,7 @@ impl ParquetFile {
                     .key_value_metadata()
                     .unwrap_or_default(),
             ) {
-            native.with_hint_schema(&hint)?
+            native.with_layered_hints(Some(&hint), None)?
         } else {
             native
         };

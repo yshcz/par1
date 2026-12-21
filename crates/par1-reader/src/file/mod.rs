@@ -35,7 +35,10 @@ use par1_format::metadata::{FileMetadata, FileProperties, FooterView};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::pred::ColumnSelector;
 use par1_ir::schema::IrSchema;
-use par1_ir::schema::read::{HintSchema, SchemaMapping, parquet_to_requested, parquet_to_schema};
+use par1_ir::schema::read::{
+    HintSchema, SchemaMapping, parquet_to_requested, parquet_to_schema,
+    parquet_to_schema_with_hints,
+};
 
 pub use self::footer::{
     Column, ColumnChunksIter, ColumnsIter, ParquetFooter, RowGroup, RowGroupChunksIter,
@@ -94,8 +97,8 @@ impl BloomOffsetsCache {
 ///   output [`IrSchema`] using [`SchemaOptions::field_matching`], renaming or
 ///   omitting fields as requested.
 /// - [`Self::with_schema_hint`] preserves the file's Parquet schema structure
-///   while using an [`IrSchema`] as a non-binding type hint on compatible
-///   leaves (ignoring incompatible hints).
+///   while using an [`IrSchema`] as a non-binding type and metadata hint
+///   matched by field name (ignoring incompatible or ambiguous hints).
 /// - [`Self::with_hint_schema`] works like [`Self::with_schema_hint`] using a
 ///   lossless [`HintSchema`] so adapters can ignore unsupported subtrees while
 ///   keeping hints on sibling fields.
@@ -336,27 +339,42 @@ impl ParquetFile {
     }
 
     /// Remaps the file's Parquet schema using `hint` as a non-binding native
-    /// type hint, ignoring incompatible hints and retaining the footer, page
-    /// indexes, and [`SchemaOptions`].
+    /// type and metadata hint matched by field name, ignoring incompatible or
+    /// ambiguous hints and retaining the footer, page indexes, and
+    /// [`SchemaOptions`].
+    ///
+    /// Partial, reordered, or superset hints apply to uniquely matching fields
+    /// at the root and within nested structs; unmatched Parquet fields keep
+    /// their default mapping, and authoritative Parquet metadata takes
+    /// precedence.
     pub fn with_schema_hint(&self, hint: &IrSchema) -> Result<Self> {
         let hint = HintSchema::from(hint);
-        self.remap(parquet_to_schema(
-            self.footer.schema(),
-            self.footer.properties().key_value_metadata(),
-            &ir_options(&self.schema_options),
-            Some(&hint),
-        )?)
+        self.with_layered_hints(None, Some(&hint))
     }
 
-    /// Remaps the file's Parquet schema using a lossless [`HintSchema`],
-    /// ignoring unsupported subtrees while retaining hints on sibling fields,
+    /// Remaps the file's Parquet schema using a lossless [`HintSchema`] matched
+    /// by field name, ignoring unsupported subtrees and incompatible or
+    /// ambiguous field hints while retaining hints on matching sibling fields,
     /// along with the footer, page indexes, and [`SchemaOptions`].
     pub fn with_hint_schema(&self, hint: &HintSchema) -> Result<Self> {
-        self.remap(parquet_to_schema(
+        self.with_layered_hints(None, Some(hint))
+    }
+
+    /// Remaps the file's Parquet schema using an optional exact-matched
+    /// `embedded` hint overlaid with an optional name-matched `explicit` hint,
+    /// preserving authoritative Parquet metadata and [`SchemaOptions`].
+    #[doc(hidden)]
+    pub fn with_layered_hints(
+        &self,
+        embedded: Option<&HintSchema>,
+        explicit: Option<&HintSchema>,
+    ) -> Result<Self> {
+        self.remap(parquet_to_schema_with_hints(
             self.footer.schema(),
             self.footer.properties().key_value_metadata(),
             &ir_options(&self.schema_options),
-            Some(hint),
+            embedded,
+            explicit,
         )?)
     }
 

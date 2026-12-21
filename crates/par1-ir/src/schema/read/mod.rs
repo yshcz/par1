@@ -1,9 +1,11 @@
 //! Unified mapping from Parquet schemas to [`ParquetField`] assembly trees.
 //!
-//! [`parquet_to_schema`] applies optional embedded-schema [`HintSchema`] trees
-//! and [`ReadSchemaOptions`] without altering Parquet nesting or level
-//! assignments. [`parquet_to_requested`] matches and validates a caller-chosen
-//! [`IrSchema`] by name, field id, or position.
+//! [`parquet_to_schema`] applies an optional exact-matched embedded
+//! [`HintSchema`] and [`ReadSchemaOptions`] without altering Parquet nesting or
+//! level assignments, while [`parquet_to_schema_with_hints`] layers an optional
+//! name-matched explicit [`HintSchema`] over an embedded hint.
+//! [`parquet_to_requested`] matches and validates a caller-chosen [`IrSchema`]
+//! by name, field id, or position.
 
 mod lookup;
 mod primitive;
@@ -526,7 +528,10 @@ impl SchemaMapping {
 }
 
 /// Resolves `schema` with optional footer key-value metadata, mapping
-/// `options`, and an optional embedded-schema `hint`.
+/// `options`, and an optional exact-matched embedded-schema `hint`.
+///
+/// Equivalent to calling [`parquet_to_schema_with_hints`] with `hint` as the
+/// embedded hint and no explicit hint.
 ///
 /// # Errors
 ///
@@ -538,7 +543,50 @@ pub fn parquet_to_schema(
     options: &ReadSchemaOptions,
     hint: Option<&HintSchema>,
 ) -> Result<SchemaMapping> {
-    let mut metadata = BTreeMap::new();
+    parquet_to_schema_with_hints(schema, key_value_metadata, options, hint, None)
+}
+
+/// Resolves `schema` with optional footer key-value metadata, mapping
+/// `options`, an optional exact-matched `embedded_hint`, and an optional
+/// name-matched `explicit_hint`.
+///
+/// `embedded_hint` applies at the root and within nested structs only when
+/// field counts, names, and order match one-to-one. `explicit_hint` matches
+/// fields by unique name at the root and within nested structs so partial,
+/// reordered, or superset hints still apply to uniquely matching fields while
+/// ambiguous duplicate names are ignored.
+///
+/// At every field and for top-level schema metadata, precedence is:
+///
+/// 1. Authoritative Parquet metadata (Thrift `PARQUET:field_id` and footer
+///    key-value metadata other than `ARROW:schema`).
+/// 2. Compatible `explicit_hint` type and metadata.
+/// 3. Compatible `embedded_hint` type and metadata.
+/// 4. Default Parquet-to-IR mapping.
+///
+/// Incompatible or [`HintType::Unsupported`] field hints are ignored locally
+/// (both type and metadata) so lower-precedence hints or defaults remain
+/// intact. [`ReadSchemaOptions`] apply after hint type resolution.
+///
+/// # Errors
+///
+/// Returns an error if the Parquet schema has malformed `LIST`/`MAP` groups or
+/// exceeds [`crate::schema::MAX_NESTING_DEPTH`].
+pub fn parquet_to_schema_with_hints(
+    schema: &SchemaDescriptor,
+    key_value_metadata: Option<&[KeyValue]>,
+    options: &ReadSchemaOptions,
+    embedded_hint: Option<&HintSchema>,
+    explicit_hint: Option<&HintSchema>,
+) -> Result<SchemaMapping> {
+    let mut metadata = embedded_hint
+        .map(|hint| hint.metadata.clone())
+        .unwrap_or_default();
+    if let Some(explicit) = explicit_hint {
+        for (key, value) in &explicit.metadata {
+            metadata.insert(key.clone(), value.clone());
+        }
+    }
     for kv in key_value_metadata.unwrap_or_default() {
         if kv.key() != ARROW_SCHEMA_META_KEY
             && let Some(value) = kv.value()
@@ -546,17 +594,17 @@ pub fn parquet_to_schema(
             metadata.insert(kv.key().to_owned(), value.to_owned());
         }
     }
-    if let Some(hint) = hint {
-        for (key, value) in &hint.metadata {
-            metadata.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-    }
     let defaults = Visitor::visit_schema(schema)?;
     let context = Context {
         columns: schema.columns(),
         options,
     };
-    let fields = retarget::apply_hints(&defaults, hint.map(|h| h.fields.as_slice()), &context)?;
+    let fields = retarget::apply_hints(
+        &defaults,
+        embedded_hint.map(|h| h.fields.as_slice()),
+        explicit_hint.map(|h| h.fields.as_slice()),
+        &context,
+    )?;
     Ok(SchemaMapping::new(
         fields,
         metadata,
