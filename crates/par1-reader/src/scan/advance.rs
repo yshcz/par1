@@ -231,16 +231,19 @@ impl ParquetScan {
 
         // Row-group virtual and statistics pruning (0 I/O) runs before
         // `verify_bitmap()` so excluded row groups skip full bitmap popcounting.
-        let (filters, virtual_selection) = match self.prune_rg_filters(&planned, rg_rows)? {
-            RgFilterPrune::Keep {
-                filters,
-                virtual_selection,
-            } => (filters, virtual_selection),
-            RgFilterPrune::Skip(reason) => {
-                self.plan.pop_front();
-                return Ok(self.skipped(row_group, reason));
-            }
-        };
+        self.active_static_selection = None;
+        let (filters, static_virtual_selection, dynamic_virtual_selection) =
+            match self.prune_rg_filters(&planned, rg_rows)? {
+                RgFilterPrune::Keep {
+                    filters,
+                    static_virtual_selection,
+                    dynamic_virtual_selection,
+                } => (filters, static_virtual_selection, dynamic_virtual_selection),
+                RgFilterPrune::Skip(reason) => {
+                    self.plan.pop_front();
+                    return Ok(self.skipped(row_group, reason));
+                }
+            };
 
         #[cfg(test)]
         if planned.selection.is_unverified_bitmap() {
@@ -254,10 +257,18 @@ impl ParquetScan {
         if let Some(front) = self.plan.entries.front_mut() {
             front.selection = base_selection.clone();
         }
-        let base_selection = match virtual_selection {
-            Some(vs) => base_selection.intersect(&vs),
+        let static_base_selection = match static_virtual_selection {
+            Some(svs) => base_selection.intersect(&svs),
             None => base_selection,
         };
+        let (base_selection, static_base_selection) = match dynamic_virtual_selection {
+            Some(dvs) => {
+                let narrowed = static_base_selection.intersect(&dvs);
+                (narrowed, Some(static_base_selection))
+            }
+            None => (static_base_selection, None),
+        };
+        self.active_static_selection = static_base_selection;
 
         // Whole-SBBF bloom filter pruning (when enabled and eligible).
         match self.try_start_bloom_stage(planned.plan_idx, row_group, base_selection, filters)? {
@@ -313,24 +324,31 @@ impl ParquetScan {
         filters: Option<FilterRuntime>,
         run_ci_pruning: bool,
     ) -> Result<AdvanceStep> {
-        let (selection, filters, prevalidated_offset_indexes, partial_selection) =
-            match self.prune_row_group_pages(row_group, selection, filters, run_ci_pruning)? {
-                PagePruneOutcome::Skip(reason) => {
-                    self.plan.pop_front();
-                    return Ok(self.skipped(row_group, reason));
-                }
-                PagePruneOutcome::Keep {
-                    selection,
-                    filters,
-                    prevalidated_offset_indexes,
-                    partial_selection,
-                } => (
-                    selection,
-                    filters,
-                    prevalidated_offset_indexes,
-                    partial_selection,
-                ),
-            };
+        let static_selection = self.active_static_selection.take();
+        let (selection, filters, prevalidated_offset_indexes, partial_selection) = match self
+            .prune_row_group_pages(
+                row_group,
+                selection,
+                static_selection.as_ref(),
+                filters,
+                run_ci_pruning,
+            )? {
+            PagePruneOutcome::Skip(reason) => {
+                self.plan.pop_front();
+                return Ok(self.skipped(row_group, reason));
+            }
+            PagePruneOutcome::Keep {
+                selection,
+                filters,
+                prevalidated_offset_indexes,
+                partial_selection,
+            } => (
+                selection,
+                filters,
+                prevalidated_offset_indexes,
+                partial_selection,
+            ),
+        };
         match self.start_row_group_fetch(
             (plan_idx, row_group),
             selection,
@@ -349,6 +367,7 @@ impl ParquetScan {
 
     /// Reports `row_group` as skipped (without decoding any page).
     fn skipped(&mut self, row_group: usize, reason: SkipReason) -> AdvanceStep {
+        self.active_static_selection = None;
         self.release_finished_row_group_caches(row_group);
         self.metrics.row_groups_pruned += 1;
         AdvanceStep::RowGroupSkipped { row_group, reason }

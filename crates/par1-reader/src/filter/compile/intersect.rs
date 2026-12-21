@@ -10,6 +10,7 @@ use super::{
     BytesPred, CmpPred, CompiledPred, CompiledPredKind, CompiledVirtualPred, F16, FloatPred,
     OrdPred, PruneCaps, TypedPred, VirtualPredKind, fixed_byte_width, for_each_int_pred,
 };
+use crate::settings::VirtualColumnKind;
 
 impl CompiledPred {
     /// Conjunction (`self AND other`) of two predicates on the **same leaf**,
@@ -228,6 +229,84 @@ impl CompiledVirtualPred {
             target: self.target,
             kind,
         })
+    }
+}
+
+/// Shifts a discrete `i64` row-number predicate by `-offset` into exact
+/// 0-based file-row coordinates inside `Int256`.
+///
+/// Because every `v` and `offset` is an `i64`, `i128::from(v) - i128::from(offset)`
+/// is strictly order-preserving and bounded within `[-2^64 + 1, 2^64 - 1]`.
+fn shift_row_number_ord(ord: &OrdPred<i64>, offset: i64) -> OrdPred<Int256> {
+    let shift = |v: &i64| Int256::from_i128(i128::from(*v) - i128::from(offset));
+    ord.map_with(shift, shift)
+}
+
+/// Returns whether the conjunction of static virtual predicates in `preds` is
+/// unsatisfiable across `RowNumber` predicates (including distinct offsets) by
+/// normalizing each `RowNumber` predicate into 0-based file-row coordinates
+/// and intersecting to a fixpoint.
+pub(super) fn has_cross_offset_row_number_contradiction(preds: &[CompiledVirtualPred]) -> bool {
+    let mut shifted: Vec<OrdPred<Int256>> = Vec::new();
+    let dom_min = Int256::from_i128(i128::MIN);
+    let dom_max = Int256::from_i128(i128::MAX);
+
+    for pred in preds {
+        let VirtualColumnKind::RowNumber { offset } = pred.target else {
+            continue;
+        };
+        let ord = match &pred.kind {
+            VirtualPredKind::AlwaysFalse => return true,
+            VirtualPredKind::AlwaysTrue => continue,
+            VirtualPredKind::Ord(ord) => ord,
+        };
+        let norm = shift_row_number_ord(ord, offset);
+        let mut merged_into_existing = false;
+        for existing in &mut shifted {
+            if let Some(res) = intersect_ord_i256(existing, &norm, dom_min, dom_max) {
+                match res {
+                    CmpMerge::Empty => return true,
+                    CmpMerge::Full => {
+                        merged_into_existing = true;
+                        break;
+                    }
+                    CmpMerge::Pred(p) => {
+                        *existing = p;
+                        merged_into_existing = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !merged_into_existing {
+            shifted.push(norm);
+        }
+    }
+
+    if shifted.len() < 2 {
+        return false;
+    }
+
+    'fixpoint: loop {
+        for i in 0..shifted.len() {
+            for j in (i + 1)..shifted.len() {
+                if let Some(res) = intersect_ord_i256(&shifted[i], &shifted[j], dom_min, dom_max) {
+                    match res {
+                        CmpMerge::Empty => return true,
+                        CmpMerge::Full => {
+                            shifted.swap_remove(j);
+                            continue 'fixpoint;
+                        }
+                        CmpMerge::Pred(p) => {
+                            shifted[i] = p;
+                            shifted.swap_remove(j);
+                            continue 'fixpoint;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 }
 

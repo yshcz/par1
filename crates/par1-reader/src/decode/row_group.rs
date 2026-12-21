@@ -13,7 +13,9 @@ use par1_ir::buffer::BufPool;
 #[cfg(test)]
 use par1_ir::schema::IrSchema;
 
-use super::filters::{FilterRuntime, run_active_filters_on_window};
+use super::filters::{
+    FilterRuntime, run_active_filters_on_window, run_zero_io_virtual_filters_on_window,
+};
 use super::join::{IrColumnBudget, join_following_windows};
 use super::output::{OutputBuffer, OutputPlan};
 #[cfg(test)]
@@ -855,6 +857,25 @@ impl RowGroupDecoder {
 
             let mut win = match step_win {
                 SuspendedWindow::Filter(mut win) => {
+                    if !win.filters_done()
+                        && source.is_on_demand()
+                        && self
+                            .filters
+                            .as_ref()
+                            .is_some_and(FilterRuntime::has_active_zero_io_virtual_filters)
+                    {
+                        run_zero_io_virtual_filters_on_window(
+                            &mut self.state,
+                            self.filters.as_mut(),
+                            &mut win,
+                        )?;
+                        if !win.filters_done()
+                            && let Some(bounds) = win.sel.selected_bounds()
+                            && (bounds.start > 0 || bounds.end < win.sel.len())
+                        {
+                            self.state.trim_payload_window(&mut win, bounds);
+                        }
+                    }
                     if !win.filters_done() {
                         if let Err(missing) =
                             source.ensure(&mut self.state, ColumnUsage::FILTER, win.row_range())

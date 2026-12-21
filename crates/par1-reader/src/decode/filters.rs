@@ -256,6 +256,11 @@ impl FilterFeedback {
 
 /// Ranks filter indices (`0..cold_keys.len()`) for adaptive ordering:
 ///
+/// Tier 0 structured virtual predicates (`VirtualPred`, `VirtualDynamic`)
+/// perform zero I/O and O(1) range arithmetic, so they always partition ahead
+/// of opaque virtual callbacks (tier 1) and physical filters (tiers 2–7).
+/// Within each partition (tier 0 vs. tier >= 1), filters are ordered into:
+///
 /// - Bucket 0: observed (`rows_in >= MIN_ADAPTIVE_SAMPLES`) and dropping rows
 ///   (`rows_dropped > 0`), ordered by ascending `cost_per_drop`
 ///   (`per_row_cost / drop_rate`).
@@ -305,10 +310,13 @@ fn cmp_filter_rank(
     cold_keys: &[ColdFilterKey],
     stats: &[FilterFeedback],
 ) -> Ordering {
+    let non_tier0_a = cold_keys[a].tier != 0;
+    let non_tier0_b = cold_keys[b].tier != 0;
     let (bucket_a, score_a) = filter_rank_key(a, stats);
     let (bucket_b, score_b) = filter_rank_key(b, stats);
-    bucket_a
-        .cmp(&bucket_b)
+    non_tier0_a
+        .cmp(&non_tier0_b)
+        .then_with(|| bucket_a.cmp(&bucket_b))
         .then_with(|| match bucket_a {
             1 => Ordering::Equal,
             _ => score_a.total_cmp(&score_b),
@@ -480,6 +488,33 @@ pub(crate) struct FilterRuntime {
     /// Number of filtered windows processed in this row group (controls
     /// periodic reordering cadence under [`FilterOrder::Adaptive`]).
     windows_filtered: u64,
+    /// Whether at least one active zero-I/O virtual filter can run before
+    /// fetching physical filter leaves under on-demand (`FilterFirst`) reads.
+    has_active_zero_io_virtual: bool,
+    /// Whether a dynamic filter generation advanced during a pre-I/O virtual
+    /// pass on a window that continues through physical filters, so adaptive
+    /// reranking runs once the window completes.
+    pending_rerank: bool,
+}
+
+/// Returns whether `prog` evaluates solely over synthesized virtual columns
+/// without reading any physical Parquet leaf.
+#[inline]
+fn is_zero_io_virtual_prog(prog: &FilterProg, binding: &FilterBinding) -> bool {
+    match prog {
+        FilterProg::VirtualPred { .. }
+        | FilterProg::VirtualDynamic { .. }
+        | FilterProg::VirtualColumn { .. } => true,
+        FilterProg::Batch { columns, .. } => {
+            columns.leaves().is_empty()
+                && !columns.virtual_cols.is_empty()
+                && matches!(
+                    binding,
+                    FilterBinding::Batch { col_indices, .. } if col_indices.is_empty()
+                )
+        }
+        FilterProg::Pred { .. } | FilterProg::Dynamic { .. } | FilterProg::Column { .. } => false,
+    }
 }
 
 impl FilterRuntime {
@@ -516,6 +551,17 @@ impl FilterRuntime {
         } else {
             (Vec::new(), Vec::new(), (0..n).collect())
         };
+        let has_active_zero_io_virtual = if plan.order() == FilterOrder::Adaptive {
+            plan.filters().iter().any(|prog| {
+                !skip_filter[prog.id()] && is_zero_io_virtual_prog(prog, &bindings[prog.id()])
+            })
+        } else {
+            run_order
+                .iter()
+                .map(|&idx| &plan.filters()[idx])
+                .find(|prog| !skip_filter[prog.id()])
+                .is_some_and(|prog| is_zero_io_virtual_prog(prog, &bindings[prog.id()]))
+        };
         Ok(Self {
             chain: FilterChain {
                 plan,
@@ -533,6 +579,8 @@ impl FilterRuntime {
             file_row_offset,
             dynamic_generations,
             windows_filtered: 0,
+            has_active_zero_io_virtual,
+            pending_rerank: false,
         })
     }
 
@@ -540,6 +588,13 @@ impl FilterRuntime {
     #[inline]
     pub(super) fn has_filters(&self) -> bool {
         !self.chain.run_order.is_empty()
+    }
+
+    /// Whether any active zero-I/O virtual filter is eligible to run before
+    /// fetching physical filter leaves under on-demand (`FilterFirst`) reads.
+    #[inline]
+    pub(super) fn has_active_zero_io_virtual_filters(&self) -> bool {
+        self.has_active_zero_io_virtual
     }
 }
 
@@ -553,6 +608,38 @@ struct SingleColFilter<'a> {
     allow_dict: bool,
     exclusive_skip_denom: usize,
     select_denom: usize,
+}
+
+/// Runs eligible zero-I/O virtual filters on `win` before requesting physical
+/// filter leaves under on-demand (`FilterFirst`) reads.
+///
+/// Under [`FilterOrder::Adaptive`], partitions active zero-I/O virtual filters
+/// ahead of physical filters at clean window start so all active zero-I/O
+/// virtual filters run before physical filter I/O. Under [`FilterOrder::Fixed`],
+/// runs only the leading active zero-I/O virtual prefix up to the first active
+/// physical filter so callback invocation order is preserved.
+///
+/// Advances `win.filter_progress` as each virtual filter completes, so a later
+/// `NeedLeaves` suspend/resume or physical short-read split never re-runs
+/// completed virtual filters. When this pass finishes filtering `win` (either
+/// by eliminating all rows or because no active physical filter remains),
+/// records payload-page survival and pre-LIMIT filter metrics once.
+pub(super) fn run_zero_io_virtual_filters_on_window(
+    state: &mut DecodeState,
+    filters: Option<&mut FilterRuntime>,
+    win: &mut RowWindow,
+) -> Result<()> {
+    let Some(filters) = filters else {
+        return Ok(());
+    };
+    if !win.filters_done() && filters.has_active_zero_io_virtual_filters() {
+        filters.run_zero_io_virtual_prepass(state, win)?;
+    }
+    if win.filters_done() {
+        state.record_payload_pages_for_window(win);
+        state.record_filtered_window_metrics(win);
+    }
+    Ok(())
 }
 
 /// Runs active filters on `win` if any remain, borrowing `filters` and `state`
@@ -1115,7 +1202,176 @@ fn build_row_number_hits_mask(len: usize, base: i64, hits: &[i64], match_hit: bo
     bb.finish_bit_buf()
 }
 
+/// Executes one active zero-I/O virtual filter `prog` on `win`, borrowing
+/// `FilterRuntime` fields disjointly from `self.chain.plan`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows FilterRuntime fields disjointly from chain.plan"
+)]
+fn run_zero_io_virtual_prog(
+    stats: &mut FilterStats,
+    dynamic_generations: &mut [Option<u64>],
+    prior_feedback: &mut [FilterFeedback],
+    bindings: &[FilterBinding],
+    file_row_offset: i64,
+    state: &DecodeState,
+    win: &mut RowWindow,
+    prog: &FilterProg,
+    dynamic_gen_changed: &mut bool,
+) -> Result<()> {
+    match prog {
+        FilterProg::VirtualPred { id, pred } => {
+            stats.run_virtual_pred_filter(state, win, *id, file_row_offset, pred)?;
+        }
+        FilterProg::VirtualDynamic { id, source, .. } => {
+            let id = *id;
+            *dynamic_gen_changed |= refresh_dynamic_generation(
+                dynamic_generations,
+                &mut stats.rg_adaptive,
+                prior_feedback,
+                id,
+                source.generation(),
+            );
+
+            // Snapshot at THIS window (never cache None across the RG).
+            let compiled = prog.compile_virtual_dynamic_snapshot(source.current().as_ref())?;
+            if let Some(compiled) = compiled {
+                stats.run_virtual_pred_filter(state, win, id, file_row_offset, &compiled)?;
+            } else {
+                let rows_in = win.sel.selected_count() as u64;
+                stats.record_sample(id, rows_in, rows_in, rows_in, 0);
+            }
+        }
+        FilterProg::VirtualColumn { id, target, filter } => {
+            let rows_in = win.sel.selected_count() as u64;
+            let start = Instant::now();
+            let col = materialize_virtual_column(
+                *target,
+                state.row_group,
+                file_row_offset,
+                win.rg_start,
+                win.sel.as_view(),
+            )?;
+            let mask = run_column_filter(&col, &IrType::Int64, None, filter.as_ref())?;
+            state.apply_selected_mask(win, mask.mask())?;
+            stats.record_window_sample(win, *id, rows_in, rows_in, start);
+        }
+        FilterProg::Batch {
+            id,
+            columns,
+            filter,
+        } => {
+            let FilterBinding::Batch {
+                schema,
+                col_indices,
+            } = &bindings[*id]
+            else {
+                return Err(ParquetError::general("Batch filter binding mismatch"));
+            };
+            if !col_indices.is_empty() {
+                return Err(ParquetError::general(
+                    "Zero-I/O virtual batch filter unexpectedly bound physical columns",
+                ));
+            }
+            let rows_in = win.sel.selected_count() as u64;
+            let start = Instant::now();
+            debug_assert_eq!(columns.virtual_cols.len(), schema.fields().len());
+            let mut cols = Vec::with_capacity(columns.virtual_cols.len());
+            let view = win.sel.as_view();
+            for &kind in &columns.virtual_cols {
+                cols.push(materialize_virtual_column(
+                    kind,
+                    state.row_group,
+                    file_row_offset,
+                    win.rg_start,
+                    view,
+                )?);
+            }
+            let batch = IrBatch::try_new(Arc::clone(schema), cols, win.sel.selected_count())?;
+            let mask = run_batch_filter(&batch, filter.as_ref())?;
+            state.apply_selected_mask(win, mask.mask())?;
+            stats.record_window_sample(win, *id, rows_in, rows_in, start);
+        }
+        FilterProg::Pred { .. } | FilterProg::Dynamic { .. } | FilterProg::Column { .. } => {
+            unreachable!("non-virtual filter passed to run_zero_io_virtual_prog");
+        }
+    }
+    Ok(())
+}
+
 impl FilterRuntime {
+    /// Refreshes generations of all `Dynamic` and `VirtualDynamic` filters in
+    /// `self.chain.plan`, invalidating stale feedback for any that advanced.
+    fn refresh_all_dynamic_generations(&mut self) -> bool {
+        let mut changed = false;
+        for prog in self.chain.plan.filters() {
+            if let FilterProg::Dynamic { id, source, .. }
+            | FilterProg::VirtualDynamic { id, source, .. } = prog
+            {
+                changed |= refresh_dynamic_generation(
+                    &mut self.dynamic_generations,
+                    &mut self.stats.rg_adaptive,
+                    &mut self.chain.prior_feedback,
+                    *id,
+                    source.generation(),
+                );
+            }
+        }
+        changed
+    }
+
+    /// Stably partitions active zero-I/O virtual filters ahead of physical
+    /// filters in `self.chain.run_order` so on-demand `FilterFirst` runs all
+    /// active zero-I/O virtual filters before requesting physical filter
+    /// leaves, while preserving adaptive ordering within each group.
+    fn partition_zero_io_virtual_first(&mut self) {
+        let filters = self.chain.plan.filters();
+        let bindings = &self.chain.bindings;
+        let skip = &self.chain.skip_filter;
+        let mut seen_physical = false;
+        let mut needs_partition = false;
+        for &idx in &self.chain.run_order {
+            let prog = &filters[idx];
+            if skip[prog.id()] {
+                continue;
+            }
+            if is_zero_io_virtual_prog(prog, &bindings[prog.id()]) {
+                if seen_physical {
+                    needs_partition = true;
+                    break;
+                }
+            } else {
+                seen_physical = true;
+            }
+        }
+        if !needs_partition {
+            return;
+        }
+        let mut virt = Vec::with_capacity(self.chain.run_order.len());
+        let mut phys = Vec::with_capacity(self.chain.run_order.len());
+        for &idx in &self.chain.run_order {
+            let prog = &filters[idx];
+            if !skip[prog.id()] && is_zero_io_virtual_prog(prog, &bindings[prog.id()]) {
+                virt.push(idx);
+            } else {
+                phys.push(idx);
+            }
+        }
+        virt.extend(phys);
+        self.chain.run_order = virt;
+    }
+
+    /// Records completion of one fully-filtered window and triggers periodic
+    /// adaptive reranking when eligible.
+    fn finish_filtered_window(&mut self, state: &DecodeState, dynamic_gen_changed: bool) {
+        let should_rerank = dynamic_gen_changed || self.pending_rerank;
+        self.pending_rerank = false;
+        self.windows_filtered = self.windows_filtered.saturating_add(1);
+        if should_rerank || self.windows_filtered <= 2 || self.windows_filtered.is_multiple_of(4) {
+            self.rerank_filters(state);
+        }
+    }
+
     /// Re-ranks `self.chain.run_order` under [`FilterOrder::Adaptive`] from
     /// this row group's feedback, falling back to the prior feedback of filters
     /// without enough samples yet. Does nothing for fixed order, a single
@@ -1144,6 +1400,63 @@ impl FilterRuntime {
         self.chain.run_order = rank_adaptive_filters(&self.chain.cold_keys, &effective);
     }
 
+    /// Runs the leading zero-I/O virtual prefix of `self.chain.run_order` on
+    /// `win` before physical filter I/O under on-demand (`FilterFirst`) reads,
+    /// stopping at the first active physical filter.
+    fn run_zero_io_virtual_prepass(
+        &mut self,
+        state: &DecodeState,
+        win: &mut RowWindow,
+    ) -> Result<()> {
+        let num_filters = self.chain.run_order.len();
+        let mut dynamic_gen_changed = false;
+
+        if win.next_filter_pos() == Some(0) {
+            dynamic_gen_changed = self.refresh_all_dynamic_generations();
+            if dynamic_gen_changed {
+                self.rerank_filters(state);
+            }
+            if self.chain.plan.order() == FilterOrder::Adaptive && state.can_reorder_filters() {
+                self.partition_zero_io_virtual_first();
+            }
+        }
+
+        while let Some(pos) = win.next_filter_pos() {
+            if win.sel.is_empty() {
+                win.mark_filters_done();
+                break;
+            }
+            let filter_idx = self.chain.run_order[pos];
+            let prog = &self.chain.plan.filters()[filter_idx];
+            if self.chain.skip_filter[prog.id()] {
+                win.advance_filter(num_filters);
+                continue;
+            }
+            if !is_zero_io_virtual_prog(prog, &self.chain.bindings[prog.id()]) {
+                break;
+            }
+            run_zero_io_virtual_prog(
+                &mut self.stats,
+                &mut self.dynamic_generations,
+                &mut self.chain.prior_feedback,
+                &self.chain.bindings,
+                self.file_row_offset,
+                state,
+                win,
+                prog,
+                &mut dynamic_gen_changed,
+            )?;
+            win.advance_filter(num_filters);
+        }
+
+        if win.filters_done() {
+            self.finish_filtered_window(state, dynamic_gen_changed);
+        } else if dynamic_gen_changed {
+            self.pending_rerank = true;
+        }
+        Ok(())
+    }
+
     /// Runs active filters on `win` starting at `win.next_filter_pos()`,
     /// preserving `FilterOrder::Fixed` registration order, snapshotting
     /// `DynamicFilter` at window start, sharing decoded columns in
@@ -1164,19 +1477,7 @@ impl FilterRuntime {
         // (e.g. during chunk I/O or after hand-off) so stale prior stats are
         // invalidated before selecting window 0's execution order.
         if win.next_filter_pos() == Some(0) {
-            for prog in self.chain.plan.filters() {
-                if let FilterProg::Dynamic { id, source, .. }
-                | FilterProg::VirtualDynamic { id, source, .. } = prog
-                {
-                    dynamic_gen_changed |= refresh_dynamic_generation(
-                        &mut self.dynamic_generations,
-                        &mut self.stats.rg_adaptive,
-                        &mut self.chain.prior_feedback,
-                        *id,
-                        source.generation(),
-                    );
-                }
-            }
+            dynamic_gen_changed = self.refresh_all_dynamic_generations();
             if dynamic_gen_changed {
                 self.rerank_filters(state);
             }
@@ -1309,55 +1610,20 @@ impl FilterRuntime {
                         },
                     )?;
                 }
-                FilterProg::VirtualPred { id, pred } => {
-                    self.stats.run_virtual_pred_filter(
+                FilterProg::VirtualPred { .. }
+                | FilterProg::VirtualDynamic { .. }
+                | FilterProg::VirtualColumn { .. } => {
+                    run_zero_io_virtual_prog(
+                        &mut self.stats,
+                        &mut self.dynamic_generations,
+                        &mut self.chain.prior_feedback,
+                        &self.chain.bindings,
+                        self.file_row_offset,
                         state,
                         win,
-                        *id,
-                        self.file_row_offset,
-                        pred,
+                        prog,
+                        &mut dynamic_gen_changed,
                     )?;
-                }
-                FilterProg::VirtualDynamic { id, source, .. } => {
-                    let id = *id;
-                    dynamic_gen_changed |= refresh_dynamic_generation(
-                        &mut self.dynamic_generations,
-                        &mut self.stats.rg_adaptive,
-                        &mut self.chain.prior_feedback,
-                        id,
-                        source.generation(),
-                    );
-
-                    // Snapshot at THIS window (never cache None across the RG).
-                    let compiled =
-                        prog.compile_virtual_dynamic_snapshot(source.current().as_ref())?;
-                    if let Some(compiled) = compiled {
-                        self.stats.run_virtual_pred_filter(
-                            state,
-                            win,
-                            id,
-                            self.file_row_offset,
-                            &compiled,
-                        )?;
-                    } else {
-                        let rows_in = win.sel.selected_count() as u64;
-                        self.stats.record_sample(id, rows_in, rows_in, rows_in, 0);
-                    }
-                }
-                FilterProg::VirtualColumn { id, target, filter } => {
-                    let rows_in = win.sel.selected_count() as u64;
-                    let start = Instant::now();
-                    let col = materialize_virtual_column(
-                        *target,
-                        state.row_group,
-                        self.file_row_offset,
-                        win.rg_start,
-                        win.sel.as_view(),
-                    )?;
-                    let mask = run_column_filter(&col, &IrType::Int64, None, filter.as_ref())?;
-                    state.apply_selected_mask(win, mask.mask())?;
-                    self.stats
-                        .record_window_sample(win, *id, rows_in, rows_in, start);
                 }
                 FilterProg::Batch {
                     id,
@@ -1430,13 +1696,7 @@ impl FilterRuntime {
             win.advance_filter(num_filters);
         }
 
-        self.windows_filtered = self.windows_filtered.saturating_add(1);
-        if dynamic_gen_changed
-            || self.windows_filtered <= 2
-            || self.windows_filtered.is_multiple_of(4)
-        {
-            self.rerank_filters(state);
-        }
+        self.finish_filtered_window(state, dynamic_gen_changed);
 
         Ok(())
     }
@@ -1797,4 +2057,94 @@ fn collect_u16_positions(next_len: usize, rel_sel: RelativeMask<'_>) -> Vec<u16>
     });
     debug_assert_eq!(pos.len(), next_len);
     pos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ColdFilterKey, FilterFeedback, rank_adaptive_filters};
+
+    fn feedback(rows_in: u64, rows_out: u64, run_nanos: u64) -> FilterFeedback {
+        let mut fb = FilterFeedback::default();
+        fb.add_window(rows_in, rows_out, rows_in, run_nanos);
+        fb
+    }
+
+    #[test]
+    fn rank_adaptive_filters_keeps_tier0_virtual_ahead_of_physical() {
+        // id 0: physical fixed-width filter (tier 4)
+        // id 1: structured virtual filter (tier 0: VirtualPred / VirtualDynamic)
+        // id 2: opaque virtual callback (tier 1: VirtualColumn / pure-virtual Batch)
+        let keys = [
+            ColdFilterKey {
+                tier: 4,
+                compressed_bytes: 512,
+                id: 0,
+            },
+            ColdFilterKey {
+                tier: 0,
+                compressed_bytes: 0,
+                id: 1,
+            },
+            ColdFilterKey {
+                tier: 1,
+                compressed_bytes: 0,
+                id: 2,
+            },
+        ];
+
+        // Tier 0 with 0 drops (Bucket 2) still ranks ahead of a dropping
+        // physical filter (Bucket 0), while opaque Tier 1 demotes behind it.
+        let stats_bucket2 = [
+            feedback(1000, 100, 2000),
+            feedback(1000, 1000, 100),
+            feedback(1000, 1000, 100),
+        ];
+        assert_eq!(rank_adaptive_filters(&keys, &stats_bucket2), vec![1, 0, 2]);
+
+        // After VirtualDynamic tightening resets its feedback to unobserved
+        // (Bucket 1), it still ranks ahead of a dropping physical filter.
+        let stats_bucket1 = [
+            feedback(1000, 100, 2000),
+            FilterFeedback::default(),
+            feedback(1000, 1000, 100),
+        ];
+        assert_eq!(rank_adaptive_filters(&keys, &stats_bucket1), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn rank_adaptive_filters_orders_multiple_tier0_by_bucket() {
+        let keys = [
+            ColdFilterKey {
+                tier: 0,
+                compressed_bytes: 0,
+                id: 0,
+            },
+            ColdFilterKey {
+                tier: 0,
+                compressed_bytes: 0,
+                id: 1,
+            },
+            ColdFilterKey {
+                tier: 0,
+                compressed_bytes: 0,
+                id: 2,
+            },
+            ColdFilterKey {
+                tier: 4,
+                compressed_bytes: 128,
+                id: 3,
+            },
+        ];
+        // id 0: Tier 0 non-dropping (Bucket 2)
+        // id 1: Tier 0 unobserved (Bucket 1)
+        // id 2: Tier 0 dropping (Bucket 0)
+        // id 3: Tier 4 dropping (Bucket 0) -> still behind all Tier 0 filters
+        let stats = [
+            feedback(1000, 1000, 100),
+            FilterFeedback::default(),
+            feedback(1000, 200, 100),
+            feedback(1000, 50, 100),
+        ];
+        assert_eq!(rank_adaptive_filters(&keys, &stats), vec![2, 1, 0, 3]);
+    }
 }
