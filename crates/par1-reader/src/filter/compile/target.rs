@@ -17,7 +17,7 @@ use super::{
 };
 use crate::settings::match_steps;
 use crate::settings::{
-    Columns, ResolvedColumns, VirtualColumn, VirtualColumnKind, resolve_columns,
+    Columns, ResolvedColumns, VirtualColumn, VirtualColumnKind, read_leaves, resolve_columns,
 };
 
 /// Resolved target of a single-column filter: either a physical Parquet leaf
@@ -83,17 +83,11 @@ pub(crate) fn resolve_filter_target(
                     }
                 }
             }
-            let virtual_matches = matching_virtual_indices(ctl.virtual_columns, name);
-            if (!flat_matches.is_empty() || nested_match) && !virtual_matches.is_empty() {
-                return Err(ambiguous_physical_virtual_name(name));
-            }
-            if virtual_matches.len() > 1 {
-                return Err(ambiguous_virtual_name(name, virtual_matches.len()));
-            }
-            if let [v_idx] = virtual_matches.as_slice() {
-                let vc = &ctl.virtual_columns[*v_idx];
-                validate_virtual_field_type(vc)?;
-                return Ok(FilterTarget::Virtual(vc.kind()));
+            let phys_matched = !flat_matches.is_empty() || nested_match;
+            if let Some(v_idx) =
+                resolve_unique_virtual_name(ctl.virtual_columns, name, phys_matched)?
+            {
+                return Ok(FilterTarget::Virtual(ctl.virtual_columns[v_idx].kind()));
             }
             match flat_matches.as_slice() {
                 [leaf] => *leaf,
@@ -342,18 +336,12 @@ pub(crate) fn resolve_batch_columns(
                         .map(|(i, _)| i),
                 );
                 let phys_matched = roots.len() > phys_start;
-                let virtual_matches = matching_virtual_indices(ctl.virtual_columns, name);
-                if phys_matched && !virtual_matches.is_empty() {
-                    return Err(ambiguous_physical_virtual_name(name));
-                }
-                if virtual_matches.len() > 1 {
-                    return Err(ambiguous_virtual_name(name, virtual_matches.len()));
-                }
-                if let [v_idx] = virtual_matches.as_slice() {
-                    let vc = &ctl.virtual_columns[*v_idx];
-                    validate_virtual_field_type(vc)?;
+                if let Some(v_idx) =
+                    resolve_unique_virtual_name(ctl.virtual_columns, name, phys_matched)?
+                {
+                    let vc = &ctl.virtual_columns[v_idx];
                     push_unique_virtual(
-                        BatchVirtualKey::Registered(*v_idx),
+                        BatchVirtualKey::Registered(v_idx),
                         vc.kind(),
                         vc.field(),
                         &mut seen_virtual,
@@ -418,33 +406,22 @@ pub(crate) fn resolve_batch_columns(
                         for field in mapping.fields() {
                             if field.field().name() == name {
                                 phys_matched = true;
+                                field.leaves(&mut leaves);
                             }
                         }
-                        let virtual_matches = matching_virtual_indices(ctl.virtual_columns, name);
-                        if phys_matched && !virtual_matches.is_empty() {
-                            return Err(ambiguous_physical_virtual_name(name));
-                        }
-                        if virtual_matches.len() > 1 {
-                            return Err(ambiguous_virtual_name(name, virtual_matches.len()));
-                        }
-                        if let [v_idx] = virtual_matches.as_slice() {
-                            let vc = &ctl.virtual_columns[*v_idx];
-                            validate_virtual_field_type(vc)?;
+                        if let Some(v_idx) =
+                            resolve_unique_virtual_name(ctl.virtual_columns, name, phys_matched)?
+                        {
+                            let vc = &ctl.virtual_columns[v_idx];
                             push_unique_virtual(
-                                BatchVirtualKey::Registered(*v_idx),
+                                BatchVirtualKey::Registered(v_idx),
                                 vc.kind(),
                                 vc.field(),
                                 &mut seen_virtual,
                                 &mut virtual_cols,
                                 &mut virtual_fields,
                             );
-                        } else if phys_matched {
-                            for field in mapping.fields() {
-                                if field.field().name() == name {
-                                    field.leaves(&mut leaves);
-                                }
-                            }
-                        } else {
+                        } else if !phys_matched {
                             return Err(ParquetError::invalid_input_fmt(format_args!(
                                 "The schema has no field named {name:?}"
                             )));
@@ -452,19 +429,14 @@ pub(crate) fn resolve_batch_columns(
                     }
                     ColumnSelector::Path(path) => {
                         let parts: Vec<&str> = path.iter().map(String::as_str).collect();
-                        if !read_batch_leaves(mapping, mapping.leaves_for_path(&parts), &mut leaves)
-                        {
+                        if !read_leaves(mapping, mapping.leaves_for_path(&parts), &mut leaves) {
                             return Err(ParquetError::invalid_input_fmt(format_args!(
                                 "The schema has no column at path {path:?}"
                             )));
                         }
                     }
                     ColumnSelector::FieldId(id) => {
-                        if !read_batch_leaves(
-                            mapping,
-                            mapping.leaves_for_field_id(*id),
-                            &mut leaves,
-                        ) {
+                        if !read_leaves(mapping, mapping.leaves_for_field_id(*id), &mut leaves) {
                             return Err(ParquetError::invalid_input_fmt(format_args!(
                                 "The schema has no column with field id {id}"
                             )));
@@ -490,7 +462,7 @@ pub(crate) fn resolve_batch_columns(
                         for node in matched {
                             node.leaves(&mut found);
                         }
-                        if !read_batch_leaves(mapping, found, &mut leaves) {
+                        if !read_leaves(mapping, found, &mut leaves) {
                             return Err(ParquetError::invalid_input_fmt(format_args!(
                                 "The schema has no column at steps {steps:?}"
                             )));
@@ -516,17 +488,40 @@ pub(crate) fn resolve_batch_columns(
     }
 }
 
-fn matching_virtual_indices(virtual_columns: &[VirtualColumn], name: &str) -> Vec<usize> {
-    virtual_columns
-        .iter()
-        .enumerate()
-        .filter(|(_, vc)| vc.field().name() == name)
-        .map(|(idx, _)| idx)
-        .collect()
-}
-
-fn validate_virtual_field_type(vc: &VirtualColumn) -> Result<()> {
-    let field = vc.field();
+/// Resolves a unique registered virtual column matching `name`, validating its
+/// `Int64` type and rejecting physical/virtual or duplicate-virtual ambiguity.
+fn resolve_unique_virtual_name(
+    virtual_columns: &[VirtualColumn],
+    name: &str,
+    phys_matched: bool,
+) -> Result<Option<usize>> {
+    let mut matched: Option<usize> = None;
+    let mut count = 0usize;
+    for (idx, vc) in virtual_columns.iter().enumerate() {
+        if vc.field().name() == name {
+            matched = Some(idx);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    if phys_matched {
+        return Err(ParquetError::invalid_input_fmt(format_args!(
+            "Filter target column name {name:?} is ambiguous: matches both a physical column and \
+             a registered virtual column; use ColumnSelector::Path/FieldId/Leaf for the physical \
+             column or ColumnSelector::RowNumber/RowGroupIndex (or a distinct virtual column name) \
+             for the virtual column"
+        )));
+    }
+    if count > 1 {
+        return Err(ParquetError::invalid_input_fmt(format_args!(
+            "Filter target virtual column name {name:?} is ambiguous ({count} matching virtual \
+             columns)"
+        )));
+    }
+    let idx = matched.expect("count == 1 implies matched is Some");
+    let field = virtual_columns[idx].field();
     if *field.data_type() != IrType::Int64 {
         return Err(ParquetError::invalid_input_fmt(format_args!(
             "Virtual column {:?} must have type Int64, got {}",
@@ -534,22 +529,7 @@ fn validate_virtual_field_type(vc: &VirtualColumn) -> Result<()> {
             field.data_type()
         )));
     }
-    Ok(())
-}
-
-fn ambiguous_physical_virtual_name(name: &str) -> ParquetError {
-    ParquetError::invalid_input_fmt(format_args!(
-        "Filter target column name {name:?} is ambiguous: matches both a physical column and a \
-         registered virtual column; use ColumnSelector::Path/FieldId/Leaf for the physical column \
-         or ColumnSelector::RowNumber/RowGroupIndex (or a distinct virtual column name) for the \
-         virtual column"
-    ))
-}
-
-fn ambiguous_virtual_name(name: &str, count: usize) -> ParquetError {
-    ParquetError::invalid_input_fmt(format_args!(
-        "Filter target virtual column name {name:?} is ambiguous ({count} matching virtual columns)"
-    ))
+    Ok(Some(idx))
 }
 
 fn push_unique_virtual(
@@ -565,16 +545,6 @@ fn push_unique_virtual(
         virtual_cols.push(kind);
         virtual_fields.push(field.clone());
     }
-}
-
-fn read_batch_leaves(mapping: &SchemaMapping, found: Vec<usize>, out: &mut Vec<usize>) -> bool {
-    let before = out.len();
-    out.extend(
-        found
-            .into_iter()
-            .filter(|&leaf| mapping.root_for_leaf(leaf).is_some()),
-    );
-    out.len() > before
 }
 
 fn finish_batch_columns(

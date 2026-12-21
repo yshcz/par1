@@ -35,8 +35,9 @@
 //! );
 //! ```
 
-use arrow_schema::extension::ExtensionType;
+use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType};
 use arrow_schema::{ArrowError, DataType, Field};
+use par1_format::errors::{ParquetError, Result};
 
 /// Prefix shared by Parquet virtual column extension type names.
 const VIRTUAL_PREFIX: &str = "parquet.virtual.";
@@ -62,6 +63,50 @@ fn supports_virtual_data_type(data_type: &DataType) -> std::result::Result<(), A
     }
 }
 
+macro_rules! impl_virtual_extension_type {
+    ($ty:ty, $name:literal) => {
+        impl ExtensionType for $ty {
+            const NAME: &'static str = $name;
+            type Metadata = &'static str;
+
+            fn metadata(&self) -> &Self::Metadata {
+                &""
+            }
+
+            fn serialize_metadata(&self) -> Option<String> {
+                Some(String::new())
+            }
+
+            fn deserialize_metadata(
+                metadata: Option<&str>,
+            ) -> std::result::Result<Self::Metadata, ArrowError> {
+                deserialize_virtual_metadata(metadata)
+            }
+
+            fn supports_data_type(
+                &self,
+                data_type: &DataType,
+            ) -> std::result::Result<(), ArrowError> {
+                supports_virtual_data_type(data_type)
+            }
+
+            fn try_new(
+                data_type: &DataType,
+                _metadata: Self::Metadata,
+            ) -> std::result::Result<Self, ArrowError> {
+                Self.supports_data_type(data_type).map(|()| Self)
+            }
+
+            fn validate(
+                data_type: &DataType,
+                _metadata: Self::Metadata,
+            ) -> std::result::Result<(), ArrowError> {
+                Self.supports_data_type(data_type)
+            }
+        }
+    };
+}
+
 /// Arrow [`ExtensionType`] for file-global row numbers.
 ///
 /// Extension name: `parquet.virtual.row_number`.
@@ -71,42 +116,7 @@ fn supports_virtual_data_type(data_type: &DataType) -> std::result::Result<(), A
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RowNumber;
 
-impl ExtensionType for RowNumber {
-    const NAME: &'static str = "parquet.virtual.row_number";
-    type Metadata = &'static str;
-
-    fn metadata(&self) -> &Self::Metadata {
-        &""
-    }
-
-    fn serialize_metadata(&self) -> Option<String> {
-        Some(String::new())
-    }
-
-    fn deserialize_metadata(
-        metadata: Option<&str>,
-    ) -> std::result::Result<Self::Metadata, ArrowError> {
-        deserialize_virtual_metadata(metadata)
-    }
-
-    fn supports_data_type(&self, data_type: &DataType) -> std::result::Result<(), ArrowError> {
-        supports_virtual_data_type(data_type)
-    }
-
-    fn try_new(
-        data_type: &DataType,
-        _metadata: Self::Metadata,
-    ) -> std::result::Result<Self, ArrowError> {
-        Self.supports_data_type(data_type).map(|()| Self)
-    }
-
-    fn validate(
-        data_type: &DataType,
-        _metadata: Self::Metadata,
-    ) -> std::result::Result<(), ArrowError> {
-        Self.supports_data_type(data_type)
-    }
-}
+impl_virtual_extension_type!(RowNumber, "parquet.virtual.row_number");
 
 /// Arrow [`ExtensionType`] for file-global row group indices.
 ///
@@ -117,42 +127,7 @@ impl ExtensionType for RowNumber {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RowGroupIndex;
 
-impl ExtensionType for RowGroupIndex {
-    const NAME: &'static str = "parquet.virtual.row_group_index";
-    type Metadata = &'static str;
-
-    fn metadata(&self) -> &Self::Metadata {
-        &""
-    }
-
-    fn serialize_metadata(&self) -> Option<String> {
-        Some(String::new())
-    }
-
-    fn deserialize_metadata(
-        metadata: Option<&str>,
-    ) -> std::result::Result<Self::Metadata, ArrowError> {
-        deserialize_virtual_metadata(metadata)
-    }
-
-    fn supports_data_type(&self, data_type: &DataType) -> std::result::Result<(), ArrowError> {
-        supports_virtual_data_type(data_type)
-    }
-
-    fn try_new(
-        data_type: &DataType,
-        _metadata: Self::Metadata,
-    ) -> std::result::Result<Self, ArrowError> {
-        Self.supports_data_type(data_type).map(|()| Self)
-    }
-
-    fn validate(
-        data_type: &DataType,
-        _metadata: Self::Metadata,
-    ) -> std::result::Result<(), ArrowError> {
-        Self.supports_data_type(data_type)
-    }
-}
+impl_virtual_extension_type!(RowGroupIndex, "parquet.virtual.row_group_index");
 
 /// Returns `true` if `field` carries a `parquet.virtual.*` Arrow extension
 /// type name.
@@ -166,68 +141,56 @@ pub fn is_virtual_column(field: &Field) -> bool {
         .is_some_and(|name| name.starts_with(VIRTUAL_PREFIX))
 }
 
-mod parse {
-    use arrow_schema::Field;
-    use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType};
-    use par1_format::errors::{ParquetError, Result};
-
-    use crate::reader::virtual_type::{RowGroupIndex, RowNumber};
-
-    /// Validated kind of a `parquet.virtual.*` Arrow field.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum ParsedVirtualColumn {
-        RowNumber,
-        RowGroupIndex,
-    }
-
-    /// Validates and parses an Arrow [`Field`] tagged with a `parquet.virtual.*`
-    /// extension type.
-    ///
-    /// Validates both `ARROW:extension:name` and the full [`ExtensionType`]
-    /// contract ([`arrow_schema::DataType::Int64`] storage type and empty-string
-    /// `ARROW:extension:metadata`), failing with
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// on missing metadata, non-empty metadata, wrong storage type, or an unknown
-    /// extension name.
-    pub(crate) fn parse_virtual_column_field(field: &Field) -> Result<ParsedVirtualColumn> {
-        let Some(name) = field.extension_type_name() else {
-            return Err(ParquetError::invalid_input_fmt(format_args!(
-                "Virtual column field {:?} is missing extension type metadata '{EXTENSION_TYPE_NAME_KEY}'",
-                field.name(),
-            )));
-        };
-        match name {
-            RowNumber::NAME => {
-                field.try_extension_type::<RowNumber>().map_err(|err| {
-                    ParquetError::invalid_input_fmt(format_args!(
-                        "Invalid virtual column field {:?} for extension type '{}': {err}",
-                        field.name(),
-                        RowNumber::NAME,
-                    ))
-                })?;
-                Ok(ParsedVirtualColumn::RowNumber)
-            }
-            RowGroupIndex::NAME => {
-                field.try_extension_type::<RowGroupIndex>().map_err(|err| {
-                    ParquetError::invalid_input_fmt(format_args!(
-                        "Invalid virtual column field {:?} for extension type '{}': {err}",
-                        field.name(),
-                        RowGroupIndex::NAME,
-                    ))
-                })?;
-                Ok(ParsedVirtualColumn::RowGroupIndex)
-            }
-            other => Err(ParquetError::invalid_input_fmt(format_args!(
-                "Unsupported virtual column extension type {other:?} on field {:?} (expected '{}' or '{}')",
-                field.name(),
-                RowNumber::NAME,
-                RowGroupIndex::NAME,
-            ))),
-        }
-    }
+/// Validated kind of a `parquet.virtual.*` Arrow field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedVirtualColumn {
+    RowNumber,
+    RowGroupIndex,
 }
 
-pub(crate) use parse::{ParsedVirtualColumn, parse_virtual_column_field};
+fn validate_extension_type<E: ExtensionType>(field: &Field) -> Result<()> {
+    field.try_extension_type::<E>().map(|_| ()).map_err(|err| {
+        ParquetError::invalid_input_fmt(format_args!(
+            "Invalid virtual column field {:?} for extension type '{}': {err}",
+            field.name(),
+            E::NAME,
+        ))
+    })
+}
+
+/// Validates and parses an Arrow [`Field`] tagged with a `parquet.virtual.*`
+/// extension type.
+///
+/// Validates both `ARROW:extension:name` and the full [`ExtensionType`]
+/// contract ([`DataType::Int64`] storage type and empty-string
+/// `ARROW:extension:metadata`), failing with
+/// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+/// on missing metadata, non-empty metadata, wrong storage type, or an unknown
+/// extension name.
+pub(crate) fn parse_virtual_column_field(field: &Field) -> Result<ParsedVirtualColumn> {
+    let Some(name) = field.extension_type_name() else {
+        return Err(ParquetError::invalid_input_fmt(format_args!(
+            "Virtual column field {:?} is missing extension type metadata '{EXTENSION_TYPE_NAME_KEY}'",
+            field.name(),
+        )));
+    };
+    match name {
+        RowNumber::NAME => {
+            validate_extension_type::<RowNumber>(field)?;
+            Ok(ParsedVirtualColumn::RowNumber)
+        }
+        RowGroupIndex::NAME => {
+            validate_extension_type::<RowGroupIndex>(field)?;
+            Ok(ParsedVirtualColumn::RowGroupIndex)
+        }
+        other => Err(ParquetError::invalid_input_fmt(format_args!(
+            "Unsupported virtual column extension type {other:?} on field {:?} (expected '{}' or '{}')",
+            field.name(),
+            RowNumber::NAME,
+            RowGroupIndex::NAME,
+        ))),
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -1021,36 +1021,30 @@ fn eval_row_number_ord_on_window(
         drop_selected_columns(win);
     };
 
+    let keep_match = !ord.is_negated();
     match ord {
-        OrdPred::Eq(target) => {
+        OrdPred::Eq(target) | OrdPred::NotEq(target) => {
             if *target < min_val || *target > max_val {
-                drop_all(win);
+                if keep_match {
+                    drop_all(win);
+                }
                 return Ok(());
             }
             let hit = (i128::from(*target) - i128::from(base)) as usize;
             if !win.sel.any_selected_in(hit..hit + 1) {
-                drop_all(win);
+                if keep_match {
+                    drop_all(win);
+                }
                 return Ok(());
             }
             if win.sel.selected_count() == 1 {
+                if !keep_match {
+                    drop_all(win);
+                }
                 return Ok(());
             }
-            let mask = build_row_number_hits_mask(len, base, std::slice::from_ref(target), true);
-            state.apply_window_mask(win, mask.mask())?;
-        }
-        OrdPred::NotEq(excluded) => {
-            if *excluded < min_val || *excluded > max_val {
-                return Ok(());
-            }
-            let hit = (i128::from(*excluded) - i128::from(base)) as usize;
-            if !win.sel.any_selected_in(hit..hit + 1) {
-                return Ok(());
-            }
-            if win.sel.selected_count() == 1 {
-                drop_all(win);
-                return Ok(());
-            }
-            let mask = build_row_number_hits_mask(len, base, std::slice::from_ref(excluded), false);
+            let mask =
+                build_row_number_hits_mask(len, base, std::slice::from_ref(target), keep_match);
             state.apply_window_mask(win, mask.mask())?;
         }
         OrdPred::Range { lower, upper } => {
@@ -1080,32 +1074,23 @@ fn eval_row_number_ord_on_window(
             bb.append_n(len - (hi + 1), false);
             state.apply_window_mask(win, bb.finish_bit_buf().mask())?;
         }
-        OrdPred::In(sorted) => {
+        OrdPred::In(sorted) | OrdPred::NotIn(sorted) => {
             let lo_pos = sorted.partition_point(|&v| v < min_val);
-            let hi_pos = sorted.partition_point(|&v| v <= max_val);
+            let hi_pos = lo_pos + sorted[lo_pos..].partition_point(|&v| v <= max_val);
             let hits = &sorted[lo_pos..hi_pos];
             if hits.is_empty() {
-                drop_all(win);
+                if keep_match {
+                    drop_all(win);
+                }
                 return Ok(());
             }
             if hits.len() == bounds.end - bounds.start {
+                if !keep_match {
+                    drop_all(win);
+                }
                 return Ok(());
             }
-            let mask = build_row_number_hits_mask(len, base, hits, true);
-            state.apply_window_mask(win, mask.mask())?;
-        }
-        OrdPred::NotIn(sorted) => {
-            let lo_pos = sorted.partition_point(|&v| v < min_val);
-            let hi_pos = sorted.partition_point(|&v| v <= max_val);
-            let hits = &sorted[lo_pos..hi_pos];
-            if hits.is_empty() {
-                return Ok(());
-            }
-            if hits.len() == bounds.end - bounds.start {
-                drop_all(win);
-                return Ok(());
-            }
-            let mask = build_row_number_hits_mask(len, base, hits, false);
+            let mask = build_row_number_hits_mask(len, base, hits, keep_match);
             state.apply_window_mask(win, mask.mask())?;
         }
     }
@@ -1370,11 +1355,7 @@ impl FilterRuntime {
                         win.sel.as_view(),
                     )?;
                     let mask = run_column_filter(&col, &IrType::Int64, None, filter.as_ref())?;
-                    if win.sel.is_all() {
-                        state.apply_window_mask(win, mask.mask())?;
-                    } else {
-                        state.apply_relative_mask(win, mask.mask())?;
-                    }
+                    state.apply_selected_mask(win, mask.mask())?;
                     self.stats
                         .record_window_sample(win, *id, rows_in, rows_in, start);
                 }
@@ -1441,11 +1422,7 @@ impl FilterRuntime {
                     let batch =
                         IrBatch::try_new(Arc::clone(schema), cols, win.sel.selected_count())?;
                     let mask = run_batch_filter(&batch, filter.as_ref())?;
-                    if win.sel.is_all() {
-                        state.apply_window_mask(win, mask.mask())?;
-                    } else {
-                        state.apply_relative_mask(win, mask.mask())?;
-                    }
+                    state.apply_selected_mask(win, mask.mask())?;
                     self.stats
                         .record_window_sample(win, *id, rows_in, rows_in, start);
                 }
@@ -1639,6 +1616,16 @@ impl DecodeState {
             }
         }
         Ok(())
+    }
+
+    /// Intersects `win.sel` with `mask` evaluated over the currently selected
+    /// rows of `win` (full-window when `win.sel.is_all()`, relative otherwise).
+    fn apply_selected_mask(&self, win: &mut RowWindow, mask: BitSlice<'_>) -> Result<()> {
+        if win.sel.is_all() {
+            self.apply_window_mask(win, mask)
+        } else {
+            self.apply_relative_mask(win, mask)
+        }
     }
 
     /// Intersects `win.sel` with full-window `mask` while keeping any existing

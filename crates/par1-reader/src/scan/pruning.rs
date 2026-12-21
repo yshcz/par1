@@ -402,39 +402,37 @@ impl ParquetScan {
             });
         }
 
-        let mut pre_matched = if plan.has_virtual_filters() {
-            vec![false; plan.filters().len()]
-        } else {
-            Vec::new()
-        };
-        let virtual_selection = if plan.has_virtual_filters() {
-            match prune_virtual_row_group(plan, rg, file_row_offset, rg_rows, &mut pre_matched) {
-                VirtualRgOutcome::Excluded => {
-                    return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
-                }
-                VirtualRgOutcome::DynamicExcluded => {
-                    return Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned));
-                }
-                VirtualRgOutcome::Keep {
-                    static_selection,
-                    dynamic_selection,
-                } => {
-                    if let Some(s) = &static_selection
-                        && !planned.selection.intersects(s)
-                    {
+        let (pre_matched, virtual_selection) = if plan.has_virtual_filters() {
+            let mut matched = vec![false; plan.filters().len()];
+            let virtual_selection =
+                match prune_virtual_row_group(plan, rg, file_row_offset, rg_rows, &mut matched) {
+                    VirtualRgOutcome::Excluded => {
                         return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
                     }
-                    let combined = intersect_opt_selection(static_selection, dynamic_selection);
-                    if let Some(v) = &combined
-                        && !planned.selection.intersects(v)
-                    {
+                    VirtualRgOutcome::DynamicExcluded => {
                         return Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned));
                     }
-                    combined
-                }
-            }
+                    VirtualRgOutcome::Keep {
+                        static_selection,
+                        dynamic_selection,
+                    } => {
+                        if let Some(s) = &static_selection
+                            && !planned.selection.intersects(s)
+                        {
+                            return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
+                        }
+                        let combined = intersect_opt_selection(static_selection, dynamic_selection);
+                        if let Some(v) = &combined
+                            && !planned.selection.intersects(v)
+                        {
+                            return Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned));
+                        }
+                        combined
+                    }
+                };
+            (matched, virtual_selection)
         } else {
-            None
+            (Vec::new(), None)
         };
 
         let pruned = prune_row_group_with_matched(
@@ -526,6 +524,11 @@ impl ParquetScan {
             .filter_map(|len| u64::try_from(len).ok())
             .fold(0, u64::saturating_add);
         let no_skips = vec![false; plan.filters().len()];
+        let mut pre_matched = if self.exec.pruning.row_group_stats && plan.has_virtual_filters() {
+            vec![false; plan.filters().len()]
+        } else {
+            Vec::new()
+        };
         let mut inspected = 0usize;
         for future in self
             .plan
@@ -556,12 +559,8 @@ impl ParquetScan {
             let mut future_chunks = RowGroupChunkCache::new();
             let matched_storage;
             let skip_filter: &[bool] = if self.exec.pruning.row_group_stats {
-                let mut pre_matched = if plan.has_virtual_filters() {
-                    vec![false; plan.filters().len()]
-                } else {
-                    Vec::new()
-                };
                 if plan.has_virtual_filters() {
+                    pre_matched.fill(false);
                     let file_row_offset = self.filter_file_row_offset(rg);
                     match prune_virtual_row_group(
                         plan,

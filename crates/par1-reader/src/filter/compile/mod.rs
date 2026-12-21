@@ -830,10 +830,6 @@ pub(crate) struct FilterPlan {
     /// `true` iff static predicates prove no row can pass (ignoring row groups
     /// with `apply_filters = false`).
     statically_false: bool,
-    /// Whether any compiled filter targets a virtual column (including `Filter::Batch`).
-    has_virtual_filters: bool,
-    /// Whether any compiled filter references `VirtualColumnKind::RowNumber`.
-    has_row_number_filters: bool,
     /// Whether any compiled filter references `VirtualColumnKind::RowGroupIndex`.
     has_row_group_index_filters: bool,
     /// Whether any compiled filter is a physical `Pred` or `Dynamic` filter.
@@ -853,23 +849,17 @@ impl FilterPlan {
     ) -> Result<Self> {
         let mut compiled = Vec::with_capacity(filters.len());
         let mut statically_false = false;
-        let mut has_virtual_filters = false;
-        let mut has_row_number_filters = false;
         let mut has_row_group_index_filters = false;
         let mut has_physical_stats_filters = false;
         let mut max_virtual_row_number_offset: Option<i64> = None;
 
-        let mut record_virtual = |kind: VirtualColumnKind| {
-            has_virtual_filters = true;
-            match kind {
-                VirtualColumnKind::RowNumber { offset } => {
-                    has_row_number_filters = true;
-                    max_virtual_row_number_offset =
-                        Some(max_virtual_row_number_offset.map_or(offset, |cur| cur.max(offset)));
-                }
-                VirtualColumnKind::RowGroupIndex => {
-                    has_row_group_index_filters = true;
-                }
+        let mut record_virtual = |kind: VirtualColumnKind| match kind {
+            VirtualColumnKind::RowNumber { offset } => {
+                max_virtual_row_number_offset =
+                    Some(max_virtual_row_number_offset.map_or(offset, |cur| cur.max(offset)));
+            }
+            VirtualColumnKind::RowGroupIndex => {
+                has_row_group_index_filters = true;
             }
         };
 
@@ -974,8 +964,6 @@ impl FilterPlan {
             merged_static,
             merged_virtual_static,
             statically_false,
-            has_virtual_filters,
-            has_row_number_filters,
             has_row_group_index_filters,
             has_physical_stats_filters,
             max_virtual_row_number_offset,
@@ -1004,13 +992,13 @@ impl FilterPlan {
     /// in `Filter::Batch`).
     #[inline]
     pub(crate) fn has_virtual_filters(&self) -> bool {
-        self.has_virtual_filters
+        self.has_row_group_index_filters || self.has_row_number_filters()
     }
 
     /// Whether any filter references `VirtualColumnKind::RowNumber`.
     #[inline]
     pub(crate) fn has_row_number_filters(&self) -> bool {
-        self.has_row_number_filters
+        self.max_virtual_row_number_offset.is_some()
     }
 
     /// Whether any filter references `VirtualColumnKind::RowGroupIndex`.

@@ -164,29 +164,28 @@ fn eval_virtual_pred_on_rg(
             let rg_min = i128::from(offset) + i128::from(file_row_offset);
             let rg_max = rg_min + i128::from(rg_rows as u64) - 1;
             match ord {
-                OrdPred::Eq(v) => {
+                OrdPred::Eq(v) | OrdPred::NotEq(v) => {
+                    let negated = ord.is_negated();
+                    let (on_miss, on_only_row) = if negated {
+                        (VirtualPredEval::AllMatched, VirtualPredEval::AllExcluded)
+                    } else {
+                        (VirtualPredEval::AllExcluded, VirtualPredEval::AllMatched)
+                    };
                     let v = i128::from(*v);
                     if v < rg_min || v > rg_max {
-                        VirtualPredEval::AllExcluded
+                        on_miss
                     } else if rg_rows == 1 {
-                        VirtualPredEval::AllMatched
+                        on_only_row
                     } else {
                         let local = (v - rg_min) as usize;
-                        VirtualPredEval::Exact(RowSelection::from_range(rg_rows, local..local + 1))
-                    }
-                }
-                OrdPred::NotEq(v) => {
-                    let v = i128::from(*v);
-                    if v < rg_min || v > rg_max {
-                        VirtualPredEval::AllMatched
-                    } else if rg_rows == 1 {
-                        VirtualPredEval::AllExcluded
-                    } else {
-                        let local = (v - rg_min) as usize;
-                        VirtualPredEval::Exact(RowSelection::from_excluded_sorted_indices(
-                            rg_rows,
-                            std::iter::once(local),
-                        ))
+                        VirtualPredEval::Exact(if negated {
+                            RowSelection::from_excluded_sorted_indices(
+                                rg_rows,
+                                std::iter::once(local),
+                            )
+                        } else {
+                            RowSelection::from_range(rg_rows, local..local + 1)
+                        })
                     }
                 }
                 OrdPred::Range { lower, upper } => {
@@ -205,44 +204,32 @@ fn eval_virtual_pred_on_rg(
                         ))
                     }
                 }
-                OrdPred::In(sorted) => {
+                OrdPred::In(sorted) | OrdPred::NotIn(sorted) => {
+                    let negated = ord.is_negated();
+                    let (on_empty, on_full) = if negated {
+                        (VirtualPredEval::AllMatched, VirtualPredEval::AllExcluded)
+                    } else {
+                        (VirtualPredEval::AllExcluded, VirtualPredEval::AllMatched)
+                    };
                     if rg_min > i128::from(i64::MAX) || rg_max < i128::from(i64::MIN) {
-                        return VirtualPredEval::AllExcluded;
+                        return on_empty;
                     }
                     let lo_i64 = rg_min.max(i128::from(i64::MIN)) as i64;
                     let hi_i64 = rg_max.min(i128::from(i64::MAX)) as i64;
                     let lo_idx = sorted.partition_point(|&v| v < lo_i64);
-                    let hi_idx = sorted.partition_point(|&v| v <= hi_i64);
+                    let hi_idx = lo_idx + sorted[lo_idx..].partition_point(|&v| v <= hi_i64);
                     let hits = &sorted[lo_idx..hi_idx];
                     if hits.is_empty() {
-                        VirtualPredEval::AllExcluded
+                        on_empty
                     } else if hits.len() == rg_rows {
-                        VirtualPredEval::AllMatched
+                        on_full
                     } else {
-                        VirtualPredEval::Exact(RowSelection::from_sorted_indices(
-                            rg_rows,
-                            hits.iter().map(|&v| (i128::from(v) - rg_min) as usize),
-                        ))
-                    }
-                }
-                OrdPred::NotIn(sorted) => {
-                    if rg_min > i128::from(i64::MAX) || rg_max < i128::from(i64::MIN) {
-                        return VirtualPredEval::AllMatched;
-                    }
-                    let lo_i64 = rg_min.max(i128::from(i64::MIN)) as i64;
-                    let hi_i64 = rg_max.min(i128::from(i64::MAX)) as i64;
-                    let lo_idx = sorted.partition_point(|&v| v < lo_i64);
-                    let hi_idx = sorted.partition_point(|&v| v <= hi_i64);
-                    let hits = &sorted[lo_idx..hi_idx];
-                    if hits.is_empty() {
-                        VirtualPredEval::AllMatched
-                    } else if hits.len() == rg_rows {
-                        VirtualPredEval::AllExcluded
-                    } else {
-                        VirtualPredEval::Exact(RowSelection::from_excluded_sorted_indices(
-                            rg_rows,
-                            hits.iter().map(|&v| (i128::from(v) - rg_min) as usize),
-                        ))
+                        let local_hits = hits.iter().map(|&v| (i128::from(v) - rg_min) as usize);
+                        VirtualPredEval::Exact(if negated {
+                            RowSelection::from_excluded_sorted_indices(rg_rows, local_hits)
+                        } else {
+                            RowSelection::from_sorted_indices(rg_rows, local_hits)
+                        })
                     }
                 }
             }

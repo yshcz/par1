@@ -409,7 +409,11 @@ pub(crate) fn match_steps<'a>(
 
 /// Appends to `out` the leaves of `found` that `mapping` reads; whether
 /// there was one.
-fn read_leaves(mapping: &SchemaMapping, found: Vec<usize>, out: &mut Vec<usize>) -> bool {
+pub(crate) fn read_leaves(
+    mapping: &SchemaMapping,
+    found: Vec<usize>,
+    out: &mut Vec<usize>,
+) -> bool {
     let before = out.len();
     out.extend(
         found
@@ -480,7 +484,7 @@ impl VirtualColumn {
     /// The starting offset for [`Self::RowNumber`], or `None` for
     /// [`Self::RowGroupIndex`].
     #[inline]
-    pub fn row_number_offset(&self) -> Option<i64> {
+    pub const fn row_number_offset(&self) -> Option<i64> {
         match self {
             Self::RowNumber { offset, .. } => Some(*offset),
             Self::RowGroupIndex(_) => None,

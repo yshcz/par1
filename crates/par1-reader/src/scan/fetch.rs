@@ -11,7 +11,7 @@ use super::input::{RowGroupInput, step_on_demand};
 use super::metrics::SkipReason;
 use super::plan::{
     FetchStrategy, compute_footer_batch_rows, compute_window_rows, payload_page_indexes_of,
-    prepare_leaf_plans,
+    prepare_leaf_plans, rows_for_byte_budget,
 };
 use super::prefetch::{prefetch_next_filter_window, prefetch_payload_tail};
 use super::row_group::{FetchPhase, RowGroupExecution, ScanPhase};
@@ -125,15 +125,10 @@ impl ParquetScan {
                 let row_bytes = self
                     .output_plan
                     .virtual_columns()
-                    .map_or(0, |v| v.row_bytes());
-                let eff_batch = match self.exec.batch_bytes.checked_div(row_bytes) {
-                    Some(by_bytes) => self.exec.batch_size.min(by_bytes.max(1)).max(1),
-                    None => self.exec.batch_size.max(1),
-                };
-                let win_rows = match self.exec.window_bytes.checked_div(row_bytes) {
-                    Some(by_bytes) => by_bytes.clamp(1, eff_batch),
-                    None => eff_batch,
-                };
+                    .map_or(0, |v| v.row_bytes() as u64);
+                let eff_batch =
+                    rows_for_byte_budget(self.exec.batch_bytes, row_bytes, self.exec.batch_size);
+                let win_rows = rows_for_byte_budget(self.exec.window_bytes, row_bytes, eff_batch);
                 (eff_batch, win_rows)
             };
             self.plan.pop_front();
