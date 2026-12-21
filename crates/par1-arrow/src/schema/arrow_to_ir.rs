@@ -1,11 +1,152 @@
 //! Translate Arrow field types and metadata to IR and schema hint trees.
 
+use std::collections::BTreeMap;
+
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use arrow_schema::{DataType as A, Field as ArrowField, Schema as ArrowSchema};
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::schema::read::{HintField, HintSchema, HintType};
 use par1_ir::schema::{DictKey, IntervalUnit, IrField, IrMap, IrSchema, IrType as I, TimeUnit};
 
 use super::depth::{MAX_TYPE_DEPTH, next_depth};
+
+/// Prefix shared by Parquet virtual column Arrow extension type names.
+pub(crate) const VIRTUAL_EXTENSION_PREFIX: &str = "parquet.virtual.";
+
+/// Returns `true` if `field` carries a `parquet.virtual.*` Arrow extension
+/// type name.
+pub(crate) fn is_virtual_extension_field(field: &ArrowField) -> bool {
+    field
+        .extension_type_name()
+        .is_some_and(|name| name.starts_with(VIRTUAL_EXTENSION_PREFIX))
+}
+
+/// Copies `field`'s metadata into a [`BTreeMap`], stripping
+/// `ARROW:extension:name` and `ARROW:extension:metadata` only when `field`
+/// carries a `parquet.virtual.*` extension type.
+///
+/// Non-virtual extension metadata (such as `arrow.uuid`) and unrelated keys
+/// (such as `PARQUET:field_id`) are preserved unchanged.
+fn sanitize_hint_field_metadata(field: &ArrowField) -> BTreeMap<String, String> {
+    let strip_virtual = is_virtual_extension_field(field);
+    field
+        .metadata()
+        .iter()
+        .filter(|(k, _)| {
+            !strip_virtual
+                || (k.as_str() != EXTENSION_TYPE_NAME_KEY
+                    && k.as_str() != EXTENSION_TYPE_METADATA_KEY)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Rejects any top-level or nested field in `schema` carrying a
+/// `parquet.virtual.*` Arrow extension type name.
+///
+/// Requested schemas describe physical Parquet columns only; virtual columns
+/// must be registered separately via `ScanOptions::with_virtual_column` or
+/// `ScanOptions::with_virtual_columns`.
+pub(crate) fn reject_virtual_columns_in_schema(schema: &ArrowSchema) -> Result<()> {
+    enum Item<'a> {
+        Field(&'a ArrowField, usize),
+        Type(&'a A, usize),
+    }
+
+    let mut stack: Vec<Item<'_>> = schema
+        .fields()
+        .iter()
+        .rev()
+        .map(|f| Item::Field(f, MAX_TYPE_DEPTH))
+        .collect();
+
+    while let Some(item) = stack.pop() {
+        match item {
+            Item::Field(field, rem) => {
+                if is_virtual_extension_field(field) {
+                    let ext_name = field
+                        .extension_type_name()
+                        .unwrap_or(VIRTUAL_EXTENSION_PREFIX);
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "Requested schema contains virtual column field {:?} \
+                         (extension type '{}'); requested schemas only match physical \
+                         Parquet columns—register virtual columns via \
+                         ScanOptions::with_virtual_column or \
+                         ScanOptions::with_virtual_columns instead",
+                        field.name(),
+                        ext_name,
+                    )));
+                }
+                stack.push(Item::Type(field.data_type(), rem));
+            }
+            Item::Type(data, rem) => {
+                let rem = next_depth(rem)?;
+                match data {
+                    A::List(child)
+                    | A::ListView(child)
+                    | A::LargeList(child)
+                    | A::LargeListView(child)
+                    | A::FixedSizeList(child, _)
+                    | A::Map(child, _) => {
+                        stack.push(Item::Field(child, rem));
+                    }
+                    A::Struct(children) => {
+                        for child in children.iter().rev() {
+                            stack.push(Item::Field(child, rem));
+                        }
+                    }
+                    A::Union(children, _) => {
+                        let start = stack.len();
+                        for (_, child) in children.iter() {
+                            stack.push(Item::Field(child, rem));
+                        }
+                        stack[start..].reverse();
+                    }
+                    A::Dictionary(key, value) => {
+                        stack.push(Item::Type(value, rem));
+                        stack.push(Item::Type(key, rem));
+                    }
+                    A::RunEndEncoded(ends, values) => {
+                        stack.push(Item::Field(values, rem));
+                        stack.push(Item::Field(ends, rem));
+                    }
+                    A::Null
+                    | A::Boolean
+                    | A::Int8
+                    | A::Int16
+                    | A::Int32
+                    | A::Int64
+                    | A::UInt8
+                    | A::UInt16
+                    | A::UInt32
+                    | A::UInt64
+                    | A::Float16
+                    | A::Float32
+                    | A::Float64
+                    | A::Timestamp(_, _)
+                    | A::Date32
+                    | A::Date64
+                    | A::Time32(_)
+                    | A::Time64(_)
+                    | A::Duration(_)
+                    | A::Interval(_)
+                    | A::Binary
+                    | A::FixedSizeBinary(_)
+                    | A::LargeBinary
+                    | A::BinaryView
+                    | A::Utf8
+                    | A::LargeUtf8
+                    | A::Utf8View
+                    | A::Decimal32(_, _)
+                    | A::Decimal64(_, _)
+                    | A::Decimal128(_, _)
+                    | A::Decimal256(_, _) => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
@@ -74,14 +215,66 @@ pub fn write_type_from_arrow(data: &A) -> Result<I> {
     Ok(ir)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VirtualHintPolicy {
+    /// Preserve every field in place so positional embedded `ARROW:schema`
+    /// matching stays aligned, while stripping `parquet.virtual.*` extension
+    /// metadata from any field that carries it.
+    StripMetadata,
+    /// Exclude `parquet.virtual.*` fields from top-level and nested structs
+    /// (for explicit caller-supplied schema hints) while keeping container
+    /// element and map entry/key/value slots intact with virtual extension
+    /// metadata stripped.
+    #[cfg(any(feature = "reader", test))]
+    ExcludeStructFields,
+}
+
+impl VirtualHintPolicy {
+    const fn exclude_struct_fields(self) -> bool {
+        match self {
+            Self::StripMetadata => false,
+            #[cfg(any(feature = "reader", test))]
+            Self::ExcludeStructFields => true,
+        }
+    }
+}
+
 /// Translates an embedded Arrow schema into a [`HintSchema`], isolating
 /// unsupported Arrow types (such as unions) behind [`HintType::Unsupported`]
-/// so sibling hints stay active.
+/// so sibling hints stay active and stripping `parquet.virtual.*` extension
+/// metadata so embedded metadata never marks a physical Parquet column as
+/// virtual.
+///
+/// Field positions are preserved verbatim so files physically containing a
+/// column that happened to carry `parquet.virtual.*` metadata still match
+/// sibling embedded hints by position.
 pub fn hint_schema_from_arrow(schema: &ArrowSchema) -> Result<HintSchema> {
     let fields = schema
         .fields()
         .iter()
-        .map(|f| translate_hint_field(f))
+        .map(|f| translate_hint_field(f, VirtualHintPolicy::StripMetadata))
+        .collect::<Result<_>>()?;
+    Ok(HintSchema {
+        fields,
+        metadata: schema.metadata().clone().into_iter().collect(),
+    })
+}
+
+/// Translates a caller-supplied Arrow hint schema into a physical
+/// [`HintSchema`].
+///
+/// Top-level and nested struct fields carrying `parquet.virtual.*` extension
+/// metadata are excluded so virtual column entries in a table schema never
+/// disrupt physical hint matching or pollute a same-named physical column.
+/// Inside `List` and `Map` container slots, virtual extension metadata is
+/// stripped while keeping the container shape intact.
+#[cfg(any(feature = "reader", test))]
+pub(crate) fn physical_hint_schema_from_arrow(schema: &ArrowSchema) -> Result<HintSchema> {
+    let fields = schema
+        .fields()
+        .iter()
+        .filter(|f| !is_virtual_extension_field(f))
+        .map(|f| translate_hint_field(f, VirtualHintPolicy::ExcludeStructFields))
         .collect::<Result<_>>()?;
     Ok(HintSchema {
         fields,
@@ -97,9 +290,13 @@ fn translate_hint_leaf(data: &A) -> HintType {
     }
 }
 
-fn translate_hint_field(root: &ArrowField) -> Result<HintField> {
+fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<HintField> {
     enum Frame<'a> {
-        Enter(&'a ArrowField, usize),
+        Enter {
+            field: &'a ArrowField,
+            rem: usize,
+            is_map_entries: bool,
+        },
         Struct(&'a ArrowField, usize),
         Wrap(&'a ArrowField, WrapKind),
         Dict {
@@ -116,44 +313,91 @@ fn translate_hint_field(root: &ArrowField) -> Result<HintField> {
         FixedSizeList(i32),
         Map(bool),
     }
-    let mut stack = vec![Frame::Enter(root, MAX_TYPE_DEPTH)];
+    let mut stack = vec![Frame::Enter {
+        field: root,
+        rem: MAX_TYPE_DEPTH,
+        is_map_entries: false,
+    }];
     let mut fields_out: Vec<HintField> = Vec::new();
     let mut types_out: Vec<HintType> = Vec::new();
 
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Enter(field, rem) => {
+            Frame::Enter {
+                field,
+                rem,
+                is_map_entries,
+            } => {
                 let rem = next_depth(rem)?;
                 match field.data_type() {
                     A::Struct(children) => {
-                        stack.push(Frame::Struct(field, children.len()));
+                        let exclude = policy.exclude_struct_fields() && !is_map_entries;
+                        let kept_count = if exclude {
+                            children
+                                .iter()
+                                .filter(|child| !is_virtual_extension_field(child))
+                                .count()
+                        } else {
+                            children.len()
+                        };
+                        stack.push(Frame::Struct(field, kept_count));
                         for child in children.iter().rev() {
-                            stack.push(Frame::Enter(child, rem));
+                            if !exclude || !is_virtual_extension_field(child) {
+                                stack.push(Frame::Enter {
+                                    field: child,
+                                    rem,
+                                    is_map_entries: false,
+                                });
+                            }
                         }
                     }
                     A::List(c) => {
                         stack.push(Frame::Wrap(field, WrapKind::List));
-                        stack.push(Frame::Enter(c, rem));
+                        stack.push(Frame::Enter {
+                            field: c,
+                            rem,
+                            is_map_entries: false,
+                        });
                     }
                     A::LargeList(c) => {
                         stack.push(Frame::Wrap(field, WrapKind::LargeList));
-                        stack.push(Frame::Enter(c, rem));
+                        stack.push(Frame::Enter {
+                            field: c,
+                            rem,
+                            is_map_entries: false,
+                        });
                     }
                     A::ListView(c) => {
                         stack.push(Frame::Wrap(field, WrapKind::ListView));
-                        stack.push(Frame::Enter(c, rem));
+                        stack.push(Frame::Enter {
+                            field: c,
+                            rem,
+                            is_map_entries: false,
+                        });
                     }
                     A::LargeListView(c) => {
                         stack.push(Frame::Wrap(field, WrapKind::LargeListView));
-                        stack.push(Frame::Enter(c, rem));
+                        stack.push(Frame::Enter {
+                            field: c,
+                            rem,
+                            is_map_entries: false,
+                        });
                     }
                     A::FixedSizeList(c, n) => {
                         stack.push(Frame::Wrap(field, WrapKind::FixedSizeList(*n)));
-                        stack.push(Frame::Enter(c, rem));
+                        stack.push(Frame::Enter {
+                            field: c,
+                            rem,
+                            is_map_entries: false,
+                        });
                     }
                     A::Map(c, sorted) => {
                         stack.push(Frame::Wrap(field, WrapKind::Map(*sorted)));
-                        stack.push(Frame::Enter(c, rem));
+                        stack.push(Frame::Enter {
+                            field: c,
+                            rem,
+                            is_map_entries: true,
+                        });
                     }
                     A::Dictionary(k, v) => {
                         stack.push(Frame::Dict {
@@ -217,7 +461,7 @@ fn make_hint_field(field: &ArrowField, data_type: HintType) -> HintField {
         name: field.name().clone(),
         data_type,
         dict_is_ordered: field.dict_is_ordered(),
-        metadata: field.metadata().clone().into_iter().collect(),
+        metadata: sanitize_hint_field_metadata(field),
     }
 }
 
@@ -573,4 +817,403 @@ fn translate_scalar_type(data: &A, policy: Policy, field_name: &str) -> Result<I
             ));
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field, Fields, Schema, UnionFields, UnionMode};
+    use par1_format::errors::ParquetErrorKind;
+
+    use super::*;
+
+    fn virtual_field(name: &str, data_type: DataType, ext_name: &str) -> Field {
+        Field::new(name, data_type, false).with_metadata(HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), ext_name.to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+        ]))
+    }
+
+    fn uuid_field(name: &str) -> Field {
+        Field::new(name, DataType::FixedSizeBinary(16), true).with_metadata(HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), "arrow.uuid".to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), "u1".to_owned()),
+        ]))
+    }
+
+    fn assert_virtual_rejected(schema: &Schema, expected_field: &str, expected_ext: &str) {
+        let err = reject_virtual_columns_in_schema(schema).unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains(expected_field), "missing field name: {msg}");
+        assert!(msg.contains(expected_ext), "missing extension name: {msg}");
+        assert!(
+            msg.contains("ScanOptions::with_virtual_column"),
+            "missing guidance: {msg}"
+        );
+    }
+
+    #[test]
+    fn reject_virtual_columns_checks_top_level_and_all_nested_containers() {
+        // Top-level known and unknown virtual extensions.
+        for (name, dt, ext) in [
+            ("_rn", DataType::Int64, "parquet.virtual.row_number"),
+            ("_rg", DataType::Int64, "parquet.virtual.row_group_index"),
+            ("_file", DataType::Utf8, "parquet.virtual.file_name"),
+        ] {
+            let schema = Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                virtual_field(name, dt, ext),
+            ]);
+            assert_virtual_rejected(&schema, name, ext);
+        }
+
+        // Nested inside Struct, List variants, FixedSizeList, Map, Union, RunEndEncoded, Dictionary.
+        let v_rn = Arc::new(virtual_field(
+            "_rn",
+            DataType::Int64,
+            "parquet.virtual.row_number",
+        ));
+        let v_rg = Arc::new(virtual_field(
+            "_rg",
+            DataType::Int64,
+            "parquet.virtual.row_group_index",
+        ));
+        let v_file = Arc::new(virtual_field(
+            "_file",
+            DataType::Utf8,
+            "parquet.virtual.file_name",
+        ));
+
+        let nested_cases = vec![
+            (
+                Field::new(
+                    "s",
+                    DataType::Struct(Fields::from(vec![Arc::clone(&v_rn)])),
+                    true,
+                ),
+                "_rn",
+                "parquet.virtual.row_number",
+            ),
+            (
+                Field::new("l", DataType::List(Arc::clone(&v_rn)), true),
+                "_rn",
+                "parquet.virtual.row_number",
+            ),
+            (
+                Field::new("ll", DataType::LargeList(Arc::clone(&v_rg)), true),
+                "_rg",
+                "parquet.virtual.row_group_index",
+            ),
+            (
+                Field::new("lv", DataType::ListView(Arc::clone(&v_rn)), true),
+                "_rn",
+                "parquet.virtual.row_number",
+            ),
+            (
+                Field::new("llv", DataType::LargeListView(Arc::clone(&v_rg)), true),
+                "_rg",
+                "parquet.virtual.row_group_index",
+            ),
+            (
+                Field::new("fsl", DataType::FixedSizeList(Arc::clone(&v_rn), 4), true),
+                "_rn",
+                "parquet.virtual.row_number",
+            ),
+            (
+                Field::new(
+                    "m_val",
+                    DataType::Map(
+                        Arc::new(Field::new(
+                            "entries",
+                            DataType::Struct(Fields::from(vec![
+                                Field::new("key", DataType::Utf8, false),
+                                (*v_rg).clone(),
+                            ])),
+                            false,
+                        )),
+                        false,
+                    ),
+                    true,
+                ),
+                "_rg",
+                "parquet.virtual.row_group_index",
+            ),
+            (
+                Field::new(
+                    "u",
+                    DataType::Union(
+                        UnionFields::try_new([0], [Arc::clone(&v_file)]).unwrap(),
+                        UnionMode::Dense,
+                    ),
+                    true,
+                ),
+                "_file",
+                "parquet.virtual.file_name",
+            ),
+            (
+                Field::new(
+                    "ree",
+                    DataType::RunEndEncoded(
+                        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                        Arc::clone(&v_rn),
+                    ),
+                    true,
+                ),
+                "_rn",
+                "parquet.virtual.row_number",
+            ),
+            (
+                Field::new(
+                    "dict_struct",
+                    DataType::Dictionary(
+                        Box::new(DataType::Int32),
+                        Box::new(DataType::Struct(Fields::from(vec![Arc::clone(&v_rg)]))),
+                    ),
+                    true,
+                ),
+                "_rg",
+                "parquet.virtual.row_group_index",
+            ),
+        ];
+
+        for (field, expected_name, expected_ext) in nested_cases {
+            let schema = Schema::new(vec![field]);
+            assert_virtual_rejected(&schema, expected_name, expected_ext);
+        }
+
+        // Non-virtual extensions pass cleanly.
+        let allowed = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            uuid_field("uuid"),
+            Field::new("wrong_case", DataType::Int64, false).with_metadata(HashMap::from([(
+                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                "PARQUET.VIRTUAL.row_number".to_owned(),
+            )])),
+        ]);
+        reject_virtual_columns_in_schema(&allowed).unwrap();
+
+        // Excessive depth is rejected without overflowing the stack.
+        let mut deep = Field::new("leaf", DataType::Int64, true);
+        for _ in 0..MAX_TYPE_DEPTH {
+            deep = Field::new("wrap", DataType::List(Arc::new(deep)), true);
+        }
+        let err = reject_virtual_columns_in_schema(&Schema::new(vec![deep])).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+    }
+
+    #[test]
+    fn hint_schema_strips_virtual_metadata_preserving_positions_and_other_metadata() {
+        let mut pos = virtual_field("_pos", DataType::Int64, "parquet.virtual.row_number");
+        let mut pos_meta = pos.metadata().clone();
+        pos_meta.insert("PARQUET:field_id".to_owned(), "3".to_owned());
+        pos_meta.insert("custom.key".to_owned(), "kept".to_owned());
+        pos = pos.with_metadata(pos_meta);
+
+        let mut nested_rg =
+            virtual_field("_rg", DataType::Int64, "parquet.virtual.row_group_index");
+        let mut rg_meta = nested_rg.metadata().clone();
+        rg_meta.insert("nested.key".to_owned(), "yes".to_owned());
+        nested_rg = nested_rg.with_metadata(rg_meta);
+
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+            pos,
+            uuid_field("uuid"),
+            Field::new(
+                "meta",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("tag", DataType::LargeUtf8, true),
+                    nested_rg,
+                ])),
+                true,
+            ),
+        ]);
+
+        let hint = hint_schema_from_arrow(&schema).unwrap();
+        // Positions are preserved verbatim for embedded ARROW:schema matching.
+        assert_eq!(hint.fields.len(), 5);
+        assert_eq!(hint.fields[2].name, "_pos");
+        assert!(
+            !hint.fields[2]
+                .metadata
+                .contains_key(EXTENSION_TYPE_NAME_KEY)
+        );
+        assert!(
+            !hint.fields[2]
+                .metadata
+                .contains_key(EXTENSION_TYPE_METADATA_KEY)
+        );
+        assert_eq!(
+            hint.fields[2]
+                .metadata
+                .get("PARQUET:field_id")
+                .map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            hint.fields[2]
+                .metadata
+                .get("custom.key")
+                .map(String::as_str),
+            Some("kept")
+        );
+
+        // Non-virtual extension metadata is untouched.
+        assert_eq!(
+            hint.fields[3]
+                .metadata
+                .get(EXTENSION_TYPE_NAME_KEY)
+                .map(String::as_str),
+            Some("arrow.uuid")
+        );
+        assert_eq!(
+            hint.fields[3]
+                .metadata
+                .get(EXTENSION_TYPE_METADATA_KEY)
+                .map(String::as_str),
+            Some("u1")
+        );
+
+        // Nested struct child keeps its slot with virtual metadata stripped.
+        let HintType::Struct(meta_children) = &hint.fields[4].data_type else {
+            panic!("expected struct hint");
+        };
+        assert_eq!(meta_children.len(), 2);
+        assert_eq!(meta_children[1].name, "_rg");
+        assert!(
+            !meta_children[1]
+                .metadata
+                .contains_key(EXTENSION_TYPE_NAME_KEY)
+        );
+        assert!(
+            !meta_children[1]
+                .metadata
+                .contains_key(EXTENSION_TYPE_METADATA_KEY)
+        );
+        assert_eq!(
+            meta_children[1]
+                .metadata
+                .get("nested.key")
+                .map(String::as_str),
+            Some("yes")
+        );
+    }
+
+    #[test]
+    fn physical_hint_schema_excludes_struct_virtuals_and_strips_container_slots() {
+        let mut list_elem = virtual_field("item", DataType::Int64, "parquet.virtual.row_number");
+        let mut elem_meta = list_elem.metadata().clone();
+        elem_meta.insert("PARQUET:field_id".to_owned(), "51".to_owned());
+        list_elem = list_elem.with_metadata(elem_meta);
+
+        let map_value = Field::new(
+            "value",
+            DataType::Struct(Fields::from(vec![
+                Field::new("k", DataType::Utf8View, true),
+                virtual_field("_v", DataType::Int64, "parquet.virtual.row_number"),
+            ])),
+            true,
+        )
+        .with_metadata(HashMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                "parquet.virtual.row_group_index".to_owned(),
+            ),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+            ("map.val".to_owned(), "keep".to_owned()),
+        ]));
+
+        let schema = Schema::new(vec![
+            virtual_field("_leading", DataType::Int64, "parquet.virtual.row_number"),
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+            virtual_field("_file", DataType::Utf8, "parquet.virtual.file_name"),
+            uuid_field("uuid"),
+            Field::new(
+                "meta",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("tag", DataType::LargeUtf8, true),
+                    virtual_field("_rg", DataType::Int64, "parquet.virtual.row_group_index"),
+                ])),
+                true,
+            ),
+            Field::new("items", DataType::LargeList(Arc::new(list_elem)), true),
+            Field::new(
+                "attrs",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            Field::new("key", DataType::Utf8View, false),
+                            map_value,
+                        ])),
+                        false,
+                    )),
+                    true,
+                ),
+                true,
+            ),
+        ]);
+
+        let hint = physical_hint_schema_from_arrow(&schema).unwrap();
+        let names: Vec<&str> = hint.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["id", "name", "uuid", "meta", "items", "attrs"]);
+
+        // Non-virtual extension survives untouched.
+        assert_eq!(
+            hint.fields[2]
+                .metadata
+                .get(EXTENSION_TYPE_NAME_KEY)
+                .map(String::as_str),
+            Some("arrow.uuid")
+        );
+
+        // Nested struct virtual child is excluded.
+        let HintType::Struct(meta_children) = &hint.fields[3].data_type else {
+            panic!("expected struct hint");
+        };
+        assert_eq!(meta_children.len(), 1);
+        assert_eq!(meta_children[0].name, "tag");
+
+        // List element is retained with virtual metadata stripped and field_id preserved.
+        let HintType::LargeList(elem) = &hint.fields[4].data_type else {
+            panic!("expected large list hint");
+        };
+        assert!(!elem.metadata.contains_key(EXTENSION_TYPE_NAME_KEY));
+        assert!(!elem.metadata.contains_key(EXTENSION_TYPE_METADATA_KEY));
+        assert_eq!(
+            elem.metadata.get("PARQUET:field_id").map(String::as_str),
+            Some("51")
+        );
+
+        // Map keeps its 2-field entry struct while stripping virtual metadata on value
+        // and excluding virtual children inside value's nested struct.
+        let HintType::Map(entries, true) = &hint.fields[5].data_type else {
+            panic!("expected sorted map hint");
+        };
+        let HintType::Struct(kv) = &entries.data_type else {
+            panic!("expected map entries struct");
+        };
+        assert_eq!(kv.len(), 2);
+        assert_eq!(kv[0].name, "key");
+        assert_eq!(kv[1].name, "value");
+        assert!(!kv[1].metadata.contains_key(EXTENSION_TYPE_NAME_KEY));
+        assert!(!kv[1].metadata.contains_key(EXTENSION_TYPE_METADATA_KEY));
+        assert_eq!(
+            kv[1].metadata.get("map.val").map(String::as_str),
+            Some("keep")
+        );
+        let HintType::Struct(val_children) = &kv[1].data_type else {
+            panic!("expected nested struct inside map value");
+        };
+        assert_eq!(val_children.len(), 1);
+        assert_eq!(val_children[0].name, "k");
+    }
 }
