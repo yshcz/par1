@@ -3127,7 +3127,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         &[
             row_number().between(10_i64, 20_i64).into(),
             row_group_index().is_in([0_i64, 2_i64]).into(),
-            col("row_id").ge(10_050_i64).into(),
+            col("row_id").ge(10_010_i64).into(),
             col("neg_rn").between(-95_i64, -90_i64).into(),
             col("rg_idx").ne(1_i64).into(),
         ],
@@ -3164,7 +3164,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         &CompiledVirtualPred {
             target: VirtualColumnKind::RowNumber { offset: 10_000 },
             kind: VirtualPredKind::Ord(OrdPred::Range {
-                lower: Some(10_050),
+                lower: Some(10_010),
                 upper: None,
             }),
         }

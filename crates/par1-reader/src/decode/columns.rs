@@ -716,6 +716,13 @@ impl DecodeState {
             }
         }
         win.sel = win.sel.slice(lead, win.sel.len() - lead);
+        if let Some(pre) = win.pre_filter_sel.as_mut() {
+            let lead_pre = pre.slice(0, lead);
+            for tracker in &mut self.payload_page_trackers {
+                tracker.record_candidates(win.rg_start, &lead_pre);
+            }
+            *pre = pre.slice(lead, pre.len() - lead);
+        }
         win.rg_start += lead;
         self.orig_rg_cursor += lead;
         self.reclaim_consumed_sparse_pages();

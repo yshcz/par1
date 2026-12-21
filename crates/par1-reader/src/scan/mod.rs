@@ -71,6 +71,7 @@ use crate::file::{PageIndexProvider, ParquetFile};
 use crate::filter::compile::FilterPlan;
 use crate::io::{IoHints, IoIntent, IoRequest, RequestId, Requester};
 use crate::page::PagePool;
+use crate::selection::RowSelection;
 use crate::value::ChunkOptions;
 
 /// Returns `IoIntent::Required` for bloom requests belonging to `front_rg` and
@@ -243,6 +244,12 @@ pub struct ParquetScan {
     /// Active row-group lifecycle state (mutually exclusive across pruning,
     /// loading, streaming, and terminal failure).
     active: ScanPhase,
+    /// Pre-`VirtualDynamic` selection for the active front row group while in
+    /// `Bloom` or `PageIndex` pruning stages (populated only when a dynamic
+    /// virtual filter narrowed the row group), so page-index pruning can
+    /// distinguish [`SkipReason::DynamicFilterPruned`] from
+    /// [`SkipReason::PageIndexPruned`].
+    active_static_selection: Option<RowSelection>,
     /// Queued, drained in-flight, and abandoned byte-range requests.
     tracker: RequestTracker<ReqKey>,
     /// Cumulative counters of finished row groups and skips.
@@ -313,6 +320,7 @@ impl ParquetScan {
             pad_chunks,
             plan,
             active: ScanPhase::Idle,
+            active_static_selection: None,
             tracker: RequestTracker::new(),
             metrics: ScanMetrics::default(),
             bloom_cache: HashMap::new(),
@@ -553,8 +561,14 @@ impl ParquetScan {
     }
 
     /// Turns the row filters on or off for upcoming unstarted occurrences of
-    /// `row_group` in the plan. Leaves any in-progress row group in
-    /// [`Self::poll_batch`] untouched. Returns whether at least one upcoming
+    /// `row_group` in the plan.
+    ///
+    /// Setting `enabled` to `false` bypasses **all** registered
+    /// [`Filter`](crate::Filter)s on that row group — including static
+    /// predicates, [`Filter::Dynamic`](crate::Filter::Dynamic), virtual-column
+    /// filters, and callback hooks — while keeping the row group's
+    /// [`Rows`](crate::Rows) selection intact. Leaves any in-progress row group
+    /// in [`Self::poll_batch`] untouched. Returns whether at least one upcoming
     /// occurrence changed.
     pub fn set_row_group_filter_enabled(&mut self, row_group: usize, enabled: bool) -> bool {
         if self.filter_plan.is_none() {
@@ -701,6 +715,7 @@ impl ParquetScan {
             return;
         }
         let prev = std::mem::replace(&mut self.active, ScanPhase::Idle);
+        self.active_static_selection = None;
         if let ScanPhase::Reading(active) = &prev {
             match &active.phase {
                 FetchPhase::LoadingStatic {
@@ -743,6 +758,7 @@ impl ParquetScan {
     /// row group as [`SkipReason::LimitReached`].
     fn abandon_head_limit_reached(&mut self) {
         let prev = std::mem::replace(&mut self.active, ScanPhase::Idle);
+        self.active_static_selection = None;
         self.rg_chunks.clear();
         if let Some(plan_idx) = prev.plan_idx() {
             self.abandon_plan_requests(plan_idx);
@@ -839,6 +855,7 @@ impl ParquetScan {
         if !self.bloom_cache.is_empty() || self.bloom_cache.capacity() > 0 {
             self.bloom_cache = HashMap::new();
         }
+        self.active_static_selection = None;
         self.rg_chunks.clear();
         self.lazy_page_index.clear();
     }
@@ -856,8 +873,8 @@ impl ParquetScan {
         if let Some(&offset) = self.filter_row_offsets.get(row_group) {
             return offset;
         }
-        if let Ok(offsets) = self.file.footer().row_index_offsets()
-            && let Some(&offset) = offsets.get(row_group)
+        if let Ok(rg) = self.file.footer().row_group(row_group)
+            && let Ok(offset) = rg.row_index_offset()
         {
             return offset;
         }

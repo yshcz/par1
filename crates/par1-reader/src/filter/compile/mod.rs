@@ -956,7 +956,8 @@ impl FilterPlan {
                 .any(|p| matches!(p.kind, CompiledPredKind::AlwaysFalse))
             || merged_virtual_static
                 .iter()
-                .any(|p| matches!(p.kind, VirtualPredKind::AlwaysFalse));
+                .any(|p| matches!(p.kind, VirtualPredKind::AlwaysFalse))
+            || intersect::has_cross_offset_row_number_contradiction(&merged_virtual_static);
 
         Ok(Self {
             filters: compiled,
@@ -1098,4 +1099,156 @@ fn merge_virtual_static(filters: &[FilterProg]) -> Vec<CompiledVirtualPred> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use par1_format::errors::ParquetErrorKind;
+    use par1_format::schema::{SchemaDescriptor, SchemaType};
+    use par1_format::types::{PhysicalType, Repetition};
+    use par1_ir::schema::read::{ReadSchemaOptions, SchemaMapping, parquet_to_schema};
+
+    use super::{CompileCtl, FilterPlan};
+    use crate::filter::{FilterOrder, col, row_number};
+    use crate::settings::VirtualColumn;
+
+    fn test_schema() -> (SchemaDescriptor, SchemaMapping) {
+        let id = SchemaType::primitive_builder("id", PhysicalType::INT64)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .unwrap();
+        let root = SchemaType::group_builder("schema")
+            .with_fields(vec![SchemaType::Primitive(Arc::new(id))])
+            .build()
+            .unwrap();
+        let descr = SchemaDescriptor::new(root);
+        let mapping = parquet_to_schema(&descr, None, &ReadSchemaOptions::default(), None).unwrap();
+        (descr, mapping)
+    }
+
+    #[test]
+    fn cross_offset_row_number_static_contradictions_fold_statically_false() {
+        let (descr, mapping) = test_schema();
+        let vcols = vec![
+            VirtualColumn::row_number_with_offset("rn_100", 100),
+            VirtualColumn::row_number_with_offset("rn_200", 200),
+            VirtualColumn::row_number_with_offset("rn_min", i64::MIN),
+            VirtualColumn::row_number_with_offset("rn_max", i64::MAX),
+        ];
+        let ctl = CompileCtl {
+            parquet_schema: &descr,
+            mapping: &mapping,
+            virtual_columns: &vcols,
+            utf8_replace: false,
+        };
+
+        // Contradiction: file_row >= 10 AND file_row <= 5.
+        let contra = FilterPlan::compile(
+            &ctl,
+            &[
+                row_number().ge(10_i64).into(),
+                col("rn_100").le(105_i64).into(),
+            ],
+            FilterOrder::Adaptive,
+        )
+        .unwrap();
+        assert!(contra.is_statically_false());
+
+        // Satisfiable at boundary file_row == 10 (rn_100 == 110).
+        let sat = FilterPlan::compile(
+            &ctl,
+            &[
+                row_number().ge(10_i64).into(),
+                col("rn_100").le(110_i64).into(),
+            ],
+            FilterOrder::Adaptive,
+        )
+        .unwrap();
+        assert!(!sat.is_statically_false());
+
+        // Three-way contradiction: each pair is satisfiable, all three empty.
+        let three_way = FilterPlan::compile(
+            &ctl,
+            &[
+                row_number().is_in([1_i64, 10_i64]).into(),
+                col("rn_100").ge(102_i64).into(),
+                col("rn_200").le(209_i64).into(),
+            ],
+            FilterOrder::Adaptive,
+        )
+        .unwrap();
+        assert!(three_way.is_statically_false());
+
+        // Extreme offsets (i64::MIN, i64::MAX) do not overflow or panic.
+        let extreme_contra = FilterPlan::compile(
+            &ctl,
+            &[
+                col("rn_min").ge(i64::MAX).into(),
+                col("rn_max").le(i64::MIN).into(),
+            ],
+            FilterOrder::Adaptive,
+        )
+        .unwrap();
+        assert!(extreme_contra.is_statically_false());
+
+        let extreme_sat = FilterPlan::compile(
+            &ctl,
+            &[
+                col("rn_max").eq(i64::MAX).into(),
+                col("rn_min").eq(i64::MIN).into(),
+            ],
+            FilterOrder::Adaptive,
+        )
+        .unwrap();
+        assert!(!extreme_sat.is_statically_false());
+    }
+
+    #[test]
+    fn ambiguous_virtual_name_error_respects_nonzero_row_number_offset() {
+        let (descr, mapping) = test_schema();
+
+        let shifted_vcols = vec![VirtualColumn::row_number_with_offset("id", 100)];
+        let shifted_ctl = CompileCtl {
+            parquet_schema: &descr,
+            mapping: &mapping,
+            virtual_columns: &shifted_vcols,
+            utf8_replace: false,
+        };
+        let err = FilterPlan::compile(
+            &shifted_ctl,
+            &[col("id").eq(100_i64).into()],
+            FilterOrder::Fixed,
+        )
+        .unwrap_err();
+        let ParquetErrorKind::InvalidInput(msg) = err.kind() else {
+            panic!("expected InvalidInput, got {err:?}");
+        };
+        assert!(msg.contains("offset 100"), "unexpected error: {msg}");
+        assert!(msg.contains("distinct name"), "unexpected error: {msg}");
+        assert!(msg.contains("0-based"), "unexpected error: {msg}");
+        assert!(
+            !msg.contains("or ColumnSelector::RowNumber"),
+            "must not suggest ColumnSelector::RowNumber as a drop-in for offset != 0: {msg}"
+        );
+
+        let zero_vcols = vec![VirtualColumn::row_number("id")];
+        let zero_ctl = CompileCtl {
+            parquet_schema: &descr,
+            mapping: &mapping,
+            virtual_columns: &zero_vcols,
+            utf8_replace: false,
+        };
+        let err_zero =
+            FilterPlan::compile(&zero_ctl, &[col("id").eq(0_i64).into()], FilterOrder::Fixed)
+                .unwrap_err();
+        let ParquetErrorKind::InvalidInput(msg_zero) = err_zero.kind() else {
+            panic!("expected InvalidInput, got {err_zero:?}");
+        };
+        assert!(
+            msg_zero.contains("ColumnSelector::RowNumber/RowGroupIndex"),
+            "unexpected error: {msg_zero}"
+        );
+    }
 }

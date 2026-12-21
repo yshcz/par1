@@ -36,11 +36,11 @@ pub(crate) enum PageIndexPruning {
     },
 }
 
-/// Output of [`prune_pages`], pairing the pruning outcome with every
-/// `OffsetIndex` validated across candidate filter leaves (sorted strictly
-/// ascending by leaf index) so fetch planning reuses them without validating a
-/// second time, plus an optional `partial_selection` restricting which
-/// surviving rows still require residual filter evaluation.
+/// Output of [`prune_pages_with_static_selection`], pairing the pruning outcome
+/// with every `OffsetIndex` validated across candidate filter leaves (sorted
+/// strictly ascending by leaf index) so fetch planning reuses them without
+/// validating a second time, plus an optional `partial_selection` restricting
+/// which surviving rows still require residual filter evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageIndexPruneResult {
     pub(crate) outcome: PageIndexPruning,
@@ -100,13 +100,9 @@ pub(crate) fn prune_pages_attached(
     .outcome
 }
 
-/// Prunes pages for `row_group` against active static and dynamic filters using
-/// `provider` (either attached to [`ParquetFile`] or lazily loaded).
-///
-/// Missing or invalid page indexes on one column are ignored so other columns
-/// continue pruning. Any `OffsetIndex` that passes structural validation is
-/// returned in [`PageIndexPruneResult::validated_offset_indexes`] sorted by
-/// leaf index.
+/// Test wrapper around [`prune_pages_with_static_selection`] with no separate
+/// pre-dynamic selection.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal page-index pruning entry point reusing per-RG chunk cache"
@@ -119,6 +115,46 @@ pub(crate) fn prune_pages(
     compiled_filters: &FilterPlan,
     skip_filter: &[bool],
     initial_selection: Option<&RowSelection>,
+    pad_parquet_816: bool,
+) -> Result<PageIndexPruneResult> {
+    prune_pages_with_static_selection(
+        file,
+        provider,
+        row_group,
+        rg_chunks,
+        compiled_filters,
+        skip_filter,
+        initial_selection,
+        None,
+        pad_parquet_816,
+    )
+}
+
+/// Prunes pages for `row_group` against active static and dynamic filters using
+/// `provider` (either attached to [`ParquetFile`] or lazily loaded).
+///
+/// Missing or invalid page indexes on one column are ignored so other columns
+/// continue pruning. Any `OffsetIndex` that passes structural validation is
+/// returned in [`PageIndexPruneResult::validated_offset_indexes`] sorted by
+/// leaf index.
+///
+/// When a dynamic virtual filter narrowed `initial_selection`, pass the
+/// pre-dynamic selection in `static_initial_selection` so joint elimination
+/// with static physical page indexes reports `AllExcluded { by_dynamic: true }`
+/// iff static predicates alone still left surviving rows.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal page-index pruning entry point reusing per-RG chunk cache"
+)]
+pub(crate) fn prune_pages_with_static_selection(
+    file: &ParquetFile,
+    provider: &dyn PageIndexProvider,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
+    compiled_filters: &FilterPlan,
+    skip_filter: &[bool],
+    initial_selection: Option<&RowSelection>,
+    static_initial_selection: Option<&RowSelection>,
     pad_parquet_816: bool,
 ) -> Result<PageIndexPruneResult> {
     fn leaf_lt(a: &CompiledPred, b: &CompiledPred) -> bool {
@@ -175,7 +211,7 @@ pub(crate) fn prune_pages(
         .filters()
         .iter()
         .any(|cf| !cf.is_skipped(skip_filter) && !matches!(cf, FilterProg::Pred { .. }));
-    let track_static_separately = !all_dynamic.is_empty();
+    let track_static_separately = !all_dynamic.is_empty() || static_initial_selection.is_some();
     let mut pages_skipped: u64 = 0;
 
     for leaf in candidate_leaves {
@@ -274,7 +310,8 @@ pub(crate) fn prune_pages(
                 let static_eliminated = if !track_static_separately {
                     true
                 } else {
-                    match (static_sel, initial_selection) {
+                    let static_init = static_initial_selection.or(initial_selection);
+                    match (static_sel, static_init) {
                         (Some(s), Some(init)) => !init.intersects(&s),
                         (Some(s), None) => s.selects_none(),
                         (None, Some(init)) => init.selects_none(),

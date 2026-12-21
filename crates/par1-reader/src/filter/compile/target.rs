@@ -507,6 +507,31 @@ fn resolve_unique_virtual_name(
         return Ok(None);
     }
     if phys_matched {
+        if count == 1
+            && let Some(idx) = matched
+            && let VirtualColumn::RowNumber { offset, .. } = virtual_columns[idx]
+            && offset != 0
+        {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Filter target column name {name:?} is ambiguous: matches both a physical column \
+                 and a registered virtual column (with offset {offset}); use \
+                 ColumnSelector::Path/FieldId/Leaf for the physical column, or give the virtual \
+                 column a distinct name (ColumnSelector::RowNumber always uses 0-based file \
+                 positions without offset)"
+            )));
+        }
+        let has_nonzero_offset = virtual_columns.iter().any(|vc| {
+            vc.field().name() == name
+                && matches!(vc, VirtualColumn::RowNumber { offset, .. } if *offset != 0)
+        });
+        if has_nonzero_offset {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Filter target column name {name:?} is ambiguous: matches both a physical column \
+                 and {count} registered virtual columns; use ColumnSelector::Path/FieldId/Leaf for \
+                 the physical column, or give each virtual column a distinct name \
+                 (ColumnSelector::RowNumber always uses 0-based file positions without offset)"
+            )));
+        }
         return Err(ParquetError::invalid_input_fmt(format_args!(
             "Filter target column name {name:?} is ambiguous: matches both a physical column and \
              a registered virtual column; use ColumnSelector::Path/FieldId/Leaf for the physical \

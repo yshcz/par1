@@ -23,10 +23,10 @@ use crate::filter::compile::FilterPlan;
 use crate::metadata::{BloomFilterLoader, PageIndexLoader};
 use crate::pruning::StatisticsTrustPolicy;
 use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, probe_bloom};
-use crate::pruning::page_index::{PageIndexPruning, prune_pages};
+use crate::pruning::page_index::{PageIndexPruning, prune_pages_with_static_selection};
 use crate::pruning::stats::{RowGroupStatsOutcome, prune_row_group_with_matched};
 use crate::pruning::virtual_cols::{VirtualRgOutcome, prune_virtual_row_group};
-use crate::selection::RowSelection;
+use crate::selection::{RowSelection, SelectionRepr};
 use crate::settings::{FetchPolicy, IndexErrorPolicy};
 
 /// Maximum `(row_group, leaf)` bloom-filter targets loaded together in one
@@ -51,11 +51,16 @@ pub(super) const MAX_BLOOM_LOOKAHEAD_ROW_GROUPS: usize = MAX_BATCHED_BLOOM_TARGE
 pub(super) enum RgFilterPrune {
     Keep {
         filters: Option<FilterRuntime>,
-        /// Optional exact RG-local selection from virtual predicates,
+        /// Optional exact RG-local selection from static virtual predicates,
         /// intersected into the local working `base_selection` after
         /// `front.selection` is saved so `set_row_group_filter_enabled`
         /// retains the unfiltered `Rows` selection intact.
-        virtual_selection: Option<RowSelection>,
+        static_virtual_selection: Option<RowSelection>,
+        /// Optional exact RG-local selection from dynamic virtual snapshots,
+        /// kept separate from `static_virtual_selection` so page-index pruning
+        /// can distinguish [`SkipReason::DynamicFilterPruned`] from
+        /// [`SkipReason::PageIndexPruned`].
+        dynamic_virtual_selection: Option<RowSelection>,
     },
     Skip(SkipReason),
 }
@@ -116,15 +121,19 @@ pub(super) enum PagePruneOutcome {
 }
 
 impl ParquetScan {
-    /// Returns the bounding 0-based file-global half-open row span
-    /// `[start, end)` covering all remaining unstarted row groups in the scan
-    /// plan that survive [`Rows`](crate::Rows) selection and zero-I/O metadata
-    /// pruning (virtual-column predicates and row-group statistics), or
-    /// `Ok(None)` when zero rows can be emitted.
+    /// Returns a conservative zero-I/O bounding span `[min_start, max_end)` in
+    /// 0-based file-global row coordinates covering all remaining unstarted row
+    /// groups in the scan plan that survive [`Rows`](crate::Rows) selection and
+    /// zero-I/O metadata pruning (virtual-column predicates and row-group
+    /// statistics), or `Ok(None)` when zero remaining rows can be emitted.
     ///
     /// Coordinates are always 0-based file-global row indices (`0..file_rows`)
     /// matching [`Rows::range`](crate::Rows::range), unaffected by any
     /// [`VirtualColumn::RowNumber`](crate::VirtualColumn::RowNumber) offset.
+    /// The returned range is a single contiguous envelope spanning the earliest
+    /// surviving planned row to one past the latest surviving planned row
+    /// across remaining unstarted row groups (so gaps between surviving row
+    /// groups or sparse selections are included within `[min_start, max_end)`).
     ///
     /// Performs strictly zero storage I/O. Under
     /// [`FooterMode::Lazy`](crate::FooterMode::Lazy), scans with no physical
@@ -370,13 +379,15 @@ impl ParquetScan {
         if !planned.apply_filters {
             return Ok(RgFilterPrune::Keep {
                 filters: None,
-                virtual_selection: None,
+                static_virtual_selection: None,
+                dynamic_virtual_selection: None,
             });
         }
         let Some(plan) = &self.filter_plan else {
             return Ok(RgFilterPrune::Keep {
                 filters: None,
-                virtual_selection: None,
+                static_virtual_selection: None,
+                dynamic_virtual_selection: None,
             });
         };
         if plan.is_statically_false() {
@@ -398,13 +409,16 @@ impl ParquetScan {
             )?;
             return Ok(RgFilterPrune::Keep {
                 filters: Some(rt),
-                virtual_selection: None,
+                static_virtual_selection: None,
+                dynamic_virtual_selection: None,
             });
         }
 
-        let (pre_matched, virtual_selection) = if plan.has_virtual_filters() {
+        let (pre_matched, static_virtual_selection, dynamic_virtual_selection) = if plan
+            .has_virtual_filters()
+        {
             let mut matched = vec![false; plan.filters().len()];
-            let virtual_selection =
+            let (static_sel, dynamic_sel) =
                 match prune_virtual_row_group(plan, rg, file_row_offset, rg_rows, &mut matched) {
                     VirtualRgOutcome::Excluded => {
                         return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
@@ -419,20 +433,29 @@ impl ParquetScan {
                         if let Some(s) = &static_selection
                             && !planned.selection.intersects(s)
                         {
+                            if is_empty_unverified_bitmap(&planned.selection) {
+                                return Ok(RgFilterPrune::Skip(SkipReason::Empty));
+                            }
                             return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
                         }
-                        let combined = intersect_opt_selection(static_selection, dynamic_selection);
-                        if let Some(v) = &combined
-                            && !planned.selection.intersects(v)
-                        {
-                            return Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned));
+                        if let Some(d) = &dynamic_selection {
+                            let intersects = match &static_selection {
+                                Some(s) => planned.selection.intersects(&s.intersect(d)),
+                                None => planned.selection.intersects(d),
+                            };
+                            if !intersects {
+                                if is_empty_unverified_bitmap(&planned.selection) {
+                                    return Ok(RgFilterPrune::Skip(SkipReason::Empty));
+                                }
+                                return Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned));
+                            }
                         }
-                        combined
+                        (static_selection, dynamic_selection)
                     }
                 };
-            (matched, virtual_selection)
+            (matched, static_sel, dynamic_sel)
         } else {
-            (Vec::new(), None)
+            (Vec::new(), None, None)
         };
 
         let pruned = prune_row_group_with_matched(
@@ -450,7 +473,8 @@ impl ParquetScan {
             }
             RowGroupStatsOutcome::AllMatched => Ok(RgFilterPrune::Keep {
                 filters: None,
-                virtual_selection,
+                static_virtual_selection,
+                dynamic_virtual_selection,
             }),
             RowGroupStatsOutcome::Partial => {
                 let rt = FilterRuntime::new(
@@ -465,7 +489,8 @@ impl ParquetScan {
                 )?;
                 Ok(RgFilterPrune::Keep {
                     filters: Some(rt),
-                    virtual_selection,
+                    static_virtual_selection,
+                    dynamic_virtual_selection,
                 })
             }
         }
@@ -874,6 +899,7 @@ impl ParquetScan {
         &mut self,
         row_group: usize,
         mut selection: RowSelection,
+        static_selection: Option<&RowSelection>,
         mut filters: Option<FilterRuntime>,
         run_ci_pruning: bool,
     ) -> Result<PagePruneOutcome> {
@@ -888,7 +914,7 @@ impl ParquetScan {
                 if merged.is_empty() {
                     (Vec::new(), None)
                 } else {
-                    let pruned = prune_pages(
+                    let pruned = prune_pages_with_static_selection(
                         &self.file,
                         &merged,
                         row_group,
@@ -896,6 +922,7 @@ impl ParquetScan {
                         &rt.chain.plan,
                         &rt.chain.skip_filter,
                         Some(&selection),
+                        static_selection,
                         self.pad_chunks,
                     )?;
                     match pruned.outcome {
@@ -939,6 +966,13 @@ impl ParquetScan {
             partial_selection,
         })
     }
+}
+
+fn is_empty_unverified_bitmap(selection: &RowSelection) -> bool {
+    matches!(
+        selection.repr(),
+        SelectionRepr::Bitmap(bits) if bits.known_set_count().is_none()
+    ) && selection.selects_none()
 }
 
 fn intersect_opt_selection(

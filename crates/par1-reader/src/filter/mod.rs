@@ -16,11 +16,13 @@
 //!    over assembled projected [`IrBatch`]es (and handle repeated `List`/`Map`
 //!    columns).
 //!
-//! Single-column filters target flat primitive columns or non-repeated
+//! Single-column filters target flat primitive columns, non-repeated
 //! (`max_rep_level == 0`) leaves inside structs (addressed by
 //! [`ColumnSelector::Path`], [`ColumnSelector::Leaf`], or
-//! [`ColumnSelector::FieldId`]). [`DynamicFilter`] adds single-column predicates
-//! that tighten monotonically during a read, such as top-K bounds or hash-join
+//! [`ColumnSelector::FieldId`]), or virtual columns ([`row_number`],
+//! [`row_group_index`], or a registered [`VirtualColumn`](crate::VirtualColumn)
+//! name via [`col`]). [`DynamicFilter`] adds single-column predicates that
+//! tighten monotonically during a read, such as top-K bounds or hash-join
 //! semi-join keys. All filter types are `Send + Sync` so one filter set can be
 //! shared across concurrent [`ParquetScan`](crate::ParquetScan)s.
 
@@ -179,11 +181,28 @@ pub trait DynamicFilter: Send + Sync {
 /// satisfies every registered filter.
 ///
 /// Single-column variants ([`Self::Pred`], [`Self::Dynamic`], [`Self::Column`])
-/// support flat primitive columns and non-repeated (`max_rep_level == 0`)
-/// struct leaves (select struct leaves via [`ColumnSelector::Path`],
+/// support flat primitive columns, non-repeated (`max_rep_level == 0`) struct
+/// leaves (select struct leaves via [`ColumnSelector::Path`],
 /// [`ColumnSelector::Leaf`], or [`ColumnSelector::FieldId`];
-/// [`ColumnSelector::Name`] matches top-level flat fields only). For `List` or
-/// `Map` columns, or predicates spanning multiple columns, use [`Self::Batch`].
+/// [`ColumnSelector::Name`] matches top-level flat fields only), and virtual
+/// columns ([`row_number`], [`row_group_index`], or a virtual column registered
+/// on [`ScanOptions::with_virtual_columns`](crate::ScanOptions::with_virtual_columns)
+/// referenced by name via [`col`]).
+///
+/// # Virtual column coordinates
+///
+/// [`row_number`] ([`ColumnSelector::RowNumber`]) always evaluates against
+/// 0-based file-global row positions, regardless of any
+/// [`VirtualColumn::RowNumber`](crate::VirtualColumn::RowNumber) offset
+/// configured on the scan. Referencing a registered
+/// [`VirtualColumn::RowNumber`](crate::VirtualColumn::RowNumber) by name with
+/// [`col`] applies that virtual column's signed `offset`
+/// (`offset + file_row_index`). [`ColumnSelector::Name`] fails with
+/// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+/// if a physical column and a registered virtual column share the same name.
+///
+/// For `List` or `Map` columns, or predicates spanning multiple columns
+/// (including mixtures of physical and virtual columns), use [`Self::Batch`].
 ///
 /// # Example
 ///
@@ -219,29 +238,52 @@ pub trait DynamicFilter: Send + Sync {
 #[non_exhaustive]
 pub enum Filter {
     /// Structured single-column predicate eligible for pruning and page offload.
+    ///
+    /// Targets either a physical non-repeated leaf or a virtual column
+    /// ([`row_number`], [`row_group_index`], or a registered virtual column
+    /// name via [`col`]). Virtual columns are always non-null `Int64` (so
+    /// `null_allowed` has no effect on virtual targets), and structured virtual
+    /// predicates prune row groups and row selections with zero storage I/O.
     Pred {
-        /// Target leaf column.
+        /// Target physical leaf or virtual column.
         column: ColumnSelector,
         /// Structured predicate.
         pred: Predicate,
-        /// Whether logically NULL rows also pass.
+        /// Whether logically NULL rows also pass (no effect on non-null virtual columns).
         null_allowed: bool,
     },
     /// Dynamically tightening single-column predicate.
+    ///
+    /// Targets either a physical non-repeated leaf or a virtual column
+    /// ([`row_number`], [`row_group_index`], or a registered virtual column
+    /// name via [`col`]). Virtual dynamic filters prune row groups and row
+    /// selections with zero storage I/O and re-sample snapshots at each row
+    /// window.
     Dynamic {
-        /// Target leaf column.
+        /// Target physical leaf or virtual column.
         column: ColumnSelector,
         /// Dynamic predicate source.
         source: Arc<dyn DynamicFilter>,
     },
     /// Opaque single-column filter hook.
+    ///
+    /// Targets either a physical non-repeated leaf or a virtual column
+    /// ([`row_number`], [`row_group_index`], or a registered virtual column
+    /// name via [`col`], supplied as non-null `Int64` with zero storage I/O).
     Column {
-        /// Target leaf column.
+        /// Target physical leaf or virtual column.
         column: ColumnSelector,
         /// Filter hook.
         filter: Arc<dyn ColumnFilter>,
     },
     /// Opaque multi-column filter hook over selected columns.
+    ///
+    /// [`Columns::All`] selects physical columns only. [`Columns::Names`] and
+    /// [`Columns::Selectors`] may include virtual columns (registered names via
+    /// [`col`], or explicit [`row_number`] / [`row_group_index`]) alongside
+    /// physical columns or on their own; physical columns are delivered first
+    /// in file/output schema order, followed by deduplicated virtual columns in
+    /// selection order.
     Batch {
         /// Columns supplied to the hook.
         columns: Columns,
@@ -311,11 +353,13 @@ impl fmt::Debug for Filter {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FilterOrder {
-    /// Starts from a static cost tier (nullability predicates, dictionary
-    /// columns, fixed-width columns, variable-width columns, column hooks, then
-    /// batch hooks, breaking ties by compressed chunk size and registration
-    /// order) and dynamically reorders by measured runtime cost per dropped row
-    /// within and across row groups.
+    /// Starts from a static cost tier (structured virtual predicates, opaque
+    /// virtual callbacks, nullability predicates, dictionary columns,
+    /// fixed-width columns, variable-width columns, column hooks, then batch
+    /// hooks, breaking ties by compressed chunk size and registration order)
+    /// and dynamically reorders by measured runtime cost per dropped row
+    /// within and across row groups while keeping structured virtual predicates
+    /// first.
     #[default]
     Adaptive,
     /// Strict caller registration order, never reordered.
