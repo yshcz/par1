@@ -66,7 +66,9 @@ pub(crate) use state::ExecSettings;
 use state::ScanPlan;
 
 use crate::decode::{BoundColumn, FilterBinding, OutputPlan};
-use crate::file::footer::RowGroupChunkCache;
+use crate::file::footer::{
+    RowGroupChunkCache, checked_row_group_index_i64, checked_row_number_max_bound,
+};
 use crate::file::{PageIndexProvider, ParquetFile};
 use crate::filter::compile::FilterPlan;
 use crate::io::{IoHints, IoIntent, IoRequest, RequestId, Requester};
@@ -860,27 +862,50 @@ impl ParquetScan {
         self.lazy_page_index.clear();
     }
 
-    /// Returns the 0-based file-global starting row index of `row_group` when
-    /// virtual row-number filters are active, or `0` when none exist.
-    pub(super) fn filter_file_row_offset(&self, row_group: usize) -> i64 {
-        if !self
-            .filter_plan
-            .as_ref()
-            .is_some_and(|plan| plan.has_row_number_filters())
-        {
-            return 0;
+    /// Resolves and validates virtual filter row coordinates for `row_group`
+    /// under `selection`, returning the 0-based file-global starting row index
+    /// of `row_group` when `RowNumber` filters are active or `0` otherwise.
+    ///
+    /// Propagates footer row-offset resolution errors and `i64` coordinate
+    /// overflow errors instead of falling back to `0`.
+    pub(super) fn validated_filter_row_coordinates(
+        &self,
+        row_group: usize,
+        selection: &RowSelection,
+    ) -> Result<i64> {
+        let Some(plan) = &self.filter_plan else {
+            return Ok(0);
+        };
+        if plan.has_row_group_index_filters() {
+            checked_row_group_index_i64(row_group, "virtual RowGroupIndex filter")?;
         }
-        if let Some(&offset) = self.filter_row_offsets.get(row_group) {
-            return offset;
-        }
-        if let Ok(rg) = self.file.footer().row_group(row_group)
-            && let Ok(offset) = rg.row_index_offset()
-        {
-            return offset;
-        }
-        self.output_plan
+        let Some(max_offset) = plan.max_virtual_row_number_offset() else {
+            return Ok(0);
+        };
+        let file_row_offset = if let Some(&offset) = self.filter_row_offsets.get(row_group) {
+            offset
+        } else if let Some(offset) = self
+            .output_plan
             .virtual_columns()
-            .map_or(0, |vc| vc.file_row_offset(row_group))
+            .and_then(|vc| vc.cached_file_row_offset(row_group))
+        {
+            offset
+        } else {
+            self.file
+                .footer()
+                .row_group(row_group)?
+                .row_index_offset()?
+        };
+        if let Some(bounds) = selection.selected_bounds() {
+            checked_row_number_max_bound(
+                row_group,
+                file_row_offset,
+                max_offset,
+                bounds.end - 1,
+                "virtual RowNumber filter",
+            )?;
+        }
+        Ok(file_row_offset)
     }
 
     /// The number of rows of `row_group`, per the footer.

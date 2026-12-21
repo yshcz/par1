@@ -10042,8 +10042,8 @@ fn runtime_enable_filter_on_unfiltered_rg_with_trailing_corrupt_rg() {
     assert!(pf.footer().row_index_offsets().is_err());
 
     // Plan RG 0 filtered + RG 1 initially unfiltered (RG 2 is corrupt and unplanned).
-    // No output virtual columns are registered so `filter_file_row_offset(1)` must
-    // fall back through `RowGroup::row_index_offset()` to get `10` (not `0`).
+    // No output virtual columns are registered so `validated_filter_row_coordinates`
+    // resolves RG 1 through `RowGroup::row_index_offset()` to get `10` (not `0`).
     let mut scan = pf
         .scan(
             ScanOptions::new()
@@ -10071,4 +10071,564 @@ fn runtime_enable_filter_on_unfiltered_rg_with_trailing_corrupt_rg() {
     }
     assert_eq!(skips, vec![(0, SkipReason::StatsPruned)]);
     assert_eq!(rows, 5);
+}
+
+fn synthetic_int64_file(row_counts: &[i64]) -> crate::file::ParquetFile {
+    use std::sync::Arc;
+
+    use par1_format::metadata::{
+        ColumnChunkMetadata, DecodedFooter, FileProperties, RowGroupMetadata,
+    };
+    use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
+    use par1_format::types::{PhysicalType, Repetition};
+
+    use crate::file::{ParquetFile, ParquetFooter};
+
+    let c0 = PrimitiveType::builder("id", PhysicalType::INT64)
+        .with_repetition(Repetition::REQUIRED)
+        .build()
+        .unwrap()
+        .into();
+    let root = GroupType::builder("root")
+        .with_fields(vec![c0])
+        .build()
+        .unwrap();
+    let schema = Arc::new(SchemaDescriptor::new(root));
+    let rgs: Vec<RowGroupMetadata> = row_counts
+        .iter()
+        .map(|&n| RowGroupMetadata::from_columns([ColumnChunkMetadata::default()]).with_num_rows(n))
+        .collect();
+    let total_rows: i64 = row_counts
+        .iter()
+        .copied()
+        .filter(|&n| n > 0)
+        .fold(0i64, i64::saturating_add);
+    let footer = ParquetFooter::from_decoded(
+        Arc::new(DecodedFooter::new(
+            FileProperties::new(2, total_rows, None, None, None),
+            schema,
+            rgs.into(),
+        )),
+        100,
+    );
+    ParquetFile::from_footer(footer, Default::default()).unwrap()
+}
+
+#[test]
+fn runtime_enable_filter_on_unfiltered_rg_rejects_corrupt_preceding_rg() {
+    use par1_format::errors::ParquetErrorKind;
+    use par1_ir::pred::row_number;
+
+    use super::{ScanOptions, ScanPoll};
+    use crate::settings::{Columns, Rows, VirtualColumn};
+
+    // RG 1 has a negative row count; RG 0 is valid and RG 2 starts unfiltered.
+    let pf = synthetic_int64_file(&[10, -1, 10]);
+
+    for add_rg_index_col in [false, true] {
+        let mut opts = ScanOptions::new()
+            .with_columns(Columns::None)
+            .with_rows(
+                Rows::builder()
+                    .row_group(0, ..)
+                    .row_group_unfiltered(2, ..)
+                    .build(),
+            )
+            .with_filter(row_number().ge(5_i64));
+        if add_rg_index_col {
+            // RowGroupIndex-only output plans store no row offsets and must not
+            // silently substitute 0 when resolving a RowNumber filter offset.
+            opts = opts.with_virtual_column(VirtualColumn::row_group_index("rg"));
+        }
+
+        let mut scan_range = pf.scan(opts.clone()).unwrap();
+        assert!(scan_range.set_row_group_filter_enabled(2, true));
+        let err = scan_range.planned_row_range().unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::General(_)),
+            "{err:?}"
+        );
+
+        let mut scan_poll = pf.scan(opts).unwrap();
+        assert!(scan_poll.set_row_group_filter_enabled(2, true));
+        let mut rg0_rows = 0usize;
+        let poll_err = loop {
+            match scan_poll.poll_batch() {
+                Ok(ScanPoll::Ready(b)) => rg0_rows += b.num_rows(),
+                Ok(ScanPoll::RowGroupSkipped { .. }) => {}
+                Ok(ScanPoll::NeedIo) => panic!("pure-virtual scan requires no I/O"),
+                Ok(ScanPoll::Finished) => {
+                    panic!("expected General error on RG 2 with corrupt preceding RG 1")
+                }
+                Err(err) => break err,
+            }
+        };
+        assert_eq!(rg0_rows, 5);
+        assert!(
+            matches!(poll_err.kind(), ParquetErrorKind::General(_)),
+            "{poll_err:?}"
+        );
+    }
+
+    // Preceding RG 0 corrupt with only RG 1 planned initially unfiltered.
+    let pf_first_corrupt = synthetic_int64_file(&[-1, 10]);
+    let opts = ScanOptions::new()
+        .with_columns(Columns::None)
+        .with_rows(Rows::builder().row_group_unfiltered(1, ..).build())
+        .with_filter(row_number().ge(0_i64));
+
+    let mut scan_range = pf_first_corrupt.scan(opts.clone()).unwrap();
+    assert!(scan_range.set_row_group_filter_enabled(1, true));
+    assert!(matches!(
+        scan_range.planned_row_range().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+
+    let mut scan_poll = pf_first_corrupt.scan(opts).unwrap();
+    assert!(scan_poll.set_row_group_filter_enabled(1, true));
+    assert!(matches!(
+        scan_poll.poll_batch().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+}
+
+#[test]
+fn runtime_enable_filter_on_unfiltered_rg_rejects_row_number_overflow() {
+    use par1_format::errors::ParquetErrorKind;
+    use par1_ir::pred::{col, row_number};
+
+    use super::{ScanOptions, ScanPoll};
+    use crate::settings::{Columns, PruningOptions, Rows, VirtualColumn};
+
+    // Case 1: RG 1 starts at `i64::MAX - 5` with 10 rows -> last row overflows `i64`.
+    // Must fail on both `planned_row_range()` and `poll_batch()`, even for a static
+    // `VirtualPred` under `PruningOptions::ALL` (which previously marked it matched
+    // in `i128` and bypassed window coordinate validation) as well as `DECODE_ONLY`.
+    let pf = synthetic_int64_file(&[i64::MAX - 5, 10]);
+    for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
+        let opts = ScanOptions::new()
+            .with_columns(Columns::None)
+            .with_pruning(pruning)
+            .with_rows(
+                Rows::builder()
+                    .row_group(0, 0..5)
+                    .row_group_unfiltered(1, ..)
+                    .build(),
+            )
+            .with_filter(row_number().ge(0_i64));
+
+        let mut scan_range = pf.scan(opts.clone()).unwrap();
+        assert_eq!(
+            scan_range.planned_row_range().unwrap(),
+            Some(0..(i64::MAX as u64 + 5))
+        );
+        assert!(scan_range.set_row_group_filter_enabled(1, true));
+        let err = scan_range.planned_row_range().unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::General(_)),
+            "{err:?}"
+        );
+
+        let mut scan_poll = pf.scan(opts).unwrap();
+        assert!(scan_poll.set_row_group_filter_enabled(1, true));
+        let mut rg0_rows = 0usize;
+        let poll_err = loop {
+            match scan_poll.poll_batch() {
+                Ok(ScanPoll::Ready(b)) => rg0_rows += b.num_rows(),
+                Ok(ScanPoll::RowGroupSkipped { .. }) => {}
+                Ok(ScanPoll::NeedIo) => panic!("pure-virtual scan requires no I/O"),
+                Ok(ScanPoll::Finished) => panic!("expected overflow error on RG 1"),
+                Err(err) => break err,
+            }
+        };
+        assert_eq!(rg0_rows, 5);
+        assert!(
+            matches!(poll_err.kind(), ParquetErrorKind::General(_)),
+            "{poll_err:?}"
+        );
+    }
+
+    // Case 2: Cumulative starting row offset of RG 2 (`i64::MAX + 10`) fits in `u64`
+    // but exceeds `i64::MAX`; enabling filters on RG 2 must fail both `planned_row_range()`
+    // and `poll_batch()` instead of silently falling back to offset 0.
+    let pf_start_overflow = synthetic_int64_file(&[i64::MAX, 10, 10]);
+    let opts_start = ScanOptions::new()
+        .with_columns(Columns::None)
+        .with_rows(
+            Rows::builder()
+                .row_group(0, 0..4)
+                .row_group_unfiltered(2, ..)
+                .build(),
+        )
+        .with_filter(row_number().ge(0_i64));
+
+    let mut scan_start_range = pf_start_overflow.scan(opts_start.clone()).unwrap();
+    assert_eq!(
+        scan_start_range.planned_row_range().unwrap(),
+        Some(0..(i64::MAX as u64 + 20))
+    );
+    assert!(scan_start_range.set_row_group_filter_enabled(2, true));
+    assert!(matches!(
+        scan_start_range.planned_row_range().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+
+    let mut scan_start_poll = pf_start_overflow.scan(opts_start).unwrap();
+    assert!(scan_start_poll.set_row_group_filter_enabled(2, true));
+    let mut rg0_rows = 0usize;
+    let err = loop {
+        match scan_start_poll.poll_batch() {
+            Ok(ScanPoll::Ready(b)) => rg0_rows += b.num_rows(),
+            Ok(ScanPoll::RowGroupSkipped { .. }) => {}
+            Ok(ScanPoll::NeedIo) => panic!("pure-virtual scan requires no I/O"),
+            Ok(ScanPoll::Finished) => panic!("expected starting-offset overflow error on RG 2"),
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(rg0_rows, 4);
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::General(_)),
+        "{err:?}"
+    );
+
+    // Case 3: Output virtual column uses a negative offset that fits in `i64`, while
+    // an additional filter uses offset 0 (`row_number()`), which overflows once RG 1
+    // has filters enabled.
+    let opts_mixed = ScanOptions::new()
+        .with_columns(Columns::None)
+        .with_virtual_column(VirtualColumn::row_number_with_offset("rn", -100))
+        .with_rows(Rows::builder().row_group_unfiltered(1, ..).build())
+        .with_filter(col("rn").ge(i64::MAX - 102))
+        .with_filter(row_number().ge(0_i64));
+
+    let mut scan_mixed_range = pf.scan(opts_mixed.clone()).unwrap();
+    assert!(scan_mixed_range.set_row_group_filter_enabled(1, true));
+    assert!(matches!(
+        scan_mixed_range.planned_row_range().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+
+    let mut scan_mixed_poll = pf.scan(opts_mixed).unwrap();
+    assert!(scan_mixed_poll.set_row_group_filter_enabled(1, true));
+    assert!(matches!(
+        scan_mixed_poll.poll_batch().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+}
+
+#[test]
+fn runtime_enable_filter_on_unfiltered_rg_negative_offset_near_i64_max_succeeds() {
+    use par1_ir::pred::col;
+
+    use super::{ScanOptions, ScanPoll};
+    use crate::settings::{Columns, PruningOptions, Rows, VirtualColumn};
+
+    // RG 1 starts at `i64::MAX - 5` with 10 rows; with `offset = -100`, shifted row
+    // numbers span `i64::MAX - 105 ..= i64::MAX - 96`, fitting cleanly in `i64`.
+    let pf = synthetic_int64_file(&[i64::MAX - 5, 10]);
+    let expected: Vec<i64> = (0..5i64).map(|i| (i64::MAX - 100) + i).collect();
+
+    for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
+        let mut scan = pf
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::None)
+                    .with_pruning(pruning)
+                    .with_virtual_column(VirtualColumn::row_number_with_offset("rn", -100))
+                    .with_rows(Rows::builder().row_group_unfiltered(1, ..).build())
+                    .with_filter(col("rn").ge(i64::MAX - 100)),
+            )
+            .unwrap();
+        assert!(scan.set_row_group_filter_enabled(1, true));
+        if pruning.row_group_stats {
+            assert_eq!(
+                scan.planned_row_range().unwrap(),
+                Some((i64::MAX as u64)..(i64::MAX as u64 + 5))
+            );
+        } else {
+            assert_eq!(
+                scan.planned_row_range().unwrap(),
+                Some((i64::MAX as u64 - 5)..(i64::MAX as u64 + 5))
+            );
+        }
+
+        let mut got = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    got.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::NeedIo => panic!("pure-virtual scan requires no I/O"),
+                ScanPoll::Finished => break,
+            }
+        }
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn runtime_enable_filter_on_unfiltered_rg_matches_filtered_from_start() {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
+    use par1_ir::pred::{col, row_number};
+
+    use super::{ScanOptions, ScanPoll, SkipReason};
+    use crate::file::ParquetFile;
+    use crate::settings::{Columns, OpenOptions, Rows, VirtualColumn};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new().with_max_row_group_rows(Some(10)),
+    )
+    .unwrap();
+    for rg in 0..3i64 {
+        let ids: Vec<i64> = (0..10).map(|i| rg * 10 + i).collect();
+        let vals: Vec<i64> = ids.iter().map(|&id| id * 10).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(vals)),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file_bytes = Bytes::from(out);
+    let pf = ParquetFile::open(&file_bytes, OpenOptions::default()).unwrap();
+
+    let drive = |mut scan: super::ParquetScan| -> (Vec<Vec<i64>>, Vec<(usize, SkipReason)>) {
+        let mut cols: Vec<Vec<i64>> = vec![Vec::new(); scan.schema().fields().len()];
+        let mut skips = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    for (idx, dst) in cols.iter_mut().enumerate() {
+                        dst.extend_from_slice(
+                            b.column(idx).unwrap().as_scalar_slice::<i64>().unwrap(),
+                        );
+                    }
+                }
+                ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+                ScanPoll::NeedIo => {
+                    let mut reqs = Vec::new();
+                    scan.drain_requests(&mut reqs);
+                    for req in reqs {
+                        let slice =
+                            file_bytes.slice(req.range.start as usize..req.range.end as usize);
+                        scan.complete(req.id, slice).unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        (cols, skips)
+    };
+
+    // Compare both with and without materialized virtual output columns.
+    for with_vcol in [false, true] {
+        let base_opts = |rows: Rows| {
+            let mut opts = ScanOptions::new()
+                .with_columns(Columns::names(["id", "val"]))
+                .with_rows(rows)
+                .with_filter(row_number().ge(12_i64))
+                .with_filter(row_number().le(25_i64))
+                .with_filter(col("id").ge(15_i64));
+            if with_vcol {
+                opts = opts
+                    .with_virtual_column(VirtualColumn::row_number_with_offset("rn", 100))
+                    .with_filter(col("rn").le(125_i64));
+            }
+            opts
+        };
+
+        let filtered = pf.scan(base_opts(Rows::all())).unwrap();
+        let mut deferred = pf
+            .scan(base_opts(
+                Rows::builder()
+                    .row_group(0, ..)
+                    .row_group_unfiltered(1, ..)
+                    .row_group_unfiltered(2, ..)
+                    .build(),
+            ))
+            .unwrap();
+        assert!(deferred.set_row_group_filter_enabled(1, true));
+        assert!(deferred.set_row_group_filter_enabled(2, true));
+
+        assert_eq!(
+            deferred.planned_row_range().unwrap(),
+            filtered.planned_row_range().unwrap()
+        );
+        let (want_cols, want_skips) = drive(filtered);
+        let (got_cols, got_skips) = drive(deferred);
+        assert_eq!(got_skips, want_skips);
+        assert_eq!(got_cols, want_cols);
+        assert_eq!(got_cols[0], (15..=25).collect::<Vec<i64>>());
+    }
+}
+
+#[test]
+fn bloom_lookahead_ignores_corrupt_or_overflow_future_rg() {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, WriteOptions};
+    use par1_format::errors::ParquetErrorKind;
+    use par1_format::metadata::DecodedFooter;
+    use par1_ir::pred::{col, row_number};
+
+    use super::{ScanOptions, ScanPoll};
+    use crate::file::{ParquetFile, ParquetFooter};
+    use crate::io::IoHints;
+    use crate::settings::{Columns, OpenOptions, PageIndexPolicy, Rows};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_max_row_group_rows(Some(8))
+            .with_bloom_filter(Some(BloomFilterOptions::new())),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![
+                0, 10, 20, 40, 60, 80, 90, 100,
+            ]))],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file_bytes = Bytes::from(out);
+    let base_pf = ParquetFile::open(
+        &file_bytes,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Skip),
+    )
+    .unwrap();
+    let base_decoded = base_pf.footer().materialize().unwrap();
+
+    // Variant 1: RG 1 has negative row count (-1), making RG 2's offset unresolvable.
+    // Variant 2: RG 1 has `i64::MAX - 8` rows, so RG 2 starts at `i64::MAX` and its 8
+    // rows overflow `i64`.
+    for bad_rg1_rows in [-1i64, i64::MAX - 8] {
+        let mut rgs: Vec<_> = base_decoded.row_groups().to_vec();
+        rgs[1] = rgs[1].clone().with_num_rows(bad_rg1_rows);
+        let footer = ParquetFooter::from_decoded(
+            Arc::new(DecodedFooter::new(
+                base_decoded.properties().clone(),
+                Arc::clone(base_decoded.schema_ptr()),
+                rgs.into(),
+            )),
+            file_bytes.len() as u64,
+        );
+        let pf = ParquetFile::from_footer(footer, Default::default()).unwrap();
+
+        let make_scan = || {
+            let mut scan = pf
+                .scan(
+                    ScanOptions::new()
+                        .with_columns(Columns::names(["k"]))
+                        .with_rows(
+                            Rows::builder()
+                                .row_group(0, ..)
+                                .row_group_unfiltered(2, ..)
+                                .build(),
+                        )
+                        .with_filter(col("k").eq(40_i64))
+                        .with_filter(row_number().ge(0_i64))
+                        .with_io_hints(IoHints::REMOTE),
+                )
+                .unwrap();
+            assert!(scan.set_row_group_filter_enabled(2, true));
+            scan
+        };
+
+        // 1. Early-stopped scan (skipping/limiting before RG 2): speculative bloom
+        //    lookahead on RG 0 must ignore bad future RG 2 without failing RG 0 or
+        //    emitting any bloom request for RG 2.
+        let mut scan = make_scan();
+        assert!(matches!(scan.poll_batch().unwrap(), ScanPoll::NeedIo));
+        let mut reqs = Vec::new();
+        scan.drain_requests(&mut reqs);
+        let bloom_rgs: Vec<Option<u32>> = reqs.iter().map(|r| r.row_group).collect();
+        assert_eq!(bloom_rgs, vec![Some(0)]);
+
+        for req in reqs {
+            let slice = file_bytes.slice(req.range.start as usize..req.range.end as usize);
+            scan.complete(req.id, slice).unwrap();
+        }
+        let mut vals = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    vals.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                    // Stop once RG 0's matching row is emitted.
+                    scan.tighten_limit(0);
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::NeedIo => {
+                    let mut more = Vec::new();
+                    scan.drain_requests(&mut more);
+                    for req in more {
+                        let slice =
+                            file_bytes.slice(req.range.start as usize..req.range.end as usize);
+                        scan.complete(req.id, slice).unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        assert_eq!(vals, vec![40]);
+
+        // 2. If execution actually continues into bad RG 2, poll_batch() surfaces the
+        //    coordinate error once RG 2 is reached.
+        let mut full_scan = make_scan();
+        let mut full_vals = Vec::new();
+        let err = loop {
+            match full_scan.poll_batch() {
+                Ok(ScanPoll::Ready(b)) => {
+                    full_vals
+                        .extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                }
+                Ok(ScanPoll::RowGroupSkipped { .. }) => {}
+                Ok(ScanPoll::NeedIo) => {
+                    let mut full_reqs = Vec::new();
+                    full_scan.drain_requests(&mut full_reqs);
+                    for req in full_reqs {
+                        let slice =
+                            file_bytes.slice(req.range.start as usize..req.range.end as usize);
+                        full_scan.complete(req.id, slice).unwrap();
+                    }
+                }
+                Ok(ScanPoll::Finished) => panic!("expected error when reaching bad RG 2"),
+                Err(err) => break err,
+            }
+        };
+        assert_eq!(full_vals, vec![40]);
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::General(_)),
+            "{err:?}"
+        );
+    }
 }
