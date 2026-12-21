@@ -45,6 +45,19 @@ pub enum Utf8Mode {
 
 /// The columns of the file a read decodes.
 ///
+/// In [`ScanOptions::with_columns`](crate::ScanOptions::with_columns),
+/// `Columns` selects physical file columns only: passing
+/// [`ColumnSelector::RowNumber`] or [`ColumnSelector::RowGroupIndex`] fails
+/// scan construction (register output virtual columns with
+/// [`ScanOptions::with_virtual_column`](crate::ScanOptions::with_virtual_column)
+/// or
+/// [`ScanOptions::with_virtual_columns`](crate::ScanOptions::with_virtual_columns)).
+/// In [`Filter::Batch`](crate::Filter::Batch), [`Columns::Names`] and
+/// [`Columns::Selectors`] may also select virtual columns (registered virtual
+/// column names or [`ColumnSelector::RowNumber`] /
+/// [`ColumnSelector::RowGroupIndex`]), while [`Columns::All`] remains
+/// physical-only.
+///
 /// A *name* is the name of a top-level field of the read's
 /// [file schema](crate::ParquetFile::schema): the Parquet name,
 /// unless a requested schema
@@ -352,8 +365,8 @@ pub(crate) fn resolve_columns(
                         ColumnSelector::RowNumber | ColumnSelector::RowGroupIndex => {
                             return Err(ParquetError::invalid_input_fmt(format_args!(
                                 "Virtual column selector {selector:?} cannot be used in output \
-                                 Columns; configure it with ScanOptions::with_virtual_columns \
-                                 instead"
+                                 Columns; configure it with ScanOptions::with_virtual_column or \
+                                 ScanOptions::with_virtual_columns instead"
                             )));
                         }
                         _ => {
@@ -425,15 +438,18 @@ pub(crate) fn read_leaves(
 
 /// A column synthesized by the reader instead of read from Parquet column
 /// chunks, appended in registration order after the projected physical
-/// columns.
+/// columns via
+/// [`ScanOptions::with_virtual_column`](crate::ScanOptions::with_virtual_column)
+/// or
+/// [`ScanOptions::with_virtual_columns`](crate::ScanOptions::with_virtual_columns).
 ///
 /// Underlying coordinates are file-global and 0-based, derived from the file's
 /// row-group metadata regardless of pruning, [`Rows`] subsetting or reordering,
 /// or row selections. For [`Self::RowNumber`], `offset` shifts only the
 /// materialized row-number values (`offset + file_row_offset + row_in_group`),
 /// while [`Rows`] coordinates remain 0-based and file-local. Any signed `i64`
-/// `offset` is permitted as long as every planned row's shifted value stays
-/// within `i64::MIN..=i64::MAX`.
+/// `offset` is permitted as long as every planned selected row's shifted value
+/// stays within `i64::MIN..=i64::MAX`.
 ///
 /// Values are always non-null; the field's name, nullability flag, and
 /// metadata (such as extension type metadata) are preserved in the output
@@ -451,7 +467,10 @@ pub enum VirtualColumn {
         offset: i64,
     },
     /// The file-global 0-based row group index ([`IrType::Int64`]).
-    RowGroupIndex(IrField),
+    RowGroupIndex {
+        /// Output schema field (must have [`IrType::Int64`]).
+        field: IrField,
+    },
 }
 
 impl VirtualColumn {
@@ -470,14 +489,16 @@ impl VirtualColumn {
 
     /// [`VirtualColumn::RowGroupIndex`] named `name`.
     pub fn row_group_index(name: impl Into<String>) -> Self {
-        Self::RowGroupIndex(IrField::new(name, IrType::Int64, false))
+        Self::RowGroupIndex {
+            field: IrField::new(name, IrType::Int64, false),
+        }
     }
 
     /// The output schema field declared for this virtual column.
     #[inline]
     pub fn field(&self) -> &IrField {
         match self {
-            Self::RowNumber { field, .. } | Self::RowGroupIndex(field) => field,
+            Self::RowNumber { field, .. } | Self::RowGroupIndex { field } => field,
         }
     }
 
@@ -487,7 +508,7 @@ impl VirtualColumn {
     pub const fn row_number_offset(&self) -> Option<i64> {
         match self {
             Self::RowNumber { offset, .. } => Some(*offset),
-            Self::RowGroupIndex(_) => None,
+            Self::RowGroupIndex { .. } => None,
         }
     }
 
@@ -496,7 +517,7 @@ impl VirtualColumn {
     pub(crate) const fn kind(&self) -> VirtualColumnKind {
         match self {
             Self::RowNumber { offset, .. } => VirtualColumnKind::RowNumber { offset: *offset },
-            Self::RowGroupIndex(_) => VirtualColumnKind::RowGroupIndex,
+            Self::RowGroupIndex { .. } => VirtualColumnKind::RowGroupIndex,
         }
     }
 }

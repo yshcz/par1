@@ -151,13 +151,19 @@ fn reader_native_signatures() {
         par1::ParquetFile::with_schema_hint;
     let _: fn(&par1::ParquetFooter, Range<u64>) -> par1::Result<Vec<usize>> =
         par1::ParquetFooter::row_groups_in_byte_range;
-    let _: fn(&par1::RowGroup<'_>) -> Option<i64> = |rg| rg.compressed_size();
+    let _: fn(&par1::RowGroup<'_>) -> Option<i64> = |rg| rg.total_compressed_size();
     let _: fn(&par1::RowGroup<'_>) -> par1::Result<i64> = |rg| rg.row_index_offset();
+    let _: fn(par1::ScanOptions, par1::VirtualColumn) -> par1::ScanOptions =
+        par1::ScanOptions::with_virtual_column;
+    let _: fn(par1::ScanOptions, [par1::VirtualColumn; 0]) -> par1::ScanOptions =
+        par1::ScanOptions::with_virtual_columns;
     let _: fn(BitBuf) -> par1::Rows = par1::Rows::mask;
+    let _: fn(Range<u64>) -> par1::Rows = par1::Rows::exclude_range;
     let _: fn([u64; 0]) -> par1::Rows = par1::Rows::exclude_indices;
     let _: fn([Range<u64>; 0]) -> par1::Rows = par1::Rows::exclude_ranges;
     let _: fn(BitBuf) -> par1::Rows = par1::Rows::exclude_mask;
     let _: fn(BitBuf) -> par1::GroupRows = par1::GroupRows::mask;
+    let _: fn(Range<usize>) -> par1::GroupRows = par1::GroupRows::exclude_range;
     let _: fn([usize; 0]) -> par1::GroupRows = par1::GroupRows::exclude_indices;
     let _: fn([Range<usize>; 0]) -> par1::GroupRows = par1::GroupRows::exclude_ranges;
     let _: fn(BitBuf) -> par1::GroupRows = par1::GroupRows::exclude_mask;

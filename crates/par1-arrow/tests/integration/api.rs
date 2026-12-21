@@ -195,10 +195,16 @@ fn settings_values() {
     let rg_vc = VirtualColumn::row_group_index("rg");
     assert_eq!(rg_vc.field().data_type(), &DataType::Int64);
     assert_eq!(rg_vc.row_number_offset(), None);
-    let VirtualColumn::RowGroupIndex(field) = rg_vc else {
+    let VirtualColumn::RowGroupIndex { field } = rg_vc else {
         panic!()
     };
     assert_eq!(field.data_type(), &DataType::Int64);
+    assert!(!is_virtual_column(
+        VirtualColumn::row_number("rn").field().as_ref()
+    ));
+    assert!(!is_virtual_column(
+        VirtualColumn::row_group_index("rg").field().as_ref()
+    ));
     let ext_rn: arrow_schema::FieldRef = Arc::new(
         arrow_schema::Field::new("_rn", DataType::Int64, false).with_extension_type(RowNumber),
     );
@@ -216,12 +222,18 @@ fn settings_values() {
     );
     assert_eq!(
         VirtualColumn::try_from(&ext_rg).unwrap(),
-        VirtualColumn::RowGroupIndex(Arc::clone(&ext_rg))
+        VirtualColumn::RowGroupIndex {
+            field: Arc::clone(&ext_rg),
+        }
     );
+    let _vc_opts = ScanOptions::new()
+        .with_virtual_column(VirtualColumn::row_number("rn"))
+        .with_virtual_columns([VirtualColumn::row_group_index("rg")]);
     assert_eq!(row_number(), ColumnSelector::RowNumber);
     assert_eq!(row_group_index(), ColumnSelector::RowGroupIndex);
     let _rows = Rows::builder()
         .row_group(0, ..)
+        .row_group(1, GroupRows::exclude_range(1..=3))
         .row_group(1, GroupRows::exclude_indices([0, 2]))
         .row_group(1, GroupRows::exclude_ranges([3..5, 7..9]))
         .row_group(
@@ -233,6 +245,7 @@ fn settings_values() {
         .row_group_unfiltered(3, ..)
         .build();
     let _ = (
+        Rows::exclude_range(..5),
         Rows::exclude_indices([1, 3]),
         Rows::exclude_ranges([0..2, 5..8]),
         Rows::exclude_mask(arrow_buffer::BooleanBuffer::new_unset(4)),
@@ -366,7 +379,7 @@ fn reader_module_paths_and_signatures() {
     let _: fn(&file::ParquetFile) -> file::ColumnsIter<'_> = file::ParquetFile::columns;
     let _: fn(&file::ParquetFile, usize) -> reader::Result<file::RowGroup<'_>> =
         file::ParquetFile::row_group;
-    let _: fn(&file::RowGroup<'_>) -> Option<i64> = |rg| rg.compressed_size();
+    let _: fn(&file::RowGroup<'_>) -> Option<i64> = |rg| rg.total_compressed_size();
     let _: fn(&file::RowGroup<'_>) -> reader::Result<i64> = |rg| rg.row_index_offset();
     let _: fn(&file::ParquetFile) -> file::RowGroupsIter<'_> = file::ParquetFile::row_groups;
     let _: fn(settings::OpenOptions, settings::FooterOptions) -> settings::OpenOptions =
@@ -381,11 +394,17 @@ fn reader_module_paths_and_signatures() {
         file::ParquetFile::with_schema_hint;
     let _: fn(&reader::LeafMapping, usize) -> Option<&FieldRef> =
         file::LeafMapping::arrow_field_for_leaf;
+    let _: fn(scan::ScanOptions, settings::VirtualColumn) -> scan::ScanOptions =
+        scan::ScanOptions::with_virtual_column;
+    let _: fn(scan::ScanOptions, [settings::VirtualColumn; 0]) -> scan::ScanOptions =
+        scan::ScanOptions::with_virtual_columns;
     let _: fn(BooleanBuffer) -> reader::Rows = settings::Rows::mask;
+    let _: fn(Range<u64>) -> reader::Rows = settings::Rows::exclude_range;
     let _: fn([u64; 0]) -> reader::Rows = settings::Rows::exclude_indices;
     let _: fn([Range<u64>; 0]) -> reader::Rows = settings::Rows::exclude_ranges;
     let _: fn(BooleanBuffer) -> reader::Rows = settings::Rows::exclude_mask;
     let _: fn(BooleanBuffer) -> reader::GroupRows = settings::GroupRows::mask;
+    let _: fn(Range<usize>) -> reader::GroupRows = settings::GroupRows::exclude_range;
     let _: fn([usize; 0]) -> reader::GroupRows = settings::GroupRows::exclude_indices;
     let _: fn([Range<usize>; 0]) -> reader::GroupRows = settings::GroupRows::exclude_ranges;
     let _: fn(BooleanBuffer) -> reader::GroupRows = settings::GroupRows::exclude_mask;

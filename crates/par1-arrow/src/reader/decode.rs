@@ -29,7 +29,8 @@ impl ParquetFile {
     /// [`Rows`] row group that does not exist, an out-of-bounds row index or
     /// mismatched [`BooleanBuffer`](arrow_buffer::BooleanBuffer) mask length,
     /// a [`VirtualColumn`] field with a mismatched
-    /// [`DataType`](arrow_schema::DataType), an invalid [`Filter`] target or
+    /// [`DataType`](arrow_schema::DataType) or invalid/mismatched
+    /// `parquet.virtual.*` extension metadata, an invalid [`Filter`] target or
     /// scalar, or a zero [`ScanOptions::with_batch_size`],
     /// [`ScanOptions::with_batch_bytes`], or
     /// [`ScanOptions::with_window_bytes`].
@@ -364,7 +365,8 @@ impl ParquetScan {
 /// [`AsyncParquetReader::open_with`].
 ///
 /// Options fall into five groups:
-/// - Columns: [`Self::with_columns`], [`Self::with_virtual_columns`].
+/// - Columns: [`Self::with_columns`], [`Self::with_virtual_column`],
+///   [`Self::with_virtual_columns`].
 /// - Row selection and slicing: [`Self::with_rows`],
 ///   [`Self::with_offset`], [`Self::with_limit`].
 /// - Pushdown filtering and pruning: [`Self::with_filter`],
@@ -376,9 +378,11 @@ impl ParquetScan {
 ///   [`Self::with_prefetch_bytes`], [`Self::with_io_hints`],
 ///   [`Self::with_verify_checksums`].
 ///
-/// Setting a scalar field twice keeps the last value; filters added with
-/// [`Self::with_filter`] or [`Self::with_filters`] accumulate conjunctively
-/// (a row must pass every filter). Clone and reuse across files or row groups.
+/// Setting a scalar field twice keeps the last value; virtual columns added
+/// with [`Self::with_virtual_column`] or [`Self::with_virtual_columns`] append
+/// in registration order, and filters added with [`Self::with_filter`] or
+/// [`Self::with_filters`] accumulate conjunctively (a row must pass every
+/// filter). Clone and reuse across files or row groups.
 ///
 /// # Example
 ///
@@ -410,30 +414,58 @@ impl ScanOptions {
         self.native.io_hints()
     }
 
-    /// Selects the file columns included in output batches (default: [`Columns::All`]);
-    /// columns referenced only by [`Filter`]s are fetched automatically when needed.
+    /// Selects the physical file columns included in output batches (default:
+    /// [`Columns::All`]); columns referenced only by [`Filter`]s are fetched
+    /// automatically when needed. Virtual output columns are registered
+    /// separately with [`Self::with_virtual_column`] or
+    /// [`Self::with_virtual_columns`].
     pub fn with_columns(mut self, columns: Columns) -> Self {
         self.native = self.native.with_columns(columns);
         self
     }
 
-    /// Appends virtual `columns` in registration order after the projected file
-    /// columns.
+    /// Appends one virtual `column` after the projected file columns and any
+    /// previously registered virtual columns.
     ///
+    /// Repeated calls to [`Self::with_virtual_column`] and
+    /// [`Self::with_virtual_columns`] append in registration order.
+    /// Underlying coordinates are file-global and 0-based regardless of
+    /// pruning, [`Rows`] subsetting or reordering, or row selections
+    /// ([`VirtualColumn::RowNumber`] adds its configured `offset` to each
+    /// 0-based file-global row number). The column's
+    /// [`Field`](arrow_schema::Field) must have
+    /// [`DataType::Int64`](arrow_schema::DataType::Int64), and any
+    /// `parquet.virtual.*` extension metadata must validly match the
+    /// [`VirtualColumn`] variant; otherwise [`ParquetFile::scan`] returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    pub fn with_virtual_column(mut self, column: VirtualColumn) -> Self {
+        self.virtual_columns.push(column);
+        self
+    }
+
+    /// Appends virtual `columns` in registration order after the projected file
+    /// columns and any previously registered virtual columns.
+    ///
+    /// Repeated calls to [`Self::with_virtual_column`] and
+    /// [`Self::with_virtual_columns`] append in registration order.
     /// Underlying coordinates are file-global and 0-based regardless of
     /// pruning, [`Rows`] subsetting or reordering, or row selections
     /// ([`VirtualColumn::RowNumber`] adds its configured `offset` to each
     /// 0-based file-global row number). Each column's
     /// [`Field`](arrow_schema::Field) must have
     /// [`DataType::Int64`](arrow_schema::DataType::Int64) for both
-    /// [`VirtualColumn::RowNumber`] and [`VirtualColumn::RowGroupIndex`];
-    /// otherwise [`ParquetFile::scan`] returns
+    /// [`VirtualColumn::RowNumber`] and [`VirtualColumn::RowGroupIndex`], and
+    /// any `parquet.virtual.*` extension metadata must validly match its
+    /// variant; otherwise [`ParquetFile::scan`] returns
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     /// Fields tagged with [`RowNumber`](super::RowNumber) or
     /// [`RowGroupIndex`](super::RowGroupIndex) extension metadata convert via
     /// `TryFrom<&FieldRef>`.
-    pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
-        self.virtual_columns = columns;
+    pub fn with_virtual_columns(
+        mut self,
+        columns: impl IntoIterator<Item = VirtualColumn>,
+    ) -> Self {
+        self.virtual_columns.extend(columns);
         self
     }
 

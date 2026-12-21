@@ -47,7 +47,7 @@ impl VirtualColumnPlan {
         for col in virtual_columns {
             let (variant, field) = match col {
                 VirtualColumn::RowNumber { field, .. } => ("RowNumber", field),
-                VirtualColumn::RowGroupIndex(field) => ("RowGroupIndex", field),
+                VirtualColumn::RowGroupIndex { field } => ("RowGroupIndex", field),
             };
             if *field.data_type() != IrType::Int64 {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
@@ -66,14 +66,15 @@ impl VirtualColumnPlan {
         )))
     }
 
-    /// Validates file-global coordinate bounds against `footer` for every row
-    /// group index in `planned_rgs` (reading only row-group row counts so lazy
-    /// footers decode zero column chunks) and builds a shared execution plan,
-    /// or returns `Ok(None)` when `virtual_columns` is empty.
+    /// Validates file-global coordinate bounds against `footer` for every
+    /// active `(row_group, max_selected_local_row)` entry in `planned_entries`
+    /// (reading only row-group row counts so lazy footers decode zero column
+    /// chunks) and builds a shared execution plan, or returns `Ok(None)` when
+    /// `virtual_columns` is empty.
     pub(crate) fn build(
         virtual_columns: &[VirtualColumn],
         footer: FooterView<'_>,
-        planned_rgs: impl IntoIterator<Item = usize>,
+        planned_entries: impl IntoIterator<Item = (usize, Option<usize>)>,
     ) -> Result<Option<Arc<Self>>> {
         if virtual_columns.is_empty() {
             return Ok(None);
@@ -88,19 +89,25 @@ impl VirtualColumnPlan {
             .any(|k| matches!(k, VirtualColumnKind::RowGroupIndex));
 
         let mut max_rg: Option<usize> = None;
-        let mut max_nonempty_planned_rg: Option<usize> = None;
-        for rg_idx in planned_rgs {
+        let mut max_selected: Option<(usize, usize)> = None;
+        for (rg_idx, max_local_row) in planned_entries {
+            let negative_rows = footer
+                .get_row_group(rg_idx)
+                .is_some_and(|rg| rg.num_rows() < 0);
+            if max_local_row.is_none() && !negative_rows {
+                continue;
+            }
             if has_row_group_index && i64::try_from(rg_idx).is_err() {
                 return Err(row_group_index_overflow(rg_idx));
             }
-            max_rg = Some(max_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
-            if max_row_num_offset.is_some()
-                && footer
-                    .get_row_group(rg_idx)
-                    .is_some_and(|rg| rg.num_rows() > 0)
-            {
-                max_nonempty_planned_rg =
-                    Some(max_nonempty_planned_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
+            if max_row_num_offset.is_some() {
+                max_rg = Some(max_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
+                if let Some(local_row) = max_local_row {
+                    max_selected = Some(
+                        max_selected
+                            .map_or((rg_idx, local_row), |cur| cur.max((rg_idx, local_row))),
+                    );
+                }
             }
         }
 
@@ -117,12 +124,15 @@ impl VirtualColumnPlan {
             row_bytes,
             file_row_offsets,
         };
-        if let (Some(max_offset), Some(check_rg)) = (max_row_num_offset, max_nonempty_planned_rg) {
-            let rg_rows = footer.row_group(check_rg).num_rows();
-            if plan
-                .row_group_row_bounds(check_rg, rg_rows, max_offset)
-                .is_none()
-            {
+        if let (Some(max_offset), Some((check_rg, max_local_row))) =
+            (max_row_num_offset, max_selected)
+        {
+            let ok = i64::try_from(max_local_row)
+                .ok()
+                .and_then(|row| row.checked_add(1))
+                .and_then(|span_rows| plan.row_group_row_bounds(check_rg, span_rows, max_offset))
+                .is_some();
+            if !ok {
                 return Err(row_number_overflow(check_rg));
             }
         }

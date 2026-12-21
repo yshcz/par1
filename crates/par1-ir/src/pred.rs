@@ -64,6 +64,34 @@ impl ColumnStep {
 /// NULL semantics (`null_allowed = false`). Chain [`ColumnCondition::or_null`]
 /// to allow NULL rows to match as well, or use [`Self::is_null`] and
 /// [`Self::is_not_null`].
+///
+/// # Physical vs. virtual selector contexts
+///
+/// - **Filter contexts** accept both physical selectors and virtual selectors
+///   ([`Self::RowNumber`] / [`Self::RowGroupIndex`], or [`Self::Name`]
+///   matching a registered `VirtualColumn`): `Filter::Pred`,
+///   `Filter::Dynamic`, `Filter::Column`, and `Filter::Batch` (inside
+///   `Columns::Names` / `Columns::Selectors`, while `Columns::All` remains
+///   physical-only).
+/// - **Physical-only contexts** reject [`Self::RowNumber`] and
+///   [`Self::RowGroupIndex`]: `ScanOptions::with_columns` (register output
+///   virtual columns via `ScanOptions::with_virtual_column` or
+///   `ScanOptions::with_virtual_columns` instead), `ParquetFooter::column`,
+///   `ParquetFile::column`, and `RowGroup::column`.
+///
+/// # Row coordinates and offsets
+///
+/// Four distinct coordinate/offset notions apply during a scan:
+///
+/// - [`row_number()`] / [`Self::RowNumber`]: always addresses the 0-based
+///   file-global row position (offset `0`), even if a shifted
+///   `VirtualColumn::RowNumber` is also registered on the scan.
+/// - [`col`]`(name)` targeting a registered `VirtualColumn::RowNumber`:
+///   addresses that virtual column's shifted values (`offset + file_row_index`).
+/// - `Rows`: selects or excludes rows in 0-based file-global coordinates (or
+///   0-based row-group-local coordinates for `GroupRows`), before filters run.
+/// - `ScanOptions::with_offset`: skips the first `offset` surviving output
+///   rows after `Rows` selection and filters have run.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ColumnSelector {

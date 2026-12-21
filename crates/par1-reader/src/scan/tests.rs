@@ -4304,10 +4304,18 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
             field: IrField::new("rn", IrType::Utf8, true),
             offset: -1,
         },
-        VirtualColumn::RowGroupIndex(IrField::new("rg", IrType::Int32, false)),
-        VirtualColumn::RowGroupIndex(IrField::new("rg", IrType::UInt64, false)),
-        VirtualColumn::RowGroupIndex(IrField::new("rg", IrType::UInt32, false)),
-        VirtualColumn::RowGroupIndex(IrField::new("rg", IrType::Utf8, true)),
+        VirtualColumn::RowGroupIndex {
+            field: IrField::new("rg", IrType::Int32, false),
+        },
+        VirtualColumn::RowGroupIndex {
+            field: IrField::new("rg", IrType::UInt64, false),
+        },
+        VirtualColumn::RowGroupIndex {
+            field: IrField::new("rg", IrType::UInt32, false),
+        },
+        VirtualColumn::RowGroupIndex {
+            field: IrField::new("rg", IrType::Utf8, true),
+        },
     ] {
         let err = small
             .scan(ScanOptions::new().with_virtual_columns(vec![invalid]))
@@ -4488,7 +4496,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
             VirtualColumn::row_number_with_offset("rn_b", -5),
         ],
         small.footer_view(),
-        [0, 1],
+        [(0, Some(9)), (1, Some(19))],
     )
     .unwrap()
     .unwrap();
@@ -4517,7 +4525,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
     let rg_only_plan = VirtualColumnPlan::build(
         &[VirtualColumn::row_group_index("rg")],
         small.footer_view(),
-        [0, 1],
+        [(0, Some(9)), (1, Some(19))],
     )
     .unwrap()
     .unwrap();
@@ -9182,4 +9190,885 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
             .filter(|v| *v != i64::MIN + 1 && *v != i64::MIN + 11)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn row_number_overflow_checks_respect_selected_rows_skips_and_unfiltered_entries() {
+    use arrow_array::Int64Array;
+    use par1_format::errors::ParquetErrorKind;
+    use par1_format::metadata::{
+        ColumnChunkMetadata, DecodedFooter, FileProperties, RowGroupMetadata,
+    };
+    use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
+    use par1_format::types::{PhysicalType, Repetition};
+    use par1_ir::bitmap::BitBuilder;
+    use par1_ir::pred::{col, row_number};
+
+    use super::{ScanOptions, ScanPoll, SkipReason};
+    use crate::file::{ParquetFile, ParquetFooter};
+    use crate::settings::{Columns, GroupRows, OpenOptions, PruningOptions, Rows, VirtualColumn};
+
+    let make_synthetic = |rg_rows: &[i64]| -> ParquetFile {
+        let c0 = PrimitiveType::builder("id", PhysicalType::INT64)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .unwrap()
+            .into();
+        let root = GroupType::builder("root")
+            .with_fields(vec![c0])
+            .build()
+            .unwrap();
+        let schema = Arc::new(SchemaDescriptor::new(root));
+        let props = FileProperties::new(
+            2,
+            rg_rows.iter().copied().fold(0i64, i64::saturating_add),
+            None,
+            None,
+            None,
+        );
+        let rgs: Vec<RowGroupMetadata> = rg_rows
+            .iter()
+            .map(|&n| {
+                RowGroupMetadata::from_columns([ColumnChunkMetadata::default()]).with_num_rows(n)
+            })
+            .collect();
+        let footer = ParquetFooter::from_decoded(
+            Arc::new(DecodedFooter::new(props, schema, rgs.into())),
+            100,
+        );
+        ParquetFile::from_footer(footer, Default::default()).unwrap()
+    };
+
+    // Real 2-RG [100, 100] file to verify both upfront planning and materialized output.
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let mut buf = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut buf, Arc::clone(&schema), None).unwrap();
+    for rg in 0..2i64 {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(
+                (0..100).map(|i| rg * 100 + i),
+            ))],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let bytes = Bytes::from(buf);
+    let pf = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    let offset = i64::MAX - 10;
+
+    // 1. `Rows::range(0..5)` on a 100-row RG with `offset = i64::MAX - 10` succeeds
+    //    and outputs `i64::MAX - 10..=i64::MAX - 6` (projection & virtual filter).
+    let read_rns = |opts: ScanOptions| -> Vec<i64> {
+        let mut out = Vec::new();
+        for batch in pf.scan(opts).unwrap().into_reader(bytes.clone()) {
+            let batch = batch.unwrap();
+            out.extend_from_slice(batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+        }
+        out
+    };
+    assert_eq!(
+        read_rns(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::range(0..5))
+                .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset)),
+        ),
+        (0..5i64).map(|i| offset + i).collect::<Vec<_>>()
+    );
+    for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
+        assert_eq!(
+            read_rns(
+                ScanOptions::new()
+                    .with_columns(Columns::None)
+                    .with_rows(Rows::range(0..5))
+                    .with_pruning(pruning)
+                    .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset))
+                    .with_filter(col("rn").ge(offset + 2)),
+            ),
+            vec![offset + 2, offset + 3, offset + 4]
+        );
+    }
+
+    // 2. `Rows::builder().row_group(0, 0..5).row_group(1, GroupRows::none())`
+    //    succeeds without spurious overflow on skipped RG 1.
+    let mut scan = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, 0..5)
+                        .row_group(1, GroupRows::none())
+                        .build(),
+                )
+                .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset)),
+        )
+        .unwrap();
+    let mut got = Vec::new();
+    let mut skips = Vec::new();
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                got.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+            }
+            ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            ScanPoll::NeedIo => panic!("pure-virtual scan should not require I/O"),
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(got, (0..5i64).map(|i| offset + i).collect::<Vec<_>>());
+    assert_eq!(skips, vec![(1, SkipReason::Empty)]);
+
+    // 3. `Rows::range(0..12)` on the same RG overflows `i64::MAX` (`offset + 11`)
+    //    and fails upfront in `scan()`.
+    let err = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::range(0..12))
+                .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::General(_)),
+        "expected General overflow error, got {err:?}"
+    );
+
+    // 4. Sparse bitmap mask checks the last selected bit, not full RG length.
+    let mut bb_ok = BitBuilder::new(100);
+    for i in 0..100 {
+        bb_ok.append(i == 1 || i == 10);
+    }
+    assert_eq!(
+        read_rns(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, GroupRows::mask(bb_ok.finish_bit_buf()))
+                        .build(),
+                )
+                .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset)),
+        ),
+        vec![offset + 1, i64::MAX]
+    );
+    let mut bb_overflow = BitBuilder::new(100);
+    for i in 0..100 {
+        bb_overflow.append(i == 1 || i == 11);
+    }
+    let err = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, GroupRows::mask(bb_overflow.finish_bit_buf()))
+                        .build(),
+                )
+                .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset)),
+        )
+        .unwrap_err();
+    assert!(matches!(err.kind(), ParquetErrorKind::General(_)));
+
+    // 5. Synthetic near-i64::MAX file: `row_group_unfiltered` and `GroupRows::none()`
+    //    on a later overflowing RG do not trigger a virtual filter overflow error,
+    //    while selecting rows past `i64::MAX` on a filtered RG still fails upfront.
+    let huge = make_synthetic(&[i64::MAX - 5, 100]);
+    assert!(
+        huge.scan(
+            ScanOptions::new()
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, 0..5)
+                        .row_group_unfiltered(1, 0..50)
+                        .build(),
+                )
+                .with_filter(row_number().ge(0i64)),
+        )
+        .is_ok()
+    );
+    assert!(
+        huge.scan(
+            ScanOptions::new()
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, 0..5)
+                        .row_group(1, GroupRows::none())
+                        .build(),
+                )
+                .with_filter(row_number().ge(0i64)),
+        )
+        .is_ok()
+    );
+    // Filtered RG 1 rows 0..6 reach `i64::MAX - 5 + 5 == i64::MAX` -> valid!
+    assert!(
+        huge.scan(
+            ScanOptions::new()
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, 0..5)
+                        .row_group(1, 0..6)
+                        .build(),
+                )
+                .with_filter(row_number().ge(0i64)),
+        )
+        .is_ok()
+    );
+    // Filtered RG 1 rows 0..7 reach `i64::MAX + 1` -> upfront overflow error!
+    let err = huge
+        .scan(
+            ScanOptions::new()
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, 0..5)
+                        .row_group(1, 0..7)
+                        .build(),
+                )
+                .with_filter(row_number().ge(0i64)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::General(_)),
+        "expected General overflow error on filtered RG 1, got {err:?}"
+    );
+}
+
+#[test]
+fn exclude_range_and_cumulative_virtual_column_options() {
+    use std::ops::Bound;
+
+    use arrow_array::Int64Array;
+    use par1_ir::pred::col;
+
+    use super::{ScanOptions, ScanPoll, SkipReason};
+    use crate::file::ParquetFile;
+    use crate::settings::{Columns, FooterMode, GroupRows, OpenOptions, Rows, VirtualColumn};
+
+    let rg_sizes = [10usize, 15, 12];
+    let total: u64 = rg_sizes.iter().map(|&n| n as u64).sum();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let mut out = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut out, Arc::clone(&schema), None).unwrap();
+    let mut next_id = 0i64;
+    for &count in &rg_sizes {
+        let ids: Vec<i64> = (next_id..next_id + count as i64).collect();
+        next_id += count as i64;
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let file = Bytes::from(out);
+    let pf =
+        ParquetFile::open(&file, OpenOptions::new().with_footer_mode(FooterMode::Lazy)).unwrap();
+
+    let read_rns = |rows: Rows| -> Vec<i64> {
+        let mut rns = Vec::new();
+        for batch in pf
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::None)
+                    .with_rows(rows)
+                    .with_virtual_column(VirtualColumn::row_number("rn")),
+            )
+            .unwrap()
+            .into_reader(file.clone())
+        {
+            let batch = batch.unwrap();
+            rns.extend_from_slice(batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+        }
+        rns
+    };
+
+    let all: Vec<i64> = (0..total as i64).collect();
+    assert_eq!(read_rns(Rows::exclude_range(..5)), all[5..].to_vec());
+    assert_eq!(read_rns(Rows::exclude_range(..=5)), all[6..].to_vec());
+    assert_eq!(read_rns(Rows::exclude_range(30..)), all[..30].to_vec());
+    assert_eq!(
+        read_rns(Rows::exclude_range(8..26)),
+        all[..8]
+            .iter()
+            .chain(&all[26..])
+            .copied()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read_rns(Rows::exclude_range(8..=26)),
+        all[..8]
+            .iter()
+            .chain(&all[27..])
+            .copied()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read_rns(Rows::exclude_range((
+            Bound::Excluded(2),
+            Bound::Included(6)
+        ))),
+        all[..3]
+            .iter()
+            .chain(&all[7..])
+            .copied()
+            .collect::<Vec<_>>()
+    );
+    assert!(read_rns(Rows::exclude_range(..)).is_empty());
+    assert_eq!(read_rns(Rows::exclude_range(4..4)), all);
+    #[expect(
+        clippy::reversed_empty_ranges,
+        reason = "intentionally testing inverted file row exclusion range"
+    )]
+    let inverted_file_range = 20..5;
+    assert_eq!(read_rns(Rows::exclude_range(inverted_file_range)), all);
+    assert_eq!(read_rns(Rows::exclude_range(total..total + 10)), all);
+    assert_eq!(read_rns(Rows::exclude_range(u64::MAX..=u64::MAX)), all);
+    assert_eq!(pf.footer().decoded_chunk_count(), Some(0));
+
+    // Per-RG `GroupRows::exclude_range` including full exclusion (`SkipReason::Empty`).
+    #[expect(
+        clippy::reversed_empty_ranges,
+        reason = "intentionally testing inverted group row exclusion range"
+    )]
+    let inverted_group_range = 8..2;
+    let grp_rows = Rows::builder()
+        .row_group(0, GroupRows::exclude_range(..7))
+        .row_group(1, GroupRows::exclude_range(..))
+        .row_group(1, GroupRows::exclude_range(3..=12))
+        .row_group(2, GroupRows::exclude_range(4..))
+        .row_group(2, GroupRows::exclude_range(inverted_group_range))
+        .row_group(2, GroupRows::exclude_range(usize::MAX..=usize::MAX))
+        .build();
+    let mut scan = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(grp_rows)
+                .with_virtual_column(VirtualColumn::row_number("rn")),
+        )
+        .unwrap();
+    let mut got_grp = Vec::new();
+    let mut skips = Vec::new();
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                got_grp.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+            }
+            ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            ScanPoll::NeedIo => panic!("pure-virtual scan should not require I/O"),
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(skips, vec![(1, SkipReason::Empty)]);
+    let mut want_grp: Vec<i64> = Vec::new();
+    want_grp.extend(7..10);
+    want_grp.extend([10, 11, 12, 23, 24]);
+    want_grp.extend(25..29);
+    want_grp.extend(25..37);
+    want_grp.extend(25..37);
+    assert_eq!(got_grp, want_grp);
+
+    // Cumulative `with_virtual_column` and `with_virtual_columns(IntoIterator)`.
+    let opts = ScanOptions::new()
+        .with_columns(Columns::None)
+        .with_rows(Rows::range(0..4))
+        .with_virtual_column(VirtualColumn::row_number("rn0"))
+        .with_virtual_columns([
+            VirtualColumn::row_number_with_offset("rn_hi", 100),
+            VirtualColumn::row_group_index("rg0"),
+        ])
+        .with_virtual_columns(std::iter::once(VirtualColumn::row_number_with_offset(
+            "rn_neg", -5,
+        )))
+        .with_virtual_column(VirtualColumn::row_group_index("rg1"))
+        .with_filter(col("rn_hi").ge(101i64))
+        .with_filter(col("rn_neg").le(-3i64));
+    let reader = pf.scan(opts).unwrap().into_reader(file);
+    assert_eq!(
+        reader
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name())
+            .collect::<Vec<_>>(),
+        vec!["rn0", "rn_hi", "rg0", "rn_neg", "rg1"]
+    );
+    let batches: Vec<_> = reader.collect::<crate::Result<_>>().unwrap();
+    assert_eq!(batches.len(), 1);
+    let b = &batches[0];
+    assert_eq!(
+        b.column(0).unwrap().as_scalar_slice::<i64>().unwrap(),
+        &[1, 2]
+    );
+    assert_eq!(
+        b.column(1).unwrap().as_scalar_slice::<i64>().unwrap(),
+        &[101, 102]
+    );
+    assert_eq!(
+        b.column(2).unwrap().as_scalar_slice::<i64>().unwrap(),
+        &[0, 0]
+    );
+    assert_eq!(
+        b.column(3).unwrap().as_scalar_slice::<i64>().unwrap(),
+        &[-4, -3]
+    );
+    assert_eq!(
+        b.column(4).unwrap().as_scalar_slice::<i64>().unwrap(),
+        &[0, 0]
+    );
+}
+
+#[test]
+fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+    use par1_ir::pred::{Predicate, col, row_number};
+
+    use super::{ScanOptions, ScanPoll, SkipReason};
+    use crate::file::ParquetFile;
+    use crate::settings::{Columns, GroupRows, OpenOptions, PageIndexPolicy, Rows};
+    use crate::{DynamicFilter, Filter};
+
+    const PAGE_ROWS: usize = 64;
+    const TOTAL_ROWS: usize = PAGE_ROWS * 4;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from_iter_values(0..TOTAL_ROWS as i64))],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        schema,
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(PAGE_ROWS)
+            .with_statistics(StatisticsLevel::Page),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let pf = ParquetFile::open(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    assert_eq!(
+        pf.page_index()
+            .unwrap()
+            .offset_index(0, 0)
+            .unwrap()
+            .page_locations()
+            .len(),
+        4
+    );
+
+    struct FixedDyn(Option<Predicate>);
+    impl DynamicFilter for FixedDyn {
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn current(&self) -> Option<Predicate> {
+            self.0.clone()
+        }
+    }
+
+    let collect_skips = |opts: ScanOptions| -> Vec<(usize, SkipReason)> {
+        let mut scan = pf.scan(opts).unwrap();
+        let mut skips = Vec::new();
+        let mut reqs = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(_) => panic!("expected RG to be skipped"),
+                ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+                ScanPoll::NeedIo => {
+                    scan.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        scan.complete(req.id, slice_for(&file, &req.range)).unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        skips
+    };
+
+    // 1. Static physical PageIndex survives page 0 (0..64), while VirtualDynamic
+    //    narrows to 128..256 -> joint elimination reports DynamicFilterPruned.
+    let skips = collect_skips(
+        ScanOptions::new()
+            .with_columns(Columns::names(["id"]))
+            .with_filter(col("id").lt(64_i64))
+            .with_filter(Filter::Dynamic {
+                column: row_number(),
+                source: Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
+            }),
+    );
+    assert_eq!(skips, vec![(0, SkipReason::DynamicFilterPruned)]);
+
+    // 2. Control: static physical PageIndex alone eliminates all pages
+    //    (e.g. `id in [64..128)` is non-empty at RG stats `0..256`, while
+    //    `id == 64` combined with static `row_number() >= 192` is eliminated
+    //    statically without needing VirtualDynamic) -> PageIndexPruned.
+    let skips = collect_skips(
+        ScanOptions::new()
+            .with_columns(Columns::names(["id"]))
+            .with_filter(col("id").lt(64_i64))
+            .with_filter(row_number().ge(192_i64))
+            .with_filter(Filter::Dynamic {
+                column: row_number(),
+                source: Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
+            }),
+    );
+    assert_eq!(skips, vec![(0, SkipReason::PageIndexPruned)]);
+
+    // 3. Unverified all-zero bitmap + static virtual selection -> Empty (not StatsPruned).
+    let unverified_zeros = par1_ir::BitBuf::try_new(
+        par1_ir::RawBuf::from_vec(vec![0u8; TOTAL_ROWS.div_ceil(8)]),
+        0,
+        TOTAL_ROWS,
+    )
+    .unwrap();
+    assert!(unverified_zeros.known_set_count().is_none());
+    let skips = collect_skips(
+        ScanOptions::new()
+            .with_columns(Columns::names(["id"]))
+            .with_rows(
+                Rows::builder()
+                    .row_group(0, GroupRows::mask(unverified_zeros.clone()))
+                    .build(),
+            )
+            .with_filter(row_number().ge(128_i64)),
+    );
+    assert_eq!(skips, vec![(0, SkipReason::Empty)]);
+
+    // 4. Unverified all-zero bitmap + dynamic virtual selection -> Empty (not DynamicFilterPruned).
+    let skips = collect_skips(
+        ScanOptions::new()
+            .with_columns(Columns::names(["id"]))
+            .with_rows(
+                Rows::builder()
+                    .row_group(0, GroupRows::mask(unverified_zeros))
+                    .build(),
+            )
+            .with_filter(Filter::Dynamic {
+                column: row_number(),
+                source: Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
+            }),
+    );
+    assert_eq!(skips, vec![(0, SkipReason::Empty)]);
+}
+
+#[test]
+fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_order() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+    use par1_ir::bitmap::BitBuilder;
+    use par1_ir::pred::{col, row_number};
+    use par1_ir::{IrColumn, IrType};
+
+    use super::{ScanOptions, ScanPoll};
+    use crate::file::ParquetFile;
+    use crate::settings::{Columns, FetchPolicy, OpenOptions, PageIndexPolicy, PruningOptions};
+    use crate::{ColumnFilter, Filter, FilterOrder, RangeKind, Result};
+
+    const PAGE_ROWS: usize = 64;
+    const TOTAL_ROWS: usize = PAGE_ROWS * 4;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..TOTAL_ROWS as i64)),
+            Arc::new(StringArray::from_iter_values(
+                (0..TOTAL_ROWS).map(|i| format!("{i:04}_payload_bytes")),
+            )),
+        ],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        schema,
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(PAGE_ROWS)
+            .with_statistics(StatisticsLevel::Page),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let pf = ParquetFile::open(
+        &file,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+
+    let run_recording = |opts: ScanOptions| -> (usize, BTreeSet<u32>, BTreeSet<u32>) {
+        let mut scan = pf.scan(opts).unwrap();
+        let mut reqs = Vec::new();
+        let mut k_pages = BTreeSet::new();
+        let mut payload_pages = BTreeSet::new();
+        let mut rows = 0usize;
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => rows += b.num_rows(),
+                ScanPoll::NeedIo => {
+                    scan.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        if matches!(
+                            req.kind,
+                            RangeKind::DataPage
+                                | RangeKind::ColumnChunk
+                                | RangeKind::DictionaryPage
+                        ) {
+                            let page = req.page.expect("sparse page ordinal");
+                            if req.column == Some(0) {
+                                k_pages.insert(page);
+                            } else if req.column == Some(1) {
+                                payload_pages.insert(page);
+                            }
+                        }
+                        scan.complete(req.id, slice_for(&file, &req.range)).unwrap();
+                    }
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::Finished => break,
+            }
+        }
+        (rows, k_pages, payload_pages)
+    };
+
+    struct Hook {
+        tag: &'static str,
+        keep: fn(i64) -> bool,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl ColumnFilter for Hook {
+        fn filter(&self, column: &IrColumn, _ty: &IrType) -> Result<par1_ir::BitBuf> {
+            self.log.lock().unwrap().push(self.tag);
+            let vals = column.as_scalar_slice::<i64>().unwrap();
+            let mut bb = BitBuilder::new(vals.len());
+            for &v in vals {
+                bb.append((self.keep)(v));
+            }
+            Ok(bb.finish_bit_buf())
+        }
+    }
+
+    // 1. Adaptive + FilterFirst: physical filter registered FIRST, residual virtual
+    //    Filter::Column registered SECOND (keeping only page 2: rows 140..150).
+    //    Zero-I/O virtual prepass runs first and avoids fetching physical `k` pages 0, 1, 3.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (rows, k_pages, payload_pages) = run_recording(
+        ScanOptions::new()
+            .with_columns(Columns::names(["payload"]))
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_filter_order(FilterOrder::Adaptive)
+            .with_prefetch_bytes(0)
+            .with_filter(Filter::Column {
+                column: col("k"),
+                filter: Arc::new(Hook {
+                    tag: "phys",
+                    keep: |v| v % 2 == 0,
+                    log: Arc::clone(&log),
+                }),
+            })
+            .with_filter(Filter::Column {
+                column: row_number(),
+                filter: Arc::new(Hook {
+                    tag: "virt",
+                    keep: |r| (140..150).contains(&r),
+                    log: Arc::clone(&log),
+                }),
+            }),
+    );
+    assert_eq!(rows, 5);
+    assert_eq!(k_pages, BTreeSet::from([2]));
+    assert_eq!(payload_pages, BTreeSet::from([2]));
+    assert_eq!(
+        log.lock().unwrap().iter().filter(|&&t| t == "phys").count(),
+        1,
+        "physical filter callback runs only on the single surviving window"
+    );
+
+    // 2. Adaptive + FilterFirst + DECODE_ONLY: static VirtualPred runs in prepass
+    //    and skips physical `k` pages 0, 1, 3 completely.
+    let (rows, k_pages, payload_pages) = run_recording(
+        ScanOptions::new()
+            .with_columns(Columns::names(["payload"]))
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_filter_order(FilterOrder::Adaptive)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_prefetch_bytes(0)
+            .with_filter(col("k").ge(0_i64))
+            .with_filter(row_number().between(140_i64, 149_i64)),
+    );
+    assert_eq!(rows, 10);
+    assert_eq!(k_pages, BTreeSet::from([2]));
+    assert_eq!(payload_pages, BTreeSet::from([2]));
+
+    // 3. FilterOrder::Fixed: physical callback registered BEFORE virtual callback
+    //    must execute in registration order (no reordering).
+    let fixed_log = Arc::new(Mutex::new(Vec::new()));
+    let (rows, k_pages, payload_pages) = run_recording(
+        ScanOptions::new()
+            .with_columns(Columns::names(["payload"]))
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_filter_order(FilterOrder::Fixed)
+            .with_prefetch_bytes(0)
+            .with_filter(Filter::Column {
+                column: col("k"),
+                filter: Arc::new(Hook {
+                    tag: "phys",
+                    keep: |_| true,
+                    log: Arc::clone(&fixed_log),
+                }),
+            })
+            .with_filter(Filter::Column {
+                column: row_number(),
+                filter: Arc::new(Hook {
+                    tag: "virt",
+                    keep: |_| false,
+                    log: Arc::clone(&fixed_log),
+                }),
+            }),
+    );
+    assert_eq!(rows, 0);
+    assert_eq!(k_pages.len(), 4);
+    assert!(payload_pages.is_empty());
+    let trace = fixed_log.lock().unwrap();
+    assert_eq!(trace.first().copied(), Some("phys"));
+    assert_eq!(trace.get(1).copied(), Some("virt"));
+
+    // 4. FilterOrder::Fixed: leading virtual callback registered BEFORE physical
+    //    callback drops all rows in prepass with ZERO physical filter or payload I/O.
+    let fixed_virt_first_log = Arc::new(Mutex::new(Vec::new()));
+    let (rows, k_pages, payload_pages) = run_recording(
+        ScanOptions::new()
+            .with_columns(Columns::names(["payload"]))
+            .with_fetch_policy(FetchPolicy::FilterFirst)
+            .with_filter_order(FilterOrder::Fixed)
+            .with_prefetch_bytes(0)
+            .with_filter(Filter::Column {
+                column: row_number(),
+                filter: Arc::new(Hook {
+                    tag: "virt",
+                    keep: |_| false,
+                    log: Arc::clone(&fixed_virt_first_log),
+                }),
+            })
+            .with_filter(Filter::Column {
+                column: col("k"),
+                filter: Arc::new(Hook {
+                    tag: "phys",
+                    keep: |_| true,
+                    log: Arc::clone(&fixed_virt_first_log),
+                }),
+            }),
+    );
+    assert_eq!(rows, 0);
+    assert!(k_pages.is_empty());
+    assert!(payload_pages.is_empty());
+    assert!(
+        fixed_virt_first_log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&t| t == "virt")
+    );
+}
+
+#[test]
+fn runtime_enable_filter_on_unfiltered_rg_with_trailing_corrupt_rg() {
+    use std::sync::Arc;
+
+    use par1_format::metadata::{
+        ColumnChunkMetadata, DecodedFooter, FileProperties, RowGroupMetadata,
+    };
+    use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
+    use par1_format::types::{PhysicalType, Repetition};
+    use par1_ir::pred::row_number;
+
+    use super::{ScanOptions, ScanPoll, SkipReason};
+    use crate::file::{ParquetFile, ParquetFooter};
+    use crate::settings::{Columns, Rows};
+
+    let c0 = PrimitiveType::builder("id", PhysicalType::INT64)
+        .with_repetition(Repetition::REQUIRED)
+        .build()
+        .unwrap()
+        .into();
+    let root = GroupType::builder("root")
+        .with_fields(vec![c0])
+        .build()
+        .unwrap();
+    let schema = Arc::new(SchemaDescriptor::new(root));
+    let rgs: Vec<RowGroupMetadata> = [10i64, 10, -1]
+        .into_iter()
+        .map(|n| RowGroupMetadata::from_columns([ColumnChunkMetadata::default()]).with_num_rows(n))
+        .collect();
+    let footer = ParquetFooter::from_decoded(
+        Arc::new(DecodedFooter::new(
+            FileProperties::new(2, 20, None, None, None),
+            schema,
+            rgs.into(),
+        )),
+        100,
+    );
+    let pf = ParquetFile::from_footer(footer, Default::default()).unwrap();
+    assert!(pf.footer().row_index_offsets().is_err());
+
+    // Plan RG 0 filtered + RG 1 initially unfiltered (RG 2 is corrupt and unplanned).
+    // No output virtual columns are registered so `filter_file_row_offset(1)` must
+    // fall back through `RowGroup::row_index_offset()` to get `10` (not `0`).
+    let mut scan = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, ..)
+                        .row_group_unfiltered(1, ..)
+                        .build(),
+                )
+                .with_filter(row_number().ge(15_i64)),
+        )
+        .unwrap();
+    scan.set_row_group_filter_enabled(1, true);
+
+    let mut skips = Vec::new();
+    let mut rows = 0usize;
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => rows += b.num_rows(),
+            ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            ScanPoll::NeedIo => panic!("pure-virtual zero-column scan requires no I/O"),
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(skips, vec![(0, SkipReason::StatsPruned)]);
+    assert_eq!(rows, 5);
 }

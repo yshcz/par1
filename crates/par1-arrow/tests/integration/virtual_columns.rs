@@ -341,12 +341,16 @@ fn virtual_columns_schema_metadata_duplicates_and_nullability() {
                         field: Arc::clone(&custom_rn),
                         offset: 0,
                     },
-                    VirtualColumn::RowGroupIndex(Arc::clone(&custom_rg)),
+                    VirtualColumn::RowGroupIndex {
+                        field: Arc::clone(&custom_rg),
+                    },
                     VirtualColumn::RowNumber {
                         field: Arc::clone(&dup_rn),
                         offset: 0,
                     },
-                    VirtualColumn::RowGroupIndex(Arc::clone(&custom_rg)),
+                    VirtualColumn::RowGroupIndex {
+                        field: Arc::clone(&custom_rg),
+                    },
                 ]),
         )
         .unwrap()
@@ -1603,9 +1607,15 @@ fn virtual_columns_arrow_type_validation_errors() {
             field: Arc::new(Field::new("rn", union_ty, false)),
             offset: 0,
         },
-        VirtualColumn::RowGroupIndex(Arc::new(Field::new("rg", DataType::Utf8, false))),
-        VirtualColumn::RowGroupIndex(Arc::new(Field::new("rg", DataType::Int32, false))),
-        VirtualColumn::RowGroupIndex(Arc::new(Field::new("rg", DataType::UInt64, false))),
+        VirtualColumn::RowGroupIndex {
+            field: Arc::new(Field::new("rg", DataType::Utf8, false)),
+        },
+        VirtualColumn::RowGroupIndex {
+            field: Arc::new(Field::new("rg", DataType::Int32, false)),
+        },
+        VirtualColumn::RowGroupIndex {
+            field: Arc::new(Field::new("rg", DataType::UInt64, false)),
+        },
     ];
     for vc in invalid_cases {
         // Direct TryFrom rejects mismatched Arrow DataType instead of coercing.
@@ -1650,7 +1660,7 @@ fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metada
     .unwrap();
     assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
 
-    // 1. RowGroup::{compressed_size, row_index_offset} and ParquetFooter::row_groups_in_byte_range
+    // 1. RowGroup::{total_compressed_size, row_index_offset} and ParquetFooter::row_groups_in_byte_range
     //    are directly accessible through `par1_arrow::reader`.
     assert_eq!(lazy_pf.row_group(0).unwrap().row_index_offset().unwrap(), 0);
     assert_eq!(
@@ -1661,7 +1671,14 @@ fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metada
         lazy_pf.row_group(2).unwrap().row_index_offset().unwrap(),
         30
     );
-    assert!(lazy_pf.row_group(0).unwrap().compressed_size().unwrap() > 0);
+    assert!(
+        lazy_pf
+            .row_group(0)
+            .unwrap()
+            .total_compressed_size()
+            .unwrap()
+            > 0
+    );
     let all_rgs_in_file = lazy_pf
         .footer()
         .row_groups_in_byte_range(0..file.len() as u64)
@@ -1914,5 +1931,250 @@ fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metada
                     }),
             )
             .is_ok()
+    );
+}
+
+#[test]
+fn virtual_columns_arrow_extension_metadata_validation_on_direct_construction() {
+    use arrow_schema::FieldRef;
+    use arrow_schema::extension::{
+        EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
+    };
+
+    let (file, rows) = build_multi_rg_file(&[5, 4]);
+    let pf = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+
+    let rn_tagged: FieldRef = Arc::new(
+        Field::new("rn", DataType::Int64, false)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "999".into())]))
+            .with_extension_type(RowNumber),
+    );
+    let rg_tagged: FieldRef =
+        Arc::new(Field::new("rg", DataType::Int64, false).with_extension_type(RowGroupIndex));
+    let unknown_ext_i64: FieldRef = Arc::new(
+        Field::new("v", DataType::Int64, false).with_metadata(HashMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                "parquet.virtual.unknown".to_owned(),
+            ),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+        ])),
+    );
+    let nonempty_rn_meta: FieldRef = Arc::new(
+        Field::new("rn", DataType::Int64, false).with_metadata(HashMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                RowNumber::NAME.to_owned(),
+            ),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), "bad".to_owned()),
+        ])),
+    );
+    let nonempty_rg_meta: FieldRef = Arc::new(
+        Field::new("rg", DataType::Int64, false).with_metadata(HashMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                RowGroupIndex::NAME.to_owned(),
+            ),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), "bad".to_owned()),
+        ])),
+    );
+    let missing_rn_meta: FieldRef = Arc::new(
+        Field::new("rn", DataType::Int64, false).with_metadata(HashMap::from([(
+            EXTENSION_TYPE_NAME_KEY.to_owned(),
+            RowNumber::NAME.to_owned(),
+        )])),
+    );
+
+    let invalid_cases = [
+        // RowGroupIndex-tagged field inside VirtualColumn::RowNumber
+        VirtualColumn::RowNumber {
+            field: Arc::clone(&rg_tagged),
+            offset: 0,
+        },
+        // RowNumber-tagged field inside VirtualColumn::RowGroupIndex
+        VirtualColumn::RowGroupIndex {
+            field: Arc::clone(&rn_tagged),
+        },
+        // Unknown parquet.virtual.* extension on both variants
+        VirtualColumn::RowNumber {
+            field: Arc::clone(&unknown_ext_i64),
+            offset: 0,
+        },
+        VirtualColumn::RowGroupIndex {
+            field: unknown_ext_i64,
+        },
+        // Non-empty ARROW:extension:metadata on direct construction
+        VirtualColumn::RowNumber {
+            field: nonempty_rn_meta,
+            offset: 0,
+        },
+        VirtualColumn::RowGroupIndex {
+            field: nonempty_rg_meta,
+        },
+        // Missing ARROW:extension:metadata on parquet.virtual.* field
+        VirtualColumn::RowNumber {
+            field: missing_rn_meta,
+            offset: 0,
+        },
+    ];
+
+    for vc in invalid_cases {
+        let conv_err = par1_reader::settings::VirtualColumn::try_from(vc.clone()).unwrap_err();
+        assert!(
+            matches!(conv_err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "expected InvalidInput from TryFrom, got {conv_err:?}"
+        );
+        let scan_err = pf
+            .scan(ScanOptions::new().with_virtual_column(vc))
+            .unwrap_err();
+        assert!(
+            matches!(scan_err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "expected InvalidInput from scan, got {scan_err:?}"
+        );
+    }
+
+    // Correctly tagged fields (including shifted RowNumber), plain untagged fields,
+    // and fields with unrelated metadata all succeed.
+    let plain_rn = VirtualColumn::row_number("plain_rn");
+    let plain_rg = VirtualColumn::row_group_index("plain_rg");
+    assert!(!is_virtual_column(plain_rn.field().as_ref()));
+    assert!(!is_virtual_column(plain_rg.field().as_ref()));
+    let unrelated_meta_field: FieldRef = Arc::new(
+        Field::new("custom_rn", DataType::Int64, false).with_metadata(HashMap::from([
+            ("PARQUET:field_id".into(), "42".into()),
+            (EXTENSION_TYPE_NAME_KEY.into(), "custom.row_num".into()),
+        ])),
+    );
+    assert!(!is_virtual_column(unrelated_meta_field.as_ref()));
+
+    let batches: Vec<RecordBatch> = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_virtual_column(VirtualColumn::RowNumber {
+                    field: Arc::clone(&rn_tagged),
+                    offset: 100,
+                })
+                .with_virtual_column(VirtualColumn::RowGroupIndex {
+                    field: Arc::clone(&rg_tagged),
+                })
+                .with_virtual_columns([
+                    plain_rn,
+                    plain_rg,
+                    VirtualColumn::RowNumber {
+                        field: Arc::clone(&unrelated_meta_field),
+                        offset: 0,
+                    },
+                ]),
+        )
+        .unwrap()
+        .into_reader(file)
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    assert_eq!(batches[0].schema().field(0), rn_tagged.as_ref());
+    assert_eq!(batches[0].schema().field(1), rg_tagged.as_ref());
+    assert_eq!(batches[0].schema().field(4), unrelated_meta_field.as_ref());
+    let got_shifted: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 0)).collect();
+    let got_rg: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 1)).collect();
+    let got_plain_rn: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 2)).collect();
+    let got_plain_rg: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 3)).collect();
+    let got_custom: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 4)).collect();
+    assert_eq!(
+        got_shifted,
+        rows.iter().map(|r| r.rn + 100).collect::<Vec<_>>()
+    );
+    assert_eq!(got_rg, rows.iter().map(|r| r.rg).collect::<Vec<_>>());
+    assert_eq!(got_plain_rn, rows.iter().map(|r| r.rn).collect::<Vec<_>>());
+    assert_eq!(got_plain_rg, rows.iter().map(|r| r.rg).collect::<Vec<_>>());
+    assert_eq!(got_custom, rows.iter().map(|r| r.rn).collect::<Vec<_>>());
+}
+
+#[test]
+fn virtual_columns_row_number_overflow_checks_selected_rows_only() {
+    use par1_arrow::reader::GroupRows;
+
+    let (file, _) = build_multi_rg_file(&[100, 100]);
+    let pf = ParquetFile::open(&file, OpenOptions::default()).unwrap();
+    let offset = i64::MAX - 10;
+
+    // 1. `Rows::range(0..5)` on a 100-row RG with `offset = i64::MAX - 10` succeeds
+    //    and outputs `i64::MAX - 10..=i64::MAX - 6` (projection and virtual filter).
+    let batches: Vec<RecordBatch> = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::range(0..5))
+                .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset)),
+        )
+        .unwrap()
+        .into_reader(file.clone())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let got: Vec<i64> = batches.iter().flat_map(|b| i64_col(b, 0)).collect();
+    assert_eq!(got, (0..5i64).map(|i| offset + i).collect::<Vec<_>>());
+
+    for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
+        let filtered: Vec<RecordBatch> = pf
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::None)
+                    .with_rows(Rows::range(0..5))
+                    .with_pruning(pruning)
+                    .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset))
+                    .with_filter(col("rn").ge(offset + 2)),
+            )
+            .unwrap()
+            .into_reader(file.clone())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let got_f: Vec<i64> = filtered.iter().flat_map(|b| i64_col(b, 0)).collect();
+        assert_eq!(got_f, vec![offset + 2, offset + 3, offset + 4]);
+    }
+
+    // 2. `Rows::builder().row_group(0, 0..5).row_group(1, GroupRows::none())`
+    //    succeeds without spurious overflow on the skipped RG 1.
+    let mut scan = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, 0..5)
+                        .row_group(1, GroupRows::none())
+                        .build(),
+                )
+                .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset)),
+        )
+        .unwrap();
+    let mut got_builder = Vec::new();
+    let mut skips = Vec::new();
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => got_builder.extend(i64_col(&b, 0)),
+            ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+            ScanPoll::NeedIo => panic!("pure-virtual scan must not request I/O"),
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(
+        got_builder,
+        (0..5i64).map(|i| offset + i).collect::<Vec<_>>()
+    );
+    assert_eq!(skips, vec![(1, SkipReason::Empty)]);
+
+    // 3. `Rows::range(0..12)` overflows `i64::MAX` (`offset + 11 > i64::MAX`)
+    //    and fails upfront in `ParquetFile::scan`.
+    let err = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::range(0..12))
+                .with_virtual_column(VirtualColumn::row_number_with_offset("rn", offset)),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err.kind(), ParquetErrorKind::General(_)),
+        "expected General overflow error, got {err:?}"
     );
 }

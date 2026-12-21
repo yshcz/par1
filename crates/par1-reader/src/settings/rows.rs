@@ -24,6 +24,9 @@ pub(crate) enum RowsRepr {
     Indices(Vec<u64>),
     /// File-wide selection bitmap (length must equal `file_rows`).
     Mask(BitBuf),
+    /// File-wide half-open or inclusive range bounds to exclude (clamped to
+    /// `0..file_rows` and complemented on bind).
+    ExcludeRange(Bound<u64>, Bound<u64>),
     /// File-wide row ranges to exclude (clamped, sorted, merged, and complemented on bind).
     ExcludeRanges(Vec<Range<u64>>),
     /// File-wide 0-based row indices to exclude (validated `< file_rows`, sorted,
@@ -56,6 +59,7 @@ pub(crate) enum GroupRowsRepr {
     Ranges(Vec<Range<usize>>),
     Indices(Vec<usize>),
     Mask(BitBuf),
+    ExcludeRange(Bound<usize>, Bound<usize>),
     ExcludeRanges(Vec<Range<usize>>),
     ExcludeIndices(Vec<usize>),
     ExcludeMask(BitBuf),
@@ -74,8 +78,9 @@ pub(crate) enum GroupRowsRepr {
 /// Constructors fall into two models:
 ///
 /// - **File-coordinate selection** ([`Self::range`], [`Self::ranges`],
-///   [`Self::indices`], [`Self::mask`], [`Self::exclude_ranges`],
-///   [`Self::exclude_indices`], [`Self::exclude_mask`]): addresses 0-based
+///   [`Self::indices`], [`Self::mask`], [`Self::exclude_range`],
+///   [`Self::exclude_ranges`], [`Self::exclude_indices`],
+///   [`Self::exclude_mask`]): addresses 0-based
 ///   original file rows in file order. Exclusion constructors select the
 ///   complement of the named rows and compile sparse exclusions directly into
 ///   surviving runs without allocating a file-sized bitmap. Row groups with
@@ -165,6 +170,19 @@ impl Rows {
     pub fn mask(mask: BitBuf) -> Self {
         Self {
             repr: RowsRepr::Mask(mask),
+        }
+    }
+
+    /// All original file rows except those falling inside `range`, clamped to
+    /// `0..file_rows`.
+    ///
+    /// Empty, inverted, or out-of-bounds ranges exclude zero rows (selecting
+    /// all rows); an unbounded range (`..`) excludes every row. Completely
+    /// excluded row groups are omitted from the scan plan without decoding
+    /// column chunks.
+    pub fn exclude_range(range: impl RangeBounds<u64>) -> Self {
+        Self {
+            repr: RowsRepr::ExcludeRange(range.start_bound().cloned(), range.end_bound().cloned()),
         }
     }
 
@@ -292,11 +310,17 @@ impl RowsBuilder {
     }
 
     /// Appends `row_group` selecting `rows` in row-group-local coordinates,
-    /// bypassing the read's row filters for this entry.
+    /// bypassing all registered row filters for this entry.
     ///
-    /// Use only when external pruning guarantees every selected row in this
-    /// entry passes all configured filters; global `OFFSET` and `LIMIT` still
-    /// apply.
+    /// Bypassing filters skips **every** filter registered on the scan for
+    /// this row group — including [`Filter::Dynamic`](crate::Filter::Dynamic),
+    /// virtual-column filters (`row_number`, `row_group_index`, or registered
+    /// [`VirtualColumn`](crate::VirtualColumn) predicates), and physical
+    /// column/batch filters. Use only when external pruning guarantees every
+    /// selected row in this entry passes all configured filters; global
+    /// `OFFSET` ([`ScanOptions::with_offset`](crate::ScanOptions::with_offset))
+    /// and `LIMIT` ([`ScanOptions::with_limit`](crate::ScanOptions::with_limit))
+    /// still apply.
     pub fn row_group_unfiltered(mut self, row_group: usize, rows: impl IntoGroupRows) -> Self {
         self.push_row_group_unfiltered(row_group, rows);
         self
@@ -312,7 +336,9 @@ impl RowsBuilder {
         self
     }
 
-    /// Appends an unfiltered `row_group` entry in place.
+    /// Appends an unfiltered `row_group` entry in place, bypassing all
+    /// registered filters (including [`Filter::Dynamic`](crate::Filter::Dynamic)
+    /// and virtual-column filters) as in [`Self::row_group_unfiltered`].
     pub fn push_row_group_unfiltered(
         &mut self,
         row_group: usize,
@@ -338,9 +364,12 @@ impl RowsBuilder {
 /// Row selection within a single row group, in 0-based row-group-local
 /// coordinates.
 ///
-/// Pass directly or via [`IntoGroupRows`] (`..`, `10..20`, `[0..10, 20..30]`,
-/// or a [`BitBuf`]) to [`RowsBuilder::row_group`] or
-/// [`RowsBuilder::row_group_unfiltered`].
+/// Supports both inclusion constructors ([`Self::all`], [`Self::none`],
+/// [`Self::range`], [`Self::ranges`], [`Self::indices`], [`Self::mask`]) and
+/// exclusion constructors ([`Self::exclude_range`], [`Self::exclude_ranges`],
+/// [`Self::exclude_indices`], [`Self::exclude_mask`]). Pass directly or via
+/// [`IntoGroupRows`] (`..`, `10..20`, `[0..10, 20..30]`, or a [`BitBuf`]) to
+/// [`RowsBuilder::row_group`] or [`RowsBuilder::row_group_unfiltered`].
 #[derive(Debug, Clone, Default)]
 pub struct GroupRows {
     repr: GroupRowsRepr,
@@ -397,6 +426,22 @@ impl GroupRows {
     pub fn mask(mask: BitBuf) -> Self {
         Self {
             repr: GroupRowsRepr::Mask(mask),
+        }
+    }
+
+    /// All rows in the row group except those falling inside the 0-based
+    /// row-group-local `range`, clamped to `0..rg_rows`.
+    ///
+    /// Empty, inverted, or out-of-bounds ranges exclude zero rows (selecting
+    /// all rows); an unbounded range (`..`) excludes every row. An explicit
+    /// entry whose rows are all excluded reports
+    /// [`SkipReason::Empty`](crate::SkipReason::Empty).
+    pub fn exclude_range(range: impl RangeBounds<usize>) -> Self {
+        Self {
+            repr: GroupRowsRepr::ExcludeRange(
+                range.start_bound().cloned(),
+                range.end_bound().cloned(),
+            ),
         }
     }
 
@@ -577,6 +622,14 @@ mod tests {
     #[test]
     fn exclude_constructors_store_expected_representations() {
         assert!(matches!(
+            Rows::exclude_range(10..=20).into_repr(),
+            RowsRepr::ExcludeRange(Bound::Included(10), Bound::Included(20))
+        ));
+        assert!(matches!(
+            Rows::exclude_range(..5).into_repr(),
+            RowsRepr::ExcludeRange(Bound::Unbounded, Bound::Excluded(5))
+        ));
+        assert!(matches!(
             Rows::exclude_indices([5, 1, 5]).into_repr(),
             RowsRepr::ExcludeIndices(v) if v == vec![5, 1, 5]
         ));
@@ -592,6 +645,14 @@ mod tests {
             RowsRepr::ExcludeMask(m) if m.len() == 4
         ));
 
+        assert!(matches!(
+            GroupRows::exclude_range(2..).into_repr(),
+            GroupRowsRepr::ExcludeRange(Bound::Included(2), Bound::Unbounded)
+        ));
+        assert!(matches!(
+            GroupRows::exclude_range(..).into_repr(),
+            GroupRowsRepr::ExcludeRange(Bound::Unbounded, Bound::Unbounded)
+        ));
         assert!(matches!(
             GroupRows::exclude_indices([3, 0, 3]).into_repr(),
             GroupRowsRepr::ExcludeIndices(v) if v == vec![3, 0, 3]
