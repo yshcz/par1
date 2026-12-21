@@ -107,29 +107,7 @@ impl VirtualColumnPlan {
         let file_row_offsets = if max_row_num_offset.is_some()
             && let Some(max_rg) = max_rg
         {
-            let mut offsets = Vec::with_capacity(max_rg + 1);
-            let mut acc: u64 = 0;
-            for rg_idx in 0..=max_rg {
-                let Some(rg) = footer.get_row_group(rg_idx) else {
-                    return Err(ParquetError::general_fmt(format_args!(
-                        "The file has {} row groups, no row group {rg_idx}",
-                        footer.num_row_groups()
-                    )));
-                };
-                let rg_rows = rg.num_rows();
-                let rows_u64 = u64::try_from(rg_rows).map_err(|_| {
-                    ParquetError::general_fmt(format_args!("Row group {rg_idx} has {rg_rows} rows"))
-                })?;
-                let file_offset = i64::try_from(acc).map_err(|_| {
-                    ParquetError::general_fmt(format_args!(
-                        "Row group {rg_idx} starting row offset {acc} exceeds i64::MAX for \
-                         VirtualColumn::RowNumber"
-                    ))
-                })?;
-                offsets.push(file_offset);
-                acc = acc.saturating_add(rows_u64);
-            }
-            offsets.into_boxed_slice()
+            crate::file::footer::prefix_row_offsets_i64(footer, max_rg, "VirtualColumn::RowNumber")?
         } else {
             Box::new([])
         };

@@ -25,7 +25,7 @@ use crate::io::IoHints;
 use crate::leaf::FlatLeafDecoder;
 use crate::nested::NestedField;
 use crate::nested::leaf::NestedLeafDecoder;
-use crate::selection::{RowSelection, complement_ranges};
+use crate::selection::{RowSelection, complement_ranges, merge_ranges};
 use crate::settings::{
     Columns, FetchPolicy, GroupRowsRepr, PruningOptions, ResolvedColumns, Rows, RowsRepr, Utf8Mode,
     VirtualColumn, resolve_columns,
@@ -582,115 +582,21 @@ impl ScanBuilder {
                 let Some(clamped) = resolve_u64_bounds(start, end, file_rows) else {
                     return Ok(Vec::new());
                 };
-                let mut plan = Vec::new();
-                for span in spans {
-                    if span.rows == 0 {
-                        continue;
-                    }
-                    let rg_end = span.start + span.rows as u64;
-                    let s = clamped.start.max(span.start);
-                    let e = clamped.end.min(rg_end);
-                    if s < e {
-                        let local = (s - span.start) as usize..(e - span.start) as usize;
-                        plan.push(PlannedRowGroup {
-                            plan_idx: plan.len(),
-                            row_group: span.row_group,
-                            selection: RowSelection::from_range(span.rows, local),
-                            apply_filters: true,
-                            skip: None,
-                        });
-                    }
-                }
-                Ok(plan)
+                Ok(split_file_ranges_into_plan(
+                    &spans,
+                    std::slice::from_ref(&clamped),
+                ))
             }
             RowsRepr::Ranges(ranges) => {
                 let (spans, file_rows) = collect_rg_spans(footer)?;
-                let merged = merge_file_ranges(ranges, file_rows);
+                let merged = merge_ranges(ranges, file_rows);
                 if merged.is_empty() {
                     return Ok(Vec::new());
                 }
                 Ok(split_file_ranges_into_plan(&spans, &merged))
             }
-            RowsRepr::Indices(mut indices) => {
-                let (spans, file_rows) = collect_rg_spans(footer)?;
-                for &idx in &indices {
-                    if idx >= file_rows {
-                        return Err(ParquetError::invalid_input_fmt(format_args!(
-                            "Row index {idx} is out of bounds for file with {file_rows} rows"
-                        )));
-                    }
-                }
-                if indices.is_empty() {
-                    return Ok(Vec::new());
-                }
-                indices.sort_unstable();
-                indices.dedup();
-                let mut plan = Vec::new();
-                let mut cursor = 0usize;
-                for span in spans {
-                    if cursor >= indices.len() {
-                        break;
-                    }
-                    if span.rows == 0 {
-                        continue;
-                    }
-                    let rg_end = span.start + span.rows as u64;
-                    let start_idx = cursor;
-                    while cursor < indices.len() && indices[cursor] < rg_end {
-                        cursor += 1;
-                    }
-                    if start_idx == cursor {
-                        continue;
-                    }
-                    let sel = selection_from_sorted_local_indices(
-                        span.rows,
-                        indices[start_idx..cursor]
-                            .iter()
-                            .map(|&i| (i - span.start) as usize),
-                    );
-                    plan.push(PlannedRowGroup {
-                        plan_idx: plan.len(),
-                        row_group: span.row_group,
-                        selection: sel,
-                        apply_filters: true,
-                        skip: None,
-                    });
-                }
-                Ok(plan)
-            }
-            RowsRepr::Mask(mask) => {
-                let (spans, file_rows) = collect_rg_spans(footer)?;
-                if mask.len() as u64 != file_rows {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "File row mask has {} rows, expected {file_rows}",
-                        mask.len()
-                    )));
-                }
-                let mut plan = Vec::new();
-                for span in spans {
-                    if span.rows == 0 {
-                        continue;
-                    }
-                    let start_usize = usize::try_from(span.start).map_err(|_| {
-                        ParquetError::general_fmt(format_args!(
-                            "Row group {} starts at row {}, exceeding usize",
-                            span.row_group, span.start
-                        ))
-                    })?;
-                    let rg_mask = mask.slice(start_usize, span.rows)?;
-                    let sel = RowSelection::from_bit_buf(rg_mask);
-                    if sel.any_selected_in(0..span.rows) {
-                        plan.push(PlannedRowGroup {
-                            plan_idx: plan.len(),
-                            row_group: span.row_group,
-                            selection: sel,
-                            apply_filters: true,
-                            skip: None,
-                        });
-                    }
-                }
-                Ok(plan)
-            }
+            RowsRepr::Indices(indices) => plan_from_file_indices(footer, indices, false),
+            RowsRepr::Mask(mask) => plan_from_file_mask(footer, mask, false),
             RowsRepr::ExcludeRanges(ranges) => {
                 let (spans, file_rows) = collect_rg_spans(footer)?;
                 if file_rows == 0 {
@@ -705,102 +611,8 @@ impl ScanBuilder {
                 }
                 Ok(split_file_ranges_into_plan(&spans, &surviving))
             }
-            RowsRepr::ExcludeIndices(mut indices) => {
-                let (spans, file_rows) = collect_rg_spans(footer)?;
-                for &idx in &indices {
-                    if idx >= file_rows {
-                        return Err(ParquetError::invalid_input_fmt(format_args!(
-                            "Row index {idx} is out of bounds for file with {file_rows} rows"
-                        )));
-                    }
-                }
-                if indices.is_empty() {
-                    return Ok(plan_all_non_empty_spans(&spans));
-                }
-                indices.sort_unstable();
-                indices.dedup();
-                let mut plan = Vec::new();
-                let mut cursor = 0usize;
-                for span in spans {
-                    if span.rows == 0 {
-                        continue;
-                    }
-                    let rg_end = span.start + span.rows as u64;
-                    let start_idx = cursor;
-                    while cursor < indices.len() && indices[cursor] < rg_end {
-                        cursor += 1;
-                    }
-                    let excluded_count = cursor - start_idx;
-                    if excluded_count == 0 {
-                        plan.push(PlannedRowGroup {
-                            plan_idx: plan.len(),
-                            row_group: span.row_group,
-                            selection: RowSelection::all(span.rows),
-                            apply_filters: true,
-                            skip: None,
-                        });
-                        continue;
-                    }
-                    if excluded_count == span.rows {
-                        continue;
-                    }
-                    let sel = RowSelection::from_excluded_sorted_indices(
-                        span.rows,
-                        indices[start_idx..cursor]
-                            .iter()
-                            .map(|&i| (i - span.start) as usize),
-                    );
-                    plan.push(PlannedRowGroup {
-                        plan_idx: plan.len(),
-                        row_group: span.row_group,
-                        selection: sel,
-                        apply_filters: true,
-                        skip: None,
-                    });
-                }
-                Ok(plan)
-            }
-            RowsRepr::ExcludeMask(mask) => {
-                let (spans, file_rows) = collect_rg_spans(footer)?;
-                if mask.len() as u64 != file_rows {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "File row exclusion mask has {} rows, expected {file_rows}",
-                        mask.len()
-                    )));
-                }
-                if let Some(excluded) = mask.known_set_count() {
-                    if excluded == 0 {
-                        return Ok(plan_all_non_empty_spans(&spans));
-                    }
-                    if excluded == mask.len() {
-                        return Ok(Vec::new());
-                    }
-                }
-                let mut plan = Vec::new();
-                for span in spans {
-                    if span.rows == 0 {
-                        continue;
-                    }
-                    let start_usize = usize::try_from(span.start).map_err(|_| {
-                        ParquetError::general_fmt(format_args!(
-                            "Row group {} starts at row {}, exceeding usize",
-                            span.row_group, span.start
-                        ))
-                    })?;
-                    let rg_mask = mask.slice(start_usize, span.rows)?;
-                    let sel = RowSelection::from_excluded_bit_buf(&rg_mask);
-                    if !sel.selects_none() {
-                        plan.push(PlannedRowGroup {
-                            plan_idx: plan.len(),
-                            row_group: span.row_group,
-                            selection: sel,
-                            apply_filters: true,
-                            skip: None,
-                        });
-                    }
-                }
-                Ok(plan)
-            }
+            RowsRepr::ExcludeIndices(indices) => plan_from_file_indices(footer, indices, true),
+            RowsRepr::ExcludeMask(mask) => plan_from_file_mask(footer, mask, true),
             RowsRepr::RowGroups(row_groups) => {
                 let mut plan = Vec::with_capacity(row_groups.len());
                 for (plan_idx, row_group) in row_groups.into_iter().enumerate() {
@@ -880,7 +692,7 @@ fn validate_and_build_filter_row_offsets(
     let Some(plan) = filter_plan else {
         return Ok(Box::new([]));
     };
-    if !plan.has_row_group_index_filters() && !plan.has_row_number_filters() {
+    if !plan.has_virtual_filters() {
         return Ok(Box::new([]));
     }
 
@@ -935,33 +747,13 @@ fn validate_and_build_filter_row_offsets(
         return Ok(Box::new([]));
     }
 
-    let mut offsets = Vec::with_capacity(max_rg + 1);
-    let mut acc: u64 = 0;
-    for rg_idx in 0..=max_rg {
-        let Some(rg) = footer.get_row_group(rg_idx) else {
-            return Err(ParquetError::general_fmt(format_args!(
-                "The file has {} row groups, no row group {rg_idx}",
-                footer.num_row_groups()
-            )));
-        };
-        let rg_rows = rg.num_rows();
-        let rows_u64 = u64::try_from(rg_rows).map_err(|_| {
-            ParquetError::general_fmt(format_args!("Row group {rg_idx} has {rg_rows} rows"))
-        })?;
-        let file_offset = i64::try_from(acc).map_err(|_| {
-            ParquetError::general_fmt(format_args!(
-                "Row group {rg_idx} starting row offset {acc} exceeds i64::MAX for virtual \
-                 RowNumber filter"
-            ))
-        })?;
-        offsets.push(file_offset);
-        acc = acc.saturating_add(rows_u64);
-    }
+    let offsets =
+        crate::file::footer::prefix_row_offsets_i64(footer, max_rg, "virtual RowNumber filter")?;
 
     if let Some(check_rg) = max_nonempty_planned_rg {
         check_bounds(check_rg, offsets[check_rg])?;
     }
-    Ok(offsets.into_boxed_slice())
+    Ok(offsets)
 }
 
 #[derive(Clone, Copy)]
@@ -1017,51 +809,137 @@ fn resolve_u64_bounds(start: Bound<u64>, end: Bound<u64>, total: u64) -> Option<
     (s < e).then_some(s..e)
 }
 
-fn resolve_usize_bounds(
-    start: Bound<usize>,
-    end: Bound<usize>,
-    total: usize,
-) -> Option<Range<usize>> {
-    let s = match start {
-        Bound::Included(v) => v,
-        Bound::Excluded(v) => v.checked_add(1)?,
-        Bound::Unbounded => 0,
-    };
-    let e = match end {
-        Bound::Included(v) => {
-            if v >= total {
-                total
-            } else {
-                v + 1
-            }
+fn plan_from_file_indices(
+    footer: FooterView<'_>,
+    mut indices: Vec<u64>,
+    exclude: bool,
+) -> Result<Vec<PlannedRowGroup>> {
+    let (spans, file_rows) = collect_rg_spans(footer)?;
+    for &idx in &indices {
+        if idx >= file_rows {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Row index {idx} is out of bounds for file with {file_rows} rows"
+            )));
         }
-        Bound::Excluded(v) => v.min(total),
-        Bound::Unbounded => total,
-    };
-    (s < e).then_some(s..e)
+    }
+    if indices.is_empty() {
+        return Ok(if exclude {
+            plan_all_non_empty_spans(&spans)
+        } else {
+            Vec::new()
+        });
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    let mut plan = Vec::new();
+    let mut cursor = 0usize;
+    for span in spans {
+        if !exclude && cursor >= indices.len() {
+            break;
+        }
+        if span.rows == 0 {
+            continue;
+        }
+        let rg_end = span.start + span.rows as u64;
+        let start_idx = cursor;
+        while cursor < indices.len() && indices[cursor] < rg_end {
+            cursor += 1;
+        }
+        let count = cursor - start_idx;
+        let selection = if exclude {
+            if count == 0 {
+                RowSelection::all(span.rows)
+            } else if count == span.rows {
+                continue;
+            } else {
+                RowSelection::from_excluded_sorted_indices(
+                    span.rows,
+                    indices[start_idx..cursor]
+                        .iter()
+                        .map(|&i| (i - span.start) as usize),
+                )
+            }
+        } else if count == 0 {
+            continue;
+        } else if count == span.rows {
+            RowSelection::all(span.rows)
+        } else {
+            RowSelection::from_sorted_indices(
+                span.rows,
+                indices[start_idx..cursor]
+                    .iter()
+                    .map(|&i| (i - span.start) as usize),
+            )
+        };
+        plan.push(PlannedRowGroup {
+            plan_idx: plan.len(),
+            row_group: span.row_group,
+            selection,
+            apply_filters: true,
+            skip: None,
+        });
+    }
+    Ok(plan)
 }
 
-fn merge_file_ranges(ranges: Vec<Range<u64>>, file_rows: u64) -> Vec<Range<u64>> {
-    let mut clamped: Vec<Range<u64>> = ranges
-        .into_iter()
-        .map(|r| r.start..r.end.min(file_rows))
-        .filter(|r| r.start < r.end)
-        .collect();
-    if clamped.len() <= 1 {
-        return clamped;
-    }
-    clamped.sort_unstable_by_key(|r| r.start);
-    let mut merged: Vec<Range<u64>> = Vec::with_capacity(clamped.len());
-    for r in clamped {
-        if let Some(last) = merged.last_mut()
-            && r.start <= last.end
-        {
-            last.end = last.end.max(r.end);
+fn plan_from_file_mask(
+    footer: FooterView<'_>,
+    mask: par1_ir::BitBuf,
+    exclude: bool,
+) -> Result<Vec<PlannedRowGroup>> {
+    let (spans, file_rows) = collect_rg_spans(footer)?;
+    if mask.len() as u64 != file_rows {
+        let label = if exclude {
+            "File row exclusion mask"
         } else {
-            merged.push(r);
+            "File row mask"
+        };
+        return Err(ParquetError::invalid_input_fmt(format_args!(
+            "{label} has {} rows, expected {file_rows}",
+            mask.len()
+        )));
+    }
+    if let Some(set_count) = mask.known_set_count() {
+        let kept = if exclude {
+            mask.len() - set_count
+        } else {
+            set_count
+        };
+        if kept == 0 {
+            return Ok(Vec::new());
+        }
+        if kept == mask.len() {
+            return Ok(plan_all_non_empty_spans(&spans));
         }
     }
-    merged
+    let mut plan = Vec::new();
+    for span in spans {
+        if span.rows == 0 {
+            continue;
+        }
+        let start_usize = usize::try_from(span.start).map_err(|_| {
+            ParquetError::general_fmt(format_args!(
+                "Row group {} starts at row {}, exceeding usize",
+                span.row_group, span.start
+            ))
+        })?;
+        let rg_mask = mask.slice(start_usize, span.rows)?;
+        let selection = if exclude {
+            RowSelection::from_excluded_bit_buf(&rg_mask)
+        } else {
+            RowSelection::from_bit_buf(rg_mask)
+        };
+        if !selection.selects_none() {
+            plan.push(PlannedRowGroup {
+                plan_idx: plan.len(),
+                row_group: span.row_group,
+                selection,
+                apply_filters: true,
+                skip: None,
+            });
+        }
+    }
+    Ok(plan)
 }
 
 fn plan_all_non_empty_spans(spans: &[RgSpan]) -> Vec<PlannedRowGroup> {
@@ -1139,16 +1017,8 @@ fn split_file_ranges_into_plan(spans: &[RgSpan], merged: &[Range<u64>]) -> Vec<P
     plan
 }
 
-/// Coalesces strictly ascending RG-local indices into a `RowSelection`.
-fn selection_from_sorted_local_indices(
-    rg_rows: usize,
-    indices: impl Iterator<Item = usize>,
-) -> RowSelection {
-    RowSelection::from_sorted_indices(rg_rows, indices)
-}
-
-/// Streaming implementation of [`selection_from_sorted_local_indices`] that
-/// also returns the peak temporary `Vec<Range<usize>>` capacity for tests.
+/// Streaming implementation of sorted-index coalescing that also returns the
+/// peak temporary `Vec<Range<usize>>` capacity for tests.
 #[cfg(test)]
 pub(super) fn selection_from_sorted_local_indices_with_cap(
     rg_rows: usize,
@@ -1167,34 +1037,62 @@ pub(super) fn selection_from_excluded_sorted_local_indices_with_cap(
     RowSelection::from_excluded_sorted_indices_with_cap(rg_rows, excluded)
 }
 
-fn bind_group_rows(row_group: usize, rg_rows: usize, repr: GroupRowsRepr) -> Result<RowSelection> {
-    match repr {
-        GroupRowsRepr::All => Ok(RowSelection::all(rg_rows)),
-        GroupRowsRepr::None => Ok(RowSelection::none(rg_rows)),
-        GroupRowsRepr::Range(s, e) => Ok(resolve_usize_bounds(s, e, rg_rows).map_or_else(
-            || RowSelection::none(rg_rows),
-            |r| RowSelection::from_range(rg_rows, r),
-        )),
-        GroupRowsRepr::Ranges(ranges) => Ok(RowSelection::from_ranges(rg_rows, ranges)),
-        GroupRowsRepr::Indices(mut indices) => {
-            for &idx in &indices {
-                if idx >= rg_rows {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Row index {idx} is out of bounds for row group {row_group} with \
-                         {rg_rows} rows"
-                    )));
-                }
-            }
-            if indices.is_empty() {
-                return Ok(RowSelection::none(rg_rows));
-            }
-            indices.sort_unstable();
-            indices.dedup();
-            Ok(selection_from_sorted_local_indices(
+fn bind_group_indices(
+    row_group: usize,
+    rg_rows: usize,
+    mut indices: Vec<usize>,
+    exclude: bool,
+) -> Result<RowSelection> {
+    for &idx in &indices {
+        if idx >= rg_rows {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Row index {idx} is out of bounds for row group {row_group} with {rg_rows} rows"
+            )));
+        }
+    }
+    if indices.is_empty() {
+        return Ok(if exclude {
+            RowSelection::all(rg_rows)
+        } else {
+            RowSelection::none(rg_rows)
+        });
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    if exclude {
+        if indices.len() == rg_rows {
+            Ok(RowSelection::none(rg_rows))
+        } else {
+            Ok(RowSelection::from_excluded_sorted_indices(
                 rg_rows,
                 indices.into_iter(),
             ))
         }
+    } else if indices.len() == rg_rows {
+        Ok(RowSelection::all(rg_rows))
+    } else {
+        Ok(RowSelection::from_sorted_indices(
+            rg_rows,
+            indices.into_iter(),
+        ))
+    }
+}
+
+fn bind_group_rows(row_group: usize, rg_rows: usize, repr: GroupRowsRepr) -> Result<RowSelection> {
+    match repr {
+        GroupRowsRepr::All => Ok(RowSelection::all(rg_rows)),
+        GroupRowsRepr::None => Ok(RowSelection::none(rg_rows)),
+        GroupRowsRepr::Range(s, e) => {
+            Ok(
+                resolve_u64_bounds(s.map(|v| v as u64), e.map(|v| v as u64), rg_rows as u64)
+                    .map_or_else(
+                        || RowSelection::none(rg_rows),
+                        |r| RowSelection::from_range(rg_rows, r.start as usize..r.end as usize),
+                    ),
+            )
+        }
+        GroupRowsRepr::Ranges(ranges) => Ok(RowSelection::from_ranges(rg_rows, ranges)),
+        GroupRowsRepr::Indices(indices) => bind_group_indices(row_group, rg_rows, indices, false),
         GroupRowsRepr::Mask(mask) => {
             if mask.len() != rg_rows {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
@@ -1207,27 +1105,8 @@ fn bind_group_rows(row_group: usize, rg_rows: usize, repr: GroupRowsRepr) -> Res
         GroupRowsRepr::ExcludeRanges(ranges) => {
             Ok(RowSelection::from_excluded_ranges(rg_rows, ranges))
         }
-        GroupRowsRepr::ExcludeIndices(mut indices) => {
-            for &idx in &indices {
-                if idx >= rg_rows {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Row index {idx} is out of bounds for row group {row_group} with \
-                         {rg_rows} rows"
-                    )));
-                }
-            }
-            if indices.is_empty() {
-                return Ok(RowSelection::all(rg_rows));
-            }
-            indices.sort_unstable();
-            indices.dedup();
-            if indices.len() == rg_rows {
-                return Ok(RowSelection::none(rg_rows));
-            }
-            Ok(RowSelection::from_excluded_sorted_indices(
-                rg_rows,
-                indices.into_iter(),
-            ))
+        GroupRowsRepr::ExcludeIndices(indices) => {
+            bind_group_indices(row_group, rg_rows, indices, true)
         }
         GroupRowsRepr::ExcludeMask(mask) => {
             if mask.len() != rg_rows {

@@ -1194,6 +1194,41 @@ fn count_group_field_ids(root: &GroupType, id: i32) -> usize {
     count
 }
 
+/// Computes 0-based file-global starting row offsets for row groups
+/// `0..=max_rg` from row-group row counts without decoding column chunks.
+///
+/// Uses a `u64` accumulator so a final row group starting at `i64::MAX` still
+/// produces a valid starting offset even if `start + rg_rows` exceeds
+/// `i64::MAX` (callers validate the shifted last row index against `i64::MAX`).
+pub(crate) fn prefix_row_offsets_i64(
+    footer: FooterView<'_>,
+    max_rg: usize,
+    context: &str,
+) -> Result<Box<[i64]>> {
+    let mut offsets = Vec::with_capacity(max_rg + 1);
+    let mut acc: u64 = 0;
+    for rg_idx in 0..=max_rg {
+        let Some(rg) = footer.get_row_group(rg_idx) else {
+            return Err(ParquetError::general_fmt(format_args!(
+                "The file has {} row groups, no row group {rg_idx}",
+                footer.num_row_groups()
+            )));
+        };
+        let rg_rows = rg.num_rows();
+        let rows_u64 = u64::try_from(rg_rows).map_err(|_| {
+            ParquetError::general_fmt(format_args!("Row group {rg_idx} has {rg_rows} rows"))
+        })?;
+        let file_offset = i64::try_from(acc).map_err(|_| {
+            ParquetError::general_fmt(format_args!(
+                "Row group {rg_idx} starting row offset {acc} exceeds i64::MAX for {context}"
+            ))
+        })?;
+        offsets.push(file_offset);
+        acc = acc.saturating_add(rows_u64);
+    }
+    Ok(offsets.into_boxed_slice())
+}
+
 /// Per-row-group cache of lazily decoded [`ColumnChunkMetadata`] entries owned
 /// by one scan so shared filter/output leaves decode at most once per row group
 /// and drop immediately once the row group finishes setup or is skipped.

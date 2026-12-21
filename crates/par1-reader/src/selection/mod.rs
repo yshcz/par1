@@ -225,34 +225,25 @@ impl RowSelection {
 
         // Fast path for uniform prefixes so all-zero (untouched) and all-one
         // (fully excluded) slices avoid allocating an inverted bitmap.
-        let (prefix_fill, prefix_words, diverged_word) = if first == 0 {
+        let (prefix_fill, prefix_words, diverged_word) = if first == 0 || first == u64::MAX {
+            let all_zero = first == 0;
             let mut words = 1usize;
             let mut found = None;
             for w in iter.by_ref() {
-                if w != 0 {
+                if w != first {
                     found = Some(w);
                     break;
                 }
                 words += 1;
             }
-            if found.is_none() && rem_bits == 0 {
-                return Self::all(len);
+            if found.is_none() && rem_bits == if all_zero { 0 } else { rem_all_ones } {
+                return if all_zero {
+                    Self::all(len)
+                } else {
+                    Self::none(len)
+                };
             }
-            (true, words, found)
-        } else if first == u64::MAX {
-            let mut words = 1usize;
-            let mut found = None;
-            for w in iter.by_ref() {
-                if w != u64::MAX {
-                    found = Some(w);
-                    break;
-                }
-                words += 1;
-            }
-            if found.is_none() && rem_bits == rem_all_ones {
-                return Self::none(len);
-            }
-            (false, words, found)
+            (all_zero, words, found)
         } else {
             (false, 0, Some(first))
         };
@@ -296,33 +287,7 @@ impl RowSelection {
         total_rows: usize,
         ranges: impl IntoIterator<Item = Range<usize>>,
     ) -> Self {
-        let ranges: Vec<Range<usize>> = ranges
-            .into_iter()
-            .map(|r| r.start..r.end.min(total_rows))
-            .filter(|r| r.start < r.end)
-            .collect();
-        Self::from_ranges_vec(total_rows, ranges)
-    }
-
-    #[inline(never)]
-    fn from_ranges_vec(total_rows: usize, mut ranges: Vec<Range<usize>>) -> Self {
-        if ranges.is_empty() {
-            return Self::none(total_rows);
-        }
-        if ranges.len() == 1 {
-            return Self::from_range(total_rows, ranges[0].clone());
-        }
-        par1_ir::sort::sort_by(&mut ranges, |a, b| a.start < b.start);
-        let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
-        for r in ranges {
-            if let Some(last) = merged.last_mut()
-                && r.start <= last.end
-            {
-                last.end = last.end.max(r.end);
-            } else {
-                merged.push(r);
-            }
-        }
+        let merged = merge_ranges(ranges.into_iter().collect(), total_rows);
         Self::from_normalized_ranges(total_rows, merged)
     }
 
@@ -972,31 +937,63 @@ impl RowSelection {
     }
 }
 
+/// Clamps `ranges` to `..total`, drops empty/inverted entries, and sorts and
+/// coalesces overlapping or adjacent ranges into strictly ascending disjoint
+/// runs in place.
+pub(crate) fn merge_ranges<T: Ord + Copy>(mut ranges: Vec<Range<T>>, total: T) -> Vec<Range<T>> {
+    ranges.retain_mut(|r| {
+        if r.end > total {
+            r.end = total;
+        }
+        r.start < r.end
+    });
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        if ranges[read].start <= ranges[write].end {
+            if ranges[read].end > ranges[write].end {
+                ranges[write].end = ranges[read].end;
+            }
+        } else {
+            write += 1;
+            if write != read {
+                ranges[write] = ranges[read].clone();
+            }
+        }
+    }
+    ranges.truncate(write + 1);
+    ranges
+}
+
 /// Returns sorted, non-empty, non-adjacent surviving ranges in `zero..total`
 /// obtained by excluding `ranges` (clamped to `zero..total`; empty and
 /// inverted ranges are ignored).
 pub(crate) fn complement_ranges<T: Ord + Copy>(
-    ranges: Vec<Range<T>>,
+    mut ranges: Vec<Range<T>>,
     zero: T,
     total: T,
 ) -> Vec<Range<T>> {
     if total <= zero {
         return Vec::new();
     }
-    let mut clamped: Vec<Range<T>> = ranges
-        .into_iter()
-        .map(|r| r.start..r.end.min(total))
-        .filter(|r| r.start < r.end)
-        .collect();
-    if clamped.is_empty() {
+    ranges.retain_mut(|r| {
+        if r.end > total {
+            r.end = total;
+        }
+        r.start < r.end
+    });
+    if ranges.is_empty() {
         return vec![zero..total];
     }
-    if clamped.len() > 1 {
-        clamped.sort_unstable_by_key(|r| r.start);
+    if ranges.len() > 1 {
+        ranges.sort_unstable_by_key(|r| r.start);
     }
     let mut surviving = Vec::new();
     let mut cursor = zero;
-    for r in clamped {
+    for r in ranges {
         if r.start > cursor {
             surviving.push(cursor..r.start);
         }

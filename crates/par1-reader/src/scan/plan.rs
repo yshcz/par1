@@ -222,6 +222,19 @@ fn estimate_footer_row_bytes(
     Ok(est_row_bytes)
 }
 
+/// Computes the row cap for `byte_budget` given an estimated `est_row_bytes`
+/// per row, clamped to `1..=upper.max(1)` (returning `upper.max(1)` when
+/// `est_row_bytes == 0`).
+#[inline]
+pub(super) fn rows_for_byte_budget(byte_budget: usize, est_row_bytes: u64, upper: usize) -> usize {
+    let upper = upper.max(1);
+    if est_row_bytes == 0 {
+        return upper;
+    }
+    let by_bytes = usize::try_from((byte_budget as u64) / est_row_bytes).unwrap_or(usize::MAX);
+    by_bytes.clamp(1, upper)
+}
+
 /// Computes `RowWindow` row span from `window_bytes` and `batch_size`, using
 /// footer byte estimates across `active_cols` (clamped to `[1, batch_size]`).
 #[expect(
@@ -255,13 +268,9 @@ pub(super) fn compute_window_rows(
     let upper = if output_columns == 0 && virtual_columns.is_none() {
         PROJECTION_NONE_FILTER_WINDOW
     } else {
-        batch_size.max(1)
+        batch_size
     };
-    if est_row_bytes == 0 {
-        return Ok(upper);
-    }
-    let by_bytes = usize::try_from((window_bytes as u64) / est_row_bytes).unwrap_or(usize::MAX);
-    Ok(by_bytes.clamp(1, upper))
+    Ok(rows_for_byte_budget(window_bytes, est_row_bytes, upper))
 }
 
 /// Computes effective output batch row cap from `batch_size` and `batch_bytes`
@@ -283,11 +292,7 @@ pub(super) fn compute_footer_batch_rows(
     let est_row_bytes =
         estimate_footer_row_bytes(footer, row_group, rg_chunks, output_cols, |_, _| true)?
             .saturating_add(virtual_bytes);
-    if est_row_bytes == 0 {
-        return Ok(batch_size.max(1));
-    }
-    let by_bytes = usize::try_from((batch_bytes as u64) / est_row_bytes).unwrap_or(usize::MAX);
-    Ok(batch_size.min(by_bytes.max(1)).max(1))
+    Ok(rows_for_byte_budget(batch_bytes, est_row_bytes, batch_size))
 }
 
 /// Collects Parquet leaf indices targeted by active single-column filters (for
