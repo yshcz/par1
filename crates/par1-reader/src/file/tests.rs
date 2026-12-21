@@ -2160,3 +2160,312 @@ fn footer_row_groups_in_byte_range_hardening_and_lazy_short_circuit() {
     );
     assert_eq!(lazy_both_omitted.decoded_chunk_count(), Some(2 * 3 + 2));
 }
+
+#[test]
+fn with_schema_hint_matches_partial_and_reordered_fields_by_name() {
+    use std::sync::Arc;
+
+    use par1_format::metadata::{DecodedFooter, FileMetadata, FileProperties, KeyValue};
+    use par1_format::types::LogicalType;
+    use par1_ir::schema::{IrField, IrSchema, PARQUET_FIELD_ID_META_KEY};
+
+    use crate::file::{ParquetFile, SparsePageIndex};
+
+    let id = PrimitiveType::builder("id", Physical::INT64)
+        .with_repetition(Repetition::REQUIRED)
+        .with_id(1)
+        .build()
+        .unwrap();
+    let name = PrimitiveType::builder("name", Physical::BYTE_ARRAY)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(LogicalType::String)
+        .with_id(2)
+        .build()
+        .unwrap();
+    let raw = PrimitiveType::builder("raw", Physical::BYTE_ARRAY)
+        .with_repetition(Repetition::OPTIONAL)
+        .build()
+        .unwrap();
+    let tag = PrimitiveType::builder("tag", Physical::BYTE_ARRAY)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(LogicalType::String)
+        .with_id(11)
+        .build()
+        .unwrap();
+    let note = PrimitiveType::builder("note", Physical::BYTE_ARRAY)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(LogicalType::String)
+        .build()
+        .unwrap();
+    let meta = GroupType::builder("meta")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(10)
+        .with_fields(vec![tag.into(), note.into()])
+        .build()
+        .unwrap();
+    let schema = Arc::new(SchemaDescriptor::new(
+        GroupType::builder("root")
+            .with_fields(vec![id.into(), name.into(), raw.into(), meta.into()])
+            .build()
+            .unwrap(),
+    ));
+    let props = FileProperties::new(
+        2,
+        0,
+        None,
+        Some(vec![
+            KeyValue::new("file.origin".to_owned(), Some("parquet".to_owned())),
+            KeyValue::new("shared".to_owned(), Some("from_parquet".to_owned())),
+        ]),
+        None,
+    );
+    let footer = Arc::new(DecodedFooter::new(props, schema, Arc::from([])));
+    let file = ParquetFile::from_metadata(
+        FileMetadata::from(Arc::clone(&footer)),
+        256,
+        Default::default(),
+    )
+    .unwrap()
+    .with_page_index(Arc::new(SparsePageIndex::default()));
+
+    // Partial, reordered, and superset hint at root and nested struct.
+    let hint = IrSchema::new_with_metadata(
+        vec![
+            IrField::new("unknown", IrType::Int32, true),
+            IrField::new(
+                "meta",
+                IrType::Struct(Box::new([IrField::new("tag", IrType::LargeUtf8, true)
+                    .with_metadata([("tag.k".to_owned(), "v".to_owned())])])),
+                true,
+            )
+            .with_metadata([("meta.k".to_owned(), "v".to_owned())]),
+            IrField::new("name", IrType::Utf8View, true).with_metadata([
+                (PARQUET_FIELD_ID_META_KEY.to_owned(), "999".to_owned()),
+                ("name.k".to_owned(), "v".to_owned()),
+            ]),
+        ],
+        [
+            ("hint.only".to_owned(), "yes".to_owned()),
+            ("shared".to_owned(), "from_hint".to_owned()),
+        ],
+    );
+
+    let hinted = file.with_schema_hint(&hint).unwrap();
+    assert!(Arc::ptr_eq(
+        &hinted.footer().materialize().unwrap(),
+        &footer
+    ));
+    assert!(Arc::ptr_eq(
+        hinted.page_index().unwrap(),
+        file.page_index().unwrap()
+    ));
+
+    let fields = hinted.schema().fields();
+    assert_eq!(fields.len(), 4);
+    assert_eq!(fields[0].field_id(), Some(1));
+    assert_eq!(fields[0].data_type(), &IrType::Int64);
+    assert_eq!(fields[1].field_id(), Some(2));
+    assert_eq!(fields[1].data_type(), &IrType::Utf8View);
+    assert_eq!(
+        fields[1].metadata().get("name.k").map(String::as_str),
+        Some("v")
+    );
+    assert_eq!(fields[2].data_type(), &IrType::Binary);
+    assert_eq!(fields[3].field_id(), Some(10));
+    assert_eq!(
+        fields[3].metadata().get("meta.k").map(String::as_str),
+        Some("v")
+    );
+    let IrType::Struct(meta_children) = fields[3].data_type() else {
+        panic!("expected struct");
+    };
+    assert_eq!(meta_children[0].field_id(), Some(11));
+    assert_eq!(meta_children[0].data_type(), &IrType::LargeUtf8);
+    assert_eq!(
+        meta_children[0].metadata().get("tag.k").map(String::as_str),
+        Some("v")
+    );
+    assert_eq!(meta_children[1].data_type(), &IrType::Utf8);
+
+    let sm = hinted.schema().metadata();
+    assert_eq!(sm.get("file.origin").map(String::as_str), Some("parquet"));
+    assert_eq!(sm.get("shared").map(String::as_str), Some("from_parquet"));
+    assert_eq!(sm.get("hint.only").map(String::as_str), Some("yes"));
+}
+
+#[test]
+fn with_layered_hints_overlays_explicit_by_name_over_exact_embedded() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use par1_format::metadata::{DecodedFooter, FileMetadata, FileProperties, KeyValue};
+    use par1_format::types::LogicalType;
+    use par1_ir::schema::PARQUET_FIELD_ID_META_KEY;
+    use par1_ir::schema::read::{HintField, HintSchema, HintType};
+
+    use crate::file::ParquetFile;
+    use crate::settings::SchemaOptions;
+
+    let id = PrimitiveType::builder("id", Physical::INT64)
+        .with_repetition(Repetition::REQUIRED)
+        .with_id(1)
+        .build()
+        .unwrap();
+    let name = PrimitiveType::builder("name", Physical::BYTE_ARRAY)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(LogicalType::String)
+        .with_id(2)
+        .build()
+        .unwrap();
+    let raw = PrimitiveType::builder("raw", Physical::BYTE_ARRAY)
+        .with_repetition(Repetition::OPTIONAL)
+        .build()
+        .unwrap();
+    let note = PrimitiveType::builder("note", Physical::BYTE_ARRAY)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(LogicalType::String)
+        .build()
+        .unwrap();
+    let schema = Arc::new(SchemaDescriptor::new(
+        GroupType::builder("root")
+            .with_fields(vec![id.into(), name.into(), raw.into(), note.into()])
+            .build()
+            .unwrap(),
+    ));
+    let props = FileProperties::new(
+        2,
+        0,
+        None,
+        Some(vec![
+            KeyValue::new("pq.k".to_owned(), Some("pq".to_owned())),
+            KeyValue::new("shared".to_owned(), Some("pq".to_owned())),
+        ]),
+        None,
+    );
+    let footer = Arc::new(DecodedFooter::new(props, schema, Arc::from([])));
+    let file = ParquetFile::from_metadata(
+        FileMetadata::from(footer),
+        256,
+        SchemaOptions::new().with_binary_as_string(true),
+    )
+    .unwrap();
+
+    let hf = |name: &str, data_type: HintType, entries: &[(&str, &str)]| HintField {
+        name: name.to_owned(),
+        data_type,
+        dict_is_ordered: None,
+        metadata: entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    };
+
+    let embedded = HintSchema {
+        fields: vec![
+            hf("id", HintType::Ir(IrType::Int64), &[("id.emb", "1")]),
+            hf(
+                "name",
+                HintType::Ir(IrType::LargeUtf8),
+                &[("emb", "1"), ("k", "emb")],
+            ),
+            hf(
+                "raw",
+                HintType::Ir(IrType::LargeBinary),
+                &[("raw.emb", "1")],
+            ),
+            hf(
+                "note",
+                HintType::Ir(IrType::LargeUtf8),
+                &[("note.emb", "1")],
+            ),
+        ],
+        metadata: BTreeMap::from([
+            ("emb.schema".to_owned(), "1".to_owned()),
+            ("hint.shared".to_owned(), "emb".to_owned()),
+            ("shared".to_owned(), "emb".to_owned()),
+        ]),
+    };
+
+    let explicit = HintSchema {
+        fields: vec![
+            hf("note", HintType::Unsupported, &[("leak", "bad")]),
+            hf(
+                "name",
+                HintType::Ir(IrType::Utf8View),
+                &[
+                    (PARQUET_FIELD_ID_META_KEY, "999"),
+                    ("exp", "2"),
+                    ("k", "exp"),
+                ],
+            ),
+        ],
+        metadata: BTreeMap::from([
+            ("exp.schema".to_owned(), "2".to_owned()),
+            ("hint.shared".to_owned(), "exp".to_owned()),
+            ("shared".to_owned(), "exp".to_owned()),
+        ]),
+    };
+
+    let layered = file
+        .with_layered_hints(Some(&embedded), Some(&explicit))
+        .unwrap();
+    let fields = layered.schema().fields();
+    // `id`: embedded metadata underneath Thrift id.
+    assert_eq!(fields[0].field_id(), Some(1));
+    assert_eq!(
+        fields[0].metadata().get("id.emb").map(String::as_str),
+        Some("1")
+    );
+    // `name`: explicit `Utf8View` + layered metadata underneath Thrift id 2.
+    assert_eq!(fields[1].field_id(), Some(2));
+    assert_eq!(fields[1].data_type(), &IrType::Utf8View);
+    assert_eq!(
+        fields[1].metadata().get("emb").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        fields[1].metadata().get("exp").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        fields[1].metadata().get("k").map(String::as_str),
+        Some("exp")
+    );
+    // `raw`: embedded `LargeBinary` converted by `SchemaOptions::binary_as_string`.
+    assert_eq!(fields[2].data_type(), &IrType::LargeUtf8);
+    assert_eq!(
+        fields[2].metadata().get("raw.emb").map(String::as_str),
+        Some("1")
+    );
+    // `note`: unsupported explicit hint ignored -> falls back to embedded without leakage.
+    assert_eq!(fields[3].data_type(), &IrType::LargeUtf8);
+    assert_eq!(
+        fields[3].metadata().get("note.emb").map(String::as_str),
+        Some("1")
+    );
+    assert!(!fields[3].metadata().contains_key("leak"));
+
+    let sm = layered.schema().metadata();
+    assert_eq!(sm.get("pq.k").map(String::as_str), Some("pq"));
+    assert_eq!(sm.get("shared").map(String::as_str), Some("pq"));
+    assert_eq!(sm.get("hint.shared").map(String::as_str), Some("exp"));
+    assert_eq!(sm.get("emb.schema").map(String::as_str), Some("1"));
+    assert_eq!(sm.get("exp.schema").map(String::as_str), Some("2"));
+
+    // A partial embedded hint does not match (exact matching), while explicit still matches by name.
+    let partial_embedded = HintSchema {
+        fields: vec![hf(
+            "note",
+            HintType::Ir(IrType::LargeUtf8),
+            &[("note.emb", "ignored")],
+        )],
+        metadata: BTreeMap::new(),
+    };
+    let partial_layered = file
+        .with_layered_hints(Some(&partial_embedded), Some(&explicit))
+        .unwrap();
+    let p_fields = partial_layered.schema().fields();
+    assert_eq!(p_fields[1].data_type(), &IrType::Utf8View);
+    assert_eq!(p_fields[3].data_type(), &IrType::Utf8);
+    assert!(p_fields[3].metadata().is_empty());
+}
