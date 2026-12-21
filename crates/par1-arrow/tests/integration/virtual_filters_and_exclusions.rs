@@ -1308,7 +1308,7 @@ impl DifferentialCase {
                     .iter()
                     .map(|vc| match vc {
                         VirtualColumn::RowNumber { offset, .. } => row.file_row + *offset,
-                        VirtualColumn::RowGroupIndex(_) => row.rg_idx as i64,
+                        VirtualColumn::RowGroupIndex { .. } => row.rg_idx as i64,
                         other => panic!("unexpected VirtualColumn variant: {other:?}"),
                     })
                     .collect();
@@ -2254,11 +2254,15 @@ fn iceberg_v3_end_to_end_workflow_and_schema_hint() {
     assigned.sort_unstable();
     assert_eq!(assigned, vec![0, 1, 2, 3]);
 
-    // Inspect RowGroup::compressed_size() & RowGroup::row_index_offset() with 0 chunk decodes.
+    // Inspect RowGroup::total_compressed_size() & RowGroup::row_index_offset() with 0 chunk decodes.
     let expected_offsets = [0i64, 128, 256, 384];
     for (rg_idx, &expected_offset) in expected_offsets.iter().enumerate() {
         let rg = lazy_pf.row_group(rg_idx).unwrap();
-        assert!(rg.compressed_size().expect("compressed_size present") > 0);
+        assert!(
+            rg.total_compressed_size()
+                .expect("total_compressed_size present")
+                > 0
+        );
         assert_eq!(rg.row_index_offset().unwrap(), expected_offset);
     }
     assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
@@ -4363,4 +4367,220 @@ fn async_reader_parity_virtual_filters_exclusions_offsets_and_lazy_footer() {
         .collect();
     assert_eq!(extract_direct(&direct_batches), expected_direct);
     assert_eq!(extract_direct(&sync_direct), expected_direct);
+}
+
+#[test]
+fn exclude_range_and_cumulative_virtual_column_builders_end_to_end() {
+    use std::ops::Bound;
+
+    let fixture = build_differential_fixture();
+    let total = fixture.rows.len() as u64;
+    let lazy_pf = ParquetFile::open(
+        &fixture.bytes,
+        OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+    )
+    .unwrap();
+    assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
+
+    let read_file_rows = |rows: Rows| -> Vec<i64> {
+        let batches: Vec<RecordBatch> = lazy_pf
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::None)
+                    .with_rows(rows)
+                    .with_virtual_column(VirtualColumn::row_number("rn"))
+                    .with_batch_size(11),
+            )
+            .unwrap()
+            .into_reader(fixture.bytes.clone())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+
+    let all_rns: Vec<i64> = fixture.rows.iter().map(|r| r.file_row).collect();
+    assert_eq!(
+        read_file_rows(Rows::exclude_range(..20)),
+        all_rns[20..].to_vec()
+    );
+    assert_eq!(
+        read_file_rows(Rows::exclude_range(..=20)),
+        all_rns[21..].to_vec()
+    );
+    assert_eq!(
+        read_file_rows(Rows::exclude_range(90..)),
+        all_rns[..90].to_vec()
+    );
+    assert_eq!(
+        read_file_rows(Rows::exclude_range(10..80)),
+        all_rns[..10]
+            .iter()
+            .chain(&all_rns[80..])
+            .copied()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read_file_rows(Rows::exclude_range(10..=80)),
+        all_rns[..10]
+            .iter()
+            .chain(&all_rns[81..])
+            .copied()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read_file_rows(Rows::exclude_range((
+            Bound::Excluded(5),
+            Bound::Included(9)
+        ))),
+        all_rns[..6]
+            .iter()
+            .chain(&all_rns[10..])
+            .copied()
+            .collect::<Vec<_>>()
+    );
+    assert!(read_file_rows(Rows::exclude_range(..)).is_empty());
+    // Empty, inverted, and OOB ranges (including u64::MAX..=u64::MAX) exclude 0 rows.
+    assert_eq!(read_file_rows(Rows::exclude_range(15..15)), all_rns);
+    #[expect(
+        clippy::reversed_empty_ranges,
+        reason = "intentionally testing inverted file row exclusion range"
+    )]
+    let inverted_file_range = 50..10;
+    assert_eq!(
+        read_file_rows(Rows::exclude_range(inverted_file_range)),
+        all_rns
+    );
+    assert_eq!(
+        read_file_rows(Rows::exclude_range(total..total + 100)),
+        all_rns
+    );
+    assert_eq!(
+        read_file_rows(Rows::exclude_range(u64::MAX..=u64::MAX)),
+        all_rns
+    );
+    assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
+
+    // Per-RG `GroupRows::exclude_range` across open/inclusive/full/inverted/OOB bounds.
+    let rg0_base = fixture.rg_offsets[0] as i64;
+    let rg2_base = fixture.rg_offsets[2] as i64;
+    let rg2_len = fixture.rg_sizes[2];
+    let rg3_base = fixture.rg_offsets[3] as i64;
+    let rg3_len = fixture.rg_sizes[3];
+    let rg4_base = fixture.rg_offsets[4] as i64;
+    let rg4_len = fixture.rg_sizes[4];
+
+    #[expect(
+        clippy::reversed_empty_ranges,
+        reason = "intentionally testing inverted group row exclusion range"
+    )]
+    let inverted_group_range = 10..2;
+    let grp_rows = Rows::builder()
+        .row_group(0, GroupRows::exclude_range(..22))
+        .row_group(2, GroupRows::exclude_range(5..))
+        .row_group(3, GroupRows::exclude_range(3..=15))
+        .row_group(4, GroupRows::exclude_range(..))
+        .row_group(4, GroupRows::exclude_range(inverted_group_range))
+        .row_group(4, GroupRows::exclude_range(usize::MAX..=usize::MAX))
+        .build();
+    let mut scan = lazy_pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(grp_rows)
+                .with_virtual_column(VirtualColumn::row_number("rn")),
+        )
+        .unwrap();
+    let (batches, skips) = drive_pull_scan(&mut scan, &fixture.bytes);
+    assert_eq!(skips, vec![(4, SkipReason::Empty)]);
+    let got_grp: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .values()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut want_grp: Vec<i64> = Vec::new();
+    want_grp.extend((22..fixture.rg_sizes[0]).map(|i| rg0_base + i as i64));
+    want_grp.extend((0..5.min(rg2_len)).map(|i| rg2_base + i as i64));
+    want_grp.extend((0..3).chain(16..rg3_len).map(|i| rg3_base + i as i64));
+    want_grp.extend((0..rg4_len).map(|i| rg4_base + i as i64));
+    want_grp.extend((0..rg4_len).map(|i| rg4_base + i as i64));
+    assert_eq!(got_grp, want_grp);
+
+    // Cumulative `with_virtual_column` + `with_virtual_columns(IntoIterator)` ordering
+    // and filtering by registered names across repeated calls.
+    let cum_opts = ScanOptions::new()
+        .with_columns(Columns::names(["id"]))
+        .with_virtual_column(VirtualColumn::row_number("rn0"))
+        .with_virtual_columns([
+            VirtualColumn::row_number_with_offset("rn_plus", 1_000),
+            VirtualColumn::row_group_index("rg0"),
+        ])
+        .with_virtual_columns(std::iter::once(VirtualColumn::row_number_with_offset(
+            "rn_neg", -10,
+        )))
+        .with_virtual_column(VirtualColumn::row_group_index("rg1"))
+        .with_rows(Rows::exclude_range(5..total))
+        .with_filter(col("rn_plus").ge(1_002i64))
+        .with_filter(col("rn_neg").le(-7i64));
+    let cum_batches: Vec<RecordBatch> = lazy_pf
+        .scan(cum_opts)
+        .unwrap()
+        .into_reader(fixture.bytes.clone())
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(cum_batches.len(), 1);
+    let out = &cum_batches[0];
+    let schema = out.schema();
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, vec!["id", "rn0", "rn_plus", "rg0", "rn_neg", "rg1"]);
+    assert_eq!(
+        out.column(1)
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .values()
+            .as_ref(),
+        &[2, 3]
+    );
+    assert_eq!(
+        out.column(2)
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .values()
+            .as_ref(),
+        &[1_002, 1_003]
+    );
+    assert_eq!(
+        out.column(3)
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .values()
+            .as_ref(),
+        &[0, 0]
+    );
+    assert_eq!(
+        out.column(4)
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .values()
+            .as_ref(),
+        &[-8, -7]
+    );
+    assert_eq!(
+        out.column(5)
+            .as_primitive::<arrow_array::types::Int64Type>()
+            .values()
+            .as_ref(),
+        &[0, 0]
+    );
 }

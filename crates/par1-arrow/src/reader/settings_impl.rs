@@ -11,7 +11,7 @@ use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, FieldRef};
 use par1_ir::schema::{IrField, IrType};
 
-use super::virtual_type::{ParsedVirtualColumn, parse_virtual_column_field};
+use super::virtual_type::{ParsedVirtualColumn, is_virtual_column, parse_virtual_column_field};
 use super::{
     ColumnCondition, ColumnSelector, Columns, DynamicFilter, ParquetError, Predicate, Result,
     filter_adapter,
@@ -201,7 +201,10 @@ impl fmt::Debug for Filter {
 
 /// A column synthesized by the reader instead of read from Parquet column
 /// chunks, appended in registration order after the projected physical
-/// columns.
+/// columns via
+/// [`ScanOptions::with_virtual_column`](super::ScanOptions::with_virtual_column)
+/// or
+/// [`ScanOptions::with_virtual_columns`](super::ScanOptions::with_virtual_columns).
 ///
 /// Underlying coordinates are file-global and 0-based, derived from the file's
 /// row-group metadata regardless of pruning, [`Rows`] subsetting or reordering,
@@ -210,19 +213,30 @@ impl fmt::Debug for Filter {
 /// while [`Rows`] and
 /// [`ParquetScan::planned_row_range`](super::ParquetScan::planned_row_range)
 /// coordinates remain 0-based. Any signed `i64` `offset` (including negative
-/// values) is permitted as long as every planned row's shifted value stays
-/// within `i64::MIN..=i64::MAX`.
+/// values) is permitted as long as every planned selected row's shifted value
+/// stays within `i64::MIN..=i64::MAX`.
 ///
 /// Values are always non-null; the field's name, nullability flag, and metadata
 /// (such as `parquet.virtual.*` extension metadata or `PARQUET:field_id`) are
 /// preserved in the output schema, while its [`DataType`] must be
 /// [`DataType::Int64`] for both [`Self::RowNumber`] and
-/// [`Self::RowGroupIndex`]. Fields tagged with
-/// [`RowNumber`](super::RowNumber) or [`RowGroupIndex`](super::RowGroupIndex)
-/// extension metadata convert directly via `TryFrom<&FieldRef>`. Registered
-/// virtual columns can also be filtered by name via [`col`](super::col)
-/// (applying any configured `offset`), or unprojected via
-/// [`row_number`](super::row_number) and
+/// [`Self::RowGroupIndex`]. If the field carries a `parquet.virtual.*`
+/// extension type name ([`is_virtual_column`](super::is_virtual_column) is
+/// `true`), its extension metadata is validated strictly and must match the
+/// `VirtualColumn` variant.
+///
+/// The convenience constructors ([`Self::row_number`],
+/// [`Self::row_number_with_offset`], and [`Self::row_group_index`]) build plain
+/// [`DataType::Int64`] fields without `parquet.virtual.*` extension metadata
+/// (so [`is_virtual_column`](super::is_virtual_column) returns `false` on
+/// `vc.field()`). Fields annotated with
+/// [`.with_extension_type(RowNumber)`](super::RowNumber) or
+/// [`.with_extension_type(RowGroupIndex)`](super::RowGroupIndex) satisfy
+/// [`is_virtual_column`](super::is_virtual_column), convert directly via
+/// `VirtualColumn::try_from(&field_ref)`, and retain their extension metadata
+/// in output schemas. Registered virtual columns can also be filtered by name
+/// via [`col`](super::col) (applying any configured `offset`), or unprojected
+/// via [`row_number`](super::row_number) and
 /// [`row_group_index`](super::row_group_index).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -235,18 +249,34 @@ pub enum VirtualColumn {
         /// Signed starting offset added to every 0-based file row index.
         offset: i64,
     },
-    /// The file-global 0-based row group index (`DataType::Int64`).
-    RowGroupIndex(FieldRef),
+    /// The file-global 0-based row group index ([`DataType::Int64`]).
+    RowGroupIndex {
+        /// Output Arrow schema field (must have [`DataType::Int64`]).
+        field: FieldRef,
+    },
 }
 
 impl VirtualColumn {
     /// Names a non-null 0-based virtual row-number column (`DataType::Int64`).
+    ///
+    /// Produces a plain [`DataType::Int64`] [`Field`] without
+    /// `parquet.virtual.*` extension metadata (so
+    /// [`is_virtual_column`](super::is_virtual_column) is `false` for
+    /// `vc.field()`). To carry `parquet.virtual.row_number` extension metadata,
+    /// annotate a [`Field`] with `.with_extension_type(RowNumber)` and convert
+    /// it via `VirtualColumn::try_from(&field)` (or construct
+    /// [`Self::RowNumber`] directly).
     pub fn row_number(name: impl Into<String>) -> Self {
         Self::row_number_with_offset(name, 0)
     }
 
     /// Names a non-null virtual row-number column (`DataType::Int64`) shifted
     /// by signed `offset` (`offset + file_row_index`).
+    ///
+    /// Produces a plain [`DataType::Int64`] [`Field`] without
+    /// `parquet.virtual.*` extension metadata (so
+    /// [`is_virtual_column`](super::is_virtual_column) is `false` for
+    /// `vc.field()`).
     pub fn row_number_with_offset(name: impl Into<String>, offset: i64) -> Self {
         Self::RowNumber {
             field: Arc::new(Field::new(name, DataType::Int64, false)),
@@ -255,15 +285,26 @@ impl VirtualColumn {
     }
 
     /// Names a non-null virtual row-group index column (`DataType::Int64`).
+    ///
+    /// Produces a plain [`DataType::Int64`] [`Field`] without
+    /// `parquet.virtual.*` extension metadata (so
+    /// [`is_virtual_column`](super::is_virtual_column) is `false` for
+    /// `vc.field()`). To carry `parquet.virtual.row_group_index` extension
+    /// metadata, annotate a [`Field`] with
+    /// `.with_extension_type(RowGroupIndex)` and convert it via
+    /// `VirtualColumn::try_from(&field)` (or construct [`Self::RowGroupIndex`]
+    /// directly).
     pub fn row_group_index(name: impl Into<String>) -> Self {
-        Self::RowGroupIndex(Arc::new(Field::new(name, DataType::Int64, false)))
+        Self::RowGroupIndex {
+            field: Arc::new(Field::new(name, DataType::Int64, false)),
+        }
     }
 
     /// Returns the output schema field declared for this virtual column.
     #[inline]
     pub fn field(&self) -> &FieldRef {
         match self {
-            Self::RowNumber { field, .. } | Self::RowGroupIndex(field) => field,
+            Self::RowNumber { field, .. } | Self::RowGroupIndex { field } => field,
         }
     }
 
@@ -273,7 +314,7 @@ impl VirtualColumn {
     pub const fn row_number_offset(&self) -> Option<i64> {
         match self {
             Self::RowNumber { offset, .. } => Some(*offset),
-            Self::RowGroupIndex(_) => None,
+            Self::RowGroupIndex { .. } => None,
         }
     }
 }
@@ -287,7 +328,9 @@ impl TryFrom<&FieldRef> for VirtualColumn {
                 field: Arc::clone(field),
                 offset: 0,
             }),
-            ParsedVirtualColumn::RowGroupIndex => Ok(Self::RowGroupIndex(Arc::clone(field))),
+            ParsedVirtualColumn::RowGroupIndex => Ok(Self::RowGroupIndex {
+                field: Arc::clone(field),
+            }),
         }
     }
 }
@@ -296,8 +339,17 @@ impl TryFrom<VirtualColumn> for par1_reader::settings::VirtualColumn {
     type Error = ParquetError;
 
     fn try_from(value: VirtualColumn) -> Result<Self> {
-        let checked = |field: &Field, variant: &str| {
-            if *field.data_type() != DataType::Int64 {
+        let checked = |field: &Field, expected: ParsedVirtualColumn, variant: &str| {
+            if is_virtual_column(field) {
+                let parsed = parse_virtual_column_field(field)?;
+                if parsed != expected {
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "VirtualColumn::{variant} field {:?} has mismatched extension type {:?}",
+                        field.name(),
+                        field.extension_type_name().unwrap_or_default(),
+                    )));
+                }
+            } else if *field.data_type() != DataType::Int64 {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
                     "VirtualColumn::{variant} field {:?} must have type Int64, got {}",
                     field.name(),
@@ -311,12 +363,12 @@ impl TryFrom<VirtualColumn> for par1_reader::settings::VirtualColumn {
         };
         match value {
             VirtualColumn::RowNumber { field, offset } => Ok(Self::RowNumber {
-                field: checked(&field, "RowNumber")?,
+                field: checked(&field, ParsedVirtualColumn::RowNumber, "RowNumber")?,
                 offset,
             }),
-            VirtualColumn::RowGroupIndex(field) => {
-                Ok(Self::RowGroupIndex(checked(&field, "RowGroupIndex")?))
-            }
+            VirtualColumn::RowGroupIndex { field } => Ok(Self::RowGroupIndex {
+                field: checked(&field, ParsedVirtualColumn::RowGroupIndex, "RowGroupIndex")?,
+            }),
         }
     }
 }
@@ -330,6 +382,7 @@ enum RowsRepr {
     Ranges(Vec<Range<u64>>),
     Indices(Vec<u64>),
     Mask(BooleanBuffer),
+    ExcludeRange(Bound<u64>, Bound<u64>),
     ExcludeRanges(Vec<Range<u64>>),
     ExcludeIndices(Vec<u64>),
     ExcludeMask(BooleanBuffer),
@@ -353,6 +406,7 @@ enum GroupRowsRepr {
     Ranges(Vec<Range<usize>>),
     Indices(Vec<usize>),
     Mask(BooleanBuffer),
+    ExcludeRange(Bound<usize>, Bound<usize>),
     ExcludeRanges(Vec<Range<usize>>),
     ExcludeIndices(Vec<usize>),
     ExcludeMask(BooleanBuffer),
@@ -371,8 +425,9 @@ enum GroupRowsRepr {
 /// Constructors fall into two models:
 ///
 /// - **File-coordinate selection** ([`Self::range`], [`Self::ranges`],
-///   [`Self::indices`], [`Self::mask`], [`Self::exclude_ranges`],
-///   [`Self::exclude_indices`], [`Self::exclude_mask`]): addresses 0-based
+///   [`Self::indices`], [`Self::mask`], [`Self::exclude_range`],
+///   [`Self::exclude_ranges`], [`Self::exclude_indices`],
+///   [`Self::exclude_mask`]): addresses 0-based
 ///   original file rows in file order. Exclusion constructors select the
 ///   complement of the named rows and compile sparse exclusions directly into
 ///   surviving runs without allocating a file-sized bitmap. Row groups with
@@ -474,6 +529,19 @@ impl Rows {
         }
     }
 
+    /// All original file rows except those falling inside `range`, clamped to
+    /// `0..file_rows`.
+    ///
+    /// Empty, inverted, or out-of-bounds ranges exclude zero rows (selecting
+    /// all rows); an unbounded range (`..`) excludes every row. Completely
+    /// excluded row groups are omitted from the scan plan without decoding
+    /// column chunks.
+    pub fn exclude_range(range: impl RangeBounds<u64>) -> Self {
+        Self {
+            repr: RowsRepr::ExcludeRange(range.start_bound().cloned(), range.end_bound().cloned()),
+        }
+    }
+
     /// All original file rows except those falling inside any range of
     /// `ranges`.
     ///
@@ -553,6 +621,7 @@ impl Rows {
             RowsRepr::Ranges(rs) => par1_reader::Rows::ranges(rs),
             RowsRepr::Indices(idxs) => par1_reader::Rows::indices(idxs),
             RowsRepr::Mask(buf) => par1_reader::Rows::mask(boolean_buffer_to_bitmap(&buf)?),
+            RowsRepr::ExcludeRange(s, e) => par1_reader::Rows::exclude_range((s, e)),
             RowsRepr::ExcludeRanges(rs) => par1_reader::Rows::exclude_ranges(rs),
             RowsRepr::ExcludeIndices(idxs) => par1_reader::Rows::exclude_indices(idxs),
             RowsRepr::ExcludeMask(buf) => {
@@ -604,11 +673,17 @@ impl RowsBuilder {
     }
 
     /// Appends `row_group` selecting `rows` in row-group-local coordinates,
-    /// bypassing the read's row filters for this entry.
+    /// bypassing all registered row filters for this entry.
     ///
-    /// Use only when external pruning guarantees every selected row in this
-    /// entry passes all configured filters; global `OFFSET` and `LIMIT` still
-    /// apply.
+    /// Bypassing filters skips **every** filter registered on the scan for
+    /// this row group — including [`Filter::Dynamic`], virtual-column filters
+    /// (`row_number`, `row_group_index`, or registered [`VirtualColumn`]
+    /// predicates), and physical column/batch filters. Use only when external
+    /// pruning guarantees every selected row in this entry passes all
+    /// configured filters; global `OFFSET`
+    /// ([`ScanOptions::with_offset`](super::ScanOptions::with_offset)) and
+    /// `LIMIT` ([`ScanOptions::with_limit`](super::ScanOptions::with_limit))
+    /// still apply.
     pub fn row_group_unfiltered(mut self, row_group: usize, rows: impl IntoGroupRows) -> Self {
         self.push_row_group_unfiltered(row_group, rows);
         self
@@ -624,7 +699,9 @@ impl RowsBuilder {
         self
     }
 
-    /// Appends an unfiltered `row_group` entry in place.
+    /// Appends an unfiltered `row_group` entry in place, bypassing all
+    /// registered filters (including [`Filter::Dynamic`] and virtual-column
+    /// filters) as in [`Self::row_group_unfiltered`].
     pub fn push_row_group_unfiltered(
         &mut self,
         row_group: usize,
@@ -652,7 +729,7 @@ impl RowsBuilder {
 ///
 /// Supports both inclusion constructors ([`Self::all`], [`Self::none`],
 /// [`Self::range`], [`Self::ranges`], [`Self::indices`], [`Self::mask`]) and
-/// exclusion constructors ([`Self::exclude_ranges`],
+/// exclusion constructors ([`Self::exclude_range`], [`Self::exclude_ranges`],
 /// [`Self::exclude_indices`], [`Self::exclude_mask`]). Pass directly or via
 /// [`IntoGroupRows`] (`..`, `10..20`, `[0..10, 20..30]`, or a
 /// [`BooleanBuffer`]) to [`RowsBuilder::row_group`] or
@@ -719,6 +796,22 @@ impl GroupRows {
         }
     }
 
+    /// All rows in the row group except those falling inside the 0-based
+    /// row-group-local `range`, clamped to `0..rg_rows`.
+    ///
+    /// Empty, inverted, or out-of-bounds ranges exclude zero rows (selecting
+    /// all rows); an unbounded range (`..`) excludes every row. An explicit
+    /// entry whose rows are all excluded reports
+    /// [`SkipReason::Empty`](super::SkipReason::Empty).
+    pub fn exclude_range(range: impl RangeBounds<usize>) -> Self {
+        Self {
+            repr: GroupRowsRepr::ExcludeRange(
+                range.start_bound().cloned(),
+                range.end_bound().cloned(),
+            ),
+        }
+    }
+
     /// All rows in the row group except those falling inside any 0-based
     /// row-group-local range of `ranges`.
     ///
@@ -773,6 +866,7 @@ impl GroupRows {
             GroupRowsRepr::Mask(buf) => {
                 par1_reader::GroupRows::mask(boolean_buffer_to_bitmap(&buf)?)
             }
+            GroupRowsRepr::ExcludeRange(s, e) => par1_reader::GroupRows::exclude_range((s, e)),
             GroupRowsRepr::ExcludeRanges(rs) => par1_reader::GroupRows::exclude_ranges(rs),
             GroupRowsRepr::ExcludeIndices(idxs) => par1_reader::GroupRows::exclude_indices(idxs),
             GroupRowsRepr::ExcludeMask(buf) => {

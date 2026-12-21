@@ -426,7 +426,7 @@ mod reader_tests {
         let _: fn(&ParquetFooter, std::ops::Range<u64>) -> Result<Vec<usize>> =
             ParquetFooter::row_groups_in_byte_range;
         let _: fn(&ParquetFile, usize) -> Result<RowGroup<'_>> = ParquetFile::row_group;
-        let _: fn(&RowGroup<'_>) -> Option<i64> = |rg| rg.compressed_size();
+        let _: fn(&RowGroup<'_>) -> Option<i64> = |rg| rg.total_compressed_size();
         let _: fn(&RowGroup<'_>) -> Result<i64> = |rg| rg.row_index_offset();
         let _: for<'a> fn(&'a RowGroup<'a>, &'static str) -> Result<ColumnChunk<'a>> =
             |rg, sel| rg.column(sel);
@@ -456,7 +456,9 @@ mod reader_tests {
         type O = ScanOptions;
         let _: fn() -> O = O::new;
         let _: fn(O, Columns) -> O = O::with_columns;
+        let _: fn(O, VirtualColumn) -> O = O::with_virtual_column;
         let _: fn(O, Vec<VirtualColumn>) -> O = O::with_virtual_columns;
+        let _: fn(O, [VirtualColumn; 0]) -> O = O::with_virtual_columns;
         let _: fn(&'static str, i64) -> VirtualColumn = VirtualColumn::row_number_with_offset;
         let _: fn(&VirtualColumn) -> &ir::IrField = VirtualColumn::field;
         let _: fn(&VirtualColumn) -> Option<i64> = VirtualColumn::row_number_offset;
@@ -468,11 +470,15 @@ mod reader_tests {
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
         let _: fn(O, IoHints) -> O = O::with_io_hints;
         let _: fn() -> Rows = Rows::all;
+        let _: fn(std::ops::Range<u64>) -> Rows = Rows::exclude_range;
+        let _: fn(std::ops::RangeFull) -> Rows = Rows::exclude_range;
         let _: fn([u64; 0]) -> Rows = Rows::exclude_indices;
         let _: fn([std::ops::Range<u64>; 0]) -> Rows = Rows::exclude_ranges;
         let _: fn(ir::BitBuf) -> Rows = Rows::exclude_mask;
         let _: fn() -> RowsBuilder = Rows::builder;
         let _: fn() -> GroupRows = GroupRows::all;
+        let _: fn(std::ops::Range<usize>) -> GroupRows = GroupRows::exclude_range;
+        let _: fn(std::ops::RangeFull) -> GroupRows = GroupRows::exclude_range;
         let _: fn([usize; 0]) -> GroupRows = GroupRows::exclude_indices;
         let _: fn([std::ops::Range<usize>; 0]) -> GroupRows = GroupRows::exclude_ranges;
         let _: fn(ir::BitBuf) -> GroupRows = GroupRows::exclude_mask;

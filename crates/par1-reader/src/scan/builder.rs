@@ -38,7 +38,8 @@ use crate::value::{ChunkDecodeInfo, ChunkOptions};
 /// or [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with).
 ///
 /// Options fall into five groups:
-/// - Columns: [`Self::with_columns`], [`Self::with_virtual_columns`].
+/// - Columns: [`Self::with_columns`], [`Self::with_virtual_column`],
+///   [`Self::with_virtual_columns`].
 /// - Row selection and slicing: [`Self::with_rows`],
 ///   [`Self::with_offset`], [`Self::with_limit`].
 /// - Pushdown filtering and pruning: [`Self::with_filter`],
@@ -50,9 +51,11 @@ use crate::value::{ChunkDecodeInfo, ChunkOptions};
 ///   [`Self::with_prefetch_bytes`], [`Self::with_io_hints`],
 ///   [`Self::with_verify_checksums`].
 ///
-/// Setting a scalar field twice keeps the last value; filters added with
-/// [`Self::with_filter`] or [`Self::with_filters`] accumulate conjunctively
-/// (a row must pass every filter). Clone and reuse across files or row groups.
+/// Setting a scalar field twice keeps the last value; virtual columns added
+/// with [`Self::with_virtual_column`] or [`Self::with_virtual_columns`] append
+/// in registration order, and filters added with [`Self::with_filter`] or
+/// [`Self::with_filters`] accumulate conjunctively (a row must pass every
+/// filter). Clone and reuse across files or row groups.
 ///
 /// # Example
 ///
@@ -81,16 +84,39 @@ impl ScanOptions {
         self.settings.io_hints
     }
 
-    /// Selects the file columns included in output batches (default: [`Columns::All`]);
-    /// columns referenced only by [`Filter`]s are fetched automatically when needed.
+    /// Selects the physical file columns included in output batches (default:
+    /// [`Columns::All`]); columns referenced only by [`Filter`]s are fetched
+    /// automatically when needed. Virtual output columns are registered
+    /// separately with [`Self::with_virtual_column`] or
+    /// [`Self::with_virtual_columns`].
     pub fn with_columns(mut self, columns: Columns) -> Self {
         self.settings.columns = columns;
         self
     }
 
-    /// Appends `columns`, synthesized by the reader, in registration order
-    /// after the projected file columns.
+    /// Appends one synthesized virtual `column` after the projected file
+    /// columns and any previously registered virtual columns.
     ///
+    /// Repeated calls to [`Self::with_virtual_column`] and
+    /// [`Self::with_virtual_columns`] append in registration order.
+    /// Underlying coordinates are file-global and 0-based regardless of
+    /// pruning, [`Rows`] subsetting or reordering, or row selections
+    /// ([`VirtualColumn::RowNumber`] adds its configured `offset` to each
+    /// 0-based file-global row number). The column's
+    /// [`IrField`](par1_ir::schema::IrField) must have
+    /// [`IrType::Int64`](par1_ir::schema::IrType::Int64); otherwise
+    /// [`ParquetFile::scan`] returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    pub fn with_virtual_column(mut self, column: VirtualColumn) -> Self {
+        self.settings.virtual_columns.push(column);
+        self
+    }
+
+    /// Appends synthesized virtual `columns` in registration order after the
+    /// projected file columns and any previously registered virtual columns.
+    ///
+    /// Repeated calls to [`Self::with_virtual_column`] and
+    /// [`Self::with_virtual_columns`] append in registration order.
     /// Underlying coordinates are file-global and 0-based regardless of
     /// pruning, [`Rows`] subsetting or reordering, or row selections
     /// ([`VirtualColumn::RowNumber`] adds its configured `offset` to each
@@ -100,8 +126,11 @@ impl ScanOptions {
     /// [`VirtualColumn::RowNumber`] and [`VirtualColumn::RowGroupIndex`]);
     /// otherwise [`ParquetFile::scan`] returns
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
-    pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
-        self.settings.virtual_columns = columns;
+    pub fn with_virtual_columns(
+        mut self,
+        columns: impl IntoIterator<Item = VirtualColumn>,
+    ) -> Self {
+        self.settings.virtual_columns.extend(columns);
         self
     }
 
@@ -302,7 +331,12 @@ impl ScanBuilder {
         let virtual_columns = VirtualColumnPlan::build(
             &self.settings.virtual_columns,
             self.file.footer_view(),
-            planned.iter().map(|p| p.row_group),
+            planned.iter().filter(|p| p.skip.is_none()).map(|p| {
+                (
+                    p.row_group,
+                    p.selection.selected_bounds().map(|b| b.end - 1),
+                )
+            }),
         )?;
         let filter_row_offsets =
             validate_and_build_filter_row_offsets(&self.file, filter_plan.as_deref(), &planned)?;
@@ -597,6 +631,26 @@ impl ScanBuilder {
             }
             RowsRepr::Indices(indices) => plan_from_file_indices(footer, indices, false),
             RowsRepr::Mask(mask) => plan_from_file_mask(footer, mask, false),
+            RowsRepr::ExcludeRange(start, end) => {
+                let (spans, file_rows) = collect_rg_spans(footer)?;
+                if file_rows == 0 {
+                    return Ok(Vec::new());
+                }
+                let Some(excluded) = resolve_u64_bounds(start, end, file_rows) else {
+                    return Ok(plan_all_non_empty_spans(&spans));
+                };
+                if excluded == (0..file_rows) {
+                    return Ok(Vec::new());
+                }
+                let mut surviving = Vec::with_capacity(2);
+                if excluded.start > 0 {
+                    surviving.push(0..excluded.start);
+                }
+                if excluded.end < file_rows {
+                    surviving.push(excluded.end..file_rows);
+                }
+                Ok(split_file_ranges_into_plan(&spans, &surviving))
+            }
             RowsRepr::ExcludeRanges(ranges) => {
                 let (spans, file_rows) = collect_rg_spans(footer)?;
                 if file_rows == 0 {
@@ -698,9 +752,19 @@ fn validate_and_build_filter_row_offsets(
 
     let footer = file.footer_view();
     let mut max_rg: Option<usize> = None;
-    let mut max_nonempty_planned_rg: Option<usize> = None;
+    let mut max_selected: Option<(usize, usize)> = None;
     for entry in planned {
+        if entry.skip.is_some() || !entry.apply_filters {
+            continue;
+        }
         let rg_idx = entry.row_group;
+        let max_local_row = entry.selection.selected_bounds().map(|b| b.end - 1);
+        let negative_rows = footer
+            .get_row_group(rg_idx)
+            .is_some_and(|rg| rg.num_rows() < 0);
+        if max_local_row.is_none() && !negative_rows {
+            continue;
+        }
         if plan.has_row_group_index_filters() && i64::try_from(rg_idx).is_err() {
             return Err(ParquetError::general_fmt(format_args!(
                 "Row group index {rg_idx} exceeds i64::MAX for virtual RowGroupIndex filter"
@@ -708,12 +772,10 @@ fn validate_and_build_filter_row_offsets(
         }
         if plan.has_row_number_filters() {
             max_rg = Some(max_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
-            if footer
-                .get_row_group(rg_idx)
-                .is_some_and(|rg| rg.num_rows() > 0)
-            {
-                max_nonempty_planned_rg =
-                    Some(max_nonempty_planned_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
+            if let Some(local_row) = max_local_row {
+                max_selected = Some(
+                    max_selected.map_or((rg_idx, local_row), |cur| cur.max((rg_idx, local_row))),
+                );
             }
         }
     }
@@ -725,24 +787,24 @@ fn validate_and_build_filter_row_offsets(
         return Ok(Box::new([]));
     };
 
-    let check_bounds = |check_rg: usize, file_row_offset: i64| -> Result<()> {
-        let rg_rows = footer.row_group(check_rg).num_rows();
-        let ok = rg_rows > 0
-            && max_offset
+    let check_bounds =
+        |check_rg: usize, max_local_row: usize, file_row_offset: i64| -> Result<()> {
+            let ok = max_offset
                 .checked_add(file_row_offset)
-                .and_then(|start| start.checked_add(rg_rows - 1))
+                .zip(i64::try_from(max_local_row).ok())
+                .and_then(|(start, local_row)| start.checked_add(local_row))
                 .is_some();
-        if !ok {
-            return Err(ParquetError::general_fmt(format_args!(
-                "Row group {check_rg} row numbers exceed i64::MAX for virtual RowNumber filter"
-            )));
-        }
-        Ok(())
-    };
+            if !ok {
+                return Err(ParquetError::general_fmt(format_args!(
+                    "Row group {check_rg} row numbers exceed i64::MAX for virtual RowNumber filter"
+                )));
+            }
+            Ok(())
+        };
 
     if let Ok(cached) = file.footer().row_index_offsets() {
-        if let Some(check_rg) = max_nonempty_planned_rg {
-            check_bounds(check_rg, cached[check_rg])?;
+        if let Some((check_rg, max_local_row)) = max_selected {
+            check_bounds(check_rg, max_local_row, cached[check_rg])?;
         }
         return Ok(Box::new([]));
     }
@@ -750,8 +812,8 @@ fn validate_and_build_filter_row_offsets(
     let offsets =
         crate::file::footer::prefix_row_offsets_i64(footer, max_rg, "virtual RowNumber filter")?;
 
-    if let Some(check_rg) = max_nonempty_planned_rg {
-        check_bounds(check_rg, offsets[check_rg])?;
+    if let Some((check_rg, max_local_row)) = max_selected {
+        check_bounds(check_rg, max_local_row, offsets[check_rg])?;
     }
     Ok(offsets)
 }
@@ -1101,6 +1163,29 @@ fn bind_group_rows(row_group: usize, rg_rows: usize, repr: GroupRowsRepr) -> Res
                 )));
             }
             Ok(RowSelection::from_bit_buf(mask))
+        }
+        GroupRowsRepr::ExcludeRange(s, e) => {
+            if rg_rows == 0 {
+                return Ok(RowSelection::none(0));
+            }
+            let Some(excluded) =
+                resolve_u64_bounds(s.map(|v| v as u64), e.map(|v| v as u64), rg_rows as u64)
+            else {
+                return Ok(RowSelection::all(rg_rows));
+            };
+            let s = excluded.start as usize;
+            let e = excluded.end as usize;
+            if s == 0 && e == rg_rows {
+                return Ok(RowSelection::none(rg_rows));
+            }
+            let mut surviving = Vec::with_capacity(2);
+            if s > 0 {
+                surviving.push(0..s);
+            }
+            if e < rg_rows {
+                surviving.push(e..rg_rows);
+            }
+            Ok(RowSelection::from_normalized_ranges(rg_rows, surviving))
         }
         GroupRowsRepr::ExcludeRanges(ranges) => {
             Ok(RowSelection::from_excluded_ranges(rg_rows, ranges))
