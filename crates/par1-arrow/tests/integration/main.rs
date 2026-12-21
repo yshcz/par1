@@ -17,3 +17,4 @@ mod reference_eval;
 mod selective_decode;
 mod traps;
 mod virtual_columns;
+mod virtual_filters_and_exclusions;
