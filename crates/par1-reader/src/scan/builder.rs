@@ -91,12 +91,15 @@ impl ScanOptions {
     /// Appends `columns`, synthesized by the reader, in registration order
     /// after the projected file columns.
     ///
-    /// Coordinates are file-global and 0-based regardless of pruning, [`Rows`]
-    /// subsetting or reordering, or row selections. Each column's [`IrField`](par1_ir::schema::IrField)
-    /// must match the variant's fixed [`IrType`](par1_ir::schema::IrType)
-    /// (`Int64` for both [`VirtualColumn::RowNumber`] and
-    /// [`VirtualColumn::RowGroupIndex`]); otherwise [`ParquetFile::scan`]
-    /// returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// Underlying coordinates are file-global and 0-based regardless of
+    /// pruning, [`Rows`] subsetting or reordering, or row selections
+    /// ([`VirtualColumn::RowNumber`] adds its configured `offset` to each
+    /// 0-based file-global row number). Each column's
+    /// [`IrField`](par1_ir::schema::IrField) must match the variant's fixed
+    /// [`IrType`](par1_ir::schema::IrType) (`Int64` for both
+    /// [`VirtualColumn::RowNumber`] and [`VirtualColumn::RowGroupIndex`]);
+    /// otherwise [`ParquetFile::scan`] returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn with_virtual_columns(mut self, columns: Vec<VirtualColumn>) -> Self {
         self.settings.virtual_columns = columns;
         self
@@ -229,6 +232,7 @@ pub(super) struct BuiltScan {
     pub(super) columns: Arc<[BoundColumn]>,
     pub(super) filter_plan: Option<Arc<FilterPlan>>,
     pub(super) filter_bindings: Arc<[FilterBinding]>,
+    pub(super) filter_row_offsets: Box<[i64]>,
     pub(super) plan: ScanPlan,
 }
 
@@ -282,6 +286,7 @@ impl ScanBuilder {
             let ctl = CompileCtl {
                 parquet_schema: self.file.parquet_schema(),
                 mapping: self.file.leaf_mapping().mapping(),
+                virtual_columns: &self.settings.virtual_columns,
                 utf8_replace: self.file.schema_options().utf8_mode() == Utf8Mode::Replace,
             };
             Some(Arc::new(FilterPlan::compile(
@@ -299,6 +304,8 @@ impl ScanBuilder {
             self.file.footer_view(),
             planned.iter().map(|p| p.row_group),
         )?;
+        let filter_row_offsets =
+            validate_and_build_filter_row_offsets(&self.file, filter_plan.as_deref(), &planned)?;
         let exec = ExecSettings::from_scan_settings(&self.settings);
         let budget = RowBudget {
             offset: self.settings.offset,
@@ -312,6 +319,7 @@ impl ScanBuilder {
             columns: columns.into(),
             filter_plan,
             filter_bindings: filter_bindings.into(),
+            filter_row_offsets,
             plan,
         })
     }
@@ -355,12 +363,17 @@ impl ScanBuilder {
                         self.bind_single_leaf(target.leaf, mapping, &mut columns, &mut col_fields)?;
                     bindings.push(binding);
                 }
+                FilterProg::VirtualPred { .. }
+                | FilterProg::VirtualDynamic { .. }
+                | FilterProg::VirtualColumn { .. } => {
+                    bindings.push(FilterBinding::Virtual);
+                }
                 FilterProg::Batch {
                     columns: batch_cols,
                     ..
                 } => {
                     let schema = Arc::clone(batch_cols.schema());
-                    let batch_proj = &batch_cols.mapping;
+                    let batch_proj = &batch_cols.physical.mapping;
                     let mut col_indices = Vec::with_capacity(batch_proj.fields().len());
                     for bf in batch_proj.fields() {
                         let bf_leaves = field_leaves(bf);
@@ -855,6 +868,102 @@ fn rg_row_count(row_group: usize, raw: i64) -> Result<usize> {
     })
 }
 
+/// Validates upfront file-global coordinate bounds for virtual-column filters
+/// across `planned`, reusing `ParquetFooter::row_index_offsets()` whenever the
+/// whole file fits in `i64` and falling back to a prefix table `0..=max_rg`
+/// only when an unplanned trailing row group causes whole-file caching to fail.
+fn validate_and_build_filter_row_offsets(
+    file: &ParquetFile,
+    filter_plan: Option<&FilterPlan>,
+    planned: &[PlannedRowGroup],
+) -> Result<Box<[i64]>> {
+    let Some(plan) = filter_plan else {
+        return Ok(Box::new([]));
+    };
+    if !plan.has_row_group_index_filters() && !plan.has_row_number_filters() {
+        return Ok(Box::new([]));
+    }
+
+    let footer = file.footer_view();
+    let mut max_rg: Option<usize> = None;
+    let mut max_nonempty_planned_rg: Option<usize> = None;
+    for entry in planned {
+        let rg_idx = entry.row_group;
+        if plan.has_row_group_index_filters() && i64::try_from(rg_idx).is_err() {
+            return Err(ParquetError::general_fmt(format_args!(
+                "Row group index {rg_idx} exceeds i64::MAX for virtual RowGroupIndex filter"
+            )));
+        }
+        if plan.has_row_number_filters() {
+            max_rg = Some(max_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
+            if footer
+                .get_row_group(rg_idx)
+                .is_some_and(|rg| rg.num_rows() > 0)
+            {
+                max_nonempty_planned_rg =
+                    Some(max_nonempty_planned_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
+            }
+        }
+    }
+
+    let Some(max_offset) = plan.max_virtual_row_number_offset() else {
+        return Ok(Box::new([]));
+    };
+    let Some(max_rg) = max_rg else {
+        return Ok(Box::new([]));
+    };
+
+    let check_bounds = |check_rg: usize, file_row_offset: i64| -> Result<()> {
+        let rg_rows = footer.row_group(check_rg).num_rows();
+        let ok = rg_rows > 0
+            && max_offset
+                .checked_add(file_row_offset)
+                .and_then(|start| start.checked_add(rg_rows - 1))
+                .is_some();
+        if !ok {
+            return Err(ParquetError::general_fmt(format_args!(
+                "Row group {check_rg} row numbers exceed i64::MAX for virtual RowNumber filter"
+            )));
+        }
+        Ok(())
+    };
+
+    if let Ok(cached) = file.footer().row_index_offsets() {
+        if let Some(check_rg) = max_nonempty_planned_rg {
+            check_bounds(check_rg, cached[check_rg])?;
+        }
+        return Ok(Box::new([]));
+    }
+
+    let mut offsets = Vec::with_capacity(max_rg + 1);
+    let mut acc: u64 = 0;
+    for rg_idx in 0..=max_rg {
+        let Some(rg) = footer.get_row_group(rg_idx) else {
+            return Err(ParquetError::general_fmt(format_args!(
+                "The file has {} row groups, no row group {rg_idx}",
+                footer.num_row_groups()
+            )));
+        };
+        let rg_rows = rg.num_rows();
+        let rows_u64 = u64::try_from(rg_rows).map_err(|_| {
+            ParquetError::general_fmt(format_args!("Row group {rg_idx} has {rg_rows} rows"))
+        })?;
+        let file_offset = i64::try_from(acc).map_err(|_| {
+            ParquetError::general_fmt(format_args!(
+                "Row group {rg_idx} starting row offset {acc} exceeds i64::MAX for virtual \
+                 RowNumber filter"
+            ))
+        })?;
+        offsets.push(file_offset);
+        acc = acc.saturating_add(rows_u64);
+    }
+
+    if let Some(check_rg) = max_nonempty_planned_rg {
+        check_bounds(check_rg, offsets[check_rg])?;
+    }
+    Ok(offsets.into_boxed_slice())
+}
+
 #[derive(Clone, Copy)]
 struct RgSpan {
     row_group: usize,
@@ -1237,6 +1346,7 @@ mod tests {
         let ctl = CompileCtl {
             parquet_schema: builder.file.parquet_schema(),
             mapping: builder.file.leaf_mapping().mapping(),
+            virtual_columns: &builder.settings.virtual_columns,
             utf8_replace: builder.file.schema_options().utf8_mode() == Utf8Mode::Replace,
         };
         let plan = FilterPlan::compile(

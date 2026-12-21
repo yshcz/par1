@@ -1091,6 +1091,11 @@ fn resolve_leaf(schema: &SchemaDescriptor, selector: &ColumnSelector) -> Result<
                 ))),
             }
         }
+        ColumnSelector::RowNumber | ColumnSelector::RowGroupIndex => {
+            Err(ParquetError::invalid_input_fmt(format_args!(
+                "Virtual column selector {selector:?} does not name a physical Parquet column chunk"
+            )))
+        }
         _ => crate::nyi(format_args!("ColumnSelector variant {selector:?}")),
     }
 }

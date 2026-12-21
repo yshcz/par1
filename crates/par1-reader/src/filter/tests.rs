@@ -124,6 +124,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -268,6 +269,7 @@ fn float_sql_semantics_f16_f32_f64() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -454,6 +456,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
     let strict_ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
     let t_strict = resolve_target(&strict_ctx, &ColumnSelector::Name("s".into())).unwrap();
@@ -477,6 +480,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
     let replace_ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: true,
     };
     let t_rep = resolve_target(&replace_ctx, &ColumnSelector::Name("s".into())).unwrap();
@@ -614,6 +618,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -756,6 +761,7 @@ fn date64_from_int32_days_and_int64_ms() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -970,6 +976,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -1035,6 +1042,7 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -1120,6 +1128,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -1183,6 +1192,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     let i32_ctx = CompileCtl {
         parquet_schema: &i32_descr,
         mapping: &i32_mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
     for bad_pred in [
@@ -1291,6 +1301,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -1545,6 +1556,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -1700,6 +1712,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
 
@@ -1969,6 +1982,7 @@ fn null_column_is_null_and_is_not_null_compile_canonically() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
     let target = resolve_target(&ctx, &ColumnSelector::Name("n".into())).unwrap();
@@ -2072,6 +2086,7 @@ fn float_and_bytes_predicate_intersection() {
     let ctx = CompileCtl {
         parquet_schema: &descr,
         mapping: &mapping,
+        virtual_columns: &[],
         utf8_replace: false,
     };
     let compile = |name: &str, pred: Predicate, null_allowed: bool| {
@@ -2437,6 +2452,7 @@ fn interval_filter_compilation_and_evaluation() {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
+        virtual_columns: &[],
     };
 
     let one_day_le = Bytes::copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
@@ -2646,6 +2662,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
+        virtual_columns: &[],
     };
 
     // 1. Mid-day leap second (12:34:60.xxx, after_sec = 45_299) on TIME_MILLIS.
@@ -2975,6 +2992,7 @@ fn resolve_target_steps_honors_per_level_field_ids_and_rejects_invalid_paths() {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
+        virtual_columns: &[],
     };
 
     // Parent field_id 10 selects old_meta.b (leaf 0) even though new_meta.b exists by name.
@@ -3024,6 +3042,7 @@ fn resolve_target_steps_honors_per_level_field_ids_and_rejects_invalid_paths() {
         parquet_schema: &amb_descr,
         mapping: &amb_mapping,
         utf8_replace: false,
+        virtual_columns: &[],
     };
     let amb_err = resolve_target(
         &amb_ctx,
@@ -3037,4 +3056,402 @@ fn resolve_target_steps_honors_per_level_field_ids_and_rejects_invalid_paths() {
         ),
         "expected ambiguous InvalidInput, got {amb_err:?}"
     );
+}
+
+#[test]
+fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
+    use std::collections::BTreeMap;
+
+    use par1_format::errors::ParquetErrorKind;
+
+    use super::compile::{CompiledVirtualPred, VirtualPredKind};
+    use crate::settings::{VirtualColumn, VirtualColumnKind};
+
+    let nested_group = SchemaType::group_builder("meta")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_fields(vec![prim(
+            "x",
+            Repetition::REQUIRED,
+            PhysicalType::INT32,
+            None,
+            None,
+            None,
+            Some(99),
+        )])
+        .build()
+        .unwrap();
+    let (descr, mapping) = make_schema(vec![
+        prim(
+            "id",
+            Repetition::REQUIRED,
+            PhysicalType::INT64,
+            None,
+            None,
+            None,
+            Some(1),
+        ),
+        prim(
+            "val",
+            Repetition::OPTIONAL,
+            PhysicalType::INT32,
+            None,
+            None,
+            None,
+            Some(2),
+        ),
+        SchemaType::Group(nested_group),
+    ]);
+
+    let mut rn_with_field_id_meta = IrField::new("rn_fid", IrType::Int64, false);
+    rn_with_field_id_meta = rn_with_field_id_meta
+        .with_metadata(BTreeMap::from([("PARQUET:field_id".into(), "42".into())]));
+    let vcols = vec![
+        VirtualColumn::row_number_with_offset("row_id", 10_000),
+        VirtualColumn::row_number_with_offset("neg_rn", -100),
+        VirtualColumn::row_group_index("rg_idx"),
+        VirtualColumn::RowNumber {
+            field: rn_with_field_id_meta,
+            offset: 0,
+        },
+    ];
+    let ctl = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        virtual_columns: &vcols,
+        utf8_replace: false,
+    };
+
+    // 1. Explicit selectors always use offset 0 regardless of registered virtual columns.
+    let plan = FilterPlan::compile(
+        &ctl,
+        &[
+            row_number().between(10_i64, 20_i64).into(),
+            row_group_index().is_in([0_i64, 2_i64]).into(),
+            col("row_id").ge(10_050_i64).into(),
+            col("neg_rn").between(-95_i64, -90_i64).into(),
+            col("rg_idx").ne(1_i64).into(),
+        ],
+        FilterOrder::Adaptive,
+    )
+    .unwrap();
+    assert!(plan.has_virtual_filters());
+    assert!(plan.has_row_number_filters());
+    assert!(plan.has_row_group_index_filters());
+    assert!(!plan.has_physical_stats_filters());
+    assert_eq!(plan.max_virtual_row_number_offset(), Some(10_000));
+    assert!(!plan.is_statically_false());
+    assert!(plan.pruning_preds().is_empty());
+    assert!(plan.merged_static(&[]).is_empty());
+
+    assert_eq!(
+        match &plan.filters()[0] {
+            FilterProg::VirtualPred { pred, .. } => pred,
+            other => panic!("expected VirtualPred, got {other:?}"),
+        },
+        &CompiledVirtualPred {
+            target: VirtualColumnKind::RowNumber { offset: 0 },
+            kind: VirtualPredKind::Ord(OrdPred::Range {
+                lower: Some(10),
+                upper: Some(20),
+            }),
+        }
+    );
+    assert_eq!(
+        match &plan.filters()[2] {
+            FilterProg::VirtualPred { pred, .. } => pred,
+            other => panic!("expected VirtualPred, got {other:?}"),
+        },
+        &CompiledVirtualPred {
+            target: VirtualColumnKind::RowNumber { offset: 10_000 },
+            kind: VirtualPredKind::Ord(OrdPred::Range {
+                lower: Some(10_050),
+                upper: None,
+            }),
+        }
+    );
+    assert_eq!(
+        match &plan.filters()[3] {
+            FilterProg::VirtualPred { pred, .. } => pred,
+            other => panic!("expected VirtualPred, got {other:?}"),
+        },
+        &CompiledVirtualPred {
+            target: VirtualColumnKind::RowNumber { offset: -100 },
+            kind: VirtualPredKind::Ord(OrdPred::Range {
+                lower: Some(-95),
+                upper: Some(-90),
+            }),
+        }
+    );
+    // Same-target RowGroupIndex predicates merge: In([0, 2]) AND NotEq(1) stays unmerged or valid.
+    assert!(plan.merged_virtual_static().len() >= 4);
+
+    // 2. Nullability, constant folding, and same-target contradiction detection.
+    for cond in [
+        row_number().is_null(),
+        row_number().is_null().or_null(),
+        row_number().gt(i64::MAX).or_null(),
+        row_group_index().is_in(Vec::<i64>::new()),
+    ] {
+        let p = FilterPlan::compile(&ctl, &[cond.into()], FilterOrder::Fixed).unwrap();
+        assert!(p.is_statically_false());
+        assert!(matches!(
+            p.filters()[0],
+            FilterProg::VirtualPred {
+                pred: CompiledVirtualPred {
+                    kind: VirtualPredKind::AlwaysFalse,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+    for cond in [
+        row_number().is_not_null(),
+        row_number().ge(i64::MIN),
+        row_number().not_in(Vec::<i64>::new()),
+    ] {
+        let p = FilterPlan::compile(&ctl, &[cond.into()], FilterOrder::Fixed).unwrap();
+        assert!(!p.is_statically_false());
+        assert!(matches!(
+            p.filters()[0],
+            FilterProg::VirtualPred {
+                pred: CompiledVirtualPred {
+                    kind: VirtualPredKind::AlwaysTrue,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    // Same-target contradiction folds into `statically_false`.
+    let contra = FilterPlan::compile(
+        &ctl,
+        &[
+            row_number().ge(20_i64).into(),
+            row_number().le(10_i64).into(),
+        ],
+        FilterOrder::Fixed,
+    )
+    .unwrap();
+    assert!(contra.is_statically_false());
+
+    // Type mismatch / string predicates on virtual columns -> InvalidInput.
+    for bad in [
+        row_number().eq("foo"),
+        row_number().starts_with("1"),
+        row_group_index().like("0%"),
+    ] {
+        let err = FilterPlan::compile(&ctl, &[bad.into()], FilterOrder::Fixed).unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+    }
+
+    // FieldId targets physical columns only, never virtual column metadata.
+    let err = FilterPlan::compile(
+        &ctl,
+        &[ColumnSelector::field_id(42).eq(0_i64).into()],
+        FilterOrder::Fixed,
+    )
+    .unwrap_err();
+    assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+
+    // 3. Physical-vs-virtual and duplicate-virtual ambiguity rejection.
+    let ambig_vcols = vec![
+        VirtualColumn::row_number("id"), // collides with physical flat "id"
+        VirtualColumn::row_group_index("meta"), // collides with physical nested "meta"
+        VirtualColumn::row_number("dup"),
+        VirtualColumn::row_number_with_offset("dup", 10),
+    ];
+    let ambig_ctl = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        virtual_columns: &ambig_vcols,
+        utf8_replace: false,
+    };
+    for name in ["id", "meta", "dup"] {
+        let err = FilterPlan::compile(
+            &ambig_ctl,
+            &[col(name).eq(1_i64).into()],
+            FilterOrder::Fixed,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "expected InvalidInput for ambiguous name {name:?}, got {err:?}"
+        );
+        // Batch filter with Columns::Names and Columns::Selectors rejects the same ambiguity.
+        for cols in [Columns::names([name]), Columns::from([col(name)])] {
+            let err = FilterPlan::compile(
+                &ambig_ctl,
+                &[Filter::Batch {
+                    columns: cols,
+                    filter: Arc::new(|b: &IrBatch| {
+                        Ok(bits(std::iter::repeat_n(true, b.num_rows())))
+                    }),
+                }],
+                FilterOrder::Fixed,
+            )
+            .unwrap_err();
+            assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+        }
+    }
+    // Explicit selectors still disambiguate cleanly in the same schema.
+    let disambig = FilterPlan::compile(
+        &ambig_ctl,
+        &[
+            row_number().eq(1_i64).into(),
+            ColumnSelector::leaf(0).eq(1_i64).into(),
+        ],
+        FilterOrder::Fixed,
+    )
+    .unwrap();
+    assert!(disambig.has_virtual_filters());
+    assert!(disambig.has_physical_stats_filters());
+
+    // 4. Filter::Dynamic & Filter::Column compile to VirtualDynamic / VirtualColumn.
+    struct EmptyDyn;
+    impl DynamicFilter for EmptyDyn {
+        fn generation(&self) -> u64 {
+            0
+        }
+        fn current(&self) -> Option<Predicate> {
+            None
+        }
+    }
+    let dyn_and_col = FilterPlan::compile(
+        &ctl,
+        &[
+            Filter::Dynamic {
+                column: col("row_id"),
+                source: Arc::new(EmptyDyn),
+            },
+            Filter::Column {
+                column: row_group_index(),
+                filter: Arc::new(|c: &IrColumn, _ty: &IrType| {
+                    Ok(bits(std::iter::repeat_n(true, c.len())))
+                }),
+            },
+        ],
+        FilterOrder::Adaptive,
+    )
+    .unwrap();
+    assert!(matches!(
+        dyn_and_col.filters()[0],
+        FilterProg::VirtualDynamic {
+            target: VirtualColumnKind::RowNumber { offset: 10_000 },
+            ..
+        }
+    ));
+    assert!(matches!(
+        dyn_and_col.filters()[1],
+        FilterProg::VirtualColumn {
+            target: VirtualColumnKind::RowGroupIndex,
+            ..
+        }
+    ));
+    assert!(dyn_and_col.has_row_number_filters());
+    assert!(dyn_and_col.has_row_group_index_filters());
+    assert!(!dyn_and_col.has_physical_stats_filters());
+
+    // 5. Filter::Batch resolution & BatchVirtualKey deduplication.
+    let noop_batch: Arc<dyn BatchFilter> =
+        Arc::new(|b: &IrBatch| Ok(bits(std::iter::repeat_n(true, b.num_rows()))));
+    let batch_vcols = vec![
+        VirtualColumn::row_number("my_rn"),
+        VirtualColumn::row_number_with_offset("shifted_rn", 500),
+    ];
+    let batch_ctl = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        virtual_columns: &batch_vcols,
+        utf8_replace: false,
+    };
+
+    // Columns::All remains physical-only even when virtual columns are registered.
+    let all_batch = FilterPlan::compile(
+        &batch_ctl,
+        &[Filter::Batch {
+            columns: Columns::All,
+            filter: Arc::clone(&noop_batch),
+        }],
+        FilterOrder::Fixed,
+    )
+    .unwrap();
+    assert!(!all_batch.has_virtual_filters());
+    if let FilterProg::Batch { columns, .. } = &all_batch.filters()[0] {
+        assert!(columns.virtual_cols.is_empty());
+        assert_eq!(columns.schema().fields().len(), 3);
+    } else {
+        panic!("expected Batch");
+    }
+
+    // Columns::from([col("my_rn"), row_number()]) preserves BOTH (distinct BatchVirtualKey),
+    // while repeating each selector deduplicates cleanly.
+    let dedup_batch = FilterPlan::compile(
+        &batch_ctl,
+        &[Filter::Batch {
+            columns: Columns::from([
+                col("val"),
+                col("my_rn"),
+                row_number(),
+                col("my_rn"),
+                row_number(),
+                col("id"),
+                row_group_index(),
+                row_group_index(),
+            ]),
+            filter: Arc::clone(&noop_batch),
+        }],
+        FilterOrder::Fixed,
+    )
+    .unwrap();
+    assert!(dedup_batch.has_virtual_filters());
+    assert!(dedup_batch.has_row_number_filters());
+    assert!(dedup_batch.has_row_group_index_filters());
+    if let FilterProg::Batch { columns, .. } = &dedup_batch.filters()[0] {
+        // Physical columns appear first in file schema order (`id`, `val`),
+        // followed by deduplicated virtual columns in first-appearance order.
+        let names: Vec<&str> = columns.schema().fields().iter().map(|f| f.name()).collect();
+        assert_eq!(
+            names,
+            vec!["id", "val", "my_rn", "row_number", "row_group_index"]
+        );
+        assert_eq!(columns.leaves(), &[0, 1]);
+        assert_eq!(
+            columns.virtual_cols,
+            vec![
+                VirtualColumnKind::RowNumber { offset: 0 },
+                VirtualColumnKind::RowNumber { offset: 0 },
+                VirtualColumnKind::RowGroupIndex,
+            ]
+        );
+    } else {
+        panic!("expected Batch");
+    }
+
+    // Pure-virtual Filter::Batch has 0 physical leaves.
+    let pure_virt = FilterPlan::compile(
+        &batch_ctl,
+        &[Filter::Batch {
+            columns: Columns::names(["shifted_rn", "shifted_rn"]),
+            filter: noop_batch,
+        }],
+        FilterOrder::Fixed,
+    )
+    .unwrap();
+    assert_eq!(pure_virt.max_virtual_row_number_offset(), Some(500));
+    if let FilterProg::Batch { columns, .. } = &pure_virt.filters()[0] {
+        assert!(columns.leaves().is_empty());
+        assert_eq!(columns.schema().fields().len(), 1);
+        assert_eq!(columns.schema().fields()[0].name(), "shifted_rn");
+        assert_eq!(
+            columns.virtual_cols,
+            vec![VirtualColumnKind::RowNumber { offset: 500 }]
+        );
+    } else {
+        panic!("expected Batch");
+    }
 }

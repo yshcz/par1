@@ -251,6 +251,7 @@ fn compile_for_meta(meta: &ParquetFile, filters: &[Filter], utf8_replace: bool) 
     let ctx = CompileCtl {
         parquet_schema: meta.parquet_schema(),
         mapping: meta.leaf_mapping().mapping(),
+        virtual_columns: &[],
         utf8_replace,
     };
     FilterPlan::compile(&ctx, filters, FilterOrder::Fixed).unwrap()
@@ -6033,4 +6034,329 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
             "clean REQUIRED narrow-int RG must prune via Bloom (null_allowed={null_allowed})"
         );
     }
+}
+
+#[test]
+fn row_selection_selected_bounds_all_representations_and_unaligned_bitmaps() {
+    use par1_ir::bitmap::BitBuilder;
+
+    use crate::selection::RowSelection;
+
+    assert_eq!(RowSelection::none(0).selected_bounds(), None);
+    assert_eq!(RowSelection::none(100).selected_bounds(), None);
+    assert_eq!(RowSelection::all(0).selected_bounds(), None);
+    assert_eq!(RowSelection::all(10).selected_bounds(), Some(0..10));
+    assert_eq!(
+        RowSelection::from_range(20, 4..12).selected_bounds(),
+        Some(4..12)
+    );
+    assert_eq!(
+        RowSelection::from_ranges(30, [2..5, 10..12, 20..25]).selected_bounds(),
+        Some(2..25)
+    );
+
+    // Unverified bitmaps with non-zero bit offsets (3 and 7) across 64-bit word boundaries.
+    for bit_offset in [0usize, 3, 7] {
+        let len = 140usize;
+        let total = bit_offset + len;
+        let mut all_zero = BitBuilder::new(total);
+        all_zero.append_n(bit_offset, true); // set bits outside the slice must be ignored
+        all_zero.append_n(len, false);
+        let z_raw = all_zero.finish_bit_buf();
+        let z_unverified = par1_ir::BitBuf::try_new(z_raw.bits().clone(), bit_offset, len).unwrap();
+        assert_eq!(
+            RowSelection::from_bit_buf(z_unverified).selected_bounds(),
+            None
+        );
+
+        let mut all_one = BitBuilder::new(total);
+        all_one.append_n(bit_offset, false);
+        all_one.append_n(len, true);
+        let o_raw = all_one.finish_bit_buf();
+        let o_unverified = par1_ir::BitBuf::try_new(o_raw.bits().clone(), bit_offset, len).unwrap();
+        assert_eq!(
+            RowSelection::from_bit_buf(o_unverified).selected_bounds(),
+            Some(0..len)
+        );
+
+        for (first, last) in [(0, 0), (63, 63), (64, 64), (len - 1, len - 1), (5, 130)] {
+            let mut b = BitBuilder::new(total);
+            b.append_n(bit_offset, true); // garbage before offset
+            for i in 0..len {
+                b.append(i == first || i == last);
+            }
+            let raw = b.finish_bit_buf();
+            let unverified = par1_ir::BitBuf::try_new(raw.bits().clone(), bit_offset, len).unwrap();
+            let sel = RowSelection::from_bit_buf(unverified);
+            assert_eq!(
+                sel.selected_bounds(),
+                Some(first..last + 1),
+                "offset={bit_offset}, first={first}, last={last}"
+            );
+        }
+    }
+}
+
+#[test]
+fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
+    use std::sync::Mutex;
+
+    use super::stats::prune_row_group_with_matched;
+    use super::virtual_cols::{VirtualRgOutcome, prune_virtual_row_group};
+    use crate::file::footer::RowGroupChunkCache;
+    use crate::filter::{col, row_group_index, row_number};
+    use crate::selection::{RowSelection, SelectionRepr};
+    use crate::settings::VirtualColumn;
+
+    let schema = schema_with_fields(vec![prim_field(
+        "x",
+        PhysicalType::INT64,
+        None,
+        None,
+        None,
+        None,
+    )]);
+    let meta = make_reader_metadata(
+        schema,
+        None,
+        None,
+        vec![single_col_rg(100, None), single_col_rg(100, None)],
+        SchemaOptions::default(),
+    );
+
+    let vcols = vec![
+        VirtualColumn::row_number_with_offset("off_pos", 1_000),
+        VirtualColumn::row_number_with_offset("off_neg", -100),
+    ];
+    let compile = |filters: &[Filter]| {
+        let ctl = CompileCtl {
+            parquet_schema: meta.parquet_schema(),
+            mapping: meta.leaf_mapping().mapping(),
+            virtual_columns: &vcols,
+            utf8_replace: false,
+        };
+        FilterPlan::compile(&ctl, filters, FilterOrder::Fixed).unwrap()
+    };
+
+    // 1. RowGroupIndex pruning across Eq/NotEq/Range/In/NotIn + rg_rows == 0 + usize::MAX.
+    let rg_plan = compile(&[row_group_index().is_in([1_i64, 3_i64]).into()]);
+    let mut matched = vec![false; 1];
+    assert_eq!(
+        prune_virtual_row_group(&rg_plan, 0, 0, 50, &mut matched),
+        VirtualRgOutcome::Excluded
+    );
+    assert_eq!(
+        prune_virtual_row_group(&rg_plan, 1, 50, 0, &mut matched),
+        VirtualRgOutcome::Excluded
+    );
+    assert_eq!(
+        prune_virtual_row_group(&rg_plan, usize::MAX, 0, 50, &mut matched),
+        VirtualRgOutcome::Excluded
+    );
+    assert_eq!(
+        prune_virtual_row_group(&rg_plan, 1, 50, 50, &mut matched),
+        VirtualRgOutcome::Keep {
+            static_selection: None,
+            dynamic_selection: None,
+        }
+    );
+    assert_eq!(matched, vec![true]);
+
+    // 2. RowNumber Eq / NotEq / Range / In / NotIn with negative & positive offsets + spill.
+    let neg_plan = compile(&[col("off_neg").between(-95_i64, -90_i64).into()]);
+    let mut matched = vec![false; 1];
+    assert_eq!(
+        prune_virtual_row_group(&neg_plan, 0, 0, 20, &mut matched),
+        VirtualRgOutcome::Keep {
+            static_selection: Some(RowSelection::from_range(20, 5..11)),
+            dynamic_selection: None,
+        }
+    );
+    assert_eq!(matched, vec![true]);
+
+    // Single-row RG Eq hit -> AllMatched (`static_selection: None`); NotEq hit -> Excluded.
+    let eq_plan = compile(&[row_number().eq(50_i64).into()]);
+    assert_eq!(
+        prune_virtual_row_group(&eq_plan, 1, 50, 1, &mut [false]),
+        VirtualRgOutcome::Keep {
+            static_selection: None,
+            dynamic_selection: None,
+        }
+    );
+    let ne_plan = compile(&[row_number().ne(50_i64).into()]);
+    assert_eq!(
+        prune_virtual_row_group(&ne_plan, 1, 50, 1, &mut [false]),
+        VirtualRgOutcome::Excluded
+    );
+    assert_eq!(
+        prune_virtual_row_group(&ne_plan, 1, 48, 5, &mut [false]),
+        VirtualRgOutcome::Keep {
+            static_selection: Some(RowSelection::from_ranges(5, [0..2, 3..5])),
+            dynamic_selection: None,
+        }
+    );
+
+    // In/NotIn full RG match and dense bitmap spill.
+    let full_in = compile(&[row_number().is_in([10_i64, 11, 12]).into()]);
+    assert_eq!(
+        prune_virtual_row_group(&full_in, 1, 10, 3, &mut [false]),
+        VirtualRgOutcome::Keep {
+            static_selection: None,
+            dynamic_selection: None,
+        }
+    );
+    let full_not_in = compile(&[row_number().not_in([10_i64, 11, 12]).into()]);
+    assert_eq!(
+        prune_virtual_row_group(&full_not_in, 1, 10, 3, &mut [false]),
+        VirtualRgOutcome::Excluded
+    );
+
+    // Dense alternating In / NotIn over 512 rows spills to Bitmap cleanly.
+    let evens: Vec<i64> = (0..512_i64).step_by(2).collect();
+    let dense_in = compile(&[row_number().is_in(evens.clone()).into()]);
+    let VirtualRgOutcome::Keep {
+        static_selection: Some(sel),
+        ..
+    } = prune_virtual_row_group(&dense_in, 0, 0, 512, &mut [false])
+    else {
+        panic!("expected dense selection");
+    };
+    assert!(matches!(sel.repr(), SelectionRepr::Bitmap(_)));
+    assert_eq!(sel.selected_rows(), 256);
+
+    let dense_not_in = compile(&[row_number().not_in(evens).into()]);
+    let VirtualRgOutcome::Keep {
+        static_selection: Some(sel),
+        ..
+    } = prune_virtual_row_group(&dense_not_in, 0, 0, 512, &mut [false])
+    else {
+        panic!("expected dense complement selection");
+    };
+    assert!(matches!(sel.repr(), SelectionRepr::Bitmap(_)));
+    assert_eq!(sel.selected_rows(), 256);
+
+    // Direct-call i128 clamping when [rg_min, rg_max] exceeds i64::MAX.
+    let clamp_in = compile(&[col("off_pos").is_in([i64::MAX - 1, i64::MAX]).into()]);
+    assert_eq!(
+        prune_virtual_row_group(&clamp_in, 0, i64::MAX - 500, 100, &mut [false]),
+        VirtualRgOutcome::Excluded
+    );
+    let clamp_not_in = compile(&[col("off_pos").not_in([i64::MAX - 1, i64::MAX]).into()]);
+    assert_eq!(
+        prune_virtual_row_group(&clamp_not_in, 0, i64::MAX - 500, 100, &mut [false]),
+        VirtualRgOutcome::Keep {
+            static_selection: None,
+            dynamic_selection: None,
+        }
+    );
+
+    // 3. Cross-offset VirtualPred intersection & contradiction short-circuiting.
+    let cross_ok = compile(&[
+        col("off_pos").ge(1_010_i64).into(),
+        row_number().le(15_i64).into(),
+    ]);
+    let mut matched = vec![false; 2];
+    assert_eq!(
+        prune_virtual_row_group(&cross_ok, 0, 0, 50, &mut matched),
+        VirtualRgOutcome::Keep {
+            static_selection: Some(RowSelection::from_range(50, 10..16)),
+            dynamic_selection: None,
+        }
+    );
+    assert_eq!(matched, vec![true, true]);
+
+    let cross_contra = compile(&[
+        col("off_pos").eq(1_005_i64).into(),
+        row_number().ge(15_i64).into(),
+    ]);
+    assert_eq!(
+        prune_virtual_row_group(&cross_contra, 0, 0, 50, &mut [false, false]),
+        VirtualRgOutcome::Excluded
+    );
+
+    // 4. Dynamic virtual filters: never marked in `matched_filters`, and
+    //    3-way static + dyn1 + dyn2 disjointness returns `DynamicExcluded`.
+    struct BoxDyn(Mutex<Option<Predicate>>);
+    impl DynamicFilter for BoxDyn {
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn current(&self) -> Option<Predicate> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+    let dyn1 = Arc::new(BoxDyn(Mutex::new(Some(Predicate::In(Arc::from([
+        ScalarValue::Int64(0),
+        ScalarValue::Int64(1),
+    ]))))));
+    let dyn2 = Arc::new(BoxDyn(Mutex::new(Some(Predicate::In(Arc::from([
+        ScalarValue::Int64(1),
+        ScalarValue::Int64(5),
+    ]))))));
+    let three_way = compile(&[
+        row_number().is_in([0_i64, 5_i64]).into(),
+        Filter::Dynamic {
+            column: row_number(),
+            source: dyn1,
+        },
+        Filter::Dynamic {
+            column: row_number(),
+            source: dyn2,
+        },
+    ]);
+    let mut matched = vec![false; 3];
+    assert_eq!(
+        prune_virtual_row_group(&three_way, 0, 0, 10, &mut matched),
+        VirtualRgOutcome::DynamicExcluded
+    );
+
+    // Surviving dynamic snapshot narrows `dynamic_selection` without setting `matched_filters`.
+    let dyn_keep = Arc::new(BoxDyn(Mutex::new(Some(Predicate::Range {
+        lower: Some((ScalarValue::Int64(4), true)),
+        upper: Some((ScalarValue::Int64(8), true)),
+    }))));
+    let dyn_plan = compile(&[
+        row_number().ge(2_i64).into(),
+        Filter::Dynamic {
+            column: row_number(),
+            source: dyn_keep,
+        },
+    ]);
+    let mut matched = vec![false; 2];
+    assert_eq!(
+        prune_virtual_row_group(&dyn_plan, 0, 0, 10, &mut matched),
+        VirtualRgOutcome::Keep {
+            static_selection: Some(RowSelection::from_range(10, 2..10)),
+            dynamic_selection: Some(RowSelection::from_range(10, 4..9)),
+        }
+    );
+    assert_eq!(matched, vec![true, false]);
+
+    // 5. `prune_row_group_with_matched` honors `pre_matched` for static VirtualPred
+    //    and reports AllMatched when all filters are static virtual.
+    let mut cache = RowGroupChunkCache::new();
+    let static_only = compile(&[row_number().between(5_i64, 15_i64).into()]);
+    let pruned_matched = prune_row_group_with_matched(
+        meta.footer_view(),
+        0,
+        &mut cache,
+        &static_only,
+        StatisticsTrustPolicy::SpecCompliant,
+        &[true],
+    )
+    .unwrap();
+    assert_eq!(pruned_matched.outcome, RowGroupStatsOutcome::AllMatched);
+    assert_eq!(pruned_matched.matched_filters, vec![true]);
+
+    let pruned_unmatched = prune_row_group_with_matched(
+        meta.footer_view(),
+        0,
+        &mut cache,
+        &static_only,
+        StatisticsTrustPolicy::SpecCompliant,
+        &[false],
+    )
+    .unwrap();
+    assert_eq!(pruned_unmatched.outcome, RowGroupStatsOutcome::Partial);
+    assert_eq!(pruned_unmatched.matched_filters, vec![false]);
 }

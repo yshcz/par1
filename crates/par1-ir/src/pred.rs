@@ -79,6 +79,10 @@ pub enum ColumnSelector {
     /// A column addressed step by step from the root schema, matching each
     /// level by `field_id` when present or by `name` otherwise.
     Steps(Vec<ColumnStep>),
+    /// The 0-based file-global row number (`Int64`, always offset `0`).
+    RowNumber,
+    /// The 0-based file-global row group index (`Int64`).
+    RowGroupIndex,
 }
 
 /// Shorthand for [`ColumnSelector::name`].
@@ -88,6 +92,26 @@ pub enum ColumnSelector {
 #[must_use]
 pub fn col(name: impl Into<String>) -> ColumnSelector {
     ColumnSelector::name(name)
+}
+
+/// Shorthand for [`ColumnSelector::row_number`].
+///
+/// Builds a virtual-column selector targeting the 0-based file-global row
+/// number (`Int64`, offset `0`) for fluent filter construction such as
+/// `row_number().between(1000_i64, 1999_i64)`.
+#[must_use]
+pub const fn row_number() -> ColumnSelector {
+    ColumnSelector::RowNumber
+}
+
+/// Shorthand for [`ColumnSelector::row_group_index`].
+///
+/// Builds a virtual-column selector targeting the 0-based file-global row
+/// group index (`Int64`) for fluent filter construction such as
+/// `row_group_index().is_in([0_i64, 2_i64])`.
+#[must_use]
+pub const fn row_group_index() -> ColumnSelector {
+    ColumnSelector::RowGroupIndex
 }
 
 impl ColumnSelector {
@@ -127,6 +151,18 @@ impl ColumnSelector {
         I: IntoIterator<Item = ColumnStep>,
     {
         Self::Steps(steps.into_iter().collect())
+    }
+
+    /// Selects the 0-based file-global row number (`Int64`, always offset `0`).
+    #[must_use]
+    pub const fn row_number() -> Self {
+        Self::RowNumber
+    }
+
+    /// Selects the 0-based file-global row group index (`Int64`).
+    #[must_use]
+    pub const fn row_group_index() -> Self {
+        Self::RowGroupIndex
     }
 
     fn cond(&self, pred: Predicate) -> ColumnCondition {
@@ -883,6 +919,55 @@ mod tests {
                     negated: true,
                 }
             )
+        );
+    }
+
+    #[test]
+    fn virtual_column_selectors_and_fluent_conditions() {
+        assert_eq!(row_number(), ColumnSelector::RowNumber);
+        assert_eq!(ColumnSelector::row_number(), ColumnSelector::RowNumber);
+        assert_eq!(row_group_index(), ColumnSelector::RowGroupIndex);
+        assert_eq!(
+            ColumnSelector::row_group_index(),
+            ColumnSelector::RowGroupIndex
+        );
+
+        // Explicit virtual selectors are distinct from physical column names.
+        let mut set = HashSet::new();
+        set.insert(row_number());
+        set.insert(row_group_index());
+        set.insert(col("row_number"));
+        set.insert(col("row_group_index"));
+        assert_eq!(set.len(), 4);
+
+        assert_eq!(
+            row_number().between(100_i64, 199_i64),
+            ColumnCondition::new(
+                ColumnSelector::RowNumber,
+                Predicate::Range {
+                    lower: Some((ScalarValue::Int64(100), true)),
+                    upper: Some((ScalarValue::Int64(199), true)),
+                }
+            )
+        );
+        assert_eq!(
+            row_group_index().is_in([0_i64, 2_i64]),
+            ColumnCondition::new(
+                ColumnSelector::RowGroupIndex,
+                Predicate::In(Arc::from([ScalarValue::Int64(0), ScalarValue::Int64(2)]))
+            )
+        );
+        assert_eq!(
+            row_number().is_null().or_null(),
+            ColumnCondition {
+                column: ColumnSelector::RowNumber,
+                pred: Predicate::IsNull,
+                null_allowed: true,
+            }
+        );
+        assert_eq!(
+            row_group_index().is_not_null(),
+            ColumnCondition::new(ColumnSelector::RowGroupIndex, Predicate::IsNotNull)
         );
     }
 }

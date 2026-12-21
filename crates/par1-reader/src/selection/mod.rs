@@ -801,6 +801,18 @@ impl RowSelection {
         }
     }
 
+    /// Tightest local `[start, end)` row span covering every selected row,
+    /// or `None` when zero rows are selected.
+    pub(crate) fn selected_bounds(&self) -> Option<Range<usize>> {
+        match &self.repr {
+            SelectionRepr::None(_) => None,
+            SelectionRepr::All(len) => (*len > 0).then_some(0..*len),
+            SelectionRepr::Range { rows, .. } => Some(rows.clone()),
+            SelectionRepr::Ranges { rows, .. } => Some(rows.first()?.start..rows.last()?.end),
+            SelectionRepr::Bitmap(buf) => bitmap_selected_bounds(buf),
+        }
+    }
+
     /// Whether no row is selected (true of a zero-row selection).
     #[inline]
     pub(crate) fn selects_none(&self) -> bool {
@@ -1036,6 +1048,34 @@ fn spill_excluded_to_bitmap(
         RowSelection::from_bit_buf(builder.finish_bit_buf()),
         max_ranges_cap,
     )
+}
+
+/// Tightest local `[start, end)` span covering every set bit in `buf`, or
+/// `None` when no bit is set.
+fn bitmap_selected_bounds(buf: &BitBuf) -> Option<Range<usize>> {
+    let len = buf.len();
+    if len == 0 {
+        return None;
+    }
+    match buf.known_set_count() {
+        Some(0) => return None,
+        Some(n) if n == len => return Some(0..len),
+        _ => {}
+    }
+    let chunks = BitChunks::new(buf.bits().as_bytes(), buf.offset(), len);
+    let mut first: Option<usize> = None;
+    let mut last_end = 0usize;
+    let mut bit_pos = 0usize;
+    for (word, width) in chunks.iter_sized() {
+        if word != 0 {
+            if first.is_none() {
+                first = Some(bit_pos + word.trailing_zeros() as usize);
+            }
+            last_end = bit_pos + (64 - word.leading_zeros() as usize);
+        }
+        bit_pos += width;
+    }
+    first.map(|start| start..last_end)
 }
 
 /// Whether `buf` has at least one set bit inside `range` (clamped by caller to `0..buf.len()`).

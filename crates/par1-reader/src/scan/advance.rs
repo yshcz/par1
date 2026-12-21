@@ -229,10 +229,13 @@ impl ParquetScan {
             self.adaptive.sync_dynamic_generations(plan);
         }
 
-        // Row-group statistics pruning (0 I/O) runs before `verify_bitmap()` so
-        // stats-excluded row groups skip full bitmap popcounting.
-        let filters = match self.prune_rg_filters(&planned)? {
-            RgFilterPrune::Keep(filters) => filters,
+        // Row-group virtual and statistics pruning (0 I/O) runs before
+        // `verify_bitmap()` so excluded row groups skip full bitmap popcounting.
+        let (filters, virtual_selection) = match self.prune_rg_filters(&planned, rg_rows)? {
+            RgFilterPrune::Keep {
+                filters,
+                virtual_selection,
+            } => (filters, virtual_selection),
             RgFilterPrune::Skip(reason) => {
                 self.plan.pop_front();
                 return Ok(self.skipped(row_group, reason));
@@ -251,6 +254,10 @@ impl ParquetScan {
         if let Some(front) = self.plan.entries.front_mut() {
             front.selection = base_selection.clone();
         }
+        let base_selection = match virtual_selection {
+            Some(vs) => base_selection.intersect(&vs),
+            None => base_selection,
+        };
 
         // Whole-SBBF bloom filter pruning (when enabled and eligible).
         match self.try_start_bloom_stage(planned.plan_idx, row_group, base_selection, filters)? {

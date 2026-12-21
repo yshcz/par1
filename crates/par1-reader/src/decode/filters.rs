@@ -38,12 +38,14 @@ const MIN_ADAPTIVE_SAMPLES: f64 = 64.0;
 /// Cold-start static ordering key for one compiled filter within a row group.
 ///
 /// Ordered lexicographically by `(tier, compressed_bytes, id)`:
-/// - tier 0: `IsNull` / `IsNotNull` (or constant-folded) single-column predicate
-/// - tier 1: dictionary-encoded single-column predicate
-/// - tier 2: fixed-width single-column predicate
-/// - tier 3: variable-width (`BYTE_ARRAY`) single-column predicate
-/// - tier 4: `Filter::Column` (`ColumnFilter` callback)
-/// - tier 5: `Filter::Batch` (`BatchFilter` callback)
+/// - tier 0: structured virtual predicate (`VirtualPred`, `VirtualDynamic`)
+/// - tier 1: opaque virtual callback (`VirtualColumn`, pure-virtual `Batch`)
+/// - tier 2: `IsNull` / `IsNotNull` (or constant-folded) single-column predicate
+/// - tier 3: dictionary-encoded single-column predicate
+/// - tier 4: fixed-width single-column predicate
+/// - tier 5: variable-width (`BYTE_ARRAY`) single-column predicate
+/// - tier 6: `Filter::Column` (`ColumnFilter` callback)
+/// - tier 7: physical or mixed `Filter::Batch` (`BatchFilter` callback)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ColdFilterKey {
     pub(super) tier: u8,
@@ -103,24 +105,24 @@ pub(crate) fn cold_filter_keys(
                 .get(leaf)
                 .is_some_and(|col| col.physical_type() == PhysicalType::BYTE_ARRAY)
             {
-                3
+                5
             } else {
-                2
+                4
             };
             return Ok((u64::MAX, tier));
         }
         let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
         let bytes = u64::try_from(chunk.total_compressed_size()).unwrap_or(u64::MAX);
         let tier = if is_chunk_dictionary_encoded(&chunk) {
-            1
+            3
         } else if schema_descr
             .columns()
             .get(leaf)
             .is_some_and(|col| col.physical_type() == PhysicalType::BYTE_ARRAY)
         {
-            3
+            5
         } else {
-            2
+            4
         };
         Ok((bytes, tier))
     };
@@ -128,10 +130,22 @@ pub(crate) fn cold_filter_keys(
     let mut keys = Vec::with_capacity(plan.filters().len());
     for prog in plan.filters() {
         let key = match prog {
+            FilterProg::VirtualPred { id, .. } | FilterProg::VirtualDynamic { id, .. } => {
+                ColdFilterKey {
+                    tier: 0,
+                    compressed_bytes: 0,
+                    id: *id,
+                }
+            }
+            FilterProg::VirtualColumn { id, .. } => ColdFilterKey {
+                tier: 1,
+                compressed_bytes: 0,
+                id: *id,
+            },
             FilterProg::Pred { id, pred: compiled } => {
                 let (compressed_bytes, single_tier) = leaf_info(compiled.target.leaf)?;
                 let tier = if compiled.is_terminal() {
-                    0
+                    2
                 } else {
                     single_tier
                 };
@@ -152,21 +166,30 @@ pub(crate) fn cold_filter_keys(
             FilterProg::Column { id, target, .. } => {
                 let (compressed_bytes, _) = leaf_info(target.leaf)?;
                 ColdFilterKey {
-                    tier: 4,
+                    tier: 6,
                     compressed_bytes,
                     id: *id,
                 }
             }
             FilterProg::Batch { id, columns, .. } => {
-                let mut bytes = 0u64;
-                for &leaf in &columns.leaves {
-                    let (leaf_bytes, _) = leaf_info(leaf)?;
-                    bytes = bytes.saturating_add(leaf_bytes);
-                }
-                ColdFilterKey {
-                    tier: 5,
-                    compressed_bytes: bytes,
-                    id: *id,
+                let leaves = columns.leaves();
+                if leaves.is_empty() && !columns.virtual_cols.is_empty() {
+                    ColdFilterKey {
+                        tier: 1,
+                        compressed_bytes: 0,
+                        id: *id,
+                    }
+                } else {
+                    let mut bytes = 0u64;
+                    for &leaf in leaves {
+                        let (leaf_bytes, _) = leaf_info(leaf)?;
+                        bytes = bytes.saturating_add(leaf_bytes);
+                    }
+                    ColdFilterKey {
+                        tier: 7,
+                        compressed_bytes: bytes,
+                        id: *id,
+                    }
                 }
             }
         };
@@ -309,7 +332,9 @@ impl AdaptiveFeedback {
             self.dynamic_generations.resize(filters.len(), None);
         }
         for prog in filters {
-            if let FilterProg::Dynamic { id, source, .. } = prog {
+            if let FilterProg::Dynamic { id, source, .. }
+            | FilterProg::VirtualDynamic { id, source, .. } = prog
+            {
                 let generation = source.generation();
                 if let Some(prev) = self.dynamic_generations[*id]
                     && prev != generation
@@ -407,9 +432,9 @@ impl FilterChain {
                 col_idx,
                 struct_path,
             } => Ok((*col_idx, struct_path)),
-            FilterBinding::Batch { .. } => Err(ParquetError::general_fmt(format_args!(
-                "Filter {id} reads one column but is bound to several"
-            ))),
+            FilterBinding::Virtual | FilterBinding::Batch { .. } => Err(ParquetError::general_fmt(
+                format_args!("Filter {id} reads one physical column but has a non-single binding"),
+            )),
         }
     }
 }
@@ -435,6 +460,10 @@ pub(super) struct FilterStats {
 pub(crate) struct FilterRuntime {
     pub(crate) chain: FilterChain,
     pub(super) stats: FilterStats,
+    /// File-global 0-based starting row index of this row group (`0` when no
+    /// row-number filter is active).
+    #[expect(dead_code, reason = "stored for window-level virtual filter execution")]
+    file_row_offset: i64,
     /// Last observed `DynamicFilter::generation()` per filter index, captured
     /// alongside `prior_feedback` before chunk I/O so later generation bumps
     /// invalidate stale priors before the first window runs.
@@ -445,24 +474,30 @@ pub(crate) struct FilterRuntime {
 }
 
 impl FilterRuntime {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor taking per-RG scan context and chunk cache"
+    )]
     pub(crate) fn new(
         plan: Arc<FilterPlan>,
         skip_filter: Vec<bool>,
         bindings: Arc<[FilterBinding]>,
         footer: FooterView<'_>,
         row_group: usize,
+        file_row_offset: i64,
         rg_chunks: &mut RowGroupChunkCache,
         adaptive: &AdaptiveFeedback,
     ) -> Result<Self> {
         let n = plan.filters().len();
-        let dynamic_generations: Vec<Option<u64>> = plan
-            .filters()
-            .iter()
-            .map(|prog| match prog {
-                FilterProg::Dynamic { source, .. } => Some(source.generation()),
-                _ => None,
-            })
-            .collect();
+        let dynamic_generations: Vec<Option<u64>> =
+            plan.filters()
+                .iter()
+                .map(|prog| match prog {
+                    FilterProg::Dynamic { source, .. }
+                    | FilterProg::VirtualDynamic { source, .. } => Some(source.generation()),
+                    _ => None,
+                })
+                .collect();
         let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
             let cold_keys = cold_filter_keys(&plan, footer, row_group, rg_chunks)?;
             let run_order = adaptive.rank_filters(&cold_keys);
@@ -486,6 +521,7 @@ impl FilterRuntime {
                 input_rows: vec![0; n],
                 rg_adaptive: vec![FilterFeedback::default(); n],
             },
+            file_row_offset,
             dynamic_generations,
             windows_filtered: 0,
         })
@@ -1096,7 +1132,19 @@ impl FilterRuntime {
                         },
                     )?;
                 }
-                FilterProg::Batch { id, filter, .. } => {
+                FilterProg::VirtualPred { .. }
+                | FilterProg::VirtualDynamic { .. }
+                | FilterProg::VirtualColumn { .. } => {
+                    return crate::nyi("row-level virtual column filter execution");
+                }
+                FilterProg::Batch {
+                    id,
+                    columns,
+                    filter,
+                } => {
+                    if !columns.virtual_cols.is_empty() {
+                        return crate::nyi("virtual columns in Filter::Batch execution");
+                    }
                     let FilterBinding::Batch {
                         schema,
                         col_indices,

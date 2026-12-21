@@ -2,15 +2,17 @@
 //! probing, lazy page-index loading, and page-level pruning for
 //! [`ParquetScan`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
-use par1_format::errors::Result;
+use par1_format::errors::{ParquetError, Result};
 
 use super::metrics::SkipReason;
 use super::plan::{PlannedRowGroup, active_column_index_leaves, active_rg_leaves};
 use super::requests::ReqKey;
-use super::row_group::{BloomStage, PageIndexStage, ScanPhase};
+use super::row_group::{BloomStage, FetchPhase, PageIndexStage, ScanPhase};
 use super::{ParquetScan, bloom_request_intent};
 use crate::decode::FilterRuntime;
 use crate::file::footer::RowGroupChunkCache;
@@ -22,7 +24,8 @@ use crate::metadata::{BloomFilterLoader, PageIndexLoader};
 use crate::pruning::StatisticsTrustPolicy;
 use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, probe_bloom};
 use crate::pruning::page_index::{PageIndexPruning, prune_pages};
-use crate::pruning::stats::{RowGroupStatsOutcome, prune_row_group};
+use crate::pruning::stats::{RowGroupStatsOutcome, prune_row_group_with_matched};
+use crate::pruning::virtual_cols::{VirtualRgOutcome, prune_virtual_row_group};
 use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, IndexErrorPolicy};
 
@@ -46,7 +49,14 @@ pub(super) const MAX_BLOOM_LOOKAHEAD_ROW_GROUPS: usize = MAX_BATCHED_BLOOM_TARGE
     reason = "transient stack return value never stored in collections"
 )]
 pub(super) enum RgFilterPrune {
-    Keep(Option<FilterRuntime>),
+    Keep {
+        filters: Option<FilterRuntime>,
+        /// Optional exact RG-local selection from virtual predicates,
+        /// intersected into the local working `base_selection` after
+        /// `front.selection` is saved so `set_row_group_filter_enabled`
+        /// retains the unfiltered `Rows` selection intact.
+        virtual_selection: Option<RowSelection>,
+    },
     Skip(SkipReason),
 }
 
@@ -106,21 +116,275 @@ pub(super) enum PagePruneOutcome {
 }
 
 impl ParquetScan {
-    /// Runs row-group statistics pruning for `planned`: returns
-    /// [`RgFilterPrune::Keep`] when the row group survives or
+    /// Returns the bounding 0-based file-global half-open row span
+    /// `[start, end)` covering all remaining unstarted row groups in the scan
+    /// plan that survive [`Rows`](crate::Rows) selection and zero-I/O metadata
+    /// pruning (virtual-column predicates and row-group statistics), or
+    /// `Ok(None)` when zero rows can be emitted.
+    ///
+    /// Coordinates are always 0-based file-global row indices (`0..file_rows`)
+    /// matching [`Rows::range`](crate::Rows::range), unaffected by any
+    /// [`VirtualColumn::RowNumber`](crate::VirtualColumn::RowNumber) offset.
+    ///
+    /// Performs strictly zero storage I/O. Under
+    /// [`FooterMode::Lazy`](crate::FooterMode::Lazy), scans with no physical
+    /// statistics filters (for example [`Rows`](crate::Rows) and/or virtual
+    /// filters only) or with `row_group_stats == false` decode zero column
+    /// chunks; physical statistics filters decode only filter-column chunks for
+    /// entries surviving virtual pruning. If decoding a physical column chunk
+    /// fails while evaluating a later row group, that row group is
+    /// conservatively treated as surviving so limited scans do not fail
+    /// prematurely; [`Self::poll_batch`] surfaces the error if that row group
+    /// is reached.
+    ///
+    /// The returned span is a sound superset of all remaining unstarted planned
+    /// rows: non-zero `OFFSET`/`LIMIT`, Bloom filters, page indexes, and
+    /// row-level filters may further narrow emitted rows. Fails with
+    /// [`ParquetErrorKind::General`](par1_format::errors::ParquetErrorKind::General)
+    /// if the scan has already failed, if a planned row group has a negative
+    /// row count, or if cumulative row counts overflow `u64`.
+    pub fn planned_row_range(&self) -> Result<Option<Range<u64>>> {
+        if matches!(self.active, ScanPhase::Failed(_)) {
+            return Err(ParquetError::general("The read failed already"));
+        }
+        if self.plan.entries.is_empty() {
+            return Ok(None);
+        }
+
+        // Handle unemitted active front row groups whose `budget.limit` was
+        // already decremented while `entries.front()` is still unpopped.
+        let mut loading_static_front: Option<(usize, &RowSelection)> = None;
+        let mut start_entry_idx = 0usize;
+        let mut max_entries = self.plan.entries.len();
+
+        match &self.active {
+            ScanPhase::Reading(active) if !active.plan_popped => match &active.phase {
+                FetchPhase::LoadingStatic {
+                    limit_taken,
+                    pending_selection,
+                    ..
+                } => {
+                    if *limit_taken > 0 {
+                        loading_static_front = Some((active.row_group, pending_selection));
+                    }
+                    start_entry_idx = 1;
+                    if self.plan.budget.limit == Some(0) {
+                        max_entries = 1;
+                    }
+                }
+                FetchPhase::OnDemand if self.plan.budget.limit == Some(0) => {
+                    if active.decoder.ready_rows() > 0 {
+                        max_entries = 1;
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                _ => {
+                    if self.plan.budget.limit == Some(0) {
+                        return Ok(None);
+                    }
+                }
+            },
+            _ => {
+                if self.plan.budget.limit == Some(0) {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let mut max_rg: Option<usize> = loading_static_front.map(|(rg, _)| rg);
+        for entry in self
+            .plan
+            .entries
+            .iter()
+            .take(max_entries)
+            .skip(start_entry_idx)
+        {
+            if self.plan.skip_of(entry).is_some() {
+                continue;
+            }
+            max_rg = Some(max_rg.map_or(entry.row_group, |cur| cur.max(entry.row_group)));
+        }
+        let Some(max_rg) = max_rg else {
+            return Ok(None);
+        };
+
+        let footer = self.file.footer_view();
+        let cached_offsets = self.file.footer().row_index_offsets().ok();
+        let fallback_offsets = if cached_offsets.is_none() {
+            let mut offsets = Vec::with_capacity(max_rg + 1);
+            let mut acc = 0u64;
+            for rg_idx in 0..=max_rg {
+                let Some(rg) = footer.get_row_group(rg_idx) else {
+                    return Err(ParquetError::general_fmt(format_args!(
+                        "The file has {} row groups, no row group {rg_idx}",
+                        footer.num_row_groups()
+                    )));
+                };
+                let raw_rows = rg.num_rows();
+                let rows_u64 = u64::try_from(raw_rows).map_err(|_| {
+                    ParquetError::general_fmt(format_args!(
+                        "Row group {rg_idx} has negative row count {raw_rows}"
+                    ))
+                })?;
+                offsets.push(acc);
+                acc = acc.checked_add(rows_u64).ok_or_else(|| {
+                    ParquetError::general_fmt(format_args!(
+                        "Row group {rg_idx} cumulative row count overflows u64"
+                    ))
+                })?;
+            }
+            Some(offsets)
+        } else {
+            None
+        };
+
+        let file_offset_u64 = |rg: usize| -> u64 {
+            if let Some(cached) = cached_offsets {
+                cached[rg] as u64
+            } else {
+                fallback_offsets.as_ref().expect("fallback offsets built")[rg]
+            }
+        };
+
+        let mut min_start: Option<u64> = None;
+        let mut max_end = 0u64;
+        let mut fold_bounds = |file_offset: u64, local: Range<usize>| -> Result<()> {
+            let start = file_offset
+                .checked_add(local.start as u64)
+                .ok_or_else(|| ParquetError::general("Planned row range start overflows u64"))?;
+            let end = file_offset
+                .checked_add(local.end as u64)
+                .ok_or_else(|| ParquetError::general("Planned row range end overflows u64"))?;
+            min_start = Some(min_start.map_or(start, |cur| cur.min(start)));
+            max_end = max_end.max(end);
+            Ok(())
+        };
+
+        if let Some((rg, pending_sel)) = loading_static_front
+            && let Some(local_bounds) = pending_sel.selected_bounds()
+        {
+            fold_bounds(file_offset_u64(rg), local_bounds)?;
+        }
+
+        let mut pre_matched = match &self.filter_plan {
+            Some(plan) if self.exec.pruning.row_group_stats && plan.has_virtual_filters() => {
+                vec![false; plan.filters().len()]
+            }
+            _ => Vec::new(),
+        };
+
+        for entry in self
+            .plan
+            .entries
+            .iter()
+            .take(max_entries)
+            .skip(start_entry_idx)
+        {
+            if self.plan.skip_of(entry).is_some() {
+                continue;
+            }
+            let rg = entry.row_group;
+            let raw_rows = footer.row_group(rg).num_rows();
+            let rg_rows = usize::try_from(raw_rows).map_err(|_| {
+                ParquetError::general_fmt(format_args!("Row group {rg} has {raw_rows} rows"))
+            })?;
+            if rg_rows == 0 || entry.selection.selects_none() {
+                continue;
+            }
+
+            let mut sel: Cow<'_, RowSelection> = Cow::Borrowed(&entry.selection);
+            if entry.apply_filters
+                && let Some(plan) = &self.filter_plan
+            {
+                if plan.is_statically_false() {
+                    continue;
+                }
+                if self.exec.pruning.row_group_stats {
+                    if plan.has_virtual_filters() {
+                        pre_matched.fill(false);
+                        let file_row_offset = self.filter_file_row_offset(rg);
+                        match prune_virtual_row_group(
+                            plan,
+                            rg,
+                            file_row_offset,
+                            rg_rows,
+                            &mut pre_matched,
+                        ) {
+                            VirtualRgOutcome::Excluded | VirtualRgOutcome::DynamicExcluded => {
+                                continue;
+                            }
+                            VirtualRgOutcome::Keep {
+                                static_selection,
+                                dynamic_selection,
+                            } => {
+                                if let Some(vs) =
+                                    intersect_opt_selection(static_selection, dynamic_selection)
+                                {
+                                    let narrowed = sel.intersect(&vs);
+                                    if narrowed.selects_none() {
+                                        continue;
+                                    }
+                                    sel = Cow::Owned(narrowed);
+                                }
+                            }
+                        }
+                    }
+
+                    if plan.has_physical_stats_filters() {
+                        let mut local_chunks = RowGroupChunkCache::new();
+                        if let Ok(pruned) = prune_row_group_with_matched(
+                            footer,
+                            rg,
+                            &mut local_chunks,
+                            plan,
+                            StatisticsTrustPolicy::SpecCompliant,
+                            &pre_matched,
+                        ) && matches!(
+                            pruned.outcome,
+                            RowGroupStatsOutcome::Excluded | RowGroupStatsOutcome::DynamicExcluded
+                        ) {
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let Some(local_bounds) = sel.selected_bounds() else {
+                continue;
+            };
+            fold_bounds(file_offset_u64(rg), local_bounds)?;
+        }
+
+        Ok(min_start.map(|start| start..max_end))
+    }
+
+    /// Runs zero-I/O virtual and row-group statistics pruning for `planned`:
+    /// returns [`RgFilterPrune::Keep`] when the row group survives or
     /// [`RgFilterPrune::Skip`] when pruned.
-    pub(super) fn prune_rg_filters(&mut self, planned: &PlannedRowGroup) -> Result<RgFilterPrune> {
+    pub(super) fn prune_rg_filters(
+        &mut self,
+        planned: &PlannedRowGroup,
+        rg_rows: usize,
+    ) -> Result<RgFilterPrune> {
         if !planned.apply_filters {
-            return Ok(RgFilterPrune::Keep(None));
+            return Ok(RgFilterPrune::Keep {
+                filters: None,
+                virtual_selection: None,
+            });
         }
         let Some(plan) = &self.filter_plan else {
-            return Ok(RgFilterPrune::Keep(None));
+            return Ok(RgFilterPrune::Keep {
+                filters: None,
+                virtual_selection: None,
+            });
         };
         if plan.is_statically_false() {
             return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
         }
         let parquet = self.file.footer_view();
         let rg = planned.row_group;
+        let file_row_offset = self.filter_file_row_offset(rg);
         if !self.exec.pruning.row_group_stats {
             let rt = FilterRuntime::new(
                 Arc::clone(plan),
@@ -128,24 +392,68 @@ impl ParquetScan {
                 Arc::clone(&self.filter_bindings),
                 parquet,
                 rg,
+                file_row_offset,
                 &mut self.rg_chunks,
                 &self.adaptive,
             )?;
-            return Ok(RgFilterPrune::Keep(Some(rt)));
+            return Ok(RgFilterPrune::Keep {
+                filters: Some(rt),
+                virtual_selection: None,
+            });
         }
-        let pruned = prune_row_group(
+
+        let mut pre_matched = if plan.has_virtual_filters() {
+            vec![false; plan.filters().len()]
+        } else {
+            Vec::new()
+        };
+        let virtual_selection = if plan.has_virtual_filters() {
+            match prune_virtual_row_group(plan, rg, file_row_offset, rg_rows, &mut pre_matched) {
+                VirtualRgOutcome::Excluded => {
+                    return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
+                }
+                VirtualRgOutcome::DynamicExcluded => {
+                    return Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned));
+                }
+                VirtualRgOutcome::Keep {
+                    static_selection,
+                    dynamic_selection,
+                } => {
+                    if let Some(s) = &static_selection
+                        && !planned.selection.intersects(s)
+                    {
+                        return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
+                    }
+                    let combined = intersect_opt_selection(static_selection, dynamic_selection);
+                    if let Some(v) = &combined
+                        && !planned.selection.intersects(v)
+                    {
+                        return Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned));
+                    }
+                    combined
+                }
+            }
+        } else {
+            None
+        };
+
+        let pruned = prune_row_group_with_matched(
             parquet,
             rg,
             &mut self.rg_chunks,
             plan,
             StatisticsTrustPolicy::SpecCompliant,
+            &pre_matched,
         )?;
         match pruned.outcome {
             RowGroupStatsOutcome::Excluded => Ok(RgFilterPrune::Skip(SkipReason::StatsPruned)),
             RowGroupStatsOutcome::DynamicExcluded => {
                 Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned))
             }
-            RowGroupStatsOutcome::AllMatched => Ok(RgFilterPrune::Keep(None)),
+            RowGroupStatsOutcome::AllMatched => Ok(RgFilterPrune::Keep {
+                filters: None,
+                virtual_selection,
+            }),
             RowGroupStatsOutcome::Partial => {
                 let rt = FilterRuntime::new(
                     Arc::clone(plan),
@@ -153,10 +461,14 @@ impl ParquetScan {
                     Arc::clone(&self.filter_bindings),
                     parquet,
                     rg,
+                    file_row_offset,
                     &mut self.rg_chunks,
                     &self.adaptive,
                 )?;
-                Ok(RgFilterPrune::Keep(Some(rt)))
+                Ok(RgFilterPrune::Keep {
+                    filters: Some(rt),
+                    virtual_selection,
+                })
             }
         }
     }
@@ -237,18 +549,50 @@ impl ParquetScan {
             let Some(rg_meta) = parquet.get_row_group(rg) else {
                 continue;
             };
-            if rg_meta.num_rows() <= 0 {
+            let rg_rows = usize::try_from(rg_meta.num_rows()).unwrap_or(0);
+            if rg_rows == 0 {
                 continue;
             }
             let mut future_chunks = RowGroupChunkCache::new();
             let matched_storage;
             let skip_filter: &[bool] = if self.exec.pruning.row_group_stats {
-                let Ok(pruned) = prune_row_group(
+                let mut pre_matched = if plan.has_virtual_filters() {
+                    vec![false; plan.filters().len()]
+                } else {
+                    Vec::new()
+                };
+                if plan.has_virtual_filters() {
+                    let file_row_offset = self.filter_file_row_offset(rg);
+                    match prune_virtual_row_group(
+                        plan,
+                        rg,
+                        file_row_offset,
+                        rg_rows,
+                        &mut pre_matched,
+                    ) {
+                        VirtualRgOutcome::Excluded | VirtualRgOutcome::DynamicExcluded => {
+                            continue;
+                        }
+                        VirtualRgOutcome::Keep {
+                            static_selection,
+                            dynamic_selection,
+                        } => {
+                            if let Some(vs) =
+                                intersect_opt_selection(static_selection, dynamic_selection)
+                                && !future.selection.intersects(&vs)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let Ok(pruned) = prune_row_group_with_matched(
                     parquet,
                     rg,
                     &mut future_chunks,
                     plan,
                     StatisticsTrustPolicy::SpecCompliant,
+                    &pre_matched,
                 ) else {
                     continue;
                 };
@@ -595,5 +939,15 @@ impl ParquetScan {
             prevalidated_offset_indexes,
             partial_selection,
         })
+    }
+}
+
+fn intersect_opt_selection(
+    a: Option<RowSelection>,
+    b: Option<RowSelection>,
+) -> Option<RowSelection> {
+    match (a, b) {
+        (None, other) | (other, None) => other,
+        (Some(a), Some(b)) => Some(a.intersect(&b)),
     }
 }
