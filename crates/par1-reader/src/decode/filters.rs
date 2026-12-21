@@ -10,15 +10,22 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{ColumnChunk, FooterView};
 use par1_format::types::{Encoding, PageType, PhysicalType};
 use par1_ir::bit::{BitChunks, low_bits};
+use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, Validity};
 
 use super::state::{DecodeState, FilterBinding, FilterMetrics, chunk_ended};
+use super::virtual_columns::{
+    checked_row_group_index, checked_window_row_base, materialize_virtual_column,
+};
 use super::window::{MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::FilterOrder;
-use crate::filter::compile::{CompiledPred, CompiledPredKind, FilterPlan, FilterProg};
+use crate::filter::compile::{
+    CompiledPred, CompiledPredKind, CompiledVirtualPred, FilterPlan, FilterProg, OrdPred,
+    VirtualPredKind,
+};
 use crate::filter::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use crate::leaf::FlatLeafDecoder;
 use crate::page_filter::{
@@ -26,6 +33,7 @@ use crate::page_filter::{
     filter_pred,
 };
 use crate::selection::{SelectionView, WindowSelection};
+use crate::settings::VirtualColumnKind;
 use crate::transform::{
     compact_column, compact_column_view, compact_shared_column, compact_sparse_view_column,
     compact_validity, gather_u16_indices,
@@ -318,14 +326,16 @@ pub(crate) struct AdaptiveFeedback {
     row_group_hit_rate: Option<f64>,
     /// Per-filter decayed runtime feedback indexed by registration order.
     filters: Vec<FilterFeedback>,
-    /// Last observed generation per filter for [`FilterProg::Dynamic`],
-    /// so tightening a dynamic filter invalidates stale cross-RG feedback.
+    /// Last observed generation per filter for [`FilterProg::Dynamic`] and
+    /// [`FilterProg::VirtualDynamic`], so tightening a dynamic filter
+    /// invalidates stale cross-RG feedback.
     dynamic_generations: Vec<Option<u64>>,
 }
 
 impl AdaptiveFeedback {
-    /// Clears stale cross-RG feedback for any [`FilterProg::Dynamic`]
-    /// whose generation changed since the previous row group.
+    /// Clears stale cross-RG feedback for any [`FilterProg::Dynamic`] or
+    /// [`FilterProg::VirtualDynamic`] whose generation changed since the
+    /// previous row group.
     pub(crate) fn sync_dynamic_generations(&mut self, plan: &FilterPlan) {
         let filters = plan.filters();
         if self.dynamic_generations.len() < filters.len() {
@@ -462,7 +472,6 @@ pub(crate) struct FilterRuntime {
     pub(super) stats: FilterStats,
     /// File-global 0-based starting row index of this row group (`0` when no
     /// row-number filter is active).
-    #[expect(dead_code, reason = "stored for window-level virtual filter execution")]
     file_row_offset: i64,
     /// Last observed `DynamicFilter::generation()` per filter index, captured
     /// alongside `prior_feedback` before chunk I/O so later generation bumps
@@ -938,6 +947,187 @@ impl FilterStats {
         let rows_out = win.sel.selected_count() as u64;
         self.record_sample(filter_id, rows_in, rows_out, rows_scanned, elapsed);
     }
+
+    /// Evaluates a compiled virtual-column predicate on `win` without
+    /// materializing a column, using O(1) whole-window keep/drop fast paths
+    /// before building a packed mask for partial windows.
+    fn run_virtual_pred_filter(
+        &mut self,
+        state: &DecodeState,
+        win: &mut RowWindow,
+        filter_id: usize,
+        file_row_offset: i64,
+        pred: &CompiledVirtualPred,
+    ) -> Result<()> {
+        let rows_in = win.sel.selected_count() as u64;
+        match &pred.kind {
+            VirtualPredKind::AlwaysTrue => {
+                self.record_sample(filter_id, rows_in, rows_in, rows_in, 0);
+                return Ok(());
+            }
+            VirtualPredKind::AlwaysFalse => {
+                win.sel = WindowSelection::None(win.sel.len());
+                drop_selected_columns(win);
+                self.record_sample(filter_id, rows_in, 0, rows_in, 0);
+                return Ok(());
+            }
+            VirtualPredKind::Ord(_) => {}
+        }
+
+        let start = Instant::now();
+        let VirtualPredKind::Ord(ord) = &pred.kind else {
+            unreachable!("AlwaysTrue/AlwaysFalse returned above");
+        };
+        match pred.target {
+            VirtualColumnKind::RowGroupIndex => {
+                let rg_i64 = checked_row_group_index(state.row_group)?;
+                if !ord.matches_i64(rg_i64) {
+                    win.sel = WindowSelection::None(win.sel.len());
+                    drop_selected_columns(win);
+                }
+            }
+            VirtualColumnKind::RowNumber { offset } => {
+                eval_row_number_ord_on_window(state, win, file_row_offset, offset, ord)?;
+            }
+        }
+        self.record_window_sample(win, filter_id, rows_in, rows_in, start);
+        Ok(())
+    }
+}
+
+/// Evaluates an `OrdPred<i64>` targeting `VirtualColumnKind::RowNumber { offset }`
+/// directly against `win.sel` using checked window coordinates.
+fn eval_row_number_ord_on_window(
+    state: &DecodeState,
+    win: &mut RowWindow,
+    file_row_offset: i64,
+    offset: i64,
+    ord: &OrdPred<i64>,
+) -> Result<()> {
+    let view = win.sel.as_view();
+    let Some(bounds) = view.selected_bounds() else {
+        return Ok(());
+    };
+    let Some(base) =
+        checked_window_row_base(state.row_group, file_row_offset, offset, win.rg_start, view)?
+    else {
+        return Ok(());
+    };
+    let min_val = base + bounds.start as i64;
+    let max_val = base + (bounds.end - 1) as i64;
+    let len = win.sel.len();
+    let drop_all = |win: &mut RowWindow| {
+        win.sel = WindowSelection::None(len);
+        drop_selected_columns(win);
+    };
+
+    match ord {
+        OrdPred::Eq(target) => {
+            if *target < min_val || *target > max_val {
+                drop_all(win);
+                return Ok(());
+            }
+            let hit = (i128::from(*target) - i128::from(base)) as usize;
+            if !win.sel.any_selected_in(hit..hit + 1) {
+                drop_all(win);
+                return Ok(());
+            }
+            if win.sel.selected_count() == 1 {
+                return Ok(());
+            }
+            let mask = build_row_number_hits_mask(len, base, std::slice::from_ref(target), true);
+            state.apply_window_mask(win, mask.mask())?;
+        }
+        OrdPred::NotEq(excluded) => {
+            if *excluded < min_val || *excluded > max_val {
+                return Ok(());
+            }
+            let hit = (i128::from(*excluded) - i128::from(base)) as usize;
+            if !win.sel.any_selected_in(hit..hit + 1) {
+                return Ok(());
+            }
+            if win.sel.selected_count() == 1 {
+                drop_all(win);
+                return Ok(());
+            }
+            let mask = build_row_number_hits_mask(len, base, std::slice::from_ref(excluded), false);
+            state.apply_window_mask(win, mask.mask())?;
+        }
+        OrdPred::Range { lower, upper } => {
+            let lo_val = lower.map_or(min_val, |l| l.max(min_val));
+            let hi_val = upper.map_or(max_val, |u| u.min(max_val));
+            if lo_val > hi_val {
+                drop_all(win);
+                return Ok(());
+            }
+            if lo_val == min_val && hi_val == max_val {
+                return Ok(());
+            }
+            let lo = (i128::from(lo_val) - i128::from(base)) as usize;
+            let hi = (i128::from(hi_val) - i128::from(base)) as usize;
+            if !win.sel.any_selected_in(lo..hi + 1) {
+                drop_all(win);
+                return Ok(());
+            }
+            if !win.sel.any_selected_in(bounds.start..lo)
+                && !win.sel.any_selected_in(hi + 1..bounds.end)
+            {
+                return Ok(());
+            }
+            let mut bb = BitBuilder::new(len);
+            bb.append_n(lo, false);
+            bb.append_n(hi + 1 - lo, true);
+            bb.append_n(len - (hi + 1), false);
+            state.apply_window_mask(win, bb.finish_bit_buf().mask())?;
+        }
+        OrdPred::In(sorted) => {
+            let lo_pos = sorted.partition_point(|&v| v < min_val);
+            let hi_pos = sorted.partition_point(|&v| v <= max_val);
+            let hits = &sorted[lo_pos..hi_pos];
+            if hits.is_empty() {
+                drop_all(win);
+                return Ok(());
+            }
+            if hits.len() == bounds.end - bounds.start {
+                return Ok(());
+            }
+            let mask = build_row_number_hits_mask(len, base, hits, true);
+            state.apply_window_mask(win, mask.mask())?;
+        }
+        OrdPred::NotIn(sorted) => {
+            let lo_pos = sorted.partition_point(|&v| v < min_val);
+            let hi_pos = sorted.partition_point(|&v| v <= max_val);
+            let hits = &sorted[lo_pos..hi_pos];
+            if hits.is_empty() {
+                return Ok(());
+            }
+            if hits.len() == bounds.end - bounds.start {
+                drop_all(win);
+                return Ok(());
+            }
+            let mask = build_row_number_hits_mask(len, base, hits, false);
+            state.apply_window_mask(win, mask.mask())?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds a window-length bitmask marking each sorted, unique `v` in `hits`
+/// (guaranteed to lie within `base..base + len`) with `match_hit` and all
+/// other positions with `!match_hit`.
+fn build_row_number_hits_mask(len: usize, base: i64, hits: &[i64], match_hit: bool) -> BitBuf {
+    let mut bb = BitBuilder::new(len);
+    let mut cursor = 0usize;
+    let base_i128 = i128::from(base);
+    for &v in hits {
+        let idx = (i128::from(v) - base_i128) as usize;
+        debug_assert!(idx >= cursor && idx < len);
+        bb.append_n(idx - cursor, !match_hit);
+        bb.append(match_hit);
+        cursor = idx + 1;
+    }
+    bb.append_n(len - cursor, !match_hit);
+    bb.finish_bit_buf()
 }
 
 impl FilterRuntime {
@@ -990,7 +1180,9 @@ impl FilterRuntime {
         // invalidated before selecting window 0's execution order.
         if win.next_filter_pos() == Some(0) {
             for prog in self.chain.plan.filters() {
-                if let FilterProg::Dynamic { id, source, .. } = prog {
+                if let FilterProg::Dynamic { id, source, .. }
+                | FilterProg::VirtualDynamic { id, source, .. } = prog
+                {
                     dynamic_gen_changed |= refresh_dynamic_generation(
                         &mut self.dynamic_generations,
                         &mut self.stats.rg_adaptive,
@@ -1132,19 +1324,65 @@ impl FilterRuntime {
                         },
                     )?;
                 }
-                FilterProg::VirtualPred { .. }
-                | FilterProg::VirtualDynamic { .. }
-                | FilterProg::VirtualColumn { .. } => {
-                    return crate::nyi("row-level virtual column filter execution");
+                FilterProg::VirtualPred { id, pred } => {
+                    self.stats.run_virtual_pred_filter(
+                        state,
+                        win,
+                        *id,
+                        self.file_row_offset,
+                        pred,
+                    )?;
+                }
+                FilterProg::VirtualDynamic { id, source, .. } => {
+                    let id = *id;
+                    dynamic_gen_changed |= refresh_dynamic_generation(
+                        &mut self.dynamic_generations,
+                        &mut self.stats.rg_adaptive,
+                        &mut self.chain.prior_feedback,
+                        id,
+                        source.generation(),
+                    );
+
+                    // Snapshot at THIS window (never cache None across the RG).
+                    let compiled =
+                        prog.compile_virtual_dynamic_snapshot(source.current().as_ref())?;
+                    if let Some(compiled) = compiled {
+                        self.stats.run_virtual_pred_filter(
+                            state,
+                            win,
+                            id,
+                            self.file_row_offset,
+                            &compiled,
+                        )?;
+                    } else {
+                        let rows_in = win.sel.selected_count() as u64;
+                        self.stats.record_sample(id, rows_in, rows_in, rows_in, 0);
+                    }
+                }
+                FilterProg::VirtualColumn { id, target, filter } => {
+                    let rows_in = win.sel.selected_count() as u64;
+                    let start = Instant::now();
+                    let col = materialize_virtual_column(
+                        *target,
+                        state.row_group,
+                        self.file_row_offset,
+                        win.rg_start,
+                        win.sel.as_view(),
+                    )?;
+                    let mask = run_column_filter(&col, &IrType::Int64, None, filter.as_ref())?;
+                    if win.sel.is_all() {
+                        state.apply_window_mask(win, mask.mask())?;
+                    } else {
+                        state.apply_relative_mask(win, mask.mask())?;
+                    }
+                    self.stats
+                        .record_window_sample(win, *id, rows_in, rows_in, start);
                 }
                 FilterProg::Batch {
                     id,
                     columns,
                     filter,
                 } => {
-                    if !columns.virtual_cols.is_empty() {
-                        return crate::nyi("virtual columns in Filter::Batch execution");
-                    }
                     let FilterBinding::Batch {
                         schema,
                         col_indices,
@@ -1152,20 +1390,26 @@ impl FilterRuntime {
                     else {
                         return Err(ParquetError::general("Batch filter binding mismatch"));
                     };
-                    if !state.prepare_filter_columns(
-                        &self.chain,
-                        win,
-                        col_indices,
-                        true,
-                        2,
-                        pool.as_deref_mut(),
-                    )? {
+                    if !col_indices.is_empty()
+                        && !state.prepare_filter_columns(
+                            &self.chain,
+                            win,
+                            col_indices,
+                            true,
+                            2,
+                            pool.as_deref_mut(),
+                        )?
+                    {
                         win.mark_filters_done();
                         break;
                     }
                     let rows_in = win.sel.selected_count() as u64;
                     let start = Instant::now();
-                    let mut cols = Vec::with_capacity(col_indices.len());
+                    debug_assert_eq!(
+                        col_indices.len() + columns.virtual_cols.len(),
+                        schema.fields().len()
+                    );
+                    let mut cols = Vec::with_capacity(schema.fields().len());
                     for (&c, field) in col_indices.iter().zip(schema.fields()) {
                         let col = match &win.columns[c] {
                             WindowColumn::Dense(col) => {
@@ -1181,6 +1425,18 @@ impl FilterRuntime {
                             }
                         };
                         cols.push(col);
+                    }
+                    if !columns.virtual_cols.is_empty() {
+                        let view = win.sel.as_view();
+                        for &kind in &columns.virtual_cols {
+                            cols.push(materialize_virtual_column(
+                                kind,
+                                state.row_group,
+                                self.file_row_offset,
+                                win.rg_start,
+                                view,
+                            )?);
+                        }
                     }
                     let batch =
                         IrBatch::try_new(Arc::clone(schema), cols, win.sel.selected_count())?;

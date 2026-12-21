@@ -663,10 +663,6 @@ pub(crate) enum FilterProg {
         /// Target virtual column kind.
         target: VirtualColumnKind,
         /// Caller filter hook.
-        #[expect(
-            dead_code,
-            reason = "consumed by window-level virtual column filter execution"
-        )]
         filter: Arc<dyn ColumnFilter>,
     },
     /// Opaque multi-column batch filter hook.
