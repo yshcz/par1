@@ -221,30 +221,101 @@ impl VirtualColumnPlan {
         out: &mut Vec<IrColumn>,
     ) -> Result<()> {
         let view = selection.as_view();
-        let take = view.selected_count();
         let file_row_offset = self.file_row_offset(row_group);
         for (v_idx, &kind) in self.kinds().iter().enumerate() {
             let schema_col_idx = output_columns + v_idx;
-            let column = match kind {
-                VirtualColumnKind::RowGroupIndex => materialize_row_group_index(
-                    row_group,
-                    take,
-                    schema_col_idx,
-                    pool.as_deref_mut(),
-                )?,
-                VirtualColumnKind::RowNumber { offset } => {
-                    let base =
-                        checked_view_row_base(row_group, offset, file_row_offset, rg_start, view)?;
-                    let mut values = take_pooled_vec::<i64>(pool.as_deref_mut(), schema_col_idx);
-                    values.reserve(take);
-                    append_row_numbers(base, view, &mut values);
-                    debug_assert_eq!(values.len(), take);
-                    IrColumn::try_new(IrData::from_scalar(IrBuf::from_vec(values)), 0, take, None)?
-                }
-            };
+            let column = materialize_virtual_column_pooled(
+                kind,
+                row_group,
+                file_row_offset,
+                rg_start,
+                view,
+                schema_col_idx,
+                pool.as_deref_mut(),
+            )?;
             out.push(column);
         }
         Ok(())
+    }
+}
+
+/// Materializes one virtual `Int64` column for the selected rows of `view`
+/// inside a window starting at `rg_start` in `row_group`.
+pub(crate) fn materialize_virtual_column(
+    kind: VirtualColumnKind,
+    row_group: usize,
+    file_row_offset: i64,
+    rg_start: usize,
+    view: SelectionView<'_>,
+) -> Result<IrColumn> {
+    materialize_virtual_column_pooled(kind, row_group, file_row_offset, rg_start, view, 0, None)
+}
+
+/// Validates that `row_group` fits in `i64` for `VirtualColumn::RowGroupIndex`.
+#[inline]
+pub(crate) fn checked_row_group_index(row_group: usize) -> Result<i64> {
+    i64::try_from(row_group).map_err(|_| row_group_index_overflow(row_group))
+}
+
+/// Validates that `offset + file_row_offset + rg_start + (bounds.end - 1)`
+/// fits in `i64` and returns `Ok(Some(offset + file_row_offset + rg_start))`
+/// for zero-allocation window predicate evaluation, or `Ok(None)` when `view`
+/// selects zero rows.
+///
+/// Adds `offset` before `rg_start` so negative `offset` values near
+/// `file_row_offset == i64::MAX` do not overflow when the shifted coordinate
+/// fits in `i64`.
+pub(crate) fn checked_window_row_base(
+    row_group: usize,
+    file_row_offset: i64,
+    offset: i64,
+    rg_start: usize,
+    view: SelectionView<'_>,
+) -> Result<Option<i64>> {
+    let Some(bounds) = view.selected_bounds() else {
+        return Ok(None);
+    };
+    let win_start = i64::try_from(rg_start).map_err(|_| row_number_overflow(row_group))?;
+    let base = offset
+        .checked_add(file_row_offset)
+        .and_then(|start| start.checked_add(win_start))
+        .ok_or_else(|| row_number_overflow(row_group))?;
+    let max_rel = i64::try_from(bounds.end - 1).map_err(|_| row_number_overflow(row_group))?;
+    if base.checked_add(max_rel).is_none() {
+        return Err(row_number_overflow(row_group));
+    }
+    Ok(Some(base))
+}
+
+fn materialize_virtual_column_pooled(
+    kind: VirtualColumnKind,
+    row_group: usize,
+    file_row_offset: i64,
+    rg_start: usize,
+    view: SelectionView<'_>,
+    schema_col_idx: usize,
+    pool: Option<&mut BufPool>,
+) -> Result<IrColumn> {
+    let take = view.selected_count();
+    match kind {
+        VirtualColumnKind::RowGroupIndex => {
+            materialize_row_group_index(row_group, take, schema_col_idx, pool)
+        }
+        VirtualColumnKind::RowNumber { offset } => {
+            let base = checked_window_row_base(row_group, file_row_offset, offset, rg_start, view)?;
+            let mut values = take_pooled_vec::<i64>(pool, schema_col_idx);
+            if let Some(base) = base {
+                values.reserve(take);
+                append_row_numbers(base, view, &mut values);
+            }
+            debug_assert_eq!(values.len(), take);
+            Ok(IrColumn::try_new(
+                IrData::from_scalar(IrBuf::from_vec(values)),
+                0,
+                take,
+                None,
+            )?)
+        }
     }
 }
 
@@ -265,7 +336,7 @@ fn materialize_row_group_index(
     schema_col_idx: usize,
     pool: Option<&mut BufPool>,
 ) -> Result<IrColumn> {
-    let rg = i64::try_from(row_group).map_err(|_| row_group_index_overflow(row_group))?;
+    let rg = checked_row_group_index(row_group)?;
     let mut values = take_pooled_vec::<i64>(pool, schema_col_idx);
     values.resize(take, rg);
     Ok(IrColumn::try_new(
@@ -274,28 +345,6 @@ fn materialize_row_group_index(
         take,
         None,
     )?)
-}
-
-fn checked_view_row_base(
-    row_group: usize,
-    offset: i64,
-    file_row_offset: i64,
-    rg_start: usize,
-    view: SelectionView<'_>,
-) -> Result<i64> {
-    let Some(bounds) = view.selected_bounds() else {
-        return Ok(0);
-    };
-    let win_start = i64::try_from(rg_start).map_err(|_| row_number_overflow(row_group))?;
-    let base = offset
-        .checked_add(file_row_offset)
-        .and_then(|start| start.checked_add(win_start))
-        .ok_or_else(|| row_number_overflow(row_group))?;
-    let max_rel = i64::try_from(bounds.end - 1).map_err(|_| row_number_overflow(row_group))?;
-    if base.checked_add(max_rel).is_none() {
-        return Err(row_number_overflow(row_group));
-    }
-    Ok(base)
 }
 
 #[inline]
@@ -318,4 +367,119 @@ fn row_group_index_overflow(row_group: usize) -> ParquetError {
     ParquetError::general_fmt(format_args!(
         "Row group index {row_group} exceeds i64::MAX for VirtualColumn::RowGroupIndex"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use par1_format::errors::ParquetErrorKind;
+    use par1_ir::bitmap::BitBuilder;
+
+    use super::{checked_row_group_index, checked_window_row_base, materialize_virtual_column};
+    use crate::selection::{SelectionView, WindowSelection};
+    use crate::settings::VirtualColumnKind;
+
+    #[test]
+    fn checked_window_row_base_adds_negative_offset_before_window_start() {
+        // `file_row_offset + rg_start` would overflow `i64::MAX`, while
+        // `offset + file_row_offset + rg_start + max_rel` stays in `i64`.
+        assert_eq!(
+            checked_window_row_base(0, i64::MAX - 2, -20, 10, SelectionView::All(5)).unwrap(),
+            Some(i64::MAX - 12)
+        );
+        assert_eq!(
+            checked_window_row_base(0, i64::MAX, -20, 10, SelectionView::All(5)).unwrap(),
+            Some(i64::MAX - 10)
+        );
+        // Exact `i64::MAX` boundary succeeds for 1 row and rejects 2 rows.
+        assert_eq!(
+            checked_window_row_base(0, i64::MAX, -10, 10, SelectionView::All(1)).unwrap(),
+            Some(i64::MAX)
+        );
+        let err = checked_window_row_base(0, i64::MAX, -10, 10, SelectionView::All(2)).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::General(_)));
+
+        // `i64::MIN` boundary succeeds without underflow.
+        assert_eq!(
+            checked_window_row_base(0, 0, i64::MIN, 0, SelectionView::All(3)).unwrap(),
+            Some(i64::MIN)
+        );
+
+        // Empty selection returns `Ok(None)` without overflow checks.
+        assert_eq!(
+            checked_window_row_base(0, i64::MAX, 100, 0, SelectionView::Empty(5)).unwrap(),
+            None
+        );
+
+        // Masked view checks only `bounds.end - 1` (last selected row).
+        let mut bb = BitBuilder::new(8);
+        for i in 0..8 {
+            bb.append(i == 2 || i == 4);
+        }
+        let sel = WindowSelection::from_mask(bb.finish_bit_buf().mask());
+        // Last selected index is 4; `i64::MAX - 4 + 4 == i64::MAX`.
+        assert_eq!(
+            checked_window_row_base(0, i64::MAX - 4, 0, 0, sel.as_view()).unwrap(),
+            Some(i64::MAX - 4)
+        );
+        let err = checked_window_row_base(0, i64::MAX - 3, 0, 0, sel.as_view()).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::General(_)));
+    }
+
+    #[test]
+    fn materialize_virtual_column_handles_offsets_masks_and_row_group_bounds() {
+        let mut bb = BitBuilder::new(6);
+        for keep in [false, true, false, true, true, false] {
+            bb.append(keep);
+        }
+        let sel = WindowSelection::from_mask(bb.finish_bit_buf().mask());
+
+        let rn = materialize_virtual_column(
+            VirtualColumnKind::RowNumber { offset: -20 },
+            0,
+            i64::MAX - 2,
+            10,
+            sel.as_view(),
+        )
+        .unwrap();
+        assert_eq!(
+            rn.as_scalar_slice::<i64>().unwrap(),
+            &[i64::MAX - 11, i64::MAX - 9, i64::MAX - 8]
+        );
+
+        let rn_min = materialize_virtual_column(
+            VirtualColumnKind::RowNumber { offset: i64::MIN },
+            0,
+            0,
+            0,
+            sel.as_view(),
+        )
+        .unwrap();
+        assert_eq!(
+            rn_min.as_scalar_slice::<i64>().unwrap(),
+            &[i64::MIN + 1, i64::MIN + 3, i64::MIN + 4]
+        );
+
+        let empty_rn = materialize_virtual_column(
+            VirtualColumnKind::RowNumber { offset: i64::MAX },
+            0,
+            i64::MAX,
+            0,
+            SelectionView::Empty(4),
+        )
+        .unwrap();
+        assert_eq!(empty_rn.len(), 0);
+
+        let rg =
+            materialize_virtual_column(VirtualColumnKind::RowGroupIndex, 7, 0, 0, sel.as_view())
+                .unwrap();
+        assert_eq!(rg.as_scalar_slice::<i64>().unwrap(), &[7, 7, 7]);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let past_i32 = (i32::MAX as usize) + 5;
+            assert_eq!(checked_row_group_index(past_i32).unwrap(), past_i32 as i64);
+            let err = checked_row_group_index((i64::MAX as usize) + 1).unwrap_err();
+            assert!(matches!(err.kind(), ParquetErrorKind::General(_)));
+        }
+    }
 }
