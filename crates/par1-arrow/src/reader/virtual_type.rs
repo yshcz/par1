@@ -39,9 +39,6 @@ use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType};
 use arrow_schema::{ArrowError, DataType, Field};
 use par1_format::errors::{ParquetError, Result};
 
-/// Prefix shared by Parquet virtual column extension type names.
-const VIRTUAL_PREFIX: &str = "parquet.virtual.";
-
 fn deserialize_virtual_metadata(
     metadata: Option<&str>,
 ) -> std::result::Result<&'static str, ArrowError> {
@@ -148,9 +145,7 @@ impl_virtual_extension_type!(RowGroupIndex, "parquet.virtual.row_group_index");
 /// `.with_extension_type(RowGroupIndex)` satisfy `is_virtual_column` and
 /// convert via `VirtualColumn::try_from(&field)`.
 pub fn is_virtual_column(field: &Field) -> bool {
-    field
-        .extension_type_name()
-        .is_some_and(|name| name.starts_with(VIRTUAL_PREFIX))
+    crate::schema::arrow_to_ir::is_virtual_extension_field(field)
 }
 
 /// Validated kind of a `parquet.virtual.*` Arrow field.

@@ -25,7 +25,9 @@ use par1_ir::schema::{self as ir, LeafLookup};
 pub use embedded::decode_arrow_schema;
 pub use par1_ir::schema::{FieldMatching, LossyTarget, MAX_NESTING_DEPTH};
 
-use super::arrow_to_ir::{hint_schema_from_arrow, ir_time, schema_from_arrow};
+use super::arrow_to_ir::{
+    hint_schema_from_arrow, ir_time, reject_virtual_columns_in_schema, schema_from_arrow,
+};
 use super::ir_to_arrow::field_to_arrow;
 use super::write::ARROW_SCHEMA_META_KEY;
 
@@ -248,6 +250,10 @@ impl ArrowSchemaMapping {
                 .collect::<Vec<_>>(),
             metadata,
         ));
+        debug_assert!(
+            reject_virtual_columns_in_schema(&schema).is_ok(),
+            "physical ArrowSchemaMapping schema must not contain parquet.virtual.* extension fields"
+        );
         let mut leaf_info = vec![None; inner.num_parquet_leaves()];
         for (root, field) in fields.iter().enumerate() {
             record_leaves(field, root, &mut leaf_info);
@@ -352,9 +358,10 @@ pub(crate) fn embedded_hint_schema(key_values: &[KeyValue]) -> Option<ir_read::H
 /// `ipc` feature is enabled, the last `ARROW:schema` entry in
 /// `key_value_metadata` is decoded and applied as a type/metadata hint
 /// wherever it is compatible with `schema`; incompatible or malformed hints
-/// are ignored. The returned [`ArrowSchemaMapping`] provides the resolved
-/// Arrow schema, per-field [`ParquetField`] assembly trees, and leaf lookup
-/// methods.
+/// are ignored, and any `parquet.virtual.*` extension metadata carried by
+/// embedded fields is stripped so physical columns are never tagged as
+/// virtual. The returned [`ArrowSchemaMapping`] provides the resolved Arrow
+/// schema, per-field [`ParquetField`] assembly trees, and leaf lookup methods.
 pub fn parquet_to_arrow(
     schema: &SchemaDescriptor,
     key_value_metadata: Option<&[KeyValue]>,
@@ -384,13 +391,16 @@ pub fn parquet_to_arrow(
 /// Supports projecting a subset of fields, renaming fields (when matching by
 /// `FieldId` or `Position`), and requesting compatible Arrow representations
 /// (such as `Utf8View` for Parquet UTF-8 columns). Returns
-/// [`ParquetErrorKind::InvalidInput`] if a requested field cannot be matched
-/// or has an Arrow type incompatible with the underlying Parquet column.
+/// [`ParquetErrorKind::InvalidInput`] if `requested` contains any top-level or
+/// nested `parquet.virtual.*` virtual column field, or if a requested field
+/// cannot be matched or has an Arrow type incompatible with the underlying
+/// Parquet column.
 pub fn parquet_to_arrow_requested(
     schema: &SchemaDescriptor,
     requested: &Schema,
     matching: FieldMatching,
 ) -> Result<ArrowSchemaMapping> {
+    reject_virtual_columns_in_schema(requested)?;
     let ir_requested = schema_from_arrow(requested).map_err(|err| {
         if matches!(err.kind(), ParquetErrorKind::NYI(_)) {
             ParquetError::invalid_input(err.to_string())
@@ -400,4 +410,222 @@ pub fn parquet_to_arrow_requested(
     })?;
     let mapping = ir_read::parquet_to_requested(schema, &ir_requested, matching)?;
     ArrowSchemaMapping::from_ir(mapping)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+    use arrow_schema::{DataType, Field, Fields, Schema};
+    use par1_format::errors::ParquetErrorKind;
+
+    use super::*;
+    use crate::schema::{PARQUET_FIELD_ID_META_KEY, arrow_to_parquet_schema};
+
+    fn with_field_id(mut field: Field, id: &str) -> Field {
+        let mut meta = field.metadata().clone();
+        meta.insert(PARQUET_FIELD_ID_META_KEY.to_owned(), id.to_owned());
+        field = field.with_metadata(meta);
+        field
+    }
+
+    fn virtual_field(name: &str, data_type: DataType, ext_name: &str) -> Field {
+        Field::new(name, data_type, false).with_metadata(HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), ext_name.to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+        ]))
+    }
+
+    fn uuid_field(name: &str) -> Field {
+        Field::new(name, DataType::FixedSizeBinary(16), true).with_metadata(HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), "arrow.uuid".to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), "v1".to_owned()),
+        ]))
+    }
+
+    #[test]
+    fn parquet_to_arrow_requested_rejects_virtual_columns_across_matching_modes() {
+        let physical = Schema::new(vec![
+            with_field_id(Field::new("id", DataType::Int64, false), "1"),
+            with_field_id(Field::new("_pos", DataType::Int64, false), "2"),
+            with_field_id(
+                Field::new(
+                    "meta",
+                    DataType::Struct(Fields::from(vec![
+                        with_field_id(Field::new("tag", DataType::Utf8, true), "4"),
+                        with_field_id(Field::new("_nested", DataType::Int64, false), "5"),
+                    ])),
+                    true,
+                ),
+                "3",
+            ),
+            with_field_id(Field::new("uuid", DataType::FixedSizeBinary(16), true), "6"),
+        ]);
+        let pq_schema = arrow_to_parquet_schema(&physical, false, None).unwrap();
+
+        for matching in [
+            FieldMatching::Name,
+            FieldMatching::FieldId,
+            FieldMatching::Position,
+        ] {
+            // Top-level virtual column matching physical name, field_id, and position is still rejected.
+            let top_rn = Schema::new(vec![
+                with_field_id(Field::new("id", DataType::Int64, false), "1"),
+                with_field_id(
+                    virtual_field("_pos", DataType::Int64, "parquet.virtual.row_number"),
+                    "2",
+                ),
+            ]);
+            let err = parquet_to_arrow_requested(&pq_schema, &top_rn, matching).unwrap_err();
+            assert!(
+                matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+                "expected InvalidInput for {matching:?}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("_pos"), "{msg}");
+            assert!(msg.contains("parquet.virtual.row_number"), "{msg}");
+            assert!(msg.contains("ScanOptions::with_virtual_column"), "{msg}");
+
+            // Unknown parquet.virtual.* extension is also rejected.
+            let unknown = Schema::new(vec![with_field_id(
+                virtual_field("_file", DataType::Utf8, "parquet.virtual.file_name"),
+                "1",
+            )]);
+            let err = parquet_to_arrow_requested(&pq_schema, &unknown, matching).unwrap_err();
+            assert!(
+                matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+                "expected InvalidInput for {matching:?}, got {err:?}"
+            );
+            assert!(err.to_string().contains("parquet.virtual.file_name"));
+
+            // Nested struct child with parquet.virtual.* is rejected.
+            let nested = Schema::new(vec![
+                with_field_id(Field::new("id", DataType::Int64, false), "1"),
+                with_field_id(Field::new("_pos", DataType::Int64, false), "2"),
+                with_field_id(
+                    Field::new(
+                        "meta",
+                        DataType::Struct(Fields::from(vec![
+                            with_field_id(Field::new("tag", DataType::Utf8, true), "4"),
+                            with_field_id(
+                                virtual_field(
+                                    "_nested",
+                                    DataType::Int64,
+                                    "parquet.virtual.row_group_index",
+                                ),
+                                "5",
+                            ),
+                        ])),
+                        true,
+                    ),
+                    "3",
+                ),
+            ]);
+            let err = parquet_to_arrow_requested(&pq_schema, &nested, matching).unwrap_err();
+            assert!(
+                matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+                "expected InvalidInput for {matching:?}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("_nested"), "{msg}");
+            assert!(msg.contains("parquet.virtual.row_group_index"), "{msg}");
+
+            // Non-virtual Arrow extensions pass through cleanly.
+            let with_uuid = Schema::new(vec![
+                with_field_id(Field::new("id", DataType::Int64, false), "1"),
+                with_field_id(Field::new("_pos", DataType::Int64, false), "2"),
+                with_field_id(
+                    Field::new(
+                        "meta",
+                        DataType::Struct(Fields::from(vec![with_field_id(
+                            Field::new("tag", DataType::Utf8, true),
+                            "4",
+                        )])),
+                        true,
+                    ),
+                    "3",
+                ),
+                with_field_id(uuid_field("uuid"), "6"),
+            ]);
+            let mapped = parquet_to_arrow_requested(&pq_schema, &with_uuid, matching).unwrap();
+            let uuid_out = mapped.schema().field(3);
+            assert_eq!(uuid_out.extension_type_name(), Some("arrow.uuid"));
+            assert_eq!(uuid_out.extension_type_metadata(), Some("v1"));
+        }
+    }
+
+    #[cfg(feature = "ipc")]
+    #[test]
+    fn parquet_to_arrow_embedded_schema_strips_virtual_extensions_and_keeps_sibling_hints() {
+        use crate::schema::arrow_to_ir::is_virtual_extension_field;
+        use crate::schema::embed_arrow_schema;
+
+        let pos_field = Field::new("_pos", DataType::Int64, false).with_metadata(HashMap::from([
+            (
+                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                "parquet.virtual.row_number".to_owned(),
+            ),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+            ("custom.pos".to_owned(), "keep".to_owned()),
+        ]));
+
+        let embedded = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+            pos_field,
+            uuid_field("uuid"),
+            Field::new(
+                "meta",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("tag", DataType::LargeUtf8, true),
+                    virtual_field("_rg", DataType::Int64, "parquet.virtual.row_group_index"),
+                ])),
+                true,
+            ),
+        ]);
+        let pq_schema = arrow_to_parquet_schema(&embedded, false, None).unwrap();
+        let mut kv = None;
+        embed_arrow_schema(&embedded, &mut kv);
+
+        let mapped =
+            parquet_to_arrow(&pq_schema, kv.as_deref(), &ArrowSchemaOptions::default()).unwrap();
+        let out = mapped.schema();
+
+        // Sibling embedded hints still apply.
+        assert_eq!(out.field(1).data_type(), &DataType::Utf8View);
+
+        // Top-level physical _pos has virtual extension metadata stripped while keeping other metadata.
+        let pos_out = out.field(2);
+        assert_eq!(pos_out.name(), "_pos");
+        assert!(!is_virtual_extension_field(pos_out));
+        assert!(!pos_out.metadata().contains_key(EXTENSION_TYPE_NAME_KEY));
+        assert!(!pos_out.metadata().contains_key(EXTENSION_TYPE_METADATA_KEY));
+        assert_eq!(
+            pos_out.metadata().get("custom.pos").map(String::as_str),
+            Some("keep")
+        );
+
+        // Non-virtual extension passes through untouched.
+        let uuid_out = out.field(3);
+        assert_eq!(uuid_out.extension_type_name(), Some("arrow.uuid"));
+        assert_eq!(uuid_out.extension_type_metadata(), Some("v1"));
+
+        // Nested struct retains LargeUtf8 sibling hint and strips virtual extension metadata.
+        let DataType::Struct(meta_children) = out.field(4).data_type() else {
+            panic!("expected struct");
+        };
+        assert_eq!(meta_children[0].data_type(), &DataType::LargeUtf8);
+        assert!(!is_virtual_extension_field(&meta_children[1]));
+        assert!(
+            !meta_children[1]
+                .metadata()
+                .contains_key(EXTENSION_TYPE_NAME_KEY)
+        );
+        assert!(
+            !meta_children[1]
+                .metadata()
+                .contains_key(EXTENSION_TYPE_METADATA_KEY)
+        );
+    }
 }
