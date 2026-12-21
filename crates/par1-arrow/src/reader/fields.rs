@@ -602,8 +602,10 @@ impl ParquetFile {
     /// unsupported Arrow subtrees (such as unions) while applying compatible
     /// leaf types, schema metadata, and field metadata (for example
     /// `PARQUET:field_id` on Parquet files written without Thrift field ids)
-    /// to matching sibling fields. Any prior embedded `ARROW:schema` hint is
-    /// replaced by `hint`.
+    /// to matching sibling fields. Authoritative Parquet metadata—including
+    /// Thrift `PARQUET:field_id` values and file key-value metadata—takes
+    /// precedence over omitted or conflicting entries in `hint`. Any prior
+    /// embedded `ARROW:schema` hint is replaced by `hint`.
     pub fn with_schema_hint(&self, hint: SchemaRef) -> Result<Self> {
         let hint = hint_schema_from_arrow(&hint)?;
         Self::from_native(self.native.with_hint_schema(&hint)?)
@@ -1081,6 +1083,224 @@ mod tests {
         assert!(
             matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
             "expected InvalidInput for deep hint, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn with_schema_hint_preserves_thrift_field_ids_over_omitted_or_conflicting_hints() {
+        let meta_fields =
+            Fields::from(vec![Field::new("tag", DataType::Utf8, true).with_metadata(
+                HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_owned(), "31".to_owned())]),
+            )]);
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_owned(),
+                "10".to_owned(),
+            )])),
+            Field::new("name", DataType::Utf8, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_owned(),
+                "20".to_owned(),
+            )])),
+            Field::new("meta", DataType::Struct(meta_fields.clone()), true).with_metadata(
+                HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_owned(), "30".to_owned())]),
+            ),
+            Field::new("no_id", DataType::Int64, true),
+        ]));
+        let meta_array = StructArray::try_new(
+            meta_fields,
+            vec![Arc::new(StringArray::from(vec![Some("alpha"), None]))],
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            input_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec![Some("alice"), Some("bob")])),
+                Arc::new(meta_array),
+                Arc::new(Int64Array::from(vec![Some(100), None])),
+            ],
+        )
+        .unwrap();
+        let bytes = write_parquet_file(&batch, true);
+
+        let file = ParquetFile::open(
+            &bytes,
+            OpenOptions::new().with_footer_mode(FooterMode::Lazy),
+        )
+        .unwrap();
+        assert_eq!(
+            file.parquet_schema().column(0).primitive().field_id(),
+            Some(10)
+        );
+        assert_eq!(
+            file.parquet_schema().column(1).primitive().field_id(),
+            Some(20)
+        );
+        assert_eq!(
+            file.parquet_schema().column(2).primitive().field_id(),
+            Some(31)
+        );
+        assert_eq!(file.parquet_schema().column(3).primitive().field_id(), None);
+        assert_eq!(
+            file.arrow_schema()
+                .field(2)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("30")
+        );
+
+        let hint = Arc::new(Schema::new(vec![
+            // Omit PARQUET:field_id while attaching custom hint metadata.
+            Field::new("id", DataType::Int64, false)
+                .with_metadata(HashMap::from([("custom.id".to_owned(), "kept".to_owned())])),
+            // Specify a conflicting PARQUET:field_id alongside Utf8View and custom metadata.
+            Field::new("name", DataType::Utf8View, true).with_metadata(HashMap::from([
+                (PARQUET_FIELD_ID_META_KEY.to_owned(), "999".to_owned()),
+                ("custom.name".to_owned(), "yes".to_owned()),
+            ])),
+            // Conflicting PARQUET:field_id on struct, omitted PARQUET:field_id on child + LargeUtf8.
+            Field::new(
+                "meta",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("tag", DataType::LargeUtf8, true)
+                        .with_metadata(HashMap::from([("custom.tag".to_owned(), "v1".to_owned())])),
+                ])),
+                true,
+            )
+            .with_metadata(HashMap::from([
+                (PARQUET_FIELD_ID_META_KEY.to_owned(), "300".to_owned()),
+                ("custom.meta".to_owned(), "struct".to_owned()),
+            ])),
+            // Attach PARQUET:field_id on a column that has no Thrift field_id.
+            Field::new("no_id", DataType::Int64, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_owned(),
+                "40".to_owned(),
+            )])),
+        ]));
+
+        let hinted = file.with_schema_hint(hint).unwrap();
+        assert_eq!(hinted.footer().decoded_chunk_count(), Some(0));
+
+        let schema = hinted.arrow_schema();
+        assert_eq!(
+            schema
+                .field(0)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("10")
+        );
+        assert_eq!(
+            schema
+                .field(0)
+                .metadata()
+                .get("custom.id")
+                .map(String::as_str),
+            Some("kept")
+        );
+
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8View);
+        assert_eq!(
+            schema
+                .field(1)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("20")
+        );
+        assert_eq!(
+            schema
+                .field(1)
+                .metadata()
+                .get("custom.name")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        assert_eq!(
+            schema
+                .field(2)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("30")
+        );
+        assert_eq!(
+            schema
+                .field(2)
+                .metadata()
+                .get("custom.meta")
+                .map(String::as_str),
+            Some("struct")
+        );
+        let DataType::Struct(meta_children) = schema.field(2).data_type() else {
+            panic!("expected struct field");
+        };
+        assert_eq!(meta_children[0].data_type(), &DataType::LargeUtf8);
+        assert_eq!(
+            meta_children[0]
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("31")
+        );
+        assert_eq!(
+            meta_children[0]
+                .metadata()
+                .get("custom.tag")
+                .map(String::as_str),
+            Some("v1")
+        );
+
+        assert_eq!(
+            schema
+                .field(3)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("40")
+        );
+
+        // LeafMapping reflects preserved Thrift field IDs and hinted Arrow leaf types.
+        assert_eq!(
+            hinted
+                .leaf_mapping()
+                .arrow_field_for_leaf(0)
+                .unwrap()
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("10")
+        );
+        let leaf1 = hinted.leaf_mapping().arrow_field_for_leaf(1).unwrap();
+        assert_eq!(leaf1.data_type(), &DataType::Utf8View);
+        assert_eq!(
+            leaf1
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("20")
+        );
+        let leaf2 = hinted.leaf_mapping().arrow_field_for_leaf(2).unwrap();
+        assert_eq!(leaf2.data_type(), &DataType::LargeUtf8);
+        assert_eq!(
+            leaf2
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("31")
+        );
+        assert_eq!(
+            hinted
+                .leaf_mapping()
+                .arrow_field_for_leaf(3)
+                .unwrap()
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("40")
         );
     }
 }
