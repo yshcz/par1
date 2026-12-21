@@ -47,6 +47,10 @@ macro_rules! check_module_paths {
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     let _: fn(&'static str) -> filter::ColumnSelector = filter::col;
+    let _: fn() -> reader::ColumnSelector = reader::row_number;
+    let _: fn() -> filter::ColumnSelector = filter::row_number;
+    let _: fn() -> reader::ColumnSelector = reader::row_group_index;
+    let _: fn() -> filter::ColumnSelector = filter::row_group_index;
     same_traits!(reader, filter; $column_filter, $batch_filter, DynamicFilter);
 
     same_types!(reader, io;
@@ -106,6 +110,10 @@ fn reader_root_paths() {
     );
     let _: fn(&'static str) -> par1::ColumnSelector = par1::col;
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
+    let _: fn() -> par1::ColumnSelector = par1::row_number;
+    let _: fn() -> reader::ColumnSelector = reader::row_number;
+    let _: fn() -> par1::ColumnSelector = par1::row_group_index;
+    let _: fn() -> reader::ColumnSelector = reader::row_group_index;
     same_traits!(par1, reader;
         AsyncReadAt, BatchFilter, ColumnFilter, DynamicFilter, IntoGroupRows, PageIndexProvider,
         ReadAt,
@@ -126,17 +134,37 @@ fn reader_root_paths() {
 
 #[test]
 fn reader_native_signatures() {
-    use par1::ir::schema::IrSchema;
+    use std::ops::Range;
+
+    use par1::ir::schema::{IrField, IrSchema};
 
     type Reader = par1::ParquetReader<File>;
     type DecodeBatch = par1::Result<par1::ScanPoll<IrBatch>>;
     type NextBatch = Option<par1::Result<IrBatch>>;
     let _: fn(&mut Reader) -> NextBatch = Reader::next;
     let _: fn(&mut par1::ParquetScan) -> DecodeBatch = par1::ParquetScan::poll_batch;
+    let _: fn(&par1::ParquetScan) -> par1::Result<Option<Range<u64>>> =
+        par1::ParquetScan::planned_row_range;
     let _: fn(&par1::ParquetFile, &IrSchema) -> par1::Result<par1::ParquetFile> =
         par1::ParquetFile::with_requested_schema;
+    let _: fn(&par1::ParquetFile, &IrSchema) -> par1::Result<par1::ParquetFile> =
+        par1::ParquetFile::with_schema_hint;
+    let _: fn(&par1::ParquetFooter, Range<u64>) -> par1::Result<Vec<usize>> =
+        par1::ParquetFooter::row_groups_in_byte_range;
+    let _: fn(&par1::RowGroup<'_>) -> Option<i64> = |rg| rg.compressed_size();
+    let _: fn(&par1::RowGroup<'_>) -> par1::Result<i64> = |rg| rg.row_index_offset();
     let _: fn(BitBuf) -> par1::Rows = par1::Rows::mask;
+    let _: fn([u64; 0]) -> par1::Rows = par1::Rows::exclude_indices;
+    let _: fn([Range<u64>; 0]) -> par1::Rows = par1::Rows::exclude_ranges;
+    let _: fn(BitBuf) -> par1::Rows = par1::Rows::exclude_mask;
     let _: fn(BitBuf) -> par1::GroupRows = par1::GroupRows::mask;
+    let _: fn([usize; 0]) -> par1::GroupRows = par1::GroupRows::exclude_indices;
+    let _: fn([Range<usize>; 0]) -> par1::GroupRows = par1::GroupRows::exclude_ranges;
+    let _: fn(BitBuf) -> par1::GroupRows = par1::GroupRows::exclude_mask;
+    let _: fn(&'static str, i64) -> par1::VirtualColumn =
+        par1::VirtualColumn::row_number_with_offset;
+    let _: fn(&par1::VirtualColumn) -> &IrField = par1::VirtualColumn::field;
+    let _: fn(&par1::VirtualColumn) -> Option<i64> = par1::VirtualColumn::row_number_offset;
     let _: fn(&par1::StatisticsConverter<'_>, &[usize]) -> par1::Result<IrColumn> =
         |stats, row_groups| stats.row_group_mins(row_groups);
 }

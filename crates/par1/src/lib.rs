@@ -130,9 +130,12 @@
 //! ```
 //!
 //! To reuse the footer and schema, open a [`ParquetFile`] once and call
-//! [`ParquetFile::scan`] for each set of [`ScanOptions`]. For parallel reads,
-//! assign disjoint row groups to each scan with [`Rows::row_groups`]. For
-//! parallel writes, use [`ParquetWriter::column_encoders`].
+//! [`ParquetFile::scan`] for each set of [`ScanOptions`]. Scans can select or
+//! exclude rows via [`Rows`] (such as [`Rows::row_groups`] for parallel reads
+//! or [`Rows::exclude_indices`]), synthesize [`VirtualColumn`]s, filter on
+//! [`row_number`] and [`row_group_index`], and inspect remaining bounds with
+//! [`ParquetScan::planned_row_range`]. For parallel writes, use
+//! [`ParquetWriter::column_encoders`].
 //!
 //! # Apache Arrow interoperability
 //!
@@ -237,7 +240,10 @@ pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 pub use par1_io as io;
 pub use par1_io::{AsyncReadAt, AsyncWriteSink, IoFuture, IoHints, ReadAt, WriteFuture};
 pub use par1_ir as ir;
-pub use par1_ir::pred::{ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col};
+pub use par1_ir::pred::{
+    ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col, row_group_index,
+    row_number,
+};
 pub use par1_ir::schema::FieldMatching;
 #[cfg(feature = "kernel")]
 pub use par1_kernel as kernel;
@@ -417,11 +423,17 @@ mod reader_tests {
             ParquetFooter::metadata_loader;
         let _: fn(ParquetFooter, SchemaOptions) -> Result<ParquetFile> = ParquetFile::from_footer;
         let _: fn(&ParquetFile) -> &ParquetFooter = ParquetFile::footer;
+        let _: fn(&ParquetFooter, std::ops::Range<u64>) -> Result<Vec<usize>> =
+            ParquetFooter::row_groups_in_byte_range;
         let _: fn(&ParquetFile, usize) -> Result<RowGroup<'_>> = ParquetFile::row_group;
+        let _: fn(&RowGroup<'_>) -> Option<i64> = |rg| rg.compressed_size();
+        let _: fn(&RowGroup<'_>) -> Result<i64> = |rg| rg.row_index_offset();
         let _: for<'a> fn(&'a RowGroup<'a>, &'static str) -> Result<ColumnChunk<'a>> =
             |rg, sel| rg.column(sel);
         let _: fn(&ParquetFile) -> &LeafMapping = ParquetFile::leaf_mapping;
         let _: fn(&ParquetFile) -> u64 = ParquetFile::file_size;
+        let _: fn(&ParquetFile, &ir::IrSchema) -> Result<ParquetFile> =
+            ParquetFile::with_schema_hint;
         let _: fn(_, u64, SchemaOptions) -> Result<ParquetFile> = ParquetFile::from_metadata;
         let _: fn(&ParquetFile, ScanOptions) -> Result<ParquetScan> = ParquetFile::scan;
         let _: fn(u64, OpenOptions) -> MetadataLoader = MetadataLoader::new;
@@ -445,6 +457,9 @@ mod reader_tests {
         let _: fn() -> O = O::new;
         let _: fn(O, Columns) -> O = O::with_columns;
         let _: fn(O, Vec<VirtualColumn>) -> O = O::with_virtual_columns;
+        let _: fn(&'static str, i64) -> VirtualColumn = VirtualColumn::row_number_with_offset;
+        let _: fn(&VirtualColumn) -> &ir::IrField = VirtualColumn::field;
+        let _: fn(&VirtualColumn) -> Option<i64> = VirtualColumn::row_number_offset;
         let _: fn(O, Rows) -> O = O::with_rows;
         let _: fn(O, Filter) -> O = O::with_filter;
         let _: fn(O, ColumnCondition) -> O = O::with_filter;
@@ -453,8 +468,14 @@ mod reader_tests {
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
         let _: fn(O, IoHints) -> O = O::with_io_hints;
         let _: fn() -> Rows = Rows::all;
+        let _: fn([u64; 0]) -> Rows = Rows::exclude_indices;
+        let _: fn([std::ops::Range<u64>; 0]) -> Rows = Rows::exclude_ranges;
+        let _: fn(ir::BitBuf) -> Rows = Rows::exclude_mask;
         let _: fn() -> RowsBuilder = Rows::builder;
         let _: fn() -> GroupRows = GroupRows::all;
+        let _: fn([usize; 0]) -> GroupRows = GroupRows::exclude_indices;
+        let _: fn([std::ops::Range<usize>; 0]) -> GroupRows = GroupRows::exclude_ranges;
+        let _: fn(ir::BitBuf) -> GroupRows = GroupRows::exclude_mask;
         fn assert_into_group_rows<T: IntoGroupRows>() {}
         assert_into_group_rows::<GroupRows>();
 
@@ -465,6 +486,7 @@ mod reader_tests {
         let _: fn(&mut S) -> Result<ScanPoll<ir::IrBatch>> = S::poll_batch;
         let _: fn(&mut S, &mut Option<ir::IrBatch>) -> Result<ScanPoll<()>> = S::poll_batch_into;
         let _: fn(&S) -> Option<usize> = S::peek_row_group_index;
+        let _: fn(&S) -> Result<Option<std::ops::Range<u64>>> = S::planned_row_range;
         let _: fn(&S) -> MemoryUsage = S::memory_usage;
         let _: fn() -> RequestId = RequestId::fresh;
         let _ = (
@@ -479,6 +501,8 @@ mod reader_tests {
         // Filters and pruning.
         let _: Option<(ColumnSelector, Predicate, ColumnCondition, ScalarValue)> = None;
         let _: fn(&'static str) -> ColumnSelector = col;
+        let _: fn() -> ColumnSelector = row_number;
+        let _: fn() -> ColumnSelector = row_group_index;
         let _: Option<(&dyn ColumnFilter, &dyn BatchFilter)> = None;
         let _: Option<(&dyn DynamicFilter, &dyn PageIndexProvider)> = None;
         type IndexTargets<'a> = &'a [(usize, usize, PageIndexKind)];

@@ -25,7 +25,11 @@ use super::{
 /// bitmask across all rows referencing that dictionary, combining it with
 /// [`Self::passes_null`] for null keys. Implementations must therefore
 /// evaluate each element independently of row position or batch length and
-/// agree with [`Self::passes_null`] on NULL entries.
+/// agree with [`Self::passes_null`] on NULL entries. When targeting a virtual
+/// column ([`row_number`](super::row_number),
+/// [`row_group_index`](super::row_group_index), or a registered
+/// [`VirtualColumn`]), `values` is a non-null
+/// [`Int64Array`](arrow_array::Int64Array).
 pub trait ArrayFilter: Send + Sync {
     /// Returns one bit per input element; a NULL entry in the returned mask
     /// does not pass.
@@ -38,10 +42,14 @@ pub trait ArrayFilter: Send + Sync {
 }
 
 /// Opaque multi-column filter hook evaluated over a projected Arrow
-/// [`RecordBatch`] whose columns are ordered according to the read schema.
+/// [`RecordBatch`].
 ///
-/// Any closure `Fn(&RecordBatch) -> Result<BooleanArray> + Send + Sync`
-/// implements `BatchFilter` via the blanket implementation below.
+/// Selected physical columns appear first in read-schema order, followed by
+/// any selected virtual columns (from [`Columns::names`] or
+/// [`Columns::Selectors`], such as `Columns::from([col("id"), row_number()])`)
+/// in first-appearance selection order. Any closure
+/// `Fn(&RecordBatch) -> Result<BooleanArray> + Send + Sync` implements
+/// `BatchFilter` via the blanket implementation below.
 pub trait BatchFilter: Send + Sync {
     /// Returns one bit per input row; a NULL entry in the returned mask does
     /// not pass.
@@ -64,14 +72,30 @@ where
 /// [`ScanOptions::with_filter`](super::ScanOptions::with_filter) or
 /// [`ScanOptions::with_filters`](super::ScanOptions::with_filters). Structured
 /// [`Filter::Pred`] and [`Filter::Dynamic`] predicates participate in metadata
-/// pruning (statistics, Bloom filters, and page indexes) and page-level
-/// evaluation; [`Filter::Column`] and [`Filter::Batch`] run opaque Arrow hooks
-/// during row-window evaluation.
+/// pruning (row-group statistics, Bloom filters, page indexes, and zero-I/O
+/// virtual-column pruning) and page-level evaluation; [`Filter::Column`] and
+/// [`Filter::Batch`] run opaque Arrow hooks during row-window evaluation.
+///
+/// Filters may target physical columns (`col("score")`,
+/// [`ColumnSelector::path`], [`ColumnSelector::field_id`],
+/// [`ColumnSelector::leaf`]) or virtual columns via
+/// [`row_number`](super::row_number),
+/// [`row_group_index`](super::row_group_index), or a registered
+/// [`VirtualColumn`]'s name. Explicit [`row_number`](super::row_number) always
+/// addresses 0-based file coordinates, whereas `col(name)` on a registered
+/// [`VirtualColumn::RowNumber`] applies its configured `offset` (ambiguous
+/// names matching both a physical and virtual column fail scan construction).
+/// In [`Filter::Batch`], [`Columns::All`] remains physical-only, while
+/// [`Columns::names`] and [`Columns::Selectors`] may select pure-virtual or
+/// mixed physical and virtual columns.
 ///
 /// ```
-/// use par1_arrow::reader::{ScanOptions, col};
+/// use par1_arrow::reader::{ScanOptions, col, row_group_index, row_number};
 ///
-/// let _options = ScanOptions::new().with_filter(col("id").eq(42i64));
+/// let _options = ScanOptions::new()
+///     .with_filter(col("id").eq(42i64))
+///     .with_filter(row_number().between(0i64, 999i64))
+///     .with_filter(row_group_index().is_in([0i64, 2i64]));
 /// ```
 #[derive(Clone)]
 #[non_exhaustive]
@@ -179,13 +203,27 @@ impl fmt::Debug for Filter {
 /// chunks, appended in registration order after the projected physical
 /// columns.
 ///
-/// Coordinates are file-global and 0-based (shifted by `offset` for
-/// [`Self::RowNumber`]), derived from the file's row-group metadata regardless
-/// of pruning, [`Rows`] subsetting or reordering, or row selections. Values are
-/// always non-null; the field's name, nullability flag, and metadata (such as
-/// `parquet.virtual.*` extension metadata or `PARQUET:field_id`) are preserved
-/// in the output schema, while its [`DataType`] must be [`DataType::Int64`] for
-/// both [`Self::RowNumber`] and [`Self::RowGroupIndex`].
+/// Underlying coordinates are file-global and 0-based, derived from the file's
+/// row-group metadata regardless of pruning, [`Rows`] subsetting or reordering,
+/// or row selections. For [`Self::RowNumber`], `offset` shifts only the
+/// materialized row-number values (`offset + file_row_offset + row_in_group`),
+/// while [`Rows`] and
+/// [`ParquetScan::planned_row_range`](super::ParquetScan::planned_row_range)
+/// coordinates remain 0-based. Any signed `i64` `offset` (including negative
+/// values) is permitted as long as every planned row's shifted value stays
+/// within `i64::MIN..=i64::MAX`.
+///
+/// Values are always non-null; the field's name, nullability flag, and metadata
+/// (such as `parquet.virtual.*` extension metadata or `PARQUET:field_id`) are
+/// preserved in the output schema, while its [`DataType`] must be
+/// [`DataType::Int64`] for both [`Self::RowNumber`] and
+/// [`Self::RowGroupIndex`]. Fields tagged with
+/// [`RowNumber`](super::RowNumber) or [`RowGroupIndex`](super::RowGroupIndex)
+/// extension metadata convert directly via `TryFrom<&FieldRef>`. Registered
+/// virtual columns can also be filtered by name via [`col`](super::col)
+/// (applying any configured `offset`), or unprojected via
+/// [`row_number`](super::row_number) and
+/// [`row_group_index`](super::row_group_index).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {
@@ -208,7 +246,7 @@ impl VirtualColumn {
     }
 
     /// Names a non-null virtual row-number column (`DataType::Int64`) shifted
-    /// by `offset`.
+    /// by signed `offset` (`offset + file_row_index`).
     pub fn row_number_with_offset(name: impl Into<String>, offset: i64) -> Self {
         Self::RowNumber {
             field: Arc::new(Field::new(name, DataType::Int64, false)),
@@ -292,6 +330,9 @@ enum RowsRepr {
     Ranges(Vec<Range<u64>>),
     Indices(Vec<u64>),
     Mask(BooleanBuffer),
+    ExcludeRanges(Vec<Range<u64>>),
+    ExcludeIndices(Vec<u64>),
+    ExcludeMask(BooleanBuffer),
     RowGroups(Vec<usize>),
     Entries(Vec<GroupEntry>),
 }
@@ -312,6 +353,9 @@ enum GroupRowsRepr {
     Ranges(Vec<Range<usize>>),
     Indices(Vec<usize>),
     Mask(BooleanBuffer),
+    ExcludeRanges(Vec<Range<usize>>),
+    ExcludeIndices(Vec<usize>),
+    ExcludeMask(BooleanBuffer),
 }
 
 /// The rows of a Parquet file to read, passed to
@@ -327,12 +371,17 @@ enum GroupRowsRepr {
 /// Constructors fall into two models:
 ///
 /// - **File-coordinate selection** ([`Self::range`], [`Self::ranges`],
-///   [`Self::indices`], [`Self::mask`]): addresses 0-based original file rows
-///   in file order. Row groups with zero selected rows are omitted from the
-///   plan (they do not emit [`ScanPoll::RowGroupSkipped`](super::ScanPoll::RowGroupSkipped)).
-///   Ranges past the end of the file are clamped, while out-of-bounds
-///   `indices` or a mismatched `mask` length fail
-///   [`ParquetFile::scan`](super::ParquetFile::scan) with
+///   [`Self::indices`], [`Self::mask`], [`Self::exclude_ranges`],
+///   [`Self::exclude_indices`], [`Self::exclude_mask`]): addresses 0-based
+///   original file rows in file order. Exclusion constructors select the
+///   complement of the named rows and compile sparse exclusions directly into
+///   surviving runs without allocating a file-sized bitmap. Row groups with
+///   zero surviving rows are omitted from the plan (they decode zero column
+///   chunks and do not emit
+///   [`ScanPoll::RowGroupSkipped`](super::ScanPoll::RowGroupSkipped)). Ranges
+///   past the end of the file are clamped, while out-of-bounds
+///   `indices`/`exclude_indices` or a mismatched `mask`/`exclude_mask` length
+///   fail [`ParquetFile::scan`](super::ParquetFile::scan) with
 ///   [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
 ///   [`BooleanBuffer`] masks share their underlying Arrow buffer without
 ///   copying, including sliced views with non-zero bit offsets.
@@ -348,9 +397,10 @@ enum GroupRowsRepr {
 ///
 /// ```
 /// use arrow_buffer::BooleanBuffer;
-/// use par1_arrow::reader::Rows;
+/// use par1_arrow::reader::{GroupRows, Rows};
 ///
 /// let file_slice = Rows::range(800..1200);
+/// let deleted = Rows::exclude_indices([5, 42, 10_000]);
 /// let groups = Rows::row_groups([2, 0, 2]);
 /// let rg_mask = BooleanBuffer::from(vec![true, false, true, false]);
 /// let per_group = Rows::builder()
@@ -358,9 +408,10 @@ enum GroupRowsRepr {
 ///     .row_group(1, rg_mask)
 ///     .row_group(2, 100..200)
 ///     .row_group(2, [0..10, 20..30])
+///     .row_group(3, GroupRows::exclude_indices([0, 7]))
 ///     .row_group_unfiltered(5, ..)
 ///     .build();
-/// # let _ = (file_slice, groups, per_group);
+/// # let _ = (file_slice, deleted, groups, per_group);
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Rows {
@@ -423,6 +474,48 @@ impl Rows {
         }
     }
 
+    /// All original file rows except those falling inside any range of
+    /// `ranges`.
+    ///
+    /// Excluded ranges are clamped to `0..file_rows`, sorted, and merged on
+    /// bind; empty or inverted ranges are ignored. Completely excluded row
+    /// groups are omitted from the scan plan without decoding column chunks.
+    pub fn exclude_ranges(ranges: impl IntoIterator<Item = Range<u64>>) -> Self {
+        Self {
+            repr: RowsRepr::ExcludeRanges(ranges.into_iter().collect()),
+        }
+    }
+
+    /// All original file rows except the 0-based file row indices in
+    /// `indices`.
+    ///
+    /// Indices are sorted, deduplicated, and complemented into surviving runs
+    /// on bind without allocating a file-sized bitmap. Completely excluded row
+    /// groups are omitted from the scan plan without decoding column chunks.
+    /// Any index `>= file_rows` fails
+    /// [`ParquetFile::scan`](super::ParquetFile::scan) with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    pub fn exclude_indices(indices: impl IntoIterator<Item = u64>) -> Self {
+        Self {
+            repr: RowsRepr::ExcludeIndices(indices.into_iter().collect()),
+        }
+    }
+
+    /// All original file rows whose bit in `mask` is `false` (bit `i == true`
+    /// excludes file row `i`), sharing its underlying Arrow buffer without
+    /// copying (including sliced views with non-zero bit offsets).
+    ///
+    /// Completely excluded row groups are omitted from the scan plan without
+    /// decoding column chunks. The mask length must equal the file's total row
+    /// count; otherwise [`ParquetFile::scan`](super::ParquetFile::scan) returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    #[inline]
+    pub fn exclude_mask(mask: BooleanBuffer) -> Self {
+        Self {
+            repr: RowsRepr::ExcludeMask(mask),
+        }
+    }
+
     /// Every row of a single physical `row_group`. Fails
     /// [`ParquetFile::scan`](super::ParquetFile::scan) with
     /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
@@ -460,6 +553,11 @@ impl Rows {
             RowsRepr::Ranges(rs) => par1_reader::Rows::ranges(rs),
             RowsRepr::Indices(idxs) => par1_reader::Rows::indices(idxs),
             RowsRepr::Mask(buf) => par1_reader::Rows::mask(boolean_buffer_to_bitmap(&buf)?),
+            RowsRepr::ExcludeRanges(rs) => par1_reader::Rows::exclude_ranges(rs),
+            RowsRepr::ExcludeIndices(idxs) => par1_reader::Rows::exclude_indices(idxs),
+            RowsRepr::ExcludeMask(buf) => {
+                par1_reader::Rows::exclude_mask(boolean_buffer_to_bitmap(&buf)?)
+            }
             RowsRepr::RowGroups(rgs) => par1_reader::Rows::row_groups(rgs),
             RowsRepr::Entries(entries) => {
                 let mut builder = par1_reader::Rows::builder();
@@ -552,8 +650,12 @@ impl RowsBuilder {
 /// Row selection within a single row group, in 0-based row-group-local
 /// coordinates.
 ///
-/// Pass directly or via [`IntoGroupRows`] (`..`, `10..20`, `[0..10, 20..30]`,
-/// or a [`BooleanBuffer`]) to [`RowsBuilder::row_group`] or
+/// Supports both inclusion constructors ([`Self::all`], [`Self::none`],
+/// [`Self::range`], [`Self::ranges`], [`Self::indices`], [`Self::mask`]) and
+/// exclusion constructors ([`Self::exclude_ranges`],
+/// [`Self::exclude_indices`], [`Self::exclude_mask`]). Pass directly or via
+/// [`IntoGroupRows`] (`..`, `10..20`, `[0..10, 20..30]`, or a
+/// [`BooleanBuffer`]) to [`RowsBuilder::row_group`] or
 /// [`RowsBuilder::row_group_unfiltered`].
 #[derive(Debug, Clone, Default)]
 pub struct GroupRows {
@@ -617,6 +719,50 @@ impl GroupRows {
         }
     }
 
+    /// All rows in the row group except those falling inside any 0-based
+    /// row-group-local range of `ranges`.
+    ///
+    /// Excluded ranges are clamped to `0..rg_rows`, sorted, and merged on
+    /// bind; empty or inverted ranges are ignored. An explicit entry whose
+    /// rows are all excluded reports
+    /// [`SkipReason::Empty`](super::SkipReason::Empty).
+    pub fn exclude_ranges(ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
+        Self {
+            repr: GroupRowsRepr::ExcludeRanges(ranges.into_iter().collect()),
+        }
+    }
+
+    /// All rows in the row group except the 0-based row-group-local `indices`.
+    ///
+    /// Indices are sorted, deduplicated, and complemented into surviving runs
+    /// on bind. Any index `>= rg_rows` fails
+    /// [`ParquetFile::scan`](super::ParquetFile::scan) with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// An explicit entry whose rows are all excluded reports
+    /// [`SkipReason::Empty`](super::SkipReason::Empty).
+    pub fn exclude_indices(indices: impl IntoIterator<Item = usize>) -> Self {
+        Self {
+            repr: GroupRowsRepr::ExcludeIndices(indices.into_iter().collect()),
+        }
+    }
+
+    /// All rows in the row group whose bit in `mask` is `false` (bit
+    /// `i == true` excludes row-group-local row `i`), sharing its underlying
+    /// Arrow buffer without copying (including sliced views with non-zero bit
+    /// offsets).
+    ///
+    /// Its length must match `rg_rows`; otherwise
+    /// [`ParquetFile::scan`](super::ParquetFile::scan) returns
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// An explicit entry whose rows are all excluded reports
+    /// [`SkipReason::Empty`](super::SkipReason::Empty).
+    #[inline]
+    pub fn exclude_mask(mask: BooleanBuffer) -> Self {
+        Self {
+            repr: GroupRowsRepr::ExcludeMask(mask),
+        }
+    }
+
     fn try_into_native(self) -> Result<par1_reader::GroupRows> {
         Ok(match self.repr {
             GroupRowsRepr::All => par1_reader::GroupRows::all(),
@@ -626,6 +772,11 @@ impl GroupRows {
             GroupRowsRepr::Indices(idxs) => par1_reader::GroupRows::indices(idxs),
             GroupRowsRepr::Mask(buf) => {
                 par1_reader::GroupRows::mask(boolean_buffer_to_bitmap(&buf)?)
+            }
+            GroupRowsRepr::ExcludeRanges(rs) => par1_reader::GroupRows::exclude_ranges(rs),
+            GroupRowsRepr::ExcludeIndices(idxs) => par1_reader::GroupRows::exclude_indices(idxs),
+            GroupRowsRepr::ExcludeMask(buf) => {
+                par1_reader::GroupRows::exclude_mask(boolean_buffer_to_bitmap(&buf)?)
             }
         })
     }

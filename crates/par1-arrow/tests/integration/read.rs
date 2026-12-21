@@ -2786,3 +2786,269 @@ fn interval_unsigned_millis_roundtrip_default_month_day_nano_and_day_time_hint()
         ]
     );
 }
+
+#[test]
+fn arrow_rows_and_group_rows_exclusion_constructors_and_planned_row_range() {
+    use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
+    use par1_arrow::reader::{FooterMode, GroupRows, ParquetErrorKind, Rows, SkipReason};
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
+
+    let rg_lens = [40usize, 50, 30];
+    let total_rows: usize = rg_lens.iter().sum();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new().with_dictionary(false),
+    )
+    .unwrap();
+    let mut next_id = 0i32;
+    for &len in &rg_lens {
+        let ids: Int32Array = (next_id..next_id + len as i32).collect();
+        let labels: StringArray = (next_id..next_id + len as i32)
+            .map(|x| Some(format!("r{x}")))
+            .collect();
+        next_id += len as i32;
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(labels)])
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file = Bytes::from(out);
+    let meta =
+        ParquetFile::open(&file, OpenOptions::new().with_footer_mode(FooterMode::Lazy)).unwrap();
+
+    let sliced_bool_buf = |bits: &[bool], bit_offset: usize, outer_bit: bool| -> BooleanBuffer {
+        let mut b = BooleanBufferBuilder::new(bit_offset + bits.len() + 65);
+        b.append_n(bit_offset, outer_bit);
+        for &bit in bits {
+            b.append(bit);
+        }
+        b.append_n(65, outer_bit);
+        b.finish().slice(bit_offset, bits.len())
+    };
+
+    let collect_ids = |opts: ScanOptions| -> Vec<i32> {
+        meta.scan(opts)
+            .unwrap()
+            .into_reader(file.clone())
+            .flat_map(|b| {
+                b.unwrap()
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    };
+
+    // 1. File-coordinate `Rows::exclude_indices` and `Rows::exclude_ranges`.
+    let excluded_indices = vec![0u64, 5, 39, 40, 89, 119, 5];
+    let want_after_indices: Vec<i32> = (0..total_rows as i32)
+        .filter(|&id| !excluded_indices.contains(&(id as u64)))
+        .collect();
+    let scan_idx = meta
+        .scan(ScanOptions::new().with_rows(Rows::exclude_indices(excluded_indices)))
+        .unwrap();
+    assert_eq!(scan_idx.planned_row_range().unwrap(), Some(1..119));
+    assert_eq!(meta.footer().decoded_chunk_count(), Some(0));
+    let got_idx: Vec<i32> = scan_idx
+        .into_reader(file.clone())
+        .flat_map(|b| {
+            b.unwrap()
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(got_idx, want_after_indices);
+
+    // Excluding entire RG 0 (0..40) and part of RG 2 (105..150 clamped) leaves 40..105.
+    let scan_ranges = meta
+        .scan(ScanOptions::new().with_rows(Rows::exclude_ranges([0..40, 105..150])))
+        .unwrap();
+    assert_eq!(scan_ranges.planned_row_range().unwrap(), Some(40..105));
+    let got_ranges: Vec<i32> = scan_ranges
+        .into_reader(file.clone())
+        .flat_map(|b| {
+            b.unwrap()
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(got_ranges, (40..105).collect::<Vec<i32>>());
+
+    // 2. File-coordinate `Rows::exclude_mask` and per-RG `GroupRows::exclude_mask`
+    //    with non-zero bit offsets and dirty 0/1 outer bits (excluding entire RG 1).
+    let exclude_bits: Vec<bool> = (0..total_rows)
+        .map(|i| (40..90).contains(&i) || i % 9 == 0)
+        .collect();
+    let want_after_mask: Vec<i32> = (0..total_rows)
+        .filter(|&i| !exclude_bits[i])
+        .map(|i| i as i32)
+        .collect();
+
+    for offset in [1usize, 7, 63] {
+        for outer in [false, true] {
+            let file_mask = sliced_bool_buf(&exclude_bits, offset, outer);
+            let mut scan = meta
+                .scan(
+                    ScanOptions::new()
+                        .with_rows(Rows::exclude_mask(file_mask))
+                        .with_batch_size(11),
+                )
+                .unwrap();
+            assert_eq!(scan.planned_row_range().unwrap(), Some(1..120));
+            let mut got = Vec::new();
+            let mut skips = Vec::new();
+            let mut reqs = Vec::new();
+            loop {
+                match scan.poll_batch().unwrap() {
+                    ScanPoll::Ready(b) => got.extend(
+                        b.column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap()
+                            .values()
+                            .iter()
+                            .copied(),
+                    ),
+                    ScanPoll::NeedIo => {
+                        scan.drain_requests(&mut reqs);
+                        for r in std::mem::take(&mut reqs) {
+                            let s = r.range.start as usize;
+                            let e = r.range.end as usize;
+                            scan.complete(r.id, file.slice(s..e)).unwrap();
+                        }
+                    }
+                    ScanPoll::RowGroupSkipped { row_group, reason } => {
+                        skips.push((row_group, reason));
+                    }
+                    ScanPoll::Finished => break,
+                }
+            }
+            assert_eq!(
+                got, want_after_mask,
+                "exclude_mask off={offset} outer={outer}"
+            );
+            assert!(
+                skips.is_empty(),
+                "file-wide exclude_mask omits all-excluded RG 1 without RowGroupSkipped"
+            );
+
+            // Group-local `GroupRows::exclude_mask` on RG 0, all-excluded RG 1 (`SkipReason::Empty`),
+            // and `GroupRows::exclude_indices` / `GroupRows::exclude_ranges` on RG 2.
+            let g0_mask = sliced_bool_buf(&exclude_bits[..40], offset, outer);
+            let g1_mask = sliced_bool_buf(&exclude_bits[40..90], offset, outer);
+            let mut g_scan = meta
+                .scan(
+                    ScanOptions::new().with_rows(
+                        Rows::builder()
+                            .row_group(0, GroupRows::exclude_mask(g0_mask))
+                            .row_group(1, GroupRows::exclude_mask(g1_mask))
+                            .row_group(2, GroupRows::exclude_ranges([0..10, 25..30]))
+                            .build(),
+                    ),
+                )
+                .unwrap();
+            assert_eq!(g_scan.planned_row_range().unwrap(), Some(1..115));
+            let mut g_got = Vec::new();
+            let mut g_skips = Vec::new();
+            loop {
+                match g_scan.poll_batch().unwrap() {
+                    ScanPoll::Ready(b) => g_got.extend(
+                        b.column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap()
+                            .values()
+                            .iter()
+                            .copied(),
+                    ),
+                    ScanPoll::NeedIo => {
+                        g_scan.drain_requests(&mut reqs);
+                        for r in std::mem::take(&mut reqs) {
+                            let s = r.range.start as usize;
+                            let e = r.range.end as usize;
+                            g_scan.complete(r.id, file.slice(s..e)).unwrap();
+                        }
+                    }
+                    ScanPoll::RowGroupSkipped { row_group, reason } => {
+                        g_skips.push((row_group, reason));
+                    }
+                    ScanPoll::Finished => break,
+                }
+            }
+            let want_group: Vec<i32> = (0..40)
+                .filter(|&i| !exclude_bits[i])
+                .map(|i| i as i32)
+                .chain(100..115)
+                .collect();
+            assert_eq!(g_got, want_group);
+            assert_eq!(g_skips, vec![(1, SkipReason::Empty)]);
+        }
+    }
+
+    // GroupRows::exclude_indices smoke check.
+    let got_g_idx = collect_ids(
+        ScanOptions::new().with_rows(
+            Rows::builder()
+                .row_group(2, GroupRows::exclude_indices([0, 29, 15]))
+                .build(),
+        ),
+    );
+    let want_g_idx: Vec<i32> = (90..120)
+        .filter(|&i| i != 90 && i != 105 && i != 119)
+        .collect();
+    assert_eq!(got_g_idx, want_g_idx);
+
+    // 3. InvalidInput checks on exclusion constructors.
+    for (rows, label) in [
+        (
+            Rows::exclude_indices([total_rows as u64]),
+            "file exclude_indices oob",
+        ),
+        (
+            Rows::exclude_mask(sliced_bool_buf(&vec![false; total_rows - 1], 3, true)),
+            "file exclude_mask len mismatch",
+        ),
+        (
+            Rows::builder()
+                .row_group(0, GroupRows::exclude_indices([40]))
+                .build(),
+            "group exclude_indices oob",
+        ),
+        (
+            Rows::builder()
+                .row_group(
+                    0,
+                    GroupRows::exclude_mask(sliced_bool_buf(&[false; 39], 5, true)),
+                )
+                .build(),
+            "group exclude_mask len mismatch",
+        ),
+    ] {
+        let err = meta
+            .scan(ScanOptions::new().with_rows(rows))
+            .expect_err(label);
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{label}: expected InvalidInput, got {err:?}"
+        );
+    }
+}
