@@ -19,6 +19,9 @@ use crate::decode::{
     BoundColumn, BoundLeaf, ColumnUsage, FilterBinding, OutputPlan, RowBudget, VirtualColumnPlan,
 };
 use crate::file::ParquetFile;
+use crate::file::footer::{
+    checked_row_number_max_bound, prefix_row_offsets_i64, validate_virtual_row_extent,
+};
 use crate::filter::compile::{CompileCtl, FilterPlan, FilterProg};
 use crate::filter::{Filter, FilterOrder};
 use crate::io::IoHints;
@@ -751,69 +754,48 @@ fn validate_and_build_filter_row_offsets(
     }
 
     let footer = file.footer_view();
-    let mut max_rg: Option<usize> = None;
-    let mut max_selected: Option<(usize, usize)> = None;
-    for entry in planned {
-        if entry.skip.is_some() || !entry.apply_filters {
-            continue;
-        }
-        let rg_idx = entry.row_group;
-        let max_local_row = entry.selection.selected_bounds().map(|b| b.end - 1);
-        let negative_rows = footer
-            .get_row_group(rg_idx)
-            .is_some_and(|rg| rg.num_rows() < 0);
-        if max_local_row.is_none() && !negative_rows {
-            continue;
-        }
-        if plan.has_row_group_index_filters() && i64::try_from(rg_idx).is_err() {
-            return Err(ParquetError::general_fmt(format_args!(
-                "Row group index {rg_idx} exceeds i64::MAX for virtual RowGroupIndex filter"
-            )));
-        }
-        if plan.has_row_number_filters() {
-            max_rg = Some(max_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
-            if let Some(local_row) = max_local_row {
-                max_selected = Some(
-                    max_selected.map_or((rg_idx, local_row), |cur| cur.max((rg_idx, local_row))),
-                );
-            }
-        }
-    }
+    let extent = validate_virtual_row_extent(
+        footer,
+        planned
+            .iter()
+            .filter(|entry| entry.skip.is_none() && entry.apply_filters)
+            .map(|entry| {
+                (
+                    entry.row_group,
+                    entry.selection.selected_bounds().map(|b| b.end - 1),
+                )
+            }),
+        plan.has_row_group_index_filters(),
+        plan.has_row_number_filters(),
+        "virtual RowGroupIndex filter",
+    )?;
 
-    let Some(max_offset) = plan.max_virtual_row_number_offset() else {
+    let (Some(max_offset), Some(extent)) = (plan.max_virtual_row_number_offset(), extent) else {
         return Ok(Box::new([]));
     };
-    let Some(max_rg) = max_rg else {
-        return Ok(Box::new([]));
-    };
-
-    let check_bounds =
-        |check_rg: usize, max_local_row: usize, file_row_offset: i64| -> Result<()> {
-            let ok = max_offset
-                .checked_add(file_row_offset)
-                .zip(i64::try_from(max_local_row).ok())
-                .and_then(|(start, local_row)| start.checked_add(local_row))
-                .is_some();
-            if !ok {
-                return Err(ParquetError::general_fmt(format_args!(
-                    "Row group {check_rg} row numbers exceed i64::MAX for virtual RowNumber filter"
-                )));
-            }
-            Ok(())
-        };
 
     if let Ok(cached) = file.footer().row_index_offsets() {
-        if let Some((check_rg, max_local_row)) = max_selected {
-            check_bounds(check_rg, max_local_row, cached[check_rg])?;
+        if let Some((check_rg, max_local_row)) = extent.max_selected {
+            checked_row_number_max_bound(
+                check_rg,
+                cached[check_rg],
+                max_offset,
+                max_local_row,
+                "virtual RowNumber filter",
+            )?;
         }
         return Ok(Box::new([]));
     }
 
-    let offsets =
-        crate::file::footer::prefix_row_offsets_i64(footer, max_rg, "virtual RowNumber filter")?;
-
-    if let Some((check_rg, max_local_row)) = max_selected {
-        check_bounds(check_rg, max_local_row, offsets[check_rg])?;
+    let offsets = prefix_row_offsets_i64(footer, extent.max_rg, "virtual RowNumber filter")?;
+    if let Some((check_rg, max_local_row)) = extent.max_selected {
+        checked_row_number_max_bound(
+            check_rg,
+            offsets[check_rg],
+            max_offset,
+            max_local_row,
+            "virtual RowNumber filter",
+        )?;
     }
     Ok(offsets)
 }

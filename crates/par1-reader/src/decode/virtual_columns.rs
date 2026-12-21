@@ -9,6 +9,10 @@ use par1_ir::buffer::{BufPool, IrBuf};
 use par1_ir::schema::{IrSchema, IrType};
 use par1_ir::{IrColumn, IrData};
 
+use crate::file::footer::{
+    checked_row_group_index_i64, checked_row_number_max_bound, checked_row_number_window_bounds,
+    prefix_row_offsets_i64, validate_virtual_row_extent,
+};
 use crate::selection::{SelectedIndexChunk, SelectionView, WindowSelection};
 use crate::settings::{VirtualColumn, VirtualColumnKind};
 
@@ -88,56 +92,37 @@ impl VirtualColumnPlan {
             .iter()
             .any(|k| matches!(k, VirtualColumnKind::RowGroupIndex));
 
-        let mut max_rg: Option<usize> = None;
-        let mut max_selected: Option<(usize, usize)> = None;
-        for (rg_idx, max_local_row) in planned_entries {
-            let negative_rows = footer
-                .get_row_group(rg_idx)
-                .is_some_and(|rg| rg.num_rows() < 0);
-            if max_local_row.is_none() && !negative_rows {
-                continue;
-            }
-            if has_row_group_index && i64::try_from(rg_idx).is_err() {
-                return Err(row_group_index_overflow(rg_idx));
-            }
-            if max_row_num_offset.is_some() {
-                max_rg = Some(max_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
-                if let Some(local_row) = max_local_row {
-                    max_selected = Some(
-                        max_selected
-                            .map_or((rg_idx, local_row), |cur| cur.max((rg_idx, local_row))),
-                    );
+        let extent = validate_virtual_row_extent(
+            footer,
+            planned_entries,
+            has_row_group_index,
+            max_row_num_offset.is_some(),
+            "VirtualColumn::RowGroupIndex",
+        )?;
+
+        let file_row_offsets =
+            if let (Some(max_offset), Some(extent)) = (max_row_num_offset, extent) {
+                let offsets =
+                    prefix_row_offsets_i64(footer, extent.max_rg, "VirtualColumn::RowNumber")?;
+                if let Some((check_rg, max_local_row)) = extent.max_selected {
+                    checked_row_number_max_bound(
+                        check_rg,
+                        offsets[check_rg],
+                        max_offset,
+                        max_local_row,
+                        "VirtualColumn::RowNumber",
+                    )?;
                 }
-            }
-        }
+                offsets
+            } else {
+                Box::new([])
+            };
 
-        let file_row_offsets = if max_row_num_offset.is_some()
-            && let Some(max_rg) = max_rg
-        {
-            crate::file::footer::prefix_row_offsets_i64(footer, max_rg, "VirtualColumn::RowNumber")?
-        } else {
-            Box::new([])
-        };
-
-        let plan = Self {
+        Ok(Some(Arc::new(Self {
             kinds,
             row_bytes,
             file_row_offsets,
-        };
-        if let (Some(max_offset), Some((check_rg, max_local_row))) =
-            (max_row_num_offset, max_selected)
-        {
-            let ok = i64::try_from(max_local_row)
-                .ok()
-                .and_then(|row| row.checked_add(1))
-                .and_then(|span_rows| plan.row_group_row_bounds(check_rg, span_rows, max_offset))
-                .is_some();
-            if !ok {
-                return Err(row_number_overflow(check_rg));
-            }
-        }
-
-        Ok(Some(Arc::new(plan)))
+        })))
     }
 
     /// Constructs a plan directly from kinds and explicit offsets for unit
@@ -172,15 +157,28 @@ impl VirtualColumnPlan {
         self.row_bytes
     }
 
-    /// File-global 0-based starting row index of row 0 in `row_group`.
+    /// File-global 0-based starting row index of row 0 in `row_group`, or an
+    /// error if no offset was precomputed for `row_group`.
     #[inline]
-    pub(crate) fn file_row_offset(&self, row_group: usize) -> i64 {
-        self.file_row_offsets.get(row_group).copied().unwrap_or(0)
+    pub(crate) fn file_row_offset(&self, row_group: usize) -> Result<i64> {
+        self.cached_file_row_offset(row_group).ok_or_else(|| {
+            ParquetError::general_fmt(format_args!(
+                "Missing file row offset for row group {row_group} in VirtualColumn::RowNumber"
+            ))
+        })
+    }
+
+    /// Precomputed file-global 0-based starting row index of row 0 in
+    /// `row_group`, if this plan stores offsets for `VirtualColumn::RowNumber`.
+    #[inline]
+    pub(crate) fn cached_file_row_offset(&self, row_group: usize) -> Option<i64> {
+        self.file_row_offsets.get(row_group).copied()
     }
 
     /// Inclusive materialized row-number bounds `(min, max)` for `row_group`
     /// with `rg_rows` rows and starting `offset`, or `None` if `rg_rows <= 0`,
     /// `row_group` has no recorded file row offset, or the bounds overflow `i64`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn row_group_row_bounds(
         &self,
@@ -191,10 +189,8 @@ impl VirtualColumnPlan {
         if rg_rows <= 0 {
             return None;
         }
-        let file_row_offset = *self.file_row_offsets.get(row_group)?;
-        let start = offset.checked_add(file_row_offset)?;
-        let end = start.checked_add(rg_rows - 1)?;
-        Some((start, end))
+        let file_row_offset = self.cached_file_row_offset(row_group)?;
+        crate::file::footer::checked_shifted_row_bounds_i64(file_row_offset, offset, rg_rows - 1)
     }
 
     /// Appends one materialized [`IrColumn`] per configured virtual column for
@@ -209,18 +205,36 @@ impl VirtualColumnPlan {
         out: &mut Vec<IrColumn>,
     ) -> Result<()> {
         let view = selection.as_view();
-        let file_row_offset = self.file_row_offset(row_group);
+        let mut file_row_offset: Option<i64> = None;
         for (v_idx, &kind) in self.kinds().iter().enumerate() {
             let schema_col_idx = output_columns + v_idx;
-            let column = materialize_virtual_column_pooled(
-                kind,
-                row_group,
-                file_row_offset,
-                rg_start,
-                view,
-                schema_col_idx,
-                pool.as_deref_mut(),
-            )?;
+            let column = match kind {
+                VirtualColumnKind::RowGroupIndex => materialize_row_group_index(
+                    row_group,
+                    view.selected_count(),
+                    schema_col_idx,
+                    pool.as_deref_mut(),
+                )?,
+                VirtualColumnKind::RowNumber { offset } => {
+                    let rg_offset = match file_row_offset {
+                        Some(off) => off,
+                        None => {
+                            let off = self.file_row_offset(row_group)?;
+                            file_row_offset = Some(off);
+                            off
+                        }
+                    };
+                    materialize_row_number(
+                        row_group,
+                        rg_offset,
+                        offset,
+                        rg_start,
+                        view,
+                        schema_col_idx,
+                        pool.as_deref_mut(),
+                    )?
+                }
+            };
             out.push(column);
         }
         Ok(())
@@ -236,13 +250,20 @@ pub(crate) fn materialize_virtual_column(
     rg_start: usize,
     view: SelectionView<'_>,
 ) -> Result<IrColumn> {
-    materialize_virtual_column_pooled(kind, row_group, file_row_offset, rg_start, view, 0, None)
+    match kind {
+        VirtualColumnKind::RowGroupIndex => {
+            materialize_row_group_index(row_group, view.selected_count(), 0, None)
+        }
+        VirtualColumnKind::RowNumber { offset } => {
+            materialize_row_number(row_group, file_row_offset, offset, rg_start, view, 0, None)
+        }
+    }
 }
 
 /// Validates that `row_group` fits in `i64` for `VirtualColumn::RowGroupIndex`.
 #[inline]
 pub(crate) fn checked_row_group_index(row_group: usize) -> Result<i64> {
-    i64::try_from(row_group).map_err(|_| row_group_index_overflow(row_group))
+    checked_row_group_index_i64(row_group, "VirtualColumn::RowGroupIndex")
 }
 
 /// Validates that `offset + file_row_offset + rg_start + (bounds.end - 1)`
@@ -263,48 +284,40 @@ pub(crate) fn checked_window_row_base(
     let Some(bounds) = view.selected_bounds() else {
         return Ok(None);
     };
-    let win_start = i64::try_from(rg_start).map_err(|_| row_number_overflow(row_group))?;
-    let base = offset
-        .checked_add(file_row_offset)
-        .and_then(|start| start.checked_add(win_start))
-        .ok_or_else(|| row_number_overflow(row_group))?;
-    let max_rel = i64::try_from(bounds.end - 1).map_err(|_| row_number_overflow(row_group))?;
-    if base.checked_add(max_rel).is_none() {
-        return Err(row_number_overflow(row_group));
-    }
+    let (base, _) = checked_row_number_window_bounds(
+        row_group,
+        file_row_offset,
+        offset,
+        rg_start,
+        bounds.end - 1,
+        "VirtualColumn::RowNumber",
+    )?;
     Ok(Some(base))
 }
 
-fn materialize_virtual_column_pooled(
-    kind: VirtualColumnKind,
+fn materialize_row_number(
     row_group: usize,
     file_row_offset: i64,
+    offset: i64,
     rg_start: usize,
     view: SelectionView<'_>,
     schema_col_idx: usize,
     pool: Option<&mut BufPool>,
 ) -> Result<IrColumn> {
     let take = view.selected_count();
-    match kind {
-        VirtualColumnKind::RowGroupIndex => {
-            materialize_row_group_index(row_group, take, schema_col_idx, pool)
-        }
-        VirtualColumnKind::RowNumber { offset } => {
-            let base = checked_window_row_base(row_group, file_row_offset, offset, rg_start, view)?;
-            let mut values = take_pooled_vec::<i64>(pool, schema_col_idx);
-            if let Some(base) = base {
-                values.reserve(take);
-                append_row_numbers(base, view, &mut values);
-            }
-            debug_assert_eq!(values.len(), take);
-            Ok(IrColumn::try_new(
-                IrData::from_scalar(IrBuf::from_vec(values)),
-                0,
-                take,
-                None,
-            )?)
-        }
+    let base = checked_window_row_base(row_group, file_row_offset, offset, rg_start, view)?;
+    let mut values = take_pooled_vec::<i64>(pool, schema_col_idx);
+    if let Some(base) = base {
+        values.reserve(take);
+        append_row_numbers(base, view, &mut values);
     }
+    debug_assert_eq!(values.len(), take);
+    Ok(IrColumn::try_new(
+        IrData::from_scalar(IrBuf::from_vec(values)),
+        0,
+        take,
+        None,
+    )?)
 }
 
 #[inline]
@@ -343,26 +356,15 @@ fn append_row_numbers(base: i64, view: SelectionView<'_>, values: &mut Vec<i64>)
     });
 }
 
-#[cold]
-fn row_number_overflow(row_group: usize) -> ParquetError {
-    ParquetError::general_fmt(format_args!(
-        "Row group {row_group} row numbers exceed i64::MAX for VirtualColumn::RowNumber"
-    ))
-}
-
-#[cold]
-fn row_group_index_overflow(row_group: usize) -> ParquetError {
-    ParquetError::general_fmt(format_args!(
-        "Row group index {row_group} exceeds i64::MAX for VirtualColumn::RowGroupIndex"
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use par1_format::errors::ParquetErrorKind;
     use par1_ir::bitmap::BitBuilder;
 
-    use super::{checked_row_group_index, checked_window_row_base, materialize_virtual_column};
+    use super::{
+        VirtualColumnPlan, checked_row_group_index, checked_window_row_base,
+        materialize_virtual_column,
+    };
     use crate::selection::{SelectionView, WindowSelection};
     use crate::settings::VirtualColumnKind;
 
@@ -469,5 +471,35 @@ mod tests {
             let err = checked_row_group_index((i64::MAX as usize) + 1).unwrap_err();
             assert!(matches!(err.kind(), ParquetErrorKind::General(_)));
         }
+    }
+
+    #[test]
+    fn virtual_column_plan_requires_row_offsets_only_for_row_number() {
+        // RowNumber plan fails instead of silently falling back to 0 when
+        // a row group has no precomputed offset.
+        let rn_plan =
+            VirtualColumnPlan::for_test(vec![VirtualColumnKind::RowNumber { offset: 10 }], vec![0]);
+        assert_eq!(rn_plan.file_row_offset(0).unwrap(), 0);
+        let err = rn_plan.file_row_offset(1).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::General(_)));
+
+        let mut out = Vec::new();
+        let err = rn_plan
+            .materialize_into(1, 0, &WindowSelection::All(3), 0, None, &mut out)
+            .unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::General(_)));
+        assert!(out.is_empty());
+
+        // RowGroupIndex-only plan stores no row offsets and materializes
+        // without requiring any offset entry.
+        let rg_plan = VirtualColumnPlan::for_test(vec![VirtualColumnKind::RowGroupIndex], vec![]);
+        assert_eq!(rg_plan.cached_file_row_offset(0), None);
+        assert!(rg_plan.file_row_offset(0).is_err());
+        let mut rg_out = Vec::new();
+        rg_plan
+            .materialize_into(5, 0, &WindowSelection::All(3), 0, None, &mut rg_out)
+            .unwrap();
+        assert_eq!(rg_out.len(), 1);
+        assert_eq!(rg_out[0].as_scalar_slice::<i64>().unwrap(), &[5, 5, 5]);
     }
 }

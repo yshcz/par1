@@ -151,7 +151,8 @@ impl ParquetScan {
     /// row-level filters may further narrow emitted rows. Fails with
     /// [`ParquetErrorKind::General`](par1_format::errors::ParquetErrorKind::General)
     /// if the scan has already failed, if a planned row group has a negative
-    /// row count, or if cumulative row counts overflow `u64`.
+    /// row count, if cumulative row counts overflow `u64`, or if active
+    /// virtual-column filter coordinates cannot be resolved or overflow `i64`.
     pub fn planned_row_range(&self) -> Result<Option<Range<u64>>> {
         if matches!(self.active, ScanPhase::Failed(_)) {
             return Err(ParquetError::general("The read failed already"));
@@ -306,13 +307,14 @@ impl ParquetScan {
             if entry.apply_filters
                 && let Some(plan) = &self.filter_plan
             {
+                let file_row_offset =
+                    self.validated_filter_row_coordinates(rg, &entry.selection)?;
                 if plan.is_statically_false() {
                     continue;
                 }
                 if self.exec.pruning.row_group_stats {
                     if plan.has_virtual_filters() {
                         pre_matched.fill(false);
-                        let file_row_offset = self.filter_file_row_offset(rg);
                         match prune_virtual_row_group(
                             plan,
                             rg,
@@ -390,12 +392,12 @@ impl ParquetScan {
                 dynamic_virtual_selection: None,
             });
         };
+        let parquet = self.file.footer_view();
+        let rg = planned.row_group;
+        let file_row_offset = self.validated_filter_row_coordinates(rg, &planned.selection)?;
         if plan.is_statically_false() {
             return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
         }
-        let parquet = self.file.footer_view();
-        let rg = planned.row_group;
-        let file_row_offset = self.filter_file_row_offset(rg);
         if !self.exec.pruning.row_group_stats {
             let rt = FilterRuntime::new(
                 Arc::clone(plan),
@@ -581,12 +583,20 @@ impl ParquetScan {
             if rg_rows == 0 {
                 continue;
             }
+            let file_row_offset = if plan.has_virtual_filters() {
+                let Ok(offset) = self.validated_filter_row_coordinates(rg, &future.selection)
+                else {
+                    continue;
+                };
+                offset
+            } else {
+                0
+            };
             let mut future_chunks = RowGroupChunkCache::new();
             let matched_storage;
             let skip_filter: &[bool] = if self.exec.pruning.row_group_stats {
                 if plan.has_virtual_filters() {
                     pre_matched.fill(false);
-                    let file_row_offset = self.filter_file_row_offset(rg);
                     match prune_virtual_row_group(
                         plan,
                         rg,

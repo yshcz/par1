@@ -1235,6 +1235,136 @@ fn count_group_field_ids(root: &GroupType, id: i32) -> usize {
     count
 }
 
+/// Validated row-group coordinate span across a set of planned entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VirtualRowExtent {
+    /// Highest active row-group index requiring a 0-based file row offset.
+    pub(crate) max_rg: usize,
+    /// Highest `(row_group, max_local_row)` with at least one selected row.
+    pub(crate) max_selected: Option<(usize, usize)>,
+}
+
+/// Validates that `row_group` fits in `i64` for `context`.
+#[inline]
+pub(crate) fn checked_row_group_index_i64(row_group: usize, context: &str) -> Result<i64> {
+    i64::try_from(row_group).map_err(|_| {
+        ParquetError::general_fmt(format_args!(
+            "Row group index {row_group} exceeds i64::MAX for {context}"
+        ))
+    })
+}
+
+/// Computes inclusive shifted row-number bounds `(start, end)` for
+/// `offset + file_row_offset` through `offset + file_row_offset + max_local_row`,
+/// returning `None` if `max_local_row < 0` or the shifted bounds overflow `i64`.
+///
+/// Adds `offset` to `file_row_offset` before adding `max_local_row` so
+/// negative `offset` values near `file_row_offset == i64::MAX` succeed
+/// whenever the shifted coordinates fit in `i64`.
+#[inline]
+pub(crate) fn checked_shifted_row_bounds_i64(
+    file_row_offset: i64,
+    offset: i64,
+    max_local_row: i64,
+) -> Option<(i64, i64)> {
+    if max_local_row < 0 {
+        return None;
+    }
+    let start = offset.checked_add(file_row_offset)?;
+    let end = start.checked_add(max_local_row)?;
+    Some((start, end))
+}
+
+/// Validates that shifted row-number coordinates for a window starting at
+/// `rg_start` with highest selected window-relative index `max_rel` fit in
+/// `i64`, returning `(base, max_value)` where
+/// `base = offset + file_row_offset + rg_start` and
+/// `max_value = base + max_rel`.
+///
+/// Adds `offset` to `file_row_offset` before adding `rg_start` and `max_rel`
+/// so negative `offset` values near `file_row_offset == i64::MAX` succeed
+/// whenever the shifted coordinates fit in `i64`.
+#[inline]
+pub(crate) fn checked_row_number_window_bounds(
+    row_group: usize,
+    file_row_offset: i64,
+    offset: i64,
+    rg_start: usize,
+    max_rel: usize,
+    context: &str,
+) -> Result<(i64, i64)> {
+    let err = || {
+        ParquetError::general_fmt(format_args!(
+            "Row group {row_group} row numbers exceed i64::MAX for {context}"
+        ))
+    };
+    let win_start = i64::try_from(rg_start).map_err(|_| err())?;
+    let max_rel = i64::try_from(max_rel).map_err(|_| err())?;
+    let (_, base) =
+        checked_shifted_row_bounds_i64(file_row_offset, offset, win_start).ok_or_else(err)?;
+    let max_val = base.checked_add(max_rel).ok_or_else(err)?;
+    Ok((base, max_val))
+}
+
+/// Validates that shifted row numbers for `row_group` up through 0-based local
+/// row `max_local_row` fit in `i64`, returning `(start, end)` where
+/// `start = offset + file_row_offset` and `end = start + max_local_row`.
+#[inline]
+pub(crate) fn checked_row_number_max_bound(
+    row_group: usize,
+    file_row_offset: i64,
+    offset: i64,
+    max_local_row: usize,
+    context: &str,
+) -> Result<(i64, i64)> {
+    checked_row_number_window_bounds(
+        row_group,
+        file_row_offset,
+        offset,
+        0,
+        max_local_row,
+        context,
+    )
+}
+
+/// Validates `RowGroupIndex` bounds (when `check_row_group_index` is true) and
+/// summarizes the active `RowNumber` extent across `entries` of
+/// `(row_group, max_selected_local_row)`, returning `Ok(None)` when
+/// `track_row_numbers` is false or no active entry needs row offsets.
+pub(crate) fn validate_virtual_row_extent(
+    footer: FooterView<'_>,
+    entries: impl IntoIterator<Item = (usize, Option<usize>)>,
+    check_row_group_index: bool,
+    track_row_numbers: bool,
+    row_group_context: &str,
+) -> Result<Option<VirtualRowExtent>> {
+    let mut max_rg: Option<usize> = None;
+    let mut max_selected: Option<(usize, usize)> = None;
+    for (rg_idx, max_local_row) in entries {
+        let negative_rows = footer
+            .get_row_group(rg_idx)
+            .is_some_and(|rg| rg.num_rows() < 0);
+        if max_local_row.is_none() && !negative_rows {
+            continue;
+        }
+        if check_row_group_index {
+            checked_row_group_index_i64(rg_idx, row_group_context)?;
+        }
+        if track_row_numbers {
+            max_rg = Some(max_rg.map_or(rg_idx, |cur| cur.max(rg_idx)));
+            if let Some(local_row) = max_local_row {
+                max_selected = Some(
+                    max_selected.map_or((rg_idx, local_row), |cur| cur.max((rg_idx, local_row))),
+                );
+            }
+        }
+    }
+    Ok(max_rg.map(|max_rg| VirtualRowExtent {
+        max_rg,
+        max_selected,
+    }))
+}
+
 /// Computes 0-based file-global starting row offsets for row groups
 /// `0..=max_rg` from row-group row counts without decoding column chunks.
 ///
