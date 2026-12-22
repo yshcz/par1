@@ -457,11 +457,34 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
 }
 
 fn make_hint_field(field: &ArrowField, data_type: HintType) -> HintField {
+    let metadata = sanitize_hint_field_metadata(field);
+    let has_ext_name = metadata.contains_key(EXTENSION_TYPE_NAME_KEY);
+    let has_ext_meta = metadata.contains_key(EXTENSION_TYPE_METADATA_KEY);
+    let (cleared_metadata, cleared_metadata_on_type_change) = match (has_ext_name, has_ext_meta) {
+        // Explicit hint declares an extension name without a payload: clear any
+        // lower-tier extension metadata so distinct extensions never mix.
+        (true, false) => (vec![EXTENSION_TYPE_METADATA_KEY.to_owned()], Vec::new()),
+        // Explicit hint supplies both extension keys: overlay replaces both.
+        (true, true) => (Vec::new(), Vec::new()),
+        // Orphan extension metadata without a name: clear any lower-tier name.
+        (false, true) => (vec![EXTENSION_TYPE_NAME_KEY.to_owned()], Vec::new()),
+        // Plain field with no extension: keep a lower-tier extension only when
+        // the resolved storage type is unchanged; drop both keys if changed.
+        (false, false) => (
+            Vec::new(),
+            vec![
+                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                EXTENSION_TYPE_METADATA_KEY.to_owned(),
+            ],
+        ),
+    };
     HintField {
         name: field.name().clone(),
         data_type,
         dict_is_ordered: field.dict_is_ordered(),
-        metadata: sanitize_hint_field_metadata(field),
+        metadata,
+        cleared_metadata,
+        cleared_metadata_on_type_change,
     }
 }
 

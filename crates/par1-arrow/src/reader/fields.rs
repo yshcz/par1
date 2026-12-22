@@ -2580,4 +2580,146 @@ mod tests {
             assert_eq!(out.field(2).data_type(), &DataType::Utf8);
         }
     }
+
+    #[test]
+    fn with_schema_hint_replaces_arrow_extension_metadata_atomically_and_guards_type_changes() {
+        use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+        let embedded_schema = Arc::new(Schema::new(vec![
+            // 0: embedded (example.a, payload-a) + user meta -> explicit (example.b, no payload)
+            Field::new("replace_ext", DataType::Utf8, true).with_metadata(HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_owned(), "example.a".to_owned()),
+                (
+                    EXTENSION_TYPE_METADATA_KEY.to_owned(),
+                    "payload-a".to_owned(),
+                ),
+                ("user.keep".to_owned(), "emb".to_owned()),
+            ])),
+            // 1: embedded (example.a, payload-a) -> explicit (example.a, no payload)
+            Field::new("same_name_drop_meta", DataType::Utf8, true).with_metadata(HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_owned(), "example.a".to_owned()),
+                (
+                    EXTENSION_TYPE_METADATA_KEY.to_owned(),
+                    "payload-a".to_owned(),
+                ),
+            ])),
+            // 2: embedded (example.a, payload-a) -> explicit plain same type (Utf8) + custom meta
+            Field::new("same_type_keep_ext", DataType::Utf8, true).with_metadata(HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_owned(), "example.a".to_owned()),
+                (
+                    EXTENSION_TYPE_METADATA_KEY.to_owned(),
+                    "payload-a".to_owned(),
+                ),
+            ])),
+            // 3: embedded (example.a, payload-a) on Utf8 -> explicit plain Utf8View (storage changed)
+            Field::new("type_change_drops_ext", DataType::Utf8, true).with_metadata(HashMap::from(
+                [
+                    (EXTENSION_TYPE_NAME_KEY.to_owned(), "example.a".to_owned()),
+                    (
+                        EXTENSION_TYPE_METADATA_KEY.to_owned(),
+                        "payload-a".to_owned(),
+                    ),
+                    ("user.keep".to_owned(), "emb".to_owned()),
+                ],
+            )),
+            // 4: embedded (example.a, payload-a) on Utf8 -> explicit INCOMPATIBLE Int32 + example.b
+            Field::new("incompat_keeps_emb_ext", DataType::Utf8, true).with_metadata(
+                HashMap::from([
+                    (EXTENSION_TYPE_NAME_KEY.to_owned(), "example.a".to_owned()),
+                    (
+                        EXTENSION_TYPE_METADATA_KEY.to_owned(),
+                        "payload-a".to_owned(),
+                    ),
+                ]),
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            embedded_schema,
+            vec![
+                Arc::new(StringArray::from(vec![Some("a")])),
+                Arc::new(StringArray::from(vec![Some("b")])),
+                Arc::new(StringArray::from(vec![Some("c")])),
+                Arc::new(StringArray::from(vec![Some("d")])),
+                Arc::new(StringArray::from(vec![Some("e")])),
+            ],
+        )
+        .unwrap();
+        let bytes = write_parquet_file(&batch, false);
+        let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+        let explicit_hint = Arc::new(Schema::new(vec![
+            Field::new("replace_ext", DataType::Utf8, true).with_metadata(HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_owned(), "example.b".to_owned()),
+                ("user.exp".to_owned(), "new".to_owned()),
+            ])),
+            Field::new("same_name_drop_meta", DataType::Utf8, true).with_metadata(HashMap::from([
+                (EXTENSION_TYPE_NAME_KEY.to_owned(), "example.a".to_owned()),
+            ])),
+            Field::new("same_type_keep_ext", DataType::Utf8, true)
+                .with_metadata(HashMap::from([("user.extra".to_owned(), "ok".to_owned())])),
+            Field::new("type_change_drops_ext", DataType::Utf8View, true)
+                .with_metadata(HashMap::from([("user.view".to_owned(), "yes".to_owned())])),
+            Field::new("incompat_keeps_emb_ext", DataType::Int32, true).with_metadata(
+                HashMap::from([(EXTENSION_TYPE_NAME_KEY.to_owned(), "example.b".to_owned())]),
+            ),
+        ]));
+
+        let hinted = file.with_schema_hint(explicit_hint).unwrap();
+        let out = hinted.arrow_schema();
+
+        // 0: `example.b` replaces `example.a` AND clears `payload-a`; non-extension metadata merges.
+        assert_eq!(out.field(0).extension_type_name(), Some("example.b"));
+        assert_eq!(out.field(0).extension_type_metadata(), None);
+        assert_eq!(
+            out.field(0).metadata().get("user.exp").map(String::as_str),
+            Some("new")
+        );
+        if cfg!(feature = "ipc") {
+            assert_eq!(
+                out.field(0).metadata().get("user.keep").map(String::as_str),
+                Some("emb")
+            );
+        }
+
+        // 1: Same extension name without payload still clears old embedded payload.
+        assert_eq!(out.field(1).extension_type_name(), Some("example.a"));
+        assert_eq!(out.field(1).extension_type_metadata(), None);
+
+        // 2: Plain hint with identical storage type preserves embedded extension + payload.
+        assert_eq!(
+            out.field(2)
+                .metadata()
+                .get("user.extra")
+                .map(String::as_str),
+            Some("ok")
+        );
+        if cfg!(feature = "ipc") {
+            assert_eq!(out.field(2).extension_type_name(), Some("example.a"));
+            assert_eq!(out.field(2).extension_type_metadata(), Some("payload-a"));
+        }
+
+        // 3: Plain hint changing storage type (`Utf8` -> `Utf8View`) drops embedded extension
+        //    keys while retaining non-extension custom metadata.
+        assert_eq!(out.field(3).data_type(), &DataType::Utf8View);
+        assert_eq!(out.field(3).extension_type_name(), None);
+        assert_eq!(out.field(3).extension_type_metadata(), None);
+        assert_eq!(
+            out.field(3).metadata().get("user.view").map(String::as_str),
+            Some("yes")
+        );
+        if cfg!(feature = "ipc") {
+            assert_eq!(
+                out.field(3).metadata().get("user.keep").map(String::as_str),
+                Some("emb")
+            );
+        }
+
+        // 4: Incompatible explicit hint (`Int32` on `Utf8`) is ignored completely -> embedded
+        //    extension name & payload remain untouched.
+        assert_eq!(out.field(4).data_type(), &DataType::Utf8);
+        if cfg!(feature = "ipc") {
+            assert_eq!(out.field(4).extension_type_name(), Some("example.a"));
+            assert_eq!(out.field(4).extension_type_metadata(), Some("payload-a"));
+        }
+    }
 }
