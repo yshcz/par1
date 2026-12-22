@@ -134,22 +134,66 @@ fn has_unique_hint_names(hints: &[HintField]) -> bool {
     true
 }
 
+/// Whether two resolved leaf [`IrType`]s have the same storage type, ignoring
+/// dictionary ordering flags (which do not alter Arrow storage `DataType`).
+fn same_storage_type(a: &IrType, b: &IrType) -> bool {
+    match (a, b) {
+        (
+            IrType::Dict {
+                key: k1, value: v1, ..
+            },
+            IrType::Dict {
+                key: k2, value: v2, ..
+            },
+        ) => k1 == k2 && same_storage_type(v1, v2),
+        _ => a == b,
+    }
+}
+
+/// Whether two matched list [`HintType`]s select the same list container shape.
+fn same_list_hint_kind(a: &HintType, b: &HintType) -> bool {
+    matches!(
+        (a, b),
+        (HintType::List(_), HintType::List(_))
+            | (HintType::LargeList(_), HintType::LargeList(_))
+            | (HintType::ListView(_), HintType::ListView(_))
+            | (HintType::LargeListView(_), HintType::LargeListView(_))
+    ) || matches!(
+        (a, b),
+        (HintType::FixedSizeList(_, n1), HintType::FixedSizeList(_, n2)) if n1 == n2
+    )
+}
+
 /// Merges compatible field metadata from `embedded`, overlaid by `explicit`,
 /// underneath `base`'s authoritative Parquet metadata (such as Thrift
 /// `PARQUET:field_id`) so higher tiers win on collision without erasing
 /// disjoint keys from lower tiers.
+///
+/// Any keys in `explicit.cleared_metadata` (and, when `type_changed` is true,
+/// `explicit.cleared_metadata_on_type_change`) are stripped from `embedded`
+/// before overlaying `explicit.metadata`, while `base` metadata still wins on
+/// top.
 fn merge_metadata(
     base: &BTreeMap<String, String>,
-    embedded: Option<&BTreeMap<String, String>>,
-    explicit: Option<&BTreeMap<String, String>>,
+    embedded: Option<&HintField>,
+    explicit: Option<&HintField>,
+    type_changed: bool,
 ) -> BTreeMap<String, String> {
     let mut metadata = match (embedded, explicit) {
         (None, None) => return base.clone(),
-        (Some(embedded), None) => embedded.clone(),
-        (None, Some(explicit)) => explicit.clone(),
+        (Some(embedded), None) => embedded.metadata.clone(),
+        (None, Some(explicit)) => explicit.metadata.clone(),
         (Some(embedded), Some(explicit)) => {
-            let mut merged = embedded.clone();
-            for (key, value) in explicit {
+            let mut merged = embedded.metadata.clone();
+            for key in &explicit.cleared_metadata {
+                merged.remove(key);
+            }
+            if type_changed {
+                for key in &explicit.cleared_metadata_on_type_change {
+                    merged.remove(key);
+                }
+            }
+            for (key, value) in &explicit.metadata {
                 merged.insert(key.clone(), value.clone());
             }
             merged
@@ -174,12 +218,9 @@ fn rebuild(
     data_type: IrType,
     embedded: Option<&HintField>,
     explicit: Option<&HintField>,
+    type_changed: bool,
 ) -> IrField {
-    let metadata = merge_metadata(
-        base.metadata(),
-        embedded.map(|hint| &hint.metadata),
-        explicit.map(|hint| &hint.metadata),
-    );
+    let metadata = merge_metadata(base.metadata(), embedded, explicit, type_changed);
     IrField::new(base.name(), data_type, base.is_nullable()).with_metadata(metadata)
 }
 
@@ -294,7 +335,7 @@ fn apply_hint_primitive(
     embedded: Option<&HintField>,
     explicit: Option<&HintField>,
     context: &Context<'_>,
-) -> Result<ParquetField> {
+) -> Result<(ParquetField, bool)> {
     let base = node.field();
     let primitive = context.column(leaf)?.primitive();
     let physical = primitive.physical_type();
@@ -318,6 +359,10 @@ fn apply_hint_primitive(
     });
     let matched_embedded = embedded.filter(|_| embedded_ty.is_some());
     let matched_explicit = explicit.filter(|_| explicit_ty.is_some());
+    let type_changed = matches!(
+        (&embedded_ty, &explicit_ty),
+        (Some(e), Some(x)) if !same_storage_type(e, x)
+    );
 
     let mut data_type = if physical == PhysicalType::INT96
         && let Some(int96) = &options.int96
@@ -335,7 +380,13 @@ fn apply_hint_primitive(
         data_type = view_type(data_type);
     }
     let leaf_lossy = lossy(base.data_type(), physical, &data_type);
-    let mut field = rebuild(base, data_type, matched_embedded, matched_explicit);
+    let mut field = rebuild(
+        base,
+        data_type,
+        matched_embedded,
+        matched_explicit,
+        type_changed,
+    );
     match time_utc_flag(primitive) {
         Some(true) if !time_adjusted_to_utc(field.metadata()) => {
             field
@@ -347,14 +398,17 @@ fn apply_hint_primitive(
         }
         _ => {}
     }
-    Ok(ParquetField::new(
-        field,
-        node.rep_level(),
-        node.def_level(),
-        node.nullable(),
-        node.kind().clone(),
-    )
-    .with_lossy(leaf_lossy))
+    Ok((
+        ParquetField::new(
+            field,
+            node.rep_level(),
+            node.def_level(),
+            node.nullable(),
+            node.kind().clone(),
+        )
+        .with_lossy(leaf_lossy),
+        type_changed,
+    ))
 }
 
 fn apply_hint(
@@ -388,7 +442,7 @@ fn apply_hint(
         ),
     }
     let mut stack = vec![Step::Enter(root, root_embedded, root_explicit)];
-    let mut out: Vec<ParquetField> = Vec::new();
+    let mut out: Vec<(ParquetField, bool)> = Vec::new();
     while let Some(step) = stack.pop() {
         match step {
             Step::Enter(node, embedded, explicit) => match node.kind() {
@@ -468,19 +522,39 @@ fn apply_hint(
             },
             Step::Struct(node, embedded, explicit, count) => {
                 let start = out.len() - count;
-                let children = out.split_off(start);
+                let items = out.split_off(start);
+                let mut child_changed = false;
+                let mut children = Vec::with_capacity(items.len());
+                for (child, changed) in items {
+                    child_changed |= changed;
+                    children.push(child);
+                }
                 let fields = children.iter().map(|c| c.field().clone()).collect();
-                out.push(ParquetField::new(
-                    rebuild(node.field(), IrType::Struct(fields), embedded, explicit),
-                    node.rep_level(),
-                    node.def_level(),
-                    node.nullable(),
-                    ParquetFieldKind::Struct { children },
+                out.push((
+                    ParquetField::new(
+                        rebuild(
+                            node.field(),
+                            IrType::Struct(fields),
+                            embedded,
+                            explicit,
+                            child_changed,
+                        ),
+                        node.rep_level(),
+                        node.def_level(),
+                        node.nullable(),
+                        ParquetFieldKind::Struct { children },
+                    ),
+                    child_changed,
                 ));
             }
             Step::List(node, embedded, explicit) => {
-                let element = out.pop().expect("list element processed");
+                let (element, elem_changed) = out.pop().expect("list element processed");
                 let item = Box::new(element.field().clone());
+                let kind_changed = matches!(
+                    (embedded, explicit),
+                    (Some(e), Some(x)) if !same_list_hint_kind(&e.data_type, &x.data_type)
+                );
+                let type_changed = kind_changed || elem_changed;
                 let data_type = match explicit.or(embedded).map(|h| &h.data_type) {
                     Some(HintType::LargeList(_)) => IrType::LargeList(item),
                     Some(HintType::ListView(_)) => IrType::ListView(item),
@@ -490,26 +564,31 @@ fn apply_hint(
                     }
                     _ => IrType::List(item),
                 };
-                out.push(ParquetField::new(
-                    rebuild(node.field(), data_type, embedded, explicit),
-                    node.rep_level(),
-                    node.def_level(),
-                    node.nullable(),
-                    ParquetFieldKind::List {
-                        element: Box::new(element),
-                    },
+                out.push((
+                    ParquetField::new(
+                        rebuild(node.field(), data_type, embedded, explicit, type_changed),
+                        node.rep_level(),
+                        node.def_level(),
+                        node.nullable(),
+                        ParquetFieldKind::List {
+                            element: Box::new(element),
+                        },
+                    ),
+                    type_changed,
                 ));
             }
             Step::Map(node, embedded, explicit, sorted) => {
-                let value = out.pop().expect("map value processed");
-                let key = out.pop().expect("map key processed");
+                let (value, val_changed) = out.pop().expect("map value processed");
+                let (key, key_changed) = out.pop().expect("map key processed");
                 let IrType::Map(base_map) = node.field().data_type() else {
                     unreachable!("checked on enter");
                 };
+                let type_changed = key_changed || val_changed;
                 let entries_meta = merge_metadata(
                     &base_map.entries_meta,
-                    embedded.map(|(_, entries)| &entries.metadata),
-                    explicit.map(|(_, entries)| &entries.metadata),
+                    embedded.map(|(_, entries)| entries),
+                    explicit.map(|(_, entries)| entries),
+                    type_changed,
                 );
                 let next_map = IrMap::new(
                     base_map.entries_name.clone(),
@@ -518,25 +597,29 @@ fn apply_hint(
                     sorted,
                 )
                 .with_entries_meta(entries_meta);
-                out.push(ParquetField::new(
-                    rebuild(
-                        node.field(),
-                        IrType::Map(Box::new(next_map)),
-                        embedded.map(|(field, _)| field),
-                        explicit.map(|(field, _)| field),
+                out.push((
+                    ParquetField::new(
+                        rebuild(
+                            node.field(),
+                            IrType::Map(Box::new(next_map)),
+                            embedded.map(|(field, _)| field),
+                            explicit.map(|(field, _)| field),
+                            type_changed,
+                        ),
+                        node.rep_level(),
+                        node.def_level(),
+                        node.nullable(),
+                        ParquetFieldKind::Map {
+                            key: Box::new(key),
+                            value: Box::new(value),
+                        },
                     ),
-                    node.rep_level(),
-                    node.def_level(),
-                    node.nullable(),
-                    ParquetFieldKind::Map {
-                        key: Box::new(key),
-                        value: Box::new(value),
-                    },
+                    type_changed,
                 ));
             }
         }
     }
-    Ok(out.pop().expect("root node processed"))
+    Ok(out.pop().expect("root node processed").0)
 }
 
 fn invalid(message: String) -> ParquetError {
@@ -839,6 +922,8 @@ mod tests {
             data_type,
             dict_is_ordered: None,
             metadata: meta(entries),
+            cleared_metadata: Vec::new(),
+            cleared_metadata_on_type_change: Vec::new(),
         }
     }
 
@@ -2330,55 +2415,30 @@ mod tests {
             .unwrap();
         let schema = SchemaDescriptor::new(root);
 
+        let mut emb_a = hint_field(
+            "a",
+            HintType::Ir(IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Utf8),
+                ordered: true,
+            }),
+            &[("emb", "a")],
+        );
+        emb_a.dict_is_ordered = Some(true);
         let embedded = HintSchema {
             fields: vec![
-                HintField {
-                    name: "a".to_owned(),
-                    data_type: HintType::Ir(IrType::Dict {
-                        key: DictKey::I32,
-                        value: Box::new(IrType::Utf8),
-                        ordered: true,
-                    }),
-                    dict_is_ordered: Some(true),
-                    metadata: BTreeMap::from([("emb".to_owned(), "a".to_owned())]),
-                },
-                HintField {
-                    name: "x".to_owned(),
-                    data_type: HintType::Ir(IrType::LargeUtf8),
-                    dict_is_ordered: None,
-                    metadata: BTreeMap::from([("emb".to_owned(), "x1".to_owned())]),
-                },
-                HintField {
-                    name: "x".to_owned(),
-                    data_type: HintType::Ir(IrType::Utf8View),
-                    dict_is_ordered: None,
-                    metadata: BTreeMap::from([("emb".to_owned(), "x2".to_owned())]),
-                },
-                HintField {
-                    name: "nested".to_owned(),
-                    data_type: HintType::Struct(vec![
-                        HintField {
-                            name: "a".to_owned(),
-                            data_type: HintType::Ir(IrType::LargeUtf8),
-                            dict_is_ordered: None,
-                            metadata: BTreeMap::from([("emb".to_owned(), "na".to_owned())]),
-                        },
-                        HintField {
-                            name: "x".to_owned(),
-                            data_type: HintType::Ir(IrType::LargeUtf8),
-                            dict_is_ordered: None,
-                            metadata: BTreeMap::from([("emb".to_owned(), "nx1".to_owned())]),
-                        },
-                        HintField {
-                            name: "x".to_owned(),
-                            data_type: HintType::Ir(IrType::Utf8View),
-                            dict_is_ordered: None,
-                            metadata: BTreeMap::from([("emb".to_owned(), "nx2".to_owned())]),
-                        },
+                emb_a,
+                hint_field("x", HintType::Ir(IrType::LargeUtf8), &[("emb", "x1")]),
+                hint_field("x", HintType::Ir(IrType::Utf8View), &[("emb", "x2")]),
+                hint_field(
+                    "nested",
+                    HintType::Struct(vec![
+                        hint_field("a", HintType::Ir(IrType::LargeUtf8), &[("emb", "na")]),
+                        hint_field("x", HintType::Ir(IrType::LargeUtf8), &[("emb", "nx1")]),
+                        hint_field("x", HintType::Ir(IrType::Utf8View), &[("emb", "nx2")]),
                     ]),
-                    dict_is_ordered: None,
-                    metadata: BTreeMap::from([("s.emb".to_owned(), "1".to_owned())]),
-                },
+                    &[("s.emb", "1")],
+                ),
             ],
             metadata: BTreeMap::from([
                 (ARROW_SCHEMA_META_KEY.to_owned(), "emb-ipc".to_owned()),
@@ -2389,55 +2449,30 @@ mod tests {
         // Explicit hint has the exact same `[a, x, x, nested]` sequence (and same
         // `[a, x, x]` inside `nested`), plus `dict_is_ordered = Some(false)` on a
         // `HintType::Ir(IrType::Dict { ordered: true, .. })` and `ARROW:schema` key.
+        let mut exp_a = hint_field(
+            "a",
+            HintType::Ir(IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Utf8),
+                ordered: true,
+            }),
+            &[("exp", "a")],
+        );
+        exp_a.dict_is_ordered = Some(false);
         let explicit = HintSchema {
             fields: vec![
-                HintField {
-                    name: "a".to_owned(),
-                    data_type: HintType::Ir(IrType::Dict {
-                        key: DictKey::I32,
-                        value: Box::new(IrType::Utf8),
-                        ordered: true,
-                    }),
-                    dict_is_ordered: Some(false),
-                    metadata: BTreeMap::from([("exp".to_owned(), "a".to_owned())]),
-                },
-                HintField {
-                    name: "x".to_owned(),
-                    data_type: HintType::Ir(IrType::Utf8),
-                    dict_is_ordered: None,
-                    metadata: BTreeMap::from([("exp".to_owned(), "bad-x1".to_owned())]),
-                },
-                HintField {
-                    name: "x".to_owned(),
-                    data_type: HintType::Ir(IrType::LargeUtf8),
-                    dict_is_ordered: None,
-                    metadata: BTreeMap::from([("exp".to_owned(), "bad-x2".to_owned())]),
-                },
-                HintField {
-                    name: "nested".to_owned(),
-                    data_type: HintType::Struct(vec![
-                        HintField {
-                            name: "a".to_owned(),
-                            data_type: HintType::Ir(IrType::Utf8View),
-                            dict_is_ordered: None,
-                            metadata: BTreeMap::from([("exp".to_owned(), "na".to_owned())]),
-                        },
-                        HintField {
-                            name: "x".to_owned(),
-                            data_type: HintType::Ir(IrType::Utf8),
-                            dict_is_ordered: None,
-                            metadata: BTreeMap::from([("exp".to_owned(), "bad-nx1".to_owned())]),
-                        },
-                        HintField {
-                            name: "x".to_owned(),
-                            data_type: HintType::Ir(IrType::Utf8),
-                            dict_is_ordered: None,
-                            metadata: BTreeMap::from([("exp".to_owned(), "bad-nx2".to_owned())]),
-                        },
+                exp_a,
+                hint_field("x", HintType::Ir(IrType::Utf8), &[("exp", "bad-x1")]),
+                hint_field("x", HintType::Ir(IrType::LargeUtf8), &[("exp", "bad-x2")]),
+                hint_field(
+                    "nested",
+                    HintType::Struct(vec![
+                        hint_field("a", HintType::Ir(IrType::Utf8View), &[("exp", "na")]),
+                        hint_field("x", HintType::Ir(IrType::Utf8), &[("exp", "bad-nx1")]),
+                        hint_field("x", HintType::Ir(IrType::Utf8), &[("exp", "bad-nx2")]),
                     ]),
-                    dict_is_ordered: None,
-                    metadata: BTreeMap::from([("s.exp".to_owned(), "2".to_owned())]),
-                },
+                    &[("s.exp", "2")],
+                ),
             ],
             metadata: BTreeMap::from([
                 (ARROW_SCHEMA_META_KEY.to_owned(), "exp-ipc".to_owned()),
@@ -2534,12 +2569,11 @@ mod tests {
         // 2. Empty / disjoint nested explicit `HintType::Struct` still layers struct
         //    metadata while all children fall back to embedded hints.
         let disjoint_struct_explicit = HintSchema {
-            fields: vec![HintField {
-                name: "nested".to_owned(),
-                data_type: HintType::Struct(vec![]),
-                dict_is_ordered: None,
-                metadata: BTreeMap::from([("s.disjoint".to_owned(), "yes".to_owned())]),
-            }],
+            fields: vec![hint_field(
+                "nested",
+                HintType::Struct(vec![]),
+                &[("s.disjoint", "yes")],
+            )],
             metadata: BTreeMap::new(),
         };
         let mapped_disjoint = parquet_to_schema_with_hints(

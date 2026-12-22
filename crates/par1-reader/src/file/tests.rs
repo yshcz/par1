@@ -2358,6 +2358,8 @@ fn with_layered_hints_overlays_explicit_by_name_over_exact_embedded() {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect(),
+        cleared_metadata: Vec::new(),
+        cleared_metadata_on_type_change: Vec::new(),
     };
 
     let embedded = HintSchema {
