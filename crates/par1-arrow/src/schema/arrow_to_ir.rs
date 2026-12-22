@@ -927,6 +927,53 @@ mod tests {
             ),
             (
                 Field::new(
+                    "m_entries",
+                    DataType::Map(
+                        Arc::new(
+                            Field::new(
+                                "entries",
+                                DataType::Struct(Fields::from(vec![
+                                    Field::new("key", DataType::Utf8, false),
+                                    Field::new("value", DataType::Int64, true),
+                                ])),
+                                false,
+                            )
+                            .with_metadata(HashMap::from([
+                                (
+                                    EXTENSION_TYPE_NAME_KEY.to_owned(),
+                                    "parquet.virtual.row_number".to_owned(),
+                                ),
+                                (EXTENSION_TYPE_METADATA_KEY.to_owned(), String::new()),
+                            ])),
+                        ),
+                        false,
+                    ),
+                    true,
+                ),
+                "entries",
+                "parquet.virtual.row_number",
+            ),
+            (
+                Field::new(
+                    "m_key",
+                    DataType::Map(
+                        Arc::new(Field::new(
+                            "entries",
+                            DataType::Struct(Fields::from(vec![
+                                (*v_rn).clone(),
+                                Field::new("value", DataType::Int64, true),
+                            ])),
+                            false,
+                        )),
+                        false,
+                    ),
+                    true,
+                ),
+                "_rn",
+                "parquet.virtual.row_number",
+            ),
+            (
+                Field::new(
                     "m_val",
                     DataType::Map(
                         Arc::new(Field::new(
@@ -955,6 +1002,18 @@ mod tests {
                 ),
                 "_file",
                 "parquet.virtual.file_name",
+            ),
+            (
+                Field::new(
+                    "ree_ends",
+                    DataType::RunEndEncoded(
+                        Arc::clone(&v_rn),
+                        Arc::new(Field::new("values", DataType::Int64, true)),
+                    ),
+                    true,
+                ),
+                "_rn",
+                "parquet.virtual.row_number",
             ),
             (
                 Field::new(

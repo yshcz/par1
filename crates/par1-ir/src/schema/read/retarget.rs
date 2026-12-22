@@ -68,12 +68,18 @@ impl<'a> HintLookup<'a> {
         if nodes.is_empty() || hints.is_empty() {
             return Self::None;
         }
-        if same_names(nodes, hints) {
-            return Self::Positional(hints);
-        }
         match matching {
-            HintMatching::Exact => Self::None,
+            HintMatching::Exact => {
+                if same_names(nodes, hints) {
+                    Self::Positional(hints)
+                } else {
+                    Self::None
+                }
+            }
             HintMatching::ByName => {
+                if same_names(nodes, hints) && has_unique_hint_names(hints) {
+                    return Self::Positional(hints);
+                }
                 let mut map: HashMap<&'a str, NameEntry<'a>> = HashMap::with_capacity(hints.len());
                 for hint in hints {
                     map.entry(hint.name.as_str())
@@ -112,6 +118,20 @@ fn same_names(nodes: &[ParquetField], hints: &[HintField]) -> bool {
             .iter()
             .zip(hints.iter())
             .all(|(node, hint)| node.field().name() == hint.name)
+}
+
+/// Zero-allocation uniqueness check for the `ByName` positional fast path on
+/// small schemas; larger schemas fall through to the `HashMap` lookup.
+fn has_unique_hint_names(hints: &[HintField]) -> bool {
+    if hints.len() > 16 {
+        return false;
+    }
+    for (i, field) in hints.iter().enumerate() {
+        if hints[i + 1..].iter().any(|other| other.name == field.name) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Merges compatible field metadata from `embedded`, overlaid by `explicit`,
@@ -163,33 +183,20 @@ fn rebuild(
     IrField::new(base.name(), data_type, base.is_nullable()).with_metadata(metadata)
 }
 
-fn leaf_hint_accepts_ir(default: &IrType, physical: PhysicalType, mut ty: &IrType) -> bool {
-    loop {
-        if accepts(default, physical, ty) {
-            return true;
-        }
-        match ty {
-            IrType::Dict { value, .. } => ty = value,
-            _ => return false,
-        }
-    }
-}
-
 fn resolve_leaf_hint_checked(
     default: &IrType,
     physical: PhysicalType,
     mut hint: &HintType,
-    ordered: bool,
+    dict_is_ordered: Option<bool>,
 ) -> Option<IrType> {
     loop {
         match hint {
             HintType::Ir(ty) => {
-                if !leaf_hint_accepts_ir(default, physical, ty) {
-                    return None;
-                }
-                let mut resolved = hinted_type(default, physical, ty);
-                if ordered && let IrType::Dict { ordered: flag, .. } = &mut resolved {
-                    *flag = true;
+                let mut resolved = hinted_type(default, physical, ty)?;
+                if let Some(ord) = dict_is_ordered
+                    && let IrType::Dict { ordered: flag, .. } = &mut resolved
+                {
+                    *flag = ord;
                 }
                 return Some(resolved);
             }
@@ -200,7 +207,7 @@ fn resolve_leaf_hint_checked(
                     let candidate = IrType::Dict {
                         key: *key,
                         value: Box::new(val_ty.clone()),
-                        ordered,
+                        ordered: dict_is_ordered.unwrap_or(false),
                     };
                     if accepts(default, physical, &candidate) {
                         return Some(candidate);
@@ -298,7 +305,7 @@ fn apply_hint_primitive(
             base.data_type(),
             physical,
             &hint.data_type,
-            hint.dict_is_ordered.unwrap_or(false),
+            hint.dict_is_ordered,
         )
     });
     let explicit_ty = explicit.and_then(|hint| {
@@ -306,7 +313,7 @@ fn apply_hint_primitive(
             base.data_type(),
             physical,
             &hint.data_type,
-            hint.dict_is_ordered.unwrap_or(false),
+            hint.dict_is_ordered,
         )
     });
     let matched_embedded = embedded.filter(|_| embedded_ty.is_some());
@@ -2267,5 +2274,296 @@ mod tests {
         assert!(!map3.entries_meta.contains_key("em.leak"));
         assert_eq!(map3.key.data_type(), &IrType::Utf8View);
         assert_eq!(map3.value.data_type(), &IrType::LargeUtf8);
+    }
+
+    #[test]
+    fn by_name_ignores_same_order_duplicates_strips_arrow_schema_and_respects_dict_ordered() {
+        use crate::schema::DictKey;
+        use crate::schema::read::{ARROW_SCHEMA_META_KEY, parquet_to_schema_with_hints};
+
+        // 1. Identical-order duplicate names `[a, x, x]` at root and inside a nested struct:
+        //    `ByName` must ignore both `"x"` columns as ambiguous rather than taking the
+        //    positional fast path, while `Exact` embedded hints still apply positionally.
+        let nested_a = PrimitiveType::builder("a", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let nested_x1 = PrimitiveType::builder("x", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let nested_x2 = PrimitiveType::builder("x", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let nested = GroupType::builder("nested")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![nested_a.into(), nested_x1.into(), nested_x2.into()])
+            .build()
+            .unwrap();
+        let root_a = PrimitiveType::builder("a", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let root_x1 = PrimitiveType::builder("x", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let root_x2 = PrimitiveType::builder("x", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let root = GroupType::builder("root")
+            .with_fields(vec![
+                root_a.into(),
+                root_x1.into(),
+                root_x2.into(),
+                nested.into(),
+            ])
+            .build()
+            .unwrap();
+        let schema = SchemaDescriptor::new(root);
+
+        let embedded = HintSchema {
+            fields: vec![
+                HintField {
+                    name: "a".to_owned(),
+                    data_type: HintType::Ir(IrType::Dict {
+                        key: DictKey::I32,
+                        value: Box::new(IrType::Utf8),
+                        ordered: true,
+                    }),
+                    dict_is_ordered: Some(true),
+                    metadata: BTreeMap::from([("emb".to_owned(), "a".to_owned())]),
+                },
+                HintField {
+                    name: "x".to_owned(),
+                    data_type: HintType::Ir(IrType::LargeUtf8),
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::from([("emb".to_owned(), "x1".to_owned())]),
+                },
+                HintField {
+                    name: "x".to_owned(),
+                    data_type: HintType::Ir(IrType::Utf8View),
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::from([("emb".to_owned(), "x2".to_owned())]),
+                },
+                HintField {
+                    name: "nested".to_owned(),
+                    data_type: HintType::Struct(vec![
+                        HintField {
+                            name: "a".to_owned(),
+                            data_type: HintType::Ir(IrType::LargeUtf8),
+                            dict_is_ordered: None,
+                            metadata: BTreeMap::from([("emb".to_owned(), "na".to_owned())]),
+                        },
+                        HintField {
+                            name: "x".to_owned(),
+                            data_type: HintType::Ir(IrType::LargeUtf8),
+                            dict_is_ordered: None,
+                            metadata: BTreeMap::from([("emb".to_owned(), "nx1".to_owned())]),
+                        },
+                        HintField {
+                            name: "x".to_owned(),
+                            data_type: HintType::Ir(IrType::Utf8View),
+                            dict_is_ordered: None,
+                            metadata: BTreeMap::from([("emb".to_owned(), "nx2".to_owned())]),
+                        },
+                    ]),
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::from([("s.emb".to_owned(), "1".to_owned())]),
+                },
+            ],
+            metadata: BTreeMap::from([
+                (ARROW_SCHEMA_META_KEY.to_owned(), "emb-ipc".to_owned()),
+                ("emb.meta".to_owned(), "kept".to_owned()),
+            ]),
+        };
+
+        // Explicit hint has the exact same `[a, x, x, nested]` sequence (and same
+        // `[a, x, x]` inside `nested`), plus `dict_is_ordered = Some(false)` on a
+        // `HintType::Ir(IrType::Dict { ordered: true, .. })` and `ARROW:schema` key.
+        let explicit = HintSchema {
+            fields: vec![
+                HintField {
+                    name: "a".to_owned(),
+                    data_type: HintType::Ir(IrType::Dict {
+                        key: DictKey::I32,
+                        value: Box::new(IrType::Utf8),
+                        ordered: true,
+                    }),
+                    dict_is_ordered: Some(false),
+                    metadata: BTreeMap::from([("exp".to_owned(), "a".to_owned())]),
+                },
+                HintField {
+                    name: "x".to_owned(),
+                    data_type: HintType::Ir(IrType::Utf8),
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::from([("exp".to_owned(), "bad-x1".to_owned())]),
+                },
+                HintField {
+                    name: "x".to_owned(),
+                    data_type: HintType::Ir(IrType::LargeUtf8),
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::from([("exp".to_owned(), "bad-x2".to_owned())]),
+                },
+                HintField {
+                    name: "nested".to_owned(),
+                    data_type: HintType::Struct(vec![
+                        HintField {
+                            name: "a".to_owned(),
+                            data_type: HintType::Ir(IrType::Utf8View),
+                            dict_is_ordered: None,
+                            metadata: BTreeMap::from([("exp".to_owned(), "na".to_owned())]),
+                        },
+                        HintField {
+                            name: "x".to_owned(),
+                            data_type: HintType::Ir(IrType::Utf8),
+                            dict_is_ordered: None,
+                            metadata: BTreeMap::from([("exp".to_owned(), "bad-nx1".to_owned())]),
+                        },
+                        HintField {
+                            name: "x".to_owned(),
+                            data_type: HintType::Ir(IrType::Utf8),
+                            dict_is_ordered: None,
+                            metadata: BTreeMap::from([("exp".to_owned(), "bad-nx2".to_owned())]),
+                        },
+                    ]),
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::from([("s.exp".to_owned(), "2".to_owned())]),
+                },
+            ],
+            metadata: BTreeMap::from([
+                (ARROW_SCHEMA_META_KEY.to_owned(), "exp-ipc".to_owned()),
+                ("exp.meta".to_owned(), "added".to_owned()),
+            ]),
+        };
+
+        let mapped = parquet_to_schema_with_hints(
+            &schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&embedded),
+            Some(&explicit),
+        )
+        .unwrap();
+
+        // `ARROW:schema` is stripped even when present inside hint metadata.
+        assert!(
+            !mapped
+                .schema()
+                .metadata()
+                .contains_key(ARROW_SCHEMA_META_KEY)
+        );
+        assert_eq!(
+            mapped
+                .schema()
+                .metadata()
+                .get("emb.meta")
+                .map(String::as_str),
+            Some("kept")
+        );
+        assert_eq!(
+            mapped
+                .schema()
+                .metadata()
+                .get("exp.meta")
+                .map(String::as_str),
+            Some("added")
+        );
+
+        let fields = mapped.schema().fields();
+        // `a`: explicit `dict_is_ordered = Some(false)` overrides both embedded `true`
+        // and `IrType::Dict { ordered: true }`.
+        assert_eq!(
+            fields[0].data_type(),
+            &IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Utf8),
+                ordered: false,
+            }
+        );
+        assert_eq!(
+            fields[0].metadata().get("exp").map(String::as_str),
+            Some("a")
+        );
+
+        // Both `"x"` root fields were ambiguous in `ByName` explicit hint -> fell back
+        // to exact embedded hints without leaking explicit metadata.
+        assert_eq!(fields[1].data_type(), &IrType::LargeUtf8);
+        assert_eq!(
+            fields[1].metadata().get("emb").map(String::as_str),
+            Some("x1")
+        );
+        assert!(!fields[1].metadata().contains_key("exp"));
+        assert_eq!(fields[2].data_type(), &IrType::Utf8View);
+        assert_eq!(
+            fields[2].metadata().get("emb").map(String::as_str),
+            Some("x2")
+        );
+        assert!(!fields[2].metadata().contains_key("exp"));
+
+        // Nested struct: `a` adopts explicit `Utf8View`; both `"x"` fall back to embedded.
+        assert_eq!(
+            fields[3].metadata().get("s.emb").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            fields[3].metadata().get("s.exp").map(String::as_str),
+            Some("2")
+        );
+        let IrType::Struct(children) = fields[3].data_type() else {
+            panic!("expected struct");
+        };
+        assert_eq!(children[0].data_type(), &IrType::Utf8View);
+        assert_eq!(
+            children[0].metadata().get("exp").map(String::as_str),
+            Some("na")
+        );
+        assert_eq!(children[1].data_type(), &IrType::LargeUtf8);
+        assert!(!children[1].metadata().contains_key("exp"));
+        assert_eq!(children[2].data_type(), &IrType::Utf8View);
+        assert!(!children[2].metadata().contains_key("exp"));
+
+        // 2. Empty / disjoint nested explicit `HintType::Struct` still layers struct
+        //    metadata while all children fall back to embedded hints.
+        let disjoint_struct_explicit = HintSchema {
+            fields: vec![HintField {
+                name: "nested".to_owned(),
+                data_type: HintType::Struct(vec![]),
+                dict_is_ordered: None,
+                metadata: BTreeMap::from([("s.disjoint".to_owned(), "yes".to_owned())]),
+            }],
+            metadata: BTreeMap::new(),
+        };
+        let mapped_disjoint = parquet_to_schema_with_hints(
+            &schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&embedded),
+            Some(&disjoint_struct_explicit),
+        )
+        .unwrap();
+        let nested_out = &mapped_disjoint.schema().fields()[3];
+        assert_eq!(
+            nested_out.metadata().get("s.emb").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            nested_out.metadata().get("s.disjoint").map(String::as_str),
+            Some("yes")
+        );
+        let IrType::Struct(disjoint_children) = nested_out.data_type() else {
+            panic!("expected struct");
+        };
+        assert_eq!(disjoint_children[0].data_type(), &IrType::LargeUtf8);
+        assert_eq!(disjoint_children[1].data_type(), &IrType::LargeUtf8);
+        assert_eq!(disjoint_children[2].data_type(), &IrType::Utf8View);
     }
 }
