@@ -594,6 +594,7 @@ pub fn parquet_to_schema_with_hints(
             metadata.insert(kv.key().to_owned(), value.to_owned());
         }
     }
+    metadata.remove(ARROW_SCHEMA_META_KEY);
     let defaults = Visitor::visit_schema(schema)?;
     let context = Context {
         columns: schema.columns(),

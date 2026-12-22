@@ -1270,17 +1270,6 @@ fn plan_mutation_equivalence_arrow_and_native() {
                         }
                         b.build()
                     };
-                    let arrow_unfiltered_plan = || {
-                        let mut b = Rows::builder();
-                        for &rg in &plan_rgs {
-                            if toggle_rgs.contains(&rg) {
-                                b.push_row_group_unfiltered(rg, ..);
-                            } else {
-                                b.push_row_group(rg, ..);
-                            }
-                        }
-                        b.build()
-                    };
                     let native_plan = |all_filtered: bool| {
                         let mut b = par1_reader::Rows::builder();
                         for &rg in &plan_rgs {
@@ -1341,9 +1330,8 @@ fn plan_mutation_equivalence_arrow_and_native() {
                     assert_batches_eq_exact(&arrow_enable_async, &arrow_filt_pull, &ctx);
 
                     // 1b. Arrow: unfiltered from start == filtered -> disable(false)
-                    let mut arrow_unfilt_ref = pf_arrow
-                        .scan(make_arrow_opts(arrow_unfiltered_plan()))
-                        .unwrap();
+                    let mut arrow_unfilt_ref =
+                        pf_arrow.scan(make_arrow_opts(arrow_plan(false))).unwrap();
                     assert_eq!(
                         arrow_unfilt_ref.planned_row_range().unwrap(),
                         arrow_unfilt_range_before,
@@ -1656,16 +1644,11 @@ fn virtual_projection_non_interference_arrow_and_native() {
     // with nullable=true and extra metadata alongside positive/negative offsets.
     let ext_rn_field: FieldRef = Arc::new(
         Field::new("_ext_pos", DataType::Int64, true)
-            .with_extension_type(RowNumber)
-            .with_metadata({
-                let mut m = Field::new("_ext_pos", DataType::Int64, true)
-                    .with_extension_type(RowNumber)
-                    .metadata()
-                    .clone();
-                m.insert("PARQUET:field_id".to_owned(), "2147483545".to_owned());
-                m.insert("vcol.tag".to_owned(), "pos".to_owned());
-                m
-            }),
+            .with_metadata(HashMap::from([
+                ("PARQUET:field_id".to_owned(), "2147483545".to_owned()),
+                ("vcol.tag".to_owned(), "pos".to_owned()),
+            ]))
+            .with_extension_type(RowNumber),
     );
     let ext_rg_field: FieldRef =
         Arc::new(Field::new("_ext_rg", DataType::Int64, true).with_extension_type(RowGroupIndex));
@@ -3127,7 +3110,7 @@ enum BoundaryMutation {
 }
 
 /// Applies a randomized mutation to `ref_plan` (starting from the unstarted
-/// suffix beginning at `next_rg`) and returns updated `(effective_limit, applied)`.
+/// suffix beginning at `next_rg`), updating `effective_limit` in place.
 fn apply_ref_mutation(
     ref_plan: &mut [RefPlanEntry],
     next_rg: Option<usize>,

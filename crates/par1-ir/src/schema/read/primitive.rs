@@ -338,18 +338,23 @@ pub(crate) fn lossy(
     }
 }
 
-/// Resolves a leaf's target type from a schema `hint`: returns `hint` when
-/// [`accepts`] allows it, falls back to the hint's dictionary value type when
-/// only the dictionary wrapper is unsupported, and returns `default` otherwise.
-pub(crate) fn hinted_type(default: &IrType, physical: PhysicalType, hint: &IrType) -> IrType {
+/// Resolves a leaf's target type from a schema `hint`: returns `Some(hint)`
+/// when [`accepts`] allows it, falls back to the hint's dictionary value type
+/// when only the dictionary wrapper is unsupported, and returns `None`
+/// otherwise.
+pub(crate) fn hinted_type(
+    default: &IrType,
+    physical: PhysicalType,
+    hint: &IrType,
+) -> Option<IrType> {
     let mut hint = hint;
     loop {
         if accepts(default, physical, hint) {
-            return hint.clone();
+            return Some(hint.clone());
         }
         match hint {
             IrType::Dict { value, .. } => hint = value,
-            _ => return default.clone(),
+            _ => return None,
         }
     }
 }

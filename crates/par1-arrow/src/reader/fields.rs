@@ -2244,6 +2244,19 @@ mod tests {
                 Field::new("bio", DataType::Utf8, true),
             ])))
             .unwrap();
+        let mut loader = ParquetFile::metadata_loader_from_suffix(
+            bytes.len() as u64,
+            bytes.clone(),
+            OpenOptions::new().with_schema(no_embedded.clone()),
+        )
+        .unwrap();
+        let from_loader = loader.poll_metadata().unwrap().unwrap();
+        let decoded_meta = par1_format::metadata::FileMetadata::new(
+            Arc::new(opened.footer().as_decoded().unwrap().clone()),
+            par1_format::metadata::PageIndexSet::default(),
+        );
+        let from_metadata =
+            ParquetFile::from_metadata(decoded_meta, bytes.len() as u64, no_embedded).unwrap();
 
         let partial_hint = Arc::new(Schema::new_with_metadata(
             vec![
@@ -2252,10 +2265,23 @@ mod tests {
                     "yes".to_owned(),
                 )])),
             ],
-            HashMap::from([("caller.schema".to_owned(), "yes".to_owned())]),
+            HashMap::from([
+                ("caller.schema".to_owned(), "yes".to_owned()),
+                (
+                    crate::schema::ARROW_SCHEMA_META_KEY.to_owned(),
+                    "must-be-stripped".to_owned(),
+                ),
+            ]),
         ));
 
-        for file in [&opened, &from_footer, &with_index, &after_requested] {
+        for file in [
+            &opened,
+            &from_footer,
+            &from_loader,
+            &from_metadata,
+            &with_index,
+            &after_requested,
+        ] {
             let hinted = file.with_schema_hint(Arc::clone(&partial_hint)).unwrap();
             let out = hinted.arrow_schema();
 
@@ -2271,6 +2297,10 @@ mod tests {
             assert_eq!(
                 out.metadata().get("caller.schema").map(String::as_str),
                 Some("yes")
+            );
+            assert!(
+                !out.metadata()
+                    .contains_key(crate::schema::ARROW_SCHEMA_META_KEY)
             );
             assert_eq!(
                 out.metadata().get("file.origin").map(String::as_str),

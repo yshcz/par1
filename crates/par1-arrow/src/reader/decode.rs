@@ -302,7 +302,8 @@ impl ParquetScan {
     /// and row-level filters may further narrow emitted rows. Fails with
     /// [`ParquetErrorKind::General`](par1_format::errors::ParquetErrorKind::General)
     /// if the scan has already failed, if a planned row group has a negative
-    /// row count, or if cumulative row counts overflow `u64`.
+    /// row count, if cumulative row counts overflow `u64`, or if active
+    /// virtual-column filter coordinates cannot be resolved or overflow `i64`.
     pub fn planned_row_range(&self) -> Result<Option<Range<u64>>> {
         self.check_failed()?;
         self.native.planned_row_range()
