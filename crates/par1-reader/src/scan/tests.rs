@@ -7823,7 +7823,8 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
         assert_eq!(got, (0..10_i64).collect::<Vec<_>>());
 
         // Tighten mid-RG 0 to `row_number() < 25`: windows 10..20 and 20..25 emit,
-        // 25..40 drop mid-RG, and RG 1 & RG 2 prune with DynamicFilterPruned under ALL.
+        // 25..40 drop mid-RG, and RG 1 & RG 2 prune with DynamicFilterPruned under
+        // both ALL and DECODE_ONLY.
         dyn_rn.set(Some(Predicate::Range {
             lower: None,
             upper: Some((ScalarValue::Int64(25), false)),
@@ -7832,22 +7833,15 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
             got.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
         }
         assert_eq!(got, (0..25_i64).collect::<Vec<_>>());
-        if pruning.row_group_stats {
-            assert_eq!(
-                skips,
-                vec![
-                    (1, SkipReason::DynamicFilterPruned),
-                    (2, SkipReason::DynamicFilterPruned),
-                ]
-            );
-            // Only RG 0's `id` column chunk was decoded; RG 1 and RG 2 decoded 0 chunks.
-            assert_eq!(pf.footer().decoded_chunk_count(), Some(1));
-        } else {
-            assert_eq!(
-                skips,
-                vec![(1, SkipReason::FilteredOut), (2, SkipReason::FilteredOut)]
-            );
-        }
+        assert_eq!(
+            skips,
+            vec![
+                (1, SkipReason::DynamicFilterPruned),
+                (2, SkipReason::DynamicFilterPruned),
+            ]
+        );
+        // Only RG 0's `id` column chunk was decoded; RG 1 and RG 2 decoded 0 chunks.
+        assert_eq!(pf.footer().decoded_chunk_count(), Some(1));
     }
 
     // 2. Mid-RG + across-RG tightening on `row_group_index()`.
@@ -8775,7 +8769,8 @@ fn virtual_residual_filter_columns_none_zero_io_and_exact_metrics() {
     assert_eq!(m.rows_decoded, 20);
     assert_eq!(m.row_groups_read, 1);
 
-    // 2. Columns::None WITHOUT with_virtual_columns + DECODE_ONLY VirtualPred.
+    // 2. Columns::None WITHOUT with_virtual_columns + DECODE_ONLY VirtualPred:
+    //    static VirtualPred still folds into the RG selection directly with 0 chunk decodes.
     let pf2 = open_lazy();
     let (batches, skips, m) = drive_no_io(
         &pf2,
@@ -8788,7 +8783,8 @@ fn virtual_residual_filter_columns_none_zero_io_and_exact_metrics() {
     assert_eq!(emitted, 20);
     assert!(skips.is_empty());
     assert_eq!(m.rows_emitted, 20);
-    assert_eq!(m.rows_decoded, 40);
+    assert_eq!(m.rows_decoded, 20);
+    assert_eq!(pf2.footer().decoded_chunk_count(), Some(0));
 
     // 3. All dropped -> FilteredOut on both RGs; OFFSET >= survivors -> OffsetSkipped.
     let pf3 = open_lazy();
@@ -9914,8 +9910,8 @@ fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_orde
         "physical filter callback runs only on the single surviving window"
     );
 
-    // 2. Adaptive + FilterFirst + DECODE_ONLY: static VirtualPred runs in prepass
-    //    and skips physical `k` pages 0, 1, 3 completely.
+    // 2. Adaptive + FilterFirst + DECODE_ONLY: static VirtualPred folds into the
+    //    row-group selection directly and skips physical `k` pages 0, 1, 3 completely.
     let (rows, k_pages, payload_pages) = run_recording(
         ScanOptions::new()
             .with_columns(Columns::names(["payload"]))
@@ -10340,17 +10336,10 @@ fn runtime_enable_filter_on_unfiltered_rg_negative_offset_near_i64_max_succeeds(
             )
             .unwrap();
         assert!(scan.set_row_group_filter_enabled(1, true));
-        if pruning.row_group_stats {
-            assert_eq!(
-                scan.planned_row_range().unwrap(),
-                Some((i64::MAX as u64)..(i64::MAX as u64 + 5))
-            );
-        } else {
-            assert_eq!(
-                scan.planned_row_range().unwrap(),
-                Some((i64::MAX as u64 - 5)..(i64::MAX as u64 + 5))
-            );
-        }
+        assert_eq!(
+            scan.planned_row_range().unwrap(),
+            Some((i64::MAX as u64)..(i64::MAX as u64 + 5))
+        );
 
         let mut got = Vec::new();
         loop {
@@ -10631,4 +10620,583 @@ fn bloom_lookahead_ignores_corrupt_or_overflow_future_rg() {
             "{err:?}"
         );
     }
+}
+
+#[test]
+fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+    use par1_ir::bitmap::BitBuilder;
+    use par1_ir::pred::{col, row_group_index, row_number};
+
+    use super::{ScanOptions, ScanPoll, SkipReason};
+    use crate::file::ParquetFile;
+    use crate::filter::{DynamicFilter, Filter, Predicate, ScalarValue};
+    use crate::settings::{
+        Columns, FooterMode, GroupRows, OpenOptions, PageIndexPolicy, PruningOptions, Rows,
+    };
+
+    struct MutableDyn {
+        generation: AtomicU64,
+        pred: Mutex<Option<Predicate>>,
+    }
+
+    impl MutableDyn {
+        fn new(pred: Option<Predicate>) -> Arc<Self> {
+            Arc::new(Self {
+                generation: AtomicU64::new(0),
+                pred: Mutex::new(pred),
+            })
+        }
+    }
+
+    impl DynamicFilter for MutableDyn {
+        fn current(&self) -> Option<Predicate> {
+            self.pred.lock().unwrap().clone()
+        }
+
+        fn generation(&self) -> u64 {
+            self.generation.load(Ordering::Acquire)
+        }
+    }
+
+    // 3 row groups of 10 rows each:
+    // RG 0: id 0..10,  k 0..100
+    // RG 1: id 10..20, k 100..200
+    // RG 2: id 20..30, k 200..300
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_max_row_group_rows(Some(10))
+            .with_statistics(StatisticsLevel::Chunk),
+    )
+    .unwrap();
+    for rg in 0..3i64 {
+        let ids: Vec<i64> = (0..10).map(|i| rg * 10 + i).collect();
+        let ks: Vec<i64> = ids.iter().map(|&id| id * 10).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(ks)),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file_bytes = Bytes::from(out);
+    let open_lazy = || {
+        ParquetFile::open(
+            &file_bytes,
+            OpenOptions::new()
+                .with_footer_mode(FooterMode::Lazy)
+                .with_page_index(PageIndexPolicy::Skip),
+        )
+        .unwrap()
+    };
+    let drive = |scan: &mut super::ParquetScan| -> (Vec<i64>, Vec<(usize, SkipReason)>) {
+        let mut ids = Vec::new();
+        let mut skips = Vec::new();
+        let mut reqs = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                }
+                ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+                ScanPoll::NeedIo => {
+                    scan.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        let slice =
+                            file_bytes.slice(req.range.start as usize..req.range.end as usize);
+                        scan.complete(req.id, slice).unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        (ids, skips)
+    };
+
+    // 1. DECODE_ONLY + static VirtualPred: excludes RG 0 and RG 2 with StatsPruned,
+    //    narrowing planned_row_range() and decoding 0 chunks for excluded RGs.
+    let pf_static = open_lazy();
+    let mut scan_static = pf_static
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(row_number().between(12_i64, 17_i64)),
+        )
+        .unwrap();
+    assert_eq!(scan_static.planned_row_range().unwrap(), Some(12..18));
+    assert_eq!(pf_static.footer().decoded_chunk_count(), Some(0));
+    let (ids, skips) = drive(&mut scan_static);
+    assert_eq!(ids, vec![12, 13, 14, 15, 16, 17]);
+    assert_eq!(
+        skips,
+        vec![(0, SkipReason::StatsPruned), (2, SkipReason::StatsPruned)]
+    );
+    // Only RG 1's `id` chunk decoded; excluded RG 0 and RG 2 decoded 0 chunks.
+    assert_eq!(pf_static.footer().decoded_chunk_count(), Some(1));
+
+    // 2. DECODE_ONLY + VirtualDynamic: excludes RG 0 and RG 1 with DynamicFilterPruned,
+    //    narrowing planned_row_range() and decoding 0 chunks for excluded RGs.
+    let pf_dyn = open_lazy();
+    let dyn_rn = MutableDyn::new(Some(Predicate::Range {
+        lower: Some((ScalarValue::Int64(22), true)),
+        upper: Some((ScalarValue::Int64(26), true)),
+    }));
+    let mut scan_dyn = pf_dyn
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(Filter::Dynamic {
+                    column: row_number(),
+                    source: dyn_rn as Arc<dyn DynamicFilter>,
+                }),
+        )
+        .unwrap();
+    assert_eq!(scan_dyn.planned_row_range().unwrap(), Some(22..27));
+    assert_eq!(pf_dyn.footer().decoded_chunk_count(), Some(0));
+    let (ids, skips) = drive(&mut scan_dyn);
+    assert_eq!(ids, vec![22, 23, 24, 25, 26]);
+    assert_eq!(
+        skips,
+        vec![
+            (0, SkipReason::DynamicFilterPruned),
+            (1, SkipReason::DynamicFilterPruned),
+        ]
+    );
+    assert_eq!(pf_dyn.footer().decoded_chunk_count(), Some(1));
+
+    // 3. DECODE_ONLY + virtual + physical predicate: virtual prunes RG 0 with 0 chunk
+    //    decodes, while physical stats do NOT prune RG 1 (it decodes and reports FilteredOut).
+    let pf_mix = open_lazy();
+    let mut scan_mix = pf_mix
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(row_group_index().is_in([1_i64, 2_i64]))
+                .with_filter(col("k").ge(200_i64)),
+        )
+        .unwrap();
+    // RG 0 excluded by virtual predicate, RG 1 kept (physical stats disabled).
+    assert_eq!(scan_mix.planned_row_range().unwrap(), Some(10..30));
+    assert_eq!(pf_mix.footer().decoded_chunk_count(), Some(0));
+    let (ids, skips) = drive(&mut scan_mix);
+    assert_eq!(ids, (20..30_i64).collect::<Vec<_>>());
+    assert_eq!(
+        skips,
+        vec![(0, SkipReason::StatsPruned), (1, SkipReason::FilteredOut)]
+    );
+
+    // 4. DECODE_ONLY + unverified all-false bitmap selection intersected with static
+    //    VirtualPred still reports SkipReason::Empty rather than StatsPruned.
+    let pf_empty = open_lazy();
+    let mut empty_bits = BitBuilder::new(10);
+    empty_bits.append_n(10, false);
+    let mut scan_empty = pf_empty
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, GroupRows::mask(empty_bits.finish_bit_buf()))
+                        .row_group(1, 0..3)
+                        .build(),
+                )
+                .with_filter(row_number().between(5_i64, 19_i64)),
+        )
+        .unwrap();
+    let (ids, skips) = drive(&mut scan_empty);
+    assert_eq!(ids, vec![10, 11, 12]);
+    assert_eq!(skips, vec![(0, SkipReason::Empty)]);
+}
+
+#[test]
+fn decode_only_with_bloom_filters_skips_virtually_excluded_future_rgs() {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, WriteOptions};
+    use par1_format::metadata::DecodedFooter;
+    use par1_ir::pred::{col, row_group_index, row_number};
+
+    use super::{ScanOptions, ScanPoll};
+    use crate::file::{ParquetFile, ParquetFooter};
+    use crate::filter::{DynamicFilter, Filter, Predicate, ScalarValue};
+    use crate::io::IoHints;
+    use crate::settings::{
+        Columns, FooterMode, OpenOptions, PageIndexPolicy, PruningOptions, Rows,
+    };
+
+    struct StaticDyn(Predicate);
+    impl DynamicFilter for StaticDyn {
+        fn current(&self) -> Option<Predicate> {
+            Some(self.0.clone())
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_max_row_group_rows(Some(8))
+            .with_bloom_filter(Some(BloomFilterOptions::new())),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![
+                0, 10, 20, 40, 60, 80, 90, 100,
+            ]))],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file_bytes = Bytes::from(out);
+    let open_lazy = || {
+        ParquetFile::open(
+            &file_bytes,
+            OpenOptions::new()
+                .with_footer_mode(FooterMode::Lazy)
+                .with_page_index(PageIndexPolicy::Skip),
+        )
+        .unwrap()
+    };
+
+    let pruning = PruningOptions {
+        bloom_filters: true,
+        ..PruningOptions::DECODE_ONLY
+    };
+    assert!(!pruning.row_group_stats && pruning.bloom_filters);
+
+    // 1a. Static VirtualPred excludes future RGs 1 & 2: zero bloom requests and
+    //     zero lazy column-chunk decodes for future RGs.
+    let pf_rg0 = open_lazy();
+    let mut scan_rg0 = pf_rg0
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["k"]))
+                .with_pruning(pruning)
+                .with_filter(col("k").eq(51_i64))
+                .with_filter(row_group_index().eq(0_i64))
+                .with_io_hints(IoHints::REMOTE),
+        )
+        .unwrap();
+    assert!(matches!(scan_rg0.poll_batch().unwrap(), ScanPoll::NeedIo));
+    let mut reqs_rg0 = Vec::new();
+    scan_rg0.drain_requests(&mut reqs_rg0);
+    let rgs_rg0: Vec<Option<u32>> = reqs_rg0.iter().map(|r| r.row_group).collect();
+    assert_eq!(rgs_rg0, vec![Some(0)]);
+    assert_eq!(pf_rg0.footer().decoded_chunk_count(), Some(1));
+
+    // 1b. Static VirtualPred excludes future RG 1 while RG 2 survives: bloom
+    //     lookahead batches RG 0 & RG 2 and issues zero bloom requests for RG 1.
+    let pf_static = open_lazy();
+    let mut scan_static = pf_static
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["k"]))
+                .with_pruning(pruning)
+                .with_filter(col("k").eq(51_i64))
+                .with_filter(row_group_index().is_in([0_i64, 2_i64]))
+                .with_io_hints(IoHints::REMOTE),
+        )
+        .unwrap();
+    assert!(matches!(
+        scan_static.poll_batch().unwrap(),
+        ScanPoll::NeedIo
+    ));
+    let mut reqs = Vec::new();
+    scan_static.drain_requests(&mut reqs);
+    let rgs: Vec<Option<u32>> = reqs.iter().map(|r| r.row_group).collect();
+    assert!(
+        rgs.contains(&Some(0)) && rgs.contains(&Some(2)),
+        "expected bloom lookahead on surviving RG 0 and RG 2, got {rgs:?}"
+    );
+    assert!(
+        !rgs.contains(&Some(1)),
+        "virtually excluded RG 1 must not request a bloom filter, got {rgs:?}"
+    );
+    // RG 0 decoded once (rg_chunks), excluded RG 1 decoded 0 times, surviving
+    // lookahead RG 2 decoded in target discovery + BloomFilterLoader.
+    assert_eq!(pf_static.footer().decoded_chunk_count(), Some(3));
+
+    // 2. VirtualDynamic excludes future RG 1 & RG 2: only RG 0 requests a bloom filter.
+    let pf_dyn = open_lazy();
+    let dyn_rn = Arc::new(StaticDyn(Predicate::Range {
+        lower: None,
+        upper: Some((ScalarValue::Int64(8), false)),
+    }));
+    let mut scan_dyn = pf_dyn
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["k"]))
+                .with_pruning(pruning)
+                .with_filter(col("k").eq(51_i64))
+                .with_filter(Filter::Dynamic {
+                    column: row_number(),
+                    source: dyn_rn,
+                })
+                .with_io_hints(IoHints::REMOTE),
+        )
+        .unwrap();
+    assert!(matches!(scan_dyn.poll_batch().unwrap(), ScanPoll::NeedIo));
+    let mut dyn_reqs = Vec::new();
+    scan_dyn.drain_requests(&mut dyn_reqs);
+    let dyn_rgs: Vec<Option<u32>> = dyn_reqs.iter().map(|r| r.row_group).collect();
+    assert_eq!(dyn_rgs, vec![Some(0)]);
+    assert_eq!(pf_dyn.footer().decoded_chunk_count(), Some(1));
+
+    // 3. Corrupt future RG under row_group_stats=false + bloom_filters=true stays
+    //    non-fatal during speculative lookahead on RG 0.
+    let base_decoded = open_lazy().footer().materialize().unwrap();
+    let mut bad_rgs: Vec<_> = base_decoded.row_groups().to_vec();
+    bad_rgs[1] = bad_rgs[1].clone().with_num_rows(-1);
+    let bad_footer = ParquetFooter::from_decoded(
+        Arc::new(DecodedFooter::new(
+            base_decoded.properties().clone(),
+            Arc::clone(base_decoded.schema_ptr()),
+            bad_rgs.into(),
+        )),
+        file_bytes.len() as u64,
+    );
+    let bad_pf = ParquetFile::from_footer(bad_footer, Default::default()).unwrap();
+    let mut bad_scan = bad_pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["k"]))
+                .with_pruning(pruning)
+                .with_rows(
+                    Rows::builder()
+                        .row_group(0, ..)
+                        .row_group_unfiltered(2, ..)
+                        .build(),
+                )
+                .with_filter(col("k").eq(40_i64))
+                .with_filter(row_number().ge(0_i64))
+                .with_io_hints(IoHints::REMOTE),
+        )
+        .unwrap();
+    assert!(bad_scan.set_row_group_filter_enabled(2, true));
+    assert!(matches!(bad_scan.poll_batch().unwrap(), ScanPoll::NeedIo));
+    let mut bad_reqs = Vec::new();
+    bad_scan.drain_requests(&mut bad_reqs);
+    let bad_req_rgs: Vec<Option<u32>> = bad_reqs.iter().map(|r| r.row_group).collect();
+    assert_eq!(bad_req_rgs, vec![Some(0)]);
+}
+
+#[test]
+fn decode_only_opaque_virtual_callbacks_preserve_order() {
+    use std::sync::{Arc, Mutex};
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{ParquetWriter, WriteOptions};
+    use par1_format::errors::Result;
+    use par1_ir::bitmap::BitBuilder;
+    use par1_ir::pred::{col, row_group_index, row_number};
+    use par1_ir::schema::IrType;
+    use par1_ir::{BitBuf, IrBatch, IrColumn};
+
+    use super::{ScanOptions, ScanPoll, SkipReason};
+    use crate::file::ParquetFile;
+    use crate::filter::{BatchFilter, ColumnFilter, Filter, FilterOrder};
+    use crate::settings::{Columns, OpenOptions, PruningOptions, VirtualColumn};
+
+    struct LogColHook {
+        tag: &'static str,
+        keep: fn(i64) -> bool,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl ColumnFilter for LogColHook {
+        fn filter(&self, column: &IrColumn, _ty: &IrType) -> Result<BitBuf> {
+            self.log.lock().unwrap().push(self.tag);
+            let vals = column.as_scalar_slice::<i64>().unwrap();
+            let mut bb = BitBuilder::new(vals.len());
+            for &v in vals {
+                bb.append((self.keep)(v));
+            }
+            Ok(bb.finish_bit_buf())
+        }
+    }
+
+    struct LogBatchHook {
+        tag: &'static str,
+        keep_col_idx: usize,
+        keep: fn(i64) -> bool,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl BatchFilter for LogBatchHook {
+        fn filter(&self, batch: &IrBatch) -> Result<BitBuf> {
+            self.log.lock().unwrap().push(self.tag);
+            let vals = batch
+                .column(self.keep_col_idx)
+                .unwrap()
+                .as_scalar_slice::<i64>()
+                .unwrap();
+            let mut bb = BitBuilder::new(vals.len());
+            for &v in vals {
+                bb.append((self.keep)(v));
+            }
+            Ok(bb.finish_bit_buf())
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_max_row_group_rows(Some(8)),
+    )
+    .unwrap();
+    for rg in 0..2i64 {
+        let ks: Vec<i64> = (0..8).map(|i| rg * 8 + i).collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ks))])
+            .unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush_row_group().unwrap();
+    }
+    writer.finish().unwrap();
+    let file_bytes = Bytes::from(out);
+    let pf = ParquetFile::open(&file_bytes, OpenOptions::default()).unwrap();
+
+    let drive = |opts: ScanOptions| -> (Vec<i64>, Vec<(usize, SkipReason)>) {
+        let mut scan = pf.scan(opts).unwrap();
+        let mut out_vals = Vec::new();
+        let mut skips = Vec::new();
+        let mut reqs = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    out_vals
+                        .extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                }
+                ScanPoll::RowGroupSkipped { row_group, reason } => skips.push((row_group, reason)),
+                ScanPoll::NeedIo => {
+                    scan.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        let slice =
+                            file_bytes.slice(req.range.start as usize..req.range.end as usize);
+                        scan.complete(req.id, slice).unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        (out_vals, skips)
+    };
+
+    // 1. DECODE_ONLY + FilterOrder::Fixed: physical Column -> virtual Column -> virtual Batch
+    //    executes strictly in registration order on surviving RG 1, while static VirtualPred
+    //    still prunes RG 0 with StatsPruned before any callback runs.
+    let fixed_log = Arc::new(Mutex::new(Vec::new()));
+    let (vals, skips) = drive(
+        ScanOptions::new()
+            .with_columns(Columns::names(["k"]))
+            .with_virtual_column(VirtualColumn::row_number("rn"))
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_filter_order(FilterOrder::Fixed)
+            .with_filter(row_group_index().eq(1_i64))
+            .with_filter(Filter::Column {
+                column: col("k"),
+                filter: Arc::new(LogColHook {
+                    tag: "phys",
+                    keep: |v| v % 2 == 0,
+                    log: Arc::clone(&fixed_log),
+                }),
+            })
+            .with_filter(Filter::Column {
+                column: row_number(),
+                filter: Arc::new(LogColHook {
+                    tag: "virt_col",
+                    keep: |r| r >= 10,
+                    log: Arc::clone(&fixed_log),
+                }),
+            })
+            .with_filter(Filter::Batch {
+                columns: Columns::names(["rn"]),
+                filter: Arc::new(LogBatchHook {
+                    tag: "virt_batch",
+                    keep_col_idx: 0,
+                    keep: |r| r <= 14,
+                    log: Arc::clone(&fixed_log),
+                }),
+            }),
+    );
+    assert_eq!(vals, vec![10, 12, 14]);
+    assert_eq!(skips, vec![(0, SkipReason::StatsPruned)]);
+    assert_eq!(
+        *fixed_log.lock().unwrap(),
+        vec!["phys", "virt_col", "virt_batch"]
+    );
+
+    // 2. DECODE_ONLY + FilterOrder::Adaptive: opaque virtual Column registered after
+    //    physical Column still ranks ahead (Tier 1 vs Tier 6) and drops all rows before
+    //    the physical callback runs.
+    let adaptive_log = Arc::new(Mutex::new(Vec::new()));
+    let (vals, skips) = drive(
+        ScanOptions::new()
+            .with_columns(Columns::names(["k"]))
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_filter_order(FilterOrder::Adaptive)
+            .with_filter(Filter::Column {
+                column: col("k"),
+                filter: Arc::new(LogColHook {
+                    tag: "phys",
+                    keep: |_| true,
+                    log: Arc::clone(&adaptive_log),
+                }),
+            })
+            .with_filter(Filter::Column {
+                column: row_number(),
+                filter: Arc::new(LogColHook {
+                    tag: "virt_col",
+                    keep: |_| false,
+                    log: Arc::clone(&adaptive_log),
+                }),
+            }),
+    );
+    assert!(vals.is_empty());
+    assert_eq!(
+        skips,
+        vec![(0, SkipReason::FilteredOut), (1, SkipReason::FilteredOut)]
+    );
+    assert_eq!(*adaptive_log.lock().unwrap(), vec!["virt_col", "virt_col"]);
 }

@@ -586,12 +586,16 @@ pub enum FetchPolicy {
 /// order: row-group statistics, bloom filters, page index, and dictionary
 /// pages during row-group decode.
 ///
-/// Structured metadata pruning (`row_group_stats`, `bloom_filters`, and
-/// `page_index`) applies to [`Filter::Pred`](crate::Filter::Pred) and
-/// [`Filter::Dynamic`](crate::Filter::Dynamic). During row-group decode,
-/// `dictionary_pages` applies to [`Filter::Pred`](crate::Filter::Pred) and
-/// also gates [`Filter::Column`](crate::Filter::Column) dictionary-page
-/// caching (dynamic filters do not cache dictionary masks across windows).
+/// Structured physical metadata pruning (`row_group_stats`, `bloom_filters`,
+/// and `page_index`) applies to [`Filter::Pred`](crate::Filter::Pred) and
+/// [`Filter::Dynamic`](crate::Filter::Dynamic) targeting physical columns.
+/// Zero-I/O virtual-column row selection and row-group elimination (for
+/// structured [`VirtualColumn`] predicates and dynamic snapshots) and static
+/// contradiction folding always run regardless of these physical metadata
+/// toggles. During row-group decode, `dictionary_pages` applies to
+/// [`Filter::Pred`](crate::Filter::Pred) and also gates
+/// [`Filter::Column`](crate::Filter::Column) dictionary-page caching (dynamic
+/// filters do not cache dictionary masks across windows).
 ///
 /// Start from a constant and change fields:
 ///
@@ -603,7 +607,8 @@ pub enum FetchPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PruningOptions {
-    /// Skip row groups using column-chunk statistics before fetching data.
+    /// Skip row groups using physical column-chunk statistics before fetching
+    /// data (does not disable zero-I/O virtual-column pruning).
     pub row_group_stats: bool,
     /// Skip pages (or whole row groups) using the column and offset page
     /// indexes before fetching data.
@@ -627,8 +632,14 @@ impl PruningOptions {
         bloom_filters: true,
     };
 
-    /// For a caller that pruned already (statistics, bloom filters, page
-    /// index): only the dictionary step, which needs the decode.
+    /// Disables physical metadata pruning (column-chunk statistics, Split
+    /// Block Bloom Filters, and page indexes) while keeping dictionary-page
+    /// evaluation during decode.
+    ///
+    /// Zero-I/O virtual-column row selection and row-group elimination (for
+    /// static [`Filter::Pred`](crate::Filter::Pred) and
+    /// [`Filter::Dynamic`](crate::Filter::Dynamic) snapshots on
+    /// [`VirtualColumn`] targets) and static contradiction folding still run.
     pub const DECODE_ONLY: Self = Self {
         row_group_stats: false,
         page_index: false,
