@@ -6,6 +6,7 @@
 mod common;
 
 mod api;
+mod composition_invariants;
 mod filter_pruning;
 mod late_materialization;
 mod metadata;
