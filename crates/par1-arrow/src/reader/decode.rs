@@ -275,22 +275,27 @@ impl ParquetScan {
     /// Returns the bounding 0-based file-global half-open row span
     /// `[start, end)` covering all remaining unstarted row groups in the scan
     /// plan that survive [`Rows`] selection and zero-I/O metadata pruning
-    /// (virtual-column predicates and row-group statistics), or `Ok(None)`
-    /// when zero rows can be emitted.
+    /// (virtual-column predicates and, when
+    /// [`PruningOptions::row_group_stats`] is enabled, physical row-group
+    /// statistics), or `Ok(None)` when zero rows can be emitted.
     ///
     /// Coordinates are always 0-based file-global row indices (`0..file_rows`)
     /// matching [`Rows::range`], unaffected by any
     /// [`VirtualColumn::RowNumber`] offset.
     ///
-    /// Performs strictly zero storage I/O. Under
+    /// Performs strictly zero storage I/O. Zero-I/O virtual-column pruning
+    /// applies regardless of [`PruningOptions::row_group_stats`], whereas
+    /// physical row-group statistics pruning requires
+    /// [`PruningOptions::row_group_stats`]. Under
     /// [`FooterMode::Lazy`](super::FooterMode::Lazy), scans with no physical
     /// statistics filters (for example [`Rows`] and/or virtual filters only)
-    /// or with `row_group_stats == false` decode zero column chunks; physical
-    /// statistics filters decode only filter-column chunks for entries
-    /// surviving virtual pruning. If decoding a physical column chunk fails
-    /// while evaluating a later row group, that row group is conservatively
-    /// treated as surviving so limited scans do not fail prematurely;
-    /// [`Self::poll_batch`] surfaces the error if that row group is reached.
+    /// or with `row_group_stats == false` decode zero column chunks; when
+    /// `row_group_stats` is enabled, physical statistics filters decode only
+    /// filter-column chunks for entries surviving virtual pruning. If decoding
+    /// a physical column chunk fails while evaluating a later row group, that
+    /// row group is conservatively treated as surviving so limited scans do
+    /// not fail prematurely; [`Self::poll_batch`] surfaces the error if that
+    /// row group is reached.
     ///
     /// The returned span is a sound superset of all remaining unstarted
     /// planned rows: non-zero `OFFSET`/`LIMIT`, Bloom filters, page indexes,
