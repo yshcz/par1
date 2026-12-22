@@ -184,10 +184,13 @@ impl ParquetScan {
             return Ok(None);
         }
 
-        // Handle unemitted active front row groups whose `budget.limit` was
-        // already decremented while `entries.front()` is still unpopped.
+        // Handle active unpopped front row groups: `LoadingStatic` already
+        // reserved its offset/limit budget, and `OnDemand` has already entered
+        // window execution (potentially holding filter-evaluated windows
+        // suspended on filter/payload I/O or buffered `ready_rows`), so it
+        // must not be re-pruned against a later dynamic filter snapshot.
         let mut loading_static_front: Option<(usize, &RowSelection)> = None;
-        let mut ondemand_has_ready_front = false;
+        let mut active_ondemand_front = false;
         let mut start_entry_idx = 0usize;
         let mut max_entries = self.plan.entries.len();
 
@@ -207,12 +210,9 @@ impl ParquetScan {
                     }
                 }
                 FetchPhase::OnDemand => {
-                    let has_ready = active.decoder.ready_rows() > 0;
-                    if has_ready {
-                        ondemand_has_ready_front = true;
-                    }
+                    active_ondemand_front = true;
                     if self.plan.budget.limit == Some(0) {
-                        if has_ready {
+                        if active.decoder.ready_rows() > 0 {
                             max_entries = 1;
                         } else {
                             return Ok(None);
@@ -315,7 +315,7 @@ impl ParquetScan {
             }
 
             let mut sel: Cow<'_, RowSelection> = Cow::Borrowed(&entry.selection);
-            if !(entry_idx == 0 && ondemand_has_ready_front)
+            if !(entry_idx == 0 && active_ondemand_front)
                 && entry.apply_filters
                 && let Some(plan) = &self.filter_plan
             {

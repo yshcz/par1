@@ -12615,3 +12615,280 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
     }
     assert_eq!(emitted, 32);
 }
+
+#[test]
+fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_tightening() {
+    use std::sync::{Arc, Mutex};
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+    use par1_ir::pred::{Predicate, ScalarValue, col, row_number};
+
+    use super::{FetchPhase, ScanOptions, ScanPhase, ScanPoll};
+    use crate::file::ParquetFile;
+    use crate::filter::{DynamicFilter, Filter};
+    use crate::io::IoHints;
+    use crate::settings::{
+        Columns, FetchPolicy, OpenOptions, PageIndexPolicy, PruningOptions, VirtualColumn,
+    };
+
+    #[derive(Debug)]
+    struct DynBox(Mutex<(u64, Option<Predicate>)>);
+    impl DynamicFilter for DynBox {
+        fn generation(&self) -> u64 {
+            self.0.lock().unwrap().0
+        }
+        fn current(&self) -> Option<Predicate> {
+            self.0.lock().unwrap().1.clone()
+        }
+    }
+
+    // 2 row groups of 256 rows each, 64 rows per page, two columns (`k`, `v`) with page indexes.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        Arc::clone(&schema),
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(64)
+            .with_max_row_group_rows(Some(256))
+            .with_statistics(StatisticsLevel::Page),
+    )
+    .unwrap();
+    for rg in 0..2_i64 {
+        let base = rg * 256;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from((base..base + 256).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(
+                    (base..base + 256).map(|x| x * 10).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+    }
+    writer.finish().unwrap();
+    let bytes = Bytes::from(out);
+    let pf = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    assert_eq!(pf.num_row_groups(), 2);
+
+    // Helper: drain remaining emitted file row numbers from `scan`, verifying every
+    // emitted row lies inside `expected_superset`.
+    let drain_remaining_rows = |scan: &mut super::ParquetScan| -> Vec<i64> {
+        let mut reqs = Vec::new();
+        let mut rows = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    let rn_col = b.num_columns() - 1;
+                    rows.extend_from_slice(
+                        b.column(rn_col).unwrap().as_scalar_slice::<i64>().unwrap(),
+                    );
+                }
+                ScanPoll::NeedIo => {
+                    scan.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        let data = bytes.slice(req.range.start as usize..req.range.end as usize);
+                        scan.complete(req.id, data).unwrap();
+                    }
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::Finished => break,
+            }
+        }
+        rows
+    };
+
+    let tighten = |dyn_rn: &DynBox, min_row: i64| {
+        let mut g = dyn_rn.0.lock().unwrap();
+        g.0 += 1;
+        g.1 = Some(Predicate::Range {
+            lower: Some((ScalarValue::Int64(min_row), true)),
+            upper: None,
+        });
+    };
+
+    for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
+        // 1. Before first poll (Idle): tightening to `row_number() >= 1000` prunes both RGs.
+        let dyn_idle = Arc::new(DynBox(Mutex::new((0, None))));
+        let mut scan_idle = pf
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["v"]))
+                    .with_virtual_column(VirtualColumn::row_number("_rn"))
+                    .with_batch_size(64)
+                    .with_window_bytes(64 * 8)
+                    .with_prefetch_bytes(0)
+                    .with_fetch_policy(FetchPolicy::FilterFirst)
+                    .with_io_hints(IoHints::REMOTE)
+                    .with_pruning(pruning)
+                    .with_filter(Filter::Dynamic {
+                        column: row_number(),
+                        source: Arc::clone(&dyn_idle) as Arc<dyn DynamicFilter>,
+                    }),
+            )
+            .unwrap();
+        assert_eq!(scan_idle.planned_row_range().unwrap(), Some(0..512));
+        tighten(&dyn_idle, 1000);
+        assert_eq!(scan_idle.planned_row_range().unwrap(), None);
+        assert!(drain_remaining_rows(&mut scan_idle).is_empty());
+
+        // 2. Payload-wait state (`SuspendedWindow::Payload`, `ready_rows() == 0`):
+        //    only `Filter::Dynamic(row_number())` -> prepass approves window 0 (rows 0..64),
+        //    then suspends waiting for payload `v` I/O. Tightening to `>= 1000` must STILL
+        //    report a range covering RG 0 (`0..256`), while pruning RG 1 (`256..512`)!
+        let dyn_payload = Arc::new(DynBox(Mutex::new((0, None))));
+        let mut scan_payload = pf
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["v"]))
+                    .with_virtual_column(VirtualColumn::row_number("_rn"))
+                    .with_batch_size(64)
+                    .with_window_bytes(64 * 8)
+                    .with_prefetch_bytes(0)
+                    .with_fetch_policy(FetchPolicy::FilterFirst)
+                    .with_io_hints(IoHints::REMOTE)
+                    .with_pruning(pruning)
+                    .with_filter(Filter::Dynamic {
+                        column: row_number(),
+                        source: Arc::clone(&dyn_payload) as Arc<dyn DynamicFilter>,
+                    }),
+            )
+            .unwrap();
+        assert!(matches!(
+            scan_payload.poll_batch().unwrap(),
+            ScanPoll::NeedIo
+        ));
+        assert!(scan_payload.is_at_row_group_boundary());
+        assert_eq!(scan_payload.peek_row_group_index(), Some(0));
+        match &scan_payload.active {
+            ScanPhase::Reading(active) => {
+                assert!(!active.plan_popped);
+                assert!(matches!(active.phase, FetchPhase::OnDemand));
+                assert_eq!(active.decoder.ready_rows(), 0);
+            }
+            other => panic!("expected OnDemand payload wait, got {other:?}"),
+        }
+        tighten(&dyn_payload, 1000);
+        let range = scan_payload.planned_row_range().unwrap();
+        assert_eq!(
+            range,
+            Some(0..256),
+            "OnDemand suspended on payload I/O must cover RG 0 while pruning RG 1 ({pruning:?})"
+        );
+        let emitted = drain_remaining_rows(&mut scan_payload);
+        assert_eq!(emitted, (0..64_i64).collect::<Vec<_>>());
+        let superset = range.unwrap();
+        for row in emitted {
+            assert!(
+                superset.contains(&(row as u64)),
+                "emitted row {row} outside planned_row_range {superset:?}"
+            );
+        }
+
+        // 3. Filter-wait state (`SuspendedWindow::Filter`, `ready_rows() == 0`):
+        //    `VirtualDynamic(row_number())` passes window 0 in prepass, then suspends waiting
+        //    for physical filter column `k` I/O. Tightening to `>= 1000` must still cover RG 0
+        //    because window 0 already ran the `VirtualDynamic` step (`filter_progress`)!
+        let dyn_filter_wait = Arc::new(DynBox(Mutex::new((0, None))));
+        let mut scan_filter_wait = pf
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["v"]))
+                    .with_virtual_column(VirtualColumn::row_number("_rn"))
+                    .with_batch_size(64)
+                    .with_window_bytes(64 * 12)
+                    .with_prefetch_bytes(0)
+                    .with_fetch_policy(FetchPolicy::FilterFirst)
+                    .with_io_hints(IoHints::REMOTE)
+                    .with_pruning(pruning)
+                    .with_filter(Filter::Dynamic {
+                        column: row_number(),
+                        source: Arc::clone(&dyn_filter_wait) as Arc<dyn DynamicFilter>,
+                    })
+                    .with_filter(col("k").ge(0_i64)),
+            )
+            .unwrap();
+        assert!(matches!(
+            scan_filter_wait.poll_batch().unwrap(),
+            ScanPoll::NeedIo
+        ));
+        match &scan_filter_wait.active {
+            ScanPhase::Reading(active) => {
+                assert!(!active.plan_popped);
+                assert!(matches!(active.phase, FetchPhase::OnDemand));
+                assert_eq!(active.decoder.ready_rows(), 0);
+            }
+            other => panic!("expected OnDemand filter wait, got {other:?}"),
+        }
+        tighten(&dyn_filter_wait, 1000);
+        let range = scan_filter_wait.planned_row_range().unwrap();
+        assert_eq!(
+            range,
+            Some(0..256),
+            "OnDemand suspended on filter I/O must cover RG 0 while pruning RG 1 ({pruning:?})"
+        );
+        let emitted = drain_remaining_rows(&mut scan_filter_wait);
+        assert_eq!(emitted, (0..64_i64).collect::<Vec<_>>());
+        let superset = range.unwrap();
+        for row in emitted {
+            assert!(
+                superset.contains(&(row as u64)),
+                "emitted row {row} outside planned_row_range {superset:?}"
+            );
+        }
+
+        // 4. After first batch emitted from RG 0 (`plan_popped == true`):
+        //    `planned_row_range()` covers only remaining unstarted RG 1 (`256..512`),
+        //    and tightening to `>= 1000` prunes RG 1 to `None`.
+        let dyn_after_b0 = Arc::new(DynBox(Mutex::new((0, None))));
+        let mut scan_b0 = pf
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["v"]))
+                    .with_virtual_column(VirtualColumn::row_number("_rn"))
+                    .with_batch_size(64)
+                    .with_window_bytes(64 * 8)
+                    .with_prefetch_bytes(0)
+                    .with_fetch_policy(FetchPolicy::FilterFirst)
+                    .with_io_hints(IoHints::REMOTE)
+                    .with_pruning(pruning)
+                    .with_filter(Filter::Dynamic {
+                        column: row_number(),
+                        source: Arc::clone(&dyn_after_b0) as Arc<dyn DynamicFilter>,
+                    }),
+            )
+            .unwrap();
+        let mut reqs = Vec::new();
+        let first_batch = loop {
+            match scan_b0.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => break b,
+                ScanPoll::NeedIo => {
+                    scan_b0.drain_requests(&mut reqs);
+                    for req in std::mem::take(&mut reqs) {
+                        let data = bytes.slice(req.range.start as usize..req.range.end as usize);
+                        scan_b0.complete(req.id, data).unwrap();
+                    }
+                }
+                other => panic!("unexpected poll before first batch: {other:?}"),
+            }
+        };
+        assert_eq!(first_batch.num_rows(), 64);
+        assert_eq!(scan_b0.planned_row_range().unwrap(), Some(256..512));
+        tighten(&dyn_after_b0, 1000);
+        assert_eq!(scan_b0.planned_row_range().unwrap(), None);
+        assert!(drain_remaining_rows(&mut scan_b0).is_empty());
+    }
+}
