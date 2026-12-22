@@ -1,6 +1,6 @@
-//! Row-group statistics pruning, Split Block Bloom Filter lookahead and
-//! probing, lazy page-index loading, and page-level pruning for
-//! [`ParquetScan`].
+//! Zero-I/O virtual-column pruning, row-group statistics pruning, Split Block
+//! Bloom Filter lookahead and probing, lazy page-index loading, and page-level
+//! pruning for [`ParquetScan`].
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -42,8 +42,23 @@ const MAX_BATCHED_BLOOM_BYTES: u64 = 4 * 1024 * 1024;
 /// scanning stays O(N * K) in the worst case.
 pub(super) const MAX_BLOOM_LOOKAHEAD_ROW_GROUPS: usize = MAX_BATCHED_BLOOM_TARGETS;
 
-/// Outcome of row-group statistics pruning before entering bloom / page-index
-/// stages.
+/// Outcome of zero-I/O virtual-column selection on one row group against its
+/// planned [`RowSelection`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "transient stack return value never stored in collections"
+)]
+enum VirtualSelectionStep {
+    Skip(SkipReason),
+    Keep {
+        file_row_offset: i64,
+        static_selection: Option<RowSelection>,
+        dynamic_selection: Option<RowSelection>,
+    },
+}
+
+/// Outcome of row-group virtual and statistics pruning before entering bloom /
+/// page-index stages.
 #[expect(
     clippy::large_enum_variant,
     reason = "transient stack return value never stored in collections"
@@ -123,9 +138,11 @@ pub(super) enum PagePruneOutcome {
 impl ParquetScan {
     /// Returns a conservative zero-I/O bounding span `[min_start, max_end)` in
     /// 0-based file-global row coordinates covering all remaining unstarted row
-    /// groups in the scan plan that survive [`Rows`](crate::Rows) selection and
-    /// zero-I/O metadata pruning (virtual-column predicates and row-group
-    /// statistics), or `Ok(None)` when zero remaining rows can be emitted.
+    /// groups in the scan plan that survive [`Rows`](crate::Rows) selection,
+    /// zero-I/O virtual-column pruning, and (when
+    /// [`PruningOptions::row_group_stats`](crate::PruningOptions::row_group_stats)
+    /// is enabled) physical row-group statistics pruning, or `Ok(None)` when
+    /// zero remaining rows can be emitted.
     ///
     /// Coordinates are always 0-based file-global row indices (`0..file_rows`)
     /// matching [`Rows::range`](crate::Rows::range), unaffected by any
@@ -135,16 +152,22 @@ impl ParquetScan {
     /// across remaining unstarted row groups (so gaps between surviving row
     /// groups or sparse selections are included within `[min_start, max_end)`).
     ///
+    /// Zero-I/O virtual-column pruning (static virtual predicates and dynamic
+    /// virtual snapshots) and static contradiction folding apply regardless of
+    /// [`PruningOptions::row_group_stats`](crate::PruningOptions::row_group_stats),
+    /// while physical column-chunk statistics pruning requires
+    /// `row_group_stats == true`.
+    ///
     /// Performs strictly zero storage I/O. Under
     /// [`FooterMode::Lazy`](crate::FooterMode::Lazy), scans with no physical
     /// statistics filters (for example [`Rows`](crate::Rows) and/or virtual
     /// filters only) or with `row_group_stats == false` decode zero column
-    /// chunks; physical statistics filters decode only filter-column chunks for
-    /// entries surviving virtual pruning. If decoding a physical column chunk
-    /// fails while evaluating a later row group, that row group is
-    /// conservatively treated as surviving so limited scans do not fail
-    /// prematurely; [`Self::poll_batch`] surfaces the error if that row group
-    /// is reached.
+    /// chunks while still narrowing the span via virtual-column predicates;
+    /// physical statistics filters decode only filter-column chunks for entries
+    /// surviving virtual pruning. If decoding a physical column chunk fails
+    /// while evaluating a later row group, that row group is conservatively
+    /// treated as surviving so limited scans do not fail prematurely;
+    /// [`Self::poll_batch`] surfaces the error if that row group is reached.
     ///
     /// The returned span is a sound superset of all remaining unstarted planned
     /// rows: non-zero `OFFSET`/`LIMIT`, Bloom filters, page indexes, and
@@ -278,9 +301,7 @@ impl ParquetScan {
         }
 
         let mut pre_matched = match &self.filter_plan {
-            Some(plan) if self.exec.pruning.row_group_stats && plan.has_virtual_filters() => {
-                vec![false; plan.filters().len()]
-            }
+            Some(plan) if plan.has_virtual_filters() => vec![false; plan.filters().len()],
             _ => Vec::new(),
         };
 
@@ -307,56 +328,45 @@ impl ParquetScan {
             if entry.apply_filters
                 && let Some(plan) = &self.filter_plan
             {
-                let file_row_offset =
-                    self.validated_filter_row_coordinates(rg, &entry.selection)?;
-                if plan.is_statically_false() {
-                    continue;
-                }
-                if self.exec.pruning.row_group_stats {
-                    if plan.has_virtual_filters() {
-                        pre_matched.fill(false);
-                        match prune_virtual_row_group(
-                            plan,
-                            rg,
-                            file_row_offset,
-                            rg_rows,
-                            &mut pre_matched,
-                        ) {
-                            VirtualRgOutcome::Excluded | VirtualRgOutcome::DynamicExcluded => {
+                match self.evaluate_virtual_rg_selection(
+                    plan,
+                    rg,
+                    rg_rows,
+                    &entry.selection,
+                    &mut pre_matched,
+                )? {
+                    VirtualSelectionStep::Skip(_) => continue,
+                    VirtualSelectionStep::Keep {
+                        static_selection,
+                        dynamic_selection,
+                        ..
+                    } => {
+                        if let Some(vs) =
+                            intersect_opt_selection(static_selection, dynamic_selection)
+                        {
+                            let narrowed = sel.intersect(&vs);
+                            if narrowed.selects_none() {
                                 continue;
                             }
-                            VirtualRgOutcome::Keep {
-                                static_selection,
-                                dynamic_selection,
-                            } => {
-                                if let Some(vs) =
-                                    intersect_opt_selection(static_selection, dynamic_selection)
-                                {
-                                    let narrowed = sel.intersect(&vs);
-                                    if narrowed.selects_none() {
-                                        continue;
-                                    }
-                                    sel = Cow::Owned(narrowed);
-                                }
-                            }
+                            sel = Cow::Owned(narrowed);
                         }
                     }
+                }
 
-                    if plan.has_physical_stats_filters() {
-                        let mut local_chunks = RowGroupChunkCache::new();
-                        if let Ok(pruned) = prune_row_group_with_matched(
-                            footer,
-                            rg,
-                            &mut local_chunks,
-                            plan,
-                            StatisticsTrustPolicy::SpecCompliant,
-                            &pre_matched,
-                        ) && matches!(
-                            pruned.outcome,
-                            RowGroupStatsOutcome::Excluded | RowGroupStatsOutcome::DynamicExcluded
-                        ) {
-                            continue;
-                        }
+                if self.exec.pruning.row_group_stats && plan.has_physical_stats_filters() {
+                    let mut local_chunks = RowGroupChunkCache::new();
+                    if let Ok(pruned) = prune_row_group_with_matched(
+                        footer,
+                        rg,
+                        &mut local_chunks,
+                        plan,
+                        StatisticsTrustPolicy::SpecCompliant,
+                        &pre_matched,
+                    ) && matches!(
+                        pruned.outcome,
+                        RowGroupStatsOutcome::Excluded | RowGroupStatsOutcome::DynamicExcluded
+                    ) {
+                        continue;
                     }
                 }
             }
@@ -370,9 +380,75 @@ impl ParquetScan {
         Ok(min_start.map(|start| start..max_end))
     }
 
-    /// Runs zero-I/O virtual and row-group statistics pruning for `planned`:
-    /// returns [`RgFilterPrune::Keep`] when the row group survives or
-    /// [`RgFilterPrune::Skip`] when pruned.
+    /// Validates virtual filter coordinates for `rg` and evaluates zero-I/O
+    /// static and dynamic virtual predicates against `base_selection`.
+    ///
+    /// When `plan.has_virtual_filters()` is true, resets `pre_matched` and
+    /// marks every static `VirtualPred` folded into `static_selection`.
+    /// Propagates coordinate validation errors so callers that need fatal
+    /// validation (`planned_row_range`, `prune_rg_filters`) can use `?` while
+    /// speculative lookahead (`append_future_bloom_targets`) can skip on `Err`.
+    fn evaluate_virtual_rg_selection(
+        &self,
+        plan: &FilterPlan,
+        rg: usize,
+        rg_rows: usize,
+        base_selection: &RowSelection,
+        pre_matched: &mut [bool],
+    ) -> Result<VirtualSelectionStep> {
+        let file_row_offset = self.validated_filter_row_coordinates(rg, base_selection)?;
+        if plan.is_statically_false() {
+            return Ok(VirtualSelectionStep::Skip(SkipReason::StatsPruned));
+        }
+        if !plan.has_virtual_filters() {
+            return Ok(VirtualSelectionStep::Keep {
+                file_row_offset,
+                static_selection: None,
+                dynamic_selection: None,
+            });
+        }
+        pre_matched.fill(false);
+        match prune_virtual_row_group(plan, rg, file_row_offset, rg_rows, pre_matched) {
+            VirtualRgOutcome::Excluded => Ok(VirtualSelectionStep::Skip(SkipReason::StatsPruned)),
+            VirtualRgOutcome::DynamicExcluded => {
+                Ok(VirtualSelectionStep::Skip(SkipReason::DynamicFilterPruned))
+            }
+            VirtualRgOutcome::Keep {
+                static_selection,
+                dynamic_selection,
+            } => {
+                if let Some(s) = &static_selection
+                    && !base_selection.intersects(s)
+                {
+                    if is_empty_unverified_bitmap(base_selection) {
+                        return Ok(VirtualSelectionStep::Skip(SkipReason::Empty));
+                    }
+                    return Ok(VirtualSelectionStep::Skip(SkipReason::StatsPruned));
+                }
+                if let Some(d) = &dynamic_selection {
+                    let intersects = match &static_selection {
+                        Some(s) => base_selection.intersects(&s.intersect(d)),
+                        None => base_selection.intersects(d),
+                    };
+                    if !intersects {
+                        if is_empty_unverified_bitmap(base_selection) {
+                            return Ok(VirtualSelectionStep::Skip(SkipReason::Empty));
+                        }
+                        return Ok(VirtualSelectionStep::Skip(SkipReason::DynamicFilterPruned));
+                    }
+                }
+                Ok(VirtualSelectionStep::Keep {
+                    file_row_offset,
+                    static_selection,
+                    dynamic_selection,
+                })
+            }
+        }
+    }
+
+    /// Runs zero-I/O virtual selection and (when enabled) physical row-group
+    /// statistics pruning for `planned`: returns [`RgFilterPrune::Keep`] when
+    /// the row group survives or [`RgFilterPrune::Skip`] when pruned.
     pub(super) fn prune_rg_filters(
         &mut self,
         planned: &PlannedRowGroup,
@@ -394,14 +470,42 @@ impl ParquetScan {
         };
         let parquet = self.file.footer_view();
         let rg = planned.row_group;
-        let file_row_offset = self.validated_filter_row_coordinates(rg, &planned.selection)?;
-        if plan.is_statically_false() {
-            return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
-        }
+        let mut pre_matched = if plan.has_virtual_filters() {
+            vec![false; plan.filters().len()]
+        } else {
+            Vec::new()
+        };
+        let (file_row_offset, static_virtual_selection, dynamic_virtual_selection) = match self
+            .evaluate_virtual_rg_selection(
+                plan,
+                rg,
+                rg_rows,
+                &planned.selection,
+                &mut pre_matched,
+            )? {
+            VirtualSelectionStep::Skip(reason) => return Ok(RgFilterPrune::Skip(reason)),
+            VirtualSelectionStep::Keep {
+                file_row_offset,
+                static_selection,
+                dynamic_selection,
+            } => (file_row_offset, static_selection, dynamic_selection),
+        };
         if !self.exec.pruning.row_group_stats {
+            if pre_matched.len() == plan.filters().len() && pre_matched.iter().all(|&m| m) {
+                return Ok(RgFilterPrune::Keep {
+                    filters: None,
+                    static_virtual_selection,
+                    dynamic_virtual_selection,
+                });
+            }
+            let skip_filter = if pre_matched.len() == plan.filters().len() {
+                pre_matched
+            } else {
+                vec![false; plan.filters().len()]
+            };
             let rt = FilterRuntime::new(
                 Arc::clone(plan),
-                vec![false; plan.filters().len()],
+                skip_filter,
                 Arc::clone(&self.filter_bindings),
                 parquet,
                 rg,
@@ -411,54 +515,10 @@ impl ParquetScan {
             )?;
             return Ok(RgFilterPrune::Keep {
                 filters: Some(rt),
-                static_virtual_selection: None,
-                dynamic_virtual_selection: None,
+                static_virtual_selection,
+                dynamic_virtual_selection,
             });
         }
-
-        let (pre_matched, static_virtual_selection, dynamic_virtual_selection) = if plan
-            .has_virtual_filters()
-        {
-            let mut matched = vec![false; plan.filters().len()];
-            let (static_sel, dynamic_sel) =
-                match prune_virtual_row_group(plan, rg, file_row_offset, rg_rows, &mut matched) {
-                    VirtualRgOutcome::Excluded => {
-                        return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
-                    }
-                    VirtualRgOutcome::DynamicExcluded => {
-                        return Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned));
-                    }
-                    VirtualRgOutcome::Keep {
-                        static_selection,
-                        dynamic_selection,
-                    } => {
-                        if let Some(s) = &static_selection
-                            && !planned.selection.intersects(s)
-                        {
-                            if is_empty_unverified_bitmap(&planned.selection) {
-                                return Ok(RgFilterPrune::Skip(SkipReason::Empty));
-                            }
-                            return Ok(RgFilterPrune::Skip(SkipReason::StatsPruned));
-                        }
-                        if let Some(d) = &dynamic_selection {
-                            let intersects = match &static_selection {
-                                Some(s) => planned.selection.intersects(&s.intersect(d)),
-                                None => planned.selection.intersects(d),
-                            };
-                            if !intersects {
-                                if is_empty_unverified_bitmap(&planned.selection) {
-                                    return Ok(RgFilterPrune::Skip(SkipReason::Empty));
-                                }
-                                return Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned));
-                            }
-                        }
-                        (static_selection, dynamic_selection)
-                    }
-                };
-            (matched, static_sel, dynamic_sel)
-        } else {
-            (Vec::new(), None, None)
-        };
 
         let pruned = prune_row_group_with_matched(
             parquet,
@@ -517,10 +577,9 @@ impl ParquetScan {
     }
 
     /// Appends single-round (`bloom_filter_length > 0`) bloom targets from
-    /// upcoming stats-surviving row groups when reading remotely without an
-    /// active row limit, bounded by lookahead entry count, target count, and
-    /// prefetch memory budget. Returns the number of upcoming plan entries
-    /// inspected.
+    /// upcoming surviving row groups when reading remotely without an active
+    /// row limit, bounded by lookahead entry count, target count, and prefetch
+    /// memory budget. Returns the number of upcoming plan entries inspected.
     fn append_future_bloom_targets(
         &self,
         front_rg: usize,
@@ -550,12 +609,7 @@ impl ParquetScan {
             })
             .filter_map(|len| u64::try_from(len).ok())
             .fold(0, u64::saturating_add);
-        let no_skips = vec![false; plan.filters().len()];
-        let mut pre_matched = if self.exec.pruning.row_group_stats && plan.has_virtual_filters() {
-            vec![false; plan.filters().len()]
-        } else {
-            Vec::new()
-        };
+        let mut pre_matched = vec![false; plan.filters().len()];
         let mut inspected = 0usize;
         for future in self
             .plan
@@ -583,43 +637,18 @@ impl ParquetScan {
             if rg_rows == 0 {
                 continue;
             }
-            let file_row_offset = if plan.has_virtual_filters() {
-                let Ok(offset) = self.validated_filter_row_coordinates(rg, &future.selection)
-                else {
-                    continue;
-                };
-                offset
-            } else {
-                0
+            let Ok(VirtualSelectionStep::Keep { .. }) = self.evaluate_virtual_rg_selection(
+                plan,
+                rg,
+                rg_rows,
+                &future.selection,
+                &mut pre_matched,
+            ) else {
+                continue;
             };
             let mut future_chunks = RowGroupChunkCache::new();
             let matched_storage;
             let skip_filter: &[bool] = if self.exec.pruning.row_group_stats {
-                if plan.has_virtual_filters() {
-                    pre_matched.fill(false);
-                    match prune_virtual_row_group(
-                        plan,
-                        rg,
-                        file_row_offset,
-                        rg_rows,
-                        &mut pre_matched,
-                    ) {
-                        VirtualRgOutcome::Excluded | VirtualRgOutcome::DynamicExcluded => {
-                            continue;
-                        }
-                        VirtualRgOutcome::Keep {
-                            static_selection,
-                            dynamic_selection,
-                        } => {
-                            if let Some(vs) =
-                                intersect_opt_selection(static_selection, dynamic_selection)
-                                && !future.selection.intersects(&vs)
-                            {
-                                continue;
-                            }
-                        }
-                    }
-                }
                 let Ok(pruned) = prune_row_group_with_matched(
                     parquet,
                     rg,
@@ -636,7 +665,7 @@ impl ParquetScan {
                 matched_storage = pruned.matched_filters;
                 &matched_storage
             } else {
-                &no_skips
+                &pre_matched
             };
             let Ok(leaves) = bloom_probe_targets(
                 parquet,
