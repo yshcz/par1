@@ -556,9 +556,7 @@ impl<'a> RowGroup<'a> {
         if let Ok(offsets) = self.footer.row_index_offsets() {
             return Ok(offsets[self.index]);
         }
-        let prefix =
-            prefix_row_offsets_i64(self.footer.view(), self.index, "RowGroup::row_index_offset")?;
-        Ok(prefix[self.index])
+        prefix_row_offset_i64(self.footer.view(), self.index, "RowGroup::row_index_offset")
     }
 
     /// Total uncompressed byte size of this row group.
@@ -1363,6 +1361,38 @@ pub(crate) fn validate_virtual_row_extent(
         max_rg,
         max_selected,
     }))
+}
+
+/// Computes only the 0-based file-global starting row index of `target_rg`
+/// (`sum_{i < target_rg} rg[i].num_rows`), validating every row group in
+/// `0..=target_rg` without heap allocation.
+pub(crate) fn prefix_row_offset_i64(
+    footer: FooterView<'_>,
+    target_rg: usize,
+    context: &str,
+) -> Result<i64> {
+    let mut acc: u64 = 0;
+    let mut target_offset = 0i64;
+    for rg_idx in 0..=target_rg {
+        let Some(rg) = footer.get_row_group(rg_idx) else {
+            return Err(ParquetError::general_fmt(format_args!(
+                "The file has {} row groups, no row group {rg_idx}",
+                footer.num_row_groups()
+            )));
+        };
+        let rg_rows = rg.num_rows();
+        let rows_u64 = u64::try_from(rg_rows).map_err(|_| {
+            ParquetError::general_fmt(format_args!("Row group {rg_idx} has {rg_rows} rows"))
+        })?;
+        let file_offset = i64::try_from(acc).map_err(|_| {
+            ParquetError::general_fmt(format_args!(
+                "Row group {rg_idx} starting row offset {acc} exceeds i64::MAX for {context}"
+            ))
+        })?;
+        target_offset = file_offset;
+        acc = acc.saturating_add(rows_u64);
+    }
+    Ok(target_offset)
 }
 
 /// Computes 0-based file-global starting row offsets for row groups

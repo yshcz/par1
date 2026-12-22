@@ -10631,7 +10631,6 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
     use arrow_schema::{DataType, Field, Schema};
     use bytes::Bytes;
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
-    use par1_ir::bitmap::BitBuilder;
     use par1_ir::pred::{col, row_group_index, row_number};
 
     use super::{ScanOptions, ScanPoll, SkipReason};
@@ -10810,8 +10809,9 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
     // 4. DECODE_ONLY + unverified all-false bitmap selection intersected with static
     //    VirtualPred still reports SkipReason::Empty rather than StatsPruned.
     let pf_empty = open_lazy();
-    let mut empty_bits = BitBuilder::new(10);
-    empty_bits.append_n(10, false);
+    let empty_bits =
+        par1_ir::BitBuf::try_new(par1_ir::RawBuf::from_vec(vec![0u8; 2]), 0, 10).unwrap();
+    assert!(empty_bits.known_set_count().is_none());
     let mut scan_empty = pf_empty
         .scan(
             ScanOptions::new()
@@ -10819,7 +10819,7 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_rows(
                     Rows::builder()
-                        .row_group(0, GroupRows::mask(empty_bits.finish_bit_buf()))
+                        .row_group(0, GroupRows::mask(empty_bits))
                         .row_group(1, 0..3)
                         .build(),
                 )
@@ -12333,4 +12333,285 @@ fn composition_native_virtual_non_interference_and_coordinate_equivalence() {
             .build(),
         None,
     );
+}
+
+#[test]
+fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_rows() {
+    use std::sync::{Arc, Mutex};
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
+    use par1_format::errors::ParquetErrorKind;
+    use par1_format::metadata::{
+        ColumnChunkMetadata, DecodedFooter, FileProperties, RowGroupMetadata,
+    };
+    use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
+    use par1_format::types::{PhysicalType, Repetition};
+    use par1_ir::bitmap::BitBuilder;
+    use par1_ir::pred::{Predicate, ScalarValue, col, row_group_index, row_number};
+
+    use super::{ScanOptions, ScanPhase, ScanPoll};
+    use crate::file::{ParquetFile, ParquetFooter};
+    use crate::filter::{DynamicFilter, Filter};
+    use crate::io::IoHints;
+    use crate::settings::{
+        Columns, FetchPolicy, OpenOptions, PageIndexPolicy, PruningOptions, Rows, SchemaOptions,
+    };
+
+    // Helper building an in-memory ParquetFile with arbitrary RG row counts (for
+    // zero-I/O pruning and `planned_row_range` consistency checks).
+    let synthetic_file = |rg_rows: &[i64]| -> ParquetFile {
+        let id = PrimitiveType::builder("id", PhysicalType::INT64)
+            .with_repetition(Repetition::REQUIRED)
+            .build()
+            .unwrap();
+        let schema = Arc::new(SchemaDescriptor::new(
+            GroupType::builder("root")
+                .with_fields(vec![id.into()])
+                .build()
+                .unwrap(),
+        ));
+        let rgs: Vec<RowGroupMetadata> = rg_rows
+            .iter()
+            .map(|&n| {
+                RowGroupMetadata::from_columns([ColumnChunkMetadata::default()]).with_num_rows(n)
+            })
+            .collect();
+        let props = FileProperties::new(2, 0, None, None, None);
+        let decoded = Arc::new(DecodedFooter::new(props, schema, rgs.into()));
+        let footer = ParquetFooter::from_decoded(decoded, 1024);
+        ParquetFile::from_footer(footer, SchemaOptions::default()).unwrap()
+    };
+
+    // 1. `[10, -1, 10]`, plan `[0, 2]`, filter `row_group_index() == 0` (no RowNumber):
+    //    RG 2 is pruned by virtual filter, so unplanned corrupt RG 1 must NOT fail
+    //    `planned_row_range()`.
+    let pf = synthetic_file(&[10, -1, 10]);
+    let scan = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::builder().row_group(0, ..).row_group(2, ..).build())
+                .with_filter(row_group_index().eq(0_i64)),
+        )
+        .unwrap();
+    assert_eq!(scan.planned_row_range().unwrap(), Some(0..10));
+
+    // 2. `[10, -1, 0]`, plan `[0, 2]`, no filters: zero-row RG 2 does not survive, so
+    //    `planned_row_range()` returns `Some(0..10)` consistently with `poll_batch()`.
+    let pf_zero = synthetic_file(&[10, -1, 0]);
+    let mut scan_zero = pf_zero
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::builder().row_group(0, ..).row_group(2, ..).build()),
+        )
+        .unwrap();
+    assert_eq!(scan_zero.planned_row_range().unwrap(), Some(0..10));
+    let mut rows_seen = 0;
+    loop {
+        match scan_zero.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => rows_seen += b.num_rows(),
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::Finished => break,
+            ScanPoll::NeedIo => panic!("Columns::None requires no I/O"),
+        }
+    }
+    assert_eq!(rows_seen, 10);
+
+    // 3. `[10, -1, 10]`, plan `[2]`, statically-false physical-only filter: RG 2 is
+    //    pruned before needing its file offset, so `planned_row_range()` returns `Ok(None)`.
+    let scan_false = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::builder().row_group(2, ..).build())
+                .with_filter(col("id").gt(10_i64))
+                .with_filter(col("id").lt(5_i64)),
+        )
+        .unwrap();
+    assert_eq!(scan_false.planned_row_range().unwrap(), None);
+
+    // 4. Statically-false plan WITH `RowNumber` filter + corrupt preceding RG:
+    //    `start filtered` and `unfiltered -> enable(true)` BOTH fail consistently.
+    let err_start = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::builder().row_group(2, ..).build())
+                .with_filter(row_number().gt(10_i64))
+                .with_filter(row_number().lt(5_i64)),
+        )
+        .unwrap_err();
+    assert!(matches!(err_start.kind(), ParquetErrorKind::General(_)));
+
+    let mut scan_enable_false = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::builder().row_group_unfiltered(2, ..).build())
+                .with_filter(row_number().gt(10_i64))
+                .with_filter(row_number().lt(5_i64)),
+        )
+        .unwrap();
+    assert!(scan_enable_false.set_row_group_filter_enabled(2, true));
+    assert!(matches!(
+        scan_enable_false.planned_row_range().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+    assert!(matches!(
+        scan_enable_false.poll_batch().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+
+    // 5. `Filter::Batch` targeting `row_number()` + `unfiltered -> enable(true)` on
+    //    corrupt preceding RG fails rather than falling back to offset 0.
+    let batch_filter = Filter::Batch {
+        columns: Columns::from([row_number()]),
+        filter: Arc::new(|batch: &par1_ir::IrBatch| {
+            let mut bb = BitBuilder::new(batch.num_rows());
+            bb.append_n(batch.num_rows(), true);
+            Ok(bb.finish_bit_buf())
+        }),
+    };
+    let mut scan_batch_corrupt = pf
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_rows(Rows::builder().row_group_unfiltered(2, ..).build())
+                .with_filter(batch_filter),
+        )
+        .unwrap();
+    assert!(scan_batch_corrupt.set_row_group_filter_enabled(2, true));
+    assert!(matches!(
+        scan_batch_corrupt.planned_row_range().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+    assert!(matches!(
+        scan_batch_corrupt.poll_batch().unwrap_err().kind(),
+        ParquetErrorKind::General(_)
+    ));
+
+    // 6. `FetchPhase::OnDemand` with buffered `ready_rows() > 0` + `tighten_limit(0)` +
+    //    `VirtualDynamic` tightened to exclude RG 0: `planned_row_range()` MUST remain a
+    //    sound superset covering the buffered rows that `poll_batch()` will still emit.
+    #[derive(Debug)]
+    struct DynBox(Mutex<(u64, Option<Predicate>)>);
+    impl DynamicFilter for DynBox {
+        fn generation(&self) -> u64 {
+            self.0.lock().unwrap().0
+        }
+        fn current(&self) -> Option<Predicate> {
+            self.0.lock().unwrap().1.clone()
+        }
+    }
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from((0..256_i64).collect::<Vec<_>>()))],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer = ParquetWriter::try_new_with(
+        &mut out,
+        schema,
+        WriteOptions::new()
+            .with_dictionary(false)
+            .with_data_page_rows(64)
+            .with_statistics(StatisticsLevel::Page),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    let bytes = Bytes::from(out);
+    let pf_real = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_page_index(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let dyn_rn = Arc::new(DynBox(Mutex::new((0, None))));
+    let mut scan_od = pf_real
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_batch_size(128)
+                .with_window_bytes(64 * 8) // 64 rows per filter window = 1 page per window
+                .with_prefetch_bytes(0)
+                .with_fetch_policy(FetchPolicy::FilterFirst)
+                .with_io_hints(IoHints::REMOTE)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(col("id").ge(0_i64))
+                .with_filter(Filter::Dynamic {
+                    column: row_number(),
+                    source: Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                }),
+        )
+        .unwrap();
+
+    // Drive page 0 so window 0 decodes 64 rows into `ready_rows` (below the 128-row
+    // batch size) and pauses on `NeedIo` for page 1 while `!plan_popped`.
+    let mut reqs = Vec::new();
+    let mut saw_ondemand_ready = false;
+    loop {
+        match scan_od.poll_batch().unwrap() {
+            ScanPoll::NeedIo => {
+                if let ScanPhase::Reading(active) = &scan_od.active
+                    && !active.plan_popped
+                    && active.decoder.ready_rows() > 0
+                {
+                    saw_ondemand_ready = true;
+                    break;
+                }
+                scan_od.drain_requests(&mut reqs);
+                assert!(!reqs.is_empty());
+                for req in std::mem::take(&mut reqs) {
+                    let data = bytes.slice(req.range.start as usize..req.range.end as usize);
+                    scan_od.complete(req.id, data).unwrap();
+                }
+            }
+            ScanPoll::Ready(_) | ScanPoll::Finished => break,
+            ScanPoll::RowGroupSkipped { .. } => {}
+        }
+    }
+    assert!(
+        saw_ondemand_ready,
+        "expected OnDemand phase with buffered ready_rows before plan_popped"
+    );
+
+    // Tighten limit to 32 (below the 64 buffered rows, so `budget.limit` becomes `Some(0)`
+    // while `ready_rows == 32 > 0`) AND tighten `dyn_rn` to exclude RG 0.
+    scan_od.tighten_limit(32);
+    {
+        let mut g = dyn_rn.0.lock().unwrap();
+        g.0 += 1;
+        g.1 = Some(Predicate::Range {
+            lower: Some((ScalarValue::Int64(1000), true)),
+            upper: None,
+        });
+    }
+    let range = scan_od.planned_row_range().unwrap();
+    assert_eq!(
+        range,
+        Some(0..256),
+        "planned_row_range must remain a sound superset while OnDemand has buffered ready_rows"
+    );
+    let mut emitted = 0;
+    loop {
+        match scan_od.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => emitted += b.num_rows(),
+            ScanPoll::NeedIo => {
+                scan_od.drain_requests(&mut reqs);
+                for req in std::mem::take(&mut reqs) {
+                    let data = bytes.slice(req.range.start as usize..req.range.end as usize);
+                    scan_od.complete(req.id, data).unwrap();
+                }
+            }
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(emitted, 32);
 }
