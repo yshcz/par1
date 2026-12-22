@@ -1150,11 +1150,6 @@ fn eval_row_number_ord_on_window(
                 drop_all(win);
                 return Ok(());
             }
-            if !win.sel.any_selected_in(bounds.start..lo)
-                && !win.sel.any_selected_in(hi + 1..bounds.end)
-            {
-                return Ok(());
-            }
             let mut bb = BitBuilder::new(len);
             bb.append_n(lo, false);
             bb.append_n(hi + 1 - lo, true);
@@ -2430,6 +2425,18 @@ mod tests {
                 vec![],
             ),
             (
+                "rn_ne_miss_out_of_window",
+                vec![row_number().ne(50_i64).into()],
+                sparse.clone(),
+                vec![1, 3, 5, 7, 9],
+            ),
+            (
+                "rn_ne_miss_unselected_sparse",
+                vec![row_number().ne(26_i64).into()],
+                sparse.clone(),
+                vec![1, 3, 5, 7, 9],
+            ),
+            (
                 "rn_range_partial",
                 vec![row_number().between(26_i64, 30_i64).into()],
                 WindowSelection::All(10),
@@ -2443,9 +2450,15 @@ mod tests {
             ),
             (
                 "rn_range_skips_sparse_gap",
-                vec![row_number().eq(26_i64).into()],
-                sparse_window_selection(10, &[1, 3]),
+                vec![row_number().between(25_i64, 28_i64).into()],
+                sparse_window_selection(10, &[0, 5]),
                 vec![],
+            ),
+            (
+                "rn_in_covers_all_bounds",
+                vec![row_number().is_in([25_i64, 26, 27]).into()],
+                sparse_window_selection(10, &[1, 3]),
+                vec![1, 3],
             ),
             (
                 "rn_pos_in_and_rn_neg_not_in",
@@ -2608,6 +2621,32 @@ mod tests {
             run_active_filters_on_window(&mut state, Some(&mut rt), &mut w2, None).unwrap();
             assert!(w2.sel.is_empty());
             assert_eq!(rt.dynamic_generations[2], Some(1));
+
+            // Window evaluator directly returns `Err` when `offset + file_row_offset + rg_start + max_rel`
+            // overflows `i64`.
+            let overflow_filters = vec![Filter::from(col("rn_pos").ge(0_i64))];
+            let mut overflow_state = test_decode_state(1, 30, false);
+            let mut overflow_rt = build_virtual_runtime(
+                &footer,
+                &resolved,
+                &vcols,
+                &overflow_filters,
+                order,
+                1,
+                i64::MAX - 50,
+            );
+            let mut w_ovf = make_window(0, WindowSelection::All(10), Vec::new());
+            let err = run_active_filters_on_window(
+                &mut overflow_state,
+                Some(&mut overflow_rt),
+                &mut w_ovf,
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::General(_)
+            ));
         }
     }
 }

@@ -26,7 +26,7 @@ use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, probe_bloom
 use crate::pruning::page_index::{PageIndexPruning, prune_pages_with_static_selection};
 use crate::pruning::stats::{RowGroupStatsOutcome, prune_row_group_with_matched};
 use crate::pruning::virtual_cols::{VirtualRgOutcome, prune_virtual_row_group};
-use crate::selection::{RowSelection, SelectionRepr};
+use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, IndexErrorPolicy};
 
 /// Maximum `(row_group, leaf)` bloom-filter targets loaded together in one
@@ -187,6 +187,7 @@ impl ParquetScan {
         // Handle unemitted active front row groups whose `budget.limit` was
         // already decremented while `entries.front()` is still unpopped.
         let mut loading_static_front: Option<(usize, &RowSelection)> = None;
+        let mut ondemand_has_ready_front = false;
         let mut start_entry_idx = 0usize;
         let mut max_entries = self.plan.entries.len();
 
@@ -205,11 +206,17 @@ impl ParquetScan {
                         max_entries = 1;
                     }
                 }
-                FetchPhase::OnDemand if self.plan.budget.limit == Some(0) => {
-                    if active.decoder.ready_rows() > 0 {
-                        max_entries = 1;
-                    } else {
-                        return Ok(None);
+                FetchPhase::OnDemand => {
+                    let has_ready = active.decoder.ready_rows() > 0;
+                    if has_ready {
+                        ondemand_has_ready_front = true;
+                    }
+                    if self.plan.budget.limit == Some(0) {
+                        if has_ready {
+                            max_entries = 1;
+                        } else {
+                            return Ok(None);
+                        }
                     }
                 }
                 _ => {
@@ -225,59 +232,41 @@ impl ParquetScan {
             }
         }
 
-        let mut max_rg: Option<usize> = loading_static_front.map(|(rg, _)| rg);
-        for entry in self
-            .plan
-            .entries
-            .iter()
-            .take(max_entries)
-            .skip(start_entry_idx)
-        {
-            if self.plan.skip_of(entry).is_some() {
-                continue;
-            }
-            max_rg = Some(max_rg.map_or(entry.row_group, |cur| cur.max(entry.row_group)));
-        }
-        let Some(max_rg) = max_rg else {
-            return Ok(None);
-        };
-
         let footer = self.file.footer_view();
         let cached_offsets = self.file.footer().row_index_offsets().ok();
-        let fallback_offsets = if cached_offsets.is_none() {
-            let mut offsets = Vec::with_capacity(max_rg + 1);
-            let mut acc = 0u64;
-            for rg_idx in 0..=max_rg {
-                let Some(rg) = footer.get_row_group(rg_idx) else {
+        let mut fallback_offsets: Vec<u64> = Vec::new();
+        let mut fallback_acc = 0u64;
+        let mut fallback_prev_rows: Option<u64> = None;
+
+        let mut file_offset_u64 = |rg: usize| -> Result<u64> {
+            if let Some(cached) = cached_offsets {
+                return Ok(cached[rg] as u64);
+            }
+            while fallback_offsets.len() <= rg {
+                let rg_idx = fallback_offsets.len();
+                if let Some(prev_rows) = fallback_prev_rows {
+                    fallback_acc = fallback_acc.checked_add(prev_rows).ok_or_else(|| {
+                        ParquetError::general_fmt(format_args!(
+                            "Row group {rg_idx} cumulative row count overflows u64"
+                        ))
+                    })?;
+                }
+                let Some(rg_meta) = footer.get_row_group(rg_idx) else {
                     return Err(ParquetError::general_fmt(format_args!(
                         "The file has {} row groups, no row group {rg_idx}",
                         footer.num_row_groups()
                     )));
                 };
-                let raw_rows = rg.num_rows();
+                let raw_rows = rg_meta.num_rows();
                 let rows_u64 = u64::try_from(raw_rows).map_err(|_| {
                     ParquetError::general_fmt(format_args!(
                         "Row group {rg_idx} has negative row count {raw_rows}"
                     ))
                 })?;
-                offsets.push(acc);
-                acc = acc.checked_add(rows_u64).ok_or_else(|| {
-                    ParquetError::general_fmt(format_args!(
-                        "Row group {rg_idx} cumulative row count overflows u64"
-                    ))
-                })?;
+                fallback_offsets.push(fallback_acc);
+                fallback_prev_rows = Some(rows_u64);
             }
-            Some(offsets)
-        } else {
-            None
-        };
-
-        let file_offset_u64 = |rg: usize| -> u64 {
-            if let Some(cached) = cached_offsets {
-                cached[rg] as u64
-            } else {
-                fallback_offsets.as_ref().expect("fallback offsets built")[rg]
-            }
+            Ok(fallback_offsets[rg])
         };
 
         let mut min_start: Option<u64> = None;
@@ -297,7 +286,7 @@ impl ParquetScan {
         if let Some((rg, pending_sel)) = loading_static_front
             && let Some(local_bounds) = pending_sel.selected_bounds()
         {
-            fold_bounds(file_offset_u64(rg), local_bounds)?;
+            fold_bounds(file_offset_u64(rg)?, local_bounds)?;
         }
 
         let mut pre_matched = match &self.filter_plan {
@@ -305,11 +294,12 @@ impl ParquetScan {
             _ => Vec::new(),
         };
 
-        for entry in self
+        for (entry_idx, entry) in self
             .plan
             .entries
             .iter()
             .take(max_entries)
+            .enumerate()
             .skip(start_entry_idx)
         {
             if self.plan.skip_of(entry).is_some() {
@@ -325,7 +315,8 @@ impl ParquetScan {
             }
 
             let mut sel: Cow<'_, RowSelection> = Cow::Borrowed(&entry.selection);
-            if entry.apply_filters
+            if !(entry_idx == 0 && ondemand_has_ready_front)
+                && entry.apply_filters
                 && let Some(plan) = &self.filter_plan
             {
                 match self.evaluate_virtual_rg_selection(
@@ -344,11 +335,7 @@ impl ParquetScan {
                         if let Some(vs) =
                             intersect_opt_selection(static_selection, dynamic_selection)
                         {
-                            let narrowed = sel.intersect(&vs);
-                            if narrowed.selects_none() {
-                                continue;
-                            }
-                            sel = Cow::Owned(narrowed);
+                            sel = Cow::Owned(sel.intersect(&vs));
                         }
                     }
                 }
@@ -374,7 +361,7 @@ impl ParquetScan {
             let Some(local_bounds) = sel.selected_bounds() else {
                 continue;
             };
-            fold_bounds(file_offset_u64(rg), local_bounds)?;
+            fold_bounds(file_offset_u64(rg)?, local_bounds)?;
         }
 
         Ok(min_start.map(|start| start..max_end))
@@ -420,9 +407,6 @@ impl ParquetScan {
                 if let Some(s) = &static_selection
                     && !base_selection.intersects(s)
                 {
-                    if is_empty_unverified_bitmap(base_selection) {
-                        return Ok(VirtualSelectionStep::Skip(SkipReason::Empty));
-                    }
                     return Ok(VirtualSelectionStep::Skip(SkipReason::StatsPruned));
                 }
                 if let Some(d) = &dynamic_selection {
@@ -431,9 +415,6 @@ impl ParquetScan {
                         None => base_selection.intersects(d),
                     };
                     if !intersects {
-                        if is_empty_unverified_bitmap(base_selection) {
-                            return Ok(VirtualSelectionStep::Skip(SkipReason::Empty));
-                        }
                         return Ok(VirtualSelectionStep::Skip(SkipReason::DynamicFilterPruned));
                     }
                 }
@@ -1005,13 +986,6 @@ impl ParquetScan {
             partial_selection,
         })
     }
-}
-
-fn is_empty_unverified_bitmap(selection: &RowSelection) -> bool {
-    matches!(
-        selection.repr(),
-        SelectionRepr::Bitmap(bits) if bits.known_set_count().is_none()
-    ) && selection.selects_none()
 }
 
 fn intersect_opt_selection(
