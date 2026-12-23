@@ -3056,7 +3056,8 @@ fn extension_preservation_across_options_int96_and_partial_projection() {
         Field::new(
             "pt",
             DataType::Struct(Fields::from(vec![
-                Field::new("x", DataType::Int32, true),
+                Field::new("x", DataType::Int32, true)
+                    .with_metadata(ext_meta("ext.pt_x", "px", "k", "11")),
                 Field::new("y", DataType::Int32, true),
             ])),
             true,
@@ -3211,12 +3212,25 @@ fn extension_preservation_across_options_int96_and_partial_projection() {
             .map(String::as_str),
         Some("10")
     );
+    let DataType::Struct(pt_kids) = proj_pt_part.schema().field(0).data_type() else {
+        panic!("expected pt Struct");
+    };
+    assert_eq!(pt_kids[0].extension_type_name(), Some("ext.pt_x"));
+    assert_eq!(pt_kids[0].extension_type_metadata(), Some("px"));
 
     let proj_map_key_only = base.project_leaves(&[7]).unwrap();
     assert_eq!(
         proj_map_key_only.schema().field(0).extension_type_name(),
         Some("ext.map")
     );
+    let DataType::Map(mk_entries, false) = proj_map_key_only.schema().field(0).data_type() else {
+        panic!("expected Map");
+    };
+    assert_eq!(mk_entries.extension_type_name(), Some("ext.entries"));
+    let DataType::Struct(mk_kv) = mk_entries.data_type() else {
+        panic!("expected entries Struct");
+    };
+    assert_eq!(mk_kv[1].extension_type_name(), Some("ext.val"));
 
     let proj_map_val_part = base.project_leaves(&[8]).unwrap();
     let mv_field = proj_map_val_part.schema().field(0);
@@ -3238,17 +3252,48 @@ fn extension_preservation_across_options_int96_and_partial_projection() {
         kv_fields[1].metadata().get("k").map(String::as_str),
         Some("22")
     );
+}
 
-    // 4. Requested schema (FieldId rename + reorder) keeps requested metadata/extensions
-    //    and partial projection over it still strips invalidated parent extension.
+#[test]
+fn requested_schema_extension_preserved_on_rename_and_stripped_on_partial_projection() {
+    use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+    let s_col = PrimitiveType::builder("s_view", PhysicalType::BYTE_ARRAY)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(LogicalType::String)
+        .with_id(1)
+        .build()
+        .unwrap();
+    let x_col = PrimitiveType::builder("x", PhysicalType::INT32)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(11)
+        .build()
+        .unwrap();
+    let y_col = PrimitiveType::builder("y", PhysicalType::INT32)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(12)
+        .build()
+        .unwrap();
+    let pt_group = GroupType::builder("pt")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(10)
+        .with_fields(vec![x_col.into(), y_col.into()])
+        .build()
+        .unwrap();
+    let root = GroupType::builder("root")
+        .with_fields(vec![s_col.into(), pt_group.into()])
+        .build()
+        .unwrap();
+    let pq_schema = SchemaDescriptor::new(root);
+
     let req_schema = Schema::new(vec![
         Field::new(
             "renamed_pt",
             DataType::Struct(Fields::from(vec![
-                Field::new("rx", DataType::Int32, true).with_metadata(HashMap::from([(
-                    PARQUET_FIELD_ID_META_KEY.to_owned(),
-                    "11".to_owned(),
-                )])),
+                Field::new("rx", DataType::Int32, true).with_metadata(HashMap::from([
+                    (PARQUET_FIELD_ID_META_KEY.to_owned(), "11".to_owned()),
+                    (EXTENSION_TYPE_NAME_KEY.to_owned(), "ext.req_rx".to_owned()),
+                ])),
                 Field::new("ry", DataType::Int32, true).with_metadata(HashMap::from([(
                     PARQUET_FIELD_ID_META_KEY.to_owned(),
                     "12".to_owned(),
@@ -3280,7 +3325,8 @@ fn extension_preservation_across_options_int96_and_partial_projection() {
         Some("ext.req_s")
     );
 
-    let req_proj_part = req_mapped.project_leaves(&[5]).unwrap();
+    // Leaf 1 = pt.x: narrows renamed_pt, strips ext.req_pt, keeps req.keep and unchanged child ext.req_rx.
+    let req_proj_part = req_mapped.project_leaves(&[1]).unwrap();
     assert_eq!(req_proj_part.schema().field(0).extension_type_name(), None);
     assert_eq!(
         req_proj_part.schema().field(0).extension_type_metadata(),
@@ -3295,4 +3341,8 @@ fn extension_preservation_across_options_int96_and_partial_projection() {
             .map(String::as_str),
         Some("yes")
     );
+    let DataType::Struct(req_kids) = req_proj_part.schema().field(0).data_type() else {
+        panic!("expected Struct");
+    };
+    assert_eq!(req_kids[0].extension_type_name(), Some("ext.req_rx"));
 }
