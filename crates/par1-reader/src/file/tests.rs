@@ -2471,3 +2471,98 @@ fn with_layered_hints_overlays_explicit_by_name_over_exact_embedded() {
     assert_eq!(p_fields[3].data_type(), &IrType::Utf8);
     assert!(p_fields[3].metadata().is_empty());
 }
+
+#[test]
+fn footer_column_resolves_steps_selector_and_rejects_invalid_steps() {
+    use std::sync::Arc;
+
+    use par1_format::errors::ParquetErrorKind;
+    use par1_format::metadata::{
+        ColumnChunkMetadata, DecodedFooter, FileMetadata, FileProperties, PageIndexSet,
+        RowGroupMetadata,
+    };
+    use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
+    use par1_format::types::{PhysicalType, Repetition};
+    use par1_ir::pred::ColumnStep;
+
+    use crate::{ColumnSelector, ParquetFile, SchemaOptions};
+
+    let leaf_a = PrimitiveType::builder("b", PhysicalType::INT32)
+        .with_repetition(Repetition::REQUIRED)
+        .with_id(1)
+        .build()
+        .unwrap();
+    let g1 = GroupType::builder("old_meta")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(10)
+        .with_fields(vec![leaf_a.into()])
+        .build()
+        .unwrap();
+    let leaf_b = PrimitiveType::builder("b", PhysicalType::INT64)
+        .with_repetition(Repetition::REQUIRED)
+        .with_id(1)
+        .build()
+        .unwrap();
+    let g2 = GroupType::builder("new_meta")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(20)
+        .with_fields(vec![leaf_b.into()])
+        .build()
+        .unwrap();
+    let root = GroupType::builder("root")
+        .with_fields(vec![g1.into(), g2.into()])
+        .build()
+        .unwrap();
+    let schema = SchemaDescriptor::new(root);
+    let mut c0 = ColumnChunkMetadata::default();
+    c0.set_data_page_offset(100);
+    let mut c1 = ColumnChunkMetadata::default();
+    c1.set_data_page_offset(200);
+    let rg = RowGroupMetadata::from_columns([c0, c1]).with_num_rows(4);
+    let meta = FileMetadata::new(
+        Arc::new(DecodedFooter::new(
+            FileProperties::new(2, 4, None, None, None),
+            Arc::new(schema),
+            vec![rg].into(),
+        )),
+        PageIndexSet::default(),
+    );
+    let file = ParquetFile::from_metadata(meta, 4096, SchemaOptions::default()).unwrap();
+    let footer = file.footer();
+
+    let col0 = footer
+        .column(ColumnSelector::steps([
+            ColumnStep::field_id("renamed", 10),
+            ColumnStep::name("b"),
+        ]))
+        .unwrap();
+    assert_eq!(col0.leaf_index(), 0);
+    let col1 = footer
+        .column(ColumnSelector::steps([
+            ColumnStep::name("new_meta"),
+            ColumnStep::field_id("b", 1),
+        ]))
+        .unwrap();
+    assert_eq!(col1.leaf_index(), 1);
+    assert_eq!(
+        footer
+            .row_group(0)
+            .unwrap()
+            .column(ColumnSelector::steps([
+                ColumnStep::field_id("x", 20),
+                ColumnStep::field_id("y", 1),
+            ]))
+            .unwrap()
+            .data_page_offset(),
+        200
+    );
+
+    for bad in [
+        ColumnSelector::Steps(Vec::new()),
+        ColumnSelector::steps([ColumnStep::field_id("grp", 10)]),
+        ColumnSelector::steps([ColumnStep::field_id("missing", 99), ColumnStep::name("b")]),
+    ] {
+        let err = footer.column(bad).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+    }
+}

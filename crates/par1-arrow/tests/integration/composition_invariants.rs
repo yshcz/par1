@@ -4389,7 +4389,6 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
     use std::sync::Mutex;
 
     use arrow_array::BinaryArray;
-    use arrow_schema::TimeUnit;
     use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
     use par1_arrow::reader::{BatchFilter, FieldMatching, ParquetErrorKind};
     use par1_arrow::schema::PARQUET_FIELD_ID_META_KEY;
@@ -4413,7 +4412,7 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
     // - items (List<Struct<s: Utf8, n: Int32> (ext.elem)>, ext.list)
     // - m (Map<Utf8, Struct<v1: Int32, v2: Int32> (ext.val)> (ext.entries, sorted=false), ext.map)
     let pt_fields = Fields::from(vec![
-        Field::new("x", DataType::Int32, false),
+        Field::new("x", DataType::Int32, false).with_metadata(ext("ext.pt_x", "px", "x.k", "1")),
         Field::new("y", DataType::Int32, false),
     ]);
     let inner_fields = Fields::from(vec![
@@ -4430,7 +4429,12 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
     );
     let outer_fields = Fields::from(vec![
         inner_field.clone(),
-        Arc::new(Field::new("b", DataType::Int32, false)),
+        Arc::new(Field::new("b", DataType::Int32, false).with_metadata(ext(
+            "ext.outer_b",
+            "pb",
+            "b.k",
+            "1",
+        ))),
     ]);
     let elem_fields = Fields::from(vec![
         Field::new("s", DataType::Utf8, false),
@@ -4445,7 +4449,7 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
         )),
     );
     let val_fields = Fields::from(vec![
-        Field::new("v1", DataType::Int32, false),
+        Field::new("v1", DataType::Int32, false).with_metadata(ext("ext.m_v1", "pv1", "v1.k", "1")),
         Field::new("v2", DataType::Int32, false),
     ]);
     let val_field = Arc::new(
@@ -4453,7 +4457,12 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
             .with_metadata(ext("ext.val", "pv", "val.keep", "1")),
     );
     let entries_fields = Fields::from(vec![
-        Arc::new(Field::new("key", DataType::Utf8, false)),
+        Arc::new(Field::new("key", DataType::Utf8, false).with_metadata(ext(
+            "ext.m_key",
+            "pk",
+            "mk.k",
+            "1",
+        ))),
         val_field.clone(),
     ]);
     let entries_field =
@@ -4576,6 +4585,28 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
         OpenOptions::new().with_schema(SchemaOptions::new().with_force_view_types(true));
     let file_view = ParquetFile::open(&bytes, view_open.clone()).unwrap();
 
+    // Standalone force_view_types (no explicit hint): keeps Utf8View extensions, drops Utf8 extensions.
+    assert_eq!(
+        file_view.arrow_schema().field(0).data_type(),
+        &DataType::Utf8View
+    );
+    assert_eq!(
+        file_view.arrow_schema().field(0).extension_type_name(),
+        Some("ext.a")
+    );
+    assert_eq!(
+        file_view.arrow_schema().field(1).data_type(),
+        &DataType::Utf8View
+    );
+    assert_eq!(
+        file_view.arrow_schema().field(1).extension_type_name(),
+        None
+    );
+    let fv_scan = file_view.scan(ScanOptions::new()).unwrap();
+    let fv_expected = fv_scan.schema().clone();
+    let fv_batches = drive_arrow_blocking(fv_scan, bytes.clone());
+    assert_eq!(fv_batches[0].schema(), fv_expected);
+
     // Cross-path consistency (Property 4): parquet_to_arrow matches ParquetFile::open.
     let direct_arrow = parquet_to_arrow(
         file_view.parquet_schema(),
@@ -4603,7 +4634,7 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
         // Explicit Utf8(ext.exp) invalidated by force_view_types -> drops ext.exp, never resurrects ext.emb.
         Field::new("s_override", DataType::Utf8, false)
             .with_metadata(ext("ext.exp", "pexp", "exp", "3")),
-        // Orphan payload without name ignored (doesn't leak, doesn't clobber embedded ext.keep).
+        // Orphan payload without name never leaks; embedded ext.keep is dropped by force_view_types here.
         Field::new("s_orphan", DataType::Utf8, false).with_metadata(HashMap::from([
             (EXTENSION_TYPE_METADATA_KEY.to_owned(), "orphan".to_owned()),
             ("exp".to_owned(), "4".to_owned()),
@@ -4612,10 +4643,8 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
     let hinted_view = file_view.with_schema_hint(explicit_view_hint).unwrap();
     let hv_schema = hinted_view.arrow_schema();
     assert_eq!(hv_schema.field(0).data_type(), &DataType::Utf8View);
-    if cfg!(feature = "ipc") {
-        assert_eq!(hv_schema.field(0).extension_type_name(), Some("ext.a"));
-        assert_eq!(hv_schema.field(0).extension_type_metadata(), Some("pa"));
-    }
+    assert_eq!(hv_schema.field(0).extension_type_name(), Some("ext.a"));
+    assert_eq!(hv_schema.field(0).extension_type_metadata(), Some("pa"));
     assert_eq!(hv_schema.field(1).data_type(), &DataType::Utf8View);
     assert_eq!(hv_schema.field(1).extension_type_name(), None);
     assert_eq!(hv_schema.field(1).extension_type_metadata(), None);
@@ -4625,6 +4654,10 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
     assert_eq!(hv_schema.field(3).data_type(), &DataType::Utf8View);
     assert_eq!(hv_schema.field(3).extension_type_name(), None);
     assert_eq!(hv_schema.field(3).extension_type_metadata(), None);
+    let hv_scan = hinted_view.scan(ScanOptions::new()).unwrap();
+    let hv_expected = hv_scan.schema().clone();
+    let hv_batches = drive_arrow_blocking(hv_scan, bytes.clone());
+    assert_eq!(hv_batches[0].schema(), hv_expected);
 
     // Without force_view_types: orphan payload in explicit is ignored and embedded ext.keep survives;
     // Map sorted=true hint drops ONLY ext.map while keeping ext.entries and ext.val.
@@ -4658,36 +4691,38 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
         ),
     ]));
     let hinted_default = file_default.with_schema_hint(explicit_map_sorted).unwrap();
-    if cfg!(feature = "ipc") {
-        assert_eq!(
-            hinted_default.arrow_schema().field(3).extension_type_name(),
-            Some("ext.keep")
-        );
-        assert_eq!(
-            hinted_default
-                .arrow_schema()
-                .field(3)
-                .extension_type_metadata(),
-            Some("pkeep")
-        );
-        let m_f = hinted_default.arrow_schema().field(7);
-        assert_eq!(m_f.extension_type_name(), None);
-        assert_eq!(
-            m_f.metadata().get("map.keep").map(String::as_str),
-            Some("1")
-        );
-        let DataType::Map(ent_f, true) = m_f.data_type() else {
-            panic!("expected sorted Map");
-        };
-        assert_eq!(ent_f.extension_type_name(), Some("ext.entries"));
-        let DataType::Struct(kv) = ent_f.data_type() else {
-            panic!("expected entries Struct");
-        };
-        assert_eq!(kv[1].extension_type_name(), Some("ext.val"));
-    }
+    assert_eq!(
+        hinted_default.arrow_schema().field(3).extension_type_name(),
+        Some("ext.keep")
+    );
+    assert_eq!(
+        hinted_default
+            .arrow_schema()
+            .field(3)
+            .extension_type_metadata(),
+        Some("pkeep")
+    );
+    let m_f = hinted_default.arrow_schema().field(7);
+    assert_eq!(m_f.extension_type_name(), None);
+    assert_eq!(
+        m_f.metadata().get("map.keep").map(String::as_str),
+        Some("1")
+    );
+    let DataType::Map(ent_f, true) = m_f.data_type() else {
+        panic!("expected sorted Map");
+    };
+    assert_eq!(ent_f.extension_type_name(), Some("ext.entries"));
+    let DataType::Struct(kv) = ent_f.data_type() else {
+        panic!("expected entries Struct");
+    };
+    assert_eq!(kv[1].extension_type_name(), Some("ext.val"));
+    let hd_scan = hinted_default.scan(ScanOptions::new()).unwrap();
+    let hd_expected = hd_scan.schema().clone();
+    let hd_batches = drive_arrow_blocking(hd_scan, bytes.clone());
+    assert_eq!(hd_batches[0].schema(), hd_expected);
 
-    // Property 3, 4 & 5: Nested partial projection + scan.schema() == RecordBatch::schema() +
-    // virtual column non-interference + Filter::Batch partial projection.
+    // Property 3, 4 & 5: Nested partial projection + unchanged child extension preservation +
+    // scan.schema() == RecordBatch::schema() + virtual column isolation + Filter::Batch split.
     let seen_batch_filter_schemas: Arc<Mutex<Vec<Arc<Schema>>>> = Arc::new(Mutex::new(Vec::new()));
     struct CaptureBatchSchema(Arc<Mutex<Vec<Arc<Schema>>>>);
     impl BatchFilter for CaptureBatchSchema {
@@ -4708,7 +4743,7 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
         .with_virtual_column(VirtualColumn::row_number("_pos"))
         .with_filter(row_number().ge(0_i64))
         .with_filter(Filter::Batch {
-            columns: Columns::from([ColumnSelector::path(["pt", "x"])]),
+            columns: Columns::from([ColumnSelector::path(["pt", "x"]), row_number()]),
             filter: Arc::new(CaptureBatchSchema(Arc::clone(&seen_batch_filter_schemas))),
         });
     let partial_scan = file_default.scan(partial_opts).unwrap();
@@ -4717,26 +4752,35 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
     assert_eq!(partial_batches.len(), 1);
     assert_eq!(partial_batches[0].schema(), expected_partial_schema);
 
-    // Every partially projected container lost its extension while retaining user metadata.
+    // Every partially projected container lost its extension while retaining user metadata,
+    // AND unchanged selected children kept their own extensions.
     let ps = partial_batches[0].schema();
     assert_eq!(ps.field(0).extension_type_name(), None);
     assert_eq!(ps.field(0).extension_type_metadata(), None);
-    if cfg!(feature = "ipc") {
-        assert_eq!(
-            ps.field(0).metadata().get("pt.keep").map(String::as_str),
-            Some("1")
-        );
-    }
+    assert_eq!(
+        ps.field(0).metadata().get("pt.keep").map(String::as_str),
+        Some("1")
+    );
+    let DataType::Struct(pt_kids) = ps.field(0).data_type() else {
+        panic!("expected pt Struct");
+    };
+    assert_eq!(pt_kids[0].extension_type_name(), Some("ext.pt_x"));
+    assert_eq!(pt_kids[0].extension_type_metadata(), Some("px"));
+
     assert_eq!(ps.field(1).extension_type_name(), None);
     let DataType::Struct(outer_kids) = ps.field(1).data_type() else {
         panic!("expected outer Struct");
     };
     assert_eq!(outer_kids[0].extension_type_name(), None);
+    assert_eq!(outer_kids[1].extension_type_name(), Some("ext.outer_b"));
+    assert_eq!(outer_kids[1].extension_type_metadata(), Some("pb"));
+
     assert_eq!(ps.field(2).extension_type_name(), None);
     let DataType::List(list_elem) = ps.field(2).data_type() else {
         panic!("expected List");
     };
     assert_eq!(list_elem.extension_type_name(), None);
+
     assert_eq!(ps.field(3).extension_type_name(), None);
     let DataType::Map(m_ent, false) = ps.field(3).data_type() else {
         panic!("expected Map");
@@ -4745,32 +4789,73 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
     let DataType::Struct(m_kv) = m_ent.data_type() else {
         panic!("expected entries Struct");
     };
+    assert_eq!(m_kv[0].extension_type_name(), Some("ext.m_key"));
     assert_eq!(m_kv[1].extension_type_name(), None);
+    let DataType::Struct(m_val_kids) = m_kv[1].data_type() else {
+        panic!("expected map value Struct");
+    };
+    assert_eq!(m_val_kids[0].extension_type_name(), Some("ext.m_v1"));
     assert_eq!(ps.field(4).name(), "_pos");
 
-    // Filter::Batch also saw `pt` without stale `ext.pt`.
-    let captured = seen_batch_filter_schemas.lock().unwrap();
-    assert!(!captured.is_empty());
-    assert_eq!(captured[0].field(0).extension_type_name(), None);
+    // Filter::Batch saw narrowed `pt` without stale `ext.pt` while keeping `ext.pt_x` and `row_number`.
+    {
+        let captured = seen_batch_filter_schemas.lock().unwrap();
+        assert!(!captured.is_empty());
+        assert_eq!(captured[0].field(0).extension_type_name(), None);
+        let DataType::Struct(bf_pt_kids) = captured[0].field(0).data_type() else {
+            panic!("expected pt Struct in Filter::Batch");
+        };
+        assert_eq!(bf_pt_kids[0].extension_type_name(), Some("ext.pt_x"));
+        assert_eq!(captured[0].field(1).data_type(), &DataType::Int64);
+    }
 
-    // Full projection of `pt` + `m.key` only keeps extensions intact (even with virtual columns).
+    // Output selects FULL `pt` (keeps `ext.pt`) while `Filter::Batch` projects partial `pt.x`
+    // + `row_number()` (must drop `ext.pt` in Filter::Batch only without affecting output).
+    let split_bf_schemas: Arc<Mutex<Vec<Arc<Schema>>>> = Arc::new(Mutex::new(Vec::new()));
     let full_pt_and_key_opts = ScanOptions::new()
         .with_columns(Columns::from([
             ColumnSelector::name("pt"),
             ColumnSelector::path(["m", "entries", "key"]),
         ]))
-        .with_virtual_column(VirtualColumn::row_group_index("_rg"));
+        .with_virtual_column(VirtualColumn::row_group_index("_rg"))
+        .with_filter(Filter::Batch {
+            columns: Columns::from([ColumnSelector::path(["pt", "x"]), row_number()]),
+            filter: Arc::new(CaptureBatchSchema(Arc::clone(&split_bf_schemas))),
+        });
     let full_scan = file_default.scan(full_pt_and_key_opts).unwrap();
     let full_schema = full_scan.schema().clone();
     let full_batches = drive_arrow_blocking(full_scan, bytes.clone());
     assert_eq!(full_batches[0].schema(), full_schema);
-    if cfg!(feature = "ipc") {
-        assert_eq!(full_schema.field(0).extension_type_name(), Some("ext.pt"));
-        assert_eq!(full_schema.field(1).extension_type_name(), Some("ext.map"));
+    assert_eq!(full_schema.field(0).extension_type_name(), Some("ext.pt"));
+    assert_eq!(full_schema.field(1).extension_type_name(), Some("ext.map"));
+    {
+        let split_captured = split_bf_schemas.lock().unwrap();
+        assert!(!split_captured.is_empty());
+        assert_eq!(split_captured[0].field(0).extension_type_name(), None);
+        let DataType::Struct(sbf_kids) = split_captured[0].field(0).data_type() else {
+            panic!("expected narrowed pt Struct");
+        };
+        assert_eq!(sbf_kids.len(), 1);
+        assert_eq!(sbf_kids[0].extension_type_name(), Some("ext.pt_x"));
     }
 
-    // Property 5b: Explicit hint struct with a nested virtual child drops the struct's extension.
-    let nested_virt_hint = Arc::new(Schema::new(vec![
+    // Filter-only virtual column (no output virtual columns) keeps `scan.schema() == file.arrow_schema()`.
+    let filter_only_virt_scan = file_default
+        .scan(ScanOptions::new().with_filter(row_number().ge(0_i64)))
+        .unwrap();
+    assert_eq!(
+        filter_only_virt_scan.schema().as_ref(),
+        file_default.arrow_schema().as_ref()
+    );
+    let fov_batches = drive_arrow_blocking(filter_only_virt_scan, bytes.clone());
+    assert_eq!(
+        fov_batches[0].schema().as_ref(),
+        file_default.arrow_schema().as_ref()
+    );
+
+    // Property 5b: Explicit hint containers with nested virtual children drop explicit extensions
+    // AND do NOT resurrect embedded extensions (while a plain hint with no extension keeps embedded).
+    let nested_virt_ext_hint = Arc::new(Schema::new(vec![
         Field::new(
             "pt",
             DataType::Struct(Fields::from(vec![
@@ -4781,25 +4866,121 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
             false,
         )
         .with_metadata(ext("ext.virt_struct", "pv", "struct.user", "ok")),
+        Field::new(
+            "items",
+            DataType::List(Arc::new(
+                Field::new(
+                    "item",
+                    DataType::Struct(Fields::from(vec![
+                        Field::new("s", DataType::Utf8, false),
+                        Field::new("n", DataType::Int32, false),
+                        Field::new("_pos", DataType::Int64, false).with_extension_type(RowNumber),
+                    ])),
+                    false,
+                )
+                .with_metadata(ext("ext.virt_elem", "pe", "el.user", "ok")),
+            )),
+            false,
+        )
+        .with_metadata(ext("ext.virt_list", "pl", "ls.user", "ok")),
+        Field::new(
+            "m",
+            DataType::Map(
+                Arc::new(
+                    Field::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new(
+                                "value",
+                                DataType::Struct(Fields::from(vec![
+                                    Field::new("v1", DataType::Int32, false),
+                                    Field::new("v2", DataType::Int32, false),
+                                    Field::new("_pos", DataType::Int64, false)
+                                        .with_extension_type(RowNumber),
+                                ])),
+                                false,
+                            )
+                            .with_metadata(ext(
+                                "ext.virt_val",
+                                "pv",
+                                "mv.user",
+                                "ok",
+                            )),
+                        ])),
+                        false,
+                    )
+                    .with_metadata(ext(
+                        "ext.virt_entries",
+                        "pe",
+                        "me.user",
+                        "ok",
+                    )),
+                ),
+                false,
+            ),
+            false,
+        )
+        .with_metadata(ext("ext.virt_map", "pm", "mm.user", "ok")),
     ]));
-    let file_no_emb = ParquetFile::open(
-        &bytes,
-        OpenOptions::new().with_schema(SchemaOptions::new().with_use_embedded_arrow_schema(false)),
-    )
-    .unwrap();
-    let hinted_nv = file_no_emb.with_schema_hint(nested_virt_hint).unwrap();
+    for use_emb in [true, false] {
+        let base_file = ParquetFile::open(
+            &bytes,
+            OpenOptions::new()
+                .with_schema(SchemaOptions::new().with_use_embedded_arrow_schema(use_emb)),
+        )
+        .unwrap();
+        let hinted_nv = base_file
+            .with_schema_hint(Arc::clone(&nested_virt_ext_hint))
+            .unwrap();
+        let nvs = hinted_nv.arrow_schema();
+        // Struct: drops explicit ext.virt_struct and NEVER resurrects embedded ext.pt.
+        assert_eq!(nvs.field(4).extension_type_name(), None);
+        assert_eq!(nvs.field(4).extension_type_metadata(), None);
+        assert_eq!(
+            nvs.field(4)
+                .metadata()
+                .get("struct.user")
+                .map(String::as_str),
+            Some("ok")
+        );
+        // List + elem: drops explicit extensions and NEVER resurrects embedded ext.list / ext.elem.
+        assert_eq!(nvs.field(6).extension_type_name(), None);
+        let DataType::List(nv_elem) = nvs.field(6).data_type() else {
+            panic!("expected List");
+        };
+        assert_eq!(nv_elem.extension_type_name(), None);
+        // Map + entries + value: drops all three explicit extensions and NEVER resurrects embedded.
+        assert_eq!(nvs.field(7).extension_type_name(), None);
+        let DataType::Map(nv_ent, false) = nvs.field(7).data_type() else {
+            panic!("expected Map");
+        };
+        assert_eq!(nv_ent.extension_type_name(), None);
+        let DataType::Struct(nv_kv) = nv_ent.data_type() else {
+            panic!("expected Map entries");
+        };
+        assert_eq!(nv_kv[1].extension_type_name(), None);
+    }
+
+    // Plain explicit Struct<x, y, _pos> with NO extension still preserves embedded `ext.pt`.
+    let nested_virt_plain_hint = Arc::new(Schema::new(vec![Field::new(
+        "pt",
+        DataType::Struct(Fields::from(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("y", DataType::Int32, false),
+            Field::new("_pos", DataType::Int64, false).with_extension_type(RowNumber),
+        ])),
+        false,
+    )]));
+    let hinted_nv_plain = file_default
+        .with_schema_hint(nested_virt_plain_hint)
+        .unwrap();
     assert_eq!(
-        hinted_nv.arrow_schema().field(4).extension_type_name(),
-        None
-    );
-    assert_eq!(
-        hinted_nv
+        hinted_nv_plain
             .arrow_schema()
             .field(4)
-            .metadata()
-            .get("struct.user")
-            .map(String::as_str),
-        Some("ok")
+            .extension_type_name(),
+        Some("ext.pt")
     );
 
     // Property 7: Chained hint replacement (A then B == B alone) with embedded enabled & disabled.
@@ -4894,7 +5075,6 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
         SchemaOptions::new()
             .with_force_view_types(true)
             .with_binary_as_string(true)
-            .with_int96_time_unit(TimeUnit::Millisecond)
             .with_field_matching(FieldMatching::FieldId),
     );
     let req_file = ParquetFile::open(&req_bytes, req_file_opts).unwrap();
@@ -4904,10 +5084,10 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
         Field::new(
             "renamed_pair",
             DataType::Struct(Fields::from(vec![
-                Field::new("a", DataType::Int32, false).with_metadata(HashMap::from([(
-                    PARQUET_FIELD_ID_META_KEY.to_owned(),
-                    "103".to_owned(),
-                )])),
+                Field::new("a", DataType::Int32, false).with_metadata(HashMap::from([
+                    (PARQUET_FIELD_ID_META_KEY.to_owned(), "103".to_owned()),
+                    (EXTENSION_TYPE_NAME_KEY.to_owned(), "ext.req_a".to_owned()),
+                ])),
                 Field::new("b", DataType::Int32, false).with_metadata(HashMap::from([(
                     PARQUET_FIELD_ID_META_KEY.to_owned(),
                     "104".to_owned(),
@@ -4943,8 +5123,13 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
         remapped.arrow_schema().field(1).extension_type_name(),
         Some("ext.req_bin")
     );
+    let full_remapped_scan = remapped.scan(ScanOptions::new()).unwrap();
+    let full_remapped_schema = full_remapped_scan.schema().clone();
+    let full_remapped_batches = drive_arrow_blocking(full_remapped_scan, req_bytes.clone());
+    assert_eq!(full_remapped_batches[0].schema(), full_remapped_schema);
 
-    // Partial scan projection on requested schema strips `ext.req_pair` from `renamed_pair`.
+    // Partial scan projection on requested schema strips `ext.req_pair` from `renamed_pair`
+    // while keeping unchanged selected child `ext.req_a`.
     let req_part_scan = remapped
         .scan(ScanOptions::new().with_columns(Columns::from([ColumnSelector::field_id(103)])))
         .unwrap();
@@ -4960,14 +5145,285 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
             .map(String::as_str),
         Some("keep")
     );
+    let DataType::Struct(req_part_kids) = req_part_schema.field(0).data_type() else {
+        panic!("expected Struct");
+    };
+    assert_eq!(req_part_kids[0].extension_type_name(), Some("ext.req_a"));
 
-    // Missing field id in requested schema fails with InvalidInput.
-    let bad_req = Arc::new(Schema::new(vec![
-        Field::new("missing", DataType::Int32, true).with_metadata(HashMap::from([(
-            PARQUET_FIELD_ID_META_KEY.to_owned(),
-            "999".to_owned(),
-        )])),
+    // Missing, duplicate, and incompatible requested schemas fail with InvalidInput.
+    for bad_req in [
+        Arc::new(Schema::new(vec![
+            Field::new("missing", DataType::Int32, true).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_owned(),
+                "999".to_owned(),
+            )])),
+        ])),
+        Arc::new(Schema::new(vec![
+            Field::new("dup1", DataType::Binary, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_owned(),
+                "101".to_owned(),
+            )])),
+            Field::new("dup2", DataType::Binary, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_owned(),
+                "101".to_owned(),
+            )])),
+        ])),
+        Arc::new(Schema::new(vec![
+            Field::new("wrong_ty", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_owned(),
+                "101".to_owned(),
+            )])),
+        ])),
+    ] {
+        let err = req_file.with_requested_schema(bad_req).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+    }
+}
+
+#[test]
+fn schema_extension_preservation_end_to_end_int96_binary_as_string_dict_and_uuid() {
+    use arrow_schema::TimeUnit;
+    use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+    use par1_arrow::schema::{ARROW_SCHEMA_META_KEY, embed_arrow_schema};
+    use parquet::data_type::{FixedLenByteArray, FixedLenByteArrayType, Int96, Int96Type};
+    use parquet::file::metadata::KeyValue as PqKeyValue;
+
+    let ext = |name: &str, payload: &str, k: &str, v: &str| {
+        HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), name.to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), payload.to_owned()),
+            (k.to_owned(), v.to_owned()),
+        ])
+    };
+
+    // Build a raw Parquet file containing INT96 (x2), unannotated BYTE_ARRAY (x2),
+    // STRING (for ordered dict toggle), and FLBA(16) UUID with embedded ARROW:schema.
+    let mut dict_ord_field = Field::new(
+        "dict_ord",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        false,
+    )
+    .with_metadata(ext("ext.dict", "pd", "u", "dict"));
+    dict_ord_field = dict_ord_field.with_dict_is_ordered(true);
+
+    let embedded_arrow = Schema::new(vec![
+        Field::new(
+            "ts96_ms",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        )
+        .with_metadata(ext("ext.ts_ms", "pms", "u", "1")),
+        Field::new(
+            "ts96_ns",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            false,
+        )
+        .with_metadata(ext("ext.ts_ns", "pns", "u", "2")),
+        Field::new("raw_bin", DataType::Binary, false)
+            .with_metadata(ext("ext.bin", "pb", "u", "3")),
+        Field::new(
+            "raw_bin_dict",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Binary)),
+            false,
+        )
+        .with_metadata(ext("ext.bin_dict", "pbd", "u", "4")),
+        dict_ord_field,
+        Field::new("uuid_col", DataType::FixedSizeBinary(16), false).with_metadata(ext(
+            "arrow.uuid",
+            "",
+            "u",
+            "6",
+        )),
+    ]);
+
+    let mut kv_opt = None;
+    embed_arrow_schema(&embedded_arrow, &mut kv_opt);
+    let encoded_schema = kv_opt
+        .unwrap()
+        .into_iter()
+        .find(|kv| kv.key() == ARROW_SCHEMA_META_KEY)
+        .and_then(|kv| kv.value().map(str::to_owned))
+        .unwrap();
+
+    let pq_schema = Arc::new(
+        parse_message_type(
+            "message root {
+                REQUIRED INT96 ts96_ms;
+                REQUIRED INT96 ts96_ns;
+                REQUIRED BINARY raw_bin;
+                REQUIRED BINARY raw_bin_dict;
+                REQUIRED BINARY dict_ord (STRING);
+                REQUIRED FIXED_LEN_BYTE_ARRAY (16) uuid_col (UUID);
+            }",
+        )
+        .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![PqKeyValue::new(
+                ARROW_SCHEMA_META_KEY.to_owned(),
+                encoded_schema,
+            )]))
+            .build(),
+    );
+
+    let mut int96_val = Int96::new();
+    int96_val.set_data(0, 0, 2_440_588 + 20_000);
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, pq_schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    for _ in 0..2 {
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int96Type>()
+            .write_batch(&[int96_val, int96_val], None, None)
+            .unwrap();
+        col.close().unwrap();
+    }
+    for payload in [&b"alpha"[..], &b"beta"[..], &b"gamma"[..]] {
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<ByteArrayType>()
+            .write_batch(
+                &[ByteArray::from(payload), ByteArray::from(payload)],
+                None,
+                None,
+            )
+            .unwrap();
+        col.close().unwrap();
+    }
+    {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let u = FixedLenByteArray::from(vec![0x11u8; 16]);
+        col.typed::<FixedLenByteArrayType>()
+            .write_batch(&[u.clone(), u], None, None)
+            .unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+    let bytes = Bytes::from(buf);
+
+    // 1. Unset INT96 override keeps both `ext.ts_ms` and `ext.ts_ns`, plus all other extensions.
+    let f_default = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+    assert_eq!(
+        f_default.arrow_schema().field(0).extension_type_name(),
+        Some("ext.ts_ms")
+    );
+    assert_eq!(
+        f_default.arrow_schema().field(1).extension_type_name(),
+        Some("ext.ts_ns")
+    );
+    assert_eq!(
+        f_default.arrow_schema().field(2).extension_type_name(),
+        Some("ext.bin")
+    );
+    assert_eq!(
+        f_default.arrow_schema().field(3).extension_type_name(),
+        Some("ext.bin_dict")
+    );
+    assert_eq!(
+        f_default.arrow_schema().field(4).extension_type_name(),
+        Some("ext.dict")
+    );
+    assert_eq!(
+        f_default.arrow_schema().field(5).extension_type_name(),
+        Some("arrow.uuid")
+    );
+    assert_eq!(
+        f_default.arrow_schema().field(5).extension_type_metadata(),
+        Some("")
+    );
+    let b_def = drive_arrow_blocking(f_default.scan(ScanOptions::new()).unwrap(), bytes.clone());
+    assert_eq!(
+        b_def[0].schema().as_ref(),
+        f_default.arrow_schema().as_ref()
+    );
+
+    // 2. Explicit `with_int96_time_unit(Nanosecond)` + `with_binary_as_string(true)`:
+    //    - ts96_ms -> Timestamp(ns) drops ext.ts_ms
+    //    - ts96_ns -> Timestamp(ns) keeps ext.ts_ns
+    //    - raw_bin -> Utf8 drops ext.bin
+    //    - raw_bin_dict -> Dict(I32, Utf8) drops ext.bin_dict
+    let opts_ns_str = SchemaOptions::new()
+        .with_int96_time_unit(TimeUnit::Nanosecond)
+        .with_binary_as_string(true);
+    assert_eq!(
+        opts_ns_str.int96_time_unit_override(),
+        Some(TimeUnit::Nanosecond)
+    );
+    let f_ns_str = ParquetFile::open(&bytes, OpenOptions::new().with_schema(opts_ns_str)).unwrap();
+    assert_eq!(
+        f_ns_str.arrow_schema().field(0).data_type(),
+        &DataType::Timestamp(TimeUnit::Nanosecond, None)
+    );
+    assert_eq!(f_ns_str.arrow_schema().field(0).extension_type_name(), None);
+    assert_eq!(
+        f_ns_str
+            .arrow_schema()
+            .field(0)
+            .metadata()
+            .get("u")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        f_ns_str.arrow_schema().field(1).extension_type_name(),
+        Some("ext.ts_ns")
+    );
+    assert_eq!(
+        f_ns_str.arrow_schema().field(2).data_type(),
+        &DataType::Utf8
+    );
+    assert_eq!(f_ns_str.arrow_schema().field(2).extension_type_name(), None);
+    assert_eq!(
+        f_ns_str.arrow_schema().field(3).data_type(),
+        &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))
+    );
+    assert_eq!(f_ns_str.arrow_schema().field(3).extension_type_name(), None);
+    let b_ns = drive_arrow_blocking(f_ns_str.scan(ScanOptions::new()).unwrap(), bytes.clone());
+    assert_eq!(b_ns[0].schema().as_ref(), f_ns_str.arrow_schema().as_ref());
+
+    // 3. Explicit `with_int96_timezone("UTC")` changes timezone None -> Some("UTC") on both INT96 leaves,
+    //    dropping both ext.ts_ms and ext.ts_ns.
+    let f_tz = ParquetFile::open(
+        &bytes,
+        OpenOptions::new().with_schema(SchemaOptions::new().with_int96_timezone("UTC")),
+    )
+    .unwrap();
+    assert_eq!(f_tz.arrow_schema().field(0).extension_type_name(), None);
+    assert_eq!(f_tz.arrow_schema().field(1).extension_type_name(), None);
+
+    // 4. Explicit hint toggling `dict_is_ordered` (true -> false) keeps `ext.dict`, and
+    //    plain `FixedSizeBinary(16)` hint over Parquet UUID keeps `arrow.uuid`.
+    let explicit_toggle = Arc::new(Schema::new(vec![
+        Field::new(
+            "dict_ord",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        )
+        .with_dict_is_ordered(false),
+        Field::new("uuid_col", DataType::FixedSizeBinary(16), false)
+            .with_metadata(HashMap::from([("extra".to_owned(), "ok".to_owned())])),
     ]));
-    let err = req_file.with_requested_schema(bad_req).unwrap_err();
-    assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+    let f_toggled = f_default.with_schema_hint(explicit_toggle).unwrap();
+    assert_eq!(
+        f_toggled.arrow_schema().field(4).dict_is_ordered(),
+        Some(false)
+    );
+    assert_eq!(
+        f_toggled.arrow_schema().field(4).extension_type_name(),
+        Some("ext.dict")
+    );
+    assert_eq!(
+        f_toggled.arrow_schema().field(5).extension_type_name(),
+        Some("arrow.uuid")
+    );
+    assert_eq!(
+        f_toggled.arrow_schema().field(5).extension_type_metadata(),
+        Some("")
+    );
+    let b_tog = drive_arrow_blocking(f_toggled.scan(ScanOptions::new()).unwrap(), bytes);
+    assert_eq!(
+        b_tog[0].schema().as_ref(),
+        f_toggled.arrow_schema().as_ref()
+    );
 }

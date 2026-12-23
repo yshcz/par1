@@ -3437,7 +3437,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         &batch_ctl,
         &[Filter::Batch {
             columns: Columns::names(["shifted_rn", "shifted_rn"]),
-            filter: noop_batch,
+            filter: Arc::clone(&noop_batch),
         }],
         FilterOrder::Fixed,
     )
@@ -3453,5 +3453,88 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         );
     } else {
         panic!("expected Batch");
+    }
+
+    // Filter::Batch resolves ColumnSelector::Steps alongside virtual selectors and rejects empty/missing steps.
+    let g_steps_1 = SchemaType::group_builder("g_old")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(10)
+        .with_fields(vec![SchemaType::Primitive(Arc::new(
+            SchemaType::primitive_builder("x", PhysicalType::INT32)
+                .with_repetition(Repetition::REQUIRED)
+                .with_id(1)
+                .build()
+                .unwrap(),
+        ))])
+        .build()
+        .unwrap();
+    let g_steps_2 = SchemaType::group_builder("g_new")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(20)
+        .with_fields(vec![SchemaType::Primitive(Arc::new(
+            SchemaType::primitive_builder("x", PhysicalType::INT32)
+                .with_repetition(Repetition::REQUIRED)
+                .with_id(1)
+                .build()
+                .unwrap(),
+        ))])
+        .build()
+        .unwrap();
+    let steps_descr = SchemaDescriptor::new(
+        SchemaType::group_builder("schema")
+            .with_fields(vec![
+                SchemaType::Group(g_steps_1),
+                SchemaType::Group(g_steps_2),
+            ])
+            .build()
+            .unwrap(),
+    );
+    let steps_mapping =
+        parquet_to_schema(&steps_descr, None, &ReadSchemaOptions::default(), None).unwrap();
+    let steps_ctl = CompileCtl {
+        parquet_schema: &steps_descr,
+        mapping: &steps_mapping,
+        utf8_replace: false,
+        virtual_columns: &[],
+    };
+    let steps_plan = FilterPlan::compile(
+        &steps_ctl,
+        &[Filter::Batch {
+            columns: Columns::from([
+                ColumnSelector::steps([
+                    ColumnStep::field_id("renamed", 20),
+                    ColumnStep::field_id("x", 1),
+                ]),
+                row_number(),
+            ]),
+            filter: Arc::clone(&noop_batch),
+        }],
+        FilterOrder::Fixed,
+    )
+    .unwrap();
+    if let FilterProg::Batch { columns, .. } = &steps_plan.filters()[0] {
+        assert_eq!(columns.leaves(), &[1]);
+        assert_eq!(
+            columns.virtual_cols,
+            vec![VirtualColumnKind::RowNumber { offset: 0 }]
+        );
+    } else {
+        panic!("expected Batch");
+    }
+
+    for bad_steps in [
+        ColumnSelector::Steps(Vec::new()),
+        ColumnSelector::steps([ColumnStep::field_id("missing", 99), ColumnStep::name("x")]),
+    ] {
+        let err = FilterPlan::compile(
+            &steps_ctl,
+            &[Filter::Batch {
+                columns: Columns::from([bad_steps]),
+                filter: Arc::clone(&noop_batch),
+            }],
+            FilterOrder::Fixed,
+        )
+        .unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
     }
 }
