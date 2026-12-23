@@ -2942,3 +2942,357 @@ fn utc_time_preserves_adjusted_to_utc_metadata_and_round_trips() {
         assert_eq!(corrupt_mapped.schema().field(i).metadata().get(key), None);
     }
 }
+
+#[cfg(feature = "ipc")]
+#[test]
+fn extension_preservation_across_options_int96_and_partial_projection() {
+    use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
+
+    let ext_meta = |name: &str, payload: &str, user_k: &str, user_v: &str| {
+        HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), name.to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), payload.to_owned()),
+            (user_k.to_owned(), user_v.to_owned()),
+        ])
+    };
+
+    let mk_str = |name: &str, id: i32| {
+        PrimitiveType::builder(name, PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .with_id(id)
+            .build()
+            .unwrap()
+    };
+    let mk_i32 = |name: &str, id: i32| {
+        PrimitiveType::builder(name, PhysicalType::INT32)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_id(id)
+            .build()
+            .unwrap()
+    };
+
+    let raw_bin = PrimitiveType::builder("raw_bin", PhysicalType::BYTE_ARRAY)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(3)
+        .build()
+        .unwrap();
+    let ts96_ms = PrimitiveType::builder("ts96_ms", PhysicalType::INT96)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(4)
+        .build()
+        .unwrap();
+    let ts96_ns = PrimitiveType::builder("ts96_ns", PhysicalType::INT96)
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(5)
+        .build()
+        .unwrap();
+
+    let pt_group = GroupType::builder("pt")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(10)
+        .with_fields(vec![mk_i32("x", 11).into(), mk_i32("y", 12).into()])
+        .build()
+        .unwrap();
+
+    let map_key = PrimitiveType::builder("key", PhysicalType::BYTE_ARRAY)
+        .with_repetition(Repetition::REQUIRED)
+        .with_logical_type(LogicalType::String)
+        .with_id(21)
+        .build()
+        .unwrap();
+    let map_val = GroupType::builder("value")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_id(22)
+        .with_fields(vec![mk_i32("v1", 23).into(), mk_i32("v2", 24).into()])
+        .build()
+        .unwrap();
+    let map_kv = GroupType::builder("key_value")
+        .with_repetition(Repetition::REPEATED)
+        .with_fields(vec![map_key.into(), map_val.into()])
+        .build()
+        .unwrap();
+    let map_group = GroupType::builder("m")
+        .with_repetition(Repetition::OPTIONAL)
+        .with_logical_type(LogicalType::Map)
+        .with_id(20)
+        .with_fields(vec![map_kv.into()])
+        .build()
+        .unwrap();
+
+    let root = GroupType::builder("root")
+        .with_fields(vec![
+            mk_str("s_view", 1).into(),
+            mk_str("s_utf8", 2).into(),
+            raw_bin.into(),
+            ts96_ms.into(),
+            ts96_ns.into(),
+            pt_group.into(),
+            map_group.into(),
+        ])
+        .build()
+        .unwrap();
+    let pq_schema = SchemaDescriptor::new(root);
+
+    let embedded_arrow = Schema::new(vec![
+        Field::new("s_view", DataType::Utf8View, true)
+            .with_metadata(ext_meta("ext.view", "pv", "k", "1")),
+        Field::new("s_utf8", DataType::Utf8, true)
+            .with_metadata(ext_meta("ext.utf8", "pu", "k", "2")),
+        Field::new("raw_bin", DataType::Binary, true)
+            .with_metadata(ext_meta("ext.bin", "pb", "k", "3")),
+        Field::new(
+            "ts96_ms",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            true,
+        )
+        .with_metadata(ext_meta("ext.ts_ms", "pms", "k", "4")),
+        Field::new(
+            "ts96_ns",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        )
+        .with_metadata(ext_meta("ext.ts_ns", "pns", "k", "5")),
+        Field::new(
+            "pt",
+            DataType::Struct(Fields::from(vec![
+                Field::new("x", DataType::Int32, true),
+                Field::new("y", DataType::Int32, true),
+            ])),
+            true,
+        )
+        .with_metadata(ext_meta("ext.pt", "ppt", "k", "10")),
+        Field::new(
+            "m",
+            DataType::Map(
+                Arc::new(
+                    Field::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new(
+                                "value",
+                                DataType::Struct(Fields::from(vec![
+                                    Field::new("v1", DataType::Int32, true),
+                                    Field::new("v2", DataType::Int32, true),
+                                ])),
+                                true,
+                            )
+                            .with_metadata(ext_meta("ext.val", "pval", "k", "22")),
+                        ])),
+                        false,
+                    )
+                    .with_metadata(ext_meta("ext.entries", "pent", "k", "200")),
+                ),
+                false,
+            ),
+            true,
+        )
+        .with_metadata(ext_meta("ext.map", "pmap", "k", "20")),
+    ]);
+    let mut kv_opt = None;
+    embed_arrow_schema(&embedded_arrow, &mut kv_opt);
+    let kv = kv_opt.unwrap();
+
+    // 1. Default options preserve all compatible embedded extensions.
+    let base = parquet_to_arrow(&pq_schema, Some(&kv), &ArrowSchemaOptions::default()).unwrap();
+    assert_eq!(
+        base.schema().field(0).extension_type_name(),
+        Some("ext.view")
+    );
+    assert_eq!(
+        base.schema().field(1).extension_type_name(),
+        Some("ext.utf8")
+    );
+    assert_eq!(
+        base.schema().field(2).extension_type_name(),
+        Some("ext.bin")
+    );
+    assert_eq!(
+        base.schema().field(3).extension_type_name(),
+        Some("ext.ts_ms")
+    );
+    assert_eq!(
+        base.schema().field(4).extension_type_name(),
+        Some("ext.ts_ns")
+    );
+    assert_eq!(base.schema().field(5).extension_type_name(), Some("ext.pt"));
+    assert_eq!(
+        base.schema().field(6).extension_type_name(),
+        Some("ext.map")
+    );
+
+    // 2. Options changing final storage drop incompatible embedded extensions while
+    //    preserving extensions whose declared storage still equals the final storage.
+    let forced_opts = ArrowSchemaOptions {
+        use_embedded_arrow_schema: true,
+        force_view_types: true,
+        binary_as_string: true,
+        int96: Some(Int96Timestamp {
+            unit: TimeUnit::Nanosecond,
+            timezone: None,
+        }),
+    };
+    let forced = parquet_to_arrow(&pq_schema, Some(&kv), &forced_opts).unwrap();
+    assert_eq!(forced.schema().field(0).data_type(), &DataType::Utf8View);
+    assert_eq!(
+        forced.schema().field(0).extension_type_name(),
+        Some("ext.view")
+    );
+    assert_eq!(
+        forced.schema().field(0).extension_type_metadata(),
+        Some("pv")
+    );
+
+    assert_eq!(forced.schema().field(1).data_type(), &DataType::Utf8View);
+    assert_eq!(forced.schema().field(1).extension_type_name(), None);
+    assert_eq!(forced.schema().field(1).extension_type_metadata(), None);
+    assert_eq!(
+        forced
+            .schema()
+            .field(1)
+            .metadata()
+            .get("k")
+            .map(String::as_str),
+        Some("2")
+    );
+
+    assert_eq!(forced.schema().field(2).data_type(), &DataType::Utf8View);
+    assert_eq!(forced.schema().field(2).extension_type_name(), None);
+    assert_eq!(
+        forced
+            .schema()
+            .field(2)
+            .metadata()
+            .get("k")
+            .map(String::as_str),
+        Some("3")
+    );
+
+    assert_eq!(
+        forced.schema().field(3).data_type(),
+        &DataType::Timestamp(TimeUnit::Nanosecond, None)
+    );
+    assert_eq!(forced.schema().field(3).extension_type_name(), None);
+    assert_eq!(
+        forced
+            .schema()
+            .field(3)
+            .metadata()
+            .get("k")
+            .map(String::as_str),
+        Some("4")
+    );
+
+    assert_eq!(
+        forced.schema().field(4).data_type(),
+        &DataType::Timestamp(TimeUnit::Nanosecond, None)
+    );
+    assert_eq!(
+        forced.schema().field(4).extension_type_name(),
+        Some("ext.ts_ns")
+    );
+    assert_eq!(
+        forced.schema().field(4).extension_type_metadata(),
+        Some("pns")
+    );
+
+    // 3. Partial projection on `base`:
+    //    Leaves: 0=s_view, 1=s_utf8, 2=raw_bin, 3=ts96_ms, 4=ts96_ns,
+    //            5=pt.x, 6=pt.y, 7=m.key, 8=m.v1, 9=m.v2.
+    let proj_pt_part = base.project_leaves(&[5]).unwrap();
+    assert_eq!(proj_pt_part.schema().field(0).extension_type_name(), None);
+    assert_eq!(
+        proj_pt_part
+            .schema()
+            .field(0)
+            .metadata()
+            .get("k")
+            .map(String::as_str),
+        Some("10")
+    );
+
+    let proj_map_key_only = base.project_leaves(&[7]).unwrap();
+    assert_eq!(
+        proj_map_key_only.schema().field(0).extension_type_name(),
+        Some("ext.map")
+    );
+
+    let proj_map_val_part = base.project_leaves(&[8]).unwrap();
+    let mv_field = proj_map_val_part.schema().field(0);
+    assert_eq!(mv_field.extension_type_name(), None);
+    assert_eq!(mv_field.metadata().get("k").map(String::as_str), Some("20"));
+    let DataType::Map(entries_f, false) = mv_field.data_type() else {
+        panic!("expected Map");
+    };
+    assert_eq!(entries_f.extension_type_name(), None);
+    assert_eq!(
+        entries_f.metadata().get("k").map(String::as_str),
+        Some("200")
+    );
+    let DataType::Struct(kv_fields) = entries_f.data_type() else {
+        panic!("expected entries Struct");
+    };
+    assert_eq!(kv_fields[1].extension_type_name(), None);
+    assert_eq!(
+        kv_fields[1].metadata().get("k").map(String::as_str),
+        Some("22")
+    );
+
+    // 4. Requested schema (FieldId rename + reorder) keeps requested metadata/extensions
+    //    and partial projection over it still strips invalidated parent extension.
+    let req_schema = Schema::new(vec![
+        Field::new(
+            "renamed_pt",
+            DataType::Struct(Fields::from(vec![
+                Field::new("rx", DataType::Int32, true).with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    "11".to_owned(),
+                )])),
+                Field::new("ry", DataType::Int32, true).with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_owned(),
+                    "12".to_owned(),
+                )])),
+            ])),
+            true,
+        )
+        .with_metadata(HashMap::from([
+            (PARQUET_FIELD_ID_META_KEY.to_owned(), "10".to_owned()),
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), "ext.req_pt".to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), "preq".to_owned()),
+            ("req.keep".to_owned(), "yes".to_owned()),
+        ])),
+        Field::new("renamed_s", DataType::Utf8, true).with_metadata(HashMap::from([
+            (PARQUET_FIELD_ID_META_KEY.to_owned(), "1".to_owned()),
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), "ext.req_s".to_owned()),
+        ])),
+    ]);
+    let req_mapped =
+        parquet_to_arrow_requested(&pq_schema, &req_schema, FieldMatching::FieldId).unwrap();
+    assert_eq!(req_mapped.schema().field(0).name(), "renamed_pt");
+    assert_eq!(
+        req_mapped.schema().field(0).extension_type_name(),
+        Some("ext.req_pt")
+    );
+    assert_eq!(req_mapped.schema().field(1).data_type(), &DataType::Utf8);
+    assert_eq!(
+        req_mapped.schema().field(1).extension_type_name(),
+        Some("ext.req_s")
+    );
+
+    let req_proj_part = req_mapped.project_leaves(&[5]).unwrap();
+    assert_eq!(req_proj_part.schema().field(0).extension_type_name(), None);
+    assert_eq!(
+        req_proj_part.schema().field(0).extension_type_metadata(),
+        None
+    );
+    assert_eq!(
+        req_proj_part
+            .schema()
+            .field(0)
+            .metadata()
+            .get("req.keep")
+            .map(String::as_str),
+        Some("yes")
+    );
+}
