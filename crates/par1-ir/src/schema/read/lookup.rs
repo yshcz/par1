@@ -3,6 +3,7 @@
 use crate::schema::IrMap;
 use crate::schema::{IrField, IrType};
 
+use super::metadata::strip_extension_metadata;
 use super::{ParquetField, ParquetFieldKind};
 
 fn any_selected(root: &ParquetField, selected: &[bool]) -> bool {
@@ -25,9 +26,12 @@ fn any_selected(root: &ParquetField, selected: &[bool]) -> bool {
     false
 }
 
-fn with_type(field: &IrField, data_type: IrType) -> IrField {
-    IrField::new(field.name(), data_type, field.is_nullable())
-        .with_metadata(field.metadata().clone())
+fn with_type(field: &IrField, data_type: IrType, storage_changed: bool) -> IrField {
+    let mut metadata = field.metadata().clone();
+    if storage_changed {
+        strip_extension_metadata(&mut metadata);
+    }
+    IrField::new(field.name(), data_type, field.is_nullable()).with_metadata(metadata)
 }
 
 fn clone_parquet_field(root: &ParquetField) -> ParquetField {
@@ -130,7 +134,7 @@ pub(super) fn project(root: &ParquetField, selected: &[bool]) -> Option<ParquetF
         Map(&'a ParquetField, &'a ParquetField, &'a ParquetField),
     }
     let mut stack = vec![Step::Enter(root)];
-    let mut out: Vec<Option<ParquetField>> = Vec::new();
+    let mut out: Vec<Option<(ParquetField, bool)>> = Vec::new();
     while let Some(step) = stack.pop() {
         let built = match step {
             Step::Enter(node) => match node.kind() {
@@ -140,7 +144,7 @@ pub(super) fn project(root: &ParquetField, selected: &[bool]) -> Option<ParquetF
                             .get(*leaf)
                             .copied()
                             .unwrap_or(false)
-                            .then(|| clone_parquet_field(node)),
+                            .then(|| (clone_parquet_field(node), false)),
                     );
                     continue;
                 }
@@ -168,25 +172,32 @@ pub(super) fn project(root: &ParquetField, selected: &[bool]) -> Option<ParquetF
             },
             Step::Struct(node, count) => {
                 let start = out.len() - count;
-                let children: Vec<ParquetField> = out.drain(start..).flatten().collect();
-                if children.is_empty() {
+                let items: Vec<(ParquetField, bool)> = out.drain(start..).flatten().collect();
+                if items.is_empty() {
                     None
                 } else {
+                    let mut storage_changed = items.len() != count;
+                    let mut children = Vec::with_capacity(items.len());
+                    for (child, child_changed) in items {
+                        storage_changed |= child_changed;
+                        children.push(child);
+                    }
                     let fields: Box<[IrField]> =
                         children.iter().map(|c| c.field().clone()).collect();
-                    Some(
+                    Some((
                         ParquetField::new(
-                            with_type(node.field(), IrType::Struct(fields)),
+                            with_type(node.field(), IrType::Struct(fields), storage_changed),
                             node.rep_level(),
                             node.def_level(),
                             node.nullable(),
                             ParquetFieldKind::Struct { children },
                         )
                         .with_lossy(node.lossy()),
-                    )
+                        storage_changed,
+                    ))
                 }
             }
-            Step::List(node) => out.pop().flatten().map(|element| {
+            Step::List(node) => out.pop().flatten().map(|(element, elem_changed)| {
                 let item = Box::new(element.field().clone());
                 let data_type = match node.field().data_type() {
                     IrType::LargeList(_) => IrType::LargeList(item),
@@ -195,34 +206,45 @@ pub(super) fn project(root: &ParquetField, selected: &[bool]) -> Option<ParquetF
                     IrType::FixedSizeList(_, size) => IrType::FixedSizeList(item, *size),
                     _ => IrType::List(item),
                 };
-                ParquetField::new(
-                    with_type(node.field(), data_type),
-                    node.rep_level(),
-                    node.def_level(),
-                    node.nullable(),
-                    ParquetFieldKind::List {
-                        element: Box::new(element),
-                    },
+                (
+                    ParquetField::new(
+                        with_type(node.field(), data_type, elem_changed),
+                        node.rep_level(),
+                        node.def_level(),
+                        node.nullable(),
+                        ParquetFieldKind::List {
+                            element: Box::new(element),
+                        },
+                    )
+                    .with_lossy(node.lossy()),
+                    elem_changed,
                 )
-                .with_lossy(node.lossy())
             }),
             Step::Map(node, key, orig_value) => {
-                let value = out
+                let (value, val_changed) = out
                     .pop()
                     .flatten()
-                    .unwrap_or_else(|| clone_parquet_field(orig_value));
+                    .unwrap_or_else(|| (clone_parquet_field(orig_value), false));
                 match node.field().data_type() {
                     IrType::Map(map) => {
+                        let mut entries_meta = map.entries_meta.clone();
+                        if val_changed {
+                            strip_extension_metadata(&mut entries_meta);
+                        }
                         let next_map = IrMap::new(
                             map.entries_name.clone(),
                             key.field().clone(),
                             value.field().clone(),
                             map.sorted,
                         )
-                        .with_entries_meta(map.entries_meta.clone());
-                        Some(
+                        .with_entries_meta(entries_meta);
+                        Some((
                             ParquetField::new(
-                                with_type(node.field(), IrType::Map(Box::new(next_map))),
+                                with_type(
+                                    node.field(),
+                                    IrType::Map(Box::new(next_map)),
+                                    val_changed,
+                                ),
                                 node.rep_level(),
                                 node.def_level(),
                                 node.nullable(),
@@ -232,13 +254,14 @@ pub(super) fn project(root: &ParquetField, selected: &[bool]) -> Option<ParquetF
                                 },
                             )
                             .with_lossy(node.lossy()),
-                        )
+                            val_changed,
+                        ))
                     }
-                    _ => Some(clone_parquet_field(node)),
+                    _ => Some((clone_parquet_field(node), false)),
                 }
             }
         };
         out.push(built);
     }
-    out.pop().flatten()
+    out.pop().flatten().map(|(field, _)| field)
 }

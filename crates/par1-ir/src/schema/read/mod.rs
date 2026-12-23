@@ -9,6 +9,7 @@
 
 mod hints;
 mod lookup;
+mod metadata;
 mod primitive;
 mod retarget;
 mod visitor;
@@ -41,6 +42,8 @@ pub(super) fn column_descriptor(
 
 /// Parquet footer key-value metadata entry carrying an embedded Arrow IPC schema.
 pub const ARROW_SCHEMA_META_KEY: &str = "ARROW:schema";
+
+pub use metadata::{ARROW_EXTENSION_METADATA_META_KEY, ARROW_EXTENSION_NAME_META_KEY};
 
 /// Explicit target timestamp type for Parquet `INT96` leaf columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
