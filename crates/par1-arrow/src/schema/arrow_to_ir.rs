@@ -297,11 +297,8 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
             rem: usize,
             is_map_entries: bool,
         },
-        Struct {
-            field: &'a ArrowField,
-            count: usize,
-            dropped_child: bool,
-        },
+        ExcludedChild,
+        Struct(&'a ArrowField, usize),
         Wrap(&'a ArrowField, WrapKind),
         Dict {
             field: Option<&'a ArrowField>,
@@ -322,7 +319,7 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
         rem: MAX_TYPE_DEPTH,
         is_map_entries: false,
     }];
-    let mut fields_out: Vec<(HintField, bool)> = Vec::new();
+    let mut fields_out: Vec<HintField> = Vec::new();
     let mut types_out: Vec<HintType> = Vec::new();
 
     while let Some(frame) = stack.pop() {
@@ -336,21 +333,11 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
                 match field.data_type() {
                     A::Struct(children) => {
                         let exclude = policy.exclude_struct_fields() && !is_map_entries;
-                        let kept_count = if exclude {
-                            children
-                                .iter()
-                                .filter(|child| !is_virtual_extension_field(child))
-                                .count()
-                        } else {
-                            children.len()
-                        };
-                        stack.push(Frame::Struct {
-                            field,
-                            count: kept_count,
-                            dropped_child: kept_count < children.len(),
-                        });
+                        stack.push(Frame::Struct(field, children.len()));
                         for child in children.iter().rev() {
-                            if !exclude || !is_virtual_extension_field(child) {
+                            if exclude && is_virtual_extension_field(child) {
+                                stack.push(Frame::ExcludedChild);
+                            } else {
                                 stack.push(Frame::Enter {
                                     field: child,
                                     rem,
@@ -415,14 +402,18 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
                         stack.push(Frame::EnterType(v, rem));
                     }
                     A::Union(..) | A::RunEndEncoded(..) => {
-                        fields_out
-                            .push((make_hint_field(field, HintType::Unsupported, false), false));
+                        fields_out.push(make_hint_field(field, HintType::Unsupported));
                     }
-                    other => fields_out.push((
-                        make_hint_field(field, translate_hint_leaf(other), false),
-                        false,
-                    )),
+                    other => fields_out.push(make_hint_field(field, translate_hint_leaf(other))),
                 }
+            }
+            Frame::ExcludedChild => {
+                fields_out.push(HintField {
+                    name: String::new(),
+                    data_type: HintType::Excluded,
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::new(),
+                });
             }
             Frame::EnterType(data, rem) => {
                 let rem = next_depth(rem)?;
@@ -438,27 +429,13 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
                     other => types_out.push(translate_hint_leaf(other)),
                 }
             }
-            Frame::Struct {
-                field,
-                count,
-                dropped_child,
-            } => {
+            Frame::Struct(field, count) => {
                 let start = fields_out.len() - count;
-                let items = fields_out.split_off(start);
-                let mut stripped = dropped_child;
-                let mut children = Vec::with_capacity(items.len());
-                for (child, child_stripped) in items {
-                    stripped |= child_stripped;
-                    children.push(child);
-                }
-                fields_out.push((
-                    make_hint_field(field, HintType::Struct(children), stripped),
-                    stripped,
-                ));
+                let children = fields_out.split_off(start);
+                fields_out.push(make_hint_field(field, HintType::Struct(children)));
             }
             Frame::Wrap(field, kind) => {
-                let (child, child_stripped) = fields_out.pop().expect("child field built");
-                let child = Box::new(child);
+                let child = Box::new(fields_out.pop().expect("child field built"));
                 let dt = match kind {
                     WrapKind::List => HintType::List(child),
                     WrapKind::LargeList => HintType::LargeList(child),
@@ -467,32 +444,27 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
                     WrapKind::FixedSizeList(n) => HintType::FixedSizeList(child, n),
                     WrapKind::Map(sorted) => HintType::Map(child, sorted),
                 };
-                fields_out.push((make_hint_field(field, dt, child_stripped), child_stripped));
+                fields_out.push(make_hint_field(field, dt));
             }
             Frame::Dict { field, key } => {
                 let value = Box::new(types_out.pop().expect("dict value built"));
                 let dt = HintType::Dict { key, value };
                 match field {
-                    Some(f) => fields_out.push((make_hint_field(f, dt, false), false)),
+                    Some(f) => fields_out.push(make_hint_field(f, dt)),
                     None => types_out.push(dt),
                 }
             }
         }
     }
-    Ok(fields_out.pop().expect("root field built").0)
+    Ok(fields_out.pop().expect("root field built"))
 }
 
-fn make_hint_field(field: &ArrowField, data_type: HintType, strip_extension: bool) -> HintField {
-    let mut metadata = sanitize_hint_field_metadata(field);
-    if strip_extension {
-        metadata.remove(EXTENSION_TYPE_NAME_KEY);
-        metadata.remove(EXTENSION_TYPE_METADATA_KEY);
-    }
+fn make_hint_field(field: &ArrowField, data_type: HintType) -> HintField {
     HintField {
         name: field.name().clone(),
         data_type,
         dict_is_ordered: field.dict_is_ordered(),
-        metadata,
+        metadata: sanitize_hint_field_metadata(field),
     }
 }
 
@@ -1265,12 +1237,15 @@ mod tests {
             Some("arrow.uuid")
         );
 
-        // Nested struct virtual child is excluded.
+        // Nested struct virtual child becomes `HintType::Excluded` (empty name/metadata)
+        // so physical matching ignores it while par1-ir still sees the wider declared shape.
         let HintType::Struct(meta_children) = &hint.fields[3].data_type else {
             panic!("expected struct hint");
         };
-        assert_eq!(meta_children.len(), 1);
+        assert_eq!(meta_children.len(), 2);
         assert_eq!(meta_children[0].name, "tag");
+        assert_eq!(meta_children[1].data_type, HintType::Excluded);
+        assert!(meta_children[1].metadata.is_empty());
 
         // List element is retained with virtual metadata stripped and field_id preserved.
         let HintType::LargeList(elem) = &hint.fields[4].data_type else {
@@ -1284,7 +1259,7 @@ mod tests {
         );
 
         // Map keeps its 2-field entry struct while stripping virtual metadata on value
-        // and excluding virtual children inside value's nested struct.
+        // and marking virtual children inside value's nested struct as `HintType::Excluded`.
         let HintType::Map(entries, true) = &hint.fields[5].data_type else {
             panic!("expected sorted map hint");
         };
@@ -1303,13 +1278,15 @@ mod tests {
         let HintType::Struct(val_children) = &kv[1].data_type else {
             panic!("expected nested struct inside map value");
         };
-        assert_eq!(val_children.len(), 1);
+        assert_eq!(val_children.len(), 2);
         assert_eq!(val_children[0].name, "k");
+        assert_eq!(val_children[1].data_type, HintType::Excluded);
+        assert!(val_children[1].metadata.is_empty());
     }
 
     #[test]
-    fn physical_hint_strips_enclosing_container_extensions_when_virtual_struct_child_removed() {
-        let stripped_struct = ArrowField::new(
+    fn physical_hint_marks_nested_virtual_children_excluded_and_preserves_container_declarations() {
+        let struct_with_virt = ArrowField::new(
             "with_virt",
             A::Struct(
                 vec![
@@ -1329,59 +1306,95 @@ mod tests {
             (EXTENSION_TYPE_METADATA_KEY.to_owned(), "p".to_owned()),
             ("user.keep".to_owned(), "yes".to_owned()),
         ]));
-        let intact_struct = ArrowField::new(
-            "no_virt",
-            A::Struct(vec![Arc::new(ArrowField::new("x", A::Int32, false))].into()),
-            true,
-        )
-        .with_metadata(std::collections::HashMap::from([
-            (EXTENSION_TYPE_NAME_KEY.to_owned(), "ext.intact".to_owned()),
-            (EXTENSION_TYPE_METADATA_KEY.to_owned(), "q".to_owned()),
-        ]));
-        let list_wrapping_stripped = ArrowField::new(
+        let list_wrapping = ArrowField::new(
             "list_wrapped",
-            A::List(Arc::new(stripped_struct.clone())),
+            A::List(Arc::new(struct_with_virt.clone())),
             true,
         )
         .with_metadata(std::collections::HashMap::from([
             (EXTENSION_TYPE_NAME_KEY.to_owned(), "ext.list".to_owned()),
             ("list.keep".to_owned(), "yes".to_owned()),
         ]));
+        let map_entries = ArrowField::new(
+            "entries",
+            A::Struct(
+                vec![
+                    Arc::new(ArrowField::new("key", A::Utf8, false)),
+                    Arc::new(
+                        ArrowField::new("value", struct_with_virt.data_type().clone(), true)
+                            .with_metadata(std::collections::HashMap::from([(
+                                EXTENSION_TYPE_NAME_KEY.to_owned(),
+                                "ext.val".to_owned(),
+                            )])),
+                    ),
+                ]
+                .into(),
+            ),
+            false,
+        )
+        .with_metadata(std::collections::HashMap::from([(
+            EXTENSION_TYPE_NAME_KEY.to_owned(),
+            "ext.entries".to_owned(),
+        )]));
+        let map_wrapping =
+            ArrowField::new("map_wrapped", A::Map(Arc::new(map_entries), false), true)
+                .with_metadata(std::collections::HashMap::from([(
+                    EXTENSION_TYPE_NAME_KEY.to_owned(),
+                    "ext.map".to_owned(),
+                )]));
 
-        let schema = ArrowSchema::new(vec![stripped_struct, intact_struct, list_wrapping_stripped]);
+        let schema = ArrowSchema::new(vec![struct_with_virt, list_wrapping, map_wrapping]);
         let hint = physical_hint_schema_from_arrow(&schema).unwrap();
 
-        assert!(
-            !hint.fields[0]
-                .metadata
-                .contains_key(EXTENSION_TYPE_NAME_KEY)
-        );
-        assert!(
-            !hint.fields[0]
-                .metadata
-                .contains_key(EXTENSION_TYPE_METADATA_KEY)
-        );
+        // Container non-virtual extension declarations stay intact so par1-ir can
+        // invalidate them via `HintType::Excluded` without resurrecting embedded extensions.
         assert_eq!(
-            hint.fields[0].metadata.get("user.keep").map(String::as_str),
-            Some("yes")
+            hint.fields[0]
+                .metadata
+                .get(EXTENSION_TYPE_NAME_KEY)
+                .map(String::as_str),
+            Some("ext.struct")
         );
-
+        let HintType::Struct(kids) = &hint.fields[0].data_type else {
+            panic!("expected struct");
+        };
+        assert_eq!(kids[1].data_type, HintType::Excluded);
         assert_eq!(
             hint.fields[1]
                 .metadata
                 .get(EXTENSION_TYPE_NAME_KEY)
                 .map(String::as_str),
-            Some("ext.intact")
-        );
-
-        assert!(
-            !hint.fields[2]
-                .metadata
-                .contains_key(EXTENSION_TYPE_NAME_KEY)
+            Some("ext.list")
         );
         assert_eq!(
-            hint.fields[2].metadata.get("list.keep").map(String::as_str),
-            Some("yes")
+            hint.fields[2]
+                .metadata
+                .get(EXTENSION_TYPE_NAME_KEY)
+                .map(String::as_str),
+            Some("ext.map")
         );
+        let HintType::Map(ent, false) = &hint.fields[2].data_type else {
+            panic!("expected map");
+        };
+        assert_eq!(
+            ent.metadata
+                .get(EXTENSION_TYPE_NAME_KEY)
+                .map(String::as_str),
+            Some("ext.entries")
+        );
+        let HintType::Struct(kv) = &ent.data_type else {
+            panic!("expected map entries struct");
+        };
+        assert_eq!(
+            kv[1]
+                .metadata
+                .get(EXTENSION_TYPE_NAME_KEY)
+                .map(String::as_str),
+            Some("ext.val")
+        );
+        let HintType::Struct(val_kids) = &kv[1].data_type else {
+            panic!("expected map value struct");
+        };
+        assert_eq!(val_kids[1].data_type, HintType::Excluded);
     }
 }

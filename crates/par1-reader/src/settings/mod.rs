@@ -121,8 +121,8 @@ pub enum Columns {
     Leaves(Vec<usize>),
     /// Top-level fields of the output schema by index.
     Roots(Vec<usize>),
-    /// Mixed column selectors combining names, Parquet paths, field ids, and
-    /// leaf indices in one selection.
+    /// Mixed column selectors combining names, Parquet paths, field ids,
+    /// step paths, and leaf indices in one selection.
     Selectors(Vec<ColumnSelector>),
 }
 
@@ -242,7 +242,7 @@ impl ResolvedColumns {
 /// - [`Columns::Leaves`] are Parquet leaf indices, and [`Columns::Roots`]
 ///   indices of top-level fields of the output schema.
 /// - [`Columns::Selectors`] combines [`ColumnSelector`] entries of any kind
-///   (names, paths, field ids, or leaf indices).
+///   (names, paths, field ids, step paths, or leaf indices).
 ///
 /// Fails, naming it, on a name, path, id, leaf or root that does not exist
 /// or that selects no leaf the output schema reads.

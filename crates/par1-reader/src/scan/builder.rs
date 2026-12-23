@@ -1,6 +1,6 @@
 //! Read configuration ([`ScanOptions`]) and reader construction: resolves
 //! column selections, validates column decoders, compiles filters, and binds
-//! [`Rows`](crate::Rows) requests into [`ScanPlan`] for [`ParquetFile::scan`].
+//! [`Rows`] requests into [`ScanPlan`] for [`ParquetFile::scan`].
 
 use std::ops::{Bound, Range};
 use std::sync::Arc;

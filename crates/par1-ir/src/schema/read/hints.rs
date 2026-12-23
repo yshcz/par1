@@ -1,7 +1,7 @@
 //! Inference-path schema hint matching and type resolution.
 //!
-//! [`apply_hints`] layers an exact-matched embedded [`HintSchema`] underneath
-//! a name-matched explicit [`HintSchema`], then applies [`ReadSchemaOptions`]
+//! [`apply_hints`] layers an exact-matched embedded [`super::HintSchema`] underneath
+//! a name-matched explicit [`super::HintSchema`], then applies [`ReadSchemaOptions`]
 //! without altering Parquet nesting or level assignments.
 
 use std::collections::HashMap;
@@ -78,6 +78,9 @@ impl<'a> HintLookup<'a> {
                 }
                 let mut map: HashMap<&'a str, NameEntry<'a>> = HashMap::with_capacity(hints.len());
                 for hint in hints {
+                    if matches!(hint.data_type, HintType::Excluded) {
+                        continue;
+                    }
                     map.entry(hint.name.as_str())
                         .and_modify(|entry| *entry = NameEntry::Ambiguous)
                         .or_insert(NameEntry::Hint(hint));
@@ -107,13 +110,13 @@ impl<'a> HintLookup<'a> {
     }
 }
 
-/// Whether `hints` name `nodes` one by one, in order.
+/// Whether `hints` name `nodes` one by one, in order, with no excluded
+/// source-only placeholders.
 fn same_names(nodes: &[ParquetField], hints: &[HintField]) -> bool {
     nodes.len() == hints.len()
-        && nodes
-            .iter()
-            .zip(hints.iter())
-            .all(|(node, hint)| node.field().name() == hint.name)
+        && nodes.iter().zip(hints.iter()).all(|(node, hint)| {
+            !matches!(hint.data_type, HintType::Excluded) && node.field().name() == hint.name
+        })
 }
 
 /// Zero-allocation uniqueness check for the `ByName` positional fast path on

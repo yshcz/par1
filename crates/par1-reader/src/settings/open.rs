@@ -118,7 +118,7 @@ impl SchemaOptions {
     }
 
     /// Sets the timezone of `INT96` timestamps (default: none); see
-    /// [`Self::int96_time_unit`]. The values are not shifted.
+    /// [`Self::with_int96_time_unit`]. The values are not shifted.
     pub fn with_int96_timezone(mut self, timezone: impl Into<Arc<str>>) -> Self {
         self.int96_timezone = Some(timezone.into());
         self
@@ -146,7 +146,8 @@ impl SchemaOptions {
         self.utf8_mode
     }
 
-    /// The unit of `INT96` timestamps (`TimeUnit::Nanosecond` when unset).
+    /// The unit of `INT96` timestamps (`TimeUnit::Nanosecond` when unset; see
+    /// [`Self::int96_time_unit_override`]).
     pub fn int96_time_unit(&self) -> TimeUnit {
         self.int96_time_unit.unwrap_or(TimeUnit::Nanosecond)
     }
