@@ -7,6 +7,7 @@
 //! [`parquet_to_requested`] matches and validates a caller-chosen [`IrSchema`]
 //! by name, field id, or position.
 
+mod hints;
 mod lookup;
 mod primitive;
 mod retarget;
@@ -17,15 +18,26 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::KeyValue;
-use par1_format::schema::SchemaDescriptor;
+use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 
 use crate::schema::{
     DictKey, FieldMatching, IrField, IrMap, IrSchema, IrType, LeafLookup, MAX_NESTING_DEPTH,
     ParquetField, ParquetFieldKind, TimeUnit,
 };
 
-use retarget::Context;
+use hints::HintContext;
 use visitor::Visitor;
+
+pub(super) fn column_descriptor(
+    columns: &[Arc<ColumnDescriptor>],
+    leaf: usize,
+) -> Result<&ColumnDescriptor> {
+    columns.get(leaf).map(Arc::as_ref).ok_or_else(|| {
+        ParquetError::general_fmt(format_args!(
+            "The assembly tree contains leaf {leaf}, which is absent from the schema"
+        ))
+    })
+}
 
 /// Parquet footer key-value metadata entry carrying an embedded Arrow IPC schema.
 pub const ARROW_SCHEMA_META_KEY: &str = "ARROW:schema";
@@ -607,11 +619,11 @@ pub fn parquet_to_schema_with_hints(
     }
     metadata.remove(ARROW_SCHEMA_META_KEY);
     let defaults = Visitor::visit_schema(schema)?;
-    let context = Context {
+    let context = HintContext {
         columns: schema.columns(),
         options,
     };
-    let fields = retarget::apply_hints(
+    let fields = hints::apply_hints(
         &defaults,
         embedded_hint.map(|h| h.fields.as_slice()),
         explicit_hint.map(|h| h.fields.as_slice()),
@@ -638,12 +650,13 @@ pub fn parquet_to_requested(
     matching: FieldMatching,
 ) -> Result<SchemaMapping> {
     let defaults = Visitor::visit_schema(schema)?;
-    let options = ReadSchemaOptions::default();
-    let context = Context {
-        columns: schema.columns(),
-        options: &options,
-    };
-    let fields = retarget::retarget_fields(&defaults, requested.fields(), matching, &context, "")?;
+    let fields = retarget::retarget_fields(
+        &defaults,
+        requested.fields(),
+        matching,
+        schema.columns(),
+        "",
+    )?;
     Ok(SchemaMapping::new(
         fields,
         requested.metadata().clone(),
