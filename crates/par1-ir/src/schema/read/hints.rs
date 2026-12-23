@@ -4,15 +4,19 @@
 //! a name-matched explicit [`HintSchema`], then applies [`ReadSchemaOptions`]
 //! without altering Parquet nesting or level assignments.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::schema::{ADJUSTED_TO_UTC_META_KEY, IrField, IrMap, IrType, time_adjusted_to_utc};
+use crate::schema::{ADJUSTED_TO_UTC_META_KEY, IrMap, IrType, time_adjusted_to_utc};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
 
 use super::column_descriptor;
+use super::metadata::{
+    HintCompat, declared_leaf_matches_final, declared_list_kind_matches_final,
+    merge_field_metadata, rebuild_field,
+};
 use super::primitive::{
     accepts, binary_as_string, hinted_type, is_unannotated_binary, lossy, time_utc_flag, view_type,
 };
@@ -126,96 +130,6 @@ fn has_unique_hint_names(hints: &[HintField]) -> bool {
     true
 }
 
-/// Whether two resolved leaf [`IrType`]s have the same storage type, ignoring
-/// dictionary ordering flags (which do not alter Arrow storage `DataType`).
-fn same_storage_type(a: &IrType, b: &IrType) -> bool {
-    match (a, b) {
-        (
-            IrType::Dict {
-                key: k1, value: v1, ..
-            },
-            IrType::Dict {
-                key: k2, value: v2, ..
-            },
-        ) => k1 == k2 && same_storage_type(v1, v2),
-        _ => a == b,
-    }
-}
-
-/// Whether two matched list [`HintType`]s select the same list container shape.
-fn same_list_hint_kind(a: &HintType, b: &HintType) -> bool {
-    matches!(
-        (a, b),
-        (HintType::List(_), HintType::List(_))
-            | (HintType::LargeList(_), HintType::LargeList(_))
-            | (HintType::ListView(_), HintType::ListView(_))
-            | (HintType::LargeListView(_), HintType::LargeListView(_))
-    ) || matches!(
-        (a, b),
-        (HintType::FixedSizeList(_, n1), HintType::FixedSizeList(_, n2)) if n1 == n2
-    )
-}
-
-/// Merges compatible field metadata from `embedded`, overlaid by `explicit`,
-/// underneath `base`'s authoritative Parquet metadata (such as Thrift
-/// `PARQUET:field_id`) so higher tiers win on collision without erasing
-/// disjoint keys from lower tiers.
-///
-/// Any keys in `explicit.cleared_metadata` (and, when `type_changed` is true,
-/// `explicit.cleared_metadata_on_type_change`) are stripped from `embedded`
-/// before overlaying `explicit.metadata`, while `base` metadata still wins on
-/// top.
-fn merge_metadata(
-    base: &BTreeMap<String, String>,
-    embedded: Option<&HintField>,
-    explicit: Option<&HintField>,
-    type_changed: bool,
-) -> BTreeMap<String, String> {
-    let mut metadata = match (embedded, explicit) {
-        (None, None) => return base.clone(),
-        (Some(embedded), None) => embedded.metadata.clone(),
-        (None, Some(explicit)) => explicit.metadata.clone(),
-        (Some(embedded), Some(explicit)) => {
-            let mut merged = embedded.metadata.clone();
-            for key in &explicit.cleared_metadata {
-                merged.remove(key);
-            }
-            if type_changed {
-                for key in &explicit.cleared_metadata_on_type_change {
-                    merged.remove(key);
-                }
-            }
-            for (key, value) in &explicit.metadata {
-                merged.insert(key.clone(), value.clone());
-            }
-            merged
-        }
-    };
-    for (key, value) in base {
-        // `ADJUSTED_TO_UTC_META_KEY` is reconciled against Parquet's
-        // `isAdjustedToUTC` flag in `apply_hint_primitive`, preserving
-        // compatible truthy hint spellings (such as `""`).
-        if key == ADJUSTED_TO_UTC_META_KEY && metadata.contains_key(ADJUSTED_TO_UTC_META_KEY) {
-            continue;
-        }
-        metadata.insert(key.clone(), value.clone());
-    }
-    metadata
-}
-
-/// `base` with type `data_type`, and compatible hint metadata merged
-/// underneath `base`'s own metadata.
-fn rebuild(
-    base: &IrField,
-    data_type: IrType,
-    embedded: Option<&HintField>,
-    explicit: Option<&HintField>,
-    type_changed: bool,
-) -> IrField {
-    let metadata = merge_metadata(base.metadata(), embedded, explicit, type_changed);
-    IrField::new(base.name(), data_type, base.is_nullable()).with_metadata(metadata)
-}
-
 fn resolve_leaf_hint_checked(
     default: &IrType,
     physical: PhysicalType,
@@ -327,7 +241,7 @@ fn apply_hint_primitive(
     embedded: Option<&HintField>,
     explicit: Option<&HintField>,
     context: &HintContext<'_>,
-) -> Result<(ParquetField, bool)> {
+) -> Result<(ParquetField, HintCompat)> {
     let base = node.field();
     let primitive = context.column(leaf)?.primitive();
     let physical = primitive.physical_type();
@@ -351,10 +265,6 @@ fn apply_hint_primitive(
     });
     let matched_embedded = embedded.filter(|_| embedded_ty.is_some());
     let matched_explicit = explicit.filter(|_| explicit_ty.is_some());
-    let type_changed = matches!(
-        (&embedded_ty, &explicit_ty),
-        (Some(e), Some(x)) if !same_storage_type(e, x)
-    );
 
     let mut data_type = if physical == PhysicalType::INT96
         && let Some(int96) = &options.int96
@@ -372,13 +282,13 @@ fn apply_hint_primitive(
         data_type = view_type(data_type);
     }
     let leaf_lossy = lossy(base.data_type(), physical, &data_type);
-    let mut field = rebuild(
-        base,
-        data_type,
-        matched_embedded,
-        matched_explicit,
-        type_changed,
-    );
+    let compat = HintCompat {
+        embedded: matched_embedded
+            .is_some_and(|hint| declared_leaf_matches_final(&hint.data_type, &data_type)),
+        explicit: matched_explicit
+            .is_some_and(|hint| declared_leaf_matches_final(&hint.data_type, &data_type)),
+    };
+    let mut field = rebuild_field(base, data_type, matched_embedded, matched_explicit, compat);
     match time_utc_flag(primitive) {
         Some(true) if !time_adjusted_to_utc(field.metadata()) => {
             field
@@ -399,7 +309,7 @@ fn apply_hint_primitive(
             node.kind().clone(),
         )
         .with_lossy(leaf_lossy),
-        type_changed,
+        compat,
     ))
 }
 
@@ -409,18 +319,27 @@ fn apply_hint(
     root_explicit: Option<&HintField>,
     context: &HintContext<'_>,
 ) -> Result<ParquetField> {
+    #[derive(Clone, Copy)]
+    struct MapNodeHint<'a> {
+        field: &'a HintField,
+        entries: &'a HintField,
+        sorted: bool,
+    }
+
     enum Step<'a> {
         Enter(
             &'a ParquetField,
             Option<&'a HintField>,
             Option<&'a HintField>,
         ),
-        Struct(
-            &'a ParquetField,
-            Option<&'a HintField>,
-            Option<&'a HintField>,
-            usize,
-        ),
+        Struct {
+            node: &'a ParquetField,
+            embedded: Option<&'a HintField>,
+            explicit: Option<&'a HintField>,
+            embedded_shape_matches: bool,
+            explicit_shape_matches: bool,
+            count: usize,
+        },
         List(
             &'a ParquetField,
             Option<&'a HintField>,
@@ -428,13 +347,13 @@ fn apply_hint(
         ),
         Map(
             &'a ParquetField,
-            Option<(&'a HintField, &'a HintField)>,
-            Option<(&'a HintField, &'a HintField)>,
+            Option<MapNodeHint<'a>>,
+            Option<MapNodeHint<'a>>,
             bool,
         ),
     }
     let mut stack = vec![Step::Enter(root, root_embedded, root_explicit)];
-    let mut out: Vec<(ParquetField, bool)> = Vec::new();
+    let mut out: Vec<(ParquetField, HintCompat)> = Vec::new();
     while let Some(step) = stack.pop() {
         match step {
             Step::Enter(node, embedded, explicit) => match node.kind() {
@@ -459,13 +378,17 @@ fn apply_hint(
                     let matched_explicit = explicit.filter(|_| explicit_children.is_some());
                     let explicit_lookup =
                         HintLookup::new(children, explicit_children, HintMatching::ByName);
+                    let explicit_shape_matches =
+                        explicit_children.is_some_and(|hints| same_names(children, hints));
 
-                    stack.push(Step::Struct(
+                    stack.push(Step::Struct {
                         node,
-                        matched_embedded,
-                        matched_explicit,
-                        children.len(),
-                    ));
+                        embedded: matched_embedded,
+                        explicit: matched_explicit,
+                        embedded_shape_matches: embedded_children.is_some(),
+                        explicit_shape_matches,
+                        count: children.len(),
+                    });
                     for (i, child) in children.iter().enumerate().rev() {
                         stack.push(Step::Enter(
                             child,
@@ -496,8 +419,16 @@ fn apply_hint(
                         .is_some_and(|m| m.sorted);
                     stack.push(Step::Map(
                         node,
-                        matched_embedded.as_ref().map(|m| (m.field, m.entries)),
-                        matched_explicit.as_ref().map(|m| (m.field, m.entries)),
+                        matched_embedded.as_ref().map(|m| MapNodeHint {
+                            field: m.field,
+                            entries: m.entries,
+                            sorted: m.sorted,
+                        }),
+                        matched_explicit.as_ref().map(|m| MapNodeHint {
+                            field: m.field,
+                            entries: m.entries,
+                            sorted: m.sorted,
+                        }),
                         sorted,
                     ));
                     stack.push(Step::Enter(
@@ -512,41 +443,47 @@ fn apply_hint(
                     ));
                 }
             },
-            Step::Struct(node, embedded, explicit, count) => {
+            Step::Struct {
+                node,
+                embedded,
+                explicit,
+                embedded_shape_matches,
+                explicit_shape_matches,
+                count,
+            } => {
                 let start = out.len() - count;
                 let items = out.split_off(start);
-                let mut child_changed = false;
+                let mut compat = HintCompat {
+                    embedded: embedded_shape_matches,
+                    explicit: explicit_shape_matches,
+                };
                 let mut children = Vec::with_capacity(items.len());
-                for (child, changed) in items {
-                    child_changed |= changed;
+                for (child, child_compat) in items {
+                    compat.embedded &= child_compat.embedded;
+                    compat.explicit &= child_compat.explicit;
                     children.push(child);
                 }
                 let fields = children.iter().map(|c| c.field().clone()).collect();
                 out.push((
                     ParquetField::new(
-                        rebuild(
+                        rebuild_field(
                             node.field(),
                             IrType::Struct(fields),
                             embedded,
                             explicit,
-                            child_changed,
+                            compat,
                         ),
                         node.rep_level(),
                         node.def_level(),
                         node.nullable(),
                         ParquetFieldKind::Struct { children },
                     ),
-                    child_changed,
+                    compat,
                 ));
             }
             Step::List(node, embedded, explicit) => {
-                let (element, elem_changed) = out.pop().expect("list element processed");
+                let (element, elem_compat) = out.pop().expect("list element processed");
                 let item = Box::new(element.field().clone());
-                let kind_changed = matches!(
-                    (embedded, explicit),
-                    (Some(e), Some(x)) if !same_list_hint_kind(&e.data_type, &x.data_type)
-                );
-                let type_changed = kind_changed || elem_changed;
                 let data_type = match explicit.or(embedded).map(|h| &h.data_type) {
                     Some(HintType::LargeList(_)) => IrType::LargeList(item),
                     Some(HintType::ListView(_)) => IrType::ListView(item),
@@ -556,9 +493,19 @@ fn apply_hint(
                     }
                     _ => IrType::List(item),
                 };
+                let compat = HintCompat {
+                    embedded: elem_compat.embedded
+                        && embedded.is_some_and(|h| {
+                            declared_list_kind_matches_final(&h.data_type, &data_type)
+                        }),
+                    explicit: elem_compat.explicit
+                        && explicit.is_some_and(|h| {
+                            declared_list_kind_matches_final(&h.data_type, &data_type)
+                        }),
+                };
                 out.push((
                     ParquetField::new(
-                        rebuild(node.field(), data_type, embedded, explicit, type_changed),
+                        rebuild_field(node.field(), data_type, embedded, explicit, compat),
                         node.rep_level(),
                         node.def_level(),
                         node.nullable(),
@@ -566,21 +513,30 @@ fn apply_hint(
                             element: Box::new(element),
                         },
                     ),
-                    type_changed,
+                    compat,
                 ));
             }
             Step::Map(node, embedded, explicit, sorted) => {
-                let (value, val_changed) = out.pop().expect("map value processed");
-                let (key, key_changed) = out.pop().expect("map key processed");
+                let (value, val_compat) = out.pop().expect("map value processed");
+                let (key, key_compat) = out.pop().expect("map key processed");
                 let IrType::Map(base_map) = node.field().data_type() else {
                     unreachable!("checked on enter");
                 };
-                let type_changed = key_changed || val_changed;
-                let entries_meta = merge_metadata(
+                let entries_compat = HintCompat {
+                    embedded: embedded.is_some() && key_compat.embedded && val_compat.embedded,
+                    explicit: explicit.is_some() && key_compat.explicit && val_compat.explicit,
+                };
+                let map_compat = HintCompat {
+                    embedded: entries_compat.embedded
+                        && embedded.is_some_and(|m| m.sorted == sorted),
+                    explicit: entries_compat.explicit
+                        && explicit.is_some_and(|m| m.sorted == sorted),
+                };
+                let entries_meta = merge_field_metadata(
                     &base_map.entries_meta,
-                    embedded.map(|(_, entries)| entries),
-                    explicit.map(|(_, entries)| entries),
-                    type_changed,
+                    embedded.map(|m| &m.entries.metadata),
+                    explicit.map(|m| &m.entries.metadata),
+                    entries_compat,
                 );
                 let next_map = IrMap::new(
                     base_map.entries_name.clone(),
@@ -591,12 +547,12 @@ fn apply_hint(
                 .with_entries_meta(entries_meta);
                 out.push((
                     ParquetField::new(
-                        rebuild(
+                        rebuild_field(
                             node.field(),
                             IrType::Map(Box::new(next_map)),
-                            embedded.map(|(field, _)| field),
-                            explicit.map(|(field, _)| field),
-                            type_changed,
+                            embedded.map(|m| m.field),
+                            explicit.map(|m| m.field),
+                            map_compat,
                         ),
                         node.rep_level(),
                         node.def_level(),
@@ -606,7 +562,7 @@ fn apply_hint(
                             value: Box::new(value),
                         },
                     ),
-                    type_changed,
+                    map_compat,
                 ));
             }
         }
@@ -626,8 +582,9 @@ mod tests {
     };
 
     use crate::schema::read::{
-        ARROW_SCHEMA_META_KEY, HintField, HintSchema, HintType, Int96Timestamp, ReadSchemaOptions,
-        parquet_to_schema, parquet_to_schema_with_hints,
+        ARROW_EXTENSION_METADATA_META_KEY, ARROW_EXTENSION_NAME_META_KEY, ARROW_SCHEMA_META_KEY,
+        HintField, HintSchema, HintType, Int96Timestamp, ReadSchemaOptions, parquet_to_schema,
+        parquet_to_schema_with_hints,
     };
     use crate::schema::{
         DictKey, IrField, IrMap, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY, TimeUnit,
@@ -2323,5 +2280,894 @@ mod tests {
         assert_eq!(disjoint_children[0].data_type(), &IrType::LargeUtf8);
         assert_eq!(disjoint_children[1].data_type(), &IrType::LargeUtf8);
         assert_eq!(disjoint_children[2].data_type(), &IrType::Utf8View);
+    }
+
+    #[test]
+    fn extension_metadata_validates_against_final_storage_for_leaves_options_and_dicts() {
+        let s_view_keep = PrimitiveType::builder("view_keep", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let s_view_drop = PrimitiveType::builder("view_drop", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let s_view_only = PrimitiveType::builder("view_only", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let s_no_resurrect = PrimitiveType::builder("no_resurrect", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let ts_int96_drop = PrimitiveType::builder("ts96_drop", PhysicalType::INT96)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let ts_int96_keep = PrimitiveType::builder("ts96_keep", PhysicalType::INT96)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let raw_bin = PrimitiveType::builder("raw_bin", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let raw_bin_dict = PrimitiveType::builder("raw_bin_dict", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let uuid_col = PrimitiveType::builder("uuid_col", PhysicalType::FIXED_LEN_BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_length(16)
+            .with_logical_type(LogicalType::Uuid)
+            .build()
+            .unwrap();
+        let dict_unwrap = PrimitiveType::builder("dict_unwrap", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let dict_ordered = PrimitiveType::builder("dict_ordered", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let orphan_col = PrimitiveType::builder("orphan_col", PhysicalType::INT64)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let empty_name_col = PrimitiveType::builder("empty_name_col", PhysicalType::INT64)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+
+        let root = GroupType::builder("root")
+            .with_fields(vec![
+                s_view_keep.into(),
+                s_view_drop.into(),
+                s_view_only.into(),
+                s_no_resurrect.into(),
+                ts_int96_drop.into(),
+                ts_int96_keep.into(),
+                raw_bin.into(),
+                raw_bin_dict.into(),
+                uuid_col.into(),
+                dict_unwrap.into(),
+                dict_ordered.into(),
+                orphan_col.into(),
+                empty_name_col.into(),
+            ])
+            .build()
+            .unwrap();
+        let schema = SchemaDescriptor::new(root);
+
+        let mut emb_dict_ord = hint_field(
+            "dict_ordered",
+            HintType::Dict {
+                key: Some(DictKey::I32),
+                value: Box::new(HintType::Ir(IrType::Utf8)),
+            },
+            &[
+                (ARROW_EXTENSION_NAME_META_KEY, "ext.dict"),
+                (ARROW_EXTENSION_METADATA_META_KEY, "p-dict"),
+            ],
+        );
+        emb_dict_ord.dict_is_ordered = Some(true);
+
+        let embedded = HintSchema {
+            fields: vec![
+                hint_field(
+                    "view_keep",
+                    HintType::Ir(IrType::Utf8View),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.a"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "pay-a"),
+                        ("u", "1"),
+                    ],
+                ),
+                hint_field(
+                    "view_drop",
+                    HintType::Ir(IrType::Utf8),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.a"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "pay-a"),
+                        ("u", "2"),
+                    ],
+                ),
+                hint_field(
+                    "view_only",
+                    HintType::Ir(IrType::Utf8),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.a"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "pay-a"),
+                        ("u", "3"),
+                    ],
+                ),
+                hint_field(
+                    "no_resurrect",
+                    HintType::Ir(IrType::Utf8View),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.emb"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "p-emb"),
+                    ],
+                ),
+                hint_field(
+                    "ts96_drop",
+                    HintType::Ir(IrType::Timestamp(TimeUnit::Millisecond, None)),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.ts"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "p-ts"),
+                        ("u", "5"),
+                    ],
+                ),
+                hint_field(
+                    "ts96_keep",
+                    HintType::Ir(IrType::Timestamp(TimeUnit::Nanosecond, None)),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.ts"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "p-ts"),
+                    ],
+                ),
+                hint_field(
+                    "raw_bin",
+                    HintType::Ir(IrType::Binary),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.bin"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "p-bin"),
+                        ("u", "7"),
+                    ],
+                ),
+                hint_field(
+                    "raw_bin_dict",
+                    HintType::Dict {
+                        key: Some(DictKey::I32),
+                        value: Box::new(HintType::Ir(IrType::Binary)),
+                    },
+                    &[(ARROW_EXTENSION_NAME_META_KEY, "ext.bdict")],
+                ),
+                hint_field(
+                    "uuid_col",
+                    HintType::Ir(IrType::FixedSizeBinary(16)),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "arrow.uuid"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, ""),
+                    ],
+                ),
+                hint_field(
+                    "dict_unwrap",
+                    HintType::Dict {
+                        key: None,
+                        value: Box::new(HintType::Ir(IrType::Utf8)),
+                    },
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.unwrap"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "p-unwrap"),
+                        ("u", "10"),
+                    ],
+                ),
+                emb_dict_ord,
+                hint_field(
+                    "orphan_col",
+                    HintType::Ir(IrType::Int64),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.i64"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "p-i64"),
+                    ],
+                ),
+                hint_field(
+                    "empty_name_col",
+                    HintType::Ir(IrType::Int64),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, ""),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "bad"),
+                    ],
+                ),
+            ],
+            metadata: BTreeMap::new(),
+        };
+
+        let mut exp_dict_unord = hint_field(
+            "dict_ordered",
+            HintType::Dict {
+                key: Some(DictKey::I32),
+                value: Box::new(HintType::Ir(IrType::Utf8)),
+            },
+            &[("u", "11")],
+        );
+        exp_dict_unord.dict_is_ordered = Some(false);
+
+        let explicit = HintSchema {
+            fields: vec![
+                hint_field("view_keep", HintType::Ir(IrType::Utf8), &[("exp", "1")]),
+                hint_field("view_drop", HintType::Ir(IrType::Utf8), &[("exp", "2")]),
+                hint_field(
+                    "no_resurrect",
+                    HintType::Ir(IrType::Utf8),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.exp"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "p-exp"),
+                        ("exp", "4"),
+                    ],
+                ),
+                hint_field("uuid_col", HintType::Ir(IrType::Uuid), &[("exp", "9")]),
+                exp_dict_unord,
+                hint_field(
+                    "orphan_col",
+                    HintType::Ir(IrType::Int64),
+                    &[
+                        (ARROW_EXTENSION_METADATA_META_KEY, "orphan-only"),
+                        ("exp", "12"),
+                    ],
+                ),
+            ],
+            metadata: BTreeMap::new(),
+        };
+
+        let options = ReadSchemaOptions {
+            force_view_types: true,
+            binary_as_string: true,
+            int96: Some(Int96Timestamp {
+                unit: TimeUnit::Nanosecond,
+                timezone: None,
+            }),
+        };
+
+        let mapped =
+            parquet_to_schema_with_hints(&schema, None, &options, Some(&embedded), Some(&explicit))
+                .unwrap();
+        let fields = mapped.schema().fields();
+        let ext = |idx: usize| {
+            (
+                fields[idx]
+                    .metadata()
+                    .get(ARROW_EXTENSION_NAME_META_KEY)
+                    .map(String::as_str),
+                fields[idx]
+                    .metadata()
+                    .get(ARROW_EXTENSION_METADATA_META_KEY)
+                    .map(String::as_str),
+            )
+        };
+
+        // 0: Utf8View (ext.a) + explicit Utf8 + force_view_types -> Utf8View keeps ext.a.
+        assert_eq!(fields[0].data_type(), &IrType::Utf8View);
+        assert_eq!(ext(0), (Some("ext.a"), Some("pay-a")));
+        assert_eq!(fields[0].metadata().get("u").map(String::as_str), Some("1"));
+        assert_eq!(
+            fields[0].metadata().get("exp").map(String::as_str),
+            Some("1")
+        );
+
+        // 1: Utf8 (ext.a) + explicit Utf8 + force_view_types -> Utf8View drops ext.a.
+        assert_eq!(fields[1].data_type(), &IrType::Utf8View);
+        assert_eq!(ext(1), (None, None));
+        assert_eq!(fields[1].metadata().get("u").map(String::as_str), Some("2"));
+
+        // 2: Utf8 (ext.a) + no explicit + force_view_types -> Utf8View drops ext.a.
+        assert_eq!(fields[2].data_type(), &IrType::Utf8View);
+        assert_eq!(ext(2), (None, None));
+        assert_eq!(fields[2].metadata().get("u").map(String::as_str), Some("3"));
+
+        // 3: Utf8View (ext.emb) + explicit Utf8 (ext.exp) + force_view_types -> drops ext.exp,
+        //    never resurrects ext.emb.
+        assert_eq!(fields[3].data_type(), &IrType::Utf8View);
+        assert_eq!(ext(3), (None, None));
+        assert_eq!(
+            fields[3].metadata().get("exp").map(String::as_str),
+            Some("4")
+        );
+
+        // 4: INT96 embedded Timestamp(ms) + int96 override ns -> drops ext.ts.
+        assert_eq!(
+            fields[4].data_type(),
+            &IrType::Timestamp(TimeUnit::Nanosecond, None)
+        );
+        assert_eq!(ext(4), (None, None));
+        assert_eq!(fields[4].metadata().get("u").map(String::as_str), Some("5"));
+
+        // 5: INT96 embedded Timestamp(ns) + int96 override ns -> keeps ext.ts.
+        assert_eq!(
+            fields[5].data_type(),
+            &IrType::Timestamp(TimeUnit::Nanosecond, None)
+        );
+        assert_eq!(ext(5), (Some("ext.ts"), Some("p-ts")));
+
+        // 6: Unannotated BYTE_ARRAY Binary (ext.bin) + binary_as_string + force_view_types -> drops ext.bin.
+        assert_eq!(fields[6].data_type(), &IrType::Utf8View);
+        assert_eq!(ext(6), (None, None));
+        assert_eq!(fields[6].metadata().get("u").map(String::as_str), Some("7"));
+
+        // 7: Unannotated BYTE_ARRAY Dict(I32, Binary) + binary_as_string -> Dict(I32, Utf8) drops ext.bdict.
+        assert_eq!(
+            fields[7].data_type(),
+            &IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Utf8),
+                ordered: false,
+            }
+        );
+        assert_eq!(ext(7), (None, None));
+
+        // 8: UUID column FixedSizeBinary(16) (arrow.uuid) + explicit IrType::Uuid -> keeps arrow.uuid.
+        assert_eq!(fields[8].data_type(), &IrType::Uuid);
+        assert_eq!(ext(8), (Some("arrow.uuid"), Some("")));
+        assert_eq!(
+            fields[8].metadata().get("exp").map(String::as_str),
+            Some("9")
+        );
+
+        // 9: Dictionary hint with unsupported key falls back to Utf8 -> drops ext.unwrap.
+        assert_eq!(fields[9].data_type(), &IrType::Utf8View);
+        assert_eq!(ext(9), (None, None));
+        assert_eq!(
+            fields[9].metadata().get("u").map(String::as_str),
+            Some("10")
+        );
+
+        // 10: Dictionary ordered flag change does not alter Arrow storage -> keeps ext.dict.
+        assert_eq!(
+            fields[10].data_type(),
+            &IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Utf8),
+                ordered: false,
+            }
+        );
+        assert_eq!(ext(10), (Some("ext.dict"), Some("p-dict")));
+        assert_eq!(
+            fields[10].metadata().get("u").map(String::as_str),
+            Some("11")
+        );
+
+        // 11: Orphan ARROW:extension:metadata in explicit is ignored; embedded ext.i64 survives.
+        assert_eq!(ext(11), (Some("ext.i64"), Some("p-i64")));
+        assert_eq!(
+            fields[11].metadata().get("exp").map(String::as_str),
+            Some("12")
+        );
+
+        // 12: Empty ARROW:extension:name and its payload are ignored.
+        assert_eq!(ext(12), (None, None));
+    }
+
+    #[test]
+    fn extension_metadata_validates_nested_containers_map_sorted_and_partial_projection() {
+        let mk_str = |name: &str| {
+            PrimitiveType::builder(name, PhysicalType::BYTE_ARRAY)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(LogicalType::String)
+                .build()
+                .unwrap()
+        };
+        let mk_i32 = |name: &str| {
+            PrimitiveType::builder(name, PhysicalType::INT32)
+                .with_repetition(Repetition::OPTIONAL)
+                .build()
+                .unwrap()
+        };
+
+        let pt = GroupType::builder("pt")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![mk_i32("x").into(), mk_i32("y").into()])
+            .build()
+            .unwrap();
+
+        let inner = GroupType::builder("a")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![mk_i32("p").into(), mk_i32("q").into()])
+            .build()
+            .unwrap();
+        let outer = GroupType::builder("outer")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![inner.into(), mk_i32("b").into()])
+            .build()
+            .unwrap();
+
+        let list_elem_struct = GroupType::builder("element")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![mk_str("s").into(), mk_i32("n").into()])
+            .build()
+            .unwrap();
+        let list_rep = GroupType::builder("list")
+            .with_repetition(Repetition::REPEATED)
+            .with_fields(vec![list_elem_struct.into()])
+            .build()
+            .unwrap();
+        let list_col = GroupType::builder("items")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::List)
+            .with_fields(vec![list_rep.into()])
+            .build()
+            .unwrap();
+
+        let map_key = PrimitiveType::builder("key", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::REQUIRED)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let map_val_struct = GroupType::builder("value")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_fields(vec![mk_i32("v1").into(), mk_i32("v2").into()])
+            .build()
+            .unwrap();
+        let map_kv = GroupType::builder("key_value")
+            .with_repetition(Repetition::REPEATED)
+            .with_fields(vec![map_key.into(), map_val_struct.into()])
+            .build()
+            .unwrap();
+        let map_col = GroupType::builder("m")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::Map)
+            .with_fields(vec![map_kv.into()])
+            .build()
+            .unwrap();
+
+        let root = GroupType::builder("root")
+            .with_fields(vec![
+                pt.into(),
+                outer.into(),
+                list_col.into(),
+                map_col.into(),
+            ])
+            .build()
+            .unwrap();
+        let schema = SchemaDescriptor::new(root);
+
+        let embedded = HintSchema {
+            fields: vec![
+                hint_field(
+                    "pt",
+                    HintType::Struct(vec![
+                        hint_field("x", HintType::Ir(IrType::Int32), &[]),
+                        hint_field("y", HintType::Ir(IrType::Int32), &[]),
+                    ]),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.pt"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "p-pt"),
+                        ("pt.keep", "yes"),
+                    ],
+                ),
+                hint_field(
+                    "outer",
+                    HintType::Struct(vec![
+                        hint_field(
+                            "a",
+                            HintType::Struct(vec![
+                                hint_field("p", HintType::Ir(IrType::Int32), &[]),
+                                hint_field("q", HintType::Ir(IrType::Int32), &[]),
+                            ]),
+                            &[
+                                (ARROW_EXTENSION_NAME_META_KEY, "ext.inner"),
+                                ("inner.keep", "yes"),
+                            ],
+                        ),
+                        hint_field("b", HintType::Ir(IrType::Int32), &[]),
+                    ]),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.outer"),
+                        ("outer.keep", "yes"),
+                    ],
+                ),
+                hint_field(
+                    "items",
+                    HintType::List(Box::new(hint_field(
+                        "item",
+                        HintType::Struct(vec![
+                            hint_field("s", HintType::Ir(IrType::Utf8View), &[]),
+                            hint_field("n", HintType::Ir(IrType::Int32), &[]),
+                        ]),
+                        &[
+                            (ARROW_EXTENSION_NAME_META_KEY, "ext.elem"),
+                            ("elem.keep", "yes"),
+                        ],
+                    ))),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.list"),
+                        ("list.keep", "yes"),
+                    ],
+                ),
+                hint_field(
+                    "m",
+                    HintType::Map(
+                        Box::new(hint_field(
+                            "entries",
+                            HintType::Struct(vec![
+                                hint_field("key", HintType::Ir(IrType::Utf8), &[]),
+                                hint_field(
+                                    "value",
+                                    HintType::Struct(vec![
+                                        hint_field("v1", HintType::Ir(IrType::Int32), &[]),
+                                        hint_field("v2", HintType::Ir(IrType::Int32), &[]),
+                                    ]),
+                                    &[
+                                        (ARROW_EXTENSION_NAME_META_KEY, "ext.val"),
+                                        ("val.keep", "yes"),
+                                    ],
+                                ),
+                            ]),
+                            &[
+                                (ARROW_EXTENSION_NAME_META_KEY, "ext.entries"),
+                                ("entries.keep", "yes"),
+                            ],
+                        )),
+                        false,
+                    ),
+                    &[
+                        (ARROW_EXTENSION_NAME_META_KEY, "ext.map"),
+                        (ARROW_EXTENSION_METADATA_META_KEY, "p-map"),
+                        ("map.keep", "yes"),
+                    ],
+                ),
+            ],
+            metadata: BTreeMap::new(),
+        };
+
+        // 1. Explicit hint changes Map sorted false -> true, adds extra field z to `pt`,
+        //    and sets `items.item.s` to `Utf8` while `force_view_types` forces `Utf8View`.
+        //    Also test that explicit Map sorted change drops ONLY Map extension and keeps entries extension!
+        let explicit = HintSchema {
+            fields: vec![
+                hint_field(
+                    "pt",
+                    HintType::Struct(vec![
+                        hint_field("x", HintType::Ir(IrType::Int32), &[]),
+                        hint_field("y", HintType::Ir(IrType::Int32), &[]),
+                        hint_field("z", HintType::Ir(IrType::Int32), &[]),
+                    ]),
+                    &[],
+                ),
+                hint_field(
+                    "items",
+                    HintType::List(Box::new(hint_field(
+                        "item",
+                        HintType::Struct(vec![
+                            hint_field("s", HintType::Ir(IrType::Utf8), &[]),
+                            hint_field("n", HintType::Ir(IrType::Int32), &[]),
+                        ]),
+                        &[],
+                    ))),
+                    &[],
+                ),
+                hint_field(
+                    "m",
+                    HintType::Map(
+                        Box::new(hint_field(
+                            "entries",
+                            HintType::Struct(vec![
+                                hint_field("key", HintType::Ir(IrType::Utf8View), &[]),
+                                hint_field(
+                                    "value",
+                                    HintType::Struct(vec![
+                                        hint_field("v1", HintType::Ir(IrType::Int32), &[]),
+                                        hint_field("v2", HintType::Ir(IrType::Int32), &[]),
+                                    ]),
+                                    &[],
+                                ),
+                            ]),
+                            &[],
+                        )),
+                        true,
+                    ),
+                    &[],
+                ),
+            ],
+            metadata: BTreeMap::new(),
+        };
+
+        let opts_view = ReadSchemaOptions {
+            force_view_types: true,
+            ..ReadSchemaOptions::default()
+        };
+        let mapped = parquet_to_schema_with_hints(
+            &schema,
+            None,
+            &opts_view,
+            Some(&embedded),
+            Some(&explicit),
+        )
+        .unwrap();
+
+        // `pt`: explicit had no extension and children matched; embedded `ext.pt` survives.
+        assert_eq!(
+            mapped.schema().fields()[0]
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("ext.pt")
+        );
+        // `items`: embedded declared `List<Struct<s: Utf8View, n: Int32>>`; final matches -> keeps ext.list + ext.elem!
+        assert_eq!(
+            mapped.schema().fields()[2]
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("ext.list")
+        );
+        let IrType::List(item_f) = mapped.schema().fields()[2].data_type() else {
+            panic!("expected List");
+        };
+        assert_eq!(
+            item_f
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("ext.elem")
+        );
+
+        // Now test Map `sorted` change alone (with force_view_types=false so key stays Utf8):
+        // Map's own ext.map must be dropped while entries' ext.entries and value's ext.val survive.
+        let explicit_sorted_only = HintSchema {
+            fields: vec![hint_field(
+                "m",
+                HintType::Map(
+                    Box::new(hint_field(
+                        "entries",
+                        HintType::Struct(vec![
+                            hint_field("key", HintType::Ir(IrType::Utf8), &[]),
+                            hint_field(
+                                "value",
+                                HintType::Struct(vec![
+                                    hint_field("v1", HintType::Ir(IrType::Int32), &[]),
+                                    hint_field("v2", HintType::Ir(IrType::Int32), &[]),
+                                ]),
+                                &[],
+                            ),
+                        ]),
+                        &[],
+                    )),
+                    true,
+                ),
+                &[],
+            )],
+            metadata: BTreeMap::new(),
+        };
+        let mapped_sorted = parquet_to_schema_with_hints(
+            &schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&embedded),
+            Some(&explicit_sorted_only),
+        )
+        .unwrap();
+        let m_field = &mapped_sorted.schema().fields()[3];
+        assert!(
+            !m_field
+                .metadata()
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert!(
+            !m_field
+                .metadata()
+                .contains_key(ARROW_EXTENSION_METADATA_META_KEY)
+        );
+        assert_eq!(
+            m_field.metadata().get("map.keep").map(String::as_str),
+            Some("yes")
+        );
+        let IrType::Map(m_ir) = m_field.data_type() else {
+            panic!("expected Map");
+        };
+        assert!(m_ir.sorted);
+        assert_eq!(
+            m_ir.entries_meta
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("ext.entries")
+        );
+        assert_eq!(
+            m_ir.value
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("ext.val")
+        );
+
+        // Explicit superset Struct declaring `ext.pt3` must drop `ext.pt3` and NOT resurrect `ext.pt`.
+        let explicit_superset_ext = HintSchema {
+            fields: vec![hint_field(
+                "pt",
+                HintType::Struct(vec![
+                    hint_field("x", HintType::Ir(IrType::Int32), &[]),
+                    hint_field("y", HintType::Ir(IrType::Int32), &[]),
+                    hint_field("z", HintType::Ir(IrType::Int32), &[]),
+                ]),
+                &[(ARROW_EXTENSION_NAME_META_KEY, "ext.pt3")],
+            )],
+            metadata: BTreeMap::new(),
+        };
+        let mapped_super = parquet_to_schema_with_hints(
+            &schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&embedded),
+            Some(&explicit_superset_ext),
+        )
+        .unwrap();
+        assert!(
+            !mapped_super.schema().fields()[0]
+                .metadata()
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert!(
+            !mapped_super.schema().fields()[0]
+                .metadata()
+                .contains_key(ARROW_EXTENSION_METADATA_META_KEY)
+        );
+
+        // 2. Partial projection via `project_leaves`:
+        // Leaves: 0=pt.x, 1=pt.y, 2=outer.a.p, 3=outer.a.q, 4=outer.b,
+        //         5=items.s, 6=items.n, 7=m.key, 8=m.v1, 9=m.v2.
+        let full = parquet_to_schema(
+            &schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&embedded),
+        )
+        .unwrap();
+
+        // Full selection of `pt` keeps `ext.pt`; partial selection `[pt.x]` drops `ext.pt` and keeps `pt.keep`.
+        let pt_full = full.project_leaves(&[0, 1]).unwrap();
+        assert_eq!(
+            pt_full.schema().fields()[0]
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("ext.pt")
+        );
+        let pt_part = full.project_leaves(&[0]).unwrap();
+        assert!(
+            !pt_part.schema().fields()[0]
+                .metadata()
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert!(
+            !pt_part.schema().fields()[0]
+                .metadata()
+                .contains_key(ARROW_EXTENSION_METADATA_META_KEY)
+        );
+        assert_eq!(
+            pt_part.schema().fields()[0]
+                .metadata()
+                .get("pt.keep")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // Selecting `[outer.a.p, outer.b]` keeps both outer children present, but `a` narrowed ->
+        // both `a` and `outer` lose their extensions while keeping user metadata.
+        let outer_part = full.project_leaves(&[2, 4]).unwrap();
+        let outer_f = &outer_part.schema().fields()[0];
+        assert!(
+            !outer_f
+                .metadata()
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert_eq!(
+            outer_f.metadata().get("outer.keep").map(String::as_str),
+            Some("yes")
+        );
+        let IrType::Struct(outer_kids) = outer_f.data_type() else {
+            panic!("expected Struct");
+        };
+        assert!(
+            !outer_kids[0]
+                .metadata()
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert_eq!(
+            outer_kids[0]
+                .metadata()
+                .get("inner.keep")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // Selecting `[items.s]` narrows list element struct -> drops both `ext.elem` and `ext.list`.
+        let list_part = full.project_leaves(&[5]).unwrap();
+        let list_f = &list_part.schema().fields()[0];
+        assert!(
+            !list_f
+                .metadata()
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert_eq!(
+            list_f.metadata().get("list.keep").map(String::as_str),
+            Some("yes")
+        );
+        let IrType::List(list_elem_f) = list_f.data_type() else {
+            panic!("expected List");
+        };
+        assert!(
+            !list_elem_f
+                .metadata()
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert_eq!(
+            list_elem_f.metadata().get("elem.keep").map(String::as_str),
+            Some("yes")
+        );
+
+        // Selecting ONLY `m.key` keeps the entire map value intact -> keeps ext.map, ext.entries, ext.val.
+        let map_key_only = full.project_leaves(&[7]).unwrap();
+        let mk_f = &map_key_only.schema().fields()[0];
+        assert_eq!(
+            mk_f.metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("ext.map")
+        );
+        let IrType::Map(mk_ir) = mk_f.data_type() else {
+            panic!("expected Map");
+        };
+        assert_eq!(
+            mk_ir
+                .entries_meta
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("ext.entries")
+        );
+        assert_eq!(
+            mk_ir
+                .value
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("ext.val")
+        );
+
+        // Selecting `[m.v1]` narrows map value struct -> drops ext.val, ext.entries, ext.map.
+        let map_val_part = full.project_leaves(&[8]).unwrap();
+        let mv_f = &map_val_part.schema().fields()[0];
+        assert!(!mv_f.metadata().contains_key(ARROW_EXTENSION_NAME_META_KEY));
+        assert_eq!(
+            mv_f.metadata().get("map.keep").map(String::as_str),
+            Some("yes")
+        );
+        let IrType::Map(mv_ir) = mv_f.data_type() else {
+            panic!("expected Map");
+        };
+        assert!(
+            !mv_ir
+                .entries_meta
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert_eq!(
+            mv_ir.entries_meta.get("entries.keep").map(String::as_str),
+            Some("yes")
+        );
+        assert!(
+            !mv_ir
+                .value
+                .metadata()
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert_eq!(
+            mv_ir.value.metadata().get("val.keep").map(String::as_str),
+            Some("yes")
+        );
     }
 }
