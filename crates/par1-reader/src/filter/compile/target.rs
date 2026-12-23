@@ -30,7 +30,8 @@ pub(crate) enum FilterTarget {
     Virtual(VirtualColumnKind),
 }
 
-/// Deduplication key for virtual columns selected in a [`Filter::Batch`].
+/// Deduplication key for virtual columns selected in a
+/// [`Filter::Batch`](super::super::Filter::Batch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BatchVirtualKey {
     /// Registered `ScanOptions::with_virtual_columns` entry by registration index.

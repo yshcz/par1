@@ -78,18 +78,19 @@ impl SchemaOptions {
     /// Overrides the unit of `INT96` timestamps (default when unset:
     /// nanoseconds).
     ///
-    /// When neither this nor [`Self::with_int96_timezone`] is called, an
-    /// embedded Arrow schema determines the unit and timezone of each `INT96`
-    /// leaf when present, falling back to `Timestamp(Nanosecond, None)`.
-    /// Calling this with any unit (including [`TimeUnit::Nanosecond`]) or
-    /// setting a timezone overrides the embedded schema for every `INT96` leaf.
+    /// When neither this nor [`Self::with_int96_timezone`] is called, a schema
+    /// hint (embedded Arrow schema or [`ParquetFile::with_schema_hint`])
+    /// determines the unit and timezone of each `INT96` leaf when present,
+    /// falling back to `Timestamp(Nanosecond, None)`. Calling this with any
+    /// unit (including [`TimeUnit::Nanosecond`]) or setting a timezone
+    /// overrides the hint for every `INT96` leaf.
     pub fn with_int96_time_unit(mut self, int96_time_unit: TimeUnit) -> Self {
         self.int96_time_unit = Some(int96_time_unit);
         self
     }
 
     /// Sets the timezone of `INT96` timestamps (default: none); see
-    /// [`Self::int96_time_unit`]. The values are not shifted.
+    /// [`Self::with_int96_time_unit`]. The values are not shifted.
     pub fn with_int96_timezone(mut self, timezone: impl Into<Arc<str>>) -> Self {
         self.int96_timezone = Some(timezone.into());
         self
@@ -122,7 +123,8 @@ impl SchemaOptions {
         self.utf8_mode
     }
 
-    /// The unit of `INT96` timestamps (`TimeUnit::Nanosecond` when unset).
+    /// The unit of `INT96` timestamps (`TimeUnit::Nanosecond` when unset; see
+    /// [`Self::int96_time_unit_override`]).
     pub fn int96_time_unit(&self) -> TimeUnit {
         self.int96_time_unit.unwrap_or(TimeUnit::Nanosecond)
     }
@@ -322,7 +324,7 @@ impl From<OpenOptions> for par1_reader::OpenOptions {
 /// fields.
 ///
 /// Lookup keys follow the same conventions as [`Columns`] and
-/// [`ColumnSelector`](super::ColumnSelector):
+/// [`ColumnSelector`]:
 ///
 /// - A name refers to a flat top-level field of [`ParquetFile::arrow_schema`]
 ///   (including any rename applied by [`ParquetFile::with_requested_schema`]).

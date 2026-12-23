@@ -78,7 +78,7 @@ where
 ///
 /// Filters may target physical columns (`col("score")`,
 /// [`ColumnSelector::path`], [`ColumnSelector::field_id`],
-/// [`ColumnSelector::leaf`]) or virtual columns via
+/// [`ColumnSelector::steps`], [`ColumnSelector::leaf`]) or virtual columns via
 /// [`row_number`](super::row_number),
 /// [`row_group_index`](super::row_group_index), or a registered
 /// [`VirtualColumn`]'s name. Explicit [`row_number`](super::row_number) always
@@ -221,18 +221,18 @@ impl fmt::Debug for Filter {
 /// preserved in the output schema, while its [`DataType`] must be
 /// [`DataType::Int64`] for both [`Self::RowNumber`] and
 /// [`Self::RowGroupIndex`]. If the field carries a `parquet.virtual.*`
-/// extension type name ([`is_virtual_column`](super::is_virtual_column) is
+/// extension type name ([`is_virtual_column`] is
 /// `true`), its extension metadata is validated strictly and must match the
 /// `VirtualColumn` variant.
 ///
 /// The convenience constructors ([`Self::row_number`],
 /// [`Self::row_number_with_offset`], and [`Self::row_group_index`]) build plain
 /// [`DataType::Int64`] fields without `parquet.virtual.*` extension metadata
-/// (so [`is_virtual_column`](super::is_virtual_column) returns `false` on
+/// (so [`is_virtual_column`] returns `false` on
 /// `vc.field()`). Fields annotated with
 /// [`.with_extension_type(RowNumber)`](super::RowNumber) or
 /// [`.with_extension_type(RowGroupIndex)`](super::RowGroupIndex) satisfy
-/// [`is_virtual_column`](super::is_virtual_column), convert directly via
+/// [`is_virtual_column`], convert directly via
 /// `VirtualColumn::try_from(&field_ref)`, and retain their extension metadata
 /// in output schemas. Registered virtual columns can also be filtered by name
 /// via [`col`](super::col) (applying any configured `offset`), or unprojected
@@ -261,7 +261,7 @@ impl VirtualColumn {
     ///
     /// Produces a plain [`DataType::Int64`] [`Field`] without
     /// `parquet.virtual.*` extension metadata (so
-    /// [`is_virtual_column`](super::is_virtual_column) is `false` for
+    /// [`is_virtual_column`] is `false` for
     /// `vc.field()`). To carry `parquet.virtual.row_number` extension metadata,
     /// annotate a [`Field`] with `.with_extension_type(RowNumber)` and convert
     /// it via `VirtualColumn::try_from(&field)` (or construct
@@ -275,7 +275,7 @@ impl VirtualColumn {
     ///
     /// Produces a plain [`DataType::Int64`] [`Field`] without
     /// `parquet.virtual.*` extension metadata (so
-    /// [`is_virtual_column`](super::is_virtual_column) is `false` for
+    /// [`is_virtual_column`] is `false` for
     /// `vc.field()`).
     pub fn row_number_with_offset(name: impl Into<String>, offset: i64) -> Self {
         Self::RowNumber {
@@ -288,7 +288,7 @@ impl VirtualColumn {
     ///
     /// Produces a plain [`DataType::Int64`] [`Field`] without
     /// `parquet.virtual.*` extension metadata (so
-    /// [`is_virtual_column`](super::is_virtual_column) is `false` for
+    /// [`is_virtual_column`] is `false` for
     /// `vc.field()`). To carry `parquet.virtual.row_group_index` extension
     /// metadata, annotate a [`Field`] with
     /// `.with_extension_type(RowGroupIndex)` and convert it via

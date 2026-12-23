@@ -3,7 +3,7 @@
 //! [`retarget_fields`] matches caller-chosen [`IrField`]s by [`FieldMatching`],
 //! validates nullability, nesting, and leaf compatibility against Parquet
 //! physical and logical types, and preserves requested metadata verbatim
-//! without applying inference [`ReadSchemaOptions`].
+//! without applying inference [`super::ReadSchemaOptions`].
 
 use std::collections::HashMap;
 use std::sync::Arc;

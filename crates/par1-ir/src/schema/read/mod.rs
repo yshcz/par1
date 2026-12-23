@@ -121,6 +121,14 @@ pub enum HintType {
     Map(Box<HintField>, bool),
     /// Source type with no IR counterpart; ignored without discarding siblings.
     Unsupported,
+    /// Source-only field (such as a virtual column) excluded from physical
+    /// matching.
+    ///
+    /// Ignored during name lookup so it never collides with same-named
+    /// physical siblings, while marking the enclosing struct's declared
+    /// storage shape as altered so container extensions are invalidated
+    /// rather than matched against the narrower physical struct.
+    Excluded,
 }
 
 impl Drop for HintField {
@@ -144,7 +152,7 @@ impl Drop for HintField {
                     stack.push(std::mem::replace(&mut f.data_type, HintType::Unsupported));
                 }
                 HintType::Dict { value, .. } => stack.push(*value),
-                HintType::Ir(_) | HintType::Unsupported => {}
+                HintType::Ir(_) | HintType::Unsupported | HintType::Excluded => {}
             }
         }
     }
@@ -480,6 +488,13 @@ impl SchemaMapping {
     /// Projects this mapping onto `leaves`, retaining enclosing groups (and
     /// full map keys whenever a map leaf is selected).
     ///
+    /// Whenever partial nested projection alters a `Struct`, `List`, or `Map`
+    /// container's storage structure, Arrow extension metadata
+    /// ([`ARROW_EXTENSION_NAME_META_KEY`] and
+    /// [`ARROW_EXTENSION_METADATA_META_KEY`]) is stripped from the altered
+    /// container (and `Map` entries) while preserving unchanged child
+    /// extensions and non-extension metadata.
+    ///
     /// # Errors
     ///
     /// Returns [`par1_format::errors::ParquetErrorKind::InvalidInput`] if any
@@ -573,14 +588,23 @@ pub fn parquet_to_schema(
 ///
 /// At every field and for top-level schema metadata, precedence is:
 ///
-/// 1. Authoritative Parquet metadata (Thrift `PARQUET:field_id` and footer
-///    key-value metadata other than `ARROW:schema`).
+/// 1. Authoritative Parquet metadata (Thrift `PARQUET:field_id`, `TIME`
+///    `adjusted_to_utc` reconciliation against Parquet's `isAdjustedToUTC`
+///    flag, and footer key-value metadata other than `ARROW:schema`).
 /// 2. Compatible `explicit_hint` type and metadata.
 /// 3. Compatible `embedded_hint` type and metadata.
 /// 4. Default Parquet-to-IR mapping.
 ///
-/// Incompatible or [`HintType::Unsupported`] field hints are ignored locally
-/// (both type and metadata) so lower-precedence hints or defaults remain
+/// Arrow extension annotations ([`ARROW_EXTENSION_NAME_META_KEY`] and
+/// [`ARROW_EXTENSION_METADATA_META_KEY`]) are selected atomically and kept
+/// only when the declaring layer's Arrow storage type matches the final
+/// resolved output type after [`ReadSchemaOptions`] run; an explicit
+/// extension invalidated by type options or container shape differences is
+/// dropped without resurrecting an embedded extension, and orphan extension
+/// payloads without a name are ignored.
+///
+/// Incompatible, [`HintType::Unsupported`], or [`HintType::Excluded`] field
+/// hints are ignored locally so lower-precedence hints or defaults remain
 /// intact. [`ReadSchemaOptions`] apply after hint type resolution.
 ///
 /// # Errors
