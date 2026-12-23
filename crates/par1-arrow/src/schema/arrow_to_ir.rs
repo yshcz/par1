@@ -297,7 +297,11 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
             rem: usize,
             is_map_entries: bool,
         },
-        Struct(&'a ArrowField, usize),
+        Struct {
+            field: &'a ArrowField,
+            count: usize,
+            dropped_child: bool,
+        },
         Wrap(&'a ArrowField, WrapKind),
         Dict {
             field: Option<&'a ArrowField>,
@@ -318,7 +322,7 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
         rem: MAX_TYPE_DEPTH,
         is_map_entries: false,
     }];
-    let mut fields_out: Vec<HintField> = Vec::new();
+    let mut fields_out: Vec<(HintField, bool)> = Vec::new();
     let mut types_out: Vec<HintType> = Vec::new();
 
     while let Some(frame) = stack.pop() {
@@ -340,7 +344,11 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
                         } else {
                             children.len()
                         };
-                        stack.push(Frame::Struct(field, kept_count));
+                        stack.push(Frame::Struct {
+                            field,
+                            count: kept_count,
+                            dropped_child: kept_count < children.len(),
+                        });
                         for child in children.iter().rev() {
                             if !exclude || !is_virtual_extension_field(child) {
                                 stack.push(Frame::Enter {
@@ -407,9 +415,13 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
                         stack.push(Frame::EnterType(v, rem));
                     }
                     A::Union(..) | A::RunEndEncoded(..) => {
-                        fields_out.push(make_hint_field(field, HintType::Unsupported));
+                        fields_out
+                            .push((make_hint_field(field, HintType::Unsupported, false), false));
                     }
-                    other => fields_out.push(make_hint_field(field, translate_hint_leaf(other))),
+                    other => fields_out.push((
+                        make_hint_field(field, translate_hint_leaf(other), false),
+                        false,
+                    )),
                 }
             }
             Frame::EnterType(data, rem) => {
@@ -426,13 +438,27 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
                     other => types_out.push(translate_hint_leaf(other)),
                 }
             }
-            Frame::Struct(field, count) => {
+            Frame::Struct {
+                field,
+                count,
+                dropped_child,
+            } => {
                 let start = fields_out.len() - count;
-                let children = fields_out.split_off(start);
-                fields_out.push(make_hint_field(field, HintType::Struct(children)));
+                let items = fields_out.split_off(start);
+                let mut stripped = dropped_child;
+                let mut children = Vec::with_capacity(items.len());
+                for (child, child_stripped) in items {
+                    stripped |= child_stripped;
+                    children.push(child);
+                }
+                fields_out.push((
+                    make_hint_field(field, HintType::Struct(children), stripped),
+                    stripped,
+                ));
             }
             Frame::Wrap(field, kind) => {
-                let child = Box::new(fields_out.pop().expect("child field built"));
+                let (child, child_stripped) = fields_out.pop().expect("child field built");
+                let child = Box::new(child);
                 let dt = match kind {
                     WrapKind::List => HintType::List(child),
                     WrapKind::LargeList => HintType::LargeList(child),
@@ -441,50 +467,32 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
                     WrapKind::FixedSizeList(n) => HintType::FixedSizeList(child, n),
                     WrapKind::Map(sorted) => HintType::Map(child, sorted),
                 };
-                fields_out.push(make_hint_field(field, dt));
+                fields_out.push((make_hint_field(field, dt, child_stripped), child_stripped));
             }
             Frame::Dict { field, key } => {
                 let value = Box::new(types_out.pop().expect("dict value built"));
                 let dt = HintType::Dict { key, value };
                 match field {
-                    Some(f) => fields_out.push(make_hint_field(f, dt)),
+                    Some(f) => fields_out.push((make_hint_field(f, dt, false), false)),
                     None => types_out.push(dt),
                 }
             }
         }
     }
-    Ok(fields_out.pop().expect("root field built"))
+    Ok(fields_out.pop().expect("root field built").0)
 }
 
-fn make_hint_field(field: &ArrowField, data_type: HintType) -> HintField {
-    let metadata = sanitize_hint_field_metadata(field);
-    let has_ext_name = metadata.contains_key(EXTENSION_TYPE_NAME_KEY);
-    let has_ext_meta = metadata.contains_key(EXTENSION_TYPE_METADATA_KEY);
-    let (cleared_metadata, cleared_metadata_on_type_change) = match (has_ext_name, has_ext_meta) {
-        // Explicit hint declares an extension name without a payload: clear any
-        // lower-tier extension metadata so distinct extensions never mix.
-        (true, false) => (vec![EXTENSION_TYPE_METADATA_KEY.to_owned()], Vec::new()),
-        // Explicit hint supplies both extension keys: overlay replaces both.
-        (true, true) => (Vec::new(), Vec::new()),
-        // Orphan extension metadata without a name: clear any lower-tier name.
-        (false, true) => (vec![EXTENSION_TYPE_NAME_KEY.to_owned()], Vec::new()),
-        // Plain field with no extension: keep a lower-tier extension only when
-        // the resolved storage type is unchanged; drop both keys if changed.
-        (false, false) => (
-            Vec::new(),
-            vec![
-                EXTENSION_TYPE_NAME_KEY.to_owned(),
-                EXTENSION_TYPE_METADATA_KEY.to_owned(),
-            ],
-        ),
-    };
+fn make_hint_field(field: &ArrowField, data_type: HintType, strip_extension: bool) -> HintField {
+    let mut metadata = sanitize_hint_field_metadata(field);
+    if strip_extension {
+        metadata.remove(EXTENSION_TYPE_NAME_KEY);
+        metadata.remove(EXTENSION_TYPE_METADATA_KEY);
+    }
     HintField {
         name: field.name().clone(),
         data_type,
         dict_is_ordered: field.dict_is_ordered(),
         metadata,
-        cleared_metadata,
-        cleared_metadata_on_type_change,
     }
 }
 
@@ -1297,5 +1305,83 @@ mod tests {
         };
         assert_eq!(val_children.len(), 1);
         assert_eq!(val_children[0].name, "k");
+    }
+
+    #[test]
+    fn physical_hint_strips_enclosing_container_extensions_when_virtual_struct_child_removed() {
+        let stripped_struct = ArrowField::new(
+            "with_virt",
+            A::Struct(
+                vec![
+                    Arc::new(ArrowField::new("x", A::Int32, false)),
+                    Arc::new(virtual_field(
+                        "_pos",
+                        A::Int64,
+                        "parquet.virtual.row_number",
+                    )),
+                ]
+                .into(),
+            ),
+            true,
+        )
+        .with_metadata(std::collections::HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), "ext.struct".to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), "p".to_owned()),
+            ("user.keep".to_owned(), "yes".to_owned()),
+        ]));
+        let intact_struct = ArrowField::new(
+            "no_virt",
+            A::Struct(vec![Arc::new(ArrowField::new("x", A::Int32, false))].into()),
+            true,
+        )
+        .with_metadata(std::collections::HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), "ext.intact".to_owned()),
+            (EXTENSION_TYPE_METADATA_KEY.to_owned(), "q".to_owned()),
+        ]));
+        let list_wrapping_stripped = ArrowField::new(
+            "list_wrapped",
+            A::List(Arc::new(stripped_struct.clone())),
+            true,
+        )
+        .with_metadata(std::collections::HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.to_owned(), "ext.list".to_owned()),
+            ("list.keep".to_owned(), "yes".to_owned()),
+        ]));
+
+        let schema = ArrowSchema::new(vec![stripped_struct, intact_struct, list_wrapping_stripped]);
+        let hint = physical_hint_schema_from_arrow(&schema).unwrap();
+
+        assert!(
+            !hint.fields[0]
+                .metadata
+                .contains_key(EXTENSION_TYPE_NAME_KEY)
+        );
+        assert!(
+            !hint.fields[0]
+                .metadata
+                .contains_key(EXTENSION_TYPE_METADATA_KEY)
+        );
+        assert_eq!(
+            hint.fields[0].metadata.get("user.keep").map(String::as_str),
+            Some("yes")
+        );
+
+        assert_eq!(
+            hint.fields[1]
+                .metadata
+                .get(EXTENSION_TYPE_NAME_KEY)
+                .map(String::as_str),
+            Some("ext.intact")
+        );
+
+        assert!(
+            !hint.fields[2]
+                .metadata
+                .contains_key(EXTENSION_TYPE_NAME_KEY)
+        );
+        assert_eq!(
+            hint.fields[2].metadata.get("list.keep").map(String::as_str),
+            Some("yes")
+        );
     }
 }

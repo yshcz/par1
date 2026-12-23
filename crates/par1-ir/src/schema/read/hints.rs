@@ -603,8 +603,6 @@ mod tests {
             data_type,
             dict_is_ordered: None,
             metadata: meta(entries),
-            cleared_metadata: Vec::new(),
-            cleared_metadata_on_type_change: Vec::new(),
         }
     }
 

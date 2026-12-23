@@ -1169,6 +1169,7 @@ fn explicit_int96_nanosecond_override_is_distinct_from_default() {
 
     let default_opts = SchemaOptions::default();
     assert_eq!(default_opts.int96_time_unit(), TimeUnit::Nanosecond);
+    assert_eq!(default_opts.int96_time_unit_override(), None);
     assert_eq!(default_opts.int96_timezone(), None);
     assert!(ir_options(&default_opts).int96.is_none());
 
@@ -1180,6 +1181,7 @@ fn explicit_int96_nanosecond_override_is_distinct_from_default() {
     ] {
         let opts = SchemaOptions::new().with_int96_time_unit(unit);
         assert_eq!(opts.int96_time_unit(), unit);
+        assert_eq!(opts.int96_time_unit_override(), Some(unit));
         assert_eq!(
             ir_options(&opts).int96,
             Some(Int96Timestamp {
@@ -2358,8 +2360,6 @@ fn with_layered_hints_overlays_explicit_by_name_over_exact_embedded() {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect(),
-        cleared_metadata: Vec::new(),
-        cleared_metadata_on_type_change: Vec::new(),
     };
 
     let embedded = HintSchema {

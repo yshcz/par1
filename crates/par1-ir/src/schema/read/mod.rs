@@ -91,13 +91,6 @@ pub struct HintField {
     pub dict_is_ordered: Option<bool>,
     /// Field metadata adopted when this hint matches its Parquet node.
     pub metadata: BTreeMap<String, String>,
-    /// Metadata keys cleared from any lower-precedence hint whenever this
-    /// hint is accepted.
-    pub cleared_metadata: Vec<String>,
-    /// Metadata keys cleared from any lower-precedence hint when this hint
-    /// is accepted and changes the resolved type relative to the
-    /// lower-precedence hint.
-    pub cleared_metadata_on_type_change: Vec<String>,
 }
 
 /// Type tree carried by [`HintField`].
@@ -182,8 +175,6 @@ impl From<&IrField> for HintField {
                     _ => None,
                 },
                 metadata: src.metadata().clone(),
-                cleared_metadata: Vec::new(),
-                cleared_metadata_on_type_change: Vec::new(),
             }
         }
         let mut stack = vec![Step::Enter(root)];
@@ -265,8 +256,6 @@ impl From<&IrField> for HintField {
                                 data_type: HintType::Struct(children),
                                 dict_is_ordered: None,
                                 metadata: map.entries_meta.clone(),
-                                cleared_metadata: Vec::new(),
-                                cleared_metadata_on_type_change: Vec::new(),
                             }
                         }
                     };
@@ -827,24 +816,18 @@ mod tests {
                     name: "ts_utc".into(),
                     data_type: HintType::Ir(empty_tz.clone()),
                     metadata: BTreeMap::new(),
-                    cleared_metadata: Vec::new(),
-                    cleared_metadata_on_type_change: Vec::new(),
                     dict_is_ordered: None,
                 },
                 HintField {
                     name: "ts_naive".into(),
                     data_type: HintType::Ir(ny_tz.clone()),
                     metadata: BTreeMap::new(),
-                    cleared_metadata: Vec::new(),
-                    cleared_metadata_on_type_change: Vec::new(),
                     dict_is_ordered: None,
                 },
                 HintField {
                     name: "ts_i96".into(),
                     data_type: HintType::Ir(ny_tz.clone()),
                     metadata: BTreeMap::new(),
-                    cleared_metadata: Vec::new(),
-                    cleared_metadata_on_type_change: Vec::new(),
                     dict_is_ordered: None,
                 },
             ],
@@ -1069,8 +1052,6 @@ mod tests {
             metadata: meta
                 .map(|v| BTreeMap::from([(ADJUSTED_TO_UTC_META_KEY.to_string(), v.to_string())]))
                 .unwrap_or_default(),
-            cleared_metadata: Vec::new(),
-            cleared_metadata_on_type_change: Vec::new(),
             dict_is_ordered: None,
         };
         let time_us = || HintType::Ir(IrType::Time64(IrTimeUnit::Microsecond));
@@ -1086,8 +1067,6 @@ mod tests {
                         value: Box::new(time_us()),
                     },
                     metadata: BTreeMap::new(),
-                    cleared_metadata: Vec::new(),
-                    cleared_metadata_on_type_change: Vec::new(),
                     dict_is_ordered: Some(false),
                 },
                 hint_field("bad_type_utc", HintType::Ir(IrType::Utf8), None),

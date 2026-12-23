@@ -127,6 +127,16 @@ impl SchemaOptions {
         self.int96_time_unit.unwrap_or(TimeUnit::Nanosecond)
     }
 
+    /// Explicit `INT96` time unit override, if set.
+    ///
+    /// Distinguishes an omitted unit (`None`, which defers to a compatible
+    /// schema hint before defaulting to [`TimeUnit::Nanosecond`]) from an
+    /// explicit [`Self::with_int96_time_unit`] call (including
+    /// `Some(TimeUnit::Nanosecond)`).
+    pub fn int96_time_unit_override(&self) -> Option<TimeUnit> {
+        self.int96_time_unit
+    }
+
     /// The timezone of `INT96` timestamps, if set.
     pub fn int96_timezone(&self) -> Option<&str> {
         self.int96_timezone.as_deref()
@@ -2720,6 +2730,24 @@ mod tests {
         if cfg!(feature = "ipc") {
             assert_eq!(out.field(4).extension_type_name(), Some("example.a"));
             assert_eq!(out.field(4).extension_type_metadata(), Some("payload-a"));
+        }
+    }
+
+    #[test]
+    fn schema_options_int96_time_unit_override_distinguishes_unset_from_nanosecond() {
+        let default_opts = SchemaOptions::default();
+        assert_eq!(default_opts.int96_time_unit(), TimeUnit::Nanosecond);
+        assert_eq!(default_opts.int96_time_unit_override(), None);
+
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            let opts = SchemaOptions::new().with_int96_time_unit(unit);
+            assert_eq!(opts.int96_time_unit(), unit);
+            assert_eq!(opts.int96_time_unit_override(), Some(unit));
         }
     }
 }
