@@ -18,12 +18,41 @@
 //! The `reader` and `writer` features are independent. The `codecs` feature
 //! enables all bundled compression codecs. The `full` feature combines all three.
 //!
-//! # Translating host schemas and options
+//! # Returning a column to the caller
 //!
-//! [`schema`] provides canonical type names, primitive and unit parsers, and
-//! iterative validation for `IrSchema` definitions. [`options`] converts
-//! host-facing option names into `par1` compression, encoding, field-matching,
-//! and I/O hint settings.
+//! A binding can expose a column as a typed array and a separate validity
+//! bitmap. When the caller asks for a slice, the first value and the first
+//! validity bit may both start partway through their buffers. The helpers
+//! in [`column`](mod@column) account for these offsets.
+//!
+//! For the last two scores in `[80, null, 95]`, [`fixed_values`] shares storage
+//! with the original column. [`aligned_validity`] repacks the validity bits
+//! so that bit zero describes the first exported row.
+//!
+//! ```
+//! # use par1_ir::{IrBuf, IrColumn, IrType, RawBuf, Validity};
+//! use par1_bridge::{aligned_validity, fixed_values};
+//!
+//! # fn main() -> par1_bridge::Result<()> {
+//! # let valid = Validity::try_new(RawBuf::from_vec(vec![0b101]), 0, 3)?;
+//! # let scores = IrColumn::from_typed(
+//! #     &IrType::Int32, IrBuf::from_vec(vec![80_i32, 0, 95]), 0, 3, valid,
+//! # )?;
+//! // `scores` is an Int32 column containing [80, null, 95].
+//! let slice = scores.slice(1, 2)?;
+//! let (width, values) = fixed_values(&slice)?;
+//! let validity = aligned_validity(&slice).expect("the slice contains a null");
+//!
+//! assert_eq!(values.as_bytes().len(), 2 * width as usize);
+//! assert_eq!(validity.null_count, 1);
+//! # assert_eq!(validity.bytes.as_bytes()[0] & 0b11, 0b10);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! If the host array borrows the bytes, the binding must keep the buffer
+//! alive until the host releases the array. For strings and binary data,
+//! [`flatten_bytes`] returns offsets and a contiguous data buffer.
 //!
 //! # Reporting errors
 //!
@@ -33,10 +62,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod column;
 pub mod error;
 pub mod options;
 pub mod schema;
 
+pub use column::{
+    AlignedBitmap, FlatBytes, FlatOffsets, aligned_boolean_values, aligned_validity, fixed_values,
+    flatten_bytes,
+};
 pub use error::{BridgeError, ErrorCode};
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 
@@ -109,4 +143,7 @@ const _: () = {
     copy_eq::<ErrorCode>();
     send_sync_static::<ErrorCode>();
     send_sync_static::<BridgeError>();
+    send_sync_static::<AlignedBitmap>();
+    send_sync_static::<FlatBytes>();
+    send_sync_static::<FlatOffsets>();
 };
