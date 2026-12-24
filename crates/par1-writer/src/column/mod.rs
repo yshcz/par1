@@ -306,6 +306,31 @@ impl ColumnEncoder {
         self.write_checked(leaf)
     }
 
+    /// Encodes the top-level row slice `range` of `leaf`.
+    ///
+    /// Lets parallel column-encoding loops split a single [`WriteLeaf`] across
+    /// row-group boundaries identically to [`ParquetWriter::write_leaves`](crate::ParquetWriter::write_leaves)
+    /// without re-shredding or copying payload buffers.
+    ///
+    /// Returns an error, leaving the encoder unchanged, if `range` is inverted
+    /// or exceeds `leaf.len()`, or if `leaf` fails schema/nullability checks.
+    pub fn write_slice(&mut self, leaf: &WriteLeaf, range: std::ops::Range<usize>) -> Result<()> {
+        self.check_usable()?;
+        if range.start > range.end || range.end > leaf.len() {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Row slice {}..{} is out of bounds for leaf with {} rows",
+                range.start,
+                range.end,
+                leaf.len()
+            )));
+        }
+        self.check(leaf)?;
+        if range.is_empty() {
+            return Ok(());
+        }
+        self.write_range(leaf, range.start, range.end)
+    }
+
     /// [`Self::write`] for a `leaf` that passed [`Self::check`].
     pub(crate) fn write_checked(&mut self, leaf: &WriteLeaf) -> Result<()> {
         self.write_range(leaf, 0, leaf.len())
@@ -976,5 +1001,116 @@ mod tests {
                 assert_eq!(rows, 60_000, "{ctx}");
             }
         }
+    }
+
+    #[test]
+    fn write_slice_splits_rows_and_validates_bounds() {
+        use par1_ir::{IrBuf, IrColumn, IrField, IrSchema, IrType};
+
+        let schema = Arc::new(IrSchema::new(vec![IrField::new(
+            "id",
+            IrType::Int64,
+            false,
+        )]));
+        let col = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec((0..10_i64).collect()),
+            0,
+            10,
+            None,
+        )
+        .unwrap();
+        let leaf = crate::shred_column(
+            &schema.fields()[0],
+            crate::IrColumnInput::new(&col, &IrType::Int64),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+
+        let opts = WriteOptions::new().with_max_row_group_rows(Some(4));
+        let mut w_seq =
+            crate::ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts.clone())
+                .unwrap();
+        w_seq.write_leaves(10, std::slice::from_ref(&leaf)).unwrap();
+        let (_, expected) = w_seq.finish_into_inner().unwrap();
+
+        let mut w_par =
+            crate::ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+        let mut encoders = w_par.column_encoders().unwrap();
+        #[expect(
+            clippy::reversed_empty_ranges,
+            reason = "explicitly tests inverted range rejection"
+        )]
+        let inverted = 5..3;
+        assert!(encoders[0].write_slice(&leaf, inverted).is_err());
+        assert!(encoders[0].write_slice(&leaf, 0..11).is_err());
+        encoders[0].write_slice(&leaf, 0..0).unwrap();
+
+        for range in [0..4, 4..8, 8..10] {
+            encoders[0].write_slice(&leaf, range).unwrap();
+            let mut chunks = vec![encoders[0].finish_chunk().unwrap()];
+            w_par.write_row_group(&mut chunks).unwrap();
+            encoders[0].recycle(chunks.pop().unwrap());
+        }
+        let (_, actual) = w_par.finish_into_inner().unwrap();
+        assert_eq!(actual, expected);
+
+        // Also verify slicing on a nested list column where `leaf.len()` is the
+        // top-level row count while value_len differs.
+        let list_type = IrType::List(Box::new(IrField::new("item", IrType::Int32, false)));
+        let list_schema = Arc::new(IrSchema::new(vec![IrField::new(
+            "items",
+            list_type.clone(),
+            true,
+        )]));
+        let child = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec(vec![10_i32, 20, 30, 40, 50, 60]),
+            0,
+            6,
+            None,
+        )
+        .unwrap();
+        let list_col = IrColumn::from_list(
+            par1_ir::Offsets::try_new(IrBuf::from_vec(vec![0_i32, 2, 2, 5, 6]), 0, 4).unwrap(),
+            child,
+            None,
+        )
+        .unwrap();
+        let list_leaf = crate::shred_column(
+            &list_schema.fields()[0],
+            crate::IrColumnInput::new(&list_col, &list_type),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(list_leaf.len(), 4);
+
+        let list_opts = WriteOptions::new().with_max_row_group_rows(Some(2));
+        let mut lw_seq = crate::ParquetWriter::try_new_with(
+            Vec::new(),
+            Arc::clone(&list_schema),
+            list_opts.clone(),
+        )
+        .unwrap();
+        lw_seq
+            .write_leaves(4, std::slice::from_ref(&list_leaf))
+            .unwrap();
+        let (_, expected_list) = lw_seq.finish_into_inner().unwrap();
+
+        let mut lw_par =
+            crate::ParquetWriter::try_new_with(Vec::new(), Arc::clone(&list_schema), list_opts)
+                .unwrap();
+        let mut l_enc = lw_par.column_encoders().unwrap();
+        assert!(l_enc[0].write_slice(&list_leaf, 0..5).is_err());
+        for range in [0..2, 2..4] {
+            l_enc[0].write_slice(&list_leaf, range).unwrap();
+            let mut chunks = vec![l_enc[0].finish_chunk().unwrap()];
+            lw_par.write_row_group(&mut chunks).unwrap();
+            l_enc[0].recycle(chunks.pop().unwrap());
+        }
+        let (_, actual_list) = lw_par.finish_into_inner().unwrap();
+        assert_eq!(actual_list, expected_list);
     }
 }
