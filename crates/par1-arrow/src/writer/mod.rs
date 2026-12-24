@@ -814,7 +814,7 @@ mod tests {
                 .unwrap_or_default()
                 .iter()
                 .any(|kv| kv.key() == crate::schema::ARROW_SCHEMA_META_KEY);
-            assert_eq!(has_arrow_key, embed);
+            assert_eq!(has_arrow_key, embed && cfg!(feature = "ipc"));
         }
     }
 
@@ -1423,9 +1423,12 @@ mod tests {
         nw.write(&nested_batch).unwrap();
         let (_, nested_bytes) = nw.finish_into_inner().unwrap();
         let nested_bytes = bytes::Bytes::from(nested_bytes);
-        let nested_file =
+        let mut nested_file =
             crate::reader::ParquetFile::open(&nested_bytes, crate::reader::OpenOptions::default())
                 .unwrap();
+        if !cfg!(feature = "ipc") {
+            nested_file = nested_file.with_schema_hint(nested_schema).unwrap();
+        }
         let nested_got: Vec<RecordBatch> = nested_file
             .scan(crate::reader::ScanOptions::new())
             .unwrap()
@@ -1783,11 +1786,14 @@ mod tests {
             }
         };
 
-        let read_all = |bytes: Vec<u8>| -> Vec<RecordBatch> {
+        let read_all = |bytes: Vec<u8>, hint: &SchemaRef| -> Vec<RecordBatch> {
             let bytes = bytes::Bytes::from(bytes);
-            let file =
+            let mut file =
                 crate::reader::ParquetFile::open(&bytes, crate::reader::OpenOptions::default())
                     .unwrap();
+            if !cfg!(feature = "ipc") {
+                file = file.with_schema_hint(Arc::clone(hint)).unwrap();
+            }
             file.scan(crate::reader::ScanOptions::new())
                 .unwrap()
                 .into_reader(bytes)
@@ -1915,7 +1921,7 @@ mod tests {
                 .unwrap();
                 w.write(&batch).unwrap();
                 let (_, bytes) = w.finish_into_inner().unwrap();
-                let back = read_all(bytes);
+                let back = read_all(bytes, &schema);
                 let got: Vec<Option<&str>> = back
                     .iter()
                     .flat_map(|b| {
@@ -1966,7 +1972,7 @@ mod tests {
         .unwrap();
         w.write(&st_batch).unwrap();
         let (_, st_bytes) = w.finish_into_inner().unwrap();
-        let st_back = read_all(st_bytes);
+        let st_back = read_all(st_bytes, &st_schema);
         let got_st = st_back[0].column(0).as_struct();
         assert!(!got_st.is_null(0));
         assert!(got_st.is_null(1));
@@ -1996,7 +2002,7 @@ mod tests {
         .unwrap();
         w.write(&list_batch).unwrap();
         let (_, list_bytes) = w.finish_into_inner().unwrap();
-        let list_back = read_all(list_bytes);
+        let list_back = read_all(list_bytes, &list_schema);
         let got_list = list_back[0].column(0).as_list::<i32>();
         assert!(!got_list.is_null(0));
         assert!(got_list.is_null(1));
@@ -2033,7 +2039,7 @@ mod tests {
             .unwrap();
             w.write(&dict_batch_a).unwrap();
             let (_, bytes) = w.finish_into_inner().unwrap();
-            let back = read_all(bytes);
+            let back = read_all(bytes, &dict_schema);
             assert_eq!(back[0].num_rows(), 3);
         }
 
@@ -2088,7 +2094,7 @@ mod tests {
         w.write(&RecordBatch::try_new(Arc::clone(&ree_schema), vec![Arc::new(ree_arr)]).unwrap())
             .unwrap();
         let (_, ree_bytes) = w.finish_into_inner().unwrap();
-        let ree_back = read_all(ree_bytes);
+        let ree_back = read_all(ree_bytes, &ree_schema);
         assert_eq!(ree_back[0].num_rows(), 4);
 
         // 6. Negative controls: garbage in a NON-NULL slot must still be rejected.
