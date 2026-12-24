@@ -326,6 +326,8 @@ fn apply_hint(
     struct MapNodeHint<'a> {
         field: &'a HintField,
         entries: &'a HintField,
+        key_name: &'a str,
+        value_name: &'a str,
         sorted: bool,
     }
 
@@ -425,11 +427,15 @@ fn apply_hint(
                         matched_embedded.as_ref().map(|m| MapNodeHint {
                             field: m.field,
                             entries: m.entries,
+                            key_name: m.key.name.as_str(),
+                            value_name: m.value.name.as_str(),
                             sorted: m.sorted,
                         }),
                         matched_explicit.as_ref().map(|m| MapNodeHint {
                             field: m.field,
                             entries: m.entries,
+                            key_name: m.key.name.as_str(),
+                            value_name: m.value.name.as_str(),
                             sorted: m.sorted,
                         }),
                         sorted,
@@ -525,9 +531,17 @@ fn apply_hint(
                 let IrType::Map(base_map) = node.field().data_type() else {
                     unreachable!("checked on enter");
                 };
+                let key_name = key.field().name();
+                let value_name = value.field().name();
                 let entries_compat = HintCompat {
-                    embedded: embedded.is_some() && key_compat.embedded && val_compat.embedded,
-                    explicit: explicit.is_some() && key_compat.explicit && val_compat.explicit,
+                    embedded: embedded
+                        .is_some_and(|m| m.key_name == key_name && m.value_name == value_name)
+                        && key_compat.embedded
+                        && val_compat.embedded,
+                    explicit: explicit
+                        .is_some_and(|m| m.key_name == key_name && m.value_name == value_name)
+                        && key_compat.explicit
+                        && val_compat.explicit,
                 };
                 let map_compat = HintCompat {
                     embedded: entries_compat.embedded
@@ -3169,6 +3183,259 @@ mod tests {
         assert_eq!(
             mv_ir.value.metadata().get("val.keep").map(String::as_str),
             Some("yes")
+        );
+    }
+
+    #[test]
+    fn map_entry_key_value_names_gate_entries_and_map_extensions() {
+        let map_key = PrimitiveType::builder("key", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::REQUIRED)
+            .with_logical_type(LogicalType::String)
+            .build()
+            .unwrap();
+        let map_val = PrimitiveType::builder("value", PhysicalType::INT64)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let map_kv = GroupType::builder("key_value")
+            .with_repetition(Repetition::REPEATED)
+            .with_fields(vec![map_key.into(), map_val.into()])
+            .build()
+            .unwrap();
+        let map_group = GroupType::builder("m")
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::Map)
+            .with_fields(vec![map_kv.into()])
+            .build()
+            .unwrap();
+        let root = GroupType::builder("root")
+            .with_fields(vec![map_group.into()])
+            .build()
+            .unwrap();
+        let pq_schema = SchemaDescriptor::new(root);
+
+        let make_map_hint = |entries_name: &str,
+                             key_name: &str,
+                             val_name: &str,
+                             key_ty: IrType,
+                             map_ext: Option<&str>,
+                             entries_ext: Option<&str>,
+                             key_ext: Option<&str>,
+                             tag: &str| {
+            let mut map_meta = vec![("map.tag", tag)];
+            if let Some(ext) = map_ext {
+                map_meta.push((ARROW_EXTENSION_NAME_META_KEY, ext));
+                map_meta.push((ARROW_EXTENSION_METADATA_META_KEY, "pmap"));
+            }
+            let mut entries_meta = vec![("entries.tag", tag)];
+            if let Some(ext) = entries_ext {
+                entries_meta.push((ARROW_EXTENSION_NAME_META_KEY, ext));
+                entries_meta.push((ARROW_EXTENSION_METADATA_META_KEY, "pent"));
+            }
+            let mut key_meta = vec![("key.tag", tag)];
+            if let Some(ext) = key_ext {
+                key_meta.push((ARROW_EXTENSION_NAME_META_KEY, ext));
+                key_meta.push((ARROW_EXTENSION_METADATA_META_KEY, "pkey"));
+            }
+            HintSchema {
+                fields: vec![hint_field(
+                    "m",
+                    HintType::Map(
+                        Box::new(hint_field(
+                            entries_name,
+                            HintType::Struct(vec![
+                                hint_field(key_name, HintType::Ir(key_ty), &key_meta),
+                                hint_field(val_name, HintType::Ir(IrType::Int64), &[]),
+                            ]),
+                            &entries_meta,
+                        )),
+                        false,
+                    ),
+                    &map_meta,
+                )],
+                metadata: BTreeMap::new(),
+            }
+        };
+
+        // 1. Matching `key`/`value` names preserve both entries and map extensions even when the
+        //    entries slot itself uses Arrow's `"entries"` name vs Parquet's `"key_value"`.
+        let embedded = make_map_hint(
+            "entries",
+            "key",
+            "value",
+            IrType::Utf8,
+            Some("emb.map"),
+            Some("emb.pair"),
+            Some("emb.key"),
+            "emb",
+        );
+        let mapped = parquet_to_schema_with_hints(
+            &pq_schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&embedded),
+            None,
+        )
+        .unwrap();
+        let f = &mapped.schema().fields()[0];
+        assert_eq!(
+            f.metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("emb.map")
+        );
+        let IrType::Map(ir_map) = f.data_type() else {
+            panic!("expected Map");
+        };
+        assert_eq!(
+            ir_map
+                .entries_meta
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("emb.pair")
+        );
+        assert_eq!(
+            ir_map
+                .key
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("emb.key")
+        );
+
+        // 2. Explicit hint with custom key/value names and explicit extensions drops the explicit
+        //    entries/map extensions without resurrecting embedded extensions, while still applying
+        //    the key's own type/extension and merging general metadata.
+        let explicit_renamed_ext = make_map_hint(
+            "entries",
+            "custom_key",
+            "custom_value",
+            IrType::Utf8View,
+            Some("exp.map"),
+            Some("exp.pair"),
+            Some("exp.key"),
+            "exp",
+        );
+        let mapped = parquet_to_schema_with_hints(
+            &pq_schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&embedded),
+            Some(&explicit_renamed_ext),
+        )
+        .unwrap();
+        let f = &mapped.schema().fields()[0];
+        assert!(!f.metadata().contains_key(ARROW_EXTENSION_NAME_META_KEY));
+        assert!(!f.metadata().contains_key(ARROW_EXTENSION_METADATA_META_KEY));
+        assert_eq!(f.metadata().get("map.tag").map(String::as_str), Some("exp"));
+        let IrType::Map(ir_map) = f.data_type() else {
+            panic!("expected Map");
+        };
+        assert!(
+            !ir_map
+                .entries_meta
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert!(
+            !ir_map
+                .entries_meta
+                .contains_key(ARROW_EXTENSION_METADATA_META_KEY)
+        );
+        assert_eq!(
+            ir_map.entries_meta.get("entries.tag").map(String::as_str),
+            Some("exp")
+        );
+        assert_eq!(ir_map.key.name(), "key");
+        assert_eq!(ir_map.value.name(), "value");
+        assert_eq!(ir_map.key.data_type(), &IrType::Utf8View);
+        assert_eq!(
+            ir_map
+                .key
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("exp.key")
+        );
+
+        // 3. Explicit hint with custom key/value names and NO explicit container extension keeps
+        //    compatible embedded entries/map extensions when key/value storage types stay unchanged.
+        let explicit_renamed_plain = make_map_hint(
+            "entries",
+            "custom_key",
+            "custom_value",
+            IrType::Utf8,
+            None,
+            None,
+            None,
+            "plain",
+        );
+        let mapped = parquet_to_schema_with_hints(
+            &pq_schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&embedded),
+            Some(&explicit_renamed_plain),
+        )
+        .unwrap();
+        let f = &mapped.schema().fields()[0];
+        assert_eq!(
+            f.metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("emb.map")
+        );
+        let IrType::Map(ir_map) = f.data_type() else {
+            panic!("expected Map");
+        };
+        assert_eq!(
+            ir_map
+                .entries_meta
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("emb.pair")
+        );
+
+        // 4. Embedded-only hint whose key/value names differ from Parquet's drops embedded
+        //    entries/map extensions while keeping leaf key extension and general metadata.
+        let embedded_renamed = make_map_hint(
+            "entries",
+            "key",
+            "custom_value",
+            IrType::Utf8,
+            Some("emb.map"),
+            Some("emb.pair"),
+            Some("emb.key"),
+            "emb2",
+        );
+        let mapped = parquet_to_schema_with_hints(
+            &pq_schema,
+            None,
+            &ReadSchemaOptions::default(),
+            Some(&embedded_renamed),
+            None,
+        )
+        .unwrap();
+        let f = &mapped.schema().fields()[0];
+        assert!(!f.metadata().contains_key(ARROW_EXTENSION_NAME_META_KEY));
+        assert_eq!(
+            f.metadata().get("map.tag").map(String::as_str),
+            Some("emb2")
+        );
+        let IrType::Map(ir_map) = f.data_type() else {
+            panic!("expected Map");
+        };
+        assert!(
+            !ir_map
+                .entries_meta
+                .contains_key(ARROW_EXTENSION_NAME_META_KEY)
+        );
+        assert_eq!(
+            ir_map
+                .key
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_META_KEY)
+                .map(String::as_str),
+            Some("emb.key")
         );
     }
 }

@@ -5427,3 +5427,198 @@ fn schema_extension_preservation_end_to_end_int96_binary_as_string_dict_and_uuid
         f_toggled.arrow_schema().as_ref()
     );
 }
+
+#[test]
+fn schema_map_entry_names_and_container_slot_name_policy_end_to_end() {
+    use arrow_array::{ArrayRef, Int64Array, ListArray, MapArray, StructArray};
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::Fields;
+
+    let ext = |name: &str, payload: &str, keep: &str| {
+        HashMap::from([
+            ("ARROW:extension:name".to_owned(), name.to_owned()),
+            ("ARROW:extension:metadata".to_owned(), payload.to_owned()),
+            ("keep".to_owned(), keep.to_owned()),
+        ])
+    };
+
+    let entries_field = Arc::new(
+        Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Int64, false),
+                Field::new("value", DataType::Int64, true),
+            ])),
+            false,
+        )
+        .with_metadata(ext("emb.pair", "ep", "e_emb")),
+    );
+    let list_item_field = Arc::new(Field::new("item", DataType::Int64, true));
+    let write_schema = Arc::new(Schema::new(vec![
+        Field::new("m", DataType::Map(Arc::clone(&entries_field), false), true)
+            .with_metadata(ext("emb.map", "em", "m_emb")),
+        Field::new("l", DataType::List(Arc::clone(&list_item_field)), true)
+            .with_metadata(ext("emb.list", "el", "l_emb")),
+    ]));
+
+    let map_entries = StructArray::try_new(
+        Fields::from(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("value", DataType::Int64, true),
+        ]),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(10), Some(20)])) as ArrayRef,
+        ],
+        None,
+    )
+    .unwrap();
+    let map_arr = MapArray::try_new(
+        Arc::clone(&entries_field),
+        OffsetBuffer::new(vec![0, 2].into()),
+        map_entries,
+        None,
+        false,
+    )
+    .unwrap();
+    let list_arr = ListArray::try_new(
+        Arc::clone(&list_item_field),
+        OffsetBuffer::new(vec![0, 2].into()),
+        Arc::new(Int64Array::from(vec![Some(7), Some(8)])),
+        None,
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&write_schema),
+        vec![
+            Arc::new(map_arr) as ArrayRef,
+            Arc::new(list_arr) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    // Write without embedded ARROW:schema first (Parquet `key_value`/`key`/`value` + `element`)
+    // and also with embedded ARROW:schema (testing non-resurrection).
+    let mut writer_plain = par1_arrow::writer::ParquetWriter::try_new_with(
+        Vec::new(),
+        Arc::clone(&write_schema),
+        par1_arrow::writer::WriteOptions::new().with_embed_arrow_schema(false),
+    )
+    .unwrap();
+    writer_plain.write(&batch).unwrap();
+    let (_, raw_plain) = writer_plain.finish_into_inner().unwrap();
+    let bytes_plain = Bytes::from(raw_plain);
+
+    let mut writer_emb = par1_arrow::writer::ParquetWriter::try_new_with(
+        Vec::new(),
+        Arc::clone(&write_schema),
+        par1_arrow::writer::WriteOptions::new().with_embed_arrow_schema(true),
+    )
+    .unwrap();
+    writer_emb.write(&batch).unwrap();
+    let (_, raw_emb) = writer_emb.finish_into_inner().unwrap();
+    let bytes_emb = Bytes::from(raw_emb);
+
+    let matching_hint = Arc::new(Schema::new(vec![
+        Field::new(
+            "m",
+            DataType::Map(
+                Arc::new(
+                    Field::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            Field::new("key", DataType::Int64, false),
+                            Field::new("value", DataType::Int64, true),
+                        ])),
+                        false,
+                    )
+                    .with_metadata(ext("example.pair", "pp", "e_match")),
+                ),
+                false,
+            ),
+            true,
+        )
+        .with_metadata(ext("example.map", "pm", "m_match")),
+        Field::new(
+            "l",
+            DataType::List(Arc::new(Field::new("custom_item", DataType::Int64, true))),
+            true,
+        )
+        .with_metadata(ext("example.list", "pl", "l_match")),
+    ]));
+
+    let renamed_kv_hint = Arc::new(Schema::new(vec![
+        Field::new(
+            "m",
+            DataType::Map(
+                Arc::new(
+                    Field::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            Field::new("custom_key", DataType::Int64, false),
+                            Field::new("custom_value", DataType::Int64, true),
+                        ])),
+                        false,
+                    )
+                    .with_metadata(ext("example.pair", "pp", "e_ren")),
+                ),
+                false,
+            ),
+            true,
+        )
+        .with_metadata(ext("example.map", "pm", "m_ren")),
+    ]));
+
+    // 1. Matching key/value names keep both map and entries extensions; List element slot name
+    //    differences (`custom_item` vs `element`) also keep the list extension.
+    let f_match = ParquetFile::open(&bytes_plain, OpenOptions::default())
+        .unwrap()
+        .with_schema_hint(matching_hint)
+        .unwrap();
+    let b_match = drive_arrow_blocking(
+        f_match.scan(ScanOptions::new()).unwrap(),
+        bytes_plain.clone(),
+    );
+    let schema_match = b_match[0].schema();
+    assert_eq!(schema_match.as_ref(), f_match.arrow_schema().as_ref());
+    assert_eq!(
+        schema_match.field(0).extension_type_name(),
+        Some("example.map")
+    );
+    let DataType::Map(entries_out, false) = schema_match.field(0).data_type() else {
+        panic!("expected Map");
+    };
+    assert_eq!(entries_out.extension_type_name(), Some("example.pair"));
+    assert_eq!(
+        schema_match.field(1).extension_type_name(),
+        Some("example.list")
+    );
+
+    // 2. Mismatched Map key/value names strip both `example.map` and `example.pair` on both plain
+    //    files and files with embedded extensions (never resurrecting `emb.map` / `emb.pair`).
+    for bytes in [bytes_plain, bytes_emb] {
+        let f_ren = ParquetFile::open(&bytes, OpenOptions::default())
+            .unwrap()
+            .with_schema_hint(Arc::clone(&renamed_kv_hint))
+            .unwrap();
+        let b_ren = drive_arrow_blocking(f_ren.scan(ScanOptions::new()).unwrap(), bytes);
+        let schema_ren = b_ren[0].schema();
+        assert_eq!(schema_ren.as_ref(), f_ren.arrow_schema().as_ref());
+        let map_field = schema_ren.field(0);
+        assert_eq!(map_field.extension_type_name(), None);
+        assert_eq!(map_field.extension_type_metadata(), None);
+        assert_eq!(
+            map_field.metadata().get("keep").map(String::as_str),
+            Some("m_ren")
+        );
+        let DataType::Map(entries_out, false) = map_field.data_type() else {
+            panic!("expected Map");
+        };
+        assert_eq!(entries_out.extension_type_name(), None);
+        assert_eq!(entries_out.extension_type_metadata(), None);
+        assert_eq!(
+            entries_out.metadata().get("keep").map(String::as_str),
+            Some("e_ren")
+        );
+    }
+}
