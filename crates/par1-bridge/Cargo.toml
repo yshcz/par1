@@ -1,0 +1,46 @@
+[package]
+name = "par1-bridge"
+version = { workspace = true }
+license = { workspace = true }
+description = "Safe language-neutral bridge for par1 bindings"
+repository = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+publish = false
+
+[lib]
+bench = false
+
+[features]
+default = []
+# Enable reading, writing, and the bundled compression codecs.
+full = ["reader", "writer", "codecs"]
+# Enable `par1-reader` re-exports, option parsers, sans-IO drivers, and recursive filter lowering.
+reader = ["dep:par1-reader"]
+# Enable `par1-writer` re-exports, option parsers, and `ChunkedWriteSink`.
+writer = ["dep:par1-writer"]
+# Enable all bundled compression codecs.
+codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+# Enable Snappy compression.
+snap = ["par1-reader?/snap", "par1-writer?/snap"]
+# Enable Brotli compression.
+brotli = ["par1-reader?/brotli", "par1-writer?/brotli"]
+# Enable LZ4 and LZ4_RAW compression.
+lz4 = ["par1-reader?/lz4", "par1-writer?/lz4"]
+# Enable Zstandard compression.
+zstd = ["par1-reader?/zstd", "par1-writer?/zstd"]
+# Enable GZIP with flate2's pure-Rust backend.
+flate2-rust_backend = ["par1-reader?/flate2-rust_backend", "par1-writer?/flate2-rust_backend"]
+# Enable GZIP with flate2's zlib-rs backend.
+flate2-zlib-rs = ["par1-reader?/flate2-zlib-rs", "par1-writer?/flate2-zlib-rs"]
+
+[dependencies]
+bytes = { workspace = true }
+par1-format = { workspace = true }
+par1-io = { workspace = true }
+par1-ir = { workspace = true }
+par1-reader = { workspace = true, optional = true }
+par1-writer = { workspace = true, optional = true }
+
+[lints]
+workspace = true

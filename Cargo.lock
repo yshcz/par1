@@ -1154,6 +1154,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "par1-bridge"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "par1-format",
+ "par1-io",
+ "par1-ir",
+ "par1-reader",
+ "par1-writer",
+]
+
+[[package]]
 name = "par1-compress"
 version = "0.2.0"
 dependencies = [
