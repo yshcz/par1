@@ -1,5 +1,8 @@
-//! Canonical zero-allocation borrowed selection views ([`SelectionView`]) and
-//! run iterators ([`SelectionRuns`]) over row windows and mask slices.
+//! Borrows the selected rows of a window without copying its mask.
+//!
+//! [`SelectionView`] represents an empty or fully selected window by its
+//! length alone. For a mixed window, callers can walk runs or individual
+//! positions using the original indices within the window.
 
 use std::ops::Range;
 

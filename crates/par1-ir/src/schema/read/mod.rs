@@ -1,11 +1,15 @@
-//! Unified mapping from Parquet schemas to [`ParquetField`] assembly trees.
+//! Maps a Parquet schema to an IR schema for reading.
 //!
-//! [`parquet_to_schema`] applies an optional exact-matched embedded
-//! [`HintSchema`] and [`ReadSchemaOptions`] without altering Parquet nesting or
-//! level assignments, while [`parquet_to_schema_with_hints`] layers an optional
-//! name-matched explicit [`HintSchema`] over an embedded hint.
-//! [`parquet_to_requested`] matches and validates a caller-chosen [`IrSchema`]
-//! by name, field id, or position.
+//! A [`SchemaMapping`] describes the output [`IrSchema`] and how to assemble
+//! its fields from Parquet leaf columns.
+//!
+//! - **Infer the schema from the file.** [`parquet_to_schema`] applies
+//!   optional embedded schema hints and [`ReadSchemaOptions`].
+//!   [`parquet_to_schema_with_hints`] also accepts caller-provided hints.
+//!   Compatible caller hints take precedence over embedded hints.
+//! - **Request a specific schema.** [`parquet_to_requested`] matches fields
+//!   by name, field ID, or position and returns an error if the file cannot
+//!   satisfy the request.
 
 mod hints;
 mod lookup;
@@ -64,14 +68,13 @@ pub struct ReadSchemaOptions {
     /// Interpret unannotated `BYTE_ARRAY` leaves as UTF-8 strings (preserving
     /// offset/view/dictionary shape).
     pub binary_as_string: bool,
-    /// Explicit override for `INT96` leaves. `Some` overrides any embedded
-    /// hint (even `Timestamp(Nanosecond, None)`); `None` defers to the hint
-    /// and otherwise defaults to `Timestamp(Nanosecond, None)`.
+    /// Sets the timestamp type for all `INT96` leaves. With `None`, each
+    /// leaf uses a compatible hint or defaults to `Timestamp(Nanosecond, None)`.
     pub int96: Option<Int96Timestamp>,
 }
 
-/// A lossless hint schema tree whose unsupported source types map to
-/// [`HintType::Unsupported`] so sibling hints remain active.
+/// A tree of preferred types and metadata. [`HintType::Unsupported`] lets
+/// a source schema keep a field's position even if its type has no IR equivalent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HintSchema {
     /// Top-level field hints.
@@ -121,13 +124,11 @@ pub enum HintType {
     Map(Box<HintField>, bool),
     /// Source type with no IR counterpart; ignored without discarding siblings.
     Unsupported,
-    /// Source-only field (such as a virtual column) excluded from physical
-    /// matching.
+    /// A field present only in the source schema, such as a virtual column.
     ///
-    /// Ignored during name lookup so it never collides with same-named
-    /// physical siblings, while marking the enclosing struct's declared
-    /// storage shape as altered so container extensions are invalidated
-    /// rather than matched against the narrower physical struct.
+    /// The reader skips this field when matching names. Its presence still
+    /// matters for extensions on the parent struct, whose declared type
+    /// includes the missing field.
     Excluded,
 }
 
@@ -557,11 +558,10 @@ impl SchemaMapping {
     }
 }
 
-/// Resolves `schema` with optional footer key-value metadata, mapping
-/// `options`, and an optional exact-matched embedded-schema `hint`.
+/// Infers an IR schema from a Parquet schema and optional footer metadata.
 ///
-/// Equivalent to calling [`parquet_to_schema_with_hints`] with `hint` as the
-/// embedded hint and no explicit hint.
+/// The optional `hint` represents the schema embedded in the file. Use
+/// [`parquet_to_schema_with_hints`] to supply a separate hint from the caller.
 ///
 /// # Errors
 ///
@@ -576,40 +576,26 @@ pub fn parquet_to_schema(
     parquet_to_schema_with_hints(schema, key_value_metadata, options, hint, None)
 }
 
-/// Resolves `schema` with optional footer key-value metadata, mapping
-/// `options`, an optional exact-matched `embedded_hint`, and an optional
-/// name-matched `explicit_hint`.
+/// Infers an IR schema using hints from the file and the caller.
 ///
-/// `embedded_hint` applies at the root and within nested structs only when
-/// field counts, names, and order match one-to-one. `explicit_hint` matches
-/// fields by unique name at the root and within nested structs so partial,
-/// reordered, or superset hints still apply to uniquely matching fields while
-/// ambiguous duplicate names are ignored.
+/// The reader matches hints at the root and inside each struct.
 ///
-/// At every field and for top-level schema metadata, precedence is:
+/// - The embedded hint must match the field count, names, and order.
+/// - The caller's explicit hint matches by unique name. It can omit, add,
+///   or reorder fields. The reader skips ambiguous names.
 ///
-/// 1. Authoritative Parquet metadata (Thrift `PARQUET:field_id`, `TIME`
-///    `adjusted_to_utc` reconciliation against Parquet's `isAdjustedToUTC`
-///    flag, and footer key-value metadata other than `ARROW:schema`).
-/// 2. Compatible `explicit_hint` type and metadata.
-/// 3. Compatible `embedded_hint` type and metadata.
-/// 4. Default Parquet-to-IR mapping.
+/// For each field, a compatible explicit hint takes priority over a compatible
+/// embedded hint. If neither applies, the reader uses the default Parquet
+/// mapping. [`ReadSchemaOptions`] can then override the inferred type.
 ///
-/// Arrow extension annotations ([`ARROW_EXTENSION_NAME_META_KEY`] and
-/// [`ARROW_EXTENSION_METADATA_META_KEY`]) are selected atomically and kept
-/// only when the declaring layer's Arrow storage type matches the final
-/// resolved output type after [`ReadSchemaOptions`] run; an explicit
-/// extension invalidated by type options or container shape differences is
-/// dropped without resurrecting an embedded extension, and orphan extension
-/// payloads without a name are ignored. For nested containers, storage
-/// compatibility compares struct child names/order and map entry `key`/`value`
-/// field names, while intentionally ignoring List element slot names (such as
-/// `"item"` vs `"element"`) and Map entries slot names (such as `"entries"` vs
-/// `"key_value"`) as well as nested nullability.
+/// Metadata follows the same precedence, with Parquet field IDs, the
+/// `TIME` annotation's UTC flag, and footer entries other than `ARROW:schema`
+/// taking priority over both hints.
 ///
-/// Incompatible, [`HintType::Unsupported`], or [`HintType::Excluded`] field
-/// hints are ignored locally so lower-precedence hints or defaults remain
-/// intact. [`ReadSchemaOptions`] apply after hint type resolution.
+/// An Arrow extension name and its metadata always come from the same hint.
+/// The reader drops the extension if the final type cannot store it. For
+/// example, changing `Utf8` to `Utf8View` drops an extension declared for
+/// `Utf8`. Dropping an explicit extension does not restore an embedded one.
 ///
 /// # Errors
 ///
@@ -657,8 +643,9 @@ pub fn parquet_to_schema_with_hints(
     ))
 }
 
-/// Resolves `schema` against a caller-specified `requested` schema matched via
-/// `matching`.
+/// Maps the requested fields to the Parquet schema by name, field ID, or
+/// position. The result follows the requested field order, names, types,
+/// and metadata. The reader validates each field without applying hints.
 ///
 /// # Errors
 ///

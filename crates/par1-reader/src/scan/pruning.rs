@@ -1,6 +1,11 @@
-//! Zero-I/O virtual-column pruning, row-group statistics pruning, Split Block
-//! Bloom Filter lookahead and probing, lazy page-index loading, and page-level
-//! pruning for [`ParquetScan`].
+//! Narrows the rows a scan needs to read.
+//!
+//! First check positions in the file and any available row group
+//! statistics. These checks need only the footer, so they can also
+//! bound [`ParquetScan::planned_row_range`] without issuing requests.
+//!
+//! During polling, Bloom filters can rule out additional groups and page
+//! indexes can narrow the selection within each surviving group.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -136,46 +141,30 @@ pub(super) enum PagePruneOutcome {
 }
 
 impl ParquetScan {
-    /// Returns a conservative zero-I/O bounding span `[min_start, max_end)` in
-    /// 0-based file-global row coordinates covering all remaining unstarted row
-    /// groups in the scan plan that survive [`Rows`](crate::Rows) selection,
-    /// zero-I/O virtual-column pruning, and (when
-    /// [`PruningOptions::row_group_stats`](crate::PruningOptions::row_group_stats)
-    /// is enabled) physical row-group statistics pruning, or `Ok(None)` when
-    /// zero remaining rows can be emitted.
+    /// Returns the range of file row numbers still covered by the scan plan,
+    /// or `None` if the plan has no candidate rows.
     ///
-    /// Coordinates are always 0-based file-global row indices (`0..file_rows`)
-    /// matching [`Rows::range`](crate::Rows::range), unaffected by any
-    /// [`VirtualColumn::RowNumber`](crate::VirtualColumn::RowNumber) offset.
-    /// The returned range is a single contiguous envelope spanning the earliest
-    /// surviving planned row to one past the latest surviving planned row
-    /// across remaining unstarted row groups (so gaps between surviving row
-    /// groups or sparse selections are included within `[min_start, max_end)`).
+    /// Call this before polling to bound the rows the scan might return.
+    /// For example, selecting rows `2` and `9` gives `2..10`, including the gap.
+    /// The bounds use the same zero-based positions as [`Rows::range`](crate::Rows::range),
+    /// even if a virtual row number has an offset. Filters, the scan offset,
+    /// and the limit can further reduce the result.
     ///
-    /// Zero-I/O virtual-column pruning (static virtual predicates and dynamic
-    /// virtual snapshots) and static contradiction folding apply regardless of
-    /// [`PruningOptions::row_group_stats`](crate::PruningOptions::row_group_stats),
-    /// while physical column-chunk statistics pruning requires
-    /// `row_group_stats == true`.
+    /// During a scan, a row group waiting for I/O may still be in the plan.
+    /// Once a group leaves the plan, its buffered rows no longer contribute
+    /// to the range. Use [`Self::poll_batch`] to tell when the scan is done.
     ///
-    /// Performs strictly zero storage I/O. Under
-    /// [`FooterMode::Lazy`](crate::FooterMode::Lazy), scans with no physical
-    /// statistics filters (for example [`Rows`](crate::Rows) and/or virtual
-    /// filters only) or with `row_group_stats == false` decode zero column
-    /// chunks while still narrowing the span via virtual-column predicates;
-    /// physical statistics filters decode only filter-column chunks for entries
-    /// surviving virtual pruning. If decoding a physical column chunk fails
-    /// while evaluating a later row group, that row group is conservatively
-    /// treated as surviving so limited scans do not fail prematurely;
-    /// [`Self::poll_batch`] surfaces the error if that row group is reached.
+    /// This method performs no storage I/O. It uses row selections and
+    /// virtual predicates even when physical statistics are disabled.
+    /// With [`PruningOptions::row_group_stats`](crate::PruningOptions::row_group_stats) enabled,
+    /// a lazy footer may also decode metadata for physical filter columns.
+    /// If that fails, the group stays in the range. Polling reports the
+    /// error if the scan reaches that group.
     ///
-    /// The returned span is a sound superset of all remaining unstarted planned
-    /// rows: non-zero `OFFSET`/`LIMIT`, Bloom filters, page indexes, and
-    /// row-level filters may further narrow emitted rows. Fails with
-    /// [`ParquetErrorKind::General`](par1_format::errors::ParquetErrorKind::General)
-    /// if the scan has already failed, if a planned row group has a negative
-    /// row count, if cumulative row counts overflow `u64`, or if active
-    /// virtual-column filter coordinates cannot be resolved or overflow `i64`.
+    /// # Errors
+    ///
+    /// Returns an error if the scan has failed, a required row count is
+    /// invalid, or a row position or virtual value cannot be represented.
     pub fn planned_row_range(&self) -> Result<Option<Range<u64>>> {
         if matches!(self.active, ScanPhase::Failed(_)) {
             return Err(ParquetError::general("The read failed already"));

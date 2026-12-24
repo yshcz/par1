@@ -1,15 +1,14 @@
-//! Conversion of a Parquet schema into an Arrow schema and nested assembly
-//! plan ([`ArrowSchemaMapping`]), delegated to [`par1_ir::schema::read`].
+//! Maps a Parquet schema to Arrow fields for reading.
 //!
-//! - Use [`parquet_to_arrow`] to derive an Arrow schema from a Parquet
-//!   [`SchemaDescriptor`] and optional footer key-value metadata, optionally
-//!   incorporating an embedded `ARROW:schema` IPC hint when the `ipc` feature
-//!   is enabled.
-//! - Use [`parquet_to_arrow_requested`] to map a Parquet schema onto a
-//!   caller-supplied Arrow schema matched by [`FieldMatching`] (`Name`,
-//!   `FieldId`, or `Position`).
-//! - Use [`decode_arrow_schema`] to decode an `ARROW:schema` metadata value
-//!   directly (requires the `ipc` feature).
+//! An [`ArrowSchemaMapping`] describes the output schema and the Parquet
+//! columns needed to assemble each field.
+//!
+//! - [`parquet_to_arrow`] infers types from the file. With the `ipc` feature,
+//!   it can use the embedded `ARROW:schema` as a hint.
+//! - [`parquet_to_arrow_requested`] validates a caller's output schema by
+//!   name, field ID, or position.
+//!
+//! Use [`decode_arrow_schema`] to inspect the embedded schema directly.
 
 mod embedded;
 
@@ -351,17 +350,15 @@ pub(crate) fn embedded_hint_schema(key_values: &[KeyValue]) -> Option<ir_read::H
     hint_schema_from_arrow(&embedded).ok()
 }
 
-/// Derives an Arrow schema and [`ArrowSchemaMapping`] from Parquet `schema`
-/// and optional footer `key_value_metadata` under `options`.
+/// Infers Arrow fields from the Parquet schema and footer metadata.
 ///
-/// When [`ArrowSchemaOptions::use_embedded_arrow_schema`] is `true` and the
-/// `ipc` feature is enabled, the last `ARROW:schema` entry in
-/// `key_value_metadata` is decoded and applied as a type/metadata hint
-/// wherever it is compatible with `schema`; incompatible or malformed hints
-/// are ignored, and any `parquet.virtual.*` extension metadata carried by
-/// embedded fields is stripped so physical columns are never tagged as
-/// virtual. The returned [`ArrowSchemaMapping`] provides the resolved Arrow
-/// schema, per-field [`ParquetField`] assembly trees, and leaf lookup methods.
+/// With `ipc` and [`ArrowSchemaOptions::use_embedded_arrow_schema`] enabled,
+/// the reader treats the last `ARROW:schema` entry as a hint. It ignores
+/// malformed schemas and incompatible hints. It also strips any
+/// `parquet.virtual.*` annotations from stored fields.
+///
+/// The returned [`ArrowSchemaMapping`] records how to assemble each Arrow
+/// field from the Parquet leaf columns.
 pub fn parquet_to_arrow(
     schema: &SchemaDescriptor,
     key_value_metadata: Option<&[KeyValue]>,
@@ -384,17 +381,14 @@ pub fn parquet_to_arrow(
     ArrowSchemaMapping::from_ir(mapping)
 }
 
-/// Maps Parquet `schema` onto a caller-supplied `requested` Arrow schema,
-/// matching columns according to `matching` ([`FieldMatching::Name`],
-/// [`FieldMatching::FieldId`], or [`FieldMatching::Position`]).
+/// Maps a requested Arrow schema to file columns using [`FieldMatching`].
 ///
-/// Supports projecting a subset of fields, renaming fields (when matching by
-/// `FieldId` or `Position`), and requesting compatible Arrow representations
-/// (such as `Utf8View` for Parquet UTF-8 columns). Returns
-/// [`ParquetErrorKind::InvalidInput`] if `requested` contains any top-level or
-/// nested `parquet.virtual.*` virtual column field, or if a requested field
-/// cannot be matched or has an Arrow type incompatible with the underlying
-/// Parquet column.
+/// The request can select a subset of fields, rename them when matching
+/// by ID or position, and choose compatible types such as `Utf8View` for
+/// a Parquet string.
+///
+/// Missing or incompatible fields return [`ParquetErrorKind::InvalidInput`].
+/// The same applies to `parquet.virtual.*` fields at any nesting depth.
 pub fn parquet_to_arrow_requested(
     schema: &SchemaDescriptor,
     requested: &Schema,

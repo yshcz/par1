@@ -14,28 +14,39 @@
 //! per-column-chunk Thrift decoding until first use. Clone [`ParquetFile`] and
 //! call [`ParquetFile::scan`] to run concurrent scans of the same file.
 //!
-//! Each scan configures [`Columns`], [`Rows`], [`Filter`] predicates, offset,
-//! limit, and batch sizing through [`ScanOptions`]. Selection, filtering, and
-//! slicing apply in order: [`Rows`] selects original file rows or explicit
-//! physical row groups first, [`Filter`] predicates run conjunctively on those
-//! rows, and [`ScanOptions::with_offset`] / [`ScanOptions::with_limit`] slice
-//! the surviving rows.
+//! Use [`ScanOptions`] to choose what each scan returns.
 //!
-//! Statistics, Bloom filters, and page indexes can rule out whole row groups
-//! or pages before fetching column data ([`StatisticsTrustPolicy::SpecCompliant`]
-//! ignores unreliable bounds from legacy writers; choose a policy for custom
-//! pruning with [`StatisticsConverter::with_trust_policy`]). Within a
-//! surviving row group, execution advances in bounded row windows
-//! ([`ScanOptions::with_window_bytes`]): filter columns evaluate against
-//! dictionary pages, definition levels, or encoded values for a window first,
-//! eliminating non-matching rows before payload columns decode or fetch, and
-//! surviving rows coalesce up to [`ScanOptions::with_batch_size`] and
-//! [`ScanOptions::with_batch_bytes`]. [`FetchPolicy`] chooses between fetching
-//! all needed columns of a row group in one round ([`FetchPolicy::RowGroup`]),
-//! fetching filter columns first and requesting only surviving payload pages
-//! through the `OffsetIndex` ([`FetchPolicy::FilterFirst`]), or deciding per
-//! row group from [`IoHints`] and observed selectivity
-//! ([`FetchPolicy::Adaptive`], the default).
+//! 1. [`Rows`] selects original file rows or schedules row groups in the
+//!    order you specify.
+//! 2. The reader keeps rows that pass every enabled [`Filter`].
+//! 3. [`ScanOptions::with_offset`] skips matching rows and
+//!    [`ScanOptions::with_limit`] caps the result.
+//!
+//! [`Columns`] selects the file columns to return. To keep the original
+//! position of each row, append a [`VirtualColumn`]. To filter by position
+//! without including it in the output, use [`row_number`] or [`row_group_index`].
+//!
+//! # How the reader skips work
+//!
+//! The reader can check row positions using footer counts alone. For
+//! stored columns it can use statistics, Bloom filters, and page indexes
+//! to skip groups or pages. [`StatisticsTrustPolicy::SpecCompliant`] ignores
+//! unreliable bounds from legacy writers.
+//!
+//! Within a group, the reader evaluates filters on a window of rows at a
+//! time and combines surviving rows into batches. [`ScanOptions::with_window_bytes`]
+//! controls the work per window. [`ScanOptions::with_batch_size`] and
+//! [`ScanOptions::with_batch_bytes`] control the output batches.
+//!
+//! [`FetchPolicy`] determines when the reader requests column data.
+//!
+//! - [`FetchPolicy::RowGroup`] requests the needed columns together.
+//! - [`FetchPolicy::FilterFirst`] reads filter columns first and can use
+//!   the offset index to fetch only pages containing surviving rows.
+//! - [`FetchPolicy::Adaptive`], the default, decides per group using
+//!   [`IoHints`] and the fraction of rows that passed earlier filters.
+//!
+//! # Driving a scan
 //!
 //! [`ParquetScan`] requests byte ranges through [`IoRequest`] without owning
 //! a storage handle or async runtime. Attach a storage driver via

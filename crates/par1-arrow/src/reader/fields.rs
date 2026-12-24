@@ -45,25 +45,25 @@ impl SchemaOptions {
         Self::default()
     }
 
-    /// Follow the Arrow schema embedded in the file's `ARROW:schema` metadata
-    /// when present (default: `true`).
+    /// Uses compatible types and metadata from the file's `ARROW:schema`
+    /// when the `ipc` feature is enabled. On by default.
     ///
-    /// Requires the `ipc` feature; when `ipc` is disabled, embedded schemas
-    /// are ignored and Arrow types are derived from the Parquet schema alone.
+    /// Turning this off still allows explicit hints through
+    /// [`ParquetFile::with_schema_hint`].
     pub fn with_use_embedded_arrow_schema(mut self, use_embedded_arrow_schema: bool) -> Self {
         self.use_embedded_arrow_schema = use_embedded_arrow_schema;
         self
     }
 
-    /// Reads strings and binaries as `Utf8View` and `BinaryView` (default:
-    /// `false`).
+    /// Reads strings and binary values as `Utf8View` and `BinaryView` after
+    /// applying schema hints. Dictionary types stay unchanged. Off by default.
     pub fn with_force_view_types(mut self, force_view_types: bool) -> Self {
         self.force_view_types = force_view_types;
         self
     }
 
-    /// Reads a `BYTE_ARRAY` without a string annotation as a string, checked
-    /// by [`Self::utf8_mode`] (default: `false`).
+    /// Reads unannotated `BYTE_ARRAY` columns as strings, including values
+    /// in a dictionary. [`Self::utf8_mode`] controls validation. Off by default.
     pub fn with_binary_as_string(mut self, binary_as_string: bool) -> Self {
         self.binary_as_string = binary_as_string;
         self
@@ -75,15 +75,12 @@ impl SchemaOptions {
         self
     }
 
-    /// Overrides the unit of `INT96` timestamps (default when unset:
-    /// nanoseconds).
+    /// Sets the unit for every `INT96` timestamp.
     ///
-    /// When neither this nor [`Self::with_int96_timezone`] is called, a schema
-    /// hint (embedded Arrow schema or [`ParquetFile::with_schema_hint`])
-    /// determines the unit and timezone of each `INT96` leaf when present,
-    /// falling back to `Timestamp(Nanosecond, None)`. Calling this with any
-    /// unit (including [`TimeUnit::Nanosecond`]) or setting a timezone
-    /// overrides the hint for every `INT96` leaf.
+    /// By default, each column uses the unit and timezone from a compatible
+    /// schema hint, falling back to nanoseconds with no timezone. Setting
+    /// either the unit or [`timezone`](Self::with_int96_timezone) overrides
+    /// both parts of the hint. The omitted part takes its default value.
     pub fn with_int96_time_unit(mut self, int96_time_unit: TimeUnit) -> Self {
         self.int96_time_unit = Some(int96_time_unit);
         self
@@ -129,15 +126,10 @@ impl SchemaOptions {
         self.int96_time_unit.unwrap_or(TimeUnit::Nanosecond)
     }
 
-    /// Explicit `INT96` time unit override, if set.
+    /// Returns the unit set by [`Self::with_int96_time_unit`], if any.
     ///
-    /// Distinguishes an omitted unit (`None`) from an explicit
-    /// [`Self::with_int96_time_unit`] call (including
-    /// `Some(TimeUnit::Nanosecond)`). When both this override and
-    /// [`Self::int96_timezone`] are `None`, `INT96` defers to a compatible
-    /// schema hint before defaulting to [`TimeUnit::Nanosecond`]; if
-    /// [`Self::int96_timezone`] is set while the unit is `None`, the `INT96`
-    /// override is active with [`TimeUnit::Nanosecond`].
+    /// `None` allows a schema hint to supply the unit unless a timezone
+    /// was set. Setting only the timezone selects nanoseconds.
     pub fn int96_time_unit_override(&self) -> Option<TimeUnit> {
         self.int96_time_unit
     }
@@ -607,21 +599,20 @@ impl ParquetFile {
         }
     }
 
-    /// Remaps the file to a caller-supplied Arrow `schema`, retaining the
-    /// underlying footer and page indexes without copying them.
+    /// Returns a new view of the file with the specified Arrow output schema.
     ///
-    /// Columns are matched against the Parquet schema using the
-    /// [`FieldMatching`] strategy configured in
-    /// [`SchemaOptions::with_field_matching`] (`Name`, `FieldId`, or
-    /// `Position`). Returns
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// if `schema` contains any top-level or nested `parquet.virtual.*`
-    /// virtual column field (register virtual columns via
-    /// [`ScanOptions::with_virtual_column`](super::ScanOptions::with_virtual_column)
-    /// or
-    /// [`ScanOptions::with_virtual_columns`](super::ScanOptions::with_virtual_columns)
-    /// instead), or if a requested field or Arrow type cannot be mapped from
-    /// the file.
+    /// Use this when the output must have particular fields, types, or names.
+    /// [`SchemaOptions::with_field_matching`] controls how the reader finds
+    /// each field. For example, matching by field ID lets you rename columns.
+    /// The reader reuses the footer and page indexes and validates the request
+    /// against the original Parquet schema. Inference hints do not apply.
+    ///
+    /// An unmatched or incompatible field fails the request. A
+    /// `parquet.virtual.*` field anywhere in the schema also returns
+    /// `InvalidInput`. Add virtual columns to the scan with
+    /// [`ScanOptions::with_virtual_column`](super::ScanOptions::with_virtual_column).
+    ///
+    /// For optional type and metadata preferences, use [`Self::with_schema_hint`].
     pub fn with_requested_schema(&self, schema: SchemaRef) -> Result<Self> {
         reject_virtual_columns_in_schema(&schema)?;
         let requested = schema_from_arrow(&schema).map_err(|error| {
@@ -639,41 +630,27 @@ impl ParquetFile {
         )
     }
 
-    /// Remaps the file's Parquet schema using `hint` as a non-binding Arrow
-    /// type and metadata hint, retaining the underlying footer, page indexes,
-    /// and [`SchemaOptions`] without copying them.
+    /// Returns a new view of the file with preferred Arrow types and metadata.
     ///
-    /// Unlike [`Self::with_requested_schema`], this preserves the file's
-    /// Parquet schema structure and matches fields in `hint` by unique name at
-    /// the root and within nested structs. Partial, reordered, and superset
-    /// (evolved) table schemas apply to uniquely matching fields, while extra
-    /// fields, missing fields, ambiguous duplicate names, incompatible field
-    /// types, and unsupported Arrow subtrees (such as unions) are ignored
-    /// locally without affecting sibling fields.
+    /// Use this when a table schema covers several versions of a file.
+    /// For example, a hint can request `Utf8View` for `city` and include a
+    /// new column `country`. An older file with only `city` can still use the
+    /// view type. The hint adds no columns and preserves file order.
     ///
-    /// Entries carrying `parquet.virtual.*` extension metadata are excluded
-    /// from top-level and nested structs before physical matching (and stripped
-    /// from container element and map slots) so virtual columns in a table
-    /// schema never disrupt matching or attach virtual metadata to physical
-    /// Parquet columns.
+    /// At the root and inside each struct, fields match by unique name.
+    /// The reader skips ambiguous names, incompatible types, and virtual
+    /// fields. For each file field it tries these sources in order.
     ///
-    /// At every field and for top-level schema metadata, precedence is:
+    /// 1. A compatible field from `hint`.
+    /// 2. A compatible field from `ARROW:schema` if `ipc` and
+    ///    [`SchemaOptions::use_embedded_arrow_schema`] are enabled.
+    /// 3. The default type for the Parquet field.
     ///
-    /// 1. Authoritative Parquet metadata (Thrift `PARQUET:field_id` values and
-    ///    footer key-value metadata other than `ARROW:schema`).
-    /// 2. Compatible type and metadata from `hint` (for example `Utf8View` or
-    ///    `PARQUET:field_id` on files written without Thrift field ids).
-    /// 3. Compatible type and metadata from the file's embedded `ARROW:schema`,
-    ///    when [`SchemaOptions::use_embedded_arrow_schema`] is enabled and the
-    ///    `ipc` feature is active.
-    /// 4. Default Parquet-to-Arrow mapping.
-    ///
-    /// Unmentioned or incompatible fields in `hint` therefore keep any
-    /// underlying embedded `ARROW:schema` hints when enabled, and calling
-    /// `with_schema_hint` again replaces the previous explicit `hint` rather
-    /// than accumulating earlier calls. [`SchemaOptions`] (such as
-    /// [`SchemaOptions::force_view_types`]) remain active after hint
-    /// resolution.
+    /// Parquet field IDs and footer metadata take precedence over hints.
+    /// [`SchemaOptions`] can still override the inferred types. Each call
+    /// replaces the previous explicit hint and reuses the footer and page
+    /// indexes. Use [`Self::with_requested_schema`] to require a specific
+    /// output schema.
     pub fn with_schema_hint(&self, hint: SchemaRef) -> Result<Self> {
         let explicit = physical_hint_schema_from_arrow(&hint)?;
         let embedded = self

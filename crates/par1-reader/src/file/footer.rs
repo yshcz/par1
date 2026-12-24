@@ -217,32 +217,26 @@ impl ParquetFooter {
         }
     }
 
-    /// Selects row groups whose compressed byte midpoint falls within the
-    /// half-open byte range `[range.start, range.end)`.
+    /// Returns the indices of row groups whose byte midpoint falls in `range`.
     ///
-    /// A row group's midpoint is `start + compressed_size / 2` (integer floor
-    /// division), matching Parquet, Spark, and Iceberg split assignment so
-    /// contiguous disjoint byte ranges partition a file's row groups without
-    /// duplicates or gaps.
+    /// Use adjacent half-open ranges to divide a file among workers. A group
+    /// that spans a boundary goes to just one worker. For example, a group
+    /// starting at byte `80` with compressed size `40` has midpoint `100`,
+    /// so `0..100` skips it and `100..200` includes it.
     ///
-    /// - **Start offset**: In [`FooterMode::Eager`](crate::FooterMode::Eager)
-    ///   mode, when the schema has at least one column, the start offset is
-    ///   derived directly from column `0` (`dictionary_page_offset` when
-    ///   positive and less than `data_page_offset`, otherwise
-    ///   `data_page_offset`) at zero decode cost, ignoring broken
-    ///   `RowGroup.file_offset` values written by older Parquet writers. In
-    ///   [`FooterMode::Lazy`](crate::FooterMode::Lazy) mode (or for
-    ///   zero-column schemas), `RowGroup.file_offset` is used without decoding
-    ///   column chunks only when it is at least `4` (past the 4-byte `PAR1`
-    ///   header) and monotonic with respect to prior row groups' end offsets;
-    ///   otherwise the start offset falls back to column `0`.
-    /// - **Compressed size**: `RowGroup.total_compressed_size` is used directly
-    ///   when positive, or when zero for a zero-column or zero-row row group.
-    ///   Otherwise, the compressed span is computed as the checked sum of the
-    ///   row group's column-chunk `total_compressed_size` values. When the
-    ///   resolved start offset is already at or beyond `range.end`, summing
-    ///   column chunks is skipped because the midpoint cannot fall inside
-    ///   `range`.
+    /// The midpoint is `start + compressed_size / 2`, rounded down.
+    ///
+    /// - With an eager footer, the reader uses the first column's start
+    ///   when available, including an earlier dictionary page. A lazy
+    ///   footer can use the recorded group offset if it follows the file
+    ///   header and does not overlap the preceding groups. Otherwise the
+    ///   reader checks the first column.
+    /// - The reader uses the recorded compressed size if positive. Zero
+    ///   is also valid for groups with no columns or no rows. If needed,
+    ///   the reader sums the column sizes from the footer.
+    ///
+    /// This can decode column metadata in a lazy footer. It reads no page
+    /// data.
     pub fn row_groups_in_byte_range(&self, range: Range<u64>) -> Result<Vec<usize>> {
         const PARQUET_MAGIC_LEN: u64 = 4;
 
@@ -538,19 +532,15 @@ impl<'a> RowGroup<'a> {
         }
     }
 
-    /// Zero-based file-global starting row index of this row group (the sum of
-    /// preceding row groups' `num_rows`).
+    /// Returns the zero-based file position where this row group starts.
     ///
-    /// Computed lazily from row-group metadata without decoding column chunks
-    /// and cached on the [`ParquetFooter`] when every row group in the footer
-    /// has a valid starting offset. If a later row group has a negative row
-    /// count or overflows `i64`, falls back to computing only the prefix
-    /// `0..=self.index()`.
+    /// If the preceding groups contain 100 and 50 rows, this group starts
+    /// at row 150 even when the scan skips both earlier groups.
     ///
-    /// Fails with
-    /// [`ParquetErrorKind::General`](par1_format::errors::ParquetErrorKind::General)
-    /// if any row group in `0..=self.index()` has a negative row count or if
-    /// the sum of preceding row counts exceeds `i64::MAX`.
+    /// The footer caches offsets computed from row counts alone. If a
+    /// later group prevents caching, this method checks only the groups
+    /// through the current one. A negative row count in that prefix or
+    /// a starting position above `i64::MAX` returns an error.
     #[inline]
     pub fn row_index_offset(&self) -> Result<i64> {
         if let Ok(offsets) = self.footer.row_index_offsets() {

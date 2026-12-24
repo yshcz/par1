@@ -1,5 +1,8 @@
-//! Same-column conjunction (`self AND other`) across discrete ordered,
-//! floating-point, and byte-string [`CmpPred`] values.
+//! Combines predicates that must hold on the same column.
+//!
+//! For example, `x >= 10` and `x < 5` rule out every non-null value.
+//! The compiler can use such contradictions to skip work before it
+//! has any column statistics.
 
 use std::cmp::Ordering;
 

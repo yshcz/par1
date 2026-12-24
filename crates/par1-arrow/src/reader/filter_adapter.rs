@@ -1,6 +1,8 @@
-//! Arrow filter hook adapters bridging [`ArrayFilter`] and [`BatchFilter`]
-//! onto `par1-reader`'s native [`par1_reader::filter::ColumnFilter`] and
-//! [`par1_reader::filter::BatchFilter`] traits.
+//! Runs Arrow filter callbacks inside a native scan.
+//!
+//! [`ArrayFilter`] receives one Arrow array and [`BatchFilter`] receives
+//! the requested columns together. The adapter converts the returned
+//! Boolean array to a native selection mask. A null result drops the row.
 
 use std::sync::{Arc, OnceLock};
 

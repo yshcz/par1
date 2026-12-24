@@ -1,4 +1,19 @@
-//! Project a field tree onto a set of leaves.
+//! Projects a field tree onto the Parquet leaf columns selected for a read.
+//!
+//! For example, selecting only `user.name` from a struct with `name` and
+//! `email` keeps the `user` struct with just its `name` field.
+//!
+//! Each container determines which fields the reader keeps.
+//!
+//! - **Structs** keep the selected children in their original order.
+//! - **Lists** preserve their layout. Selecting `name` from a list of users
+//!   produces a list of structs containing just `name`.
+//! - **Maps** always keep the entire key. The reader keeps the selected
+//!   parts of the value, or the entire value if only key columns were selected.
+//!
+//! If projection changes a container's structure, the reader drops its Arrow
+//! extension and keeps its other metadata. Unchanged fields keep their
+//! extensions.
 
 use crate::schema::IrMap;
 use crate::schema::{IrField, IrType};

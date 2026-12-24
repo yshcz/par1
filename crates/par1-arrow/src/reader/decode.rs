@@ -15,30 +15,26 @@ use super::{
 };
 
 impl ParquetFile {
-    /// Creates an independent pull-driven Arrow [`ParquetScan`] bound to this
-    /// file with `options`, sharing the file's footer, Arrow schema, and
-    /// attached page indexes without performing storage I/O.
+    /// Creates an independent [`ParquetScan`] without reading from storage.
+    /// The scan shares this file's footer, schema mapping, and page indexes.
     ///
-    /// Drive the returned scan directly via [`ParquetScan::poll_batch`], or
-    /// attach a storage source via [`ParquetScan::into_reader`] or
-    /// [`ParquetScan::into_async_reader`].
+    /// Attach a source with [`ParquetScan::into_reader`] or
+    /// [`ParquetScan::into_async_reader`]. To handle I/O yourself, call
+    /// [`ParquetScan::poll_batch`].
     ///
-    /// Fails with
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// when `options` does not fit the file: a [`Columns`] selection or
-    /// [`Rows`] row group that does not exist, an out-of-bounds row index or
-    /// mismatched [`BooleanBuffer`](arrow_buffer::BooleanBuffer) mask length,
-    /// a [`VirtualColumn`] field with a mismatched
-    /// [`DataType`](arrow_schema::DataType) or invalid/mismatched
-    /// `parquet.virtual.*` extension metadata, an invalid [`Filter`] target or
-    /// scalar, or a zero [`ScanOptions::with_batch_size`],
-    /// [`ScanOptions::with_batch_bytes`], or
-    /// [`ScanOptions::with_window_bytes`].
+    /// # Errors
     ///
-    /// Returns
-    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
-    /// naming it, for unimplemented features such as a projected or filter
-    /// column with definition or repetition levels deeper than 255.
+    /// The scan returns [`InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// for invalid options, including
+    ///
+    /// - An unknown column, row group, or row index, or a mask of the wrong length.
+    /// - A virtual column with the wrong type or an invalid virtual extension.
+    /// - An invalid filter target or comparison value.
+    /// - A zero batch size, batch byte limit, or window byte limit.
+    ///
+    /// Unsupported features, such as definition or repetition levels above
+    /// 255 in a selected or filtered column, return
+    /// [`NYI`](par1_format::errors::ParquetErrorKind::NYI).
     pub fn scan(&self, options: ScanOptions) -> Result<ParquetScan> {
         ParquetScan::try_new(self.clone(), options)
     }
@@ -61,9 +57,9 @@ impl ParquetFile {
 /// [`Self::drain_requests`] to fetch pending [`IoRequest`] byte ranges
 /// (typically scheduled via [`IoScheduler`](super::IoScheduler)) and reply by
 /// [`RequestId`] with [`Self::complete`], [`Self::decline`], or
-/// [`Self::fail`]. Call [`Self::planned_row_range`] to inspect the bounding
-/// 0-based file-global row span of remaining unstarted row groups without
-/// performing storage I/O. The read plan can be adjusted mid-stream with
+/// [`Self::fail`]. Use [`Self::planned_row_range`] to inspect the file rows
+/// covered by the plan without reading from storage.
+/// The read plan can be adjusted mid-stream with
 /// [`Self::skip_row_group`], [`Self::set_row_group_filter_enabled`], and
 /// [`Self::tighten_limit`].
 ///
@@ -266,76 +262,69 @@ impl ParquetScan {
         self.native.fail(id, error);
     }
 
-    /// The next row group index of the plan not yet started or reported, if
-    /// any; it may still turn out to be skipped (by the offset or the limit).
+    /// Returns the index of the first row group still in the plan.
+    /// It may already be waiting for I/O and may still be skipped.
     pub fn peek_row_group_index(&self) -> Option<usize> {
         self.native.peek_row_group_index()
     }
 
-    /// Returns the bounding 0-based file-global half-open row span
-    /// `[start, end)` covering all remaining unstarted row groups in the scan
-    /// plan that survive [`Rows`] selection and zero-I/O metadata pruning
-    /// (virtual-column predicates and, when
-    /// [`PruningOptions::row_group_stats`] is enabled, physical row-group
-    /// statistics), or `Ok(None)` when zero rows can be emitted.
+    /// Returns the range of file row numbers still covered by the scan plan,
+    /// or `None` if the plan has no candidate rows.
     ///
-    /// Coordinates are always 0-based file-global row indices (`0..file_rows`)
-    /// matching [`Rows::range`], unaffected by any
-    /// [`VirtualColumn::RowNumber`] offset.
+    /// Call this before polling to bound the rows the scan might return.
+    /// For example, selecting rows `2` and `9` gives `2..10`, including the gap.
+    /// The bounds use the same zero-based positions as [`Rows::range`],
+    /// even if a virtual row number has an offset. Filters, the scan offset,
+    /// and the limit can further reduce the result.
     ///
-    /// Performs strictly zero storage I/O. Zero-I/O virtual-column pruning
-    /// applies regardless of [`PruningOptions::row_group_stats`], whereas
-    /// physical row-group statistics pruning requires
-    /// [`PruningOptions::row_group_stats`]. Under
-    /// [`FooterMode::Lazy`](super::FooterMode::Lazy), scans with no physical
-    /// statistics filters (for example [`Rows`] and/or virtual filters only)
-    /// or with `row_group_stats == false` decode zero column chunks; when
-    /// `row_group_stats` is enabled, physical statistics filters decode only
-    /// filter-column chunks for entries surviving virtual pruning. If decoding
-    /// a physical column chunk fails while evaluating a later row group, that
-    /// row group is conservatively treated as surviving so limited scans do
-    /// not fail prematurely; [`Self::poll_batch`] surfaces the error if that
-    /// row group is reached.
+    /// During a scan, a row group waiting for I/O may still be in the plan.
+    /// Once a group leaves the plan, its buffered rows no longer contribute
+    /// to the range. Use [`Self::poll_batch`] to tell when the scan is done.
     ///
-    /// The returned span is a sound superset of all remaining unstarted
-    /// planned rows: non-zero `OFFSET`/`LIMIT`, Bloom filters, page indexes,
-    /// and row-level filters may further narrow emitted rows. Fails with
-    /// [`ParquetErrorKind::General`](par1_format::errors::ParquetErrorKind::General)
-    /// if the scan has already failed, if a planned row group has a negative
-    /// row count, if cumulative row counts overflow `u64`, or if active
-    /// virtual-column filter coordinates cannot be resolved or overflow `i64`.
+    /// This method performs no storage I/O. It uses row selections and
+    /// virtual predicates even when physical statistics are disabled.
+    /// With [`PruningOptions::row_group_stats`] enabled,
+    /// a lazy footer may also decode metadata for physical filter columns.
+    /// If that fails, the group stays in the range. Polling reports the
+    /// error if the scan reaches that group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scan has failed, a required row count is
+    /// invalid, or a row position or virtual value cannot be represented.
     pub fn planned_row_range(&self) -> Result<Option<Range<u64>>> {
         self.check_failed()?;
         self.native.planned_row_range()
     }
 
-    /// Whether no row group is partly decoded, so that a plan change applies
-    /// from the next row group on: [`Self::poll_batch`] has not returned some,
-    /// but not all, of the batches of a row group.
+    /// Returns `false` while a group that has left the plan still has
+    /// batches to produce. Pending I/O alone can leave the scan at a
+    /// boundary, where [`Self::skip_row_group`] can still affect that group.
     pub fn is_at_row_group_boundary(&self) -> bool {
         self.native.is_at_row_group_boundary()
     }
 
-    /// Skips `row_group` if it is still to come (every time the plan has
-    /// it, without another reason to skip it already): its requests are
-    /// dropped, its buffered bytes released, and it is reported as
-    /// [`SkipReason::CallerSkipped`](super::SkipReason::CallerSkipped). Its
-    /// rows no longer count for the offset and the limit, which go on to the
-    /// next row groups. Returns whether it was skipped. Constant time.
+    /// Skips every remaining occurrence of `row_group` in the plan.
     ///
-    /// The rest of a row group [`Self::poll_batch`] has already started
-    /// decoding is not affected.
+    /// The scan cancels pending work for that group and carries its unused
+    /// offset and limit forward. Skipped occurrences report
+    /// [`SkipReason::CallerSkipped`](super::SkipReason::CallerSkipped). If a group has
+    /// already returned a batch, the rest of that occurrence is unaffected.
+    ///
+    /// Returns `true` if this call marked the group for skipping.
     pub fn skip_row_group(&mut self, row_group: usize) -> bool {
         self.native.skip_row_group(row_group)
     }
 
-    /// Turns row filters on or off for upcoming, unstarted occurrences of
-    /// `row_group` in the plan.
+    /// Enables or disables all filters for each remaining occurrence of
+    /// `row_group` in the plan. The row selection, offset, and limit still
+    /// apply when filters are disabled.
     ///
-    /// Leaves any in-progress row group being decoded by [`Self::poll_batch`]
-    /// untouched. Returns `true` if at least one upcoming occurrence changed,
-    /// or `false` if no filters are configured, `row_group` was skipped or
-    /// already passed, or its setting already matched `enabled`.
+    /// If the group is waiting for I/O and still in the plan, the scan can
+    /// cancel pending work and restart it with the new setting. Once the
+    /// scan returns a batch, the rest of that occurrence is unaffected.
+    ///
+    /// Returns `true` if at least one occurrence changed.
     pub fn set_row_group_filter_enabled(&mut self, row_group: usize, enabled: bool) -> bool {
         self.native.set_row_group_filter_enabled(row_group, enabled)
     }
@@ -370,25 +359,19 @@ impl ParquetScan {
 /// [`ParquetFile::scan`], [`ParquetReader::open_with`], or
 /// [`AsyncParquetReader::open_with`].
 ///
-/// Options fall into five groups:
-/// - Columns: [`Self::with_columns`], [`Self::with_virtual_column`],
-///   [`Self::with_virtual_columns`].
-/// - Row selection and slicing: [`Self::with_rows`],
-///   [`Self::with_offset`], [`Self::with_limit`].
-/// - Pushdown filtering and pruning: [`Self::with_filter`],
-///   [`Self::with_filters`], [`Self::with_filter_order`],
-///   [`Self::with_pruning`].
-/// - Batch and window sizing: [`Self::with_batch_size`],
-///   [`Self::with_batch_bytes`], [`Self::with_window_bytes`].
-/// - I/O and integrity: [`Self::with_fetch_policy`],
-///   [`Self::with_prefetch_bytes`], [`Self::with_io_hints`],
-///   [`Self::with_verify_checksums`].
+/// A scan selects rows in three steps, regardless of the order of the
+/// builder calls.
 ///
-/// Setting a scalar field twice keeps the last value; virtual columns added
-/// with [`Self::with_virtual_column`] or [`Self::with_virtual_columns`] append
-/// in registration order, and filters added with [`Self::with_filter`] or
-/// [`Self::with_filters`] accumulate conjunctively (a row must pass every
-/// filter). Clone and reuse across files or row groups.
+/// 1. [`Self::with_rows`] selects original rows or schedules row groups.
+/// 2. Each row must pass every [`filter`](Self::with_filter) enabled for
+///    its group. Filters can use columns omitted from the output.
+/// 3. [`Self::with_offset`] skips matching rows, then [`Self::with_limit`]
+///    caps the number returned.
+///
+/// [`Self::with_columns`] selects file columns. Each call to
+/// [`Self::with_virtual_column`] appends a computed column to the output.
+/// Filters also accumulate. For settings such as the limit or batch size,
+/// the last call wins.
 ///
 /// # Example
 ///
@@ -430,43 +413,28 @@ impl ScanOptions {
         self
     }
 
-    /// Appends one virtual `column` after the projected file columns and any
-    /// previously registered virtual columns.
+    /// Appends a [`VirtualColumn`] after the selected file columns and
+    /// any virtual columns already added.
     ///
-    /// Repeated calls to [`Self::with_virtual_column`] and
-    /// [`Self::with_virtual_columns`] append in registration order.
-    /// Underlying coordinates are file-global and 0-based regardless of
-    /// pruning, [`Rows`] subsetting or reordering, or row selections
-    /// ([`VirtualColumn::RowNumber`] adds its configured `offset` to each
-    /// 0-based file-global row number). The column's
-    /// [`Field`](arrow_schema::Field) must have
-    /// [`DataType::Int64`](arrow_schema::DataType::Int64), and any
-    /// `parquet.virtual.*` extension metadata must validly match the
-    /// [`VirtualColumn`] variant; otherwise [`ParquetFile::scan`] returns
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// [`ParquetFile::scan`] returns `InvalidInput` if the field type is
+    /// anything other than `Int64` or if a `parquet.virtual.*` extension
+    /// is invalid or describes a different kind of column.
     pub fn with_virtual_column(mut self, column: VirtualColumn) -> Self {
         self.virtual_columns.push(column);
         self
     }
 
-    /// Appends virtual `columns` in registration order after the projected file
-    /// columns and any previously registered virtual columns.
+    /// Appends virtual columns in the order given. This is equivalent
+    /// to calling [`Self::with_virtual_column`] once per column.
     ///
-    /// Repeated calls to [`Self::with_virtual_column`] and
-    /// [`Self::with_virtual_columns`] append in registration order.
-    /// Underlying coordinates are file-global and 0-based regardless of
-    /// pruning, [`Rows`] subsetting or reordering, or row selections
-    /// ([`VirtualColumn::RowNumber`] adds its configured `offset` to each
-    /// 0-based file-global row number). Each column's
-    /// [`Field`](arrow_schema::Field) must have
-    /// [`DataType::Int64`](arrow_schema::DataType::Int64) for both
-    /// [`VirtualColumn::RowNumber`] and [`VirtualColumn::RowGroupIndex`], and
-    /// any `parquet.virtual.*` extension metadata must validly match its
-    /// variant; otherwise [`ParquetFile::scan`] returns
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
-    /// Fields tagged with [`RowNumber`](super::RowNumber) or
-    /// [`RowGroupIndex`](super::RowGroupIndex) extension metadata convert via
-    /// `TryFrom<&FieldRef>`.
+    /// ```
+    /// use par1_arrow::reader::{ScanOptions, VirtualColumn};
+    ///
+    /// let options = ScanOptions::new().with_virtual_columns([
+    ///     VirtualColumn::row_number("source_row"),
+    ///     VirtualColumn::row_group_index("source_group"),
+    /// ]);
+    /// ```
     pub fn with_virtual_columns(
         mut self,
         columns: impl IntoIterator<Item = VirtualColumn>,

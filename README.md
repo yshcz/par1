@@ -24,7 +24,8 @@ The project is in early development. Public APIs may change.
 - [x] Column projection and pruning via statistics, page indexes, and Bloom filters
 - [x] Filter pushdown with late materialization
 - [x] Zero-copy string/binary views and byte-budgeted batching
-- [x] Virtual columns
+- [x] Row selection and exclusion by range, index, or mask
+- [x] Virtual columns for original row numbers and row group indices
 
 ### Writer
 
@@ -165,6 +166,31 @@ fn main() -> par1::Result<()> {
     Ok(())
 }
 ```
+
+### Keep the original row numbers
+
+Use `ParquetReader` to include each event's position in the file. In the three-row file above, excluding row `1` leaves rows `0` and `2`. Skipping the first remaining row returns the event with `id = 3` and `source_row = 2`.
+
+```rust
+use std::fs::File;
+use par1::{Columns, ParquetReader, Rows, ScanOptions, VirtualColumn};
+
+fn main() -> par1::Result<()> {
+    let options = ScanOptions::new()
+        .with_columns(Columns::names(["id"]))
+        .with_rows(Rows::exclude_indices([1]))
+        .with_offset(1)
+        .with_virtual_column(VirtualColumn::row_number("source_row"));
+
+    let mut reader = ParquetReader::open_with(File::open("events.parquet")?, options)?;
+    let batch = reader.next().unwrap()?;
+    let positions = batch.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
+    assert_eq!(positions, &[2]);
+    Ok(())
+}
+```
+
+To filter by position without adding a column to the result, use `.with_filter(par1::row_number().eq(2i64))` on a fresh scan.
 
 ## Benchmarks
 

@@ -1,8 +1,23 @@
-//! Inference-path schema hint matching and type resolution.
+//! Determines how to read Parquet fields using schema hints and read options.
 //!
-//! [`apply_hints`] layers an exact-matched embedded [`super::HintSchema`] underneath
-//! a name-matched explicit [`super::HintSchema`], then applies [`ReadSchemaOptions`]
-//! without altering Parquet nesting or level assignments.
+//! The reader matches two kinds of hints at the root of the schema and
+//! within each nested struct.
+//!
+//! - **Embedded hints** come from the Arrow schema stored in the Parquet
+//!   file. The field count, names, and order must match exactly.
+//! - **Explicit hints** come from the caller. The reader matches fields
+//!   by unique name, so the caller can omit, add, or reorder fields in
+//!   the hint.
+//!
+//! For each field, the reader prefers a compatible explicit hint, then a
+//! compatible embedded hint. If neither applies, it uses the default type
+//! for that Parquet field.
+//!
+//! Finally, [`ReadSchemaOptions`] can override the inferred types. For
+//! example, `force_view_types` turns `Utf8` into `Utf8View`.
+//!
+//! The reader preserves the Parquet field structure and each field's
+//! definition and repetition levels throughout.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -214,8 +229,8 @@ fn match_map_hint(hint: Option<&HintField>) -> Option<MatchedMapHint<'_>> {
     })
 }
 
-/// Applies an optional exact-matched `embedded` hint overlaid by an optional
-/// name-matched `explicit` hint, followed by [`ReadSchemaOptions`].
+/// Chooses a compatible hint for each field, preferring the caller's hint,
+/// then applies [`ReadSchemaOptions`] to the inferred types.
 pub(super) fn apply_hints(
     nodes: &[ParquetField],
     embedded: Option<&[HintField]>,

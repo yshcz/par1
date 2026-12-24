@@ -1,5 +1,8 @@
-//! Row-group scheduling metadata ([`PlannedRowGroup`], [`LeafFetchPlan`],
-//! [`FetchStrategy`]) and per-row-group leaf/batch/window planning helpers.
+//! Plans what to read for each occurrence of a row group.
+//!
+//! Repeated visits to the same group can select different rows or bypass
+//! filters independently. Only stored columns need byte ranges. Both
+//! stored and virtual output columns count toward the batch byte budget.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;

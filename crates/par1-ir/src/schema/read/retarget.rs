@@ -1,9 +1,20 @@
-//! Requested-schema matching and validation against a default [`ParquetField`] tree.
+//! Matches a requested output schema to the fields in a Parquet file.
 //!
-//! [`retarget_fields`] matches caller-chosen [`IrField`]s by [`FieldMatching`],
-//! validates nullability, nesting, and leaf compatibility against Parquet
-//! physical and logical types, and preserves requested metadata verbatim
-//! without applying inference [`super::ReadSchemaOptions`].
+//! At the root and within each struct, [`FieldMatching`] determines how
+//! the reader finds each requested field.
+//!
+//! - **Name** matches fields with the same name.
+//! - **Field ID** matches fields by their Parquet ID, so a caller can read
+//!   `user_name` as `display_name` if both fields have the same ID.
+//! - **Position** matches the first requested field to the first field in
+//!   the file, the second to the second, and so on.
+//!
+//! Each requested field must match exactly one file field, and no file field
+//! can be used twice. The reader returns an error if the types or nesting
+//! are incompatible or if the request makes a nullable field required.
+//!
+//! The output follows the requested field order, names, types, and metadata.
+//! Schema hints and type overrides used for inference do not apply here.
 
 use std::collections::HashMap;
 use std::sync::Arc;

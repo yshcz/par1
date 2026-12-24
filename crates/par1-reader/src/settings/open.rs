@@ -84,15 +84,15 @@ impl SchemaOptions {
         Self::default()
     }
 
-    /// Reads strings and binaries as `Utf8View` and `BinaryView` (default:
-    /// `false`).
+    /// Reads strings and binary values as `Utf8View` and `BinaryView` after
+    /// applying schema hints. Dictionary types stay unchanged. Off by default.
     pub fn with_force_view_types(mut self, force_view_types: bool) -> Self {
         self.force_view_types = force_view_types;
         self
     }
 
-    /// Reads a `BYTE_ARRAY` without a string annotation as a string, checked
-    /// by [`Self::utf8_mode`] (default: `false`).
+    /// Reads unannotated `BYTE_ARRAY` columns as strings, including values
+    /// in a dictionary. [`Self::utf8_mode`] controls validation. Off by default.
     pub fn with_binary_as_string(mut self, binary_as_string: bool) -> Self {
         self.binary_as_string = binary_as_string;
         self
@@ -104,14 +104,12 @@ impl SchemaOptions {
         self
     }
 
-    /// Overrides the unit of `INT96` timestamps (default when unset:
-    /// nanoseconds).
+    /// Sets the unit for every `INT96` timestamp.
     ///
-    /// When neither this nor [`Self::with_int96_timezone`] is called, a schema
-    /// hint may choose the unit and timezone of each `INT96` leaf, falling back
-    /// to `Timestamp(Nanosecond, None)`. Calling this with any unit (including
-    /// [`TimeUnit::Nanosecond`]) or setting a timezone overrides the hint for
-    /// every `INT96` leaf.
+    /// By default, each column uses the unit and timezone from a compatible
+    /// schema hint, falling back to nanoseconds with no timezone. Setting
+    /// either the unit or [`timezone`](Self::with_int96_timezone) overrides
+    /// both parts of the hint. The omitted part takes its default value.
     pub fn with_int96_time_unit(mut self, int96_time_unit: TimeUnit) -> Self {
         self.int96_time_unit = Some(int96_time_unit);
         self
@@ -152,15 +150,10 @@ impl SchemaOptions {
         self.int96_time_unit.unwrap_or(TimeUnit::Nanosecond)
     }
 
-    /// Explicit `INT96` time unit override, if set.
+    /// Returns the unit set by [`Self::with_int96_time_unit`], if any.
     ///
-    /// Distinguishes an omitted unit (`None`) from an explicit
-    /// [`Self::with_int96_time_unit`] call (including
-    /// `Some(TimeUnit::Nanosecond)`). When both this override and
-    /// [`Self::int96_timezone`] are `None`, `INT96` defers to a compatible
-    /// schema hint before defaulting to [`TimeUnit::Nanosecond`]; if
-    /// [`Self::int96_timezone`] is set while the unit is `None`, the `INT96`
-    /// override is active with [`TimeUnit::Nanosecond`].
+    /// `None` allows a schema hint to supply the unit unless a timezone
+    /// was set. Setting only the timezone selects nanoseconds.
     pub fn int96_time_unit_override(&self) -> Option<TimeUnit> {
         self.int96_time_unit
     }

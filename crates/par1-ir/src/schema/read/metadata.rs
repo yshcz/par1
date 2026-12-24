@@ -1,34 +1,45 @@
-//! Field metadata merging and Arrow extension storage compatibility checks.
+//! Merges field metadata and determines which Arrow extensions to keep.
 //!
-//! Inference-path schema resolution combines general field metadata,
-//! authoritative Parquet metadata (`PARQUET:field_id`, `adjusted_to_utc`),
-//! and Arrow extension annotations (`ARROW:extension:name` and
-//! `ARROW:extension:metadata`) after the output [`IrType`] is finalized.
-//! Partial nested projection in [`super::lookup`] uses the same extension
-//! stripping rule whenever a container's storage structure changes.
+//! A field can receive metadata from three sources, listed in order of
+//! increasing priority.
 //!
-//! # Storage compatibility boundaries
+//! - The Arrow schema embedded in the Parquet file.
+//! - Schema hints provided by the caller.
+//! - The Parquet schema itself, which defines properties such as the field ID
+//!   and whether a time is adjusted to UTC.
 //!
-//! - **Primitives** compare resolved Arrow storage types, normalizing
-//!   [`IrType::Uuid`] with `FixedSizeBinary(16)`.
-//! - **Dictionaries** compare key and value storage types while ignoring the
-//!   `ordered` flag; a dictionary hint that fell back to an unwrapped value
-//!   type is not storage-compatible with the original dictionary declaration.
-//! - **Structs** require matching child count, names, order, and child storage
-//!   compatibility.
-//! - **Maps** check `entries` struct compatibility (matching `key` and `value`
-//!   field names plus key/value storage compatibility) independently of the
-//!   outer `sorted` flag, so a `sorted`-only change drops only the outer `Map`
-//!   extension.
-//! - **Lists** check list container kind, fixed length, and element storage
-//!   compatibility.
-//! - **Container wrapper slot names and nested nullability**: the List element
-//!   slot name (commonly `"item"` in Arrow vs `"element"` in Parquet) and the
-//!   Map entries slot name (commonly `"entries"` in Arrow vs `"key_value"` in
-//!   Parquet) are intentionally excluded from extension invalidation so
-//!   standard Arrow/Parquet naming differences do not strip valid extensions.
-//!   Nested child nullability is likewise excluded because [`HintField`] does
-//!   not carry nullability flags.
+//! An Arrow extension gives meaning to the underlying Arrow data type,
+//! called its *storage type*. For example, a point extension might require
+//! a struct with two fields, `x` and `y`. If a projection selects only `x`,
+//! the reader drops the point extension because the struct no longer
+//! contains both coordinates.
+//!
+//! The reader keeps an extension only if its declared storage type is
+//! compatible with the output type after applying schema hints and options.
+//! It checks compatibility again when projecting nested fields. The extension
+//! name and its optional metadata always come from the same declaration.
+//!
+//! # What makes two storage types compatible?
+//!
+//! - **Primitives** must have the same Arrow representation. For example,
+//!   [`IrType::Uuid`] and `IrType::FixedSizeBinary(16)` both map to Arrow's
+//!   `FixedSizeBinary(16)`.
+//! - **Dictionaries** must have matching key types and compatible value types.
+//!   The reader ignores the `ordered` flag. Reading just the values drops
+//!   any extension declared on the dictionary.
+//! - **Structs** must have the same fields in the same order, with matching
+//!   names and compatible types.
+//! - **Lists** must have the same list kind and compatible element types.
+//!   Fixed-size lists must also have the same length.
+//! - **Maps** must have matching key and value field names, compatible key
+//!   and value types, and the same `sorted` flag. Changing only `sorted`
+//!   drops the map's extension but preserves any extension on its entries
+//!   struct.
+//!
+//! Arrow and Parquet often use different names for list elements (`item`
+//! or `element`) and map entries (`entries` or `key_value`). The reader
+//! ignores these names. It also ignores nested nullability because
+//! [`HintField`] does not record it.
 
 use std::collections::BTreeMap;
 

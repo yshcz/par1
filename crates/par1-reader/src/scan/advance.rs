@@ -1,6 +1,9 @@
-//! Pull-driven poll loops ([`ParquetScan::poll_batch`],
-//! [`ParquetScan::poll_batch_into`]) and row-group stage advancement
-//! (`Bloom` -> `PageIndex` -> `Reading`).
+//! Advances a scan until it can return a batch, report a skipped group,
+//! request more bytes, or finish.
+//!
+//! A group can be ruled out from row positions and footer statistics
+//! before the scan requests Bloom filters, page indexes, or column data.
+//! Polling resumes the current stage once the requested bytes arrive.
 
 use std::collections::HashMap;
 

@@ -1,5 +1,11 @@
-//! Filter target resolution, nested struct-leaf lookup, and pruning-capability
-//! analysis.
+//! Resolves filter inputs to file columns or computed positions.
+//!
+//! A named virtual column keeps its configured offset. The built-in
+//! row number selector always starts at zero. If a name identifies both
+//! a stored and a virtual column, the caller must disambiguate the input.
+//!
+//! A batch filter receives file fields in schema order, followed by the
+//! distinct virtual columns in the order the filter requested them.
 
 use std::sync::Arc;
 

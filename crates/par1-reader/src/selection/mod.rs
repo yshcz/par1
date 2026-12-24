@@ -1,6 +1,8 @@
-//! Internal row-level selection masks ([`RowSelection`], [`SelectionCursor`],
-//! [`WindowSelection`]) representing selected and skipped rows within a single
-//! row group.
+//! Tracks which original rows to keep within one row group.
+//!
+//! A [`RowSelection`] describes the group. A [`SelectionCursor`] walks it
+//! in windows so filters can narrow each [`WindowSelection`] without
+//! losing the positions needed to compute row numbers.
 
 mod cursor;
 mod mask;

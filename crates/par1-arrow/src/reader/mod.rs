@@ -1,10 +1,13 @@
 //! Read Parquet files into `arrow-rs` `RecordBatch` values.
 //!
-//! This module mirrors `par1`'s native reader API and wraps decoded column
-//! buffers in Arrow arrays without copying payload bytes. When the `ipc`
-//! feature is enabled, embedded `ARROW:schema` footer metadata is decoded
-//! automatically so Arrow-specific types and field metadata round-trip cleanly;
-//! otherwise Arrow types are derived from the Parquet schema alone.
+//! The reader wraps decoded column buffers in Arrow arrays without copying
+//! payload bytes. It infers Arrow types from the Parquet schema. With the
+//! `ipc` feature, it also uses compatible types and metadata from the file's
+//! embedded `ARROW:schema`.
+//!
+//! With or without `ipc`, use [`ParquetFile::with_schema_hint`] to suggest
+//! types for matching fields or [`ParquetFile::with_requested_schema`] to
+//! specify the output schema the reader must produce.
 //!
 //! # API overview
 //!
@@ -16,14 +19,17 @@
 //! | [`ParquetScan`] | Pull-driven scan emitting byte-range [`IoRequest`]s for custom I/O loops |
 //! | [`pruning`] | Arrow-typed statistics ([`StatisticsConverter`]) and Bloom filters ([`check_bloom_filter`]) |
 //!
-//! Configure column projection ([`Columns`]), virtual columns
-//! ([`VirtualColumn`]), row inclusion/exclusion or row-group selection
-//! ([`Rows`]), pushdown predicates ([`col`], [`row_number`],
-//! [`row_group_index`], [`Filter`], [`ArrayFilter`], [`BatchFilter`]), fetch
-//! strategy ([`FetchPolicy`]), offset, limit, and batch sizing through
-//! [`ScanOptions`]. To decode row groups in parallel across threads or tasks,
-//! clone [`ParquetFile`] and run independent [`ParquetScan`]s with disjoint
-//! [`Rows::row_groups`] selections.
+//! Use [`ScanOptions`] to choose the rows and columns in each batch.
+//!
+//! - [`Rows`] selects rows before filtering. The scan offset and limit apply
+//!   to the rows that pass the enabled filters.
+//! - [`Columns`] selects file columns. Append a [`VirtualColumn`] to keep
+//!   the original row number or row group index in the output.
+//! - Filters can use [`col`], [`row_number`], and [`row_group_index`] even
+//!   when the corresponding columns are absent from the output.
+//!
+//! To read groups in parallel, clone [`ParquetFile`] and give each scan
+//! a disjoint [`Rows::row_groups`] selection.
 //!
 //! All primary types are re-exported flat at `par1_arrow::reader::*` and also
 //! organized under [`driver`], [`scan`], [`metadata`], [`file`](mod@file),
@@ -55,7 +61,12 @@
 //! # fn main() {}
 //! ```
 //!
-//! ## Reusing `ParquetFile` metadata across scans
+//! ## Reusing a file for two scans
+//!
+//! The first scan returns the name and one-based line number of the
+//! last matching row in this four-row file. The filter sees line numbers
+//! `3` and `4` as matches. The scan offset skips one match, leaving line `4`.
+//! The second scan counts all four rows using the same footer.
 //!
 //! ```
 //! # #[cfg(all(feature = "reader", feature = "writer"))]
@@ -65,7 +76,7 @@
 //! use arrow_array::{Int64Array, RecordBatch, StringArray};
 //! use arrow_schema::{DataType, Field, Schema};
 //! use bytes::Bytes;
-//! use par1_arrow::reader::{Columns, OpenOptions, ParquetFile, Rows, ScanOptions, col};
+//! use par1_arrow::reader::{Columns, OpenOptions, ParquetFile, ScanOptions, VirtualColumn, col};
 //! use par1_arrow::writer::ParquetWriter;
 //!
 //! let schema = Arc::new(Schema::new(vec![
@@ -90,16 +101,18 @@
 //!
 //! let options = ScanOptions::new()
 //!     .with_columns(Columns::names(["name"]))
-//!     .with_rows(Rows::range(1..4))
-//!     .with_filter(col("id").ge(3i64));
-//! let filtered: Vec<RecordBatch> = file
-//!     .scan(options)?
-//!     .into_reader(bytes.clone())
-//!     .collect::<Result<_, _>>()?;
-//! let matched_rows: usize = filtered.iter().map(RecordBatch::num_rows).sum();
-//! assert_eq!(matched_rows, 2);
-//! assert_eq!(filtered[0].num_columns(), 1);
-//! assert_eq!(filtered[0].schema().field(0).name(), "name");
+//!     .with_virtual_column(VirtualColumn::row_number_with_offset("line", 1))
+//!     .with_filter(col("line").ge(3i64))
+//!     .with_offset(1);
+//!
+//! let scan = file.scan(options)?;
+//! // The plan uses zero-based file positions, before the scan offset.
+//! assert_eq!(scan.planned_row_range()?, Some(2..4));
+//! let mut reader = scan.into_reader(bytes.clone());
+//! let batch = reader.next().unwrap()?;
+//! let lines = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+//! assert_eq!(lines.values().as_ref(), &[4]);
+//! assert!(reader.next().is_none());
 //!
 //! let count_only = file
 //!     .scan(ScanOptions::new().with_columns(Columns::None))?
