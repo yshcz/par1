@@ -6,6 +6,7 @@ mod bloom;
 mod boolean;
 mod byte;
 mod chunk;
+mod decimal;
 pub(crate) mod dict_input;
 mod dictionary;
 mod encoding;
@@ -141,6 +142,8 @@ pub struct ColumnEncoder {
     /// Whether a chunk whose data pages are all dictionary-encoded gets a
     /// bloom filter, if the column has them.
     bloom_for_dictionary_chunks: bool,
+    /// Whether non-null decimal values are checked against `±(10^precision - 1)`.
+    validate_decimal_precision: bool,
 }
 
 impl std::fmt::Debug for ColumnEncoder {
@@ -246,6 +249,7 @@ impl ColumnEncoder {
             store: ChunkStore::default(),
             spare_dictionary: SegmentBuf::default(),
             bloom_for_dictionary_chunks: options.bloom_filter_for_dictionary(),
+            validate_decimal_precision: options.validate_decimal_precision(),
         })
     }
 
@@ -306,6 +310,17 @@ impl ColumnEncoder {
         self.write_checked(leaf)
     }
 
+    /// Validates `leaf` against this encoder's schema, nesting levels,
+    /// nullability, and value checks without mutating encoder state.
+    ///
+    /// Useful when splitting a batch across multiple [`Self::write_slice`]
+    /// calls while guaranteeing that any validation error rejects the whole
+    /// batch before the first slice is written.
+    pub fn check_leaf(&mut self, leaf: &WriteLeaf) -> Result<()> {
+        self.check_usable()?;
+        self.check(leaf)
+    }
+
     /// Encodes the top-level row slice `range` of `leaf`.
     ///
     /// Lets parallel column-encoding loops split a single [`WriteLeaf`] across
@@ -313,7 +328,8 @@ impl ColumnEncoder {
     /// without re-shredding or copying payload buffers.
     ///
     /// Returns an error, leaving the encoder unchanged, if `range` is inverted
-    /// or exceeds `leaf.len()`, or if `leaf` fails schema/nullability checks.
+    /// or exceeds `leaf.len()`, or if `leaf` fails schema/nullability/value
+    /// checks over `range`.
     pub fn write_slice(&mut self, leaf: &WriteLeaf, range: std::ops::Range<usize>) -> Result<()> {
         self.check_usable()?;
         if range.start > range.end || range.end > leaf.len() {
@@ -324,7 +340,7 @@ impl ColumnEncoder {
                 leaf.len()
             )));
         }
-        self.check(leaf)?;
+        self.check_range(leaf, range.clone())?;
         if range.is_empty() {
             return Ok(());
         }
@@ -503,6 +519,10 @@ impl ColumnEncoder {
 
     /// Returns the error [`Self::write`] would return for `leaf`, if any.
     pub(crate) fn check(&mut self, leaf: &WriteLeaf) -> Result<()> {
+        self.check_range(leaf, 0..leaf.len())
+    }
+
+    fn check_range(&mut self, leaf: &WriteLeaf, range: std::ops::Range<usize>) -> Result<()> {
         let array = leaf.data().as_ref();
 
         if !types_compatible(self.field.data_type(), leaf.data_type()) {
@@ -531,7 +551,15 @@ impl ColumnEncoder {
         }
 
         // Type errors surface here rather than when the page is encoded.
-        self.values.check_array(array)
+        self.values.check_array(array)?;
+        if self.validate_decimal_precision {
+            let slot_range = match leaf.levels() {
+                Some(levels) => levels.slot(range.start)..levels.slot(range.end),
+                None => range,
+            };
+            decimal::check_precision_range(self.field.data_type(), &self.descr, array, slot_range)?;
+        }
+        Ok(())
     }
 
     /// Estimated encoded size of the current chunk, including buffered rows.

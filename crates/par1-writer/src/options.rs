@@ -80,6 +80,9 @@ pub const DEFAULT_PAGE_V2_COMPRESSION_RATIO_THRESHOLD: f64 = 1.0;
 pub const DEFAULT_WRITE_PATH_IN_SCHEMA: bool = true;
 /// Default toggle for emitting per-page CRC-32 checksums (`false`).
 pub const DEFAULT_PAGE_CHECKSUMS: bool = false;
+/// Default toggle for rejecting decimal values whose magnitude exceeds their
+/// declared precision (`false`, matching `arrow-rs` truncation behavior).
+pub const DEFAULT_VALIDATE_DECIMAL_PRECISION: bool = false;
 /// Default `DELTA_BINARY_PACKED` block size (`128`).
 pub const DEFAULT_DELTA_BLOCK_SIZE: usize = 128;
 /// Default `DELTA_BINARY_PACKED` mini-blocks per block (`4`).
@@ -561,6 +564,7 @@ pub struct WriteOptions {
     row_group_distinct_counts: bool,
     write_path_in_schema: bool,
     page_checksums: bool,
+    validate_decimal_precision: bool,
     schema_root: Option<String>,
     parquet_schema: Option<SchemaDescriptor>,
     default_column: ColumnOptions,
@@ -584,6 +588,7 @@ impl Default for WriteOptions {
             row_group_distinct_counts: DEFAULT_ROW_GROUP_DISTINCT_COUNTS,
             write_path_in_schema: DEFAULT_WRITE_PATH_IN_SCHEMA,
             page_checksums: DEFAULT_PAGE_CHECKSUMS,
+            validate_decimal_precision: DEFAULT_VALIDATE_DECIMAL_PRECISION,
             schema_root: None,
             parquet_schema: None,
             default_column: ColumnOptions::default(),
@@ -768,6 +773,19 @@ impl WriteOptions {
         self
     }
 
+    /// Controls whether non-null decimal values are checked against
+    /// `±(10^precision - 1)` before encoding.
+    ///
+    /// Defaults to `false` to match `arrow-rs` (`ArrowWriter`), which truncates
+    /// out-of-precision values to the physical Parquet storage width. Enable
+    /// this to reject overflowing `Decimal32`, `Decimal64`, `Decimal128`, and
+    /// `Decimal256` inputs with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    pub fn with_validate_decimal_precision(mut self, enabled: bool) -> Self {
+        self.validate_decimal_precision = enabled;
+        self
+    }
+
     /// Uses an explicit Parquet schema instead of deriving one from the input
     /// schema. Its leaf columns must match those of the input schema in order.
     pub fn with_parquet_schema(mut self, schema: SchemaDescriptor) -> Self {
@@ -889,6 +907,12 @@ impl WriteOptions {
     /// Whether per-page CRC-32 checksums are written.
     pub fn page_checksums(&self) -> bool {
         self.page_checksums
+    }
+
+    /// Whether non-null decimal values are validated against their declared
+    /// precision before encoding.
+    pub fn validate_decimal_precision(&self) -> bool {
+        self.validate_decimal_precision
     }
 
     /// Whether Offset Indexes will be written.
