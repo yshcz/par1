@@ -6,6 +6,29 @@
 //! `ARROW:extension:metadata`) after the output [`IrType`] is finalized.
 //! Partial nested projection in [`super::lookup`] uses the same extension
 //! stripping rule whenever a container's storage structure changes.
+//!
+//! # Storage compatibility boundaries
+//!
+//! - **Primitives** compare resolved Arrow storage types, normalizing
+//!   [`IrType::Uuid`] with `FixedSizeBinary(16)`.
+//! - **Dictionaries** compare key and value storage types while ignoring the
+//!   `ordered` flag; a dictionary hint that fell back to an unwrapped value
+//!   type is not storage-compatible with the original dictionary declaration.
+//! - **Structs** require matching child count, names, order, and child storage
+//!   compatibility.
+//! - **Maps** check `entries` struct compatibility (matching `key` and `value`
+//!   field names plus key/value storage compatibility) independently of the
+//!   outer `sorted` flag, so a `sorted`-only change drops only the outer `Map`
+//!   extension.
+//! - **Lists** check list container kind, fixed length, and element storage
+//!   compatibility.
+//! - **Container wrapper slot names and nested nullability**: the List element
+//!   slot name (commonly `"item"` in Arrow vs `"element"` in Parquet) and the
+//!   Map entries slot name (commonly `"entries"` in Arrow vs `"key_value"` in
+//!   Parquet) are intentionally excluded from extension invalidation so
+//!   standard Arrow/Parquet naming differences do not strip valid extensions.
+//!   Nested child nullability is likewise excluded because [`HintField`] does
+//!   not carry nullability flags.
 
 use std::collections::BTreeMap;
 

@@ -154,10 +154,13 @@ impl SchemaOptions {
 
     /// Explicit `INT96` time unit override, if set.
     ///
-    /// Distinguishes an omitted unit (`None`, which defers to a compatible
-    /// schema hint before defaulting to [`TimeUnit::Nanosecond`]) from an
-    /// explicit [`Self::with_int96_time_unit`] call (including
-    /// `Some(TimeUnit::Nanosecond)`).
+    /// Distinguishes an omitted unit (`None`) from an explicit
+    /// [`Self::with_int96_time_unit`] call (including
+    /// `Some(TimeUnit::Nanosecond)`). When both this override and
+    /// [`Self::int96_timezone`] are `None`, `INT96` defers to a compatible
+    /// schema hint before defaulting to [`TimeUnit::Nanosecond`]; if
+    /// [`Self::int96_timezone`] is set while the unit is `None`, the `INT96`
+    /// override is active with [`TimeUnit::Nanosecond`].
     pub fn int96_time_unit_override(&self) -> Option<TimeUnit> {
         self.int96_time_unit
     }

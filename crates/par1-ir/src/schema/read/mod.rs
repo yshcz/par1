@@ -601,7 +601,11 @@ pub fn parquet_to_schema(
 /// resolved output type after [`ReadSchemaOptions`] run; an explicit
 /// extension invalidated by type options or container shape differences is
 /// dropped without resurrecting an embedded extension, and orphan extension
-/// payloads without a name are ignored.
+/// payloads without a name are ignored. For nested containers, storage
+/// compatibility compares struct child names/order and map entry `key`/`value`
+/// field names, while intentionally ignoring List element slot names (such as
+/// `"item"` vs `"element"`) and Map entries slot names (such as `"entries"` vs
+/// `"key_value"`) as well as nested nullability.
 ///
 /// Incompatible, [`HintType::Unsupported`], or [`HintType::Excluded`] field
 /// hints are ignored locally so lower-precedence hints or defaults remain
