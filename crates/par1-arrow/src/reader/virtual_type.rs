@@ -1,38 +1,29 @@
-//! Arrow [`ExtensionType`] definitions for Parquet virtual columns.
+//! Marks Arrow fields that represent positions in a Parquet file.
 //!
-//! Virtual columns represent values synthesized by the reader from file and
-//! row-group metadata rather than stored in Parquet column chunks. These
-//! extension types follow the `parquet.virtual.*` metadata convention shared
-//! with `arrow-rs` and DataFusion:
+//! For a plain `Int64` output column, use [`VirtualColumn::row_number`](super::VirtualColumn::row_number)
+//! or [`VirtualColumn::row_group_index`](super::VirtualColumn::row_group_index).
+//! Use an Arrow extension when downstream consumers also need to recognize
+//! what the numbers mean.
 //!
-//! - [`RowNumber`] (`parquet.virtual.row_number`, storage type [`DataType::Int64`])
-//! - [`RowGroupIndex`] (`parquet.virtual.row_group_index`, storage type [`DataType::Int64`])
+//! - [`RowNumber`] uses `parquet.virtual.row_number`.
+//! - [`RowGroupIndex`] uses `parquet.virtual.row_group_index`.
 //!
-//! Both types store an empty string (`""`) in `ARROW:extension:metadata`.
-//! Annotate fields with [`Field::with_extension_type`] or
-//! [`Field::try_with_extension_type`], detect the `parquet.virtual.` prefix
-//! with [`is_virtual_column`], validate the full extension contract with
-//! [`Field::try_extension_type`], and convert a tagged
-//! [`FieldRef`](arrow_schema::FieldRef) into a [`VirtualColumn`](super::VirtualColumn)
-//! via `VirtualColumn::try_from(&field_ref)`.
-//!
-//! # Example
+//! Both require [`DataType::Int64`] and an empty string in
+//! `ARROW:extension:metadata`. Convert the annotated field to a
+//! [`VirtualColumn`](super::VirtualColumn) and add it to the scan to
+//! include it in the output.
 //!
 //! ```
+//! use std::sync::Arc;
 //! use arrow_schema::{DataType, Field};
-//! use par1_arrow::reader::{RowGroupIndex, RowNumber, is_virtual_column};
+//! use par1_arrow::reader::{RowNumber, ScanOptions, VirtualColumn, is_virtual_column};
 //!
-//! let row_num = Field::new("row_number", DataType::Int64, false).with_extension_type(RowNumber);
-//! let rg_idx =
-//!     Field::new("row_group_index", DataType::Int64, false).with_extension_type(RowGroupIndex);
+//! let field = Field::new("source_row", DataType::Int64, false)
+//!     .with_extension_type(RowNumber);
+//! assert!(is_virtual_column(&field));
 //!
-//! assert!(is_virtual_column(&row_num));
-//! assert!(is_virtual_column(&rg_idx));
-//! assert_eq!(row_num.try_extension_type::<RowNumber>().unwrap(), RowNumber);
-//! assert_eq!(
-//!     rg_idx.try_extension_type::<RowGroupIndex>().unwrap(),
-//!     RowGroupIndex
-//! );
+//! let column = VirtualColumn::try_from(&Arc::new(field)).unwrap();
+//! let options = ScanOptions::new().with_virtual_column(column);
 //! ```
 
 use arrow_schema::extension::{EXTENSION_TYPE_NAME_KEY, ExtensionType};
@@ -126,24 +117,15 @@ pub struct RowGroupIndex;
 
 impl_virtual_extension_type!(RowGroupIndex, "parquet.virtual.row_group_index");
 
-/// Returns `true` if `field` carries a `parquet.virtual.*` Arrow extension
-/// type name.
+/// Checks whether `ARROW:extension:name` starts with `parquet.virtual.`.
 ///
-/// This inspects only the `ARROW:extension:name` prefix, matching `arrow-rs`;
-/// call [`Field::try_extension_type`] with [`RowNumber`] or [`RowGroupIndex`]
-/// to validate storage type and extension metadata.
+/// This returns `true` even for unknown extension names. Use
+/// [`Field::try_extension_type`] or `VirtualColumn::try_from(&field_ref)`
+/// to validate the name, storage type, and metadata.
 ///
-/// Note that the [`VirtualColumn`](super::VirtualColumn) convenience
-/// constructors
-/// ([`VirtualColumn::row_number`](super::VirtualColumn::row_number),
-/// [`VirtualColumn::row_number_with_offset`](super::VirtualColumn::row_number_with_offset),
-/// and
-/// [`VirtualColumn::row_group_index`](super::VirtualColumn::row_group_index))
-/// produce plain [`DataType::Int64`] fields **without** `parquet.virtual.*`
-/// extension metadata, so `is_virtual_column(vc.field())` is `false` for them.
-/// Fields created with `.with_extension_type(RowNumber)` or
-/// `.with_extension_type(RowGroupIndex)` satisfy `is_virtual_column` and
-/// convert via `VirtualColumn::try_from(&field)`.
+/// Plain fields from [`VirtualColumn::row_number`](super::VirtualColumn::row_number)
+/// and [`VirtualColumn::row_group_index`](super::VirtualColumn::row_group_index)
+/// have no extension, so this returns `false` for them.
 pub fn is_virtual_column(field: &Field) -> bool {
     crate::schema::arrow_to_ir::is_virtual_extension_field(field)
 }

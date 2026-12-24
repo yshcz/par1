@@ -175,10 +175,11 @@
 //! | `flate2-zlib-rs` | `GZIP` with the `zlib-rs` backend |
 //! | `flate2-rust_backend` | `GZIP` with the pure-Rust backend |
 //!
-//! When `ipc` is disabled, [`schema::embed_arrow_schema`] and
-//! [`writer::WriteOptions::with_embed_arrow_schema`] are no-ops,
-//! [`schema::decode_arrow_schema`] returns an error, and the reader derives
-//! Arrow types from the Parquet schema alone.
+//! Without `ipc`, [`schema::embed_arrow_schema`] and
+//! [`writer::WriteOptions::with_embed_arrow_schema`] have no effect, and
+//! [`schema::decode_arrow_schema`] returns an error. The reader still accepts
+//! [explicit hints](reader::ParquetFile::with_schema_hint) and
+//! [requested schemas](reader::ParquetFile::with_requested_schema).
 //!
 //! # Modules
 //!

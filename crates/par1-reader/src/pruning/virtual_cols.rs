@@ -1,5 +1,11 @@
-//! Zero-I/O row-group and row-selection pruning for structured virtual-column
-//! filters (`RowNumber` and `RowGroupIndex`).
+//! Evaluates predicates on original row positions using only the footer.
+//!
+//! A row group index is constant across the group. Row numbers increase
+//! by one, so a predicate such as `row_number() < 100` can select a prefix
+//! without building a column or reading any pages.
+//!
+//! Static predicates give a final selection. A dynamic filter can tighten
+//! later, so the decoder must still check it as the scan advances.
 
 use crate::filter::compile::{
     CompiledVirtualPred, FilterPlan, FilterProg, OrdPred, VirtualPredKind,
@@ -36,15 +42,9 @@ enum VirtualPredEval {
     Exact(RowSelection),
 }
 
-/// Evaluates all static [`FilterProg::VirtualPred`] and dynamic
-/// [`FilterProg::VirtualDynamic`] filters in `plan` against
-/// `(row_group, file_row_offset, rg_rows)` with zero I/O and zero column-chunk
-/// decoding.
-///
-/// Marks every static `VirtualPred` as `matched_filters[id] = true` once its
-/// exact selection is folded into `static_selection`. Never marks
-/// `VirtualDynamic` in `matched_filters` because dynamic filters may tighten
-/// further mid-row-group.
+/// Computes separate selections for static predicates and the current
+/// dynamic filters. Only the static predicates are marked as matched,
+/// so the decoder can check for tighter dynamic bounds in later windows.
 pub(crate) fn prune_virtual_row_group(
     plan: &FilterPlan,
     row_group: usize,

@@ -65,33 +65,22 @@ impl ColumnStep {
 /// to allow NULL rows to match as well, or use [`Self::is_null`] and
 /// [`Self::is_not_null`].
 ///
-/// # Physical vs. virtual selector contexts
+/// # Selecting rows by position
 ///
-/// - **Filter contexts** accept both physical selectors and virtual selectors
-///   ([`Self::RowNumber`] / [`Self::RowGroupIndex`], or [`Self::Name`]
-///   matching a registered `VirtualColumn`): `Filter::Pred`,
-///   `Filter::Dynamic`, `Filter::Column`, and `Filter::Batch` (inside
-///   `Columns::Names` / `Columns::Selectors`, while `Columns::All` remains
-///   physical-only).
-/// - **Physical-only contexts** reject [`Self::RowNumber`] and
-///   [`Self::RowGroupIndex`]: `ScanOptions::with_columns` (register output
-///   virtual columns via `ScanOptions::with_virtual_column` or
-///   `ScanOptions::with_virtual_columns` instead), `ParquetFooter::column`,
-///   `ParquetFile::column`, and `RowGroup::column`.
+/// Use [`row_number()`] or [`row_group_index()`] in a filter even if you
+/// don't need the position in the output. Both count from zero in the
+/// original file. To include a position in the output, register a virtual
+/// column with `ScanOptions::with_virtual_column`.
 ///
-/// # Row coordinates and offsets
+/// For example, if you register `"line"` with a row number offset of `1`,
+/// `col("line").eq(3i64)` and `row_number().eq(2i64)` select the same row.
+/// `ScanOptions::with_offset` skips rows after filtering.
 ///
-/// Four distinct coordinate/offset notions apply during a scan:
-///
-/// - [`row_number()`] / [`Self::RowNumber`]: always addresses the 0-based
-///   file-global row position (offset `0`), even if a shifted
-///   `VirtualColumn::RowNumber` is also registered on the scan.
-/// - [`col`]`(name)` targeting a registered `VirtualColumn::RowNumber`:
-///   addresses that virtual column's shifted values (`offset + file_row_index`).
-/// - `Rows`: selects or excludes rows in 0-based file-global coordinates (or
-///   0-based row-group-local coordinates for `GroupRows`), before filters run.
-/// - `ScanOptions::with_offset`: skips the first `offset` surviving output
-///   rows after `Rows` selection and filters have run.
+/// Predicate, dynamic, column, and batch filters accept virtual selectors.
+/// For a batch filter, request virtual columns explicitly. `Columns::All`
+/// includes only file columns. `ScanOptions::with_columns` and the column
+/// lookups on `ParquetFooter`, `ParquetFile`, and `RowGroup` also operate
+/// only on file columns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ColumnSelector {
@@ -122,21 +111,20 @@ pub fn col(name: impl Into<String>) -> ColumnSelector {
     ColumnSelector::name(name)
 }
 
-/// Shorthand for [`ColumnSelector::row_number`].
+/// Selects the original zero-based row number for a filter.
 ///
-/// Builds a virtual-column selector targeting the 0-based file-global row
-/// number (`Int64`, offset `0`) for fluent filter construction such as
-/// `row_number().between(1000_i64, 1999_i64)`.
+/// For example, `row_number().eq(0i64)` matches only the first row in
+/// the file. To filter on a virtual column with an offset, use [`col`]
+/// with its registered name.
 #[must_use]
 pub const fn row_number() -> ColumnSelector {
     ColumnSelector::RowNumber
 }
 
-/// Shorthand for [`ColumnSelector::row_group_index`].
+/// Selects the original zero-based row group index for a filter.
 ///
-/// Builds a virtual-column selector targeting the 0-based file-global row
-/// group index (`Int64`) for fluent filter construction such as
-/// `row_group_index().is_in([0_i64, 2_i64])`.
+/// For example, `row_group_index().is_in([0i64, 2i64])` accepts rows from
+/// the first and third groups, even if the scan visits them in reverse.
 #[must_use]
 pub const fn row_group_index() -> ColumnSelector {
     ColumnSelector::RowGroupIndex

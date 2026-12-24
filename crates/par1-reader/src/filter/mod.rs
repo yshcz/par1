@@ -1,30 +1,18 @@
-//! Pushdown row filters evaluated conjunctively across metadata pruning, page
-//! offload, and host-side decode.
+//! Filters rows before the reader assembles output batches.
 //!
-//! All [`Filter`]s registered on [`ScanOptions`](crate::ScanOptions) combine
-//! with logical AND: a row survives only if it passes every filter. Execution
-//! falls into three tiers:
+//! Start with a predicate such as `col("age").ge(18i32)`. Add it to
+//! [`ScanOptions`](crate::ScanOptions) with `with_filter`. Each additional
+//! filter narrows the result.
 //!
-//! 1. Structured single-column predicates ([`Filter::Pred`] / [`Predicate`]
-//!    and [`Filter::Dynamic`] / [`DynamicFilter`]): inspected for row-group
-//!    statistics, bloom-filter, and page-index pruning, cached per dictionary
-//!    page (for static predicates), and offloaded directly onto `PLAIN` and
-//!    dictionary page buffers.
-//! 2. Opaque single-column hooks ([`Filter::Column`] / [`ColumnFilter`]): run
-//!    per column and cached over dictionary pages when dictionary-encoded.
-//! 3. Opaque multi-column hooks ([`Filter::Batch`] / [`BatchFilter`]): run
-//!    over assembled projected [`IrBatch`]es (and handle repeated `List`/`Map`
-//!    columns).
+//! The reader can evaluate [`row_number`] and [`row_group_index`] predicates
+//! from row counts alone. For file columns, it can check statistics, Bloom
+//! filters, and page indexes before fetching values. A [`DynamicFilter`]
+//! can tighten these checks as new information arrives during a scan.
 //!
-//! Single-column filters target flat primitive columns, non-repeated
-//! (`max_rep_level == 0`) leaves inside structs (addressed by
-//! [`ColumnSelector::Path`], [`ColumnSelector::Leaf`], or
-//! [`ColumnSelector::FieldId`]), or virtual columns ([`row_number`],
-//! [`row_group_index`], or a registered [`VirtualColumn`](crate::VirtualColumn)
-//! name via [`col`]). [`DynamicFilter`] adds single-column predicates that
-//! tighten monotonically during a read, such as top-K bounds or hash-join
-//! semi-join keys. All filter types are `Send + Sync` so one filter set can be
-//! shared across concurrent [`ParquetScan`](crate::ParquetScan)s.
+//! Use a [`ColumnFilter`] for a custom test on one column or a [`BatchFilter`]
+//! for a test on several columns. The reader can evaluate a column filter
+//! once per dictionary entry. A batch filter receives an [`IrBatch`] with
+//! the requested columns, including any lists or maps.
 
 pub(crate) mod compile;
 pub(crate) mod pattern;
@@ -177,32 +165,25 @@ pub trait DynamicFilter: Send + Sync {
     fn current(&self) -> Option<Predicate>;
 }
 
-/// One conjunctive filter registered on a read; a row passes only if it
-/// satisfies every registered filter.
+/// A condition on the rows returned by a scan. Each row must pass every
+/// filter enabled for its row group.
 ///
-/// Single-column variants ([`Self::Pred`], [`Self::Dynamic`], [`Self::Column`])
-/// support flat primitive columns, non-repeated (`max_rep_level == 0`) struct
-/// leaves (select struct leaves via [`ColumnSelector::Path`],
-/// [`ColumnSelector::Leaf`], or [`ColumnSelector::FieldId`];
-/// [`ColumnSelector::Name`] matches top-level flat fields only), and virtual
-/// columns ([`row_number`], [`row_group_index`], or a virtual column registered
-/// on [`ScanOptions::with_virtual_columns`](crate::ScanOptions::with_virtual_columns)
-/// referenced by name via [`col`]).
+/// - Use [`Self::Pred`] for a comparison such as `col("id").eq(42i64)`.
+///   Use [`Self::Dynamic`] when the condition can tighten during a scan.
+///   Both can rule out rows before the reader fetches column data.
+/// - Use [`Self::Column`] for a custom test on one column.
+/// - Use [`Self::Batch`] for lists, maps, or a test involving several
+///   columns. Request virtual columns explicitly. `Columns::All` gives
+///   the filter only the file columns.
 ///
-/// # Virtual column coordinates
+/// Single-column filters accept a primitive column, a non-repeated leaf
+/// inside a struct, or a virtual column. Use a path, leaf index, or field
+/// ID to select a nested leaf.
 ///
-/// [`row_number`] ([`ColumnSelector::RowNumber`]) always evaluates against
-/// 0-based file-global row positions, regardless of any
-/// [`VirtualColumn::RowNumber`](crate::VirtualColumn::RowNumber) offset
-/// configured on the scan. Referencing a registered
-/// [`VirtualColumn::RowNumber`](crate::VirtualColumn::RowNumber) by name with
-/// [`col`] applies that virtual column's signed `offset`
-/// (`offset + file_row_index`). [`ColumnSelector::Name`] fails with
-/// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-/// if a physical column and a registered virtual column share the same name.
-///
-/// For `List` or `Map` columns, or predicates spanning multiple columns
-/// (including mixtures of physical and virtual columns), use [`Self::Batch`].
+/// [`row_number`] and [`row_group_index`] use zero-based file positions
+/// even when the output omits them. To test a shifted row number, use
+/// `col("line")` with a virtual column registered as `"line"`. If a file
+/// column has the same name, that lookup fails with `InvalidInput`.
 ///
 /// # Example
 ///
@@ -237,13 +218,8 @@ pub trait DynamicFilter: Send + Sync {
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum Filter {
-    /// Structured single-column predicate eligible for pruning and page offload.
-    ///
-    /// Targets either a physical non-repeated leaf or a virtual column
-    /// ([`row_number`], [`row_group_index`], or a registered virtual column
-    /// name via [`col`]). Virtual columns are always non-null `Int64` (so
-    /// `null_allowed` has no effect on virtual targets), and structured virtual
-    /// predicates prune row groups and row selections with zero storage I/O.
+    /// A comparison on one column. For a virtual column, the reader can
+    /// determine which rows match from the footer alone.
     Pred {
         /// Target physical leaf or virtual column.
         column: ColumnSelector,
@@ -252,38 +228,28 @@ pub enum Filter {
         /// Whether logically NULL rows also pass (no effect on non-null virtual columns).
         null_allowed: bool,
     },
-    /// Dynamically tightening single-column predicate.
-    ///
-    /// Targets either a physical non-repeated leaf or a virtual column
-    /// ([`row_number`], [`row_group_index`], or a registered virtual column
-    /// name via [`col`]). Virtual dynamic filters prune row groups and row
-    /// selections with zero storage I/O and re-sample snapshots at each row
-    /// window.
+    /// A predicate that can tighten during a scan. The reader checks for
+    /// updates between windows, even if a virtual predicate has already
+    /// narrowed the selection for the whole group.
     Dynamic {
         /// Target physical leaf or virtual column.
         column: ColumnSelector,
         /// Dynamic predicate source.
         source: Arc<dyn DynamicFilter>,
     },
-    /// Opaque single-column filter hook.
-    ///
-    /// Targets either a physical non-repeated leaf or a virtual column
-    /// ([`row_number`], [`row_group_index`], or a registered virtual column
-    /// name via [`col`], supplied as non-null `Int64` with zero storage I/O).
+    /// A custom test on one column. A virtual input supplies non-null
+    /// `Int64` values computed from row positions.
     Column {
         /// Target physical leaf or virtual column.
         column: ColumnSelector,
         /// Filter hook.
         filter: Arc<dyn ColumnFilter>,
     },
-    /// Opaque multi-column filter hook over selected columns.
+    /// A custom test on a batch of selected columns.
     ///
-    /// [`Columns::All`] selects physical columns only. [`Columns::Names`] and
-    /// [`Columns::Selectors`] may include virtual columns (registered names via
-    /// [`col`], or explicit [`row_number`] / [`row_group_index`]) alongside
-    /// physical columns or on their own; physical columns are delivered first
-    /// in file/output schema order, followed by deduplicated virtual columns in
-    /// selection order.
+    /// The batch contains file columns in schema order, then each virtual
+    /// column once in the order first selected. Use [`Columns::Names`] or
+    /// [`Columns::Selectors`] to include virtual columns.
     Batch {
         /// Columns supplied to the hook.
         columns: Columns,

@@ -1,6 +1,11 @@
-//! Conjunctive [`FilterChain`] execution, adaptive filter ordering and
-//! cross-row-group feedback ([`AdaptiveFeedback`]), page-level offload
-//! dispatch, and live-column mask compaction.
+//! Applies filters to a window of rows and tracks which rows survive.
+//!
+//! Filters on virtual columns alone can run before the reader requests
+//! stored values. A filter that needs both kinds of columns receives
+//! them together for the same selected rows.
+//!
+//! With adaptive ordering, the decoder uses the cost and number of rows
+//! removed by earlier checks to decide which filters to try first.
 
 use std::cmp::Ordering;
 use std::sync::Arc;

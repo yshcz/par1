@@ -12,11 +12,9 @@ pub enum SkipReason {
     Empty,
     /// The caller skipped it via [`ParquetScan::skip_row_group`](super::ParquetScan::skip_row_group).
     CallerSkipped,
-    /// Static column-chunk statistics
-    /// ([`PruningOptions::row_group_stats`](crate::PruningOptions::row_group_stats)),
-    /// static contradictions, or zero-I/O static virtual-column predicates
-    /// (active regardless of `row_group_stats`) prove that no row passes the
-    /// filters.
+    /// A static predicate rules out the group. This includes contradictory
+    /// conditions and tests on row positions, even when the reader skips
+    /// physical column statistics.
     StatsPruned,
     /// Its Split Block Bloom Filters ([`PruningOptions::bloom_filters`](crate::PruningOptions::bloom_filters))
     /// prove that no row passes the filters.
@@ -24,10 +22,8 @@ pub enum SkipReason {
     /// Its page index ([`PruningOptions::page_index`](crate::PruningOptions::page_index))
     /// proves that no row passes the filters.
     PageIndexPruned,
-    /// A [`DynamicFilter`](crate::DynamicFilter), at its current snapshot,
-    /// rules every row out (via physical metadata pruning or zero-I/O
-    /// virtual-column pruning, which runs regardless of
-    /// [`PruningOptions::row_group_stats`](crate::PruningOptions::row_group_stats)).
+    /// The current [`DynamicFilter`](crate::DynamicFilter) rules out the
+    /// group using column metadata or row positions.
     DynamicFilterPruned,
     /// It was decoded and no row passed the registered [`Filter`](crate::Filter)s.
     FilteredOut,

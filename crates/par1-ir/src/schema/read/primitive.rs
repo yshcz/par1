@@ -1,4 +1,15 @@
-//! Default and target [`IrType`] resolution for Parquet primitive leaves.
+//! Determines which IR types the reader can produce from a Parquet leaf column.
+//!
+//! The reader uses the same rules when inferring a schema and when checking
+//! a schema requested by the caller.
+//!
+//! - [`default_type`] uses the column's physical type and annotations to
+//!   choose an [`IrType`]. For example, a `BYTE_ARRAY` defaults to `Binary`
+//!   without an annotation and to `Utf8` with a `STRING` annotation.
+//! - [`accepts`] checks whether the reader can produce a particular type.
+//!   For example, a string column can also be read as `LargeUtf8` or `Utf8View`.
+//! - [`lossy`] identifies information a conversion can discard. Reading an
+//!   `INT96` timestamp in microseconds drops any sub-microsecond precision.
 
 use crate::schema::{IntervalUnit, IrType, LossyTarget, TimeUnit as TargetTimeUnit};
 use par1_format::schema::PrimitiveType;

@@ -1,6 +1,18 @@
-//! The walk of a Parquet schema that builds the default [`ParquetField`]
-//! tree: the structure, levels and default leaf types, before hints and
-//! options.
+//! Builds the default [`ParquetField`] tree for each top-level field in a
+//! Parquet file.
+//!
+//! The reader uses these trees both to infer an output schema and to check
+//! a schema requested by the caller.
+//!
+//! - **Leaf columns** get a column index and a [default IR type](default_type)
+//!   based on their physical type and annotations.
+//! - **Groups** become structs, lists, or maps according to their annotations
+//!   and the layout of their children. Groups with no leaf columns are omitted.
+//!
+//! As it descends the tree, the visitor tracks the definition and repetition
+//! levels the decoder needs to reconstruct nested values. For example, if
+//! both `user` and `user.name` are optional, the definition level distinguishes
+//! a missing user from a user whose name is null.
 
 use std::sync::Arc;
 

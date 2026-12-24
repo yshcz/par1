@@ -1,26 +1,16 @@
-//! Opened Parquet file metadata shared across scans ([`ParquetFile`],
-//! [`ParquetFooter`], [`LeafMapping`], and [`PageIndexProvider`]).
+//! Opens Parquet metadata for reuse across scans.
 //!
-//! Opening a file through [`ParquetFile::open`], [`ParquetFile::open_async`],
-//! or [`MetadataLoader`](crate::MetadataLoader) parses its footer under
-//! [`OpenOptions`](crate::OpenOptions) and [`SchemaOptions`] into an immutable
-//! [`ParquetFile`] holding the shared [`ParquetFooter`], mapped native
-//! [`IrSchema`], [`LeafMapping`], file length bound, and optional
-//! [`PageIndexProvider`]. [`ParquetFile`] holds no I/O handle and clones
-//! cheaply across concurrent reads, with remapping helpers for requested
-//! schemas and type hints.
+//! - Start with [`ParquetFile::open`] to read batches. The file pairs a
+//!   [`ParquetFooter`] with an output [`IrSchema`] and a [`LeafMapping`]
+//!   that connects output fields to stored columns.
+//! - Start with [`ParquetFooter::open`] to inspect [`Column`] and [`RowGroup`]
+//!   metadata before choosing an output schema. [`ParquetFile::from_footer`]
+//!   adds the mapping without reading the footer again.
+//! - If a writer or cache already gave you [`FileMetadata`], use
+//!   [`ParquetFile::from_metadata`] to reuse its footer and page indexes.
 //!
-//! Callers that want only the Parquet footer without native [`IrSchema`]
-//! mapping or page-index loading can open a [`ParquetFooter`] via
-//! [`ParquetFooter::open`], [`ParquetFooter::open_async`], or
-//! [`ParquetFooter::metadata_loader`], inspect its [`Column`] and [`RowGroup`]
-//! views directly, and promote it into a [`ParquetFile`] with zero extra I/O
-//! via [`ParquetFile::from_footer`].
-//!
-//! Callers that already hold a [`FileMetadata`] (for example from a writer's
-//! `finish` / `finish_into_inner` or a metadata cache) can construct a
-//! [`ParquetFile`] directly via [`ParquetFile::from_metadata`], reusing both
-//! the footer and any attached page indexes without re-reading or copying.
+//! A [`ParquetFile`] holds no I/O handle. Clones share the metadata, so
+//! each scan can select its own rows and columns.
 
 pub(crate) mod footer;
 pub(crate) mod page_index;
@@ -90,18 +80,14 @@ impl BloomOffsetsCache {
 /// existing [`FileMetadata`] (such as the value returned by a writer) via
 /// [`Self::from_metadata`].
 ///
-/// To adapt the output schema after opening without re-parsing the footer or
-/// dropping attached page indexes:
+/// You can change the output schema while reusing the footer and page indexes.
 ///
-/// - [`Self::with_requested_schema`] maps the file onto a caller-defined
-///   output [`IrSchema`] using [`SchemaOptions::field_matching`], renaming or
-///   omitting fields as requested.
-/// - [`Self::with_schema_hint`] preserves the file's Parquet schema structure
-///   while using an [`IrSchema`] as a non-binding type and metadata hint
-///   matched by field name (ignoring incompatible or ambiguous hints).
-/// - [`Self::with_hint_schema`] works like [`Self::with_schema_hint`] using a
-///   lossless [`HintSchema`] so adapters can ignore unsupported subtrees while
-///   keeping hints on sibling fields.
+/// - [`Self::with_schema_hint`] suggests types and metadata for fields with
+///   matching names. Use [`Self::with_hint_schema`] when your source schema
+///   also contains types that [`IrSchema`] cannot represent.
+/// - [`Self::with_requested_schema`] specifies the fields, names, and types
+///   the reader must produce. [`SchemaOptions::field_matching`] controls
+///   how it finds each field.
 #[derive(Debug, Clone)]
 pub struct ParquetFile {
     footer: ParquetFooter,
@@ -322,14 +308,16 @@ impl ParquetFile {
         }
     }
 
-    /// Remaps the file onto a caller-defined output [`IrSchema`], keeping its
-    /// footer and page indexes.
+    /// Returns a new view of the file with the requested output schema.
     ///
-    /// Matches requested fields against the Parquet schema using
-    /// [`SchemaOptions::field_matching`]. Fields omitted from `schema` are not
-    /// read, and renamed fields take the names from `schema` for
-    /// [`Columns::Names`](crate::Columns::Names) and
-    /// [`ColumnSelector::Name`].
+    /// The reader matches each field against the original Parquet schema
+    /// using [`SchemaOptions::field_matching`]. Missing or incompatible
+    /// fields cause an error. The output follows the requested order and
+    /// names, so [`Columns::Names`](crate::Columns::Names) and
+    /// [`ColumnSelector::Name`] use the new names.
+    ///
+    /// This reuses the footer and page indexes. Inference hints do not
+    /// apply. Use [`Self::with_schema_hint`] for optional preferences.
     pub fn with_requested_schema(&self, schema: &IrSchema) -> Result<Self> {
         self.remap(parquet_to_requested(
             self.parquet_schema(),
@@ -338,31 +326,33 @@ impl ParquetFile {
         )?)
     }
 
-    /// Remaps the file's Parquet schema using `hint` as a non-binding native
-    /// type and metadata hint matched by field name, ignoring incompatible or
-    /// ambiguous hints and retaining the footer, page indexes, and
-    /// [`SchemaOptions`].
+    /// Suggests types and metadata for file fields while preserving their
+    /// names, order, and nesting.
     ///
-    /// Partial, reordered, or superset hints apply to uniquely matching fields
-    /// at the root and within nested structs; unmatched Parquet fields keep
-    /// their default mapping, and authoritative Parquet metadata takes
-    /// precedence.
+    /// Fields match by unique name at the root and inside each struct.
+    /// For example, a hint for `city` still applies if the hint also contains
+    /// a field missing from this file. Unmatched, ambiguous, or incompatible
+    /// hints leave the default mapping in place.
+    ///
+    /// Each call starts from the Parquet schema and replaces earlier hints.
+    /// Parquet metadata takes precedence. The returned file shares the footer
+    /// and page indexes and keeps its [`SchemaOptions`].
     pub fn with_schema_hint(&self, hint: &IrSchema) -> Result<Self> {
         let hint = HintSchema::from(hint);
         self.with_layered_hints(None, Some(&hint))
     }
 
-    /// Remaps the file's Parquet schema using a lossless [`HintSchema`] matched
-    /// by field name, ignoring unsupported subtrees and incompatible or
-    /// ambiguous field hints while retaining hints on matching sibling fields,
-    /// along with the footer, page indexes, and [`SchemaOptions`].
+    /// Applies the same matching rules as [`Self::with_schema_hint`] to
+    /// a [`HintSchema`]. Use this when the source schema includes types
+    /// that [`IrSchema`] cannot represent. Unsupported fields are skipped
+    /// without losing the hints for their siblings.
     pub fn with_hint_schema(&self, hint: &HintSchema) -> Result<Self> {
         self.with_layered_hints(None, Some(hint))
     }
 
-    /// Remaps the file's Parquet schema using an optional exact-matched
-    /// `embedded` hint overlaid with an optional name-matched `explicit` hint,
-    /// preserving authoritative Parquet metadata and [`SchemaOptions`].
+    /// Infers a fresh mapping from the footer and both hints. Compatible
+    /// explicit fields take precedence over embedded fields. The reader
+    /// then applies the file's [`SchemaOptions`].
     #[doc(hidden)]
     pub fn with_layered_hints(
         &self,

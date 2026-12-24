@@ -1,6 +1,9 @@
-//! Read configuration ([`ScanOptions`]) and reader construction: resolves
-//! column selections, validates column decoders, compiles filters, and binds
-//! [`Rows`] requests into [`ScanPlan`] for [`ParquetFile::scan`].
+//! Builds a scan from a file and [`ScanOptions`].
+//!
+//! [`Rows`] determines which groups to visit and which rows to consider
+//! in each group. The builder resolves output columns and filter inputs
+//! separately, so a filter can use a column that the caller never sees.
+//! It also checks that the planned positions fit the virtual column types.
 
 use std::ops::{Bound, Range};
 use std::sync::Arc;
@@ -40,25 +43,19 @@ use crate::value::{ChunkDecodeInfo, ChunkOptions};
 /// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
 /// or [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with).
 ///
-/// Options fall into five groups:
-/// - Columns: [`Self::with_columns`], [`Self::with_virtual_column`],
-///   [`Self::with_virtual_columns`].
-/// - Row selection and slicing: [`Self::with_rows`],
-///   [`Self::with_offset`], [`Self::with_limit`].
-/// - Pushdown filtering and pruning: [`Self::with_filter`],
-///   [`Self::with_filters`], [`Self::with_filter_order`],
-///   [`Self::with_pruning`].
-/// - Batch and window sizing: [`Self::with_batch_size`],
-///   [`Self::with_batch_bytes`], [`Self::with_window_bytes`].
-/// - I/O and integrity: [`Self::with_fetch_policy`],
-///   [`Self::with_prefetch_bytes`], [`Self::with_io_hints`],
-///   [`Self::with_verify_checksums`].
+/// A scan selects rows in three steps, regardless of the order of the
+/// builder calls.
 ///
-/// Setting a scalar field twice keeps the last value; virtual columns added
-/// with [`Self::with_virtual_column`] or [`Self::with_virtual_columns`] append
-/// in registration order, and filters added with [`Self::with_filter`] or
-/// [`Self::with_filters`] accumulate conjunctively (a row must pass every
-/// filter). Clone and reuse across files or row groups.
+/// 1. [`Self::with_rows`] selects original rows or schedules row groups.
+/// 2. Each row must pass every [`filter`](Self::with_filter) enabled for
+///    its group. Filters can use columns omitted from the output.
+/// 3. [`Self::with_offset`] skips matching rows, then [`Self::with_limit`]
+///    caps the number returned.
+///
+/// [`Self::with_columns`] selects file columns. Each call to
+/// [`Self::with_virtual_column`] appends a computed column to the output.
+/// Filters also accumulate. For settings such as the limit or batch size,
+/// the last call wins.
 ///
 /// # Example
 ///
@@ -97,38 +94,27 @@ impl ScanOptions {
         self
     }
 
-    /// Appends one synthesized virtual `column` after the projected file
-    /// columns and any previously registered virtual columns.
+    /// Appends a [`VirtualColumn`] after the selected file columns and
+    /// any virtual columns already added.
     ///
-    /// Repeated calls to [`Self::with_virtual_column`] and
-    /// [`Self::with_virtual_columns`] append in registration order.
-    /// Underlying coordinates are file-global and 0-based regardless of
-    /// pruning, [`Rows`] subsetting or reordering, or row selections
-    /// ([`VirtualColumn::RowNumber`] adds its configured `offset` to each
-    /// 0-based file-global row number). The column's
-    /// [`IrField`](par1_ir::schema::IrField) must have
-    /// [`IrType::Int64`](par1_ir::schema::IrType::Int64); otherwise
-    /// [`ParquetFile::scan`] returns
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// [`ParquetFile::scan`] returns `InvalidInput` if the field type is
+    /// anything other than `Int64`.
     pub fn with_virtual_column(mut self, column: VirtualColumn) -> Self {
         self.settings.virtual_columns.push(column);
         self
     }
 
-    /// Appends synthesized virtual `columns` in registration order after the
-    /// projected file columns and any previously registered virtual columns.
+    /// Appends virtual columns in the order given. This is equivalent
+    /// to calling [`Self::with_virtual_column`] once per column.
     ///
-    /// Repeated calls to [`Self::with_virtual_column`] and
-    /// [`Self::with_virtual_columns`] append in registration order.
-    /// Underlying coordinates are file-global and 0-based regardless of
-    /// pruning, [`Rows`] subsetting or reordering, or row selections
-    /// ([`VirtualColumn::RowNumber`] adds its configured `offset` to each
-    /// 0-based file-global row number). Each column's
-    /// [`IrField`](par1_ir::schema::IrField) must match the variant's fixed
-    /// [`IrType`](par1_ir::schema::IrType) (`Int64` for both
-    /// [`VirtualColumn::RowNumber`] and [`VirtualColumn::RowGroupIndex`]);
-    /// otherwise [`ParquetFile::scan`] returns
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
+    /// ```
+    /// use par1_reader::{ScanOptions, VirtualColumn};
+    ///
+    /// let options = ScanOptions::new().with_virtual_columns([
+    ///     VirtualColumn::row_number("source_row"),
+    ///     VirtualColumn::row_group_index("source_group"),
+    /// ]);
+    /// ```
     pub fn with_virtual_columns(
         mut self,
         columns: impl IntoIterator<Item = VirtualColumn>,

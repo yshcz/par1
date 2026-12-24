@@ -1,13 +1,8 @@
-//! Pull-driven Parquet scan ([`ParquetScan`]).
+//! Reads a Parquet file one batch at a time through [`ParquetScan`].
 //!
-//! [`ParquetScan`] coordinates row-group plans, pruning stages (statistics,
-//! bloom filters, page indexes), global `OFFSET`/`LIMIT`, late-materialization
-//! fetch policies, and logical byte-range [`IoRequest`]s without owning a
-//! storage handle or async runtime. Polling returns [`ScanPoll`]. Attach a
-//! storage driver via
-//! [`ParquetScan::into_reader`](crate::ParquetScan::into_reader) or
-//! [`ParquetScan::into_async_reader`](crate::ParquetScan::into_async_reader), or drive
-//! the [`IoRequest`] protocol directly.
+//! A scan uses file metadata and filters to decide which bytes to request.
+//! It holds no storage handle. Attach a reader with [`ParquetScan::into_reader`]
+//! or [`ParquetScan::into_async_reader`], or handle the requests yourself.
 //!
 //! # Streaming and parallel reads
 //!
@@ -109,50 +104,45 @@ pub enum ScanPoll<T> {
 }
 
 impl ParquetFile {
-    /// Creates an independent pull-driven [`ParquetScan`] bound to this file
-    /// with `options`, sharing the file's footer, schema mapping, and attached
-    /// page indexes without performing storage I/O.
+    /// Creates an independent [`ParquetScan`] without reading from storage.
+    /// The scan shares this file's footer, schema mapping, and page indexes.
     ///
-    /// Drive the returned reader directly via [`ParquetScan::poll_batch`] /
-    /// [`ParquetScan::poll_batch_into`], or attach a storage source via
-    /// [`ParquetScan::into_reader`] or [`ParquetScan::into_async_reader`].
+    /// Attach a source with [`ParquetScan::into_reader`] or
+    /// [`ParquetScan::into_async_reader`]. To handle I/O yourself, call
+    /// [`ParquetScan::poll_batch`].
     ///
-    /// Fails with
-    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// when `options` does not fit the file: a [`Columns`](crate::Columns)
-    /// selection or [`Rows`](crate::Rows) row group that does not exist, an
-    /// out-of-bounds row index or mismatched mask length, a
-    /// [`VirtualColumn`](crate::VirtualColumn) field with a mismatched type,
-    /// an invalid [`Filter`](crate::Filter) target or scalar, or a zero
-    /// [`ScanOptions::with_batch_size`], [`ScanOptions::with_batch_bytes`], or
-    /// [`ScanOptions::with_window_bytes`].
+    /// # Errors
     ///
-    /// Returns
-    /// [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI),
-    /// naming it, for unimplemented features such as a projected or filter
-    /// column with definition or repetition levels deeper than 255.
+    /// The scan returns [`InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// for invalid options, including
+    ///
+    /// - An unknown column, row group, or row index, or a mask of the wrong length.
+    /// - A virtual column with the wrong type.
+    /// - An invalid filter target or comparison value.
+    /// - A zero batch size, batch byte limit, or window byte limit.
+    ///
+    /// Unsupported features, such as definition or repetition levels above
+    /// 255 in a selected or filtered column, return
+    /// [`NYI`](par1_format::errors::ParquetErrorKind::NYI).
     pub fn scan(&self, options: ScanOptions) -> Result<ParquetScan> {
         ParquetScan::try_new(self.clone(), options)
     }
 }
 
-/// Pull-driven file-level Parquet reader: coordinates row-group plans, pruning
-/// stages (statistics, bloom filters, page indexes), late-materialization fetch
-/// policies, `OFFSET` and `LIMIT`, and logical byte-range requests.
+/// A scan that requests bytes as it needs them and returns [`IrBatch`] values.
 ///
-/// Construct one via [`ParquetFile::scan`]. It emits [`IoRequest`]s through
-/// [`Self::drain_requests`] and receives answers by [`RequestId`] through
-/// [`Self::complete`], [`Self::decline`], and [`Self::fail`]. Drive it
-/// directly via [`Self::poll_batch`] / [`Self::poll_batch_into`] (decoding
-/// [`IrBatch`]es in place, including
-/// [`FetchPolicy::FilterFirst`](crate::FetchPolicy::FilterFirst) late
-/// materialization), or hand I/O execution to a built-in driver with
-/// [`Self::into_reader`] or [`Self::into_async_reader`]. To read row groups in
-/// parallel across threads or tasks, create independent [`ParquetScan`]s
-/// from the same cloned [`ParquetFile`] with disjoint
-/// [`ScanOptions::with_rows`] plans. The plan can change mid-read through [`Self::skip_row_group`],
-/// [`Self::set_row_group_filter_enabled`], and [`Self::tighten_limit`] without
-/// rebuilding the reader.
+/// Create a scan with [`ParquetFile::scan`]. Use [`Self::planned_row_range`]
+/// before polling to inspect which file rows the plan covers.
+///
+/// - For synchronous or asynchronous I/O, attach a source with
+///   [`Self::into_reader`] or [`Self::into_async_reader`].
+/// - For a custom I/O loop, call [`Self::poll_batch`] or [`Self::poll_batch_into`].
+///   When the scan needs bytes, call [`Self::drain_requests`] and answer
+///   each request by ID with [`Self::complete`], [`Self::decline`], or [`Self::fail`].
+///
+/// During a scan, [`Self::skip_row_group`] and [`Self::set_row_group_filter_enabled`]
+/// change the groups still in the plan. [`Self::tighten_limit`] can also
+/// reduce the rows left to return from the current group.
 ///
 /// # Example
 ///
@@ -188,36 +178,33 @@ impl ParquetFile {
 /// # let _ = example;
 /// ```
 ///
-/// # The plan
+/// # How the scan counts rows
 ///
-/// Row groups are processed in plan order ([`ScanOptions::with_rows`]),
-/// producing a stream of batches per surviving row group. For unfiltered or
-/// statically proven row groups, [`ScanOptions::with_offset`] and
-/// [`ScanOptions::with_limit`] are applied directly from footer counts and
-/// selections without I/O; for row groups with residual filters, surviving
-/// rows are counted after filtering and global offset/limit advance strictly
-/// in plan order.
+/// Groups contribute rows in the order set by [`ScanOptions::with_rows`].
+/// The offset and limit apply across groups. If the scan can tell which
+/// rows qualify from the footer and selection alone, it can apply both
+/// without fetching data. Otherwise it counts rows as they pass the
+/// remaining filters.
 ///
-/// Chunk ranges are computed from page offsets and compressed sizes (never from
-/// `file_offset`) and checked against [`ParquetFile::file_size`]. For old
-/// `parquet-mr` files whose chunk sizes omit the dictionary page header
-/// (PARQUET-816), chunk ranges are padded by 100 bytes within the file. When a
-/// validated `OffsetIndex` is available and only a subset of pages is needed,
-/// only the dictionary prefix (if any) and selected data pages are fetched.
+/// For a count, use [`Columns::None`](crate::Columns::None) without virtual
+/// columns. Each surviving group produces one zero-column batch, regardless
+/// of batch size. If you add virtual columns, the usual row and byte limits
+/// apply. Either way, filters may still require reading file columns.
 ///
-/// A read that projects no column ([`Columns::None`](crate::Columns::None))
-/// without virtual columns yields one batch of no columns per surviving row
-/// group (decoding only filter-referenced columns when filters are active):
-/// [`ScanOptions::with_batch_size`] does not split zero-column batches. When
-/// virtual columns are configured alongside [`Columns::None`](crate::Columns::None),
-/// [`ScanOptions::with_batch_size`] and [`ScanOptions::with_batch_bytes`] split
-/// synthesized batches as usual while performing zero physical output column I/O.
+/// # How the scan locates pages
+///
+/// The scan computes chunk ranges from page offsets and compressed sizes
+/// and checks them against [`ParquetFile::file_size`]. A validated `OffsetIndex`
+/// lets the scan fetch just the selected pages and any dictionary prefix.
+///
+/// Some older `parquet-mr` files omit the dictionary page header from the
+/// chunk size (PARQUET-816). For these files the scan adds up to 100 bytes
+/// to the requested range without going past the end of the file.
 ///
 /// # Errors
 ///
-/// An error returned by a poll (a corrupt row group, a failed required data
-/// request, or a declined required request) ends the read: every later poll
-/// fails.
+/// A polling error ends the scan. For example, if a required data request
+/// fails or is declined, subsequent polls also fail.
 #[derive(Debug)]
 pub struct ParquetScan {
     file: ParquetFile,
@@ -520,15 +507,15 @@ impl ParquetScan {
         self.pool.clear();
     }
 
-    /// The next row group index in the plan not yet started or reported, if
-    /// any; it may still turn out to be skipped (by the offset or the limit).
+    /// Returns the index of the first row group still in the plan.
+    /// It may already be waiting for I/O and may still be skipped.
     pub fn peek_row_group_index(&self) -> Option<usize> {
         self.plan.peek_row_group_index()
     }
 
-    /// Whether no row group is partly decoded, so that a plan change applies
-    /// from the next row group on: [`Self::poll_batch`] has not returned some,
-    /// but not all, of the batches of a row group.
+    /// Returns `false` while a group that has left the plan still has
+    /// batches to produce. Pending I/O alone can leave the scan at a
+    /// boundary, where [`Self::skip_row_group`] can still affect that group.
     pub fn is_at_row_group_boundary(&self) -> bool {
         match &self.active {
             ScanPhase::Reading(active) if active.has_live_decoder() => {
@@ -545,15 +532,14 @@ impl ParquetScan {
         }
     }
 
-    /// Skips `row_group` if it is still to come (every time the plan has
-    /// it, without another reason to skip it already): its requests are
-    /// dropped, its buffered bytes released, and it is reported as
-    /// [`SkipReason::CallerSkipped`]. Its rows no longer count for the
-    /// offset and the limit, which go on to the next row groups. Returns
-    /// whether it was skipped. Constant time.
+    /// Skips every remaining occurrence of `row_group` in the plan.
     ///
-    /// The rest of a row group [`Self::poll_batch`] has already started
-    /// decoding is not affected.
+    /// The scan cancels pending work for that group and carries its unused
+    /// offset and limit forward. Skipped occurrences report
+    /// [`SkipReason::CallerSkipped`]. If a group has
+    /// already returned a batch, the rest of that occurrence is unaffected.
+    ///
+    /// Returns `true` if this call marked the group for skipping.
     pub fn skip_row_group(&mut self, row_group: usize) -> bool {
         let (changed, cancel_plan_idx) = self.plan.mark_caller_skipped(row_group);
         if let Some(plan_idx) = cancel_plan_idx {
@@ -562,16 +548,15 @@ impl ParquetScan {
         changed
     }
 
-    /// Turns the row filters on or off for upcoming unstarted occurrences of
-    /// `row_group` in the plan.
+    /// Enables or disables all filters for each remaining occurrence of
+    /// `row_group` in the plan. The row selection, offset, and limit still
+    /// apply when filters are disabled.
     ///
-    /// Setting `enabled` to `false` bypasses **all** registered
-    /// [`Filter`](crate::Filter)s on that row group — including static
-    /// predicates, [`Filter::Dynamic`](crate::Filter::Dynamic), virtual-column
-    /// filters, and callback hooks — while keeping the row group's
-    /// [`Rows`](crate::Rows) selection intact. Leaves any in-progress row group
-    /// in [`Self::poll_batch`] untouched. Returns whether at least one upcoming
-    /// occurrence changed.
+    /// If the group is waiting for I/O and still in the plan, the scan can
+    /// cancel pending work and restart it with the new setting. Once the
+    /// scan returns a batch, the rest of that occurrence is unaffected.
+    ///
+    /// Returns `true` if at least one occurrence changed.
     pub fn set_row_group_filter_enabled(&mut self, row_group: usize, enabled: bool) -> bool {
         if self.filter_plan.is_none() {
             return false;

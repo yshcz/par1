@@ -734,11 +734,12 @@ impl RowGroupPools {
 ///   row-group buffers.
 /// - External `file_path` overrides in a sparse `(column_index, String)` list.
 ///
-/// `total_compressed_size` preserves the optional Thrift
-/// `RowGroup.total_compressed_size` field on decode (and defaults to the sum of
-/// the chunks in [`Self::from_columns`]). [`Self::compressed_size`] sums the
-/// column chunks' compressed sizes, which is what
-/// [`encode_footer`](super::encode_footer) writes.
+/// The recorded and computed compressed sizes can differ.
+///
+/// - `total_compressed_size` preserves the optional value in the footer.
+///   [`Self::from_columns`] initializes it from the column sizes.
+/// - [`Self::compressed_size`] sums the current column sizes. This is the
+///   value [`encode_footer`](super::encode_footer) writes to the footer.
 #[derive(Clone, Default)]
 pub struct RowGroupMetadata {
     columns: Vec<ColumnChunkCore>,

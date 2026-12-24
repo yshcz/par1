@@ -129,13 +129,23 @@
 //! # fn main() {}
 //! ```
 //!
-//! To reuse the footer and schema, open a [`ParquetFile`] once and call
-//! [`ParquetFile::scan`] for each set of [`ScanOptions`]. Scans can select or
-//! exclude rows via [`Rows`] (such as [`Rows::row_groups`] for parallel reads
-//! or [`Rows::exclude_indices`]), synthesize [`VirtualColumn`]s, filter on
-//! [`row_number`] and [`row_group_index`], and inspect remaining bounds with
-//! [`ParquetScan::planned_row_range`]. For parallel writes, use
-//! [`ParquetWriter::column_encoders`].
+//! To reuse a file's footer and schema, open a [`ParquetFile`] once and call
+//! [`ParquetFile::scan`] with different [`ScanOptions`]. For parallel reads,
+//! give each scan a separate set of [`Rows::row_groups`]. For parallel writes,
+//! use [`ParquetWriter::column_encoders`].
+//!
+//! ## Original row positions
+//!
+//! Rows and row groups are numbered from zero in the original file.
+//! Filtering or reading groups out of order preserves those numbers.
+//!
+//! - Use [`Rows::exclude_indices`] to skip known positions, such as deleted rows.
+//! - Use [`row_number`] or [`row_group_index`] in a filter without adding a
+//!   column to the output.
+//! - Add a [`VirtualColumn`] to include positions in each batch.
+//!
+//! Before polling, [`ParquetScan::planned_row_range`] gives a single range
+//! covering the selected rows, including any gaps.
 //!
 //! # Apache Arrow interoperability
 //!

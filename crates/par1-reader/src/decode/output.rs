@@ -1,5 +1,8 @@
-//! Output layout ([`OutputPlan`]) and buffered ready output ([`OutputBuffer`])
-//! for [`RowGroupDecoder`](super::RowGroupDecoder).
+//! Assembles selected rows into output batches.
+//!
+//! [`OutputPlan`] describes the projected file columns and any virtual
+//! columns that follow them. [`OutputBuffer`] holds rows ready to return
+//! so a batch can span several decode windows.
 
 use std::collections::VecDeque;
 use std::sync::Arc;

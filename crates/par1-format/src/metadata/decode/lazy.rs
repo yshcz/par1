@@ -1,6 +1,9 @@
-//! Lazy Parquet footer decoding: validates footer structure and row-group
-//! layout at open time while deferring per-column-chunk Thrift decoding until
-//! first use.
+//! Reads the footer while deferring column chunk decoding until first use.
+//!
+//! Row counts, file offsets, and recorded compressed sizes are available
+//! from the row group summaries. This lets the reader locate rows and,
+//! when the summaries suffice, assign groups to byte ranges without
+//! decoding individual column chunks.
 
 use std::ops::Range;
 use std::sync::Arc;

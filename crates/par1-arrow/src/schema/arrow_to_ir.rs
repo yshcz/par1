@@ -1,4 +1,7 @@
-//! Translate Arrow field types and metadata to IR and schema hint trees.
+//! Converts Arrow schemas to IR types and schema hints.
+//!
+//! A requested schema needs an IR type for every field. A hint can keep
+//! the usable fields even when a sibling has an unsupported type.
 
 use std::collections::BTreeMap;
 
@@ -221,10 +224,9 @@ enum VirtualHintPolicy {
     /// matching stays aligned, while stripping `parquet.virtual.*` extension
     /// metadata from any field that carries it.
     StripMetadata,
-    /// Exclude `parquet.virtual.*` fields from top-level and nested structs
-    /// (for explicit caller-supplied schema hints) while keeping container
-    /// element and map entry/key/value slots intact with virtual extension
-    /// metadata stripped.
+    /// Skip top-level virtual fields and mark nested virtual fields as
+    /// [`HintType::Excluded`]. Keep list and map slots in place with the
+    /// virtual extension removed.
     #[cfg(any(feature = "reader", test))]
     ExcludeStructFields,
 }
@@ -239,15 +241,12 @@ impl VirtualHintPolicy {
     }
 }
 
-/// Translates an embedded Arrow schema into a [`HintSchema`], isolating
-/// unsupported Arrow types (such as unions) behind [`HintType::Unsupported`]
-/// so sibling hints stay active and stripping `parquet.virtual.*` extension
-/// metadata so embedded metadata never marks a physical Parquet column as
-/// virtual.
+/// Converts the embedded Arrow schema to hints without moving any fields.
 ///
-/// Field positions are preserved verbatim so files physically containing a
-/// column that happened to carry `parquet.virtual.*` metadata still match
-/// sibling embedded hints by position.
+/// Matching depends on field positions. A stored column may carry an old
+/// `parquet.virtual.*` annotation, so the reader removes that annotation
+/// and keeps the field. [`HintType::Unsupported`] preserves the positions
+/// of fields whose types have no IR equivalent.
 pub fn hint_schema_from_arrow(schema: &ArrowSchema) -> Result<HintSchema> {
     let fields = schema
         .fields()
@@ -260,14 +259,13 @@ pub fn hint_schema_from_arrow(schema: &ArrowSchema) -> Result<HintSchema> {
     })
 }
 
-/// Translates a caller-supplied Arrow hint schema into a physical
-/// [`HintSchema`].
+/// Converts an explicit Arrow hint to preferences for the file's columns.
 ///
-/// Top-level and nested struct fields carrying `parquet.virtual.*` extension
-/// metadata are excluded so virtual column entries in a table schema never
-/// disrupt physical hint matching or pollute a same-named physical column.
-/// Inside `List` and `Map` container slots, virtual extension metadata is
-/// stripped while keeping the container shape intact.
+/// - Skip virtual fields at the root so they cannot match a file column.
+/// - Inside a struct, use [`HintType::Excluded`] to skip the name but remember
+///   the original shape when checking the parent extension.
+/// - Keep list elements and map entries, keys, and values in place. Strip
+///   their virtual annotations so the container still has all its parts.
 #[cfg(any(feature = "reader", test))]
 pub(crate) fn physical_hint_schema_from_arrow(schema: &ArrowSchema) -> Result<HintSchema> {
     let fields = schema

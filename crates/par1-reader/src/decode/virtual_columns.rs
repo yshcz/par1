@@ -1,5 +1,13 @@
-//! Execution planning, coordinate validation, schema extension, and batch
-//! materialization for synthesized [`VirtualColumn`]s.
+//! Builds virtual columns for the rows that survive a scan.
+//!
+//! A row number is the sum of the rows in earlier groups, the row's
+//! original position within its group, and the configured offset.
+//! For example, if a group starts at file row `100` and local rows `2`
+//! and `5` survive, their row numbers are `102` and `105` before shifting.
+//! Both rows get the same row group index.
+//!
+//! The scan checks the selected positions before decoding. Each window
+//! then produces values only for its selected rows.
 
 use std::sync::Arc;
 
@@ -23,11 +31,9 @@ fn row_bytes_for_kinds(kinds: &[VirtualColumnKind]) -> usize {
         .fold(0usize, |acc, k| acc.saturating_add(k.value_bytes()))
 }
 
-/// Pre-validated, scan-scoped execution plan for synthesized virtual columns.
-///
-/// Stored as `Option<Arc<VirtualColumnPlan>>` on [`OutputPlan`](super::OutputPlan)
-/// so scans without virtual columns carry zero runtime allocation, zero
-/// per-row-group `Arc` reference-count traffic, and no offset lookups.
+/// Stores the virtual column kinds, their combined size per row, and
+/// the row group offsets needed to compute row numbers. Scans with
+/// no virtual output columns omit this plan.
 #[derive(Debug)]
 pub(crate) struct VirtualColumnPlan {
     kinds: Box<[VirtualColumnKind]>,

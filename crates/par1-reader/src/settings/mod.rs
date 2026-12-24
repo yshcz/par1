@@ -1,9 +1,11 @@
-//! Read configuration value types consumed by
-//! [`ScanOptions`](crate::ScanOptions): column selection ([`Columns`]),
-//! row selection ([`Rows`], [`RowsBuilder`], [`GroupRows`], [`IntoGroupRows`]),
-//! fetch strategy ([`FetchPolicy`]), pruning toggles ([`PruningOptions`]),
-//! UTF-8 validation mode ([`Utf8Mode`]), and synthesized columns
-//! ([`VirtualColumn`]).
+//! Configures how the reader opens a file and scans its rows.
+//!
+//! [`OpenOptions`] controls footer loading and schema inference. Once the
+//! file is open, each [`ScanOptions`](crate::ScanOptions) can select its
+//! own [`Rows`] and [`Columns`] and append [`VirtualColumn`] values.
+//!
+//! [`PruningOptions`] controls how the scan rules out rows before decoding.
+//! [`FetchPolicy`] controls when it requests the remaining column data.
 
 mod open;
 mod rows;
@@ -43,40 +45,27 @@ pub enum Utf8Mode {
     Replace,
 }
 
-/// The columns of the file a read decodes.
+/// Selects columns for the output or a batch filter.
 ///
-/// In [`ScanOptions::with_columns`](crate::ScanOptions::with_columns),
-/// `Columns` selects physical file columns only: passing
-/// [`ColumnSelector::RowNumber`] or [`ColumnSelector::RowGroupIndex`] fails
-/// scan construction (register output virtual columns with
-/// [`ScanOptions::with_virtual_column`](crate::ScanOptions::with_virtual_column)
-/// or
-/// [`ScanOptions::with_virtual_columns`](crate::ScanOptions::with_virtual_columns)).
-/// In [`Filter::Batch`](crate::Filter::Batch), [`Columns::Names`] and
-/// [`Columns::Selectors`] may also select virtual columns (registered virtual
-/// column names or [`ColumnSelector::RowNumber`] /
-/// [`ColumnSelector::RowGroupIndex`]), while [`Columns::All`] remains
-/// physical-only.
+/// - [`ScanOptions::with_columns`](crate::ScanOptions::with_columns) accepts
+///   only file columns. Add computed columns separately with
+///   [`ScanOptions::with_virtual_column`](crate::ScanOptions::with_virtual_column).
+/// - [`Filter::Batch`](crate::Filter::Batch) also accepts virtual columns
+///   through [`Self::Names`] or [`Self::Selectors`]. The filter receives file
+///   columns first, then each virtual column in the order first selected.
+///   [`Self::All`] always refers to file columns alone.
 ///
-/// A *name* is the name of a top-level field of the read's
-/// [file schema](crate::ParquetFile::schema): the Parquet name,
-/// unless a requested schema
-/// ([`ParquetFile::with_requested_schema`](crate::ParquetFile::with_requested_schema))
-/// renamed the field, in which case only the new name selects it. A *path* is
-/// a Parquet column path, of Parquet names. These are the words of
-/// [`ColumnSelector`] and [`LeafMapping`](crate::LeafMapping) too.
+/// # Selecting file columns
 ///
-/// A column selection is a set: the fields come out in the order of the
-/// schema, whatever the order they are named in, and a field named twice, or
-/// named whole and through a leaf under it, is read once. Naming some leaves
-/// of a struct reads the struct with those children only. Naming any leaf of a
-/// map reads all of its key, and of its value the leaves named (all of the
-/// value when only leaves of the key are named): a map is not read without
-/// its keys. A name, path, id, or index that selects nothing the output schema
-/// reads causes [`ParquetFile::scan`](crate::ParquetFile::scan) (and
-/// [`ParquetReader::open_with`](crate::ParquetReader::open_with),
-/// [`AsyncParquetReader::open_with`](crate::AsyncParquetReader::open_with)) to
-/// return an error naming it.
+/// A name refers to a top-level field in the [`file schema`](crate::ParquetFile::schema).
+/// If a requested schema renames a field, use its new name. A path uses the
+/// original Parquet names. An unknown name, path, field ID, or index causes
+/// [`ParquetFile::scan`](crate::ParquetFile::scan) to fail.
+///
+/// The reader returns each selected field once, in schema order. Selecting
+/// part of a struct keeps just the selected children. Selecting part of a
+/// map always keeps the full key. If you select only key fields, the reader
+/// also keeps the full value.
 ///
 /// # Example
 ///
@@ -98,14 +87,12 @@ pub enum Columns {
     /// Every column.
     #[default]
     All,
-    /// No column of the file: for a row count, or virtual columns only.
-    /// Without virtual columns, the read yields one batch of no columns per
-    /// surviving row group, whatever the batch size (see
-    /// [`ParquetScan`](crate::ParquetScan)). When virtual columns are
-    /// configured, batches follow
-    /// [`ScanOptions::with_batch_size`](crate::ScanOptions::with_batch_size)
-    /// and [`ScanOptions::with_batch_bytes`](crate::ScanOptions::with_batch_bytes)
-    /// with zero physical output column I/O.
+    /// Selects no file columns. Use this to count rows or return only
+    /// virtual columns. Filters can still require reads from the file.
+    ///
+    /// With no output columns, the reader returns one zero-column batch
+    /// per surviving group, regardless of batch size. Virtual columns
+    /// follow the usual row and byte limits for batches.
     None,
     /// Top-level fields of the output schema by name (the Parquet names,
     /// unless a requested schema renamed them).
@@ -436,25 +423,24 @@ pub(crate) fn read_leaves(
     out.len() > before
 }
 
-/// A column synthesized by the reader instead of read from Parquet column
-/// chunks, appended in registration order after the projected physical
-/// columns via
-/// [`ScanOptions::with_virtual_column`](crate::ScanOptions::with_virtual_column)
-/// or
-/// [`ScanOptions::with_virtual_columns`](crate::ScanOptions::with_virtual_columns).
+/// A column the reader computes from a row's position in the file.
 ///
-/// Underlying coordinates are file-global and 0-based, derived from the file's
-/// row-group metadata regardless of pruning, [`Rows`] subsetting or reordering,
-/// or row selections. For [`Self::RowNumber`], `offset` shifts only the
-/// materialized row-number values (`offset + file_row_offset + row_in_group`),
-/// while [`Rows`] coordinates remain 0-based and file-local. Any signed `i64`
-/// `offset` is permitted as long as every planned selected row's shifted value
-/// stays within `i64::MIN..=i64::MAX`.
+/// - [`Self::row_number`] counts rows from zero across all row groups.
+/// - [`Self::row_group_index`] counts row groups from zero. Every row in
+///   the same group gets the same value.
 ///
-/// Values are always non-null; the field's name, nullability flag, and
-/// metadata (such as extension type metadata) are preserved in the output
-/// schema, while its [`IrType`] must be [`IrType::Int64`] for both
-/// [`Self::RowNumber`] and [`Self::RowGroupIndex`].
+/// Add columns with [`ScanOptions::with_virtual_column`](crate::ScanOptions::with_virtual_column).
+/// They follow the projected file columns in the order you add them.
+/// Selecting, filtering, or reordering row groups preserves the original
+/// positions. Reading a group twice gives the same values both times.
+///
+/// For one-based numbering, use [`Self::row_number_with_offset`] with
+/// offset `1`. For a column named `"line"`, `col("line")` then sees `1`
+/// on the first row, while `row_number()` and [`Rows`] still use `0`.
+/// Offsets can be negative. Every selected value must fit in `i64`.
+///
+/// The field must have type [`IrType::Int64`]. The reader preserves its name,
+/// nullability, and metadata, and always produces non-null values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VirtualColumn {
@@ -474,12 +460,13 @@ pub enum VirtualColumn {
 }
 
 impl VirtualColumn {
-    /// [`VirtualColumn::RowNumber`] named `name` with starting offset `0`.
+    /// Creates a plain `Int64` column of zero-based row numbers in the file.
     pub fn row_number(name: impl Into<String>) -> Self {
         Self::row_number_with_offset(name, 0)
     }
 
-    /// [`VirtualColumn::RowNumber`] named `name` with starting `offset`.
+    /// Adds `offset` to each original row number. Use `1` to number rows
+    /// from one. The scan offset still counts rows to skip after filtering.
     pub fn row_number_with_offset(name: impl Into<String>, offset: i64) -> Self {
         Self::RowNumber {
             field: IrField::new(name, IrType::Int64, false),
@@ -487,7 +474,8 @@ impl VirtualColumn {
         }
     }
 
-    /// [`VirtualColumn::RowGroupIndex`] named `name`.
+    /// Creates a plain `Int64` column with the zero-based index of each
+    /// row's group in the file.
     pub fn row_group_index(name: impl Into<String>) -> Self {
         Self::RowGroupIndex {
             field: IrField::new(name, IrType::Int64, false),
@@ -582,22 +570,18 @@ pub enum FetchPolicy {
     FilterFirst,
 }
 
-/// Which pruning steps the reader runs on registered filters, in execution
-/// order: row-group statistics, bloom filters, page index, and dictionary
-/// pages during row-group decode.
+/// Controls which physical column metadata the reader uses to skip rows.
 ///
-/// Structured physical metadata pruning (`row_group_stats`, `bloom_filters`,
-/// and `page_index`) applies to [`Filter::Pred`](crate::Filter::Pred) and
-/// [`Filter::Dynamic`](crate::Filter::Dynamic) targeting physical columns.
-/// Zero-I/O virtual-column row selection and row-group elimination (for
-/// structured [`VirtualColumn`] predicates and dynamic snapshots) and static
-/// contradiction folding always run regardless of these physical metadata
-/// toggles. During row-group decode, `dictionary_pages` applies to
-/// [`Filter::Pred`](crate::Filter::Pred) and also gates
-/// [`Filter::Column`](crate::Filter::Column) dictionary-page caching (dynamic
-/// filters do not cache dictionary masks across windows).
+/// Before reading column data, the reader can check row group statistics,
+/// Bloom filters, and page indexes for static and dynamic predicates.
+/// During decoding, it can test dictionary entries for static predicates
+/// and custom column filters.
 ///
-/// Start from a constant and change fields:
+/// These options leave checks based on row positions and contradictory
+/// predicates enabled. Both can eliminate rows without reading column data.
+///
+/// For example, to use every available check except Bloom filters, start
+/// with [`Self::ALL`] and disable just that check.
 ///
 /// ```
 /// # use par1_reader::PruningOptions;
@@ -607,8 +591,8 @@ pub enum FetchPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PruningOptions {
-    /// Skip row groups using physical column-chunk statistics before fetching
-    /// data (does not disable zero-I/O virtual-column pruning).
+    /// Use physical column statistics to skip row groups. The reader can
+    /// always skip groups based on row numbers and row group indices.
     pub row_group_stats: bool,
     /// Skip pages (or whole row groups) using the column and offset page
     /// indexes before fetching data.
@@ -632,14 +616,11 @@ impl PruningOptions {
         bloom_filters: true,
     };
 
-    /// Disables physical metadata pruning (column-chunk statistics, Split
-    /// Block Bloom Filters, and page indexes) while keeping dictionary-page
-    /// evaluation during decode.
+    /// Skips checks against column statistics, Bloom filters, and page indexes.
     ///
-    /// Zero-I/O virtual-column row selection and row-group elimination (for
-    /// static [`Filter::Pred`](crate::Filter::Pred) and
-    /// [`Filter::Dynamic`](crate::Filter::Dynamic) snapshots on
-    /// [`VirtualColumn`] targets) and static contradiction folding still run.
+    /// The reader still checks dictionary pages during decoding. It can also
+    /// eliminate rows and whole groups before decoding when predicates
+    /// contradict each other or depend only on positions in the file.
     pub const DECODE_ONLY: Self = Self {
         row_group_stats: false,
         page_index: false,

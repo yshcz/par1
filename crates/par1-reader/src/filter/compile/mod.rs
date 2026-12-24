@@ -1,9 +1,9 @@
-//! Filter compilation: target resolution, `ScalarValue` domain binding,
-//! NULL-aware constant folding, and pruning-capability ([`PruneCaps`]) analysis.
+//! Compiles filters for a particular file and scan.
 //!
-//! Lowers caller-supplied [`Filter`]s into [`FilterPlan`] / [`FilterProg`]
-//! using native schema mapping and `crate::stat_bounds` (with zero
-//! dependencies on `pruning`, `page`, `value`, `leaf`, `nested`, or `decoder`).
+//! The compiler resolves each selector to a stored or virtual column,
+//! checks predicate values against the column type, and combines compatible
+//! conditions on the same target. The resulting [`FilterPlan`] tells the
+//! scan which checks it can perform before decoding values.
 
 mod bind;
 mod bind_float;
