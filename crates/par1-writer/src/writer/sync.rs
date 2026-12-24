@@ -179,6 +179,16 @@ impl<W: Write> ParquetWriter<W> {
         }
     }
 
+    /// Whether the writer is still open and able to accept further writes or
+    /// [`Self::finish`].
+    ///
+    /// Pre-write validation errors from [`Self::write`] or
+    /// [`Self::write_leaves`] leave the writer open; encoding or sink I/O
+    /// failures transition it to a failed state (`false`).
+    pub fn is_open(&self) -> bool {
+        self.state() == State::Open
+    }
+
     /// Borrows the underlying sink (which may not have received gathered bytes
     /// yet; call [`Self::flush`] to drain them).
     pub fn inner(&self) -> &W {
