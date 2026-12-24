@@ -3538,3 +3538,235 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
     }
 }
+
+#[test]
+fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
+    // Int64 with NULLs and null_allowed = false vs true.
+    let col_i64 = lanes(&[Some(10i64), None, Some(25), Some(30)], IrType::Int64);
+    let pred = Predicate::Range {
+        lower: Some((ScalarValue::Int64(20), true)),
+        upper: None,
+    };
+    let strict = CompiledCondition::compile(&IrType::Int64, &pred, false).unwrap();
+    assert!(!strict.passes_null());
+    assert_eq!(
+        bools(&strict.evaluate(&col_i64, None).unwrap()),
+        vec![false, false, true, true]
+    );
+
+    let or_null = CompiledCondition::compile(&IrType::Int64, &pred, true).unwrap();
+    assert!(or_null.passes_null());
+    assert_eq!(
+        bools(&or_null.evaluate(&col_i64, None).unwrap()),
+        vec![false, true, true, true]
+    );
+
+    // Enclosing struct ancestor validity marks row 2 as logically NULL.
+    let ancestor = bits([true, true, false, true]);
+    assert_eq!(
+        bools(&strict.evaluate(&col_i64, Some(ancestor.mask())).unwrap()),
+        vec![false, false, false, true]
+    );
+    assert_eq!(
+        bools(&or_null.evaluate(&col_i64, Some(ancestor.mask())).unwrap()),
+        vec![false, true, true, true]
+    );
+
+    // Dictionary-wrapped UTF-8 column.
+    let dict_values = SharedDict::new(strings(&[Some("Seoul"), Some("Tokyo"), Some("Busan")]));
+    let dict_keys = DictKeys::U32(IrBuf::from_vec(vec![0u32, 1, 2, 0]));
+    let dict_validity = Validity::from_bit_buf(bits([true, true, false, true]));
+    let dict = par1_ir::column::Dictionary::try_new(dict_keys, dict_values, 0, 4).unwrap();
+    let dict_col = IrColumn::from_dict(dict, dict_validity).unwrap();
+    let dict_ty = IrType::Dict {
+        key: DictKey::U32,
+        value: Box::new(IrType::Utf8),
+        ordered: false,
+    };
+    let dict_cond = CompiledCondition::compile(
+        &dict_ty,
+        &Predicate::StartsWith(Bytes::from_static(b"Se")),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        bools(&dict_cond.evaluate(&dict_col, None).unwrap()),
+        vec![true, false, false, true]
+    );
+
+    // Date64 evaluates directly in milliseconds (including sub-day values).
+    let d64_col = lanes(
+        &[Some(0i64), Some(1), Some(MS_PER_DAY_I64), None],
+        IrType::Date64,
+    );
+    let d64_cond = CompiledCondition::compile(
+        &IrType::Date64,
+        &Predicate::Eq(ScalarValue::Int64(1)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        bools(&d64_cond.evaluate(&d64_col, None).unwrap()),
+        vec![false, true, false, false]
+    );
+
+    // Decimal128 equality.
+    let dec_ty = IrType::Decimal128(10, 2);
+    let dec_col = lanes(&[Some(100i128), None, Some(250i128)], dec_ty.clone());
+    let dec_cond =
+        CompiledCondition::compile(&dec_ty, &Predicate::Eq(ScalarValue::Int128(250)), false)
+            .unwrap();
+    assert_eq!(
+        bools(&dec_cond.evaluate(&dec_col, None).unwrap()),
+        vec![false, false, true]
+    );
+
+    // IsNull / IsNotNull (both null_allowed = false and true) on Struct and Null.
+    let struct_ty = IrType::Struct(Box::new([IrField::new("x", IrType::Int32, true)]));
+    let child = lanes(&[Some(1i32), Some(2), Some(3)], IrType::Int32);
+    let struct_validity = Validity::from_bit_buf(bits([true, false, true]));
+    let struct_col = IrColumn::from_struct(vec![child], 0, 3, struct_validity).unwrap();
+    let is_null = CompiledCondition::compile(&struct_ty, &Predicate::IsNull, false).unwrap();
+    assert!(is_null.passes_null());
+    assert_eq!(
+        bools(&is_null.evaluate(&struct_col, None).unwrap()),
+        vec![false, true, false]
+    );
+    let is_null_allowed = CompiledCondition::compile(&struct_ty, &Predicate::IsNull, true).unwrap();
+    assert!(is_null_allowed.passes_null());
+    assert_eq!(
+        bools(&is_null_allowed.evaluate(&struct_col, None).unwrap()),
+        vec![false, true, false]
+    );
+    let is_not_null = CompiledCondition::compile(&struct_ty, &Predicate::IsNotNull, false).unwrap();
+    assert!(!is_not_null.passes_null());
+    assert_eq!(
+        bools(&is_not_null.evaluate(&struct_col, None).unwrap()),
+        vec![true, false, true]
+    );
+    let is_not_null_allowed =
+        CompiledCondition::compile(&struct_ty, &Predicate::IsNotNull, true).unwrap();
+    assert!(is_not_null_allowed.passes_null());
+    assert_eq!(
+        bools(&is_not_null_allowed.evaluate(&struct_col, None).unwrap()),
+        vec![true, true, true]
+    );
+
+    // IrType::Null and constant-folded out-of-domain Int8 with ancestor validity.
+    let null_col = IrColumn::from_null(3);
+    assert_eq!(
+        bools(
+            &CompiledCondition::compile(&IrType::Null, &Predicate::IsNull, false)
+                .unwrap()
+                .evaluate(&null_col, None)
+                .unwrap()
+        ),
+        vec![true, true, true]
+    );
+    assert_eq!(
+        bools(
+            &CompiledCondition::compile(&IrType::Null, &Predicate::IsNotNull, false)
+                .unwrap()
+                .evaluate(&null_col, None)
+                .unwrap()
+        ),
+        vec![false, false, false]
+    );
+    assert_eq!(
+        bools(
+            &CompiledCondition::compile(&IrType::Null, &Predicate::IsNotNull, true)
+                .unwrap()
+                .evaluate(&null_col, None)
+                .unwrap()
+        ),
+        vec![true, true, true]
+    );
+
+    let i8_col = lanes(&[Some(1i8), None, Some(2)], IrType::Int8);
+    let ood_or_null =
+        CompiledCondition::compile(&IrType::Int8, &Predicate::Eq(ScalarValue::Int32(999)), true)
+            .unwrap();
+    assert!(ood_or_null.passes_null());
+    let ancestor3 = bits([true, true, false]);
+    assert_eq!(
+        bools(
+            &ood_or_null
+                .evaluate(&i8_col, Some(ancestor3.mask()))
+                .unwrap()
+        ),
+        vec![false, true, true]
+    );
+
+    // Sliced column (offset > 0), empty column (len == 0), and dict value+key+ancestor NULLs.
+    let sliced = col_i64.slice(1, 3).unwrap();
+    assert_eq!(
+        bools(&strict.evaluate(&sliced, None).unwrap()),
+        vec![false, true, true]
+    );
+    let empty = col_i64.slice(0, 0).unwrap();
+    assert_eq!(
+        bools(&strict.evaluate(&empty, None).unwrap()),
+        Vec::<bool>::new()
+    );
+
+    let dict_vals_with_null = SharedDict::new(strings(&[Some("Seoul"), None]));
+    let dict_keys_2 = DictKeys::U32(IrBuf::from_vec(vec![0u32, 1, 0, 0]));
+    let dict_col_2 = IrColumn::from_dict(
+        par1_ir::column::Dictionary::try_new(dict_keys_2, dict_vals_with_null, 0, 4).unwrap(),
+        Validity::from_bit_buf(bits([true, true, false, true])),
+    )
+    .unwrap();
+    let dict_ancestor = bits([true, true, true, false]);
+    assert_eq!(
+        bools(
+            &dict_cond
+                .evaluate(&dict_col_2, Some(dict_ancestor.mask()))
+                .unwrap()
+        ),
+        vec![true, false, false, false]
+    );
+}
+
+#[test]
+fn compiled_condition_rejects_mismatched_types_and_lengths() {
+    use par1_format::errors::ParquetErrorKind;
+    use par1_ir::schema::IntervalUnit;
+
+    // Incompatible predicate scalar for column type.
+    let err = CompiledCondition::compile(
+        &IrType::Int32,
+        &Predicate::StartsWith(Bytes::from_static(b"a")),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+
+    // Non-nullability predicate on nested struct or DayTime interval type.
+    let struct_ty = IrType::Struct(Box::new([IrField::new("x", IrType::Int32, true)]));
+    let err = CompiledCondition::compile(&struct_ty, &Predicate::Eq(ScalarValue::Int32(1)), false)
+        .unwrap_err();
+    assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+
+    let err = CompiledCondition::compile(
+        &IrType::Interval(IntervalUnit::DayTime),
+        &Predicate::Eq(ScalarValue::Int32(1)),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+
+    // Mismatched column layout at evaluation time.
+    let i64_cond =
+        CompiledCondition::compile(&IrType::Int64, &Predicate::Eq(ScalarValue::Int64(1)), false)
+            .unwrap();
+    let utf8_col = strings(&[Some("a")]);
+    assert!(i64_cond.evaluate(&utf8_col, None).is_err());
+
+    // Mismatched ancestor validity length returns InvalidInput.
+    let i64_col = lanes(&[Some(1i64), Some(2)], IrType::Int64);
+    let short_ancestor = bits([true]);
+    let err = i64_cond
+        .evaluate(&i64_col, Some(short_ancestor.mask()))
+        .unwrap_err();
+    assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+}

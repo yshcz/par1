@@ -216,6 +216,16 @@ fn projection_retains_physical_lookup_and_remaps_roots() {
 
     let requested = parquet_to_requested(&parquet, subset.schema(), FieldMatching::Name).unwrap();
     assert_eq!(requested.leaves(), [1]);
+
+    // Verify `LeafMapping` forwards `leaves_for_path`, `leaves_for_field_id`,
+    // and `root_for_leaf` consistently, including unread leaves.
+    let leaf_mapping = super::LeafMapping::new(subset);
+    assert_eq!(leaf_mapping.leaves_for_path(&["items"]), [0]);
+    assert_eq!(leaf_mapping.leaves_for_path(&[]), [0, 1]);
+    assert_eq!(leaf_mapping.leaves_for_field_id(4), [0]);
+    assert_eq!(leaf_mapping.root_for_leaf(0), None);
+    assert_eq!(leaf_mapping.root_for_leaf(1), Some(0));
+    assert_eq!(leaf_mapping.root_for_leaf(99), None);
 }
 
 #[test]

@@ -144,8 +144,8 @@ pub use file::{
     SharedPageIndex, SparsePageIndex,
 };
 pub use filter::{
-    BatchFilter, ColumnCondition, ColumnFilter, ColumnSelector, ColumnStep, DynamicFilter, Filter,
-    FilterOrder, Predicate, ScalarValue, col, row_group_index, row_number,
+    BatchFilter, ColumnCondition, ColumnFilter, ColumnSelector, ColumnStep, CompiledCondition,
+    DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue, col, row_group_index, row_number,
 };
 pub use io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
@@ -210,6 +210,8 @@ const _: () = {
     clone::<GroupRows>();
     send_sync_static::<GroupRows>();
     send_sync_static::<Filter>();
+    clone::<CompiledCondition>();
+    send_sync_static::<CompiledCondition>();
     send_sync_static::<dyn ColumnFilter>();
     send_sync_static::<dyn BatchFilter>();
     send_sync_static::<dyn DynamicFilter>();
