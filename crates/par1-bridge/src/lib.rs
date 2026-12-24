@@ -18,15 +18,26 @@
 //! The `reader` and `writer` features are independent. The `codecs` feature
 //! enables all bundled compression codecs. The `full` feature combines all three.
 //!
-//! # Translating host schemas
+//! # Translating host schemas and options
 //!
 //! [`schema`] provides canonical type names, primitive and unit parsers, and
-//! iterative validation for `IrSchema` definitions built by foreign bindings.
+//! iterative validation for `IrSchema` definitions. [`options`] converts
+//! host-facing option names into `par1` compression, encoding, field-matching,
+//! and I/O hint settings.
+//!
+//! # Reporting errors
+//!
+//! [`BridgeError`] pairs a stable [error code](ErrorCode::as_str) with a
+//! [message](BridgeError::message). Exposing both lets callers distinguish
+//! invalid input from an I/O failure without parsing the message.
 
 #![forbid(unsafe_code)]
 
+pub mod error;
+pub mod options;
 pub mod schema;
 
+pub use error::{BridgeError, ErrorCode};
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 
 /// Re-exported `par1-format` types needed by language bindings.
@@ -89,3 +100,13 @@ pub mod writer {
         ParquetWriter, WriteLeaf, WriteMetrics, WriteOptions, shred_column_into,
     };
 }
+
+// Compile-time `Send` / `Sync` / `Copy` assertions for public bridge types.
+const _: () = {
+    const fn send_sync_static<T: Send + Sync + 'static>() {}
+    const fn copy_eq<T: Copy + Eq>() {}
+
+    copy_eq::<ErrorCode>();
+    send_sync_static::<ErrorCode>();
+    send_sync_static::<BridgeError>();
+};
