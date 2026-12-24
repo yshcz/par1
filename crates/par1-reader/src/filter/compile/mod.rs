@@ -548,7 +548,7 @@ impl CompiledPred {
 
 /// Canonical normalized predicate over a non-null virtual `Int64` column.
 ///
-/// Compiled through `bind_predicate(&IrType::Int64, PhysicalType::INT64, pred, false)`
+/// Compiled through `bind_predicate(&IrType::Int64, None, pred, false)`
 /// with zero duplicated integer coercion or bound-tightening logic:
 /// `IsNull` folds to `AlwaysFalse`; `IsNotNull` folds to `AlwaysTrue`;
 /// `Value { pred: TypedPred::Int64(ord), .. }` maps to `Ord(ord)`.
@@ -1099,6 +1099,17 @@ fn merge_virtual_static(filters: &[FilterProg]) -> Vec<CompiledVirtualPred> {
         }
     }
     out
+}
+
+/// Compiles `pred` directly against a materialized column's [`IrType`],
+/// unwrapping dictionary wrappers and binding values against native IR
+/// storage layouts.
+pub(crate) fn compile_ir_predicate(
+    data_type: &IrType,
+    pred: &Predicate,
+    null_allowed: bool,
+) -> Result<CompiledPredKind> {
+    bind::bind_predicate(unwrap_dictionary_value(data_type), None, pred, null_allowed)
 }
 
 #[cfg(test)]

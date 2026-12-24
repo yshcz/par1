@@ -634,7 +634,7 @@ fn match_views(
     }
 }
 
-fn match_predicate(
+pub(crate) fn match_predicate(
     column: &IrColumn,
     ancestor: Option<BitSlice<'_>>,
     kind: &CompiledPredKind,
@@ -653,7 +653,7 @@ fn match_predicate(
     }
     let mut dicts: Vec<(&Dictionary, usize, Validity<'_>)> = Vec::new();
     let mut column = column;
-    let mut cur_ancestor = ancestor;
+    let mut cur_ancestor = ancestor.filter(|m| m.null_count() != 0);
     while let IrData::Dict(dict) = column.data() {
         if dicts.len() >= par1_ir::schema::MAX_TYPE_DEPTH {
             return Err(layout_error());

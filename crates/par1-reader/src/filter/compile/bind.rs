@@ -18,14 +18,35 @@ use super::{
     BytesPred, CmpPred, CompiledPredKind, MS_PER_DAY, OrdPred, TypedPred, fixed_byte_width,
 };
 
-/// Binds a non-`IsNull`/non-`IsNotNull` [`Predicate`] to `val_ty` and
-/// `physical`.
+/// Binds a [`Predicate`] to `val_ty` (with optional Parquet `physical` type
+/// for `INT32 DATE -> Date64` day-domain narrowing), performing `IsNull` /
+/// `IsNotNull` folding and NULL-aware constant folding.
 pub(super) fn bind_predicate(
     val_ty: &IrType,
-    physical: PhysicalType,
+    physical: Option<PhysicalType>,
     predicate: &Predicate,
     null_allowed: bool,
 ) -> Result<CompiledPredKind> {
+    match predicate {
+        Predicate::IsNull => {
+            return Ok(if matches!(val_ty, IrType::Null) {
+                CompiledPredKind::AlwaysTrue
+            } else {
+                CompiledPredKind::IsNull
+            });
+        }
+        Predicate::IsNotNull => {
+            return Ok(if null_allowed {
+                CompiledPredKind::AlwaysTrue
+            } else if matches!(val_ty, IrType::Null) {
+                CompiledPredKind::AlwaysFalse
+            } else {
+                CompiledPredKind::IsNotNull
+            });
+        }
+        _ => {}
+    }
+
     match val_ty {
         IrType::Null => Ok(if null_allowed {
             CompiledPredKind::AlwaysTrue
@@ -107,10 +128,10 @@ pub(super) fn bind_predicate(
             )
         }
         IrType::Date64 => {
-            if physical == PhysicalType::INT32 {
+            if physical == Some(PhysicalType::INT32) {
                 bind_date64_from_days(predicate, null_allowed)
             } else {
-                // INT64 -> Date64 is an identity mapping in milliseconds.
+                // Materialized IR or INT64-backed Date64 stores milliseconds directly.
                 bind_int(
                     predicate,
                     null_allowed,

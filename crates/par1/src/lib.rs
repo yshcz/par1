@@ -285,13 +285,13 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk, ColumnFilter, Columns,
-    DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder, FooterMode, FooterOptions, GroupRows,
-    IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler,
-    LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader,
-    PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader, ParquetScan,
-    PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder, ScanMetrics, ScanOptions,
-    ScanPoll, SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter,
-    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
+    CompiledCondition, DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder, FooterMode,
+    FooterOptions, GroupRows, IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch, IoIntent,
+    IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind,
+    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader,
+    ParquetScan, PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder, ScanMetrics,
+    ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex,
+    StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -516,6 +516,14 @@ mod reader_tests {
 
         // Filters and pruning.
         let _: Option<(ColumnSelector, Predicate, ColumnCondition, ScalarValue)> = None;
+        let _: fn(&ir::IrType, &Predicate, bool) -> Result<CompiledCondition> =
+            CompiledCondition::compile;
+        let _: fn(&CompiledCondition) -> bool = CompiledCondition::passes_null;
+        let _: fn(
+            &CompiledCondition,
+            &ir::IrColumn,
+            Option<ir::BitSlice<'_>>,
+        ) -> Result<ir::BitBuf> = CompiledCondition::evaluate;
         let _: fn(&'static str) -> ColumnSelector = col;
         let _: fn() -> ColumnSelector = row_number;
         let _: fn() -> ColumnSelector = row_group_index;

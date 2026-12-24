@@ -83,15 +83,46 @@ impl LeafMapping {
         self.mapping.leaf_for_path(path)
     }
 
+    /// All Parquet leaves at or beneath `path`, one name per level, sorted and
+    /// without repeats.
+    ///
+    /// Includes Parquet leaves excluded from the read schema; filter with
+    /// [`Self::field_for_leaf`] or [`Self::root_for_leaf`] to keep only read
+    /// leaves. Passing an empty slice returns every Parquet leaf in the file.
+    #[must_use]
+    pub fn leaves_for_path(&self, path: &[&str]) -> Vec<usize> {
+        self.mapping.leaves_for_path(path)
+    }
+
     /// The leaf with Parquet `field_id`; the first in schema order if
     /// several have it.
     pub fn leaf_for_field_id(&self, field_id: i32) -> Option<usize> {
         self.mapping.leaf_for_field_id(field_id)
     }
 
+    /// All Parquet leaves at or beneath fields carrying Parquet `field_id`,
+    /// sorted and without repeats.
+    ///
+    /// Includes Parquet leaves excluded from the read schema; filter with
+    /// [`Self::field_for_leaf`] or [`Self::root_for_leaf`] to keep only read
+    /// leaves.
+    #[must_use]
+    pub fn leaves_for_field_id(&self, field_id: i32) -> Vec<usize> {
+        self.mapping.leaves_for_field_id(field_id)
+    }
+
     /// The native field leaf `leaf` is read as, if this mapping reads it.
     pub fn field_for_leaf(&self, leaf: usize) -> Option<&IrField> {
         self.mapping.field_for_leaf(leaf)
+    }
+
+    /// Index into [`Self::fields`] (and
+    /// [`ParquetFile::schema`](super::ParquetFile::schema)`().fields()`) for
+    /// the top-level column owning `leaf`, or `None` if `leaf` is unread or
+    /// out of range.
+    #[must_use]
+    pub fn root_for_leaf(&self, leaf: usize) -> Option<usize> {
+        self.mapping.root_for_leaf(leaf)
     }
 
     /// Mapped assembly trees for the top-level fields of

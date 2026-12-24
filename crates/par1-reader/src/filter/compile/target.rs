@@ -280,24 +280,16 @@ pub(crate) fn compile_virtual_pred(
     target: VirtualColumnKind,
     pred: &Predicate,
 ) -> Result<CompiledVirtualPred> {
-    let kind = match pred {
-        Predicate::IsNull => VirtualPredKind::AlwaysFalse,
-        Predicate::IsNotNull => VirtualPredKind::AlwaysTrue,
-        _ => match bind_predicate(&IrType::Int64, PhysicalType::INT64, pred, false)? {
-            CompiledPredKind::AlwaysTrue | CompiledPredKind::IsNotNull => {
-                VirtualPredKind::AlwaysTrue
-            }
-            CompiledPredKind::AlwaysFalse | CompiledPredKind::IsNull => {
-                VirtualPredKind::AlwaysFalse
-            }
-            CompiledPredKind::Value {
-                pred: TypedPred::Int64(ord),
-                ..
-            } => VirtualPredKind::Ord(ord),
-            CompiledPredKind::Value { .. } => {
-                unreachable!("bind_predicate(&IrType::Int64, ...) always produces TypedPred::Int64")
-            }
-        },
+    let kind = match bind_predicate(&IrType::Int64, None, pred, false)? {
+        CompiledPredKind::AlwaysTrue | CompiledPredKind::IsNotNull => VirtualPredKind::AlwaysTrue,
+        CompiledPredKind::AlwaysFalse | CompiledPredKind::IsNull => VirtualPredKind::AlwaysFalse,
+        CompiledPredKind::Value {
+            pred: TypedPred::Int64(ord),
+            ..
+        } => VirtualPredKind::Ord(ord),
+        CompiledPredKind::Value { .. } => {
+            unreachable!("bind_predicate(&IrType::Int64, ...) always produces TypedPred::Int64")
+        }
     };
     Ok(CompiledVirtualPred { target, kind })
 }
@@ -637,34 +629,12 @@ pub(crate) fn compile_pred(
     pred: &Predicate,
     null_allowed: bool,
 ) -> Result<CompiledPred> {
-    let val_ty = target.value_type();
-    let physical = descriptor.physical_type();
-
-    // Fast path for IsNull / IsNotNull (valid on every non-repeated leaf type).
-    match pred {
-        Predicate::IsNull => {
-            let kind = if matches!(val_ty, IrType::Null) {
-                CompiledPredKind::AlwaysTrue
-            } else {
-                CompiledPredKind::IsNull
-            };
-            return Ok(CompiledPred::terminal(target.clone(), kind));
-        }
-        Predicate::IsNotNull => {
-            let kind = if null_allowed {
-                CompiledPredKind::AlwaysTrue
-            } else if matches!(val_ty, IrType::Null) {
-                CompiledPredKind::AlwaysFalse
-            } else {
-                CompiledPredKind::IsNotNull
-            };
-            return Ok(CompiledPred::terminal(target.clone(), kind));
-        }
-        _ => {}
-    }
-
-    // Bind scalar(s) to the target value domain with NULL-aware constant folding.
-    let kind = bind_predicate(val_ty, physical, pred, null_allowed)?;
+    let kind = bind_predicate(
+        target.value_type(),
+        Some(descriptor.physical_type()),
+        pred,
+        null_allowed,
+    )?;
     let caps = match &kind {
         CompiledPredKind::Value { pred, .. } => {
             compute_caps(target, descriptor, utf8_replace, pred)
