@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use napi::ValueType;
 use napi::bindgen_prelude::{Either, FromNapiValue, Null, Object, Unknown};
+use par1_bridge::DEFAULT_CHUNK_SIZE;
 use par1_bridge::ir::schema::{IrSchema, ir_to_parquet_schema};
 use par1_bridge::options::{
     parse_compression, parse_data_page_version, parse_encoding, parse_statistics_level,
@@ -11,9 +12,12 @@ use par1_bridge::writer::{BloomFilterOptions, ColumnOptions, WriteOptions};
 use crate::error::{as_invalid_input, invalid_input, to_napi_error};
 use crate::schema::{parse_i32_number, parse_u64_number, parse_usize_number};
 
-/// Parsed writer configuration wrapping `par1_writer::WriteOptions`.
+/// Parsed writer configuration combining `par1_writer::WriteOptions` with
+/// binding-level execution controls.
 pub(crate) struct ParsedWriteOptions {
     pub(crate) write: WriteOptions,
+    pub(crate) parallel_columns: bool,
+    pub(crate) chunk_bytes: usize,
 }
 
 fn get_nullable_usize(obj: &Object<'_>, key: &str) -> napi::Result<Option<Option<usize>>> {
@@ -160,7 +164,11 @@ pub(crate) fn parse_write_options(
     }
 
     let Some(obj) = obj else {
-        return Ok(ParsedWriteOptions { write });
+        return Ok(ParsedWriteOptions {
+            write,
+            parallel_columns: false,
+            chunk_bytes: DEFAULT_CHUNK_SIZE,
+        });
     };
 
     let defaults = apply_column_options(ColumnOptions::new(), &obj)?;
@@ -279,6 +287,25 @@ pub(crate) fn parse_write_options(
         }
     }
 
+    let parallel_columns = obj
+        .get::<bool>("parallelColumns")
+        .map_err(as_invalid_input)?
+        .unwrap_or(false);
+    let chunk_bytes = match obj.get::<f64>("chunkBytes").map_err(as_invalid_input)? {
+        Some(v) => {
+            let n = parse_usize_number("chunkBytes", v)?;
+            if n == 0 {
+                return Err(invalid_input("chunkBytes must be at least 1"));
+            }
+            n
+        }
+        None => DEFAULT_CHUNK_SIZE,
+    };
+
     write.validate().map_err(to_napi_error)?;
-    Ok(ParsedWriteOptions { write })
+    Ok(ParsedWriteOptions {
+        write,
+        parallel_columns,
+        chunk_bytes,
+    })
 }
