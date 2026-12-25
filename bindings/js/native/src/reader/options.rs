@@ -4,6 +4,7 @@ use napi::bindgen_prelude::{
     Array, BigInt, BigUint64Array, Either, FromNapiValue, Object, Unknown,
 };
 use napi::{JsValue, ValueType};
+use par1_bridge::FilterSchema;
 use par1_bridge::io::IoHints;
 use par1_bridge::ir::schema::IrSchema;
 use par1_bridge::options::{
@@ -17,6 +18,9 @@ use par1_bridge::reader::{
 use par1_bridge::schema::parse_time_unit;
 
 use crate::error::{as_invalid_input, invalid_input, to_napi_error};
+use crate::reader::filter::{
+    parse_column_selector, parse_filter_expr, resolve_column_name_or_path,
+};
 use crate::schema::{
     parse_i64_number, parse_io_hints_js, parse_ir_schema, parse_u64_number, parse_usize_number,
 };
@@ -27,8 +31,8 @@ pub(crate) enum SchemaOverride {
     Requested(IrSchema),
 }
 
-/// Parsed open configuration combining [`OpenOptions`] and optional post-open
-/// schema hint / requested schema.
+/// Parsed open configuration combining [`OpenOptions`], effective [`IoHints`],
+/// and optional post-open schema hint / requested schema.
 pub(crate) struct ParsedOpenOptions {
     pub(crate) open: OpenOptions,
     pub(crate) schema_override: Option<SchemaOverride>,
@@ -160,11 +164,18 @@ pub(crate) fn parse_scan_options(
         None => Vec::new(),
     };
     if !virtual_columns.is_empty() {
-        scan = scan.with_virtual_columns(virtual_columns);
+        scan = scan.with_virtual_columns(virtual_columns.clone());
     }
 
     if let Some(cols_arr) = obj.get::<Array<'_>>("columns").map_err(as_invalid_input)? {
-        scan = scan.with_columns(parse_columns(&cols_arr)?);
+        scan = scan.with_columns(parse_columns(&cols_arr, file, &virtual_columns)?);
+    }
+
+    if let Some(filter_obj) = obj.get::<Object<'_>>("filter").map_err(as_invalid_input)? {
+        let filter_schema = FilterSchema::new(file, &virtual_columns);
+        let expr = parse_filter_expr(&filter_obj, &filter_schema)?;
+        let lowered = filter_schema.lower(&expr).map_err(to_napi_error)?;
+        scan = scan.with_filters(lowered);
     }
 
     if let Some(rows_obj) = obj.get::<Object<'_>>("rows").map_err(as_invalid_input)? {
@@ -236,13 +247,17 @@ pub(crate) fn parse_scan_options(
     Ok(scan)
 }
 
-fn parse_columns(arr: &Array<'_>) -> napi::Result<Columns> {
+fn parse_columns(
+    arr: &Array<'_>,
+    file: &ParquetFile,
+    virtual_columns: &[VirtualColumn],
+) -> napi::Result<Columns> {
     let len = arr.len();
     if len == 0 {
         return Ok(Columns::None);
     }
 
-    let mut names = Vec::with_capacity(len as usize);
+    let mut selectors = Vec::with_capacity(len as usize);
     for i in 0..len {
         let item: Unknown<'_> = arr
             .get(i)
@@ -258,17 +273,21 @@ fn parse_columns(arr: &Array<'_>) -> napi::Result<Columns> {
                     .map_err(as_invalid_input)?
                     .into_owned()
                     .map_err(as_invalid_input)?;
-                names.push(s);
+                selectors.push(resolve_column_name_or_path(s, file, virtual_columns));
+            }
+            ValueType::Object => {
+                let obj = Object::from_unknown(item).map_err(as_invalid_input)?;
+                selectors.push(parse_column_selector(&obj, file, virtual_columns)?);
             }
             other => {
                 return Err(invalid_input(format!(
-                    "Column entry must be a string, got {other:?}"
+                    "Column entry must be a string or selector object, got {other:?}"
                 )));
             }
         }
     }
 
-    Ok(Columns::Names(names))
+    Ok(Columns::Selectors(selectors))
 }
 
 fn parse_virtual_column_spec(
