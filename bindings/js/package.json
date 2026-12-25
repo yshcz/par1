@@ -1,0 +1,19 @@
+{
+  "name": "par1-js-workspace",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.4.0"
+  },
+  "devDependencies": {
+    "@par1/core": "workspace:^",
+    "@types/node": "^22.15.0"
+  },
+  "scripts": {
+    "build:ts": "pnpm -r run build:ts",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "pnpm -r run test",
+    "test:bun": "pnpm -r run test:bun",
+    "test:deno": "pnpm -r run test:deno"
+  }
+}
