@@ -5,11 +5,12 @@ use napi::sys::{self, Status as SysStatus, ValueType as SysValueType};
 use napi::{Env, JsValue};
 use par1_bridge::ir::BitSlice;
 use par1_bridge::ir::buffer::{InitBuf, IrBuf, RawBuf};
-use par1_bridge::ir::schema::{IrSchema, IrType, fixed_layout_of};
+use par1_bridge::ir::schema::{DictKey, IrSchema, IrType, fixed_layout_of};
+use par1_bridge::schema::parse_dict_key;
 use par1_bridge::writer::{ColumnInput, InputKind, WriteLeaf, shred_column_into};
 
 use crate::error::{as_invalid_input, invalid_input, to_napi_error};
-use crate::schema::parse_usize_number;
+use crate::schema::{parse_u32_number, parse_usize_number};
 
 fn check_napi_status(status: sys::napi_status, msg: impl FnOnce() -> String) -> napi::Result<()> {
     if status == SysStatus::napi_ok {
@@ -236,6 +237,37 @@ enum NodeKind {
     Bytes64 {
         offsets: usize,
         values: usize,
+    },
+    Dict {
+        key: DictKey,
+        keys: usize,
+        keys_len: usize,
+        values_node: usize,
+    },
+    FixedList {
+        size: u32,
+        child_node: usize,
+    },
+    List32 {
+        offsets: usize,
+        child_node: usize,
+    },
+    List64 {
+        offsets: usize,
+        child_node: usize,
+    },
+    ListView32 {
+        offsets: usize,
+        sizes: usize,
+        child_node: usize,
+    },
+    ListView64 {
+        offsets: usize,
+        sizes: usize,
+        child_node: usize,
+    },
+    Struct {
+        children: Vec<usize>,
     },
 }
 
@@ -669,6 +701,282 @@ impl<'a, 'env> InputArena<'a, 'env> {
                 }
             }
 
+            "dictionary" => {
+                let key_str: String = obj
+                    .get("keyType")
+                    .map_err(as_invalid_input)?
+                    .ok_or_else(|| invalid_input("Dictionary payload missing 'keyType'"))?;
+                let key = parse_dict_key(&key_str).map_err(to_napi_error)?;
+                let key_align = 1usize << key.align_log2();
+                let key_slice = self.req_slice(obj, "keys")?;
+                let expected_key_bytes = len
+                    .checked_mul(key_align)
+                    .ok_or_else(|| invalid_input("Dictionary keys byte length overflow"))?;
+                if key_slice.as_ref().len() < expected_key_bytes {
+                    return Err(invalid_input(format!(
+                        "Dictionary keys buffer too short: expected at least {expected_key_bytes} bytes, got {}",
+                        key_slice.as_ref().len()
+                    )));
+                }
+
+                // `par1-writer` asserts pointer identity for I32/U32 dict keys;
+                // other key widths are converted to u32 transiently via `bytes()`.
+                let keys = if matches!(key, DictKey::I32 | DictKey::U32) {
+                    self.push_owned(copy_aligned_raw(key_slice.as_ref(), key_align)?)
+                } else {
+                    self.push_borrowed(key_slice)
+                };
+
+                let dict_obj: Object<'env> = obj
+                    .get("dictionary")
+                    .map_err(as_invalid_input)?
+                    .ok_or_else(|| invalid_input("Dictionary payload missing 'dictionary'"))?;
+                let dict_val_ty = unwrap_dict_type(expected_ty);
+                let values_node = self.parse_node(env, &dict_obj, dict_val_ty, depth + 1)?;
+                let dict_leaf_ty = self.nodes[values_node].leaf_ty.clone();
+                let ordered = matches!(expected_ty, IrType::Dict { ordered: true, .. });
+
+                let leaf_ty = IrType::Dict {
+                    key,
+                    value: Box::new(dict_leaf_ty),
+                    ordered,
+                };
+                (
+                    leaf_ty,
+                    NodeKind::Dict {
+                        key,
+                        keys,
+                        keys_len: len,
+                        values_node,
+                    },
+                )
+            }
+
+            "fixedSizeList" => {
+                let IrType::FixedSizeList(item_field, expected_size) = target_logical else {
+                    return Err(invalid_input(format!(
+                        "fixedSizeList payload is incompatible with schema type {target_logical}"
+                    )));
+                };
+
+                let size_f64: f64 = obj
+                    .get("listSize")
+                    .map_err(as_invalid_input)?
+                    .ok_or_else(|| invalid_input("fixedSizeList payload missing 'listSize'"))?;
+                let size = parse_u32_number("listSize", size_f64)?;
+                if size != *expected_size {
+                    return Err(invalid_input(format!(
+                        "fixedSizeList size mismatch: schema expects {expected_size}, got {size}"
+                    )));
+                }
+
+                let child_obj: Object<'env> = obj
+                    .get("values")
+                    .map_err(as_invalid_input)?
+                    .ok_or_else(|| invalid_input("fixedSizeList payload missing 'values'"))?;
+                let child_node =
+                    self.parse_node(env, &child_obj, item_field.data_type(), depth + 1)?;
+                (
+                    target_logical.clone(),
+                    NodeKind::FixedList { size, child_node },
+                )
+            }
+
+            "list32" => {
+                let off_slice = self.req_slice(obj, "offsets")?;
+                let min_off_bytes = len
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| invalid_input("list32 offsets byte length overflow"))?;
+                if off_slice.as_ref().len() < min_off_bytes {
+                    return Err(invalid_input(format!(
+                        "list32 offsets buffer too short: expected at least {min_off_bytes} bytes, got {}",
+                        off_slice.as_ref().len()
+                    )));
+                }
+
+                let offsets = self.push_owned(copy_aligned_raw(off_slice.as_ref(), 4)?);
+                let child_node = match target_logical {
+                    IrType::List(item_field) => {
+                        let child_obj: Object<'env> = obj
+                            .get("values")
+                            .map_err(as_invalid_input)?
+                            .ok_or_else(|| invalid_input("list32 payload missing 'values'"))?;
+                        self.parse_node(env, &child_obj, item_field.data_type(), depth + 1)?
+                    }
+
+                    IrType::Map(map_def) => {
+                        let keys_obj: Object<'env> = obj
+                            .get("keys")
+                            .map_err(as_invalid_input)?
+                            .ok_or_else(|| invalid_input("map payload missing 'keys'"))?;
+                        let vals_obj: Object<'env> =
+                            obj.get("values")
+                                .map_err(as_invalid_input)?
+                                .ok_or_else(|| invalid_input("map payload missing 'values'"))?;
+
+                        let k_node =
+                            self.parse_node(env, &keys_obj, map_def.key.data_type(), depth + 2)?;
+                        let v_node =
+                            self.parse_node(env, &vals_obj, map_def.value.data_type(), depth + 2)?;
+                        let entries_len = self.nodes[k_node].len;
+                        if self.nodes[v_node].len != entries_len {
+                            return Err(invalid_input(format!(
+                                "Map keys length ({entries_len}) does not match values length ({})",
+                                self.nodes[v_node].len
+                            )));
+                        }
+
+                        self.push_node(NodeData {
+                            len: entries_len,
+                            validity: None,
+                            leaf_ty: map_def.entries_field().data_type().clone(),
+                            kind: NodeKind::Struct {
+                                children: vec![k_node, v_node],
+                            },
+                        })
+                    }
+                    other => {
+                        return Err(invalid_input(format!(
+                            "list32 payload is incompatible with schema type {other}"
+                        )));
+                    }
+                };
+
+                (
+                    target_logical.clone(),
+                    NodeKind::List32 {
+                        offsets,
+                        child_node,
+                    },
+                )
+            }
+
+            "list64" => {
+                let IrType::LargeList(item_field) = target_logical else {
+                    return Err(invalid_input(format!(
+                        "list64 payload is incompatible with schema type {target_logical}"
+                    )));
+                };
+
+                let off_slice = self.req_slice(obj, "offsets")?;
+                let min_off_bytes = len
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| invalid_input("list64 offsets byte length overflow"))?;
+                if off_slice.as_ref().len() < min_off_bytes {
+                    return Err(invalid_input(format!(
+                        "list64 offsets buffer too short: expected at least {min_off_bytes} bytes, got {}",
+                        off_slice.as_ref().len()
+                    )));
+                }
+
+                let offsets = self.push_owned(copy_aligned_raw(off_slice.as_ref(), 8)?);
+                let child_obj: Object<'env> = obj
+                    .get("values")
+                    .map_err(as_invalid_input)?
+                    .ok_or_else(|| invalid_input("list64 payload missing 'values'"))?;
+                let child_node =
+                    self.parse_node(env, &child_obj, item_field.data_type(), depth + 1)?;
+                (
+                    target_logical.clone(),
+                    NodeKind::List64 {
+                        offsets,
+                        child_node,
+                    },
+                )
+            }
+
+            "listView32" | "listView64" => {
+                let is_64 = kind == "listView64";
+                let elem_bytes = if is_64 { 8usize } else { 4usize };
+                let item_field = match (is_64, target_logical) {
+                    (false, IrType::ListView(f)) | (true, IrType::LargeListView(f)) => f,
+                    _ => {
+                        return Err(invalid_input(format!(
+                            "{kind} payload is incompatible with schema type {target_logical}"
+                        )));
+                    }
+                };
+
+                let off_slice = self.req_slice(obj, "offsets")?;
+                let sz_slice = self.req_slice(obj, "sizes")?;
+                let min_bytes = len
+                    .checked_mul(elem_bytes)
+                    .ok_or_else(|| invalid_input("listView buffer byte length overflow"))?;
+                if off_slice.as_ref().len() < min_bytes || sz_slice.as_ref().len() < min_bytes {
+                    return Err(invalid_input(format!(
+                        "{kind} offsets/sizes buffer too short: expected at least {min_bytes} bytes"
+                    )));
+                }
+
+                // List-view offsets and sizes are read transiently during level calculation.
+                let offsets = self.push_borrowed(off_slice);
+                let sizes = self.push_borrowed(sz_slice);
+                let child_obj: Object<'env> = obj
+                    .get("values")
+                    .map_err(as_invalid_input)?
+                    .ok_or_else(|| invalid_input(format!("{kind} payload missing 'values'")))?;
+                let child_node =
+                    self.parse_node(env, &child_obj, item_field.data_type(), depth + 1)?;
+
+                if is_64 {
+                    (
+                        target_logical.clone(),
+                        NodeKind::ListView64 {
+                            offsets,
+                            sizes,
+                            child_node,
+                        },
+                    )
+                } else {
+                    (
+                        target_logical.clone(),
+                        NodeKind::ListView32 {
+                            offsets,
+                            sizes,
+                            child_node,
+                        },
+                    )
+                }
+            }
+
+            "struct" => {
+                let IrType::Struct(field_defs) = target_logical else {
+                    return Err(invalid_input(format!(
+                        "struct payload is incompatible with schema type {target_logical}"
+                    )));
+                };
+
+                let fields_arr: Array<'env> = obj
+                    .get("fields")
+                    .map_err(as_invalid_input)?
+                    .ok_or_else(|| invalid_input("struct payload missing 'fields' array"))?;
+                if fields_arr.len() as usize != field_defs.len() {
+                    return Err(invalid_input(format!(
+                        "Struct field count mismatch: schema expects {}, got {}",
+                        field_defs.len(),
+                        fields_arr.len()
+                    )));
+                }
+
+                let mut children = Vec::with_capacity(field_defs.len());
+                for (i, field_def) in field_defs.iter().enumerate() {
+                    let child_obj: Object<'env> = fields_arr
+                        .get(i as u32)
+                        .map_err(as_invalid_input)?
+                        .ok_or_else(|| invalid_input("Struct child entry must be an object"))?;
+                    children.push(self.parse_node(
+                        env,
+                        &child_obj,
+                        field_def.data_type(),
+                        depth + 1,
+                    )?);
+                }
+
+                (target_logical.clone(), NodeKind::Struct { children })
+            }
+
             other => {
                 return Err(invalid_input(format!(
                     "Unknown write column payload kind {other:?}"
@@ -744,11 +1052,88 @@ impl<'a, 'col, 'env> ColumnInput for ArenaInput<'a, 'col, 'env> {
                 values: *values,
             },
 
+            NodeKind::Dict {
+                key,
+                keys,
+                keys_len,
+                values_node,
+            } => InputKind::Dict {
+                key: *key,
+                keys: *keys,
+                keys_offset: 0,
+                keys_len: *keys_len,
+                values: ArenaInput {
+                    arena: self.arena,
+                    idx: *values_node,
+                },
+            },
+
+            NodeKind::FixedList { size, child_node } => InputKind::FixedList {
+                size: *size,
+                child: ArenaInput {
+                    arena: self.arena,
+                    idx: *child_node,
+                },
+            },
+            NodeKind::List32 {
+                offsets,
+                child_node,
+            } => InputKind::List32 {
+                offsets: *offsets,
+                child: ArenaInput {
+                    arena: self.arena,
+                    idx: *child_node,
+                },
+            },
+            NodeKind::List64 {
+                offsets,
+                child_node,
+            } => InputKind::List64 {
+                offsets: *offsets,
+                child: ArenaInput {
+                    arena: self.arena,
+                    idx: *child_node,
+                },
+            },
+            NodeKind::ListView32 {
+                offsets,
+                sizes,
+                child_node,
+            } => InputKind::ListView32 {
+                offsets: *offsets,
+                sizes: *sizes,
+                child: ArenaInput {
+                    arena: self.arena,
+                    idx: *child_node,
+                },
+            },
+            NodeKind::ListView64 {
+                offsets,
+                sizes,
+                child_node,
+            } => InputKind::ListView64 {
+                offsets: *offsets,
+                sizes: *sizes,
+                child: ArenaInput {
+                    arena: self.arena,
+                    idx: *child_node,
+                },
+            },
+
+            NodeKind::Struct { children } => InputKind::Struct {
+                child_count: children.len(),
+            },
         })
     }
 
-    fn child(&self, _index: usize) -> Self {
-        panic!("child() called on non-struct ArenaInput");
+    fn child(&self, index: usize) -> Self {
+        let NodeKind::Struct { children } = &self.arena.nodes[self.idx].kind else {
+            panic!("child() called on non-struct ArenaInput");
+        };
+        ArenaInput {
+            arena: self.arena,
+            idx: children[index],
+        }
     }
 
     fn variadic_buf(&self, _index: usize) -> Self::Buf {
