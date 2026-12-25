@@ -1,5 +1,11 @@
 export { abortError, raceWithAbort, throwIfAborted } from "./abort.js";
 export { sliceBitmap } from "./data/bitmap.js";
+export {
+  COLUMN_BATCH_BRAND,
+  UNBRANDED_BATCH_MSG,
+  isColumnBatchLike,
+  isUnbrandedBatchLike,
+} from "./data/brand.js";
 export { toParquetError } from "./errors.js";
 export {
   MATERIALIZE_OPTION_KEYS,

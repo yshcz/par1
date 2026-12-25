@@ -1,5 +1,6 @@
 export type * from "./types.js";
 export type { AnyFieldDef, FieldDef, MapFieldOptions, TypedSchema } from "./field.js";
+export type { ColumnsOf, InferReadRow, InferWriteRow, infer, input, output } from "./infer.js";
 export {
   binary,
   boolean,

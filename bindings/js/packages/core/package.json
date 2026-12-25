@@ -36,7 +36,7 @@
   },
   "scripts": {
     "build:ts": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --strict --exactOptionalPropertyTypes --verbatimModuleSyntax --module NodeNext --moduleResolution NodeNext --target ES2023 --lib ES2023,ESNext.Disposable --skipLibCheck test/typecheck.ts",
     "test": "node --test test/core.test.mjs",
     "test:bun": "bun test test",
     "test:deno": "deno test --no-check --allow-all test"
