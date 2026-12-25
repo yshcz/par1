@@ -5,6 +5,7 @@ tru = "tru"
 fals = "fals"
 flate = "flate"
 caf = "caf"
+nin = "nin"
 
 [default.extend-identifiers]
 NDVs = "NDVs"
