@@ -23,6 +23,10 @@
     ".": {
       "types": "./dist/packages/par1/ts/index.d.ts",
       "import": "./dist/packages/par1/ts/index.js"
+    },
+    "./reader": {
+      "types": "./dist/packages/par1/ts/reader/index.d.ts",
+      "import": "./dist/packages/par1/ts/reader/index.js"
     }
   },
   "imports": {
