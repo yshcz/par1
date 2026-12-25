@@ -1,0 +1,9 @@
+export { abortError, raceWithAbort, throwIfAborted } from "./abort.js";
+export { sliceBitmap } from "./data/bitmap.js";
+export { toParquetError } from "./errors.js";
+export {
+  MATERIALIZE_OPTION_KEYS,
+  pickOptionKeys,
+  snapshotOptionKeys,
+  validateOptionKeys,
+} from "./options.js";
