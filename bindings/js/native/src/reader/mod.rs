@@ -1,3 +1,4 @@
-pub(crate) mod batch;
-pub(crate) mod file;
-pub(crate) mod options;
+mod batch;
+mod file;
+mod filter;
+mod options;
