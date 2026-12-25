@@ -54,6 +54,15 @@
 //! alive until the host releases the array. For strings and binary data,
 //! [`flatten_bytes`] returns offsets and a contiguous data buffer.
 //!
+//! # Writing to a host stream
+//!
+//! The binding translates the caller's [schema] and [options] into Rust
+//! values and builds each `IrBatch` against the same schema. As
+//! `ParquetWriter` encodes batches, `ChunkedWriteSink` collects the bytes
+//! into chunks. Between batches, the binding drains completed chunks and
+//! forwards them to the host stream in order. After the writer finishes,
+//! the binding drains the remaining chunks, including the Parquet footer.
+//!
 //! # Reporting errors
 //!
 //! [`BridgeError`] pairs a stable [error code](ErrorCode::as_str) with a
@@ -66,6 +75,8 @@ pub mod column;
 pub mod error;
 pub mod options;
 pub mod schema;
+#[cfg(feature = "writer")]
+pub mod write_sink;
 
 pub use column::{
     AlignedBitmap, FlatBytes, FlatOffsets, aligned_boolean_values, aligned_validity, fixed_values,
@@ -73,6 +84,8 @@ pub use column::{
 };
 pub use error::{BridgeError, ErrorCode};
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
+#[cfg(feature = "writer")]
+pub use write_sink::{ChunkedWriteSink, DEFAULT_CHUNK_SIZE};
 
 /// Re-exported `par1-format` types needed by language bindings.
 pub mod format {
@@ -146,4 +159,8 @@ const _: () = {
     send_sync_static::<AlignedBitmap>();
     send_sync_static::<FlatBytes>();
     send_sync_static::<FlatOffsets>();
+    #[cfg(feature = "writer")]
+    {
+        send_sync_static::<ChunkedWriteSink>();
+    }
 };
