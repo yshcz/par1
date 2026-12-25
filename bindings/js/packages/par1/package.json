@@ -1,0 +1,76 @@
+{
+  "name": "@par1/par1",
+  "version": "0.2.0",
+  "description": "Lightweight, high-performance Parquet reader and writer for Node.js, Bun, and Deno powered by par1",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yshcz/par1.git",
+    "directory": "bindings/js/packages/par1"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.4.0"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/packages/par1/ts/index.d.ts",
+      "import": "./dist/packages/par1/ts/index.js"
+    }
+  },
+  "imports": {
+    "#native-loader": {
+      "types": "./dist/packages/par1/ts/native/loader.d.ts",
+      "default": "./dist/packages/par1/ts/native/loader.js"
+    },
+    "#native-reader": {
+      "types": "./dist/packages/par1/ts/native/loader.d.ts",
+      "default": "./dist/packages/par1/ts/native/loader.js"
+    },
+    "#native-writer": {
+      "types": "./dist/packages/par1/ts/native/loader.d.ts",
+      "default": "./dist/packages/par1/ts/native/loader.js"
+    }
+  },
+  "dependencies": {
+    "@par1/core": "workspace:^"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "napi": {
+    "binaryName": "par1",
+    "packageName": "@par1/par1",
+    "constEnum": false,
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build:native": "cargo build --manifest-path ../../native/Cargo.toml --release --locked && node ../../scripts/stage-binary.mjs --package par1 --release",
+    "build:native:debug": "cargo build --manifest-path ../../native/Cargo.toml --locked && node ../../scripts/stage-binary.mjs --package par1",
+    "build:native:napi": "napi build --manifest-path ../../native/Cargo.toml --platform --binary-only --release",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "pnpm run build:native && pnpm run build:ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json --noEmit",
+    "test": "node ../../scripts/run-node-tests.mjs",
+    "test:bun": "bun test test",
+    "test:deno": "deno test --no-check --allow-all test"
+  }
+}
