@@ -3,22 +3,68 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ParquetError, isParquetError } from "../dist/index.js";
-import * as corePublic from "../dist/index.js";
 import {
+  ParquetError,
+  int32,
+  int64,
+  isParquetError,
+  map,
+  nullType,
+  schema,
+  string as strType,
+  struct,
+  utf8,
+} from "../dist/index.js";
+import * as corePublic from "../dist/index.js";
+import * as coreInternal from "../dist/internal.js";
+import {
+  COLUMN_BATCH_BRAND,
   abortError,
+  freezeSchema,
+  isColumnBatchLike,
+  isUnbrandedBatchLike,
   raceWithAbort,
   sliceBitmap,
+  snapshotSchema,
   throwIfAborted,
   toParquetError,
 } from "../dist/internal.js";
 
 describe("@par1/core", () => {
-  it("preserves error codes and causes across duplicate ParquetError copies and realms", () => {
-    const err = new ParquetError("invalid-input", "bad value");
-    assert.equal(isParquetError(err), true);
-    assert.equal(err.code, "invalid-input");
-    assert.equal(err.name, "ParquetError");
+  it("constructs deeply frozen schemas without any native binary", () => {
+    const events = schema(
+      {
+        id: int64(),
+        city: strType().nullable(),
+        empty: nullType(),
+        meta: struct({ tag: utf8(), count: int32() }),
+      },
+      { owner: "analytics" },
+    );
+
+    assert.strictEqual(strType, utf8);
+    assert.strictEqual(corePublic.null, nullType);
+    assert.equal("t" in corePublic, false, "Redundant t namespace must not be exported");
+    assert.equal(Object.isFrozen(events), true);
+    assert.equal(Object.isFrozen(events.fields), true);
+    assert.equal(Object.isFrozen(events.fields[0]), true);
+    assert.equal(Object.isFrozen(events.fields[0].type), true);
+    assert.equal(Object.isFrozen(events.fields[3].type.fields), true);
+    assert.equal(Object.isFrozen(events.metadata), true);
+
+    assert.throws(() => {
+      events.fields[0].type.kind = "utf8";
+    }, TypeError);
+
+    // Map keys must be non-nullable at construction time.
+    assert.throws(
+      () => map(strType().nullable(), int32()),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+    assert.throws(
+      () => map(nullType(), int32()),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
 
     // Public entrypoint must not leak internal helpers.
     for (const internalName of [
@@ -29,11 +75,49 @@ describe("@par1/core", () => {
       "COLUMN_BATCH_BRAND",
       "isColumnBatchLike",
       "sliceBitmap",
+      "snapshotSchema",
+      "freezeSchema",
     ]) {
       assert.equal(internalName in corePublic, false, `Unexpected public export ${internalName}`);
     }
 
-    // Simulated error produced by a second installed copy of @par1/core.
+    // Internal subpath must expose only helpers consumed by sibling packages.
+    for (const unusedInternal of ["freezeDataType", "freezeField", "registerFrozenSchema"]) {
+      assert.equal(
+        unusedInternal in coreInternal,
+        false,
+        `Unused internal helper ${unusedInternal} must not be exported from @par1/core/internal`,
+      );
+    }
+  });
+
+  it("snapshots mutable/getter schemas once and freezes trees safely", () => {
+    let reads = 0;
+    const dynamic = {
+      get fields() {
+        reads += 1;
+        return [{ name: "x", type: { kind: "int32" }, nullable: false }];
+      },
+    };
+
+    const snap = snapshotSchema(dynamic);
+    assert.equal(reads, 1);
+    assert.equal(Object.isFrozen(snap), true);
+    assert.equal(Object.isFrozen(snap.fields[0].type), true);
+    // Repeated snapshot returns the exact cached frozen instance in O(1).
+    assert.strictEqual(snapshotSchema(snap), snap);
+
+    const plain = { fields: [{ name: "a", type: { kind: "utf8" }, nullable: true }] };
+    freezeSchema(plain);
+    assert.equal(Object.isFrozen(plain.fields[0].type), true);
+  });
+
+  it("preserves error codes and causes across duplicate ParquetError copies and realms", () => {
+    const local = new ParquetError("eof", "truncated footer", { cause: new Error("root") });
+    assert.equal(isParquetError(local), true);
+    assert.strictEqual(toParquetError(local), local);
+
+    // Simulate a ParquetError constructed by a second copy of @par1/core.
     const rootCause = new Error("s3 412");
     const foreignCopy = new Error("ETag mismatch");
     foreignCopy.name = "ParquetError";
@@ -76,7 +160,7 @@ describe("@par1/core", () => {
     assert.strictEqual(mappedAbort.cause, abortCause);
   });
 
-  it("handles abort racing and LSB bitmap slicing", async () => {
+  it("handles abort racing, LSB bitmap slicing, and ColumnBatch branding", async () => {
     const ac = new AbortController();
     ac.abort(new Error("stop"));
     assert.throws(
@@ -101,6 +185,20 @@ describe("@par1/core", () => {
     const raw = new Uint8Array([0b1101_0101, 0b0000_0010]);
     const sliced = sliceBitmap(raw, 3, 6);
     assert.deepEqual(Array.from(sliced), [0b0001_1010]);
+
+    // Branded vs unbranded ColumnBatch detection.
+    const fakeBatch = {
+      numRows: 1,
+      numColumns: 1,
+      column() {},
+      slice() {},
+      toRows() {},
+    };
+    assert.equal(isColumnBatchLike(fakeBatch), false);
+    assert.equal(isUnbrandedBatchLike(fakeBatch), true);
+
+    Object.defineProperty(fakeBatch, COLUMN_BATCH_BRAND, { value: true });
+    assert.equal(isColumnBatchLike(fakeBatch), true);
   });
 
   it("maintains an acyclic dist import graph", () => {
