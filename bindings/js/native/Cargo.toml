@@ -1,0 +1,49 @@
+[workspace]
+
+[package]
+name = "par1-napi"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/yshcz/par1"
+description = "Node-API bindings for the par1 Parquet library"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["reader", "writer", "codecs"]
+reader = ["par1-bridge/reader"]
+writer = ["par1-bridge/writer"]
+codecs = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"]
+snap = ["par1-bridge/snap"]
+brotli = ["par1-bridge/brotli"]
+lz4 = ["par1-bridge/lz4"]
+zstd = ["par1-bridge/zstd"]
+flate2-rust_backend = ["par1-bridge/flate2-rust_backend"]
+flate2-zlib-rs = ["par1-bridge/flate2-zlib-rs"]
+
+[dependencies]
+bytes = { version = "1.10", default-features = false, features = ["std"] }
+napi = { version = "3.17", default-features = false, features = ["napi8", "dyn-symbols"] }
+napi-derive = "3"
+par1-bridge = { path = "../../../crates/par1-bridge", default-features = false }
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
