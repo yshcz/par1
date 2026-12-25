@@ -13,6 +13,11 @@ pub(crate) fn invalid_input(message: impl AsRef<str>) -> napi::Error {
     tagged_error(ErrorCode::InvalidInput.as_str(), message.as_ref())
 }
 
+#[cfg(feature = "reader")]
+pub(crate) fn general_error(message: impl AsRef<str>) -> napi::Error {
+    tagged_error(ErrorCode::General.as_str(), message.as_ref())
+}
+
 /// Ensures an untagged N-API conversion error surfaced while parsing JS
 /// options, schemas, or filters carries the `invalid-input` error tag.
 pub(crate) fn as_invalid_input(err: napi::Error) -> napi::Error {

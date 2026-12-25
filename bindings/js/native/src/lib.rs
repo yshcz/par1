@@ -5,6 +5,11 @@ mod reader;
 #[cfg(feature = "reader")]
 mod schema;
 
+#[cfg(feature = "reader")]
+pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 use napi_derive::napi;
 
 /// Feature flags compiled into the loaded native addon.
