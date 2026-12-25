@@ -7,3 +7,4 @@ export {
   snapshotOptionKeys,
   validateOptionKeys,
 } from "./options.js";
+export { freezeSchema, snapshotSchema } from "./schema/freeze.js";

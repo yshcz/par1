@@ -10,4 +10,5 @@ export type {
   SuffixReadResult,
   SuffixReadSource,
 } from "./io.js";
+export * from "./schema/index.js";
 export type * from "./types.js";
