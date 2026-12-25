@@ -348,6 +348,13 @@ pub(crate) fn parse_i32_number(name: &str, value: f64) -> napi::Result<i32> {
     i32::try_from(v).map_err(|_| invalid_input(format!("{name} is out of i32 range (got {v})")))
 }
 
+/// Validates and converts a JS `number` (`f64`) to a non-negative `usize`.
+pub(crate) fn parse_usize_number(name: &str, value: f64) -> napi::Result<usize> {
+    let u = parse_u64_number(name, value)?;
+    usize::try_from(u)
+        .map_err(|_| invalid_input(format!("{name} exceeds platform usize::MAX (got {u})")))
+}
+
 /// Parses a JS `Schema` object into a validated [`IrSchema`].
 pub(crate) fn parse_ir_schema(obj: &Object<'_>) -> napi::Result<IrSchema> {
     let fields_arr: Array<'_> = obj
