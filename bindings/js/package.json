@@ -5,6 +5,9 @@
   "imports": {
     "#native-loader": {
       "types": "./engine/native/loader-base.d.ts"
+    },
+    "#native-reader": {
+      "types": "./engine/native/loader-reader.d.ts"
     }
   },
   "engines": {
