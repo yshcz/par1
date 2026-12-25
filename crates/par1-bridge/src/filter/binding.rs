@@ -154,13 +154,25 @@ impl BoundColumn {
     pub const fn is_group(&self) -> bool {
         matches!(self.0, BoundTarget::Group { .. })
     }
+
+    pub(super) const fn supports_pushdown(&self) -> bool {
+        matches!(
+            self.0,
+            BoundTarget::Primitive { .. } | BoundTarget::Virtual { .. }
+        )
+    }
+
+    pub(super) fn into_target(self) -> BoundTarget {
+        self.0
+    }
 }
 
 /// The file schema and virtual columns visible to a scan's filters.
 ///
 /// A binding uses [`Self::bind`] while converting host values into typed
-/// conditions so scalar coercion and scan planning agree on field names,
-/// requested columns, and virtual columns.
+/// conditions. It then passes the complete expression to [`Self::lower`]
+/// on the same schema. Both steps see the same field names, requested
+/// columns, and virtual columns.
 ///
 /// The schema borrows the file and the virtual column definitions. It can
 /// serve multiple expressions for the same scan configuration.
