@@ -88,6 +88,8 @@ pub mod column;
 #[cfg(feature = "reader")]
 pub mod driver;
 pub mod error;
+#[cfg(feature = "reader")]
+pub mod filter;
 pub mod options;
 pub mod schema;
 #[cfg(feature = "writer")]
@@ -100,6 +102,8 @@ pub use column::{
 #[cfg(feature = "reader")]
 pub use driver::{FetchId, FetchRequest, MetadataDriver, MetadataStep, ScanDriver, ScanStep};
 pub use error::{BridgeError, ErrorCode};
+#[cfg(feature = "reader")]
+pub use filter::{BoundColumn, ColumnUse, FilterSchema};
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 #[cfg(feature = "writer")]
 pub use write_sink::{ChunkedWriteSink, DEFAULT_CHUNK_SIZE};
@@ -180,7 +184,10 @@ const _: () = {
     send_sync_static::<FlatOffsets>();
     #[cfg(feature = "reader")]
     {
+        copy_eq::<ColumnUse>();
         copy_eq::<FetchRequest>();
+        send_sync_static::<BoundColumn>();
+        send_sync_static::<ColumnUse>();
         send_sync_static::<FetchRequest>();
         send::<MetadataDriver<par1_reader::ParquetFile>>();
         send::<MetadataDriver<par1_reader::ParquetFooter>>();
