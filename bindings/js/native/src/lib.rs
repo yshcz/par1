@@ -1,11 +1,13 @@
-#[cfg(feature = "reader")]
+#[cfg(any(feature = "reader", feature = "writer"))]
 mod error;
 #[cfg(feature = "reader")]
 mod reader;
-#[cfg(feature = "reader")]
+#[cfg(any(feature = "reader", feature = "writer"))]
 mod schema;
+#[cfg(feature = "writer")]
+mod writer;
 
-#[cfg(feature = "reader")]
+#[cfg(any(feature = "reader", feature = "writer"))]
 pub(crate) fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
