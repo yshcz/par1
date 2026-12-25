@@ -18,6 +18,19 @@
 //! The `reader` and `writer` features are independent. The `codecs` feature
 //! enables all bundled compression codecs. The `full` feature combines all three.
 //!
+//! # Reading from a host data source
+//!
+//! A JavaScript binding can read a file from an object store through a
+//! host function that fetches byte ranges. Given the file size,
+//! `MetadataDriver` requests the ranges it needs to read the footer.
+//! The binding calls the function for each range and uses the fetch ID
+//! to report the result or error to the driver.
+//! Once the metadata is complete, the driver yields a `ParquetFile`.
+//!
+//! Given the file and scan options, `ScanDriver` uses the same range
+//! request loop to produce one batch at a time. The `driver` module shows
+//! both loops in Rust.
+//!
 //! # Returning a column to the caller
 //!
 //! A binding can expose a column as a typed array and a separate validity
@@ -72,6 +85,8 @@
 #![forbid(unsafe_code)]
 
 pub mod column;
+#[cfg(feature = "reader")]
+pub mod driver;
 pub mod error;
 pub mod options;
 pub mod schema;
@@ -82,6 +97,8 @@ pub use column::{
     AlignedBitmap, FlatBytes, FlatOffsets, aligned_boolean_values, aligned_validity, fixed_values,
     flatten_bytes,
 };
+#[cfg(feature = "reader")]
+pub use driver::{FetchId, FetchRequest, MetadataDriver, MetadataStep, ScanDriver, ScanStep};
 pub use error::{BridgeError, ErrorCode};
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 #[cfg(feature = "writer")]
@@ -150,6 +167,8 @@ pub mod writer {
 
 // Compile-time `Send` / `Sync` / `Copy` assertions for public bridge types.
 const _: () = {
+    #[cfg(feature = "reader")]
+    const fn send<T: Send>() {}
     const fn send_sync_static<T: Send + Sync + 'static>() {}
     const fn copy_eq<T: Copy + Eq>() {}
 
@@ -159,6 +178,14 @@ const _: () = {
     send_sync_static::<AlignedBitmap>();
     send_sync_static::<FlatBytes>();
     send_sync_static::<FlatOffsets>();
+    #[cfg(feature = "reader")]
+    {
+        copy_eq::<FetchRequest>();
+        send_sync_static::<FetchRequest>();
+        send::<MetadataDriver<par1_reader::ParquetFile>>();
+        send::<MetadataDriver<par1_reader::ParquetFooter>>();
+        send::<ScanDriver>();
+    }
     #[cfg(feature = "writer")]
     {
         send_sync_static::<ChunkedWriteSink>();
