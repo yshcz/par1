@@ -11,7 +11,8 @@ use napi_derive::napi;
 use par1_bridge::io::{IoHints, ReadAt};
 use par1_bridge::ir::IrBatch;
 use par1_bridge::ir::schema::IrSchema;
-use par1_bridge::reader::{OpenOptions, ParquetFile, ParquetReader, ScanMetrics};
+use par1_bridge::reader::{IoBudget, OpenOptions, ParquetFile, ParquetReader, ScanMetrics};
+use par1_bridge::{FetchRequest, MetadataDriver, MetadataStep, ScanDriver, ScanStep};
 
 use crate::error::{invalid_input, to_napi_error};
 use crate::lock_unpoisoned;
@@ -20,6 +21,46 @@ use crate::reader::options::{
     ParsedOpenOptions, SchemaOverride, parse_open_options, parse_scan_options,
 };
 use crate::schema::{ir_schema_to_js, parquet_file_metadata_to_js, parse_u64_number};
+
+#[derive(Debug)]
+struct HostFetchError {
+    fetch_id: u64,
+    message: String,
+}
+
+impl std::fmt::Display for HostFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HostFetchError {}
+
+fn fetch_failure_io_error(fetch_id: u64, message: String, is_eof: bool) -> io::Error {
+    let payload = HostFetchError { fetch_id, message };
+    if is_eof {
+        io::Error::new(io::ErrorKind::UnexpectedEof, payload)
+    } else {
+        io::Error::other(payload)
+    }
+}
+
+fn extract_host_fetch_error_id(err: &(dyn std::error::Error + 'static)) -> Option<u64> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(host) = e.downcast_ref::<HostFetchError>() {
+            return Some(host.fetch_id);
+        }
+        if let Some(io_err) = e.downcast_ref::<io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && let Some(host) = inner.downcast_ref::<HostFetchError>()
+        {
+            return Some(host.fetch_id);
+        }
+        cur = e.source();
+    }
+    None
+}
 
 #[napi(object)]
 pub struct NativeScanMetrics {
@@ -46,10 +87,30 @@ impl From<ScanMetrics> for NativeScanMetrics {
     }
 }
 
+#[napi(object)]
+pub struct NativeFetch {
+    pub id: f64,
+    pub offset: f64,
+    pub length: f64,
+    pub priority: f64,
+}
+
+impl From<FetchRequest> for NativeFetch {
+    fn from(f: FetchRequest) -> Self {
+        Self {
+            id: f.id.0 as f64,
+            offset: f.offset as f64,
+            length: f.length as f64,
+            priority: f.priority as f64,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum FileBackend {
     Local(Arc<File>),
     Memory(Bytes),
+    Remote { default_hints: IoHints },
 }
 
 struct OpenFileInner {
@@ -107,14 +168,20 @@ impl NativeParquetFile {
         let default_hints = match &inner.backend {
             FileBackend::Local(_) => IoHints::LOCAL,
             FileBackend::Memory(_) => IoHints::IN_MEMORY,
+            FileBackend::Remote { .. } => {
+                return Err(invalid_input(
+                    "Cannot create a local scan on a remote ParquetFile",
+                ));
+            }
         };
 
-        let scan_opts = parse_scan_options(options, &inner.file, default_hints)?;
+        let (scan_opts, _, _) = parse_scan_options(options, &inner.file, default_hints)?;
         let scan = inner.file.scan(scan_opts).map_err(to_napi_error)?;
         let schema = Arc::clone(scan.schema());
         let reader = match &inner.backend {
             FileBackend::Local(file) => LocalReader::File(scan.into_reader(Arc::clone(file))),
             FileBackend::Memory(bytes) => LocalReader::Memory(scan.into_reader(bytes.clone())),
+            FileBackend::Remote { .. } => unreachable!(),
         };
 
         Ok(NativeLocalScan {
@@ -137,7 +204,7 @@ impl NativeParquetFile {
             ));
         };
 
-        let scan_opts = parse_scan_options(options, &inner.file, IoHints::IN_MEMORY)?;
+        let (scan_opts, _, _) = parse_scan_options(options, &inner.file, IoHints::IN_MEMORY)?;
         let scan = inner.file.scan(scan_opts).map_err(to_napi_error)?;
         let schema = Arc::clone(scan.schema());
 
@@ -145,6 +212,43 @@ impl NativeParquetFile {
             schema,
             reader: Some(scan.into_reader(bytes.clone())),
             final_metrics: ScanMetrics::default(),
+        })
+    }
+
+    #[napi]
+    pub fn create_remote_scan_driver(
+        &self,
+        options: Option<Object<'_>>,
+    ) -> napi::Result<NativeScanDriver> {
+        let inner = self.require_open()?;
+        let default_hints = match inner.backend {
+            FileBackend::Remote { default_hints } => default_hints,
+            FileBackend::Local(_) => IoHints::LOCAL,
+            FileBackend::Memory(_) => IoHints::IN_MEMORY,
+        };
+
+        let (scan_opts, hints, prefetch_budget) =
+            parse_scan_options(options, &inner.file, default_hints)?;
+        let driver = match prefetch_budget {
+            Some(bytes) => ScanDriver::from_file_with_budget(
+                &inner.file,
+                scan_opts,
+                hints,
+                IoBudget::new().with_max_buffered_bytes(bytes),
+            )
+            .map_err(to_napi_error)?,
+            None => ScanDriver::from_file(&inner.file, scan_opts, hints).map_err(to_napi_error)?,
+        };
+        let schema = Arc::clone(driver.schema());
+
+        Ok(NativeScanDriver {
+            schema,
+            state: Arc::new(Mutex::new(RemoteScanState {
+                driver: Some(driver),
+                final_metrics: ScanMetrics::default(),
+            })),
+            closed: Arc::new(AtomicBool::new(false)),
+            metrics_snapshot: Arc::new(Mutex::new(ScanMetrics::default())),
         })
     }
 
@@ -342,6 +446,310 @@ impl NativeSyncScan {
     }
 }
 
+/// Sans-IO metadata open driver for remote `AsyncReadSource` inputs.
+#[napi]
+pub struct NativeMetadataDriver {
+    driver: Arc<Mutex<Option<MetadataDriver<ParquetFile>>>>,
+    closed: Arc<AtomicBool>,
+    default_hints: IoHints,
+    schema_override: Option<SchemaOverride>,
+}
+
+#[napi]
+impl NativeMetadataDriver {
+    #[napi(ts_return_type = "Promise<unknown>")]
+    pub fn step_async(&self) -> AsyncTask<MetadataStepTask> {
+        AsyncTask::new(MetadataStepTask {
+            driver: Arc::clone(&self.driver),
+            closed: Arc::clone(&self.closed),
+            default_hints: self.default_hints,
+            schema_override: self.schema_override.clone(),
+        })
+    }
+
+    #[napi]
+    pub fn complete_fetch(&self, id: f64, data: Uint8ArraySlice<'_>) -> napi::Result<()> {
+        let id = par1_bridge::FetchId(parse_u64_number("fetchId", id)?);
+        let bytes = Bytes::copy_from_slice(data.as_ref());
+
+        let mut guard = lock_unpoisoned(&self.driver);
+        let Some(driver) = guard.as_mut() else {
+            return Ok(());
+        };
+        driver.complete_fetch(id, bytes).map_err(to_napi_error)
+    }
+
+    #[napi]
+    pub fn fail_fetch(&self, id: f64, message: String, is_eof: bool) -> napi::Result<()> {
+        let raw_id = parse_u64_number("fetchId", id)?;
+        let id = par1_bridge::FetchId(raw_id);
+
+        let mut guard = lock_unpoisoned(&self.driver);
+        let Some(driver) = guard.as_mut() else {
+            return Ok(());
+        };
+        driver
+            .fail_fetch(id, fetch_failure_io_error(raw_id, message, is_eof))
+            .map_err(to_napi_error)
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.driver.try_lock() {
+            *guard = None;
+        }
+    }
+}
+
+pub enum MetadataStepOutput {
+    NeedFetches(Vec<NativeFetch>),
+    Ready(NativeParquetFile),
+    FetchFailed(u64),
+}
+
+pub struct MetadataStepTask {
+    driver: Arc<Mutex<Option<MetadataDriver<ParquetFile>>>>,
+    closed: Arc<AtomicBool>,
+    default_hints: IoHints,
+    schema_override: Option<SchemaOverride>,
+}
+
+impl<'task> ScopedTask<'task> for MetadataStepTask {
+    type Output = MetadataStepOutput;
+    type JsValue = Object<'task>;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        let mut guard = lock_unpoisoned(&self.driver);
+        if self.closed.load(Ordering::Acquire) {
+            *guard = None;
+            return Err(invalid_input("Metadata driver is already closed"));
+        }
+
+        let driver = guard
+            .as_mut()
+            .ok_or_else(|| invalid_input("Metadata driver is already finished or closed"))?;
+
+        match driver.poll_step() {
+            Ok(MetadataStep::NeedFetches(fetches)) => {
+                if self.closed.load(Ordering::Acquire) {
+                    *guard = None;
+                    return Err(invalid_input("Metadata driver is already closed"));
+                }
+                Ok(MetadataStepOutput::NeedFetches(
+                    fetches.into_iter().map(NativeFetch::from).collect(),
+                ))
+            }
+            Ok(MetadataStep::Ready(file)) => {
+                *guard = None;
+                let file =
+                    ParsedOpenOptions::apply_schema_override(file, self.schema_override.as_ref())?;
+                Ok(MetadataStepOutput::Ready(NativeParquetFile::new(
+                    file,
+                    FileBackend::Remote {
+                        default_hints: self.default_hints,
+                    },
+                )))
+            }
+            Err(err) => {
+                *guard = None;
+                if let Some(fetch_id) = extract_host_fetch_error_id(&err) {
+                    return Ok(MetadataStepOutput::FetchFailed(fetch_id));
+                }
+                Err(to_napi_error(err))
+            }
+        }
+    }
+
+    fn resolve(&mut self, env: &'task Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        let mut obj = Object::new(env)?;
+        match output {
+            MetadataStepOutput::NeedFetches(fetches) => {
+                obj.set("kind", "needFetches")?;
+                obj.set("fetches", fetches)?;
+            }
+            MetadataStepOutput::Ready(file) => {
+                obj.set("kind", "ready")?;
+                obj.set("file", file)?;
+            }
+            MetadataStepOutput::FetchFailed(fetch_id) => {
+                obj.set("kind", "fetchFailed")?;
+                obj.set("fetchId", fetch_id as f64)?;
+            }
+        }
+
+        Ok(obj)
+    }
+}
+
+struct RemoteScanState {
+    driver: Option<ScanDriver>,
+    final_metrics: ScanMetrics,
+}
+
+/// Sans-IO scan driver for remote `AsyncReadSource` inputs.
+#[napi]
+pub struct NativeScanDriver {
+    schema: Arc<IrSchema>,
+    state: Arc<Mutex<RemoteScanState>>,
+    closed: Arc<AtomicBool>,
+    metrics_snapshot: Arc<Mutex<ScanMetrics>>,
+}
+
+#[napi]
+impl NativeScanDriver {
+    #[napi]
+    pub fn schema<'env>(&self, env: &'env Env) -> napi::Result<Object<'env>> {
+        ir_schema_to_js(env, &self.schema)
+    }
+
+    #[napi(ts_return_type = "Promise<unknown>")]
+    pub fn step_async(&self) -> AsyncTask<ScanStepTask> {
+        AsyncTask::new(ScanStepTask {
+            state: Arc::clone(&self.state),
+            closed: Arc::clone(&self.closed),
+            metrics_snapshot: Arc::clone(&self.metrics_snapshot),
+        })
+    }
+
+    #[napi]
+    pub fn complete_fetch(&self, id: f64, data: Uint8ArraySlice<'_>) -> napi::Result<()> {
+        let id = par1_bridge::FetchId(parse_u64_number("fetchId", id)?);
+        let bytes = Bytes::copy_from_slice(data.as_ref());
+
+        let mut guard = lock_unpoisoned(&self.state);
+        let Some(driver) = guard.driver.as_mut() else {
+            return Ok(());
+        };
+        driver.complete_fetch(id, bytes).map_err(to_napi_error)
+    }
+
+    #[napi]
+    pub fn fail_fetch(&self, id: f64, message: String, is_eof: bool) -> napi::Result<()> {
+        let raw_id = parse_u64_number("fetchId", id)?;
+        let id = par1_bridge::FetchId(raw_id);
+
+        let mut guard = lock_unpoisoned(&self.state);
+        let Some(driver) = guard.driver.as_mut() else {
+            return Ok(());
+        };
+        driver
+            .fail_fetch(id, fetch_failure_io_error(raw_id, message, is_eof))
+            .map_err(to_napi_error)
+    }
+
+    #[napi]
+    pub fn metrics(&self) -> NativeScanMetrics {
+        if let Ok(guard) = self.state.try_lock() {
+            let metrics = match &guard.driver {
+                Some(d) => d.metrics(),
+                None => guard.final_metrics,
+            };
+            *lock_unpoisoned(&self.metrics_snapshot) = metrics;
+            return NativeScanMetrics::from(metrics);
+        }
+        NativeScanMetrics::from(*lock_unpoisoned(&self.metrics_snapshot))
+    }
+
+    #[napi]
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.state.try_lock()
+            && let Some(d) = guard.driver.take()
+        {
+            let m = d.metrics();
+            guard.final_metrics = m;
+            *lock_unpoisoned(&self.metrics_snapshot) = m;
+        }
+    }
+}
+
+pub enum ScanStepOutput {
+    NeedFetches(Vec<NativeFetch>),
+    Batch(IrBatch),
+    Finished,
+    FetchFailed(u64),
+}
+
+pub struct ScanStepTask {
+    state: Arc<Mutex<RemoteScanState>>,
+    closed: Arc<AtomicBool>,
+    metrics_snapshot: Arc<Mutex<ScanMetrics>>,
+}
+
+impl<'task> ScopedTask<'task> for ScanStepTask {
+    type Output = ScanStepOutput;
+    type JsValue = Object<'task>;
+
+    fn compute(&mut self) -> napi::Result<Self::Output> {
+        let mut guard = lock_unpoisoned(&self.state);
+        if self.closed.load(Ordering::Acquire) {
+            if let Some(d) = guard.driver.take() {
+                let m = d.metrics();
+                guard.final_metrics = m;
+                *lock_unpoisoned(&self.metrics_snapshot) = m;
+            }
+            return Ok(ScanStepOutput::Finished);
+        }
+
+        let Some(driver) = guard.driver.as_mut() else {
+            return Ok(ScanStepOutput::Finished);
+        };
+        let step = driver.poll_step();
+        let m = driver.metrics();
+        *lock_unpoisoned(&self.metrics_snapshot) = m;
+
+        if self.closed.load(Ordering::Acquire) {
+            guard.final_metrics = m;
+            guard.driver = None;
+            return Ok(ScanStepOutput::Finished);
+        }
+
+        match step {
+            Ok(ScanStep::NeedFetches(fetches)) => Ok(ScanStepOutput::NeedFetches(
+                fetches.into_iter().map(NativeFetch::from).collect(),
+            )),
+            Ok(ScanStep::Batch(batch)) => Ok(ScanStepOutput::Batch(batch)),
+            Ok(ScanStep::Finished) => {
+                guard.final_metrics = m;
+                guard.driver = None;
+                Ok(ScanStepOutput::Finished)
+            }
+            Err(err) => {
+                guard.final_metrics = m;
+                guard.driver = None;
+                if let Some(fetch_id) = extract_host_fetch_error_id(&err) {
+                    return Ok(ScanStepOutput::FetchFailed(fetch_id));
+                }
+                Err(to_napi_error(err))
+            }
+        }
+    }
+
+    fn resolve(&mut self, env: &'task Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+        let mut obj = Object::new(env)?;
+        match output {
+            ScanStepOutput::NeedFetches(fetches) => {
+                obj.set("kind", "needFetches")?;
+                obj.set("fetches", fetches)?;
+            }
+            ScanStepOutput::Batch(batch) => {
+                obj.set("kind", "batch")?;
+                obj.set("batch", export_batch(env, batch)?)?;
+            }
+            ScanStepOutput::Finished => {
+                obj.set("kind", "finished")?;
+            }
+            ScanStepOutput::FetchFailed(fetch_id) => {
+                obj.set("kind", "fetchFailed")?;
+                obj.set("fetchId", fetch_id as f64)?;
+            }
+        }
+
+        Ok(obj)
+    }
+}
+
 enum OpenSource {
     Path(String),
     Buffer(Bytes),
@@ -500,3 +908,37 @@ pub fn read_metadata_buffer_sync<'env>(
     parquet_file_metadata_to_js(env, &pq)
 }
 
+#[napi]
+pub fn create_metadata_driver(
+    file_size: f64,
+    options: Option<Object<'_>>,
+) -> napi::Result<NativeMetadataDriver> {
+    let file_size = parse_u64_number("fileSize", file_size)?;
+    let parsed = parse_open_options(options, IoHints::REMOTE)?;
+    let driver = MetadataDriver::new(file_size, parsed.open, parsed.io_hints);
+    Ok(NativeMetadataDriver {
+        driver: Arc::new(Mutex::new(Some(driver))),
+        closed: Arc::new(AtomicBool::new(false)),
+        default_hints: parsed.io_hints,
+        schema_override: parsed.schema_override,
+    })
+}
+
+#[napi]
+pub fn create_metadata_driver_from_suffix(
+    file_size: f64,
+    tail: Uint8ArraySlice<'_>,
+    options: Option<Object<'_>>,
+) -> napi::Result<NativeMetadataDriver> {
+    let file_size = parse_u64_number("fileSize", file_size)?;
+    let parsed = parse_open_options(options, IoHints::REMOTE)?;
+    let tail_bytes = Bytes::copy_from_slice(tail.as_ref());
+    let driver = MetadataDriver::from_suffix(file_size, tail_bytes, parsed.open, parsed.io_hints)
+        .map_err(to_napi_error)?;
+    Ok(NativeMetadataDriver {
+        driver: Arc::new(Mutex::new(Some(driver))),
+        closed: Arc::new(AtomicBool::new(false)),
+        default_hints: parsed.io_hints,
+        schema_override: parsed.schema_override,
+    })
+}
