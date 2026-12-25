@@ -1,3 +1,127 @@
+use par1_ir::BitBuilder;
+use par1_reader::col;
+
+use super::lower::{flatten_and, validate_depth};
+use super::mask::TruthMask;
+use super::{FilterExpr, MAX_FILTER_DEPTH};
+
+#[test]
+fn enforces_max_depth_and_drops_deep_trees_without_stack_overflow() {
+    let mut expr = FilterExpr::from(col("id").eq(1i64));
+    for _ in 0..MAX_FILTER_DEPTH {
+        expr = FilterExpr::negate(expr);
+    }
+    assert!(validate_depth(&expr).is_err());
+
+    // Deeply nested tree far beyond default thread stack frames drops iteratively.
+    let mut deep = FilterExpr::from(col("id").eq(1i64));
+    for _ in 0..20_000 {
+        deep = FilterExpr::negate(deep);
+    }
+    drop(deep);
+}
+
+#[test]
+fn flattens_nested_and_singleton_or_and_double_negation() {
+    let a = FilterExpr::from(col("a").eq(1i64));
+    let b = FilterExpr::from(col("b").eq(2i64));
+    let wrapped = FilterExpr::negate(FilterExpr::negate(FilterExpr::or([FilterExpr::and([
+        a.clone(),
+        b.clone(),
+    ])])));
+    let mut out = Vec::new();
+    flatten_and(&wrapped, &mut out);
+    assert_eq!(out, vec![&a, &b]);
+}
+
+#[test]
+fn truth_mask_satisfies_sql_three_valued_kleene_algebra() {
+    // 0 = FALSE, 1 = TRUE, 2 = UNKNOWN (NULL).
+    // Test across 75 rows (> 64-bit word boundary) covering all 9 pairs and mixed known/unknown masks.
+    let states_a: Vec<u8> = (0..75u8).map(|i| i % 3).collect();
+    let states_b: Vec<u8> = (0..75u8).map(|i| (i / 3) % 3).collect();
+
+    let build = |states: &[u8]| {
+        let mut val = BitBuilder::new(states.len());
+        let mut known = BitBuilder::new(states.len());
+        for &s in states {
+            val.append(s == 1);
+            known.append(s != 2);
+        }
+        TruthMask::new(val.finish_bit_buf(), Some(known.finish_bit_buf()))
+    };
+
+    let mask_a = build(&states_a);
+    let mask_b = build(&states_b);
+
+    // NOT(TRUE)=FALSE, NOT(FALSE)=TRUE, NOT(UNKNOWN)=UNKNOWN -> selection keeps only FALSE rows.
+    let not_a = build(&states_a).not().into_selection();
+    for (i, &a) in states_a.iter().enumerate() {
+        assert_eq!(not_a.mask().is_valid(i), a == 0, "NOT mismatch at {i}");
+    }
+
+    // AND and NOT(AND): Kleene FALSE AND UNKNOWN = FALSE, so NOT(FALSE AND UNKNOWN) = TRUE.
+    let and_ab = mask_a.and(&mask_b);
+    let not_and_ab = mask_a.and(&mask_b).not().into_selection();
+    let and_sel = and_ab.into_selection();
+    for (i, (&a, &b)) in states_a.iter().zip(&states_b).enumerate() {
+        let expected = match (a, b) {
+            (1, 1) => 1u8,
+            (0, _) | (_, 0) => 0u8,
+            _ => 2u8,
+        };
+        assert_eq!(
+            and_sel.mask().is_valid(i),
+            expected == 1,
+            "AND mismatch at {i}"
+        );
+        assert_eq!(
+            not_and_ab.mask().is_valid(i),
+            expected == 0,
+            "NOT(AND) mismatch at {i}"
+        );
+    }
+
+    // OR and NOT(OR): Kleene TRUE OR UNKNOWN = TRUE, so NOT(TRUE OR UNKNOWN) = FALSE.
+    let or_ab = mask_a.or(&mask_b);
+    let not_or_ab = mask_a.or(&mask_b).not().into_selection();
+    let or_sel = or_ab.into_selection();
+    for (i, (&a, &b)) in states_a.iter().zip(&states_b).enumerate() {
+        let expected = match (a, b) {
+            (1, _) | (_, 1) => 1u8,
+            (0, 0) => 0u8,
+            _ => 2u8,
+        };
+        assert_eq!(
+            or_sel.mask().is_valid(i),
+            expected == 1,
+            "OR mismatch at {i}"
+        );
+        assert_eq!(
+            not_or_ab.mask().is_valid(i),
+            expected == 0,
+            "NOT(OR) mismatch at {i}"
+        );
+    }
+
+    // Two-valued (`known = None`) combined with three-valued preserves Kleene absorption.
+    let two_val = TruthMask::constant(75, false);
+    let absorbed_and = mask_a.and(&two_val).not().into_selection();
+    let absorbed_and_rev = two_val.and(&mask_a).not().into_selection();
+    for i in 0..75 {
+        assert!(absorbed_and.mask().is_valid(i));
+        assert!(absorbed_and_rev.mask().is_valid(i));
+    }
+
+    let two_true = TruthMask::constant(75, true);
+    let absorbed_or = mask_a.or(&two_true).not().into_selection();
+    let absorbed_or_rev = two_true.or(&mask_a).not().into_selection();
+    for i in 0..75 {
+        assert!(!absorbed_or.mask().is_valid(i));
+        assert!(!absorbed_or_rev.mask().is_valid(i));
+    }
+}
+
 #[cfg(feature = "writer")]
 mod integration {
     use std::collections::BTreeMap;
@@ -6,16 +130,16 @@ mod integration {
     use bytes::Bytes;
     use par1_ir::buffer::{IrBuf, RawBuf};
     use par1_ir::offset::Offsets;
-    use par1_ir::schema::{IrField, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY};
+    use par1_ir::schema::{DictKey, IrField, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY};
     use par1_ir::values::Utf8Values;
     use par1_ir::{BitBuilder, IrBatch, IrColumn};
     use par1_reader::{
-        ColumnSelector, FieldMatching, OpenOptions, ParquetFile, Predicate, SchemaOptions,
-        VirtualColumn,
+        ColumnSelector, ColumnStep, Columns, FieldMatching, Filter, OpenOptions, ParquetFile,
+        ParquetReader, Predicate, ScanOptions, SchemaOptions, VirtualColumn, col, row_number,
     };
     use par1_writer::ParquetWriter;
 
-    use super::super::{ColumnUse, FilterSchema};
+    use super::super::{ColumnUse, FilterExpr, FilterSchema, lower_filter_expr};
 
     fn with_id(field: IrField, id: i32) -> IrField {
         let mut meta = BTreeMap::new();
@@ -48,6 +172,12 @@ mod integration {
             with_id(IrField::new("request", req_ty, true), 100),
         ]));
 
+        // Rows:
+        // 0: id=1, score=Some(95), request=Some({ city: Some("Seoul") })
+        // 1: id=2, score=None,     request=Some({ city: Some("Busan") })
+        // 2: id=3, score=Some(50), request=None (struct itself is NULL)
+        // 3: id=4, score=Some(80), request=Some({ city: Some("Tokyo") })
+        // 4: id=5, score=None,     request=Some({ city: None })
         let ids = IrColumn::from_typed(
             &IrType::Int64,
             IrBuf::from_vec(vec![1i64, 2, 3, 4, 5]),
@@ -71,7 +201,7 @@ mod integration {
         let city = make_utf8(&[
             Some("Seoul"),
             Some("Busan"),
-            Some("Seoul"),
+            Some("Seoul"), // masked out by parent struct NULL at row 2
             Some("Tokyo"),
             None,
         ]);
@@ -90,6 +220,32 @@ mod integration {
         (bytes, file)
     }
 
+    fn run_query_with_virtuals(
+        bytes: &Bytes,
+        file: &ParquetFile,
+        expr: &FilterExpr,
+        virtuals: &[VirtualColumn],
+    ) -> Vec<i64> {
+        let filters = lower_filter_expr(expr, file, virtuals).unwrap();
+        let mut options = ScanOptions::new()
+            .with_columns(Columns::roots([0]))
+            .with_filters(filters);
+        for vc in virtuals {
+            options = options.with_virtual_column(vc.clone());
+        }
+        let reader: ParquetReader<Bytes> = file.scan(options).unwrap().into_reader(bytes.clone());
+        let mut ids = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            ids.extend_from_slice(batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+        }
+        ids
+    }
+
+    fn run_query(bytes: &Bytes, file: &ParquetFile, expr: &FilterExpr) -> Vec<i64> {
+        run_query_with_virtuals(bytes, file, expr, &[])
+    }
+
     #[test]
     fn binds_primitive_group_and_virtual_columns_with_usage_checks() {
         let (_bytes, file) = make_sample_file();
@@ -103,6 +259,7 @@ mod integration {
         assert_eq!(score.value_type(), &IrType::Int32);
         assert!(!score.is_group());
         assert!(!score.is_virtual());
+        assert!(score.supports_pushdown());
         let dbg = format!("{score:?}");
         assert!(dbg.contains("BoundColumn"));
         assert!(!dbg.contains("FieldPath"));
@@ -119,7 +276,9 @@ mod integration {
             .bind(&ColumnSelector::FieldId(101), ColumnUse::Value)
             .unwrap();
         assert_eq!(city.data_type(), &IrType::Utf8);
+        assert!(city.supports_pushdown());
 
+        // Group columns fail under Value but bind cleanly under NullCheck.
         for sel in [
             ColumnSelector::name("request"),
             ColumnSelector::path(["request"]),
@@ -129,8 +288,10 @@ mod integration {
             let group = schema.bind(&sel, ColumnUse::NullCheck).unwrap();
             assert!(group.is_group());
             assert!(!group.is_virtual());
+            assert!(!group.supports_pushdown());
         }
 
+        // Built-in and registered virtual columns report Int64 and support pushdown.
         for sel in [
             ColumnSelector::RowNumber,
             ColumnSelector::RowGroupIndex,
@@ -140,11 +301,14 @@ mod integration {
             assert_eq!(virt.data_type(), &IrType::Int64);
             assert!(virt.is_virtual());
             assert!(!virt.is_group());
+            assert!(virt.supports_pushdown());
         }
     }
 
     #[test]
     fn binds_selected_column_when_unselected_physical_column_shares_field_id() {
+        // Test both physical column orderings so binding cannot depend on which
+        // duplicate field_id appears first in the Parquet file.
         for dt_first in [false, true] {
             let dt_field = with_id(IrField::new("dt", IrType::Float64, false), 7);
             let unselected_field = with_id(IrField::new("unselected", IrType::Int64, false), 7);
@@ -196,6 +360,19 @@ mod integration {
                 .bind(&ColumnSelector::FieldId(7), ColumnUse::NullCheck)
                 .unwrap();
             assert_eq!(bound_null.data_type(), &IrType::Float64);
+
+            let expr = FilterExpr::from(ColumnSelector::FieldId(7).eq(1.0f64));
+            let filters = filter_schema.lower(&expr).unwrap();
+            let reader: ParquetReader<Bytes> = file
+                .scan(ScanOptions::new().with_filters(filters))
+                .unwrap()
+                .into_reader(bytes.clone());
+            let mut vals = Vec::new();
+            for b in reader {
+                let b = b.unwrap();
+                vals.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<f64>().unwrap());
+            }
+            assert_eq!(vals, vec![1.0]);
         }
     }
 
@@ -218,15 +395,422 @@ mod integration {
         let file = ParquetFile::open(&Bytes::from(bytes), OpenOptions::default()).unwrap();
 
         let filter_schema = FilterSchema::new(&file, &[]);
+        // Under Value, only the primitive leaf is eligible -> binds `city` unambiguously.
         let bound_val = filter_schema
             .bind(&ColumnSelector::FieldId(42), ColumnUse::Value)
             .unwrap();
         assert_eq!(bound_val.data_type(), &IrType::Utf8);
+        assert!(bound_val.supports_pushdown());
 
+        // Under NullCheck, both the enclosing group and child leaf match field_id 42 -> ambiguous.
         assert!(
             filter_schema
                 .bind(&ColumnSelector::FieldId(42), ColumnUse::NullCheck)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn lowers_top_level_and_to_native_predicates_and_group_nullability_to_batch() {
+        let (bytes, file) = make_sample_file();
+        let leaf_expr = FilterExpr::and([
+            col("score").ge(80i32).into(),
+            FilterExpr::negate(ColumnSelector::path(["request", "city"]).is_null().into()),
+        ]);
+        let lowered = lower_filter_expr(&leaf_expr, &file, &[]).unwrap();
+        assert_eq!(lowered.len(), 2);
+        assert!(matches!(lowered[0], Filter::Pred { .. }));
+        assert!(matches!(lowered[1], Filter::Pred { .. }));
+        assert_eq!(run_query(&bytes, &file, &leaf_expr), vec![1, 4]);
+
+        // Double negation / singleton Or still unwrap for native Filter::Pred pushdown.
+        let unwrapped = !!FilterExpr::or([FilterExpr::and([
+            col("score").ge(80i32).into(),
+            col("id").le(3i64).into(),
+        ])]);
+        let lowered_unwrapped = lower_filter_expr(&unwrapped, &file, &[]).unwrap();
+        assert_eq!(lowered_unwrapped.len(), 2);
+        assert!(
+            lowered_unwrapped
+                .iter()
+                .all(|f| matches!(f, Filter::Pred { .. }))
+        );
+        assert_eq!(run_query(&bytes, &file, &unwrapped), vec![1]);
+
+        // Group-column IsNull / NOT(IsNull) via Name, Path, and FieldId routes to Filter::Batch.
+        for group_expr in [
+            !FilterExpr::from(col("request").is_null()),
+            !FilterExpr::from(ColumnSelector::path(["request"]).is_null()),
+            !FilterExpr::from(ColumnSelector::FieldId(100).is_null()),
+        ] {
+            let lowered_group = lower_filter_expr(&group_expr, &file, &[]).unwrap();
+            assert_eq!(lowered_group.len(), 1);
+            assert!(matches!(lowered_group[0], Filter::Batch { .. }));
+            assert_eq!(run_query(&bytes, &file, &group_expr), vec![1, 2, 4, 5]);
+        }
+
+        // Empty OR, NOT(AND([])), and NOT(IsNotNull.or_null()) fold to plan-time pruning Pred.
+        for always_false in [
+            FilterExpr::or([]),
+            FilterExpr::negate(FilterExpr::and([])),
+            FilterExpr::negate(col("score").is_not_null().or_null().into()),
+        ] {
+            let lowered_false = lower_filter_expr(&always_false, &file, &[]).unwrap();
+            assert_eq!(lowered_false.len(), 1);
+            assert!(matches!(lowered_false[0], Filter::Pred { .. }));
+            assert_eq!(run_query(&bytes, &file, &always_false), Vec::<i64>::new());
+        }
+
+        // NOT(OR([])) folds to AlwaysTrue (zero filters emitted).
+        let always_true = FilterExpr::negate(FilterExpr::or([]));
+        assert!(
+            lower_filter_expr(&always_true, &file, &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(run_query(&bytes, &file, &always_true), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn handles_or_null_negation_nested_group_nulls_and_list_dict_columns() {
+        let (bytes, file) = make_sample_file();
+        // Two-valued `.or_null()` maps NULL -> TRUE before NOT, so NOT(score >= 80 OR NULL)
+        // keeps ONLY FALSE rows (id=3) AND drops NULL rows (ids=2, 5) as FALSE!
+        let not_or_null = FilterExpr::negate(col("score").ge(80i32).or_null().into());
+        assert_eq!(run_query(&bytes, &file, &not_or_null), vec![3]);
+        // Contrast with OR: `NOT(score >= 80) OR id = 5` keeps id=3 and id=5,
+        // while `NOT(NOT(score >= 80 OR NULL))` keeps rows 1, 2, 4, 5 (including NULLs).
+        let double_or_null = FilterExpr::or([
+            FilterExpr::negate(col("score").ge(80i32).or_null().into()),
+            col("id").eq(2i64).into(),
+        ]);
+        assert_eq!(run_query(&bytes, &file, &double_or_null), vec![2, 3]);
+
+        // Nested Struct-in-Struct, List, and Dict columns.
+        let inner_ty = IrType::Struct(Box::new([with_id(
+            IrField::new("code", IrType::Int32, true),
+            202,
+        )]));
+        let outer_ty = IrType::Struct(Box::new([with_id(
+            IrField::new("inner", inner_ty, true),
+            201,
+        )]));
+        let list_ty = IrType::List(Box::new(with_id(
+            IrField::new("item", IrType::Int32, false),
+            301,
+        )));
+        let dict_ty = IrType::Dict {
+            key: DictKey::I32,
+            value: Box::new(IrType::Utf8),
+            ordered: false,
+        };
+        let nested_schema = Arc::new(IrSchema::new(vec![
+            with_id(IrField::new("id", IrType::Int64, false), 1),
+            with_id(IrField::new("outer", outer_ty, true), 200),
+            with_id(IrField::new("tags", list_ty, true), 300),
+            with_id(IrField::new("tag_dict", dict_ty.clone(), true), 400),
+        ]));
+
+        // Rows:
+        // 0: outer=Some({ inner: Some({ code: 10 }) }), tags=Some([1, 2]), tag_dict="a"
+        // 1: outer=Some({ inner: None }),               tags=None,         tag_dict="b"
+        // 2: outer=None (masks non-null inner!),        tags=Some([3]),    tag_dict=None
+        let ids = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(vec![1i64, 2, 3]),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let codes = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec(vec![10i32, 20, 30]),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let mut inner_v = BitBuilder::new(3);
+        for v in [true, false, true] {
+            inner_v.append(v);
+        }
+        let inner = IrColumn::from_struct(vec![codes], 0, 3, inner_v.finish_validity()).unwrap();
+        let mut outer_v = BitBuilder::new(3);
+        for v in [true, true, false] {
+            outer_v.append(v);
+        }
+        let outer = IrColumn::from_struct(vec![inner], 0, 3, outer_v.finish_validity()).unwrap();
+        let tag_items = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec(vec![1i32, 2, 3]),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let mut tags_v = BitBuilder::new(3);
+        for v in [true, false, true] {
+            tags_v.append(v);
+        }
+        let tag_offsets = Offsets::try_new(IrBuf::from_vec(vec![0i32, 2, 2, 3]), 0, 3).unwrap();
+        let tags = IrColumn::from_list(tag_offsets, tag_items, tags_v.finish_validity()).unwrap();
+        let dict_vals = make_utf8(&[Some("a"), Some("b"), None]);
+        let write_schema = Arc::new(IrSchema::new(vec![
+            with_id(IrField::new("id", IrType::Int64, false), 1),
+            with_id(nested_schema.fields()[1].clone(), 200),
+            with_id(nested_schema.fields()[2].clone(), 300),
+            with_id(IrField::new("tag_dict", IrType::Utf8, true), 400),
+        ]));
+        let batch = IrBatch::try_new(
+            Arc::clone(&write_schema),
+            vec![ids, outer, tags, dict_vals],
+            3,
+        )
+        .unwrap();
+        let mut writer = ParquetWriter::try_new(Vec::new(), write_schema).unwrap();
+        writer.write(&batch).unwrap();
+        let (_m, raw) = writer.finish_into_inner().unwrap();
+        let nested_bytes = Bytes::from(raw);
+        let nested_file = ParquetFile::open(&nested_bytes, OpenOptions::default())
+            .unwrap()
+            .with_requested_schema(&nested_schema)
+            .unwrap();
+
+        let filter_schema = FilterSchema::new(&nested_file, &[]);
+        // Dict column exposes `IrType::Dict` on `data_type()` and peeled `IrType::Utf8` on `value_type()`.
+        let dict_col = filter_schema
+            .bind(&ColumnSelector::name("tag_dict"), ColumnUse::Value)
+            .unwrap();
+        assert_eq!(dict_col.data_type(), &dict_ty);
+        assert_eq!(dict_col.value_type(), &IrType::Utf8);
+
+        // Nested Struct-in-Struct `outer.inner IS NULL`: row 1 (inner=None) AND row 2 (outer=None).
+        for sel in [
+            ColumnSelector::path(["outer", "inner"]),
+            ColumnSelector::FieldId(201),
+        ] {
+            assert!(filter_schema.bind(&sel, ColumnUse::Value).is_err());
+            assert_eq!(
+                run_query(&nested_bytes, &nested_file, &sel.is_null().into()),
+                vec![2, 3]
+            );
+        }
+
+        // List group `tags IS NULL` works via Name, Path, and FieldId, while repeated element leaf fails.
+        for sel in [
+            ColumnSelector::name("tags"),
+            ColumnSelector::path(["tags"]),
+            ColumnSelector::FieldId(300),
+        ] {
+            assert!(filter_schema.bind(&sel, ColumnUse::Value).is_err());
+            assert_eq!(
+                run_query(&nested_bytes, &nested_file, &sel.is_null().into()),
+                vec![2]
+            );
+        }
+        assert!(
+            filter_schema
+                .bind(&ColumnSelector::FieldId(301), ColumnUse::Value)
+                .is_err()
+        );
+        assert!(
+            filter_schema
+                .bind(&ColumnSelector::FieldId(301), ColumnUse::NullCheck)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn evaluates_or_not_and_nested_struct_nulls_with_sql_three_valued_logic() {
+        let (bytes, file) = make_sample_file();
+
+        // OR across nullable score, nested struct city (row 2 has NULL struct), and row_number.
+        let or_expr = FilterExpr::or([
+            col("score").ge(90i32).into(),
+            ColumnSelector::path(["request", "city"]).eq("Busan").into(),
+            row_number().eq(3i64).into(),
+        ]);
+        assert_eq!(run_query(&bytes, &file, &or_expr), vec![1, 2, 4]);
+
+        // NOT(score >= 80): SQL 3-valued logic keeps FALSE (row 2: score=50),
+        // drops TRUE (rows 0, 3) AND drops NULL (rows 1, 4).
+        let not_expr = FilterExpr::negate(col("score").ge(80i32).into());
+        assert_eq!(run_query(&bytes, &file, &not_expr), vec![3]);
+
+        // NOT(request.city = "Seoul"): row 2 has NULL struct -> NULL -> dropped!
+        // Row 4 has city=None -> dropped! Only Busan (id=2) and Tokyo (id=4) survive.
+        let not_nested =
+            FilterExpr::negate(ColumnSelector::path(["request", "city"]).eq("Seoul").into());
+        assert_eq!(run_query(&bytes, &file, &not_nested), vec![2, 4]);
+
+        // Kleene FALSE AND NULL = FALSE -> NOT(FALSE) = TRUE (id=2).
+        let kleene = FilterExpr::negate(FilterExpr::and([
+            col("score").ge(80i32).into(),
+            ColumnSelector::path(["request", "city"]).eq("Tokyo").into(),
+        ]));
+        assert_eq!(run_query(&bytes, &file, &kleene), vec![1, 2, 3]);
+
+        // Named virtual column, Leaf, and FieldId selectors inside OR.
+        let line_vc = VirtualColumn::row_number_with_offset("line", 10);
+        let mixed = FilterExpr::or([
+            col("line").eq(11i64).into(),
+            ColumnSelector::Leaf(1).eq(50i32).into(),
+            ColumnSelector::FieldId(101).eq("Tokyo").into(),
+        ]);
+        assert_eq!(
+            run_query_with_virtuals(&bytes, &file, &mixed, &[line_vc]),
+            vec![2, 3, 4]
+        );
+
+        // Empty AND -> AlwaysTrue.
+        assert_eq!(
+            run_query(&bytes, &file, &FilterExpr::and([])),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn handles_duplicate_struct_child_names_and_renamed_schemas() {
+        // Struct with two identically named children distinguished by field_id / leaf index.
+        let dup_struct = IrType::Struct(Box::new([
+            with_id(IrField::new("x", IrType::Int32, false), 10),
+            with_id(IrField::new("x", IrType::Int32, false), 20),
+        ]));
+        let schema = Arc::new(IrSchema::new(vec![
+            with_id(IrField::new("id", IrType::Int64, false), 1),
+            with_id(IrField::new("s", dup_struct, true), 2),
+        ]));
+        let ids = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(vec![1i64, 2, 3]),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let x0 = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec(vec![100i32, 200, 300]),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let x1 = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec(vec![7i32, 8, 9]),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let s = IrColumn::from_struct(vec![x0, x1], 0, 3, None).unwrap();
+        let batch = IrBatch::try_new(Arc::clone(&schema), vec![ids, s], 3).unwrap();
+        let mut writer = ParquetWriter::try_new(Vec::new(), schema).unwrap();
+        writer.write(&batch).unwrap();
+        let (_meta, bytes) = writer.finish_into_inner().unwrap();
+        let bytes = Bytes::from(bytes);
+        let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+        // Both duplicate-named children selected in the same Filter::Batch.
+        let steps_second =
+            ColumnSelector::steps([ColumnStep::name("s"), ColumnStep::field_id("x", 20)]);
+        let expr = FilterExpr::or([
+            ColumnSelector::Leaf(1).eq(100i32).into(),
+            steps_second.eq(9i32).into(),
+        ]);
+        assert_eq!(run_query(&bytes, &file, &expr), vec![1, 3]);
+
+        // Only the second "x" selected inside NOT.
+        let only_second = FilterExpr::negate(ColumnSelector::FieldId(20).eq(8i32).into());
+        assert_eq!(run_query(&bytes, &file, &only_second), vec![1, 3]);
+
+        // Renamed schema swapping column names (`score` <-> `request`) via FieldMatching::Position:
+        // ColumnSelector::Path uses Parquet paths; ColumnSelector::Name uses IR output names.
+        let (sample_bytes, _) = make_sample_file();
+        let pos_file = ParquetFile::open(
+            &sample_bytes,
+            OpenOptions::default()
+                .with_schema(SchemaOptions::new().with_field_matching(FieldMatching::Position)),
+        )
+        .unwrap();
+        let renamed_schema = IrSchema::new(vec![
+            IrField::new("id_out", IrType::Int64, false),
+            IrField::new("request", IrType::Int32, true),
+            IrField::new(
+                "score",
+                IrType::Struct(Box::new([IrField::new("town", IrType::Utf8, true)])),
+                true,
+            ),
+        ]);
+        let renamed_file = pos_file.with_requested_schema(&renamed_schema).unwrap();
+
+        // Parquet path ["request", "city"] still targets the struct leaf even though
+        // the output schema renamed `score` <-> `request` and `city` -> `town`.
+        let renamed_expr = FilterExpr::or([
+            ColumnSelector::path(["request", "city"]).eq("Seoul").into(),
+            col("request").eq(50i32).into(),
+        ]);
+        assert_eq!(
+            run_query(&sample_bytes, &renamed_file, &renamed_expr),
+            vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_and_ambiguous_filter_exprs_upfront() {
+        let (_bytes, file) = make_sample_file();
+        // Unknown column inside OR fails during lower_filter_expr.
+        let bad_col = FilterExpr::or([col("missing").eq(1i64).into(), col("id").eq(1i64).into()]);
+        assert!(lower_filter_expr(&bad_col, &file, &[]).is_err());
+
+        // Incompatible predicate scalar fails upfront BOTH inside NOT and at top-level Pred.
+        assert!(
+            lower_filter_expr(
+                &FilterExpr::negate(col("id").starts_with("abc").into()),
+                &file,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(lower_filter_expr(&col("id").starts_with("abc").into(), &file, &[]).is_err());
+
+        // NOT(missing.is_not_null().or_null()) still validates the missing column.
+        assert!(
+            lower_filter_expr(
+                &FilterExpr::negate(col("missing").is_not_null().or_null().into()),
+                &file,
+                &[]
+            )
+            .is_err()
+        );
+
+        // Duplicate field_id across two leaves is rejected as ambiguous.
+        let dup_id_schema = Arc::new(IrSchema::new(vec![
+            with_id(IrField::new("a", IrType::Int32, false), 7),
+            with_id(IrField::new("b", IrType::Int32, false), 7),
+        ]));
+        let c0 =
+            IrColumn::from_typed(&IrType::Int32, IrBuf::from_vec(vec![1i32]), 0, 1, None).unwrap();
+        let c1 =
+            IrColumn::from_typed(&IrType::Int32, IrBuf::from_vec(vec![2i32]), 0, 1, None).unwrap();
+        let batch = IrBatch::try_new(Arc::clone(&dup_id_schema), vec![c0, c1], 1).unwrap();
+        let mut writer = ParquetWriter::try_new(Vec::new(), dup_id_schema).unwrap();
+        writer.write(&batch).unwrap();
+        let (_m, dup_bytes) = writer.finish_into_inner().unwrap();
+        let dup_file = ParquetFile::open(&Bytes::from(dup_bytes), OpenOptions::default()).unwrap();
+
+        assert!(
+            lower_filter_expr(&ColumnSelector::FieldId(7).eq(1i32).into(), &dup_file, &[]).is_err()
+        );
+        assert!(
+            lower_filter_expr(
+                &FilterExpr::negate(ColumnSelector::FieldId(7).eq(1i32).into()),
+                &dup_file,
+                &[]
+            )
+            .is_err()
         );
     }
 }

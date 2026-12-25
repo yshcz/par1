@@ -27,6 +27,12 @@
 //! to report the result or error to the driver.
 //! Once the metadata is complete, the driver yields a `ParquetFile`.
 //!
+//! The file's schema determines how to interpret filter literals. For
+//! example, the JavaScript number `1` can represent an integer or a
+//! floating-point value. The binding calls `FilterSchema::bind` to determine
+//! the column's value type before converting the literal. `FilterSchema::lower`
+//! then turns the expression into filters for the scan.
+//!
 //! Given the file and scan options, `ScanDriver` uses the same range
 //! request loop to produce one batch at a time. The `driver` module shows
 //! both loops in Rust.
@@ -103,7 +109,9 @@ pub use column::{
 pub use driver::{FetchId, FetchRequest, MetadataDriver, MetadataStep, ScanDriver, ScanStep};
 pub use error::{BridgeError, ErrorCode};
 #[cfg(feature = "reader")]
-pub use filter::{BoundColumn, ColumnUse, FilterSchema};
+pub use filter::{
+    BoundColumn, ColumnUse, FilterExpr, FilterSchema, MAX_FILTER_DEPTH, lower_filter_expr,
+};
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
 #[cfg(feature = "writer")]
 pub use write_sink::{ChunkedWriteSink, DEFAULT_CHUNK_SIZE};
@@ -189,6 +197,7 @@ const _: () = {
         send_sync_static::<BoundColumn>();
         send_sync_static::<ColumnUse>();
         send_sync_static::<FetchRequest>();
+        send_sync_static::<FilterExpr>();
         send::<MetadataDriver<par1_reader::ParquetFile>>();
         send::<MetadataDriver<par1_reader::ParquetFooter>>();
         send::<ScanDriver>();
