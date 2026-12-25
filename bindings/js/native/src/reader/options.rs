@@ -35,6 +35,7 @@ pub(crate) enum SchemaOverride {
 /// and optional post-open schema hint / requested schema.
 pub(crate) struct ParsedOpenOptions {
     pub(crate) open: OpenOptions,
+    pub(crate) io_hints: IoHints,
     pub(crate) schema_override: Option<SchemaOverride>,
 }
 
@@ -61,6 +62,7 @@ pub(crate) fn parse_open_options(
     let Some(obj) = obj else {
         return Ok(ParsedOpenOptions {
             open: OpenOptions::default().with_io_hints(default_hints),
+            io_hints: default_hints,
             schema_override: None,
         });
     };
@@ -139,18 +141,23 @@ pub(crate) fn parse_open_options(
 
     Ok(ParsedOpenOptions {
         open,
+        io_hints,
         schema_override,
     })
 }
 
-/// Parses JS `ScanOptions` into [`ScanOptions`].
+/// Parses JS `ScanOptions` into `(ScanOptions, effective_io_hints, prefetch_budget_bytes)`.
 pub(crate) fn parse_scan_options(
     obj: Option<Object<'_>>,
     file: &ParquetFile,
     default_hints: IoHints,
-) -> napi::Result<ScanOptions> {
+) -> napi::Result<(ScanOptions, IoHints, Option<u64>)> {
     let Some(obj) = obj else {
-        return Ok(ScanOptions::new().with_io_hints(default_hints));
+        return Ok((
+            ScanOptions::new().with_io_hints(default_hints),
+            default_hints,
+            None,
+        ));
     };
 
     let io_hints = parse_io_hints_js(obj.get("ioHints").map_err(as_invalid_input)?, default_hints)?;
@@ -202,8 +209,11 @@ pub(crate) fn parse_scan_options(
     if let Some(policy) = obj.get::<String>("fetchPolicy").map_err(as_invalid_input)? {
         scan = scan.with_fetch_policy(parse_fetch_policy(&policy).map_err(to_napi_error)?);
     }
+    let mut prefetch_budget = None;
+
     if let Some(prefetch_bytes) = obj.get::<f64>("prefetchBytes").map_err(as_invalid_input)? {
         let bytes = parse_u64_number("prefetchBytes", prefetch_bytes)?;
+        prefetch_budget = Some(bytes);
         scan = scan.with_prefetch_bytes(bytes);
     }
 
@@ -244,7 +254,7 @@ pub(crate) fn parse_scan_options(
         scan = scan.with_pruning(pruning);
     }
 
-    Ok(scan)
+    Ok((scan, io_hints, prefetch_budget))
 }
 
 fn parse_columns(
