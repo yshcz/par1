@@ -27,6 +27,8 @@
     "build": "pnpm run build:native && pnpm run build:ts",
     "typecheck": "pnpm -r run typecheck",
     "smoke:pack": "pnpm -r run smoke:pack",
+    "smoke:ts-compat": "node scripts/smoke-ts-compat.mjs",
+    "smoke:deno": "node scripts/smoke-deno.mjs",
     "test": "pnpm -r run test",
     "test:bun": "pnpm -r run test:bun",
     "test:deno": "pnpm -r run test:deno"
