@@ -1,0 +1,227 @@
+name: JS Bindings
+
+# Builds, lints, type-checks, and tests the @par1/core, @par1/par1,
+# @par1/reader, @par1/writer, and @par1/s3 packages across Node.js, Bun,
+# Deno, Windows, TypeScript consumer versions, MSRV 1.88, and feature-gated
+# builds.
+on:
+  push:
+    branches: [main]
+    paths:
+      - bindings/js/**
+      - crates/par1-bridge/**
+      - crates/par1-io/**
+      - crates/par1-ir/**
+      - crates/par1-reader/**
+      - crates/par1-writer/**
+      - crates/par1-compress/**
+      - crates/par1-format/**
+      - crates/par1-kernel/**
+      - Cargo.toml
+      - rust-toolchain.toml
+      - rustfmt.toml
+      - .github/workflows/js.yml
+  pull_request:
+    paths:
+      - bindings/js/**
+      - crates/par1-bridge/**
+      - crates/par1-io/**
+      - crates/par1-ir/**
+      - crates/par1-reader/**
+      - crates/par1-writer/**
+      - crates/par1-compress/**
+      - crates/par1-format/**
+      - crates/par1-kernel/**
+      - Cargo.toml
+      - rust-toolchain.toml
+      - rustfmt.toml
+      - .github/workflows/js.yml
+  workflow_dispatch:
+
+# A newer push to the same branch or pull request replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint-and-features:
+    name: Lint, Types & Feature Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: js
+          workspaces: "bindings/js/native -> target"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+        with:
+          version: 12
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: bindings/js/pnpm-lock.yaml
+      - name: Install JS dependencies
+        run: pnpm --dir bindings/js install --frozen-lockfile
+      - name: Format check
+        run: cargo fmt --manifest-path bindings/js/native/Cargo.toml --check
+      - name: Verify zero Arrow, Tokio, and object-store dependencies in par1-napi
+        run: |
+          pkgs=$(cargo tree --manifest-path bindings/js/native/Cargo.toml --locked --all-features --edges normal --target all --prefix none --format '{p}' --color never | awk '{ print $1 }' | sort -u)
+          if grep -Eq '^(arrow$|arrow-|par1-arrow$|par1-object-store$|tokio$|tokio-)' <<< "$pkgs"; then
+            echo "Unexpected dependency in bindings/js/native:" >&2
+            grep -E '^(arrow$|arrow-|par1-arrow$|par1-object-store$|tokio$|tokio-)' <<< "$pkgs" >&2
+            exit 1
+          fi
+      - name: Clippy across feature combinations
+        run: |
+          cargo clippy --manifest-path bindings/js/native/Cargo.toml --no-deps --locked -- -D warnings
+          cargo clippy --manifest-path bindings/js/native/Cargo.toml --no-deps --locked --all-features -- -D warnings
+          cargo clippy --manifest-path bindings/js/native/Cargo.toml --no-deps --locked --no-default-features --features reader,codecs -- -D warnings
+          cargo clippy --manifest-path bindings/js/native/Cargo.toml --no-deps --locked --no-default-features --features writer,codecs -- -D warnings
+          cargo clippy --manifest-path bindings/js/native/Cargo.toml --no-deps --locked --no-default-features --features reader,snap -- -D warnings
+          cargo clippy --manifest-path bindings/js/native/Cargo.toml --no-deps --locked --no-default-features --features writer,zstd -- -D warnings
+          cargo clippy --manifest-path bindings/js/native/Cargo.toml --no-deps --locked --no-default-features -- -D warnings
+      - name: Build TypeScript, typecheck, and verify package manifest
+        run: |
+          pnpm --dir bindings/js run build:ts
+          pnpm --dir bindings/js run typecheck
+          node bindings/js/scripts/smoke-feature.mjs manifest
+      - name: Runtime smoke check for reader-only build
+        run: |
+          cargo build --manifest-path bindings/js/native/Cargo.toml --locked --no-default-features --features reader,snap
+          node bindings/js/scripts/stage-binary.mjs --package par1
+          node bindings/js/scripts/smoke-feature.mjs reader-only
+      - name: Runtime smoke check for writer-only build
+        run: |
+          cargo build --manifest-path bindings/js/native/Cargo.toml --locked --no-default-features --features writer,zstd
+          node bindings/js/scripts/stage-binary.mjs --package par1
+          node bindings/js/scripts/smoke-feature.mjs writer-only
+
+  msrv:
+    name: MSRV 1.88
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # Deny-warnings lints are enforced on the pinned toolchain in the lint job.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.88.0
+        run: rustup toolchain install 1.88.0 --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: js
+          toolchain: "1.88.0"
+          workspaces: "bindings/js/native -> target"
+      - name: Check par1-napi on MSRV 1.88
+        run: cargo +1.88.0 check --manifest-path bindings/js/native/Cargo.toml --locked --all-features
+
+  ts-compat:
+    name: TypeScript ${{ matrix.ts }} (.d.ts compat)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        ts: ["5.4", "5.7", "5.9", "6.0"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+        with:
+          version: 12
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: bindings/js/pnpm-lock.yaml
+      - name: Install JS dependencies and build declarations
+        run: |
+          pnpm --dir bindings/js install --frozen-lockfile
+          pnpm --dir bindings/js run build:ts
+      - name: Install TypeScript ${{ matrix.ts }} into isolated check directory
+        run: |
+          mkdir -p /tmp/ts-compat-bin
+          npm --prefix /tmp/ts-compat-bin install --no-save "typescript@${{ matrix.ts }}"
+      - name: Verify consumer .d.ts compatibility on TypeScript ${{ matrix.ts }}
+        run: >-
+          node bindings/js/scripts/smoke-ts-compat.mjs
+          --tsc /tmp/ts-compat-bin/node_modules/typescript/bin/tsc
+
+  test:
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node }}${{ matrix.bun && ', Bun' || '' }}${{ matrix.deno && ', Deno' || '' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: "20", bun: false, deno: false }
+          - { os: ubuntu-latest, node: "22", bun: false, deno: false }
+          - { os: ubuntu-latest, node: "24", bun: true, deno: true }
+          - { os: ubuntu-24.04-arm, node: "24", bun: true, deno: true }
+          - { os: macos-15, node: "24", bun: false, deno: false }
+          - { os: windows-latest, node: "24", bun: false, deno: false }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: js
+          workspaces: "bindings/js/native -> target"
+          save-if: ${{ matrix.node == '24' }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115  # v6.1.1
+        with:
+          version: 12
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+          cache-dependency-path: bindings/js/pnpm-lock.yaml
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        if: matrix.bun
+        with:
+          bun-version: "1.x"
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed  # v2.0.5
+        if: matrix.deno
+        with:
+          deno-version: "v2.x"
+      - name: Install JS dependencies
+        run: pnpm --dir bindings/js install --frozen-lockfile
+      - name: Build native addon and TypeScript
+        run: |
+          pnpm --dir bindings/js run build:native:debug
+          pnpm --dir bindings/js run build:ts
+      - name: Run Node.js test suite
+        run: pnpm --dir bindings/js test
+      - name: Run packed consumer smoke test
+        run: pnpm --dir bindings/js run smoke:pack
+      - name: Run Bun test suite
+        if: matrix.bun
+        run: pnpm --dir bindings/js run test:bun
+      - name: Run Deno test suite and consumer smoke test
+        if: matrix.deno
+        run: |
+          pnpm --dir bindings/js run test:deno
+          pnpm --dir bindings/js run smoke:deno
