@@ -71,6 +71,7 @@ pub(super) const FIELD_CM_ENCODING_STATS: i16 = 13;
 pub(super) const FIELD_CM_BLOOM_FILTER_OFFSET: i16 = 14;
 pub(super) const FIELD_CM_BLOOM_FILTER_LENGTH: i16 = 15;
 pub(super) const FIELD_CM_SIZE_STATISTICS: i16 = 16;
+pub(super) const FIELD_CM_GEOSPATIAL_STATISTICS: i16 = 17;
 
 // Statistics
 pub(super) const FIELD_STAT_MAX: i16 = 1;
@@ -92,6 +93,20 @@ pub(super) const FIELD_PES_COUNT: i16 = 3;
 pub(super) const FIELD_SS_UNENCODED_BYTES: i16 = 1;
 pub(super) const FIELD_SS_REP_HISTOGRAM: i16 = 2;
 pub(super) const FIELD_SS_DEF_HISTOGRAM: i16 = 3;
+
+// GeospatialStatistics
+pub(super) const FIELD_GS_BBOX: i16 = 1;
+pub(super) const FIELD_GS_GEOSPATIAL_TYPES: i16 = 2;
+
+// BoundingBox
+pub(super) const FIELD_BBOX_XMIN: i16 = 1;
+pub(super) const FIELD_BBOX_XMAX: i16 = 2;
+pub(super) const FIELD_BBOX_YMIN: i16 = 3;
+pub(super) const FIELD_BBOX_YMAX: i16 = 4;
+pub(super) const FIELD_BBOX_ZMIN: i16 = 5;
+pub(super) const FIELD_BBOX_ZMAX: i16 = 6;
+pub(super) const FIELD_BBOX_MMIN: i16 = 7;
+pub(super) const FIELD_BBOX_MMAX: i16 = 8;
 
 // SchemaElement
 pub(super) const FIELD_SE_TYPE: i16 = 1;

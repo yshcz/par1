@@ -429,6 +429,12 @@ fn write_column_chunk(
     for h in histograms {
         list_len(h.map_or(0, <[_]>::len), "histogram levels")?;
     }
+    let geospatial_stats = chunk.geospatial_statistics();
+    if let Some(geo) = geospatial_stats
+        && let Some(types) = geo.geospatial_types()
+    {
+        list_len(types.len(), "geospatial types")?;
+    }
 
     let mut w = l.begin_struct();
     w.opt_string(FIELD_CC_FILE_PATH, chunk.file_path());
@@ -482,6 +488,32 @@ fn write_column_chunk(
         opt_i64_list(&mut s, FIELD_SS_REP_HISTOGRAM, histograms[0]);
         opt_i64_list(&mut s, FIELD_SS_DEF_HISTOGRAM, histograms[1]);
         s.end();
+    }
+    if let Some(geo) = geospatial_stats {
+        let mut g = m.begin_struct(FIELD_CM_GEOSPATIAL_STATISTICS);
+        if let Some(bbox) = geo.bbox() {
+            let mut b = g.begin_struct(FIELD_GS_BBOX);
+            b.double(FIELD_BBOX_XMIN, bbox.xmin());
+            b.double(FIELD_BBOX_XMAX, bbox.xmax());
+            b.double(FIELD_BBOX_YMIN, bbox.ymin());
+            b.double(FIELD_BBOX_YMAX, bbox.ymax());
+            if let Some((zmin, zmax)) = bbox.z_range() {
+                b.double(FIELD_BBOX_ZMIN, zmin);
+                b.double(FIELD_BBOX_ZMAX, zmax);
+            }
+            if let Some((mmin, mmax)) = bbox.m_range() {
+                b.double(FIELD_BBOX_MMIN, mmin);
+                b.double(FIELD_BBOX_MMAX, mmax);
+            }
+            b.end();
+        }
+        if let Some(types) = geo.geospatial_types() {
+            let mut l = g.begin_list(FIELD_GS_GEOSPATIAL_TYPES, ElementType::I32, types.len());
+            for &t in types {
+                l.i32(t);
+            }
+        }
+        g.end();
     }
     m.end();
 

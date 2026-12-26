@@ -10,6 +10,8 @@
 //! - [`PageEncodingStats`] concatenated into one flat `Vec` per row group.
 //! - Size statistics (`unencoded_byte_array_data_bytes` and level histograms)
 //!   in a boxed side table with one flat `Vec<i64>` histogram pool.
+//! - [`GeospatialStatistics`] in a lazily boxed sparse sorted
+//!   `Vec<(usize, GeospatialStatistics)>`.
 //! - `file_path` overrides in a sparse sorted `Vec<(usize, String)>`.
 
 use std::fmt;
@@ -17,6 +19,7 @@ use std::iter::FusedIterator;
 
 use super::{LevelHistogram, PageEncodingStats, SortingColumn};
 use crate::errors::{ParquetError, Result};
+use crate::geospatial::GeospatialStatistics;
 use crate::statistics::Statistics;
 use crate::types::{CompressionCodec, Encoding, EncodingMask};
 
@@ -50,6 +53,7 @@ pub struct ColumnChunkMetadata {
     unencoded_byte_array_data_bytes: Option<i64>,
     repetition_level_histogram: Option<LevelHistogram>,
     definition_level_histogram: Option<LevelHistogram>,
+    geospatial_statistics: Option<GeospatialStatistics>,
     offset_index_offset: Option<i64>,
     offset_index_length: Option<i32>,
     column_index_offset: Option<i64>,
@@ -78,6 +82,7 @@ impl Default for ColumnChunkMetadata {
             unencoded_byte_array_data_bytes: None,
             repetition_level_histogram: None,
             definition_level_histogram: None,
+            geospatial_statistics: None,
             offset_index_offset: None,
             offset_index_length: None,
             column_index_offset: None,
@@ -130,6 +135,8 @@ impl ColumnChunkMetadata {
         ref repetition_level_histogram, set_repetition_level_histogram, with_repetition_level_histogram => repetition_level_histogram: Option<LevelHistogram> => Option<&LevelHistogram>;
         /// The definition level histogram (`SizeStatistics`).
         ref definition_level_histogram, set_definition_level_histogram, with_definition_level_histogram => definition_level_histogram: Option<LevelHistogram> => Option<&LevelHistogram>;
+        /// The geospatial statistics of the chunk (`GeospatialStatistics`).
+        ref geospatial_statistics, set_geospatial_statistics, with_geospatial_statistics => geospatial_statistics: Option<GeospatialStatistics> => Option<&GeospatialStatistics>;
         /// The file offset of the offset index.
         copy offset_index_offset, set_offset_index_offset, with_offset_index_offset => offset_index_offset: Option<i64>;
         /// The length of the offset index.
@@ -161,7 +168,11 @@ impl ColumnChunkMetadata {
             + self
                 .definition_level_histogram
                 .as_ref()
-                .map_or(0, |h| std::mem::size_of_val(h.values()));
+                .map_or(0, |h| std::mem::size_of_val(h.values()))
+            + self
+                .geospatial_statistics
+                .as_ref()
+                .map_or(0, GeospatialStatistics::heap_size);
         if let Some(s) = &self.statistics {
             size += s
                 .min()
@@ -213,6 +224,7 @@ pub(super) const FLAG_HAS_REP_HIST: u16 = 1 << 10;
 pub(super) const FLAG_HAS_DEF_HIST: u16 = 1 << 11;
 pub(super) const FLAG_HAS_FILE_PATH: u16 = 1 << 12;
 const FLAG_LONG_ENCODING_STATS: u16 = 1 << 13;
+pub(super) const FLAG_HAS_GEOSPATIAL_STATS: u16 = 1 << 14;
 
 /// Flags that are part of a chunk's logical value (excluding internal pool
 /// overflow encoding).
@@ -433,6 +445,54 @@ pub(super) struct PoolsCheckpoint {
     histograms_overflow_len: usize,
 }
 
+/// Sparse sorted `(column_index, GeospatialStatistics)` pool boxed lazily on
+/// [`RowGroupPools`] so non-geospatial row groups pay only one pointer inline
+/// and zero heap bytes.
+#[derive(Debug, Clone, Default)]
+struct GeospatialStatisticsTable {
+    entries: Vec<(usize, GeospatialStatistics)>,
+}
+
+impl GeospatialStatisticsTable {
+    #[inline]
+    fn get(&self, index: usize) -> Option<&GeospatialStatistics> {
+        let pos = self.entries.partition_point(|&(c, _)| c < index);
+        self.entries
+            .get(pos)
+            .filter(|&&(c, _)| c == index)
+            .map(|(_, s)| s)
+    }
+
+    #[inline]
+    fn insert(&mut self, index: usize, stats: GeospatialStatistics) {
+        let pos = self.entries.partition_point(|&(c, _)| c < index);
+        if self.entries.get(pos).is_some_and(|&(c, _)| c == index) {
+            self.entries[pos].1 = stats;
+        } else {
+            self.entries.insert(pos, (index, stats));
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, index: usize) {
+        let pos = self.entries.partition_point(|&(c, _)| c < index);
+        if self.entries.get(pos).is_some_and(|&(c, _)| c == index) {
+            self.entries.remove(pos);
+        }
+    }
+
+    #[inline]
+    fn heap_size(&self) -> usize {
+        size_of::<Self>()
+            + size_of_val(self.entries.as_slice())
+            + self
+                .entries
+                .iter()
+                .map(|(_, s)| s.heap_size())
+                .sum::<usize>()
+    }
+}
+
 /// Optional per-row-group pools kept disjoint from `columns` so decoders hold
 /// `&mut ColumnChunkCore` and `&mut RowGroupPools` without aliasing.
 #[derive(Debug, Clone, Default)]
@@ -441,6 +501,7 @@ pub(super) struct RowGroupPools {
     pub(super) encoding_stats: Vec<PageEncodingStats>,
     encoding_stats_overflow: Vec<(usize, usize)>,
     size_stats: Option<Box<SizeStatisticsTable>>,
+    geospatial_statistics: Option<Box<GeospatialStatisticsTable>>,
     file_paths: Vec<(usize, String)>,
 }
 
@@ -486,6 +547,12 @@ impl RowGroupPools {
             let pos = self.file_paths.partition_point(|&(c, _)| c < index);
             if self.file_paths.get(pos).is_some_and(|&(c, _)| c == index) {
                 self.file_paths.remove(pos);
+            }
+        }
+        if let Some(table) = &mut self.geospatial_statistics {
+            table.remove(index);
+            if table.entries.is_empty() {
+                self.geospatial_statistics = None;
             }
         }
     }
@@ -714,6 +781,44 @@ impl RowGroupPools {
             .filter(|&&(c, _)| c == index)
             .map(|(_, s)| s.as_str())
     }
+
+    #[inline]
+    pub(super) fn set_geospatial_statistics(
+        &mut self,
+        core: &mut ColumnChunkCore,
+        index: usize,
+        stats: Option<GeospatialStatistics>,
+    ) {
+        match stats {
+            Some(s) => {
+                self.geospatial_statistics
+                    .get_or_insert_default()
+                    .insert(index, s);
+                core.flags |= FLAG_HAS_GEOSPATIAL_STATS;
+            }
+            None => {
+                if let Some(table) = &mut self.geospatial_statistics {
+                    table.remove(index);
+                    if table.entries.is_empty() {
+                        self.geospatial_statistics = None;
+                    }
+                }
+                core.flags &= !FLAG_HAS_GEOSPATIAL_STATS;
+            }
+        }
+    }
+
+    #[inline]
+    fn geospatial_statistics_of(
+        &self,
+        core: &ColumnChunkCore,
+        index: usize,
+    ) -> Option<&GeospatialStatistics> {
+        if !core.has_flag(FLAG_HAS_GEOSPATIAL_STATS) {
+            return None;
+        }
+        self.geospatial_statistics.as_deref()?.get(index)
+    }
 }
 
 /// The metadata of a row group (Thrift `RowGroup`).
@@ -732,6 +837,8 @@ impl RowGroupPools {
 ///   heap-size accounting stays O(1) when every value fits inline.
 /// - [`PageEncodingStats`] and level histograms concatenated into flat
 ///   row-group buffers.
+/// - [`GeospatialStatistics`] in a lazily boxed sparse
+///   `(column_index, GeospatialStatistics)` list.
 /// - External `file_path` overrides in a sparse `(column_index, String)` list.
 ///
 /// The recorded and computed compressed sizes can differ.
@@ -955,6 +1062,10 @@ impl RowGroupMetadata {
             self.pools
                 .set_histogram(&mut core, false, index, Some(hist.values()));
         }
+        if let Some(geo) = chunk.geospatial_statistics {
+            self.pools
+                .set_geospatial_statistics(&mut core, index, Some(geo));
+        }
         self.columns.push(core);
     }
 
@@ -1052,6 +1163,14 @@ impl RowGroupMetadata {
         }
     }
 
+    /// Removes geospatial statistics from every column in this row group.
+    pub fn clear_geospatial_statistics(&mut self) {
+        self.pools.geospatial_statistics = None;
+        for core in &mut self.columns {
+            core.flags &= !FLAG_HAS_GEOSPATIAL_STATS;
+        }
+    }
+
     /// Clears the page index offsets and lengths (and, when `bloom_filters` is
     /// `true`, the bloom filter offsets and lengths) of every column chunk.
     pub fn clear_tail_locations(&mut self, bloom_filters: bool) {
@@ -1117,6 +1236,9 @@ impl RowGroupMetadata {
                 + size_of_val(table.rep_ranges.as_slice())
                 + size_of_val(table.def_ranges.as_slice())
                 + size_of_val(table.overflow.as_slice());
+        }
+        if let Some(table) = &self.pools.geospatial_statistics {
+            size += table.heap_size();
         }
         size
     }
@@ -1226,6 +1348,12 @@ impl<'a> ColumnChunkRef<'a> {
         self.pools.histogram_of(self.core, false, self.index)
     }
 
+    /// The geospatial statistics of the chunk (`GeospatialStatistics`).
+    #[inline]
+    pub fn geospatial_statistics(&self) -> Option<&'a GeospatialStatistics> {
+        self.pools.geospatial_statistics_of(self.core, self.index)
+    }
+
     /// Copies this view into a standalone owned [`ColumnChunkMetadata`].
     pub fn to_owned(&self) -> ColumnChunkMetadata {
         ColumnChunkMetadata {
@@ -1250,6 +1378,7 @@ impl<'a> ColumnChunkRef<'a> {
             definition_level_histogram: self
                 .definition_level_histogram()
                 .map(|v| LevelHistogram::from(v.to_vec())),
+            geospatial_statistics: self.geospatial_statistics().cloned(),
             offset_index_offset: self.offset_index_offset(),
             offset_index_length: self.offset_index_length(),
             column_index_offset: self.column_index_offset(),
@@ -1267,6 +1396,7 @@ impl PartialEq for ColumnChunkRef<'_> {
             && self.unencoded_byte_array_data_bytes() == other.unencoded_byte_array_data_bytes()
             && self.repetition_level_histogram() == other.repetition_level_histogram()
             && self.definition_level_histogram() == other.definition_level_histogram()
+            && self.geospatial_statistics() == other.geospatial_statistics()
     }
 }
 
@@ -1301,6 +1431,7 @@ impl fmt::Debug for ColumnChunkRef<'_> {
                 "definition_level_histogram",
                 &self.definition_level_histogram(),
             )
+            .field("geospatial_statistics", &self.geospatial_statistics())
             .field("offset_index_offset", &self.offset_index_offset())
             .field("offset_index_length", &self.offset_index_length())
             .field("column_index_offset", &self.column_index_offset())
@@ -1364,6 +1495,13 @@ impl ColumnChunkMut<'_> {
     #[inline]
     pub fn set_definition_level_histogram(&mut self, hist: Option<&[i64]>) {
         self.pools.set_histogram(self.core, false, self.index, hist);
+    }
+
+    /// Sets `geospatial_statistics`.
+    #[inline]
+    pub fn set_geospatial_statistics(&mut self, stats: Option<GeospatialStatistics>) {
+        self.pools
+            .set_geospatial_statistics(self.core, self.index, stats);
     }
 }
 
@@ -1813,6 +1951,16 @@ impl<'a> ColumnChunk<'a> {
         }
     }
 
+    /// The geospatial statistics of the chunk (`GeospatialStatistics`).
+    #[inline]
+    pub fn geospatial_statistics(&self) -> Option<&GeospatialStatistics> {
+        match &self.0 {
+            ColumnChunkStorage::Ref(r) => r.geospatial_statistics(),
+            ColumnChunkStorage::Borrowed(m) => m.geospatial_statistics(),
+            ColumnChunkStorage::Owned(m) => m.geospatial_statistics(),
+        }
+    }
+
     /// The file offset of the offset index.
     #[inline]
     pub fn offset_index_offset(&self) -> Option<i64> {
@@ -1894,6 +2042,7 @@ impl PartialEq for ColumnChunk<'_> {
             && self.unencoded_byte_array_data_bytes() == other.unencoded_byte_array_data_bytes()
             && self.repetition_level_histogram() == other.repetition_level_histogram()
             && self.definition_level_histogram() == other.definition_level_histogram()
+            && self.geospatial_statistics() == other.geospatial_statistics()
             && self.offset_index_offset() == other.offset_index_offset()
             && self.offset_index_length() == other.offset_index_length()
             && self.column_index_offset() == other.column_index_offset()
@@ -1932,6 +2081,7 @@ impl fmt::Debug for ColumnChunk<'_> {
                 "definition_level_histogram",
                 &self.definition_level_histogram(),
             )
+            .field("geospatial_statistics", &self.geospatial_statistics())
             .field("offset_index_offset", &self.offset_index_offset())
             .field("offset_index_length", &self.offset_index_length())
             .field("column_index_offset", &self.column_index_offset())
@@ -2026,6 +2176,12 @@ mod tests {
             rg.column_mut(0).set_file_path(Some("kept.parquet".into()));
             rg.column_mut(0)
                 .set_repetition_level_histogram(Some(&[10, 20]));
+            let kept_geo = GeospatialStatistics::new(
+                Some(crate::geospatial::BoundingBox::new(0.0, 1.0, 2.0, 3.0)),
+                Some(vec![1]),
+            );
+            rg.column_mut(0)
+                .set_geospatial_statistics(Some(kept_geo.clone()));
 
             let cp = rg.pools.checkpoint();
             rg.column_mut(1)
@@ -2039,6 +2195,11 @@ mod tests {
                 .set_repetition_level_histogram(Some(&[1, 2, 3]));
             rg.column_mut(1)
                 .set_definition_level_histogram(Some(&[4, 5]));
+            rg.column_mut(1)
+                .set_geospatial_statistics(Some(GeospatialStatistics::new(
+                    Some(crate::geospatial::BoundingBox::new(-1.0, 1.0, -2.0, 2.0)),
+                    Some(vec![1, 2, 3]),
+                )));
 
             rg.pools.rollback(1, cp);
             rg.columns[1] = ColumnChunkCore::default();
@@ -2053,12 +2214,14 @@ mod tests {
                 rg.column(0).repetition_level_histogram(),
                 Some(&[10, 20][..])
             );
+            assert_eq!(rg.column(0).geospatial_statistics(), Some(&kept_geo));
             assert_eq!(rg.column(1).encoding_stats(), None);
             assert_eq!(rg.column(1).statistics(), None);
             assert_eq!(rg.column(1).file_path(), None);
             assert_eq!(rg.column(1).unencoded_byte_array_data_bytes(), None);
             assert_eq!(rg.column(1).repetition_level_histogram(), None);
             assert_eq!(rg.column(1).definition_level_histogram(), None);
+            assert_eq!(rg.column(1).geospatial_statistics(), None);
         }
         assert_eq!(live_bytes(), base, "rollback leaked bytes");
     }
@@ -2168,5 +2331,56 @@ mod tests {
         assert_eq!(negative.total_compressed_size(), Some(-7));
         assert_ne!(negative, cleared);
         assert_ne!(negative, rg);
+    }
+
+    #[test]
+    fn sparse_geospatial_statistics_insert_update_remove_and_zero_overhead() {
+        use crate::geospatial::BoundingBox;
+
+        let base = live_bytes();
+        {
+            let mut rg = RowGroupMetadata::from_columns([
+                ColumnChunkMetadata::default(),
+                ColumnChunkMetadata::default(),
+                ColumnChunkMetadata::default(),
+            ]);
+            assert!(rg.pools.geospatial_statistics.is_none());
+            let size_without_geo = rg.chunks_heap_size();
+
+            let g2 = GeospatialStatistics::new(
+                Some(BoundingBox::new(1.0, 2.0, 3.0, 4.0).with_z_range(5.0, 6.0)),
+                Some(vec![1001, 1002]),
+            );
+            let g0 = GeospatialStatistics::new(
+                Some(BoundingBox::new(-10.0, 10.0, -20.0, 20.0)),
+                Some(vec![1]),
+            );
+            rg.column_mut(2).set_geospatial_statistics(Some(g2.clone()));
+            rg.column_mut(0).set_geospatial_statistics(Some(g0.clone()));
+            assert_eq!(rg.column(0).geospatial_statistics(), Some(&g0));
+            assert_eq!(rg.column(1).geospatial_statistics(), None);
+            assert_eq!(rg.column(2).geospatial_statistics(), Some(&g2));
+            assert!(rg.chunks_heap_size() > size_without_geo);
+            assert_eq!(rg.column(2).to_owned().geospatial_statistics(), Some(&g2));
+
+            let g0_new = GeospatialStatistics::default();
+            rg.column_mut(0)
+                .set_geospatial_statistics(Some(g0_new.clone()));
+            assert_eq!(rg.column(0).geospatial_statistics(), Some(&g0_new));
+
+            rg.column_mut(2).set_geospatial_statistics(None);
+            assert_eq!(rg.column(2).geospatial_statistics(), None);
+            assert!(rg.pools.geospatial_statistics.is_some());
+
+            rg.column_mut(0).set_geospatial_statistics(None);
+            assert!(rg.pools.geospatial_statistics.is_none());
+            assert_eq!(rg.chunks_heap_size(), size_without_geo);
+
+            rg.column_mut(1).set_geospatial_statistics(Some(g2));
+            rg.clear_geospatial_statistics();
+            assert_eq!(rg.column(1).geospatial_statistics(), None);
+            assert!(rg.pools.geospatial_statistics.is_none());
+        }
+        assert_eq!(live_bytes(), base, "geospatial pool leaked bytes");
     }
 }

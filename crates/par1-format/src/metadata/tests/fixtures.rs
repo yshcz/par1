@@ -13,8 +13,11 @@ use parquet::file::page_index::index_reader::{
 };
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
 use parquet::file::statistics as pqs;
+use parquet::geospatial::bounding_box::BoundingBox as PqBoundingBox;
+use parquet::geospatial::statistics::GeospatialStatistics as PqGeospatialStatistics;
 use parquet::schema::types as pqt;
 
+use crate::geospatial::GeospatialStatistics;
 use crate::metadata::*;
 use crate::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
 use crate::statistics::{MinMaxEncoding, StatValue, Statistics};
@@ -587,7 +590,24 @@ pub(super) fn reference_chunk(
                 .collect(),
         );
     }
+    if let Some(geo) = n.geospatial_statistics() {
+        b = b.set_geo_statistics(Box::new(pq_geospatial_stats(geo)));
+    }
     b.build().unwrap()
+}
+
+fn pq_geospatial_stats(geo: &GeospatialStatistics) -> PqGeospatialStatistics {
+    let bbox = geo.bbox().map(|b| {
+        let mut pb = PqBoundingBox::new(b.xmin(), b.xmax(), b.ymin(), b.ymax());
+        if let Some((zmin, zmax)) = b.z_range() {
+            pb = pb.with_zrange(zmin, zmax);
+        }
+        if let Some((mmin, mmax)) = b.m_range() {
+            pb = pb.with_mrange(mmin, mmax);
+        }
+        pb
+    });
+    PqGeospatialStatistics::new(bbox, geo.geospatial_types().map(<[i32]>::to_vec))
 }
 
 /// The column and offset index of one chunk, in both crates.
