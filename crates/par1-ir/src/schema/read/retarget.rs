@@ -19,12 +19,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::geospatial::crs::geospatial_ref_compatible;
 use crate::schema::{IrField, IrType, PARQUET_FIELD_ID_META_KEY};
 use par1_format::errors::{ParquetError, Result};
+use par1_format::metadata::KeyValue;
 use par1_format::schema::ColumnDescriptor;
+use par1_format::types::EdgeInterpolationAlgorithm;
 
 use super::column_descriptor;
-use super::primitive::{accepts, default_type, lossy};
+use super::primitive::{accepts, default_type, is_unannotated_binary, lossy};
 use super::{FieldMatching, ParquetField, ParquetFieldKind};
 
 fn invalid(message: String) -> ParquetError {
@@ -156,6 +159,7 @@ pub(super) fn retarget_fields(
     requested: &[IrField],
     matching: FieldMatching,
     columns: &[Arc<ColumnDescriptor>],
+    key_value_metadata: Option<&[KeyValue]>,
     path: &str,
 ) -> Result<Vec<ParquetField>> {
     enum Step<'a> {
@@ -194,7 +198,12 @@ pub(super) fn retarget_fields(
                         let column = column_descriptor(columns, *leaf)?;
                         let primitive = column.primitive();
                         let default = default_type(primitive);
-                        if !accepts(&default, primitive.physical_type(), target) {
+                        if !accepts(
+                            &default,
+                            primitive.physical_type(),
+                            is_unannotated_binary(primitive),
+                            target,
+                        ) {
                             return Err(invalid(format!(
                                 "Requested field '{}' of type {target} cannot be read from Parquet column \
                                  '{}' of physical type {}, logical type {:?}, converted type {:?}, which reads \
@@ -205,6 +214,27 @@ pub(super) fn retarget_fields(
                                 primitive.logical_type(),
                                 primitive.converted_type(),
                             )));
+                        }
+                        if let Some(req_geo) = target.geospatial_ref() {
+                            if let Some(pq_geo) = default.geospatial_ref() {
+                                if !geospatial_ref_compatible(pq_geo, req_geo, key_value_metadata) {
+                                    return Err(invalid(format!(
+                                        "Requested field '{}' with geospatial type {req_geo} cannot be read \
+                                         from Parquet column '{}' with geospatial logical type {pq_geo}",
+                                        req.name(),
+                                        column.path(),
+                                    )));
+                                }
+                            } else if matches!(
+                                req_geo.algorithm(),
+                                Some(EdgeInterpolationAlgorithm::_Unknown(_))
+                            ) {
+                                return Err(invalid(format!(
+                                    "Requested field '{}' specifies unknown geospatial edge interpolation \
+                                     algorithm {req_geo}",
+                                    req.name(),
+                                )));
+                            }
                         }
                         let leaf_lossy = lossy(&default, primitive.physical_type(), target);
                         out.push(

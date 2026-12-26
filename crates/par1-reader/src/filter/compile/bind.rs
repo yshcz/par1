@@ -187,9 +187,11 @@ pub(super) fn bind_predicate(
         IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => {
             bind_bytes(predicate, null_allowed, None, true)
         }
-        IrType::Binary | IrType::LargeBinary | IrType::BinaryView => {
-            bind_bytes(predicate, null_allowed, None, false)
-        }
+        IrType::Binary
+        | IrType::LargeBinary
+        | IrType::BinaryView
+        | IrType::Geometry(..)
+        | IrType::Geography(..) => bind_bytes(predicate, null_allowed, None, false),
         IrType::FixedSizeBinary(_) | IrType::Uuid => {
             bind_bytes(predicate, null_allowed, fixed_byte_width(val_ty), false)
         }

@@ -29,11 +29,11 @@ use par1_format::types::PhysicalType;
 
 use super::column_descriptor;
 use super::metadata::{
-    HintCompat, declared_leaf_matches_final, declared_list_kind_matches_final,
+    HintCompat, declared_leaf_matches_final, declared_list_kind_matches_final, has_extension,
     merge_field_metadata, rebuild_field,
 };
 use super::primitive::{
-    accepts, binary_as_string, hinted_type, is_unannotated_binary, lossy, time_utc_flag, view_type,
+    binary_as_string, hinted_type, is_unannotated_binary, lossy, time_utc_flag, view_type,
 };
 use super::{HintField, HintType, ParquetField, ParquetFieldKind, ReadSchemaOptions};
 
@@ -151,13 +151,14 @@ fn has_unique_hint_names(hints: &[HintField]) -> bool {
 fn resolve_leaf_hint_checked(
     default: &IrType,
     physical: PhysicalType,
+    unannotated_binary: bool,
     mut hint: &HintType,
     dict_is_ordered: Option<bool>,
 ) -> Option<IrType> {
     loop {
         match hint {
             HintType::Ir(ty) => {
-                let mut resolved = hinted_type(default, physical, ty)?;
+                let mut resolved = hinted_type(default, physical, unannotated_binary, ty)?;
                 if let Some(ord) = dict_is_ordered
                     && let IrType::Dict { ordered: flag, .. } = &mut resolved
                 {
@@ -174,8 +175,10 @@ fn resolve_leaf_hint_checked(
                         value: Box::new(val_ty.clone()),
                         ordered: dict_is_ordered.unwrap_or(false),
                     };
-                    if accepts(default, physical, &candidate) {
-                        return Some(candidate);
+                    if let Some(resolved) =
+                        hinted_type(default, physical, unannotated_binary, &candidate)
+                    {
+                        return Some(resolved);
                     }
                 }
                 hint = value;
@@ -249,6 +252,17 @@ pub(super) fn apply_hints(
         .collect()
 }
 
+fn strip_geospatial(mut ty: IrType) -> IrType {
+    let mut cur = &mut ty;
+    while let IrType::Dict { value, .. } = cur {
+        cur = value;
+    }
+    if let Some(layout) = cur.binary_layout() {
+        *cur = layout.to_plain_ir_type();
+    }
+    ty
+}
+
 /// Applies layered `embedded` and `explicit` hints to a primitive leaf.
 ///
 /// An incompatible or unsupported hint is ignored completely (both type and
@@ -263,23 +277,44 @@ fn apply_hint_primitive(
     let base = node.field();
     let primitive = context.column(leaf)?.primitive();
     let physical = primitive.physical_type();
+    let unannotated_binary = is_unannotated_binary(primitive);
     let options = context.options;
 
     let embedded_ty = embedded.and_then(|hint| {
-        resolve_leaf_hint_checked(
+        let ty = resolve_leaf_hint_checked(
             base.data_type(),
             physical,
+            unannotated_binary,
             &hint.data_type,
             hint.dict_is_ordered,
-        )
+        )?;
+        // Dropping an unsupported dictionary wrapper discards any extension
+        // declared on the dictionary field for unannotated BYTE_ARRAY leaves.
+        if unannotated_binary
+            && ty.is_geospatial()
+            && !declared_leaf_matches_final(&hint.data_type, &ty)
+        {
+            Some(strip_geospatial(ty))
+        } else {
+            Some(ty)
+        }
     });
     let explicit_ty = explicit.and_then(|hint| {
-        resolve_leaf_hint_checked(
+        let ty = resolve_leaf_hint_checked(
             base.data_type(),
             physical,
+            unannotated_binary,
             &hint.data_type,
             hint.dict_is_ordered,
-        )
+        )?;
+        if unannotated_binary
+            && ty.is_geospatial()
+            && !declared_leaf_matches_final(&hint.data_type, &ty)
+        {
+            Some(strip_geospatial(ty))
+        } else {
+            Some(ty)
+        }
     });
     let matched_embedded = embedded.filter(|_| embedded_ty.is_some());
     let matched_explicit = explicit.filter(|_| explicit_ty.is_some());
@@ -289,11 +324,29 @@ fn apply_hint_primitive(
     {
         IrType::Timestamp(int96.unit, int96.timezone.clone())
     } else {
-        explicit_ty
-            .or(embedded_ty)
-            .unwrap_or_else(|| base.data_type().clone())
+        match (explicit_ty, embedded_ty) {
+            (Some(exp_ty), Some(emb_ty)) => {
+                // Mirror atomic extension inheritance: a same-storage plain
+                // explicit hint without an extension keeps the embedded
+                // geospatial type on unannotated BYTE_ARRAY leaves.
+                if unannotated_binary
+                    && !exp_ty.is_geospatial()
+                    && emb_ty.is_geospatial()
+                    && matched_explicit.is_some_and(|exp| !has_extension(&exp.metadata))
+                    && matched_embedded
+                        .is_some_and(|emb| declared_leaf_matches_final(&emb.data_type, &exp_ty))
+                {
+                    exp_ty.with_geospatial_from(&emb_ty)?
+                } else {
+                    exp_ty
+                }
+            }
+            (Some(exp_ty), None) => exp_ty,
+            (None, Some(emb_ty)) => emb_ty,
+            (None, None) => base.data_type().clone(),
+        }
     };
-    if options.binary_as_string && is_unannotated_binary(primitive) {
+    if options.binary_as_string && unannotated_binary {
         data_type = binary_as_string(data_type);
     }
     if options.force_view_types {
