@@ -3,7 +3,7 @@ use crate::buffer::RawBuf;
 use crate::column::{Dictionary, IrColumn, SharedDict};
 use crate::error::{IrError, Result};
 use crate::offset::{ListViewRanges, Offsets, alloc_zero_typed};
-use crate::schema::{DictKey, IrType, MAX_TYPE_DEPTH, fixed_layout_of};
+use crate::schema::{BinaryLayout, DictKey, IrType, MAX_TYPE_DEPTH, fixed_layout_of};
 use crate::validity::Validity;
 use crate::values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};
 
@@ -134,13 +134,17 @@ impl IrColumn {
                             let raw = alloc_zero_raw(bytes_for_bits(len))?;
                             built.push(Self::from_bool(raw, 0, len, validity_for(len, nullable)?)?);
                         }
-                        IrType::Binary => {
+                        IrType::Binary
+                        | IrType::Geometry(BinaryLayout::Binary, _)
+                        | IrType::Geography(BinaryLayout::Binary, _) => {
                             built.push(Self::from_binary(
                                 BinaryValues::zeros(len)?,
                                 validity_for(len, nullable)?,
                             )?);
                         }
-                        IrType::LargeBinary => {
+                        IrType::LargeBinary
+                        | IrType::Geometry(BinaryLayout::LargeBinary, _)
+                        | IrType::Geography(BinaryLayout::LargeBinary, _) => {
                             built.push(Self::from_large_binary(
                                 BinaryValues::zeros(len)?,
                                 validity_for(len, nullable)?,
@@ -158,7 +162,9 @@ impl IrColumn {
                                 validity_for(len, nullable)?,
                             )?);
                         }
-                        IrType::BinaryView => {
+                        IrType::BinaryView
+                        | IrType::Geometry(BinaryLayout::BinaryView, _)
+                        | IrType::Geography(BinaryLayout::BinaryView, _) => {
                             built.push(Self::from_binary_view(
                                 BinaryViews::zeros(len)?,
                                 validity_for(len, nullable)?,

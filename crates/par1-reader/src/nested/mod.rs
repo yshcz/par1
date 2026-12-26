@@ -352,10 +352,17 @@ const DISTINCT_BYTES: u64 = 120;
 /// batch is built; at least 1.
 fn slot_bytes(data_type: &IrType) -> u64 {
     use IrType as D;
+    use par1_ir::schema::BinaryLayout as B;
     let width = match data_type {
-        D::Utf8 | D::Binary => 4,
-        D::LargeUtf8 | D::LargeBinary => 8,
-        D::Utf8View | D::BinaryView => 16,
+        D::Utf8 | D::Binary | D::Geometry(B::Binary, _) | D::Geography(B::Binary, _) => 4,
+        D::LargeUtf8
+        | D::LargeBinary
+        | D::Geometry(B::LargeBinary, _)
+        | D::Geography(B::LargeBinary, _) => 8,
+        D::Utf8View
+        | D::BinaryView
+        | D::Geometry(B::BinaryView, _)
+        | D::Geography(B::BinaryView, _) => 16,
         D::FixedSizeBinary(w) => *w as usize,
         D::Uuid => 16,
         D::Dict { key, value, .. } => return dictionary_slot_bytes(&key.to_ir_type(), value),
@@ -422,7 +429,7 @@ fn slot_bits(data_type: &IrType) -> u64 {
 fn byte_values(data_type: &IrType) -> bool {
     use IrType as D;
     match data_type {
-        D::Utf8 | D::Binary | D::LargeUtf8 | D::LargeBinary | D::Utf8View | D::BinaryView => true,
+        t if t.is_utf8() || t.binary_layout().is_some() => true,
         D::Dict { value, .. } => byte_values(value),
         _ => false,
     }

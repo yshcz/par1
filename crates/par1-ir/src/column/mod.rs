@@ -26,7 +26,9 @@ use crate::error::{IrError, Result};
 use crate::mask::BitSlice;
 use crate::offset::{ListViewRanges, Offset, Offsets, alloc_zero_typed};
 pub use crate::scalar::{DayTime, Int256, MonthDayNano, Pod, Scalar};
-use crate::schema::{DictKey, IrField, IrType, MAX_TYPE_DEPTH, align_log2_of, fixed_layout_of};
+use crate::schema::{
+    BinaryLayout, DictKey, IrField, IrType, MAX_TYPE_DEPTH, align_log2_of, fixed_layout_of,
+};
 use crate::validity::Validity;
 use crate::values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};
 
@@ -2317,15 +2319,20 @@ fn leaf_matches(data_type: &IrType, data: &IrData) -> bool {
             } if *width == expected_width && *align_log2 == expected_align
         );
     }
+    if let Some(layout) = data_type.binary_layout() {
+        return matches!(
+            (layout, data),
+            (BinaryLayout::Binary, IrData::Binary(_))
+                | (BinaryLayout::LargeBinary, IrData::LargeBinary(_))
+                | (BinaryLayout::BinaryView, IrData::BinaryView(_))
+        );
+    }
     matches!(
         (data_type, data),
         (IrType::Null, IrData::Null)
             | (IrType::Boolean, IrData::Boolean { .. })
-            | (IrType::Binary, IrData::Binary(_))
-            | (IrType::LargeBinary, IrData::LargeBinary(_))
             | (IrType::Utf8, IrData::Utf8(_))
             | (IrType::LargeUtf8, IrData::LargeUtf8(_))
-            | (IrType::BinaryView, IrData::BinaryView(_))
             | (IrType::Utf8View, IrData::Utf8View(_))
     )
 }

@@ -200,6 +200,14 @@ fn convert(
         IrType::Binary | IrType::LargeBinary | IrType::BinaryView => {
             Ok(leaf(PhysicalType::BYTE_ARRAY).build()?.into())
         }
+        IrType::Geometry(_, g) => Ok(leaf(PhysicalType::BYTE_ARRAY)
+            .with_logical_type(LogicalType::Geometry((**g).clone()))
+            .build()?
+            .into()),
+        IrType::Geography(_, g) => Ok(leaf(PhysicalType::BYTE_ARRAY)
+            .with_logical_type(LogicalType::Geography((**g).clone()))
+            .build()?
+            .into()),
         IrType::FixedSizeBinary(length) => {
             let length = i32::try_from(*length).map_err(|_| {
                 invalid_input(format!(
@@ -445,6 +453,103 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn geospatial_fields_lower_to_parquet_logical_types() {
+        use par1_format::types::{EdgeInterpolationAlgorithm, SortOrder};
+
+        use crate::schema::{BinaryLayout, DictKey};
+
+        let geom_default = IrType::geometry(None);
+        let geom_crs =
+            IrType::geometry_with_layout(BinaryLayout::LargeBinary, Some("EPSG:3857".to_string()));
+        let geog_alg = IrType::geography_with_layout(
+            BinaryLayout::BinaryView,
+            Some("OGC:CRS84".to_string()),
+            Some(EdgeInterpolationAlgorithm::KARNEY),
+        );
+
+        let schema = IrSchema::new(vec![
+            IrField::new("g_bin", geom_default, true),
+            IrField::new("g_large", geom_crs, false),
+            IrField::new("g_view", geog_alg, true),
+            IrField::new(
+                "g_dict",
+                IrType::dict(
+                    DictKey::I32,
+                    IrType::geometry(Some("EPSG:3857".to_string())),
+                ),
+                true,
+            ),
+            IrField::new(
+                "g_list",
+                IrType::List(Box::new(IrField::new(
+                    "item",
+                    IrType::geography(
+                        Some("OGC:CRS84".to_string()),
+                        Some(EdgeInterpolationAlgorithm::KARNEY),
+                    ),
+                    true,
+                ))),
+                true,
+            ),
+        ]);
+
+        let desc = ir_to_parquet_schema(&schema, false, None).unwrap();
+        assert_eq!(desc.num_columns(), 5);
+        for leaf in desc.columns() {
+            assert_eq!(leaf.physical_type(), PhysicalType::BYTE_ARRAY);
+            assert_eq!(leaf.converted_type(), None);
+            assert_eq!(leaf.sort_order(), SortOrder::UNDEFINED);
+        }
+        assert_eq!(
+            desc.column(0).logical_type(),
+            Some(&LogicalType::geometry(None))
+        );
+        assert_eq!(
+            desc.column(1).logical_type(),
+            Some(&LogicalType::geometry(Some("EPSG:3857".to_string())))
+        );
+        assert_eq!(
+            desc.column(2).logical_type(),
+            Some(&LogicalType::geography(
+                Some("OGC:CRS84".to_string()),
+                Some(EdgeInterpolationAlgorithm::KARNEY),
+            ))
+        );
+        assert_eq!(
+            desc.column(3).logical_type(),
+            Some(&LogicalType::geometry(Some("EPSG:3857".to_string())))
+        );
+        assert_eq!(
+            desc.column(4).logical_type(),
+            Some(&LogicalType::geography(
+                Some("OGC:CRS84".to_string()),
+                Some(EdgeInterpolationAlgorithm::KARNEY),
+            ))
+        );
+    }
+
+    #[test]
+    fn with_geospatial_rejects_non_binary_storage() {
+        use par1_format::errors::ParquetErrorKind;
+
+        use crate::schema::{DictKey, GeospatialType};
+
+        let geo = GeospatialType::geometry(None);
+        for bad_ty in [
+            IrType::Utf8,
+            IrType::LargeUtf8,
+            IrType::Utf8View,
+            IrType::FixedSizeBinary(16),
+            IrType::Int32,
+            IrType::dict(DictKey::I32, IrType::Utf8),
+            IrType::List(Box::new(IrField::new("item", IrType::Binary, true))),
+        ] {
+            let err = bad_ty.with_geospatial(geo.clone()).unwrap_err();
+            assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
         }
     }
 }

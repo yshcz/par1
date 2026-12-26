@@ -34,6 +34,7 @@
 pub mod read;
 mod write;
 
+pub use crate::geospatial::{GeospatialKind, GeospatialRef, GeospatialType};
 pub use write::{decimal_length_from_precision, ir_to_parquet_schema, validate_map_key_type};
 
 use std::collections::BTreeMap;
@@ -42,7 +43,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::scalar::{DayTime, Int256, MonthDayNano};
+use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{SchemaDescriptor, SchemaType};
+use par1_format::types::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
 
 /// The metadata key whose integer value is a Parquet field id.
 pub const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
@@ -272,6 +275,52 @@ impl fmt::Display for TimeUnit {
     }
 }
 
+/// Variable-width binary buffer layout shared by plain binary, `GEOMETRY`,
+/// and `GEOGRAPHY` columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinaryLayout {
+    /// 32-bit signed offsets (`IrData::Binary`).
+    Binary,
+    /// 64-bit signed offsets (`IrData::LargeBinary`).
+    LargeBinary,
+    /// 16-byte inline-or-referenced byte views (`IrData::BinaryView`).
+    BinaryView,
+}
+
+impl BinaryLayout {
+    /// Returns the plain (non-geospatial) binary [`IrType`] using this layout.
+    #[inline]
+    #[must_use]
+    pub const fn to_plain_ir_type(self) -> IrType {
+        match self {
+            Self::Binary => IrType::Binary,
+            Self::LargeBinary => IrType::LargeBinary,
+            Self::BinaryView => IrType::BinaryView,
+        }
+    }
+
+    /// Returns the UTF-8 string [`IrType`] matching this layout.
+    #[inline]
+    #[must_use]
+    pub const fn to_utf8_ir_type(self) -> IrType {
+        match self {
+            Self::Binary => IrType::Utf8,
+            Self::LargeBinary => IrType::LargeUtf8,
+            Self::BinaryView => IrType::Utf8View,
+        }
+    }
+}
+
+impl fmt::Display for BinaryLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Binary => "Binary",
+            Self::LargeBinary => "LargeBinary",
+            Self::BinaryView => "BinaryView",
+        })
+    }
+}
+
 /// The unit of an interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntervalUnit {
@@ -359,6 +408,10 @@ pub enum IrType {
     LargeBinary,
     /// Opaque bytes as views.
     BinaryView,
+    /// Planar WKB geometry (`BYTE_ARRAY` with Parquet logical type `GEOMETRY`).
+    Geometry(BinaryLayout, Arc<GeometryType>),
+    /// Geodesic WKB geography (`BYTE_ARRAY` with Parquet logical type `GEOGRAPHY`).
+    Geography(BinaryLayout, Arc<GeographyType>),
     /// UTF-8 with 32-bit offsets.
     Utf8,
     /// UTF-8 with 64-bit offsets.
@@ -428,6 +481,8 @@ impl Clone for IrType {
             Self::Uuid => Self::Uuid,
             Self::LargeBinary => Self::LargeBinary,
             Self::BinaryView => Self::BinaryView,
+            Self::Geometry(layout, g) => Self::Geometry(*layout, Arc::clone(g)),
+            Self::Geography(layout, g) => Self::Geography(*layout, Arc::clone(g)),
             Self::Utf8 => Self::Utf8,
             Self::LargeUtf8 => Self::LargeUtf8,
             Self::Utf8View => Self::Utf8View,
@@ -617,6 +672,189 @@ impl IrType {
         matches!(self, Self::Utf8 | Self::LargeUtf8 | Self::Utf8View)
     }
 
+    /// Constructs a planar [`IrType::Geometry`] using 32-bit binary offsets
+    /// ([`BinaryLayout::Binary`]).
+    #[inline]
+    #[must_use]
+    pub fn geometry(crs: Option<String>) -> Self {
+        Self::geometry_with_layout(BinaryLayout::Binary, crs)
+    }
+
+    /// Constructs a planar [`IrType::Geometry`] with an explicit
+    /// [`BinaryLayout`].
+    #[inline]
+    #[must_use]
+    pub fn geometry_with_layout(layout: BinaryLayout, crs: Option<String>) -> Self {
+        Self::Geometry(layout, Arc::new(GeometryType { crs }))
+    }
+
+    /// Constructs a geodesic [`IrType::Geography`] using 32-bit binary offsets
+    /// ([`BinaryLayout::Binary`]).
+    #[inline]
+    #[must_use]
+    pub fn geography(crs: Option<String>, algorithm: Option<EdgeInterpolationAlgorithm>) -> Self {
+        Self::geography_with_layout(BinaryLayout::Binary, crs, algorithm)
+    }
+
+    /// Constructs a geodesic [`IrType::Geography`] with an explicit
+    /// [`BinaryLayout`].
+    #[inline]
+    #[must_use]
+    pub fn geography_with_layout(
+        layout: BinaryLayout,
+        crs: Option<String>,
+        algorithm: Option<EdgeInterpolationAlgorithm>,
+    ) -> Self {
+        Self::Geography(layout, Arc::new(GeographyType { crs, algorithm }))
+    }
+
+    /// Attaches a [`GeospatialType`] to a binary-storage [`IrType`] (preserving
+    /// its [`BinaryLayout`] and any surrounding [`Self::Dict`] wrappers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`par1_format::errors::ParquetErrorKind::InvalidInput`] if the
+    /// underlying storage is not variable-width binary (`Binary`,
+    /// `LargeBinary`, `BinaryView`, `Geometry`, or `Geography`).
+    pub fn with_geospatial(mut self, geospatial: GeospatialType) -> Result<Self> {
+        let mut cur = &mut self;
+        while let Self::Dict { value, .. } = cur {
+            cur = value;
+        }
+        let Some(layout) = cur.binary_layout() else {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Geospatial logical type requires Binary, LargeBinary, or BinaryView storage, found {cur}",
+            )));
+        };
+        *cur = match geospatial {
+            GeospatialType::Geometry(g) => Self::Geometry(layout, Arc::new(g)),
+            GeospatialType::Geography(g) => Self::Geography(layout, Arc::new(g)),
+        };
+        Ok(self)
+    }
+
+    /// Copies any geospatial logical type (`Geometry` or `Geography`) from
+    /// `source` onto this binary-storage [`IrType`], sharing the underlying
+    /// `Arc` metadata without cloning CRS strings.
+    ///
+    /// Returns `Ok(self)` unchanged when `source` is not geospatial.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`par1_format::errors::ParquetErrorKind::InvalidInput`] if
+    /// `source` is geospatial and this type does not use variable-width binary
+    /// storage.
+    pub fn with_geospatial_from(mut self, mut source: &Self) -> Result<Self> {
+        while let Self::Dict { value, .. } = source {
+            source = value;
+        }
+        let mut cur = &mut self;
+        while let Self::Dict { value, .. } = cur {
+            cur = value;
+        }
+        match source {
+            Self::Geometry(_, g) => {
+                let Some(layout) = cur.binary_layout() else {
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "Geospatial logical type requires Binary, LargeBinary, or BinaryView storage, found {cur}",
+                    )));
+                };
+                *cur = Self::Geometry(layout, Arc::clone(g));
+            }
+            Self::Geography(_, g) => {
+                let Some(layout) = cur.binary_layout() else {
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "Geospatial logical type requires Binary, LargeBinary, or BinaryView storage, found {cur}",
+                    )));
+                };
+                *cur = Self::Geography(layout, Arc::clone(g));
+            }
+            _ => {}
+        }
+        Ok(self)
+    }
+
+    /// Returns this type with its variable-width binary layout changed to
+    /// `layout`, preserving any geospatial metadata (`Geometry`/`Geography`).
+    /// Non-binary types are returned unchanged.
+    #[inline]
+    #[must_use]
+    pub fn with_binary_layout(mut self, layout: BinaryLayout) -> Self {
+        match &mut self {
+            Self::Binary | Self::LargeBinary | Self::BinaryView => self = layout.to_plain_ir_type(),
+            Self::Geometry(l, _) | Self::Geography(l, _) => *l = layout,
+            _ => {}
+        }
+        self
+    }
+
+    /// Returns the variable-width [`BinaryLayout`] for plain binary and
+    /// geospatial leaf types (`Binary`, `LargeBinary`, `BinaryView`,
+    /// `Geometry`, `Geography`), or `None` for other types.
+    #[inline]
+    #[must_use]
+    pub const fn binary_layout(&self) -> Option<BinaryLayout> {
+        match self {
+            Self::Binary => Some(BinaryLayout::Binary),
+            Self::LargeBinary => Some(BinaryLayout::LargeBinary),
+            Self::BinaryView => Some(BinaryLayout::BinaryView),
+            Self::Geometry(layout, _) | Self::Geography(layout, _) => Some(*layout),
+            _ => None,
+        }
+    }
+
+    /// Whether the underlying storage (looking through dictionary wrappers) is
+    /// variable-width binary (`Binary`, `LargeBinary`, `BinaryView`,
+    /// `Geometry`, or `Geography`).
+    #[must_use]
+    pub fn is_binary_storage(&self) -> bool {
+        let mut ty = self;
+        while let Self::Dict { value, .. } = ty {
+            ty = value;
+        }
+        ty.binary_layout().is_some()
+    }
+
+    /// Borrows the geospatial logical type metadata (`GEOMETRY` or
+    /// `GEOGRAPHY`), looking through dictionary wrappers.
+    #[inline]
+    #[must_use]
+    pub fn geospatial_ref(&self) -> Option<GeospatialRef<'_>> {
+        let mut ty = self;
+        while let Self::Dict { value, .. } = ty {
+            ty = value;
+        }
+        match ty {
+            Self::Geometry(_, g) => Some(GeospatialRef::Geometry(g)),
+            Self::Geography(_, g) => Some(GeospatialRef::Geography(g)),
+            _ => None,
+        }
+    }
+
+    /// Clones the geospatial logical type metadata (`GEOMETRY` or `GEOGRAPHY`),
+    /// looking through dictionary wrappers.
+    #[inline]
+    #[must_use]
+    pub fn geospatial(&self) -> Option<GeospatialType> {
+        self.geospatial_ref().map(GeospatialRef::to_owned)
+    }
+
+    /// Returns the planar vs. geodesic [`GeospatialKind`], looking through
+    /// dictionary wrappers.
+    #[inline]
+    #[must_use]
+    pub fn geospatial_kind(&self) -> Option<GeospatialKind> {
+        self.geospatial_ref().map(GeospatialRef::kind)
+    }
+
+    /// Returns whether this type (looking through dictionary wrappers) is
+    /// `Geometry` or `Geography`.
+    #[inline]
+    #[must_use]
+    pub fn is_geospatial(&self) -> bool {
+        self.geospatial_ref().is_some()
+    }
+
     /// The child field of a list type.
     #[must_use]
     pub fn list_element(&self) -> Option<&IrField> {
@@ -662,6 +900,26 @@ impl fmt::Display for IrType {
             Self::Uuid => f.write_str("Uuid"),
             Self::LargeBinary => f.write_str("LargeBinary"),
             Self::BinaryView => f.write_str("BinaryView"),
+            Self::Geometry(layout, g) => match (*layout, &g.crs) {
+                (BinaryLayout::Binary, None) => f.write_str("Geometry"),
+                (BinaryLayout::Binary, Some(crs)) => write!(f, "Geometry({crs})"),
+                (layout, None) => write!(f, "Geometry({layout})"),
+                (layout, Some(crs)) => write!(f, "Geometry({layout}, {crs})"),
+            },
+            Self::Geography(layout, g) => match (*layout, &g.crs, g.algorithm) {
+                (BinaryLayout::Binary, None, None) => f.write_str("Geography"),
+                (BinaryLayout::Binary, Some(crs), None) => write!(f, "Geography({crs})"),
+                (BinaryLayout::Binary, None, Some(alg)) => write!(f, "Geography({alg:?})"),
+                (BinaryLayout::Binary, Some(crs), Some(alg)) => {
+                    write!(f, "Geography({crs}, {alg:?})")
+                }
+                (layout, None, None) => write!(f, "Geography({layout})"),
+                (layout, Some(crs), None) => write!(f, "Geography({layout}, {crs})"),
+                (layout, None, Some(alg)) => write!(f, "Geography({layout}, {alg:?})"),
+                (layout, Some(crs), Some(alg)) => {
+                    write!(f, "Geography({layout}, {crs}, {alg:?})")
+                }
+            },
             Self::Utf8 => f.write_str("Utf8"),
             Self::LargeUtf8 => f.write_str("LargeUtf8"),
             Self::Utf8View => f.write_str("Utf8View"),
@@ -1360,6 +1618,31 @@ mod tests {
         );
         assert!(IrType::List(Box::new(IrField::new("x", IrType::Int32, true))).is_nested());
         assert!(IrType::LargeUtf8.is_utf8());
+        assert!(IrType::Binary.is_binary_storage());
+        assert!(IrType::LargeBinary.is_binary_storage());
+        assert!(IrType::BinaryView.is_binary_storage());
+        assert!(
+            IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::BinaryView),
+                ordered: false,
+            }
+            .is_binary_storage()
+        );
+        assert!(!IrType::Utf8.is_binary_storage());
+        assert!(!IrType::FixedSizeBinary(16).is_binary_storage());
+        assert!(!IrType::Int32.is_binary_storage());
+        assert!(
+            !IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Utf8),
+                ordered: false,
+            }
+            .is_binary_storage()
+        );
+        assert!(
+            !IrType::List(Box::new(IrField::new("b", IrType::Binary, true))).is_binary_storage()
+        );
     }
 
     #[test]
@@ -1503,5 +1786,41 @@ mod tests {
         assert_eq!(lookup.leaves_for_field_id(1), [0, 1]);
         assert!(lookup.leaves_for_field_id(3).is_empty());
         assert!(LeafLookup::default().is_empty());
+    }
+
+    #[test]
+    fn geospatial_type_survives_nested_clone_and_layout_changes() {
+        let ty = IrType::geometry_with_layout(BinaryLayout::BinaryView, Some("EPSG:3857".into()));
+        let child = IrField::new("g", ty.clone(), true);
+        let nested = IrField::new("items", IrType::List(Box::new(child)), false);
+        let cloned = nested.clone();
+        let inner = cloned.data_type().list_element().unwrap();
+        assert_eq!(inner.data_type(), &ty);
+        assert_eq!(
+            inner.data_type().geospatial(),
+            Some(GeospatialType::geometry(Some("EPSG:3857".into())))
+        );
+        assert_eq!(
+            inner.data_type().binary_layout(),
+            Some(BinaryLayout::BinaryView)
+        );
+        assert!(inner.data_type().is_binary_storage());
+        assert_eq!(nested, cloned);
+
+        let dict = IrType::dict(DictKey::I32, ty.clone());
+        assert!(dict.is_binary_storage());
+        assert!(dict.is_geospatial());
+        assert_eq!(dict.geospatial_kind(), Some(GeospatialKind::Geometry));
+
+        let downgraded = ty.clone().with_binary_layout(BinaryLayout::LargeBinary);
+        assert_eq!(
+            downgraded,
+            IrType::geometry_with_layout(BinaryLayout::LargeBinary, Some("EPSG:3857".into()))
+        );
+        assert!(
+            IrType::Int32
+                .with_geospatial(GeospatialType::geometry(None))
+                .is_err()
+        );
     }
 }
