@@ -1,0 +1,47 @@
+{
+  "name": "@par1/s3",
+  "version": "0.1.0",
+  "description": "Amazon S3 and S3-compatible object storage adapter for par1",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yshcz/par1.git",
+    "directory": "bindings/js/packages/s3"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.4.0"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@par1/core": "workspace:^"
+  },
+  "peerDependencies": {
+    "@aws-sdk/client-s3": "^3.0.0"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": "^3.0.0",
+    "@par1/par1": "workspace:^",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "scripts": {
+    "build:ts": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --strict --exactOptionalPropertyTypes --verbatimModuleSyntax --module NodeNext --moduleResolution NodeNext --target ES2023 --lib ES2023,ESNext.Disposable --skipLibCheck test/typecheck.ts",
+    "test": "node --test test/s3.test.mjs",
+    "test:bun": "bun test test",
+    "test:deno": "deno test --no-check --allow-all test"
+  }
+}
