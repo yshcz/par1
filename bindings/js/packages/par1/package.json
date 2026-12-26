@@ -27,6 +27,10 @@
     "./reader": {
       "types": "./dist/packages/par1/ts/reader/index.d.ts",
       "import": "./dist/packages/par1/ts/reader/index.js"
+    },
+    "./writer": {
+      "types": "./dist/packages/par1/ts/writer/index.d.ts",
+      "import": "./dist/packages/par1/ts/writer/index.js"
     }
   },
   "imports": {
