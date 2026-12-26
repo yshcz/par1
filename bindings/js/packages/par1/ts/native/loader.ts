@@ -1,6 +1,7 @@
 import type { CompiledFeatures } from "@par1/core";
 import { createNativeLoader } from "../../../../engine/native/loader.js";
 import type { NativeReaderAddon } from "../../../../engine/native/reader-types.js";
+import type { NativeWriterAddon } from "../../../../engine/native/writer-types.js";
 
 const loader = createNativeLoader({
   packageName: "@par1/par1",
@@ -17,5 +18,12 @@ export function requireReaderAddon(): NativeReaderAddon {
   return loader.requireFeature<NativeReaderAddon>(
     "reader",
     (addon) => typeof addon.openFilePath === "function",
+  );
+}
+
+export function requireWriterAddon(): NativeWriterAddon {
+  return loader.requireFeature<NativeWriterAddon>(
+    "writer",
+    (addon) => typeof addon.createFileWriter === "function",
   );
 }
