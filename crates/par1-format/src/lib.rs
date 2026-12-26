@@ -131,10 +131,10 @@
 //! # Crate layout
 //!
 //! ```text
-//!                 ┌─────────────────────────────────────────────────────┐
-//!                 │        Shared data model (no Thrift framing)        │
-//!                 │      types     schema     statistics     errors     │
-//!                 └──────────────────────────┬──────────────────────────┘
+//!                 ┌──────────────────────────────────────────────────────────┐
+//!                 │          Shared data model (no Thrift framing)           │
+//!                 │  types    schema    statistics    geospatial    errors   │
+//!                 └────────────────────────────┬─────────────────────────────┘
 //!                                            ▲
 //!                                            │ native Rust structs & enums
 //!             ┌──────────────────────────────┼──────────────────────────────┐
@@ -163,6 +163,8 @@
 //! - [`schema`]: Parquet schema trees, Thrift `SchemaElement` encoding, and
 //!   [`schema::SchemaDescriptor`].
 //! - [`statistics`]: column chunk and page statistics values.
+//! - [`geospatial`]: column chunk geospatial bounding boxes and statistics
+//!   ([`geospatial::BoundingBox`], [`geospatial::GeospatialStatistics`]).
 //! - [`metadata`]: file properties, footer, row group, and column chunk
 //!   metadata ([`metadata::FileMetadata`], [`metadata::DecodedFooter`],
 //!   [`metadata::FileProperties`], [`metadata::ColumnChunkRef`],
@@ -184,6 +186,7 @@
 pub mod bloom_filter;
 pub mod errors;
 mod float16;
+pub mod geospatial;
 pub mod metadata;
 pub mod page_header;
 pub mod schema;

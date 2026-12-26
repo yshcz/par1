@@ -757,9 +757,14 @@ pub struct GeometryType {
 }
 
 /// The parameters of [`LogicalType::Geography`].
+///
+/// The Parquet specification requires a geographic CRS (`[-180, 180] × [-90, 90]`).
+/// `par1` treats `crs` as an opaque metadata string without a bundled CRS
+/// registry (such as PROJ), so callers are responsible for supplying a valid
+/// geographic CRS when constructing `GeographyType`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct GeographyType {
-    /// A custom CRS; `OGC:CRS84` when unset.
+    /// A custom geographic CRS; `OGC:CRS84` when unset.
     pub crs: Option<String>,
     /// The edge interpolation; spherical when unset.
     pub algorithm: Option<EdgeInterpolationAlgorithm>,
