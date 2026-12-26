@@ -990,3 +990,224 @@ fn row_group_total_compressed_size_preserved_across_eager_lazy_and_view() {
     assert!(eager_err.contains("twice"), "{eager_err}");
     assert!(lazy_err.contains("twice"), "{lazy_err}");
 }
+
+#[test]
+fn geospatial_statistics_quirks_skip_and_lazy_parity() {
+    use crate::geospatial::{BoundingBox, GeospatialStatistics};
+
+    let with_geo = |gs: V, quirks: Quirks| {
+        let (_, mut tree) = small_tree();
+        let meta = column_meta_data(&mut tree, 0, 0);
+        meta.push((17, gs));
+        emit(&tree, quirks)
+    };
+
+    // Full XYZM bbox + types across canonical and quirky encodings.
+    let full_bbox = vec![
+        (1, V::Double(170.0)),
+        (2, V::Double(-170.0)),
+        (3, V::Double(-45.0)),
+        (4, V::Double(45.0)),
+        (5, V::Double(-0.0)),
+        (6, V::Double(1000.0)),
+        (7, V::Double(f64::NEG_INFINITY)),
+        (8, V::Double(f64::NAN)),
+    ];
+    let full_gs = V::Struct(vec![
+        (1, V::Struct(full_bbox.clone())),
+        (
+            2,
+            V::List(
+                ElementType::I32,
+                vec![V::I32(1), V::I32(1001), V::I32(2002)],
+            ),
+        ),
+    ]);
+    let want_bbox = BoundingBox::new(170.0, -170.0, -45.0, 45.0)
+        .with_z_range(-0.0, 1000.0)
+        .with_m_range(f64::NEG_INFINITY, f64::NAN);
+    let want_full = GeospatialStatistics::new(Some(want_bbox), Some(vec![1, 1001, 2002]));
+
+    for quirks in [
+        Quirks::default(),
+        Quirks {
+            reverse: true,
+            unknown_fields: true,
+            long_headers: true,
+            ..Quirks::default()
+        },
+    ] {
+        let raw = with_geo(full_gs.clone(), quirks);
+        let eager = decode_footer_body(&raw, &MetadataOptions::new()).unwrap();
+        assert_eq!(
+            eager.row_group(0).column(0).geospatial_statistics(),
+            Some(&want_full)
+        );
+
+        // Lazy footer parity (single column + full materialization).
+        let lazy = decode_lazy_footer_body(raw.clone().into_boxed_slice(), MetadataOptions::new())
+            .unwrap();
+        assert_eq!(
+            lazy.decode_column(0, 0).unwrap().geospatial_statistics(),
+            Some(&want_full)
+        );
+        assert_same_footer(&lazy.materialize().unwrap(), &eager, "lazy geo full");
+
+        // Skip geospatial statistics while keeping statistics and encoding_stats.
+        let skip_geo = MetadataOptions::new().with_skip_geospatial_statistics(true);
+        let skipped = decode_footer_body(&raw, &skip_geo).unwrap();
+        assert_eq!(skipped.row_group(0).column(0).geospatial_statistics(), None);
+        assert!(skipped.row_group(0).column(0).statistics().is_some());
+        assert!(skipped.row_group(0).column(0).encoding_stats().is_some());
+
+        let lazy_skip = decode_lazy_footer_body(raw.into_boxed_slice(), skip_geo).unwrap();
+        assert_eq!(
+            lazy_skip
+                .decode_column(0, 0)
+                .unwrap()
+                .geospatial_statistics(),
+            None
+        );
+        assert_same_footer(&lazy_skip.materialize().unwrap(), &skipped, "lazy geo skip");
+    }
+
+    // Missing any required BoundingBox coordinate (1..=4) is an error.
+    for (drop_id, field_name) in [
+        (1, "BoundingBox.xmin"),
+        (2, "BoundingBox.xmax"),
+        (3, "BoundingBox.ymin"),
+        (4, "BoundingBox.ymax"),
+    ] {
+        let mut bb = full_bbox.clone();
+        bb.retain(|(id, _)| *id != drop_id);
+        let raw = with_geo(V::Struct(vec![(1, V::Struct(bb))]), Quirks::default());
+        let err = decode_footer_body(&raw, &MetadataOptions::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(field_name), "expected {field_name}: {err}");
+    }
+
+    // Partial Z (zmin XOR zmax) and partial M (mmin XOR mmax) are silently dropped.
+    let base_xy = BoundingBox::new(1.0, 2.0, 3.0, 4.0);
+    for extra in [
+        vec![(5, V::Double(10.0))],
+        vec![(6, V::Double(20.0))],
+        vec![(7, V::Double(30.0))],
+        vec![(8, V::Double(40.0))],
+        vec![(5, V::Double(10.0)), (8, V::Double(40.0))],
+    ] {
+        let mut bb = vec![
+            (1, V::Double(1.0)),
+            (2, V::Double(2.0)),
+            (3, V::Double(3.0)),
+            (4, V::Double(4.0)),
+        ];
+        bb.extend(extra);
+        for quirks in [
+            Quirks::default(),
+            Quirks {
+                reverse: true,
+                ..Quirks::default()
+            },
+        ] {
+            let raw = with_geo(V::Struct(vec![(1, V::Struct(bb.clone()))]), quirks);
+            let md = decode_footer_body(&raw, &MetadataOptions::new()).unwrap();
+            let got = md.row_group(0).column(0).geospatial_statistics().unwrap();
+            assert_eq!(got.bbox(), Some(&base_xy));
+        }
+    }
+
+    // Empty geospatial_types list (canonical 0x05 and fastparquet 0x00) normalizes to None,
+    // while the empty GeospatialStatistics struct itself is preserved.
+    for quirks in [
+        Quirks::default(),
+        Quirks {
+            zero_empty_lists: true,
+            ..Quirks::default()
+        },
+    ] {
+        let raw = with_geo(
+            V::Struct(vec![(2, V::List(ElementType::I32, Vec::new()))]),
+            quirks,
+        );
+        let md = decode_footer_body(&raw, &MetadataOptions::new()).unwrap();
+        assert_eq!(
+            md.row_group(0).column(0).geospatial_statistics(),
+            Some(&GeospatialStatistics::default())
+        );
+    }
+
+    // Empty GeospatialStatistics {} survives decode and re-encode verbatim.
+    let raw_empty = with_geo(V::Struct(Vec::new()), Quirks::default());
+    let md_empty = decode_footer_body(&raw_empty, &MetadataOptions::new()).unwrap();
+    assert_eq!(
+        md_empty.row_group(0).column(0).geospatial_statistics(),
+        Some(&GeospatialStatistics::default())
+    );
+    let mut reencoded = Vec::new();
+    encode_footer_body(
+        &mut reencoded,
+        md_empty.properties(),
+        md_empty.schema(),
+        md_empty.row_groups(),
+        true,
+    )
+    .unwrap();
+    let again = decode_footer_body(&reencoded, &MetadataOptions::new()).unwrap();
+    assert_eq!(
+        again.row_group(0).column(0).geospatial_statistics(),
+        Some(&GeospatialStatistics::default())
+    );
+
+    // Wrong wire types on field 17 or its child fields are skipped cleanly.
+    let raw_wrong_cm = with_geo(V::I32(123), Quirks::default());
+    let md_wrong_cm = decode_footer_body(&raw_wrong_cm, &MetadataOptions::new()).unwrap();
+    assert_eq!(
+        md_wrong_cm.row_group(0).column(0).geospatial_statistics(),
+        None
+    );
+
+    let raw_wrong_inner = with_geo(
+        V::Struct(vec![(1, V::I32(7)), (2, V::Binary(b"oops".to_vec()))]),
+        Quirks::default(),
+    );
+    let md_wrong_inner = decode_footer_body(&raw_wrong_inner, &MetadataOptions::new()).unwrap();
+    assert_eq!(
+        md_wrong_inner
+            .row_group(0)
+            .column(0)
+            .geospatial_statistics(),
+        Some(&GeospatialStatistics::default())
+    );
+
+    // Duplicate fields inside GeospatialStatistics or BoundingBox fail with "twice".
+    let dup_gs = with_geo(
+        V::Struct(vec![
+            (2, V::List(ElementType::I32, vec![V::I32(1)])),
+            (2, V::List(ElementType::I32, vec![V::I32(2)])),
+        ]),
+        Quirks::default(),
+    );
+    let err = decode_footer_body(&dup_gs, &MetadataOptions::new())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("twice"), "{err}");
+
+    let dup_bb = with_geo(
+        V::Struct(vec![(
+            1,
+            V::Struct(vec![
+                (1, V::Double(0.0)),
+                (1, V::Double(1.0)),
+                (2, V::Double(2.0)),
+                (3, V::Double(3.0)),
+                (4, V::Double(4.0)),
+            ]),
+        )]),
+        Quirks::default(),
+    );
+    let err = decode_footer_body(&dup_bb, &MetadataOptions::new())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("twice"), "{err}");
+}

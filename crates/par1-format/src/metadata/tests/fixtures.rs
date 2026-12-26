@@ -17,7 +17,7 @@ use parquet::geospatial::bounding_box::BoundingBox as PqBoundingBox;
 use parquet::geospatial::statistics::GeospatialStatistics as PqGeospatialStatistics;
 use parquet::schema::types as pqt;
 
-use crate::geospatial::GeospatialStatistics;
+use crate::geospatial::{BoundingBox, GeospatialStatistics};
 use crate::metadata::*;
 use crate::schema::{GroupType, PrimitiveType, SchemaDescriptor, SchemaType};
 use crate::statistics::{MinMaxEncoding, StatValue, Statistics};
@@ -86,6 +86,20 @@ impl Rng {
             2 => Some(u64::MAX),
             3 => Some(i64::MAX as u64 + 1),
             _ => Some(self.next() >> self.below(64)),
+        }
+    }
+
+    fn f64(&mut self) -> f64 {
+        match self.below(10) {
+            0 => 0.0,
+            1 => -0.0,
+            2 => f64::INFINITY,
+            3 => f64::NEG_INFINITY,
+            4 => f64::NAN,
+            5 => f64::from_bits(0x7ff8_0000_0000_0042),
+            6 => -180.0,
+            7 => 180.0,
+            _ => f64::from_bits(self.next()),
         }
     }
 }
@@ -217,6 +231,17 @@ fn leaf_templates() -> Vec<Leaf> {
         (
             T::BYTE_ARRAY,
             Some(L::geometry(Some("srid:4326".to_string()))),
+            C::NONE,
+            -1,
+            -1,
+            -1,
+        ),
+        (
+            T::BYTE_ARRAY,
+            Some(L::geography(
+                Some("OGC:CRS84".to_string()),
+                Some(pq::EdgeInterpolationAlgorithm::SPHERICAL),
+            )),
             C::NONE,
             -1,
             -1,
@@ -490,6 +515,105 @@ pub(super) struct Chunk {
     pub(super) stats: Option<TestStats>,
 }
 
+fn random_geospatial_stats(rng: &mut Rng) -> GeospatialStatistics {
+    let bbox = rng.chance(75).then(|| {
+        let mut b = BoundingBox::new(rng.f64(), rng.f64(), rng.f64(), rng.f64());
+        if rng.chance(40) {
+            b = b.with_z_range(rng.f64(), rng.f64());
+        }
+        if rng.chance(40) {
+            b = b.with_m_range(rng.f64(), rng.f64());
+        }
+        b
+    });
+    let types = rng.chance(65).then(|| {
+        let len = match rng.below(5) {
+            0 => 16,
+            _ => 1 + rng.below(5),
+        };
+        (0..len).map(|_| rng.i32()).collect()
+    });
+    GeospatialStatistics::new(bbox, types)
+}
+
+fn pq_geospatial_stats(geo: &GeospatialStatistics) -> PqGeospatialStatistics {
+    let bbox = geo.bbox().map(|b| {
+        let mut pb = PqBoundingBox::new(b.xmin(), b.xmax(), b.ymin(), b.ymax());
+        if let Some((zmin, zmax)) = b.z_range() {
+            pb = pb.with_zrange(zmin, zmax);
+        }
+        if let Some((mmin, mmax)) = b.m_range() {
+            pb = pb.with_mrange(mmin, mmax);
+        }
+        pb
+    });
+    PqGeospatialStatistics::new(bbox, geo.geospatial_types().map(<[i32]>::to_vec))
+}
+
+pub(super) fn assert_geo_stats_parity(
+    ours: Option<&GeospatialStatistics>,
+    theirs: Option<&PqGeospatialStatistics>,
+    label: &str,
+) {
+    match (ours, theirs) {
+        (None, None) => {}
+        (Some(o), Some(t)) => {
+            assert_eq!(
+                o.geospatial_types(),
+                t.geospatial_types().map(Vec::as_slice),
+                "{label}: geospatial_types"
+            );
+            match (o.bbox(), t.bounding_box()) {
+                (None, None) => {}
+                (Some(ob), Some(tb)) => {
+                    assert_eq!(
+                        ob.xmin().to_bits(),
+                        tb.get_xmin().to_bits(),
+                        "{label}: xmin"
+                    );
+                    assert_eq!(
+                        ob.xmax().to_bits(),
+                        tb.get_xmax().to_bits(),
+                        "{label}: xmax"
+                    );
+                    assert_eq!(
+                        ob.ymin().to_bits(),
+                        tb.get_ymin().to_bits(),
+                        "{label}: ymin"
+                    );
+                    assert_eq!(
+                        ob.ymax().to_bits(),
+                        tb.get_ymax().to_bits(),
+                        "{label}: ymax"
+                    );
+                    assert_eq!(
+                        ob.zmin().map(f64::to_bits),
+                        tb.get_zmin().map(f64::to_bits),
+                        "{label}: zmin"
+                    );
+                    assert_eq!(
+                        ob.zmax().map(f64::to_bits),
+                        tb.get_zmax().map(f64::to_bits),
+                        "{label}: zmax"
+                    );
+                    assert_eq!(
+                        ob.mmin().map(f64::to_bits),
+                        tb.get_mmin().map(f64::to_bits),
+                        "{label}: mmin"
+                    );
+                    assert_eq!(
+                        ob.mmax().map(f64::to_bits),
+                        tb.get_mmax().map(f64::to_bits),
+                        "{label}: mmax"
+                    );
+                }
+                (ob, tb) => panic!("{label}: bbox mismatch: {ob:?} vs {tb:?}"),
+            }
+        }
+        (o, t) => panic!("{label}: geospatial_statistics mismatch: {o:?} vs {t:?}"),
+    }
+}
+
 pub(super) fn random_chunk(rng: &mut Rng, leaf: &crate::schema::ColumnDescriptor) -> Chunk {
     let t = leaf.physical_type();
     let dictionary = rng.chance(40);
@@ -533,6 +657,7 @@ pub(super) fn random_chunk(rng: &mut Rng, leaf: &crate::schema::ColumnDescriptor
         .with_unencoded_byte_array_data_bytes(rng.chance(30).then(|| rng.i64()))
         .with_repetition_level_histogram(histogram(rng))
         .with_definition_level_histogram(histogram(rng))
+        .with_geospatial_statistics(rng.chance(30).then(|| random_geospatial_stats(rng)))
         .with_offset_index_offset(rng.opt_i64())
         .with_offset_index_length(rng.opt_i32())
         .with_column_index_offset(rng.opt_i64())
@@ -594,20 +719,6 @@ pub(super) fn reference_chunk(
         b = b.set_geo_statistics(Box::new(pq_geospatial_stats(geo)));
     }
     b.build().unwrap()
-}
-
-fn pq_geospatial_stats(geo: &GeospatialStatistics) -> PqGeospatialStatistics {
-    let bbox = geo.bbox().map(|b| {
-        let mut pb = PqBoundingBox::new(b.xmin(), b.xmax(), b.ymin(), b.ymax());
-        if let Some((zmin, zmax)) = b.z_range() {
-            pb = pb.with_zrange(zmin, zmax);
-        }
-        if let Some((mmin, mmax)) = b.m_range() {
-            pb = pb.with_mrange(mmin, mmax);
-        }
-        pb
-    });
-    PqGeospatialStatistics::new(bbox, geo.geospatial_types().map(<[i32]>::to_vec))
 }
 
 /// The column and offset index of one chunk, in both crates.
@@ -1102,6 +1213,7 @@ pub(super) fn compare_chunk_fields(n: ColumnChunkRef<'_>, d: &pqm::ColumnChunkMe
             .collect::<Vec<_>>()
     });
     assert_eq!(stats, expected);
+    assert_geo_stats_parity(n.geospatial_statistics(), d.geo_statistics(), "chunk");
 }
 
 /// Decodes `bytes`, the native output for `file`, with `parquet` and checks

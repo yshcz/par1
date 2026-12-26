@@ -534,6 +534,20 @@ impl<'a> Decoder<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn double_opt(&mut self) -> Option<f64> {
+        let (bytes, rest) = self.buf.split_first_chunk::<8>()?;
+        self.buf = rest;
+        Some(f64::from_le_bytes(*bytes))
+    }
+
+    #[inline(always)]
+    pub(crate) fn skip_bytes_opt(&mut self, n: usize) -> Option<()> {
+        let (_, rest) = self.buf.split_at_checked(n)?;
+        self.buf = rest;
+        Some(())
+    }
+
+    #[inline(always)]
     pub(crate) fn binary_opt(&mut self) -> Option<&'a [u8]> {
         let (&b0, rest) = self.buf.split_first()?;
         let (len, payload) = if b0 < 0x80 {

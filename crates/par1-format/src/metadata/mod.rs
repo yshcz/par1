@@ -54,8 +54,8 @@
 //! | [`decode_page_indexes`] | Index byte range | [`PageIndexSet`] of [`ColumnIndex`] & [`OffsetIndex`] tables | Ranges absent from [`DecodedFooter`] |
 //!
 //! \* [`decode_file_summary`] skips `row_groups` via [`ColumnChunkSkipper`]. Use
-//! [`MetadataOptions`] to skip `statistics`, `size_statistics`, or
-//! `encoding_stats` while keeping row groups.
+//! [`MetadataOptions`] to skip `statistics`, `size_statistics`,
+//! `encoding_stats`, or `geospatial_statistics` while keeping row groups.
 //!
 //! # Design notes
 //!

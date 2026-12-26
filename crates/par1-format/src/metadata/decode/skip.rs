@@ -19,9 +19,10 @@
 //! 1. Straight-line schema skip ([`skip_column_chunk`]): checks the canonical
 //!    ascending short-delta `ColumnChunk` and `ColumnMetaData` field headers
 //!    in linear order, avoiding indirect jump tables and reusing the canonical
-//!    `Statistics`, `PageEncodingStats`, and `SizeStatistics` skippers from
-//!    [`super::row_group`]. Any non-canonical order, unknown field, long field
-//!    header, or error rewinds the cursor and delegates to [`Decoder::skip`].
+//!    `Statistics`, `PageEncodingStats`, `SizeStatistics`, and
+//!    `GeospatialStatistics` skippers from [`super::row_group`]. Any
+//!    non-canonical order, unknown field, long field header, or error rewinds
+//!    the cursor and delegates to [`Decoder::skip`].
 //! 2. Structural template match ([`ColumnChunkSkipper`]): records a
 //!    whole-chunk `(bytes & mask) == pat` syntax fingerprint once from a valid
 //!    `ColumnChunk`, then validates subsequent chunks using fixed-width
@@ -39,7 +40,8 @@
 use std::fmt;
 
 use super::row_group::{
-    skip_encoding_stats_canonical, skip_size_statistics_canonical, skip_statistics_canonical,
+    skip_encoding_stats_canonical, skip_geospatial_statistics_canonical,
+    skip_size_statistics_canonical, skip_statistics_canonical,
 };
 use crate::metadata::fields::*;
 use crate::thrift::{Decoder, ElementType, FieldType, MAX_SKIP_DEPTH, ThriftError, ThriftResult};
@@ -91,7 +93,8 @@ const MAX_COOLDOWN: usize = 16_384;
 
 /// Minimum remaining container depth needed by the canonical straight-line
 /// `ColumnChunk` skipper (`ColumnChunk -> ColumnMetaData -> encoding_stats
-/// list -> PageEncodingStats`).
+/// list -> PageEncodingStats`, or `ColumnChunk -> ColumnMetaData ->
+/// GeospatialStatistics -> BoundingBox / geospatial_types`).
 const MIN_CANONICAL_DEPTH: u8 = 4;
 
 /// 32-byte aligned backing store for template `mask` and `pat` bytes so vector
@@ -553,6 +556,7 @@ fn skip_and_record(r: &mut Decoder<'_>, depth: u8) -> ThriftResult<Option<Templa
 ///       [14] bloom_filter_offset   i64
 ///       [15] bloom_filter_length   i32
 ///       [16] size_statistics       struct     (fields 1..=3 ascending)
+///       [17] geospatial_statistics struct     (fields 1..=2 ascending)
 ///        stop (0x00)
 ///   [4] offset_index_offset      i64
 ///   [5] offset_index_length      i32
@@ -619,7 +623,7 @@ fn try_skip_column_chunk_straight(r: &mut Decoder<'_>) -> Option<()> {
     }
     r.skip_varint_opt()?;
 
-    // Linear ascending cascade for optional ColumnMetaData fields 10..=16
+    // Linear ascending cascade for optional ColumnMetaData fields 10..=17
     // avoids an indirect jump table on every optional field.
     b = r.byte_opt()?;
     if b != 0 {
@@ -656,6 +660,11 @@ fn try_skip_column_chunk_straight(r: &mut Decoder<'_>) -> Option<()> {
         }
         if b == short_tag(FIELD_CM_SIZE_STATISTICS, ml, FieldType::Struct) {
             skip_size_statistics_canonical(r)?;
+            ml = FIELD_CM_SIZE_STATISTICS as u8;
+            b = r.byte_opt()?;
+        }
+        if b == short_tag(FIELD_CM_GEOSPATIAL_STATISTICS, ml, FieldType::Struct) {
+            skip_geospatial_statistics_canonical(r)?;
             b = r.byte_opt()?;
         }
         if b != 0 {
@@ -1829,6 +1838,37 @@ mod tests {
             }
             meta.push((16, V::Struct(ss)));
         }
+        // 17: geospatial_statistics
+        if rng.chance(40) {
+            let mut gs = Vec::new();
+            if rng.chance(75) {
+                let mut bb = vec![
+                    (1, V::Double(rng.boundary_f64_bits())),
+                    (2, V::Double(rng.boundary_f64_bits())),
+                    (3, V::Double(rng.boundary_f64_bits())),
+                    (4, V::Double(rng.boundary_f64_bits())),
+                ];
+                if rng.chance(40) {
+                    bb.push((5, V::Double(rng.boundary_f64_bits())));
+                    bb.push((6, V::Double(rng.boundary_f64_bits())));
+                }
+                if rng.chance(40) {
+                    bb.push((7, V::Double(rng.boundary_f64_bits())));
+                    bb.push((8, V::Double(rng.boundary_f64_bits())));
+                }
+                gs.push((1, V::Struct(bb)));
+            }
+            if rng.chance(60) {
+                let n = match rng.below(5) {
+                    0 => 0,
+                    1 => 16,
+                    _ => rng.range_usize(1, 5),
+                };
+                let vals = (0..n).map(|_| V::I32(rng.boundary_i32())).collect();
+                gs.push((2, V::List(ElementType::I32, vals)));
+            }
+            meta.push((17, V::Struct(gs)));
+        }
 
         let mut chunk = Vec::new();
         if rng.chance(15) {
@@ -2028,5 +2068,82 @@ mod tests {
                 assert_eq!(got_str, want, "straight skip_row_groups mismatch");
             },
         );
+    }
+
+    #[test]
+    fn skipper_handles_geospatial_statistics_at_every_tier_and_depth_boundary() {
+        use crate::geospatial::{BoundingBox, GeospatialStatistics};
+        use crate::types::LogicalType;
+
+        let leaf = PrimitiveType::builder("geom", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::geometry(None))
+            .build()
+            .unwrap();
+        let schema = Arc::new(SchemaDescriptor::new(
+            GroupType::builder("root")
+                .with_fields(vec![leaf.into()])
+                .build()
+                .unwrap(),
+        ));
+        let geo = GeospatialStatistics::new(
+            Some(
+                BoundingBox::new(-180.0, 180.0, -90.0, 90.0)
+                    .with_z_range(0.0, 1000.0)
+                    .with_m_range(1.0, 2.0),
+            ),
+            Some(vec![1, 2, 1001, 2002]),
+        );
+        let chunk = ColumnChunkMetadata::new()
+            .with_encodings(EncodingMask::new_from_encodings(
+                [Encoding::PLAIN, Encoding::RLE].iter(),
+            ))
+            .with_num_values(42)
+            .with_total_uncompressed_size(128)
+            .with_total_compressed_size(96)
+            .with_data_page_offset(4)
+            .with_unencoded_byte_array_data_bytes(Some(80))
+            .with_geospatial_statistics(Some(geo));
+        let rg = RowGroupMetadata::from_columns([chunk]).with_num_rows(42);
+        let props = FileProperties::new(2, 42, None, None, None);
+        let mut footer = Vec::new();
+        encode_footer_body(&mut footer, &props, &schema, &[rg], true).unwrap();
+
+        let off = locate_rg_list(&footer);
+        let mut d_rg = Decoder::new(&footer[off..]);
+        assert_eq!(d_rg.list_header().unwrap().len, 1);
+        let mut last = 0;
+        let f = d_rg.next_field(&mut last).unwrap().unwrap();
+        assert_eq!(f.id, FIELD_RG_COLUMNS);
+        assert_eq!(d_rg.list_header().unwrap().len, 1);
+        let chunk_slice = d_rg.as_slice();
+        let expected_len = generic_skip_struct(chunk_slice).unwrap();
+
+        // Tier 2 (straight-line canonical) must succeed directly.
+        let mut d_straight = Decoder::new(chunk_slice);
+        assert!(try_skip_column_chunk_straight(&mut d_straight).is_some());
+        assert_eq!(chunk_slice.len() - d_straight.remaining(), expected_len);
+
+        // Tier 1 (template record + match) must succeed on identical geometry chunks.
+        let mut d_rec = Decoder::new(chunk_slice);
+        let tmpl = skip_and_record(&mut d_rec, MAX_SKIP_DEPTH)
+            .unwrap()
+            .expect("geospatial chunk fits template");
+        assert_eq!(tmpl.len, expected_len);
+        assert_eq!(tmpl.min_depth, 4);
+        assert!(tmpl.matches(chunk_slice));
+
+        // Depth boundary: depth 4 succeeds, depth 3 hits DepthLimit identically to Decoder::skip.
+        let mut d_ok = Decoder::new(chunk_slice);
+        assert_eq!(skip_column_chunk_straight_depth(&mut d_ok, 4), Ok(()));
+        assert_eq!(chunk_slice.len() - d_ok.remaining(), expected_len);
+
+        let mut d_err = Decoder::new(chunk_slice);
+        assert_eq!(
+            skip_column_chunk_straight_depth(&mut d_err, 3),
+            Err(ThriftError::DepthLimit)
+        );
+        let mut d_gen = Decoder::new(chunk_slice);
+        assert_eq!(d_gen.skip_struct_depth(3), Err(ThriftError::DepthLimit));
     }
 }
