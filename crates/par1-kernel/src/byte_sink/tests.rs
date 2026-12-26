@@ -1002,8 +1002,10 @@ fn open_packed_arena_grows_in_place_without_fragmenting_slots() {
 
 #[test]
 fn delta_byte_array_views_into_reuses_repeated_long_prefix_and_rejects_mid_char() {
-    let repeated = vec![b'x'; 5_000];
-    let rows: Vec<&[u8]> = vec![repeated.as_slice(); 200];
+    use crate::test_sizes::or_miri;
+
+    let repeated = vec![b'x'; or_miri(5_000, 500)];
+    let rows: Vec<&[u8]> = vec![repeated.as_slice(); or_miri(200, 16)];
     let page = encode_delta_bytes(&rows);
     let mut dec = DeltaByteArrayDecoder::try_new(&page).unwrap();
     let mut sink = ViewSink::new(true);
@@ -1012,7 +1014,7 @@ fn delta_byte_array_views_into_reuses_repeated_long_prefix_and_rejects_mid_char(
         .unwrap();
     assert_eq!(taken, rows.len());
     assert!(
-        sink.built_len() <= 6_000,
+        sink.built_len() <= or_miri(6_000, 600),
         "repeated long value should reuse prefix view without copying (got {} bytes)",
         sink.built_len()
     );

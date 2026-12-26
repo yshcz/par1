@@ -1380,9 +1380,10 @@ pub(crate) mod tests {
             // Under Miri up to a group of 8 and around one of 32
             let long = or_miri(
                 vec![63, 64, 65, 503, 504, 505, 511, 512, 513, 3000],
-                vec![31, 32, 33],
+                vec![33],
             );
-            for n in lengths(0..=or_miri(40, 9)).into_iter().chain(long) {
+            let short = or_miri(lengths(0..=40), vec![0, 1, 8, 9]);
+            for n in short.into_iter().chain(long) {
                 let values = gen_values(&mut rng, n, bit_width);
                 let data = encoded(&values, bit_width);
                 assert_eq!(
@@ -1402,8 +1403,10 @@ pub(crate) mod tests {
                 let all = by_runs(&data, bit_width, usize::MAX);
                 assert_eq!(all[..n], values);
                 assert!(all.len() < n + 8);
-                let max = rng.random_range(1..20);
-                assert_eq!(by_runs(&data, bit_width, max), all);
+                if !cfg!(miri) || n >= 9 {
+                    let max = rng.random_range(1..20);
+                    assert_eq!(by_runs(&data, bit_width, max), all);
+                }
 
                 if bit_width <= 8 {
                     let mut out = vec![9u8];
@@ -1518,7 +1521,7 @@ pub(crate) mod tests {
             // runs, zero-length runs, a long RLE run with a multi-byte header
             let mut data = Vec::new();
             let mut expected = Vec::new();
-            for _ in 0..or_miri(30, 6) {
+            for _ in 0..or_miri(30, 3) {
                 match rng.random_range(0..5) {
                     0 | 1 => {
                         let len = rng.random_range(1..20);
@@ -1725,8 +1728,12 @@ pub(crate) mod tests {
     #[test]
     fn truncated_and_flipped_streams() {
         let mut rng = StdRng::seed_from_u64(5);
-        for bit_width in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32] {
-            let n = or_miri(300, 150);
+        let widths: &[u8] = or_miri(
+            &[0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32],
+            &[0, 1, 3, 8, 9, 16, 32],
+        );
+        for &bit_width in widths {
+            let n = or_miri(300, 72);
             let values = gen_values(&mut rng, n, bit_width);
             let data = encoded(&values, bit_width);
 

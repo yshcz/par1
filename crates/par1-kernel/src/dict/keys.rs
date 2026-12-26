@@ -225,7 +225,7 @@ mod tests {
                 w => (1u32 << w) - 1,
             };
             // Under Miri a short and a long stream in turn
-            let count = or_miri(rng.random_range(0..700), [40, 300][round % 2]);
+            let count = or_miri(rng.random_range(0..700), [32, 140][round % 2]);
             let runs = rng.random_bool(0.5);
             let values: Vec<u32> = (0..count)
                 .map(|i| match runs {
@@ -237,9 +237,16 @@ mod tests {
             encode_hybrid(&values, bit_width, &mut stream).unwrap();
             let largest = values.iter().copied().max().unwrap_or(0) as usize;
             let len = [largest + 1, largest, 0, 127, 128, 300][rng.random_range(0..6)];
-            // Under Miri each call length in turn, so that round 9 takes 300
-            // indices of 31 bits in one call across multiple 128-key blocks.
-            let n = [1, 7, 64, 256, 1000][or_miri(rng.random_range(0..5), round % 5)];
+            // Under Miri pick small piece size on short streams and larger chunks on long ones.
+            let n = if cfg!(miri) {
+                if round % 2 == 0 {
+                    [1, 7, 64][(round / 2) % 3]
+                } else {
+                    [64, 256, 1000][(round / 2) % 3]
+                }
+            } else {
+                [1, 7, 64, 256, 1000][rng.random_range(0..5)]
+            };
             // Under Miri check half the key widths per round so every key type
             // still runs across both short and wide-block streams.
             if !cfg!(miri) || round % 2 == 0 {

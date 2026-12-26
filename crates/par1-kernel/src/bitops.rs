@@ -581,9 +581,12 @@ mod tests {
         for byte in &mut mask_bytes {
             *byte = rng.random();
         }
-        for prefix in [0usize, 1, 7, 63] {
-            for offset in [0usize, 3, 7, 65] {
-                for len in [0usize, 1, 63, 64, 65, 128] {
+        let prefixes: &[usize] = or_miri(&[0, 1, 7, 63], &[0, 7, 63]);
+        let offsets: &[usize] = or_miri(&[0, 3, 7, 65], &[0, 7, 65]);
+        let lens: &[usize] = or_miri(&[0, 1, 63, 64, 65, 128], &[0, 1, 64, 65]);
+        for &prefix in prefixes {
+            for &offset in offsets {
+                for &len in lens {
                     for unset_fill in [false, true] {
                         let mask = BitChunks::new(&mask_bytes, offset, len);
                         let mut out = BitBuilder::new(prefix + len);

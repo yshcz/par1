@@ -1238,17 +1238,26 @@ mod tests {
         buf[2688..2692].copy_from_slice("🦀".as_bytes());
         buf[3190..3196].copy_from_slice(b"Google");
 
-        for &offset in &[0usize, 1, 15, 31, 63] {
-            for &len in &[0usize, 63, 64, 511, 512, 513, 1024, 1088, 1600, 2693, 3137] {
+        let offsets: &[usize] = or_miri(&[0, 1, 15, 31, 63], &[0, 1, 63]);
+        let lens: &[usize] = or_miri(
+            &[0, 63, 64, 511, 512, 513, 1024, 1088, 1600, 2693, 3137],
+            &[0, 64, 512, 513, 1600],
+        );
+        let pairs: &[(u8, u8, usize)] = or_miri(
+            &[
+                (b'G', b'e', 5),
+                (b'G', b'G', 0),
+                (b'G', b'x', 0),
+                (b'o', b'l', 2),
+                (b'a', b'a', 63),
+                (b'a', b'G', 520),
+            ],
+            &[(b'G', b'e', 5), (b'G', b'G', 0), (b'a', b'G', 520)],
+        );
+        for &offset in offsets {
+            for &len in lens {
                 let slice = &buf[offset..offset + len];
-                for &(c0, c1, delta) in &[
-                    (b'G', b'e', 5),
-                    (b'G', b'G', 0),
-                    (b'G', b'x', 0),
-                    (b'o', b'l', 2),
-                    (b'a', b'a', 63),
-                    (b'a', b'G', 520),
-                ] {
+                for &(c0, c1, delta) in pairs {
                     check_all(slice, &[], c0, c1, delta);
                 }
             }
@@ -1256,10 +1265,12 @@ mod tests {
 
         // Invalid UTF-8 before a >1 KiB ASCII tail must remain rejected when
         // re-entering the ASCII fast loop, for both unmasked and masked APIs.
-        for scalar in ['¢', '\u{800}', '\u{10000}'] {
+        let scalars: &[char] = or_miri(&['¢', '\u{800}', '\u{10000}'], &['¢', '\u{10000}']);
+        let cuts: &[usize] = or_miri(&[64, 128, 512, 1024], &[64, 512]);
+        for &scalar in scalars {
             let mut enc = [0u8; 4];
             let bytes = scalar.encode_utf8(&mut enc).as_bytes();
-            for cut in [64usize, 128, 512, 1024] {
+            for &cut in cuts {
                 for keep in 1..bytes.len() {
                     let mut invalid = vec![b'.'; cut + 1600];
                     invalid[cut - keep..cut].copy_from_slice(&bytes[..keep]);

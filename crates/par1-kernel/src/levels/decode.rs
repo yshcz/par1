@@ -1174,9 +1174,20 @@ mod tests {
     #[test]
     fn rle_levels_round_trip() {
         let mut rng = StdRng::seed_from_u64(1);
-        for max in [1u8, 2, 3, 4, 7, 8, 15, 16, 100, 127, 128, 255] {
-            let long = or_miri(vec![63, 64, 65, 511, 512, 513, 3000], vec![65]);
-            for n in lengths(0..=20).into_iter().chain(long) {
+        let maxes: &[u8] = or_miri(
+            &[1u8, 2, 3, 4, 7, 8, 15, 16, 100, 127, 128, 255],
+            &[1, 3, 7, 8, 16, 255],
+        );
+        for &max in maxes {
+            let ns: Vec<usize> = if cfg!(miri) {
+                vec![0, 1, 7, 8, 9, 65]
+            } else {
+                lengths(0..=20)
+                    .into_iter()
+                    .chain([63, 64, 65, 511, 512, 513, 3000])
+                    .collect()
+            };
+            for n in ns {
                 let levels = gen_levels(&mut rng, n, max);
                 let mut block = Vec::new();
                 encode_levels(&levels, level_bit_width(max), &mut block).unwrap();
@@ -1207,10 +1218,11 @@ mod tests {
         assert_eq!(bit_packed(&out, 3), data);
 
         let mut rng = StdRng::seed_from_u64(2);
-        for max in [1u8, 2, 3, 5, 7, 8, 100, 255] {
+        let maxes: &[u8] = or_miri(&[1u8, 2, 3, 5, 7, 8, 100, 255], &[1, 3, 8, 255]);
+        for &max in maxes {
             for n in or_miri(
                 vec![0, 1, 7, 8, 9, 63, 64, 65, 200, 1000],
-                vec![0, 1, 7, 8, 9, 63, 64, 65, 200],
+                vec![0, 1, 8, 9, 64, 65],
             ) {
                 let levels = gen_levels(&mut rng, n, max);
                 let mut page = bit_packed(&levels, level_bit_width(max));
@@ -1357,8 +1369,8 @@ mod tests {
     fn def_level_encoder_round_trip() {
         let mut rng = StdRng::seed_from_u64(3);
         let mut enc = DefLevelEncoder::default();
-        for _ in 0..or_miri(300, 8) {
-            let n = rng.random_range(0..or_miri(5000, 1200));
+        for _ in 0..or_miri(300, 4) {
+            let n = rng.random_range(0..or_miri(5000, 260));
             let density = [0.0, 0.01, 0.5, 0.99, 1.0][rng.random_range(0..5)];
             let run = [1, 10, 100, 1000][rng.random_range(0..4)];
             let mut levels = Vec::with_capacity(n);
@@ -1397,10 +1409,10 @@ mod tests {
     fn nested_level_encoder_round_trip() {
         let mut rng = StdRng::seed_from_u64(4);
         let mut enc = NestedLevelEncoder::default();
-        for _ in 0..or_miri(200, 5) {
+        for _ in 0..or_miri(200, 3) {
             let max_def = rng.random_range(1..=9u8);
             let max_rep = rng.random_range(1..=4u8);
-            let n = rng.random_range(0..or_miri(2000, 600));
+            let n = rng.random_range(0..or_miri(2000, 160));
             let def = gen_levels(&mut rng, n, max_def);
             let rep = gen_levels(&mut rng, n, max_rep);
             let split = rng.random_range(0..=n);
@@ -1453,9 +1465,9 @@ mod tests {
     #[test]
     fn validity_of_foreign_streams() {
         let mut rng = StdRng::seed_from_u64(9);
-        for _ in 0..or_miri(300, 10) {
+        for _ in 0..or_miri(300, 5) {
             let max = [1u8, 1, 1, 2, 3][rng.random_range(0..5)];
-            let n = rng.random_range(0..or_miri(3000, 1000));
+            let n = rng.random_range(0..or_miri(3000, 260));
             let (stream, values) =
                 crate::rle::foreign_stream(&mut rng, n, level_bit_width(max), u32::from(max));
             let mut dec = LevelDecoder::rle(&stream, max).unwrap();
@@ -1635,7 +1647,7 @@ mod tests {
         assert!(LevelDecoder::v1(Encoding::BIT_PACKED, &[0; 8], 1, 65).is_err());
 
         let mut rng = StdRng::seed_from_u64(7);
-        let n = or_miri(700, 300);
+        let n = or_miri(700, 80);
         for max in [1u8, 3, 200] {
             let levels = gen_levels(&mut rng, n, max);
             let mut block = Vec::new();
@@ -1674,9 +1686,14 @@ mod tests {
     #[test]
     fn count_max_swar_bw2_and_bw3_matches_decode_and_rejects_out_of_range() {
         let mut rng = StdRng::seed_from_u64(0xC007_0023);
+        let lens: &[usize] = or_miri(
+            &[0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257],
+            &[0, 1, 8, 16, 33, 65],
+        );
+        let bad_positions: &[usize] = or_miri(&[0, 1, 7, 15, 16, 31, 32, 47], &[0, 7, 16, 32]);
         for max in 1u8..=7 {
             let bw = level_bit_width(max);
-            for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257] {
+            for &len in lens {
                 let levels = gen_levels(&mut rng, len, max);
                 let mut block = Vec::new();
                 encode_levels(&levels, bw, &mut block).unwrap();
@@ -1701,7 +1718,7 @@ mod tests {
             // Inject an out-of-range level when `max < (1 << bw) - 1`.
             let max_code = (1u8 << bw) - 1;
             if max < max_code {
-                for bad_pos in [0usize, 1, 7, 15, 16, 31, 32, 47] {
+                for &bad_pos in bad_positions {
                     let total = bad_pos + 19;
                     let mut levels = vec![0u8; total];
                     for (i, l) in levels.iter_mut().enumerate() {

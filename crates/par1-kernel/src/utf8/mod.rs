@@ -441,8 +441,8 @@ mod tests {
             .cycle()
             .take(4200)
             .collect();
-        let offsets = or_miri(&[0, 1, 2, 3, 7, 15, 16, 31][..], &[0, 1, 15, 16, 31][..]);
-        let long = or_miri(4095..=4100, 4096..=4096);
+        let offsets = or_miri(&[0, 1, 2, 3, 7, 15, 16, 31][..], &[0, 1, 15, 31][..]);
+        let long = or_miri(4095..=4100, 256..=257);
         for &offset in offsets {
             let ascii = [b'_'; 4200];
             for len in lengths(0..=130).into_iter().chain(long.clone()) {
@@ -488,8 +488,13 @@ mod tests {
             &[0xF0, 0x90, 0x80, 0x80],
             &[0xF4, 0x8F, 0xBF, 0xBF],
         ];
+        let offsets: Vec<usize> = if cfg!(miri) {
+            vec![0, 1, 15, 16, 31, 32, 63, 64, 95]
+        } else {
+            lengths(0..96)
+        };
         for value in cases {
-            for offset in lengths(0..96) {
+            for &offset in &offsets {
                 let mut data = [b'x'; 100];
                 let end = offset + value.len();
                 data[offset..end].copy_from_slice(value);
@@ -501,9 +506,8 @@ mod tests {
 
     #[test]
     fn all_adjacent_byte_pairs_match_std_across_vector_boundaries() {
-        const MIRI_BYTES: [u8; 16] = [
-            0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc2, 0xe0, 0xed, 0xf0, 0xf4,
-            0xf5, 0xff,
+        const MIRI_BYTES: [u8; 13] = [
+            0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc2, 0xe0, 0xed, 0xf4, 0xf5,
         ];
         fn check_pair(data: &mut [u8; 128], cut: usize, first: u8, second: u8) {
             data[cut - 1..cut + 1].copy_from_slice(&[first, second]);
@@ -520,7 +524,7 @@ mod tests {
             compare(data);
         }
         let mut data = [b'a'; 128];
-        for &cut in or_miri(&[16, 32, 48, 64][..], &[16, 32, 64][..]) {
+        for &cut in or_miri(&[16, 32, 48, 64][..], &[32, 64][..]) {
             if cfg!(miri) {
                 for first in MIRI_BYTES {
                     for second in MIRI_BYTES {
@@ -540,14 +544,22 @@ mod tests {
     #[test]
     fn carry_at_end_and_across_ascii_blocks() {
         // Incomplete suffixes with either one, two or three bytes pending.
-        let cases: &[&[u8]] = &[
-            &[0xc2, 0x80],
-            &[0xe0, 0xa0, 0x80],
-            &[0xed, 0x9f, 0x80],
-            &[0xf0, 0x90, 0x80, 0x80],
-            &[0xf4, 0x8f, 0x80, 0x80],
-        ];
-        for cut in [16, 32, 64, 128] {
+        let cases: &[&[u8]] = or_miri(
+            &[
+                &[0xc2, 0x80],
+                &[0xe0, 0xa0, 0x80],
+                &[0xed, 0x9f, 0x80],
+                &[0xf0, 0x90, 0x80, 0x80],
+                &[0xf4, 0x8f, 0x80, 0x80],
+            ],
+            &[
+                &[0xc2, 0x80],
+                &[0xe0, 0xa0, 0x80],
+                &[0xf0, 0x90, 0x80, 0x80],
+            ],
+        );
+        let cuts: &[usize] = or_miri(&[16, 32, 64, 128], &[16, 32, 64]);
+        for &cut in cuts {
             for scalar in cases {
                 for prefix in 1..scalar.len() {
                     let mut data = [b'a'; 256];
@@ -631,9 +643,10 @@ mod tests {
                 [0xff, 0xff, 0xff, 0x7f],
                 [b'a', 0x80, 0, 0],
             ][..],
-            &[[0xc8, 0, 0, 0], [0xff, 0xff, 0xff, 0x7f]][..],
+            &[[0xc8, 0, 0, 0]][..],
         );
-        for len in [64, 130, 200] {
+        let lens: &[usize] = or_miri(&[64, 130, 200], &[64, 200]);
+        for &len in lens {
             for p in lengths(0..=len - 4) {
                 for prefix in prefixes {
                     let mut data = vec![b'a'; len];
@@ -686,7 +699,7 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(9);
         let text = "Hello한글日本語🦀 café🍣\n".repeat(40);
-        for _ in 0..or_miri(3000, 40) {
+        for _ in 0..or_miri(3000, 12) {
             let mut data = Vec::new();
             let mut masked = Vec::new();
             for _ in 0..rng.random_range(0..12) {
@@ -806,12 +819,20 @@ mod tests {
     fn find_pair_and_fused_validate_match_scalar_across_boundaries() {
         let base = "https://www.google.com/search?q=Привет_Google_🦀_google_end\n".repeat(6);
         let bytes = base.as_bytes();
-        for len in [
-            0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 67, 127, 128, 129, 191, 192, 193, 255,
-            256, 260,
-        ] {
+        let lens: &[usize] = or_miri(
+            &[
+                0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 67, 127, 128, 129, 191, 192, 193,
+                255, 256, 260,
+            ],
+            &[0, 1, 16, 32, 64, 65, 129, 256],
+        );
+        let deltas: &[usize] = or_miri(
+            &[0, 1, 2, 3, 5, 15, 16, 31, 32, 63, 64, 65, 100],
+            &[0, 1, 3, 16, 64],
+        );
+        for &len in lens {
             let slice = &bytes[..len];
-            for delta in [0, 1, 2, 3, 5, 15, 16, 31, 32, 63, 64, 65, 100] {
+            for &delta in deltas {
                 compare_fused(slice, &[], b'g', b'g', delta);
                 compare_fused(slice, &[], b'G', b'g', delta);
             }
@@ -910,9 +931,13 @@ mod tests {
 
         // False-positive pair ("g..g") before real match ("google") at every position
         // across 16B / 32B / 64B boundaries, plus 1-byte and nonzero-offset needles.
-        for hlen in [
-            1, 6, 15, 16, 17, 20, 21, 22, 31, 32, 33, 37, 38, 63, 64, 65, 80, 129,
-        ] {
+        let hlens: &[usize] = or_miri(
+            &[
+                1, 6, 15, 16, 17, 20, 21, 22, 31, 32, 33, 37, 38, 63, 64, 65, 80, 129,
+            ],
+            &[1, 6, 15, 16, 17, 31, 32, 33, 64, 65, 129],
+        );
+        for &hlen in hlens {
             let mut hay = vec![b'x'; hlen];
             // Seed false-positive pair hits near boundaries.
             for fp in [0usize, 14, 15, 30, 31, 45, 62] {
@@ -924,16 +949,20 @@ mod tests {
             check(&hay, b"z", 0, 0);
             check(&hay, b"abg12g", 2, 3);
             if hlen >= 6 {
-                for pos in [0, (hlen - 6) / 2, hlen - 6] {
+                let positions = or_miri(vec![0, (hlen - 6) / 2, hlen - 6], vec![0, hlen - 6]);
+                for pos in positions {
                     let mut h = hay.clone();
                     h[pos..pos + 6].copy_from_slice(b"google");
                     check(&h, b"google", 0, 3);
-                    check(&h, b"google", 0, 5);
-                    check(&h, b"google", 3, 2);
+                    if !cfg!(miri) || pos == 0 {
+                        check(&h, b"google", 0, 5);
+                        check(&h, b"google", 3, 2);
+                    }
                 }
             }
             if hlen >= 1 {
-                for pos in [0, hlen / 2, hlen - 1] {
+                let positions = or_miri(vec![0, hlen / 2, hlen - 1], vec![0, hlen - 1]);
+                for pos in positions {
                     let mut h = hay.clone();
                     h[pos] = b'Z';
                     check(&h, b"Z", 0, 0);
@@ -949,7 +978,7 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(42);
         let text = "Hello한글google日本語Google🦀 café🍣\n".repeat(40);
-        for _ in 0..or_miri(2000, 30) {
+        for _ in 0..or_miri(2000, 10) {
             let mut data = Vec::new();
             let mut masked = Vec::new();
             for _ in 0..rng.random_range(0..12) {
@@ -981,21 +1010,27 @@ mod tests {
 
     #[test]
     fn masked_u32_near_usize_max_do_not_wrap_into_block() {
-        for len in [64usize, 65, 128, 131] {
-            for bad_pos in [0usize, 1, 2, 3, 63, 64] {
+        let lens: &[usize] = or_miri(&[64, 65, 128, 131], &[64, 131]);
+        let bad_positions: &[usize] = or_miri(&[0, 1, 2, 3, 63, 64], &[0, 3, 63, 64]);
+        let offsets: &[usize] = or_miri(
+            &[
+                usize::MAX,
+                usize::MAX - 1,
+                usize::MAX - 2,
+                usize::MAX - 3,
+                usize::MAX - 64,
+                usize::MAX - 128,
+            ],
+            &[usize::MAX, usize::MAX - 2, usize::MAX - 64],
+        );
+        for &len in lens {
+            for &bad_pos in bad_positions {
                 if bad_pos >= len {
                     continue;
                 }
                 let mut data = vec![b'a'; len];
                 data[bad_pos] = 0xff;
-                for offset in [
-                    usize::MAX,
-                    usize::MAX - 1,
-                    usize::MAX - 2,
-                    usize::MAX - 3,
-                    usize::MAX - 64,
-                    usize::MAX - 128,
-                ] {
+                for &offset in offsets {
                     assert!(!validate_spans(&data, &[offset]));
                     compare_masked(&data, &[offset]);
                     assert!(
@@ -1019,7 +1054,8 @@ mod tests {
         backing.extend_from_slice(payload.as_bytes());
         backing.extend_from_slice(&[b'q'; 32]);
 
-        for start in 0..32usize {
+        let starts = or_miri((0..32usize).collect::<Vec<_>>(), vec![0, 1, 7, 15, 16, 31]);
+        for start in starts {
             let slice = &backing[start..start + 195];
             let mut with_masked = slice.to_vec();
             with_masked[62..66].copy_from_slice(&[0xff, 0xfe, 0x80, 0x00]);

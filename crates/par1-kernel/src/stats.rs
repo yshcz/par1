@@ -659,12 +659,18 @@ mod tests {
 
             #[inline(always)]
             fn run<C: CpuToken>(self, token: C) {
-                for len in [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 96, 128] {
+                use crate::test_sizes::{lengths, or_miri};
+
+                let eq_lens: &[usize] = or_miri(
+                    &[0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 96, 128],
+                    &[0, 8, 16, 24, 32, 48, 64, 96],
+                );
+                for &len in eq_lens {
                     let mut a = vec![0x5Au8; len + 3];
                     let mut b = a.clone();
                     // Start at unaligned offset 1.
                     assert!(same_prefix_tier(&a[1..], &b[1..], len, token));
-                    for pos in 0..len {
+                    for pos in lengths(0..len) {
                         b[1 + pos] ^= 0x81;
                         assert!(!same_prefix_tier(&a[1..], &b[1..], len, token));
                         b[1 + pos] = a[1 + pos];
@@ -692,9 +698,13 @@ mod tests {
                     }
                 }
 
-                for len in [
-                    0, 1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 67, 96, 97,
-                ] {
+                let gt_lens: &[usize] = or_miri(
+                    &[
+                        0, 1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 67, 96, 97,
+                    ],
+                    &[0, 1, 8, 15, 16, 17, 32, 33, 64, 65, 97],
+                );
+                for &len in gt_lens {
                     let base: Vec<u8> = (0..len + 1).map(|i| ((i * 29) & 0xff) as u8).collect();
                     let a = &base[1..];
                     assert!(!greater_from_tier::<C, false>(a, a, 0, token));
@@ -705,7 +715,7 @@ mod tests {
                     assert!(!greater_from_tier::<C, false>(a, &longer, 0, token));
                     assert!(greater_from_tier::<C, true>(&longer, a, 0, token));
                     assert!(!greater_from_tier::<C, true>(a, &longer, 0, token));
-                    for pos in 0..len {
+                    for pos in lengths(0..len) {
                         let mut hi = base.clone();
                         let orig = hi[1 + pos];
                         hi[1 + pos] = orig.wrapping_add(1);

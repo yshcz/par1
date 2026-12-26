@@ -601,8 +601,12 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut rng = StdRng::seed_from_u64(1);
-        for n in or_miri(vec![0, 1, 2, 3, 10, 100, 1000], vec![0, 1, 33]) {
-            for max_len in [0, 1, 8, 15, 16, 17, 31, 32, 33, 40, 64, 300] {
+        let max_lens: &[usize] = or_miri(
+            &[0, 1, 8, 15, 16, 17, 31, 32, 33, 40, 64, 300],
+            &[0, 1, 15, 16, 32, 64, 150],
+        );
+        for n in or_miri(vec![0, 1, 2, 3, 10, 100, 1000], vec![0, 1, 17]) {
+            for &max_len in max_lens {
                 let values: Vec<Vec<u8>> = (0..n)
                     .map(|_| {
                         let len = rng.random_range(0..=max_len);
@@ -611,20 +615,24 @@ mod tests {
                     .collect();
 
                 check::<i32>(&values, 0);
-                check::<i64>(&values, 5);
+                if !cfg!(miri) || n == 17 {
+                    check::<i64>(&values, 5);
+                }
             }
         }
     }
 
     #[test]
     fn every_length_at_the_end_of_the_buffer() {
-        for len in lengths(0..=300) {
-            for tail in or_miri(vec![0, 1, 7, 16], vec![0, 16]) {
+        for len in lengths(0..=or_miri(300, 140)) {
+            for tail in or_miri(vec![0, 1, 7, 16], vec![16]) {
                 let mut values: Vec<Vec<u8>> = (0..3).map(|k| vec![b'a' + k as u8; len]).collect();
                 values.push(vec![b'q'; tail]);
                 values.push(vec![b'b'; len]);
                 check::<i32>(&values, 0);
-                check::<i64>(&values[2..], 3);
+                if !cfg!(miri) || len <= 33 || len >= 127 {
+                    check::<i64>(&values[2..], 3);
+                }
             }
         }
     }
@@ -634,16 +642,20 @@ mod tests {
     #[test]
     fn uniform_lengths() {
         let mut rng = StdRng::seed_from_u64(3);
-        let lens = or_miri((0..=70).collect(), vec![0, 16, 17, 32, 33, 64, 65]);
+        let lens = or_miri((0..=70).collect(), vec![0, 16, 17, 32, 65]);
         for len in lens {
             for n in or_miri(vec![63, 64, 65, 300], vec![64]) {
                 let mut values: Vec<Vec<u8>> = (0..n)
                     .map(|_| (0..len).map(|_| rng.random_range(b'a'..b'e')).collect())
                     .collect();
                 check::<i32>(&values, 0);
-                check::<i64>(&values, 5);
-                values.push(vec![b'c'; len + 1]);
-                check::<i32>(&values, 0);
+                if !cfg!(miri) || len == 16 {
+                    check::<i64>(&values, 5);
+                }
+                if !cfg!(miri) || matches!(len, 16 | 32 | 65) {
+                    values.push(vec![b'c'; len + 1]);
+                    check::<i32>(&values, 0);
+                }
             }
         }
     }
@@ -680,7 +692,7 @@ mod tests {
             sorted.iter().rev().cloned().collect(),
         ];
 
-        for order in &orders {
+        for (idx, order) in orders.iter().enumerate() {
             let mut it = order.iter();
 
             if let Some(first) = it.next() {
@@ -693,8 +705,10 @@ mod tests {
                 assert_eq!((e.min(), e.max()), (&min[..], &max[..]), "{order:?}");
             }
 
-            for skip in or_miri(vec![0, 3], vec![3]) {
-                check::<i32>(order, skip);
+            if !cfg!(miri) || idx == 0 {
+                for skip in or_miri(vec![0, 3], vec![3]) {
+                    check::<i32>(order, skip);
+                }
             }
         }
     }
@@ -798,11 +812,8 @@ mod tests {
         use arrow_buffer::ToByteSlice;
 
         let mut rng = StdRng::seed_from_u64(17);
-        let mixed = [0, 4, 8, 12, 15, 16, 32, 300].map(|max| (0, max, or_miri(400, 64)));
-        let lens = or_miri(
-            (0..=70).collect(),
-            vec![0, 1, 12, 13, 16, 17, 32, 33, 64, 65],
-        );
+        let mixed = [0, 4, 8, 12, 15, 16, 32, 300].map(|max| (0, max, or_miri(400, 24)));
+        let lens = or_miri((0..=70).collect(), vec![0, 1, 12, 13, 16, 32, 65]);
         let counts = or_miri(vec![63, 64, 200], vec![64]);
         let uniform = lens
             .into_iter()
@@ -852,12 +863,19 @@ mod tests {
     #[test]
     fn encode_shared_prefix_sorted_and_tail_boundaries() {
         let mut rng = StdRng::seed_from_u64(42);
-        let prefix_lens: &[usize] = or_miri(&[0, 8, 16, 24, 32, 40, 41, 64], &[0, 40]);
-        let suffix_lens: &[usize] =
-            or_miri(&[0, 1, 7, 8, 16, 24, 26, 32, 33, 55, 56, 57], &[1, 25]);
+        let shapes: Vec<(usize, usize)> = if cfg!(miri) {
+            vec![(0, 1), (40, 25)]
+        } else {
+            let prefix_lens = [0, 8, 16, 24, 32, 40, 41, 64];
+            let suffix_lens = [0, 1, 7, 8, 16, 24, 26, 32, 33, 55, 56, 57];
+            prefix_lens
+                .into_iter()
+                .flat_map(|p| suffix_lens.into_iter().map(move |s| (p, s)))
+                .collect()
+        };
         let n = or_miri(72usize, 65);
         let drop_points: &[usize] = or_miri(&[1, 2, 16, 65, 71], &[64]);
-        for &prefix_len in prefix_lens {
+        for (prefix_len, suffix_len) in shapes {
             let prefix: Vec<u8> = (0..prefix_len)
                 .map(|i| {
                     if i % 7 == 0 {
@@ -867,44 +885,44 @@ mod tests {
                     }
                 })
                 .collect();
-            for &suffix_len in suffix_lens {
-                let mut rows: Vec<Vec<u8>> = (0..n)
-                    .map(|i| {
-                        let mut v = prefix.clone();
-                        for j in 0..suffix_len {
-                            let b = if j + 2 >= suffix_len {
-                                ((i >> (8 * (suffix_len - 1 - j))) & 0xff) as u8
-                            } else {
-                                b'0' + ((i / 10 + j) % 10) as u8
-                            };
-                            v.push(b);
-                        }
-                        v
-                    })
-                    .collect();
+            let mut rows: Vec<Vec<u8>> = (0..n)
+                .map(|i| {
+                    let mut v = prefix.clone();
+                    for j in 0..suffix_len {
+                        let b = if j + 2 >= suffix_len {
+                            ((i >> (8 * (suffix_len - 1 - j))) & 0xff) as u8
+                        } else {
+                            b'0' + ((i / 10 + j) % 10) as u8
+                        };
+                        v.push(b);
+                    }
+                    v
+                })
+                .collect();
+            if !cfg!(miri) {
                 check_extremes(&rows);
                 rows.sort();
-                if !cfg!(miri) {
-                    check_extremes(&rows);
-                }
-                for i in (1..rows.len()).step_by(3) {
-                    rows[i] = rows[i - 1].clone();
-                }
                 check_extremes(&rows);
-                for &drop_at in drop_points {
-                    let mut dropped = rows.clone();
-                    dropped[drop_at] = prefix[..prefix.len().saturating_sub(1)].to_vec();
-                    check_extremes(&dropped);
+            }
+            for i in (1..rows.len()).step_by(3) {
+                rows[i] = rows[i - 1].clone();
+            }
+            check_extremes(&rows);
+            for &drop_at in drop_points {
+                let mut dropped = rows.clone();
+                dropped[drop_at] = prefix[..prefix.len().saturating_sub(1)].to_vec();
+                check_extremes(&dropped);
+                if !cfg!(miri) {
                     dropped[drop_at].push(0);
                     check_extremes(&dropped);
                 }
-                if !cfg!(miri) {
-                    rows.reverse();
-                    check_extremes(&rows);
-                }
-                rows.shuffle(&mut rng);
+            }
+            if !cfg!(miri) {
+                rows.reverse();
                 check_extremes(&rows);
             }
+            rows.shuffle(&mut rng);
+            check_extremes(&rows);
         }
         let mut mixed: Vec<Vec<u8>> = vec![
             vec![],

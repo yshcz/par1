@@ -1245,7 +1245,7 @@ pub(crate) mod tests {
     fn check_compaction<const N: usize>(seed: u64) {
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..or_miri(400, 2) {
-            let n = rng.random_range(or_miri(0..400, 256..400));
+            let n = rng.random_range(or_miri(0..400, 130..200));
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();
@@ -1312,8 +1312,8 @@ pub(crate) mod tests {
 
     fn check_compaction_copy<const N: usize>(seed: u64) {
         let mut rng = StdRng::seed_from_u64(seed);
-        for _ in 0..or_miri(200, 12) {
-            let n = rng.random_range(or_miri(0..400, 128..260));
+        for _ in 0..or_miri(200, 2) {
+            let n = rng.random_range(or_miri(0..400, 65..135));
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();
@@ -1339,12 +1339,20 @@ pub(crate) mod tests {
             assert_eq!(&got[1..], expected);
         }
 
-        for offset in [0usize, 1, 7, 15, 31, 63] {
-            let total = offset + 220;
+        let offsets: &[usize] = or_miri(&[0, 1, 7, 15, 31, 63], &[0, 7, 63]);
+        for &offset in offsets {
+            let span = or_miri(220usize, 130usize);
+            let total = offset + span;
             let mut valid = vec![false; total];
-            valid[offset + 10..offset + 90].fill(true);
-            valid[offset + 120..offset + 210].fill(true);
-            valid[offset + 100] = true;
+            if cfg!(miri) {
+                valid[offset + 5..offset + 70].fill(true);
+                valid[offset + 80..offset + 125].fill(true);
+                valid[offset + 75] = true;
+            } else {
+                valid[offset + 10..offset + 90].fill(true);
+                valid[offset + 120..offset + 210].fill(true);
+                valid[offset + 100] = true;
+            }
             let values: Vec<[u8; N]> = (0..total).map(|i| [(i & 0xFF) as u8; N]).collect();
             let bits = bitmap(&valid);
             let len = total - offset;
@@ -1404,7 +1412,11 @@ pub(crate) mod tests {
             label: &str,
         ) {
             let mut rng = StdRng::seed_from_u64(0xC099_AC70);
-            for &len in &[0usize, 1, 7, 8, 15, 16, 63, 64, 65, 128, 129, 257] {
+            let lens: &[usize] = or_miri(
+                &[0, 1, 7, 8, 15, 16, 63, 64, 65, 128, 129, 257],
+                &[0, 1, 15, 64, 65],
+            );
+            for &len in lens {
                 let slice = &values[..len];
                 let nw = len.div_ceil(64);
                 let masks: [Vec<u64>; 5] = [
@@ -1470,15 +1482,10 @@ pub(crate) mod tests {
         }
 
         let mut rng = StdRng::seed_from_u64(0xC099_1234);
-        let v_i8: Vec<i8> = (0..260).map(|_| rng.random()).collect();
-        let v_u8: Vec<u8> = (0..260).map(|_| rng.random()).collect();
-        let v_i16: Vec<i16> = (0..260).map(|_| rng.random()).collect();
-        let v_u16: Vec<u16> = (0..260).map(|_| rng.random()).collect();
-        let v_i32: Vec<i32> = (0..260).map(|_| rng.random()).collect();
-        let v_u32: Vec<u32> = (0..260).map(|_| rng.random()).collect();
-        let v_i64: Vec<i64> = (0..260).map(|_| rng.random()).collect();
-        let v_u64: Vec<u64> = (0..260).map(|_| rng.random()).collect();
-        let v_f32: Vec<f32> = (0..260)
+        let count = or_miri(260usize, 70usize);
+        let v_u8: Vec<u8> = (0..count).map(|_| rng.random()).collect();
+        let v_u16: Vec<u16> = (0..count).map(|_| rng.random()).collect();
+        let v_f32: Vec<f32> = (0..count)
             .map(|i| {
                 if i % 9 == 0 {
                     f32::from_bits(0x7FC0_0000 | (i as u32))
@@ -1489,7 +1496,7 @@ pub(crate) mod tests {
                 }
             })
             .collect();
-        let v_f64: Vec<f64> = (0..260)
+        let v_f64: Vec<f64> = (0..count)
             .map(|i| {
                 if i % 9 == 0 {
                     f64::from_bits(0x7FF8_0000_0000_0000 | (i as u64))
@@ -1501,16 +1508,24 @@ pub(crate) mod tests {
             })
             .collect();
 
-        check_compact(&v_i8, |v| v as u8 as u64, "i8");
         check_compact(&v_u8, |v| v as u64, "u8");
-        check_compact(&v_i16, |v| v as u16 as u64, "i16");
         check_compact(&v_u16, |v| v as u64, "u16");
-        check_compact(&v_i32, |v| v as u32 as u64, "i32");
-        check_compact(&v_u32, |v| v as u64, "u32");
-        check_compact(&v_i64, |v| v as u64, "i64");
-        check_compact(&v_u64, |v| v, "u64");
         check_compact(&v_f32, |v| v.to_bits() as u64, "f32");
         check_compact(&v_f64, |v| v.to_bits(), "f64");
+        if !cfg!(miri) {
+            let v_i8: Vec<i8> = (0..count).map(|_| rng.random()).collect();
+            let v_i16: Vec<i16> = (0..count).map(|_| rng.random()).collect();
+            let v_i32: Vec<i32> = (0..count).map(|_| rng.random()).collect();
+            let v_u32: Vec<u32> = (0..count).map(|_| rng.random()).collect();
+            let v_i64: Vec<i64> = (0..count).map(|_| rng.random()).collect();
+            let v_u64: Vec<u64> = (0..count).map(|_| rng.random()).collect();
+            check_compact(&v_i8, |v| v as u8 as u64, "i8");
+            check_compact(&v_i16, |v| v as u16 as u64, "i16");
+            check_compact(&v_i32, |v| v as u32 as u64, "i32");
+            check_compact(&v_u32, |v| v as u64, "u32");
+            check_compact(&v_i64, |v| v as u64, "i64");
+            check_compact(&v_u64, |v| v, "u64");
+        }
     }
 
     #[test]

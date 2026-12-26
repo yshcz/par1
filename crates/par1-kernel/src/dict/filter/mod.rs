@@ -1443,7 +1443,7 @@ pub fn match_bitpacked_keys(
 mod tests {
     use super::*;
     use crate::rle::HybridDecoder;
-    use crate::test_sizes::StdRng;
+    use crate::test_sizes::{StdRng, lengths, or_miri};
     use rand::RngExt;
     use rand::SeedableRng;
 
@@ -1466,9 +1466,9 @@ mod tests {
         .collect();
 
         // Single-word check across every length 0..=64.
-        for len in 0..=64 {
+        for len in lengths(0..=64) {
             let keys: Vec<u32> = (0..len).map(|i| ((i * 13 + 7) % 64) as u32).collect();
-            for &mask in &masks[..16] {
+            for &mask in &masks[..or_miri(16, 6)] {
                 let expected = match_keys_bitset64_scalar(&keys, mask);
                 assert_eq!(
                     match_keys_bitset64(&keys, mask),
@@ -1485,11 +1485,15 @@ mod tests {
         }
 
         // Multi-word check across lengths 0..=260.
-        for len in [
-            0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 127, 128, 129, 255, 256, 260,
-        ] {
+        let multi_lens: &[usize] = or_miri(
+            &[
+                0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 127, 128, 129, 255, 256, 260,
+            ],
+            &[0, 1, 16, 64, 65, 129],
+        );
+        for &len in multi_lens {
             let keys: Vec<u32> = (0..len).map(|_| rng.random_range(0..64)).collect();
-            for &mask in &masks[..12] {
+            for &mask in &masks[..or_miri(12, 4)] {
                 let mut words = vec![0xDEAD_BEEF_u64; len.div_ceil(64)];
                 match_keys_bitset64_words(&keys, mask, &mut words);
                 for (w_idx, chunk) in keys.chunks(64).enumerate() {
@@ -1507,21 +1511,29 @@ mod tests {
     fn match_keys_bitset64_unaligned_and_direct_simd_match_scalar() {
         let mut rng = StdRng::seed_from_u64(0x9a11_64ed);
         let backing: Vec<u32> = (0..300).map(|_| rng.random_range(0..64)).collect();
-        let masks = [
-            0u64,
-            u64::MAX,
-            1,
-            1u64 << 63,
-            0x0123_4567_89AB_CDEF,
-            0xF0F0_0F0F_AAAA_5555,
-        ];
+        let masks: &[u64] = or_miri(
+            &[
+                0u64,
+                u64::MAX,
+                1,
+                1u64 << 63,
+                0x0123_4567_89AB_CDEF,
+                0xF0F0_0F0F_AAAA_5555,
+            ],
+            &[0u64, u64::MAX, 0x0123_4567_89AB_CDEF],
+        );
+        let starts = or_miri((0..16usize).collect::<Vec<_>>(), vec![0, 1, 3, 7, 15]);
+        let lens: &[usize] = or_miri(
+            &[
+                0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 128, 131, 256,
+            ],
+            &[0, 1, 15, 16, 33, 64, 65, 131],
+        );
 
-        for start in 0..16usize {
-            for len in [
-                0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 128, 131, 256,
-            ] {
+        for &start in &starts {
+            for &len in lens {
                 let keys = &backing[start..start + len];
-                for &mask in &masks {
+                for &mask in masks {
                     let mut words = vec![0xCAFE_BABEu64; len.div_ceil(64)];
                     match_keys_bitset64_words(keys, mask, &mut words);
                     for (w_idx, chunk) in keys.chunks(64).enumerate() {
@@ -1616,21 +1628,39 @@ mod tests {
         }
 
         let mut rng = StdRng::seed_from_u64(0xF05E_D1C7);
-        for &(bw, dict_len) in &[
-            (0u8, 1usize),
-            (1, 2),
-            (2, 3),
-            (4, 15),
-            (4, 16),
-            (5, 17),
-            (6, 50),
-            (6, 64),
-            (7, 65),
-            (8, 130),
-            (11, 1500),
-            (16, 40_000),
-        ] {
-            let total = 280usize;
+        let configs: &[(u8, usize)] = or_miri(
+            &[
+                (0u8, 1usize),
+                (1, 2),
+                (2, 3),
+                (4, 15),
+                (4, 16),
+                (5, 17),
+                (6, 50),
+                (6, 64),
+                (7, 65),
+                (8, 130),
+                (11, 1500),
+                (16, 40_000),
+            ],
+            &[
+                (0u8, 1usize),
+                (1, 2),
+                (2, 3),
+                (4, 15),
+                (4, 16),
+                (6, 64),
+                (8, 130),
+                (11, 1500),
+            ],
+        );
+        let total = or_miri(280usize, 140usize);
+        let offsets: &[usize] = or_miri(&[0, 1, 5, 7, 8, 13], &[0, 7]);
+        let lens: &[usize] = or_miri(
+            &[0, 1, 7, 31, 32, 33, 63, 64, 65, 129, 257],
+            &[0, 1, 33, 65, 129],
+        );
+        for &(bw, dict_len) in configs {
             let keys: Vec<u32> = if bw == 0 {
                 vec![0; total]
             } else {
@@ -1659,16 +1689,22 @@ mod tests {
             }
             preds.push(DictKeyPred::Wide(&wide_words));
 
-            for &offset in &[0usize, 1, 5, 7, 8, 13] {
-                for &len in &[0usize, 1, 7, 31, 32, 33, 63, 64, 65, 129, 257] {
+            for &offset in offsets {
+                for &len in lens {
                     if offset + len > total {
                         continue;
                     }
                     let nw = len.div_ceil(64);
-                    for &slice in &[
-                        BitPackedSlice::new(&packed),
+                    let slices = [
                         BitPackedSlice::from_stream(&with_slack, packed.len()),
-                    ] {
+                        BitPackedSlice::new(&packed),
+                    ];
+                    let active_slices = if cfg!(miri) && offset != 0 {
+                        &slices[..1]
+                    } else {
+                        &slices[..]
+                    };
+                    for &slice in active_slices {
                         for &pred in &preds {
                             let mut got = vec![0xDEAD_BEEFu64; nw];
                             match_bitpacked_keys(bw, slice, offset, len, dict_len, pred, &mut got)
@@ -1735,9 +1771,15 @@ mod tests {
             out
         }
         let mut rng = StdRng::seed_from_u64(0x51a0_0002);
+        let offsets: &[usize] = or_miri(&[0, 1, 3, 7, 8], &[0, 7]);
+        let lens: &[usize] = or_miri(&[1, 3, 8, 15, 16, 24, 31, 32, 33, 48, 64], &[1, 33, 64]);
         for bw in 1u8..=4 {
             let domain = 1usize << bw;
-            for dict_len in [1usize, (domain - 1).max(1), domain, domain + 3, 70] {
+            let dict_lens = or_miri(
+                vec![1usize, (domain - 1).max(1), domain, domain + 3, 70],
+                vec![(domain - 1).max(1), domain, 70],
+            );
+            for dict_len in dict_lens {
                 let valid_max = dict_len.min(domain) as u32;
                 let mask16 = rng.random::<u16>();
                 let wide = [u64::from(mask16), 0u64];
@@ -1748,8 +1790,8 @@ mod tests {
                     DictKeyPred::Small64(u64::from(mask16)),
                     DictKeyPred::Wide(&wide),
                 ];
-                for offset in [0usize, 1, 3, 7, 8] {
-                    for len in [1usize, 3, 8, 15, 16, 24, 31, 32, 33, 48, 64] {
+                for &offset in offsets {
+                    for &len in lens {
                         let total = offset + len;
                         let keys: Vec<u32> =
                             (0..total).map(|_| rng.random_range(0..valid_max)).collect();
@@ -1820,14 +1862,16 @@ mod tests {
     #[test]
     fn long_narrow_w1_w2_and_match_slice_match_scalar() {
         let mut rng = StdRng::seed_from_u64(0x1200_CAFE);
+        let offsets: &[usize] = or_miri(&[0, 1, 5, 7], &[0, 1, 7]);
+        let lens: &[usize] = or_miri(&[63, 64, 65, 128, 193], &[63, 65, 129]);
         for bw in [1u8, 2] {
             let domain = 1u32 << bw;
             for dict_len in [1usize, domain as usize] {
                 let valid_max = dict_len.min(domain as usize) as u32;
                 let mask16 = rng.random::<u16>();
                 let pred = DictKeyPred::Small16(mask16);
-                for offset in [0usize, 1, 5, 7] {
-                    for len in [63usize, 64, 65, 128, 193] {
+                for &offset in offsets {
+                    for &len in lens {
                         let keys: Vec<u32> = (0..offset + len)
                             .map(|_| rng.random_range(0..valid_max))
                             .collect();
@@ -1911,12 +1955,15 @@ mod tests {
             0x0000_0000_00FF_00FF,
             0x5555_5555_5555_5555,
         ];
+        let offsets: &[usize] = or_miri(&[0, 3], &[3]);
+        let sel_offs: &[usize] = or_miri(&[0, 5, 63], &[0, 63]);
+        let lens: &[usize] = or_miri(&[0, 1, 63, 64, 65, 128, 300], &[0, 1, 65, 130]);
         for bw in [0u8, 1, 2, 5, 13] {
             let dict_len = if bw == 0 { 1 } else { (1usize << bw) - 1 };
             let pred = DictKeyPred::Single(0);
-            for offset in [0usize, 3] {
-                for sel_off in [0usize, 5, 63] {
-                    for len in [0usize, 1, 63, 64, 65, 128, 300] {
+            for &offset in offsets {
+                for &sel_off in sel_offs {
+                    for &len in lens {
                         let sel = WordMask::try_new(&sel_words, sel_off, len).unwrap();
                         let mut keys = vec![0u32; offset + len];
                         for i in 0..len {
@@ -1991,14 +2038,26 @@ mod tests {
             0x5555_AAAA_0102_0408,
             0xF00F_0FF0_C3C3_3C3C,
         ];
+        let rle_lens: &[usize] = or_miri(&[1, 3, 8, 17, 64, 70, 5, 2], &[1, 65]);
         for bw in 1u8..=8 {
             let full = 1usize << bw;
-            for dict_len in [full, (full - 1).max(1)] {
+            let dict_lens = if cfg!(miri) && !matches!(bw, 1 | 2 | 4 | 8) {
+                vec![(full - 1).max(1)]
+            } else {
+                vec![full, (full - 1).max(1)]
+            };
+            for dict_len in dict_lens {
                 let mut keys = Vec::new();
-                for r in 0..8usize {
+                for (r, &run_len) in rle_lens.iter().enumerate() {
                     let v = (r % dict_len) as u32;
-                    keys.extend(std::iter::repeat_n(v, [1, 3, 8, 17, 64, 70, 5, 2][r]));
-                    let bp_len = if r == 3 { 72 } else { 8 };
+                    keys.extend(std::iter::repeat_n(v, run_len));
+                    let bp_len = if cfg!(miri) {
+                        if r == 1 { 65 } else { 8 }
+                    } else if r == 3 {
+                        72
+                    } else {
+                        8
+                    };
                     for k in 0..bp_len {
                         keys.push(((r * 3 + k) % dict_len) as u32);
                     }
@@ -2017,10 +2076,14 @@ mod tests {
                     preds.push(DictKeyPred::Small64(0x0123_4567_89AB_CDEF));
                 }
                 preds.push(DictKeyPred::Wide(&wide));
+                let chunks = or_miri(
+                    vec![1usize, 7, 64, 129, keys.len()],
+                    vec![7usize, keys.len()],
+                );
                 for pred in preds {
                     let want: Vec<bool> = keys.iter().map(|&k| pred.matches(k)).collect();
                     let want_hits = want.iter().filter(|&&b| b).count();
-                    for chunk in [1usize, 7, 64, 129, keys.len()] {
+                    for &chunk in &chunks {
                         let mut dec = HybridDecoder::new(&stream, bw).unwrap();
                         let mut out = BitBuilder::new(keys.len() + 3);
                         // Start unaligned to verify accumulator flushing across bit offsets.

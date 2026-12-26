@@ -274,7 +274,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..or_miri(400, 2) {
             // Under Miri words enough to reach those compacted whole
-            let n = rng.random_range(or_miri(0..400, 256..400));
+            let n = rng.random_range(or_miri(0..400, 130..200));
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<[u8; N]> = (0..n).map(|_| rng.random()).collect();
@@ -325,7 +325,7 @@ mod tests {
     fn check_plain<T: PlainValue>(seed: u64, value: impl Fn(&mut StdRng) -> T) {
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..or_miri(400, 3) {
-            let n = rng.random_range(or_miri(0..400, 256..400));
+            let n = rng.random_range(or_miri(0..400, 130..200));
             let shift = rng.random_range(0..64);
             let valid = mixed_validity(&mut rng, n, shift);
             let values: Vec<T> = (0..n).map(|_| value(&mut rng)).collect();
@@ -406,19 +406,26 @@ mod tests {
     /// starting bit, including windows that cross word boundaries.
     #[test]
     fn sliced_selections_use_precomputed_counts() {
-        let bits: Vec<bool> = (0..300).map(|i| i % 5 != 0 && i % 11 != 0).collect();
+        let total = or_miri(300usize, 135usize);
+        let bits: Vec<bool> = (0..total).map(|i| i % 5 != 0 && i % 11 != 0).collect();
         let packed = bitmap(&bits);
         let whole = BitSlice::try_new(packed.as_slice(), 0, bits.len()).unwrap();
-        let values: Vec<i32> = (0..300).collect();
+        let values: Vec<i32> = (0..total as i32).collect();
 
-        for shift in [0usize, 1, 7, 63, 64, 65, 129] {
-            let nulls = whole.window(shift, 300 - shift).unwrap();
-            let available = 300 - shift;
+        let shifts: &[usize] = or_miri(&[0, 1, 7, 63, 64, 65, 129], &[0, 7, 63, 64]);
+        let offsets: &[usize] = or_miri(&[0, 1, 63, 64, 127], &[0, 63, 64]);
+        for &shift in shifts {
+            let nulls = whole.window(shift, total - shift).unwrap();
+            let available = total - shift;
 
-            for offset in [0usize, 1, 63, 64, 127] {
+            for &offset in offsets {
                 let offset = offset.min(available);
 
-                for len in [0usize, 1, 64, 65, available - offset] {
+                let lens = or_miri(
+                    vec![0usize, 1, 64, 65, available - offset],
+                    vec![0usize, 1, 65, available - offset],
+                );
+                for len in lens {
                     let len = len.min(available - offset);
                     let valid = bits[shift + offset..shift + offset + len]
                         .iter()

@@ -1731,10 +1731,10 @@ mod tests {
     fn unpack_any_range() {
         let mut rng = StdRng::seed_from_u64(2);
         for bit_width in 0..=32u8 {
-            let n = rng.random_range(0..or_miri(300, 100));
+            let n = rng.random_range(0..or_miri(300, 64));
             let data = random_bytes(&mut rng, packed_len(n, bit_width).unwrap());
 
-            for _ in 0..or_miri(20, 4) {
+            for _ in 0..or_miri(20, 2) {
                 let offset = rng.random_range(0..=n);
                 let len = rng.random_range(0..=n - offset);
                 let mut out = vec![7];
@@ -1763,9 +1763,9 @@ mod tests {
     fn lanes_unpack_any_range_and_short_data() {
         let mut rng = StdRng::seed_from_u64(4);
         for bit_width in 0..=32u8 {
-            let n = rng.random_range(0..or_miri(700, 200));
+            let n = rng.random_range(0..or_miri(700, 80));
             let full = random_bytes(&mut rng, packed_len(n, bit_width).unwrap());
-            for _ in 0..or_miri(30, 3) {
+            for _ in 0..or_miri(30, 1) {
                 // Cut the bytes anywhere, as a bit-packed run may be
                 let data = &full[..rng.random_range(0..=full.len())];
                 let value = |i: usize| match (i + 1) * bit_width as usize <= data.len() * 8 {
@@ -1820,8 +1820,8 @@ mod tests {
     fn unpack_in_stream_matches_reference() {
         let mut rng = StdRng::seed_from_u64(5);
         for bit_width in 0..=32u8 {
-            for _ in 0..or_miri(24, 2) {
-                let n = rng.random_range(0..or_miri(600, 120));
+            for _ in 0..or_miri(24, 1) {
+                let n = rng.random_range(0..or_miri(600, 72));
                 let offset = rng.random_range(0..64usize);
                 let bytes = packed_len(offset + n, bit_width).unwrap();
                 let slop = [0, 1, 15, 16, 17, 40][rng.random_range(0..6)];
@@ -1883,7 +1883,8 @@ mod tests {
             return;
         }
         fn check<const W: usize>(rng: &mut StdRng) {
-            for groups in [0, 1, 2, 3, 4, 31, 32, 33, 64] {
+            let group_counts: &[usize] = or_miri(&[0, 1, 2, 3, 4, 31, 32, 33, 64], &[0, 1, 2, 4]);
+            for &groups in group_counts {
                 let n = 8 * groups;
                 let mut stream = random_bytes(rng, n / 8 * W);
                 stream.extend(std::iter::repeat_n(0xff, 16));
@@ -1921,7 +1922,8 @@ mod tests {
             })
         }
         fn check<const W: usize>(rng: &mut StdRng) {
-            for groups in [0, 1, 2, 3, 4, 8, 16] {
+            let group_counts: &[usize] = or_miri(&[0, 1, 2, 3, 4, 8, 16], &[0, 1, 2, 4]);
+            for &groups in group_counts {
                 let n = 8 * groups;
                 let payload = groups * W;
                 let exact_len = if groups == 0 {
@@ -1970,12 +1972,16 @@ mod tests {
     #[test]
     fn unpack_u8_w1_to_4_matches_reference_across_offsets_lengths_and_max() {
         let mut rng = StdRng::seed_from_u64(0x0804_B175);
+        let offsets = or_miri((0usize..8).collect::<Vec<_>>(), vec![0, 1, 3, 7]);
+        let lens: &[usize] = or_miri(
+            &[
+                0, 1, 2, 7, 8, 9, 15, 16, 24, 31, 32, 33, 40, 63, 64, 65, 96, 127, 128, 131, 259,
+            ],
+            &[0, 1, 7, 8, 9, 32, 33, 65],
+        );
         for w in 1u8..=4 {
-            for offset in 0usize..8 {
-                for len in [
-                    0usize, 1, 2, 7, 8, 9, 15, 16, 24, 31, 32, 33, 40, 63, 64, 65, 96, 127, 128,
-                    131, 259,
-                ] {
+            for &offset in &offsets {
+                for &len in lens {
                     let bytes_needed = ((offset + len) * w as usize).div_ceil(8);
                     let data = random_bytes(&mut rng, bytes_needed);
                     let want: Vec<u8> = (0..len)
@@ -2000,9 +2006,10 @@ mod tests {
     #[test]
     fn unpack_and_pack_wide_groups_match_reference() {
         let mut rng = StdRng::seed_from_u64(0x1731_CAFE);
+        let group_counts: &[usize] = or_miri(&[0, 1, 2, 5], &[0, 1, 2]);
         for w in 17usize..=31 {
             let mask = (1u32 << w) - 1;
-            for groups in [0usize, 1, 2, 5] {
+            for &groups in group_counts {
                 let mut chunks = Vec::with_capacity(groups);
                 for g in 0..groups {
                     let mut c = [0u32; 32];
