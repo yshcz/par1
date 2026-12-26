@@ -68,6 +68,7 @@
     "build:ts": "tsc -p tsconfig.json",
     "build": "pnpm run build:native && pnpm run build:ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --strict --exactOptionalPropertyTypes --verbatimModuleSyntax --module NodeNext --moduleResolution NodeNext --target ES2023 --lib ES2023,ESNext.Disposable --skipLibCheck test/typecheck.ts",
+    "smoke:pack": "node scripts/smoke-pack.mjs",
     "test": "node --test test/writer.test.mjs",
     "test:bun": "bun test test",
     "test:deno": "deno test --no-check --allow-all test"
