@@ -1,173 +1,799 @@
-#!/bin/sh
-# Run the par1-kernel tests under Miri, as the Miri workflow in CI does.
-#
-# Miri interprets the tests and reports undefined behavior in the kernel's
-# unsafe code (out-of-bounds or misaligned accesses, invalid pointer
-# provenance, uninitialized reads) that native test runs cannot see. Each
-# test runs in its own interpreter through cargo-nextest, so one failure
-# does not stop the rest.
-#
-# Variants:
-#   x86_64    x86_64-unknown-linux-gnu, default target features: the SSE2
-#             and portable paths.
-#   avx2      x86_64-unknown-linux-gnu with +avx2,+bmi2,+popcnt: the
-#             runtime-dispatched paths. Under Miri `is_x86_feature_detected!`
-#             is true only for features enabled at compile time, so this
-#             build is the only way these paths are interpreted.
-#   aarch64   aarch64-unknown-linux-gnu: the NEON paths.
-#   all       The three above in sequence (the default). A failing variant
-#             does not stop the next one; the exit status is non-zero if
-#             any failed.
-# Other targets are interpreted on any host; no cross toolchain is needed.
-# Each takes about 8 minutes on an 8-core Apple Silicon machine with three
-# interpreters at a time, a few minutes more on the first build.
-#
-# Usage:
-#   scripts/miri [x86_64|avx2|aarch64|all] [nextest args...]
-#   scripts/miri toolchain        Print the pinned nightly (used by CI)
-#   scripts/miri -h | --help
-#
-#   Arguments after the variant go to `cargo nextest run`, e.g. filters or
-#   options (`-j`):
-#     scripts/miri avx2 levels::nested
-#     scripts/miri aarch64 -j 2 dict::
-#
-# Parallelism: nextest runs one interpreter per core by default. To share
-# the machine, cap it with `-j N` or NEXTEST_TEST_THREADS, and lower the
-# priority:
-#   NEXTEST_TEST_THREADS=3 nice -n 10 scripts/miri
-#
-# Miri flags: -Zmiri-symbolic-alignment-check (alignment is checked
-# against the type, not against where the allocator happened to place the
-# buffer) and -Zmiri-strict-provenance (no integer-to-pointer casts).
-#
-# Environment:
-#   MIRIFLAGS          Appended to the flags above (e.g. -Zmiri-seed=1).
-#   CARGO_TARGET_DIR   Base directory (default: <repo>/target); each variant
-#                      builds in its own `miri-<variant>` directory below it,
-#                      since their RUSTFLAGS differ.
-#   RUSTFLAGS is set per variant and replaces any value in the environment.
-#
-# Per-test timeout: the `default-miri` profile in `.config/nextest.toml`,
-# which nextest selects by itself under Miri.
-#
-# Toolchain: Miri needs nightly, pinned below so that a new nightly (new
-# Miri checks, new lints) cannot change the result of unchanged code. CI
-# reads the pin from this script (`scripts/miri toolchain`); the
-# repository's `rust-toolchain.toml` (stable) is not involved. To bump it,
-# set MIRI_TOOLCHAIN to a newer nightly-YYYY-MM-DD (it holds the nightly
-# built from the previous day's commit; `rustup toolchain install` refuses
-# a date that lacks `miri`), install it with the command the script
-# prints, run `scripts/miri`, and commit the change with any fixes.
+#!/usr/bin/env python3
+"""Run the par1-kernel tests under Miri, as the Miri workflow in CI does.
 
-set -eu
+Miri interprets the tests and reports undefined behavior in the kernel's
+unsafe code (out-of-bounds or misaligned accesses, invalid pointer
+provenance, uninitialized reads) that native test runs cannot see.
 
-MIRI_TOOLCHAIN="nightly-2026-11-21"
-BASE_MIRIFLAGS="-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
+To amortize Miri's per-process startup cost (re-running the rustc frontend
+and MIR builder on par1-kernel), this script builds once with `--no-run`,
+enumerates the tests in each test binary, and runs balanced batches across
+parallel worker processes with `--test-threads=1 --exact`. All batches run
+to completion so one failure does not hide the rest.
 
-log() {
-    printf '[miri] %s\n' "$*" >&2
+Variants:
+  x86_64    x86_64-unknown-linux-gnu, default target features: the SSE2
+            and portable paths.
+  avx2      x86_64-unknown-linux-gnu with +avx2,+bmi2,+popcnt: the
+            runtime-dispatched paths. Under Miri `is_x86_feature_detected!`
+            is true only for features enabled at compile time, so this
+            build is the only way these paths are interpreted.
+  aarch64   aarch64-unknown-linux-gnu: the NEON paths.
+  all       The three above in sequence (the default). A failing variant
+            does not stop the next one; the exit status is non-zero if
+            any failed.
+
+Usage:
+  scripts/miri [x86_64|avx2|aarch64|all] [options...] [filter...]
+  scripts/miri toolchain        Print the pinned nightly (used by CI)
+  scripts/miri -h | --help
+
+Options:
+  -j, --jobs N                  Max parallel Miri worker processes (default:
+                                MIRI_TEST_THREADS, NEXTEST_TEST_THREADS, or CPU count).
+  --partition [hash:|count:]i/N Run shard i of N (1-indexed, deterministic).
+  --timeout SECS                Per-batch timeout in seconds (default: 600, 0=none).
+  --exact                       Match filter arguments as exact test names.
+  --profile [N]                 Print the N slowest tests per variant (default 20).
+  -v, --verbose                 Print individual test lines for passing batches.
+
+Examples:
+  scripts/miri avx2 levels::nested
+  scripts/miri aarch64 -j 2 dict::
+  NEXTEST_TEST_THREADS=3 nice -n 10 scripts/miri
+
+Miri flags: -Zmiri-symbolic-alignment-check (alignment is checked against
+the type, not against where the allocator happened to place the buffer) and
+-Zmiri-strict-provenance (no integer-to-pointer casts).
+
+Environment:
+  MIRIFLAGS             Appended to the flags above (e.g. -Zmiri-seed=1).
+  MIRI_TEST_THREADS     Default worker count when -j is not given.
+  NEXTEST_TEST_THREADS  Fallback default worker count when -j is not given.
+  MIRI_BATCH_TIMEOUT    Default per-batch timeout in seconds (default: 600).
+  CARGO_TARGET_DIR      Base directory (default: <repo>/target); each variant
+                        builds in its own `miri-<variant>` directory below it,
+                        since their RUSTFLAGS differ.
+  RUSTFLAGS is set per variant and replaces any value in the environment.
+
+Toolchain: Miri needs nightly, pinned below so that a new nightly (new Miri
+checks, new lints) cannot change the result of unchanged code. CI reads the
+pin from this script (`scripts/miri toolchain`); the repository's
+`rust-toolchain.toml` (stable) is not involved. To bump it, set
+MIRI_TOOLCHAIN to a newer nightly-YYYY-MM-DD (it holds the nightly built
+from the previous day's commit; `rustup toolchain install` refuses a date
+that lacks `miri`), install it with the command the script prints, run
+`scripts/miri`, and commit the change with any fixes.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+MIRI_TOOLCHAIN = "nightly-2026-11-21"
+BASE_MIRIFLAGS = "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
+DEFAULT_BATCH_TIMEOUT = 600
+
+VARIANTS: dict[str, tuple[str, str]] = {
+    "x86_64": ("x86_64-unknown-linux-gnu", ""),
+    "avx2": ("x86_64-unknown-linux-gnu", "-Ctarget-feature=+avx2,+bmi2,+popcnt"),
+    "aarch64": ("aarch64-unknown-linux-gnu", ""),
 }
 
-die() {
-    printf '[miri] ERROR: %s\n' "$*" >&2
-    exit 1
-}
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEST_RESULT_RE = re.compile(
+    r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:[ ,].*)?$"
+)
+PARTITION_RE = re.compile(r"^(?:(?:hash|count):)?(\d+)/(\d+)$")
 
-usage() {
-    # Print the header comment, without the shebang and the `# ` prefix.
-    sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
-}
+_PRINT_LOCK = threading.Lock()
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Fails with the command that installs what is missing.
-check_toolchain() {
-    install_cmd="rustup toolchain install ${MIRI_TOOLCHAIN} --profile minimal --component miri,rust-src"
-    command -v rustup >/dev/null 2>&1 || die "rustup not found (https://rustup.rs)"
-    if ! rustup toolchain list | grep -q "^${MIRI_TOOLCHAIN}-"; then
-        die "toolchain ${MIRI_TOOLCHAIN} is not installed. Install it with:
-    ${install_cmd}"
-    fi
-    installed="$(rustup component list --toolchain "${MIRI_TOOLCHAIN}" --installed)"
-    for component in miri rust-src; do
-        if ! printf '%s\n' "${installed}" | grep -q "^${component}"; then
-            die "component ${component} of ${MIRI_TOOLCHAIN} is not installed. Install it with:
-    ${install_cmd}"
-        fi
-    done
-    if ! cargo "+${MIRI_TOOLCHAIN}" nextest --version >/dev/null 2>&1; then
-        die "cargo-nextest not found. Install it with:
-    cargo install --locked cargo-nextest"
-    fi
-}
+def log(msg: str) -> None:
+    with _PRINT_LOCK:
+        print(f"[miri] {msg}", file=sys.stderr, flush=True)
 
-# run_variant <variant> [nextest args...]
-run_variant() {
-    variant="$1"
-    shift
-    case "${variant}" in
-        x86_64)
-            target="x86_64-unknown-linux-gnu"
-            rustflags=""
-            ;;
-        avx2)
-            target="x86_64-unknown-linux-gnu"
-            rustflags="-Ctarget-feature=+avx2,+bmi2,+popcnt"
-            ;;
-        aarch64)
-            target="aarch64-unknown-linux-gnu"
-            rustflags=""
-            ;;
-        *)
-            die "unknown variant: ${variant} (expected x86_64, avx2, aarch64 or all; see --help)"
-            ;;
-    esac
-    log "${variant}: ${target} RUSTFLAGS='${rustflags}'"
-    # A subshell keeps the exports from reaching the next variant. In `all`
-    # it runs as the left side of `||`, where `set -e` does not apply.
-    (
-        cd "${REPO_ROOT}" || exit 1
-        unset CARGO_ENCODED_RUSTFLAGS
-        RUSTFLAGS="${rustflags}"
-        MIRIFLAGS="${BASE_MIRIFLAGS}${MIRIFLAGS:+ ${MIRIFLAGS}}"
-        CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/miri-${variant}"
-        export RUSTFLAGS MIRIFLAGS CARGO_TARGET_DIR
-        exec cargo "+${MIRI_TOOLCHAIN}" miri nextest run \
-            -p par1-kernel --target "${target}" --locked --no-fail-fast "$@"
+
+def die(msg: str) -> None:
+    log(f"ERROR: {msg}")
+    sys.exit(1)
+
+
+@dataclass(frozen=True)
+class TargetSpec:
+    label: str
+    cargo_args: tuple[str, ...]
+    is_lib: bool
+
+
+@dataclass(frozen=True)
+class Batch:
+    index: int
+    total: int
+    target: TargetSpec
+    tests: tuple[str, ...]
+
+
+@dataclass
+class BatchResult:
+    batch: Batch
+    ok: bool
+    elapsed: float
+    passed: int
+    ignored: int
+    failed_tests: list[str]
+    missing_tests: list[str]
+    timed_out: bool
+    returncode: int | None
+    stdout: str
+    stderr: str
+    test_timings: list[tuple[float, str]]
+
+
+def check_toolchain() -> None:
+    install_cmd = (
+        f"rustup toolchain install {MIRI_TOOLCHAIN} "
+        "--profile minimal --component miri,rust-src"
     )
-}
+    if shutil.which("rustup") is None:
+        die("rustup not found (https://rustup.rs)")
 
-variant="${1:-all}"
-if [ $# -gt 0 ]; then
-    shift
-fi
+    toolchains = subprocess.run(
+        ["rustup", "toolchain", "list"],
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+    if not any(line.startswith(f"{MIRI_TOOLCHAIN}-") for line in toolchains.splitlines()):
+        die(f"toolchain {MIRI_TOOLCHAIN} is not installed. Install it with:\n    {install_cmd}")
 
-case "${variant}" in
-    -h|--help|help)
-        usage
-        exit 0
-        ;;
-    toolchain)
-        printf '%s\n' "${MIRI_TOOLCHAIN}"
-        exit 0
-        ;;
-    x86_64|avx2|aarch64)
-        check_toolchain
-        run_variant "${variant}" "$@"
-        ;;
-    all)
-        check_toolchain
-        failed=""
-        for v in x86_64 avx2 aarch64; do
-            run_variant "${v}" "$@" || failed="${failed} ${v}"
-        done
-        if [ -n "${failed}" ]; then
-            die "failed variants:${failed}"
-        fi
-        log "all variants passed"
-        ;;
-    *)
-        die "unknown variant: ${variant} (expected x86_64, avx2, aarch64 or all; see --help)"
-        ;;
-esac
+    installed = subprocess.run(
+        ["rustup", "component", "list", "--toolchain", MIRI_TOOLCHAIN, "--installed"],
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+    for component in ("miri", "rust-src"):
+        if not any(line.startswith(component) for line in installed.splitlines()):
+            die(
+                f"component {component} of {MIRI_TOOLCHAIN} is not installed. "
+                f"Install it with:\n    {install_cmd}"
+            )
+
+
+def default_jobs() -> int:
+    for var in ("MIRI_TEST_THREADS", "NEXTEST_TEST_THREADS"):
+        raw = os.environ.get(var)
+        if raw:
+            try:
+                val = int(raw)
+                if val >= 1:
+                    return val
+            except ValueError:
+                die(f"invalid {var}={raw!r} (expected positive integer)")
+    return os.cpu_count() or 1
+
+
+def default_timeout() -> int:
+    raw = os.environ.get("MIRI_BATCH_TIMEOUT")
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            die(f"invalid MIRI_BATCH_TIMEOUT={raw!r} (expected non-negative integer)")
+    return DEFAULT_BATCH_TIMEOUT
+
+
+def parse_partition(spec: str) -> tuple[int, int]:
+    m = PARTITION_RE.match(spec)
+    if not m:
+        die(f"invalid --partition {spec!r} (expected [hash:]i/N, e.g. hash:1/3 or 1/3)")
+    idx, total = int(m.group(1)), int(m.group(2))
+    if total < 1 or idx < 1 or idx > total:
+        die(f"invalid --partition {spec!r}: shard index must be in 1..={total}")
+    return idx, total
+
+
+def parse_args(
+    argv: list[str],
+) -> tuple[list[str], int, tuple[int, int] | None, int, bool, bool, int, list[str]]:
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print((__doc__ or "").strip())
+        sys.exit(0)
+    if argv and argv[0] == "toolchain":
+        print(MIRI_TOOLCHAIN)
+        sys.exit(0)
+
+    if argv and not argv[0].startswith("-"):
+        variant_arg = argv[0]
+        rest = argv[1:]
+    else:
+        variant_arg = "all"
+        rest = argv
+
+    if variant_arg == "all":
+        variants = ["x86_64", "avx2", "aarch64"]
+    elif variant_arg in VARIANTS:
+        variants = [variant_arg]
+    else:
+        die(
+            f"unknown variant: {variant_arg} "
+            "(expected x86_64, avx2, aarch64 or all; see --help)"
+        )
+
+    jobs = default_jobs()
+    partition: tuple[int, int] | None = None
+    timeout = default_timeout()
+    exact = False
+    verbose = False
+    profile = 0
+    filters: list[str] = []
+
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg == "--":
+            filters.extend(rest[i + 1 :])
+            break
+        if arg in ("-h", "--help"):
+            print((__doc__ or "").strip())
+            sys.exit(0)
+        if arg in ("-j", "--jobs", "--test-threads"):
+            if i + 1 >= len(rest):
+                die(f"{arg} requires an integer argument")
+            try:
+                jobs = int(rest[i + 1])
+            except ValueError:
+                die(f"invalid {arg} value: {rest[i + 1]!r}")
+            if jobs < 1:
+                die(f"{arg} must be >= 1")
+            i += 2
+            continue
+        if arg.startswith("-j") and len(arg) > 2:
+            try:
+                jobs = int(arg[2:])
+            except ValueError:
+                die(f"invalid -j value: {arg[2:]!r}")
+            if jobs < 1:
+                die("-j must be >= 1")
+            i += 1
+            continue
+        if arg.startswith("--jobs=") or arg.startswith("--test-threads="):
+            raw = arg.split("=", 1)[1]
+            try:
+                jobs = int(raw)
+            except ValueError:
+                die(f"invalid jobs value: {raw!r}")
+            if jobs < 1:
+                die("jobs must be >= 1")
+            i += 1
+            continue
+        if arg == "--partition":
+            if i + 1 >= len(rest):
+                die("--partition requires an argument (e.g. hash:1/3)")
+            partition = parse_partition(rest[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--partition="):
+            partition = parse_partition(arg.split("=", 1)[1])
+            i += 1
+            continue
+        if arg == "--timeout":
+            if i + 1 >= len(rest):
+                die("--timeout requires an integer argument")
+            try:
+                timeout = int(rest[i + 1])
+            except ValueError:
+                die(f"invalid --timeout value: {rest[i + 1]!r}")
+            if timeout < 0:
+                die("--timeout must be >= 0")
+            i += 2
+            continue
+        if arg.startswith("--timeout="):
+            raw = arg.split("=", 1)[1]
+            try:
+                timeout = int(raw)
+            except ValueError:
+                die(f"invalid --timeout value: {raw!r}")
+            if timeout < 0:
+                die("--timeout must be >= 0")
+            i += 1
+            continue
+        if arg == "--exact":
+            exact = True
+            i += 1
+            continue
+        if arg == "--no-fail-fast":
+            i += 1
+            continue
+        if arg == "--profile":
+            if i + 1 < len(rest) and rest[i + 1].isdigit():
+                profile = int(rest[i + 1])
+                i += 2
+            else:
+                profile = 20
+                i += 1
+            continue
+        if arg.startswith("--profile="):
+            raw = arg.split("=", 1)[1]
+            try:
+                profile = int(raw)
+            except ValueError:
+                die(f"invalid --profile value: {raw!r}")
+            if profile < 0:
+                die("--profile must be >= 0")
+            i += 1
+            continue
+        if arg in ("-v", "--verbose"):
+            verbose = True
+            i += 1
+            continue
+        if arg.startswith("-"):
+            die(f"unknown option: {arg} (see --help)")
+        filters.append(arg)
+        i += 1
+
+    return variants, jobs, partition, timeout, exact, verbose, profile, filters
+
+
+def variant_env(variant: str, rustflags: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    env["RUSTFLAGS"] = rustflags
+    extra_miri = env.get("MIRIFLAGS", "").strip()
+    env["MIRIFLAGS"] = f"{BASE_MIRIFLAGS} {extra_miri}" if extra_miri else BASE_MIRIFLAGS
+    base_target = env.get("CARGO_TARGET_DIR") or str(REPO_ROOT / "target")
+    env["CARGO_TARGET_DIR"] = str(Path(base_target) / f"miri-{variant}")
+    return env
+
+
+def build_and_discover_targets(target: str, env: dict[str, str]) -> list[TargetSpec]:
+    cmd = [
+        "cargo",
+        f"+{MIRI_TOOLCHAIN}",
+        "miri",
+        "test",
+        "-p",
+        "par1-kernel",
+        "--target",
+        target,
+        "--locked",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ]
+    cp = subprocess.run(cmd, cwd=REPO_ROOT, env=env, text=True, stdout=subprocess.PIPE)
+    if cp.returncode != 0:
+        die(f"miri build failed for target {target} (exit {cp.returncode})")
+
+    seen: dict[tuple[str, ...], TargetSpec] = {}
+    for line in cp.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        if not msg.get("profile", {}).get("test"):
+            continue
+        tgt = msg.get("target", {})
+        kinds = tgt.get("kind", [])
+        name = tgt.get("name", "")
+        if "lib" in kinds:
+            spec = TargetSpec(label="lib", cargo_args=("--lib",), is_lib=True)
+            seen[spec.cargo_args] = spec
+        elif "test" in kinds and name:
+            spec = TargetSpec(label=name, cargo_args=("--test", name), is_lib=False)
+            seen[spec.cargo_args] = spec
+
+    specs = list(seen.values())
+    specs.sort(key=lambda s: (0 if s.is_lib else 1, s.label))
+    if not specs:
+        die(f"no test targets discovered for par1-kernel ({target})")
+    return specs
+
+
+def list_target_tests(target: str, env: dict[str, str], spec: TargetSpec) -> list[str]:
+    cmd = [
+        "cargo",
+        f"+{MIRI_TOOLCHAIN}",
+        "miri",
+        "test",
+        "-p",
+        "par1-kernel",
+        "--target",
+        target,
+        "--locked",
+        *spec.cargo_args,
+        "--",
+        "--list",
+        "--format=terse",
+    ]
+    cp = subprocess.run(cmd, cwd=REPO_ROOT, env=env, text=True, capture_output=True)
+    if cp.returncode != 0:
+        sys.stderr.write(cp.stdout)
+        sys.stderr.write(cp.stderr)
+        die(f"failed to list tests for {spec.label} (exit {cp.returncode})")
+
+    tests: list[str] = []
+    for line in cp.stdout.splitlines():
+        line = line.strip()
+        if line.endswith(": test"):
+            tests.append(line[: -len(": test")])
+    tests.sort()
+    return tests
+
+
+def filter_tests(
+    tests: list[str], label: str, filters: list[str], exact: bool
+) -> list[str]:
+    if not filters:
+        return tests
+    matched: list[str] = []
+    for name in tests:
+        qualified = f"{label}::{name}"
+        if exact:
+            if name in filters or qualified in filters:
+                matched.append(name)
+        elif any(f in name or f in qualified for f in filters):
+            matched.append(name)
+    return matched
+
+
+def build_batches(
+    by_target: list[tuple[TargetSpec, list[str]]],
+    partition: tuple[int, int] | None,
+    jobs: int,
+) -> list[Batch]:
+    lib_entries: list[tuple[TargetSpec, list[str]]] = []
+    int_entries: list[tuple[TargetSpec, list[str]]] = []
+    for spec, tests in by_target:
+        if not tests:
+            continue
+        if spec.is_lib:
+            lib_entries.append((spec, tests))
+        else:
+            int_entries.append((spec, tests))
+
+    # Deterministic sharding:
+    # - Interleave sorted lib tests round-robin across shards so slow tests in
+    #   the same module spread evenly without hardcoded weights.
+    # - Assign whole integration test targets round-robin across shards so each
+    #   small integration binary only pays Miri startup on one shard.
+    if partition is not None:
+        shard_idx, shard_total = partition
+        want = shard_idx - 1
+        lib_entries = [
+            (spec, [t for idx, t in enumerate(tests) if idx % shard_total == want])
+            for spec, tests in lib_entries
+        ]
+        lib_entries = [(spec, tests) for spec, tests in lib_entries if tests]
+        int_entries = [
+            entry for idx, entry in enumerate(int_entries) if idx % shard_total == want
+        ]
+
+    raw_batches: list[tuple[TargetSpec, tuple[str, ...]]] = []
+
+    for spec, tests in lib_entries:
+        n = len(tests)
+        if n <= jobs:
+            num_batches = n
+        elif n < jobs * 6:
+            num_batches = jobs
+        else:
+            num_batches = min(n, jobs * 2)
+        buckets: list[list[str]] = [[] for _ in range(num_batches)]
+        for idx, name in enumerate(tests):
+            buckets[idx % num_batches].append(name)
+        for bucket in buckets:
+            if bucket:
+                raw_batches.append((spec, tuple(bucket)))
+
+    for spec, tests in int_entries:
+        if len(tests) <= 16:
+            raw_batches.append((spec, tuple(tests)))
+        else:
+            num_batches = min(len(tests), jobs)
+            buckets = [[] for _ in range(num_batches)]
+            for idx, name in enumerate(tests):
+                buckets[idx % num_batches].append(name)
+            for bucket in buckets:
+                if bucket:
+                    raw_batches.append((spec, tuple(bucket)))
+
+    # Schedule largest batches first (LPT) so workers stay evenly utilized.
+    raw_batches.sort(key=lambda item: (-len(item[1]), item[0].label, item[1][0]))
+
+    total = len(raw_batches)
+    return [
+        Batch(index=i + 1, total=total, target=spec, tests=tests)
+        for i, (spec, tests) in enumerate(raw_batches)
+    ]
+
+
+def run_batch(
+    batch: Batch, target: str, env: dict[str, str], timeout: int
+) -> BatchResult:
+    cmd = [
+        "cargo",
+        f"+{MIRI_TOOLCHAIN}",
+        "miri",
+        "test",
+        "-p",
+        "par1-kernel",
+        "--target",
+        target,
+        "--locked",
+        *batch.target.cargo_args,
+        "--",
+        "--test-threads=1",
+        "--exact",
+        *batch.tests,
+    ]
+    start = time.monotonic()
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    test_timings: list[tuple[float, str]] = []
+    proc = subprocess.Popen(
+        cmd,
+        cwd=REPO_ROOT,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=1,
+    )
+
+    def read_stdout() -> None:
+        assert proc.stdout is not None
+        prev_at = start
+        for line in proc.stdout:
+            now = time.monotonic()
+            stdout_chunks.append(line)
+            stripped = line.strip()
+            if stripped.startswith("running ") and stripped.endswith(" tests") or stripped == "running 1 test":
+                prev_at = now
+                continue
+            m = TEST_RESULT_RE.match(stripped)
+            if m:
+                test_timings.append((now - prev_at, f"{batch.target.label}::{m.group(1)}"))
+                prev_at = now
+
+    def read_stderr() -> None:
+        assert proc.stderr is not None
+        for chunk in proc.stderr:
+            stderr_chunks.append(chunk)
+
+    t_out = threading.Thread(target=read_stdout, daemon=True)
+    t_err = threading.Thread(target=read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    try:
+        returncode: int | None = proc.wait(timeout=timeout if timeout > 0 else None)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        returncode = None
+        timed_out = True
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        t_out.join()
+        t_err.join()
+
+    elapsed = time.monotonic() - start
+    stdout = "".join(stdout_chunks)
+    stderr = "".join(stderr_chunks)
+
+    seen_ok: set[str] = set()
+    seen_ignored: set[str] = set()
+    seen_failed: set[str] = set()
+    for line in stdout.splitlines():
+        m = TEST_RESULT_RE.match(line.strip())
+        if not m:
+            continue
+        tname, status = m.group(1), m.group(2)
+        if status == "ok":
+            seen_ok.add(tname)
+        elif status == "ignored":
+            seen_ignored.add(tname)
+        else:
+            seen_failed.add(tname)
+
+    expected = set(batch.tests)
+    accounted = seen_ok | seen_ignored | seen_failed
+    missing = [t for t in batch.tests if t not in accounted]
+    failed = [t for t in batch.tests if t in seen_failed]
+
+    ok = (
+        not timed_out
+        and returncode == 0
+        and not failed
+        and not missing
+        and accounted == expected
+    )
+    return BatchResult(
+        batch=batch,
+        ok=ok,
+        elapsed=elapsed,
+        passed=len(seen_ok),
+        ignored=len(seen_ignored),
+        failed_tests=failed,
+        missing_tests=missing,
+        timed_out=timed_out,
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+        test_timings=test_timings,
+    )
+
+
+def run_variant(
+    variant: str,
+    jobs: int,
+    partition: tuple[int, int] | None,
+    timeout: int,
+    exact: bool,
+    verbose: bool,
+    profile: int,
+    filters: list[str],
+) -> bool:
+    target, rustflags = VARIANTS[variant]
+    part_note = f" partition={partition[0]}/{partition[1]}" if partition else ""
+    log(f"{variant}: {target} RUSTFLAGS='{rustflags}' jobs={jobs}{part_note}")
+
+    env = variant_env(variant, rustflags)
+    wall_start = time.monotonic()
+
+    specs = build_and_discover_targets(target, env)
+
+    by_target: list[tuple[TargetSpec, list[str]]] = []
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(jobs, len(specs))
+    ) as pool:
+        futs = [pool.submit(list_target_tests, target, env, spec) for spec in specs]
+        for spec, fut in zip(specs, futs):
+            tests = filter_tests(fut.result(), spec.label, filters, exact)
+            by_target.append((spec, tests))
+
+    total_matched = sum(len(tests) for _, tests in by_target)
+    if total_matched == 0:
+        if filters:
+            log(f"{variant}: no tests matched filters {filters!r}")
+            return False
+        log(f"{variant}: 0 tests selected")
+        return True
+
+    batches = build_batches(by_target, partition, jobs)
+    selected_tests = sum(len(b.tests) for b in batches)
+    if not batches:
+        log(f"{variant}: 0 tests in partition {partition[0]}/{partition[1]}")
+        return True
+
+    log(
+        f"{variant}: running {selected_tests} tests in {len(batches)} batches "
+        f"(max {min(jobs, len(batches))} workers)"
+    )
+
+    total_passed = 0
+    total_ignored = 0
+    total_failed = 0
+    total_cpu = 0.0
+    failed_results: list[BatchResult] = []
+    all_timings: list[tuple[float, str]] = []
+    completed = 0
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(jobs, len(batches))
+    ) as pool:
+        future_map = {
+            pool.submit(run_batch, batch, target, env, timeout): batch
+            for batch in batches
+        }
+        for fut in concurrent.futures.as_completed(future_map):
+            res = fut.result()
+            completed += 1
+            total_passed += res.passed
+            total_ignored += res.ignored
+            total_cpu += res.elapsed
+            all_timings.extend(res.test_timings)
+
+            ign_note = f", {res.ignored} ignored" if res.ignored else ""
+            if res.ok:
+                log(
+                    f"PASS [{res.elapsed:5.1f}s] ({completed}/{len(batches)}) "
+                    f"{res.batch.target.label}: {res.passed} passed{ign_note}"
+                )
+                if verbose or selected_tests <= 20:
+                    with _PRINT_LOCK:
+                        for line in res.stdout.splitlines():
+                            if TEST_RESULT_RE.match(line.strip()):
+                                print(f"  {line}", file=sys.stderr, flush=True)
+            else:
+                failed_results.append(res)
+                total_failed += max(1, len(res.failed_tests) + len(res.missing_tests))
+                kind = "TIMEOUT" if res.timed_out else "FAIL"
+                rc_note = (
+                    f"timeout={timeout}s"
+                    if res.timed_out
+                    else f"exit={res.returncode}"
+                )
+                with _PRINT_LOCK:
+                    print(
+                        f"[miri] {kind} [{res.elapsed:5.1f}s] ({completed}/{len(batches)}) "
+                        f"{res.batch.target.label} ({rc_note}, "
+                        f"passed={res.passed}/{len(res.batch.tests)})",
+                        file=sys.stderr,
+                    )
+                    if res.failed_tests:
+                        print(
+                            f"[miri]   failed: {', '.join(res.failed_tests)}",
+                            file=sys.stderr,
+                        )
+                    if res.missing_tests:
+                        print(
+                            f"[miri]   not completed ({len(res.missing_tests)}): "
+                            f"{', '.join(res.missing_tests[:8])}"
+                            + (" ..." if len(res.missing_tests) > 8 else ""),
+                            file=sys.stderr,
+                        )
+                    if res.stdout.strip():
+                        print("--- stdout ---", file=sys.stderr)
+                        print(res.stdout.rstrip(), file=sys.stderr)
+                    if res.stderr.strip():
+                        print("--- stderr ---", file=sys.stderr)
+                        print(res.stderr.rstrip(), file=sys.stderr)
+                    print("--- end ---", file=sys.stderr, flush=True)
+
+    wall = time.monotonic() - wall_start
+    if profile > 0 and all_timings:
+        all_timings.sort(reverse=True)
+        pure_sum = sum(dt for dt, _ in all_timings)
+        log(f"{variant}: slowest {min(profile, len(all_timings))} tests (sum={pure_sum:.1f}s):")
+        for dt, name in all_timings[:profile]:
+            log(f"  {dt:6.2f}s  {name}")
+    log(
+        f"{variant}: {total_passed} passed, {total_ignored} ignored, "
+        f"{total_failed} failed in {wall:.1f}s wall ({total_cpu:.1f}s batch cpu)"
+    )
+    return not failed_results
+
+
+def main() -> None:
+    variants, jobs, partition, timeout, exact, verbose, profile, filters = parse_args(
+        sys.argv[1:]
+    )
+    check_toolchain()
+
+    failed: list[str] = []
+    for variant in variants:
+        if not run_variant(
+            variant, jobs, partition, timeout, exact, verbose, profile, filters
+        ):
+            failed.append(variant)
+
+    if failed:
+        die(f"failed variants: {' '.join(failed)}")
+    if len(variants) > 1:
+        log("all variants passed")
+
+
+if __name__ == "__main__":
+    main()
