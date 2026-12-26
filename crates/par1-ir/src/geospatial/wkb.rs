@@ -186,6 +186,16 @@ pub(crate) struct CoordinateBounds {
 
 impl CoordinateBounds {
     #[inline]
+    pub(crate) const fn is_xy_empty(self) -> bool {
+        matches!(self.x, AxisRange::Empty) || matches!(self.y, AxisRange::Empty)
+    }
+
+    #[inline]
+    pub(crate) const fn has_non_finite_xy(self) -> bool {
+        matches!(self.x, AxisRange::NonFinite) || matches!(self.y, AxisRange::NonFinite)
+    }
+
+    #[inline]
     pub(crate) fn merge(&mut self, other: Self) {
         self.x.merge(other.x);
         self.y.merge(other.y);

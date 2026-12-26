@@ -1,19 +1,24 @@
-//! Geospatial logical type representations, canonical CRS comparison, and
-//! ISO WKB bounding shared across `par1-ir`, `par1-writer`, `par1-reader`,
-//! `par1-arrow`, and `par1-row`.
+//! Geospatial logical type representations, canonical CRS comparison, ISO WKB
+//! bounding, and bounding-box intersection math shared across `par1-ir`,
+//! `par1-writer`, `par1-reader`, `par1-arrow`, and `par1-row`.
 //!
 //! # Components
 //!
 //! - [`GeospatialKind`], [`GeospatialType`], [`GeospatialRef`],
 //!   [`ResolvedGeospatialType`], [`CanonicalCrs`]: planar `GEOMETRY` and
-//!   geodesic `GEOGRAPHY` logical type metadata, plus their CRS- and
-//!   algorithm-resolved form.
+//!   geodesic `GEOGRAPHY` logical type metadata carried on [`crate::IrType`],
+//!   plus their CRS- and algorithm-resolved form.
 //! - [`WkbGeometryBounder`]: pure-Rust, zero-dependency ISO WKB parser and
 //!   column-chunk [`GeospatialStatistics`] accumulator supporting all 28 ISO
 //!   geometry type codes (`XY`, `XYZ`, `XYM`, `XYZM`), mixed parent/child
 //!   endianness, per-scalar `NaN` skipping, and safe `±Inf` / depth / overflow
 //!   handling.
+//! - Bounding-box pruning helpers ([`validate_query_bbox`],
+//!   [`geometry_bbox_may_intersect`], [`geography_bbox_may_intersect`],
+//!   [`is_point_only_geospatial_types`]) and row-level WKB evaluation
+//!   ([`wkb_matches_bbox`]).
 
+mod bbox;
 #[doc(hidden)]
 pub mod crs;
 #[doc(hidden)]
@@ -22,6 +27,10 @@ mod wkb;
 
 use std::fmt;
 
+pub use bbox::{
+    geography_bbox_may_intersect, geometry_bbox_may_intersect, is_point_only_geospatial_types,
+    validate_query_bbox, wkb_matches_bbox,
+};
 pub use crs::CanonicalCrs;
 pub use par1_format::geospatial::{BoundingBox, GeospatialStatistics};
 use par1_format::metadata::KeyValue;
@@ -36,6 +45,27 @@ pub enum GeospatialKind {
     Geometry,
     /// Non-planar `GEOGRAPHY` (geodesic edge interpolation on a sphere or ellipsoid).
     Geography,
+}
+
+impl GeospatialKind {
+    /// Returns whether a column chunk's `stats` [`BoundingBox`] may intersect
+    /// `query` under this geospatial kind's coordinate rules.
+    #[inline]
+    #[must_use]
+    pub fn bbox_may_intersect(self, stats: &BoundingBox, query: &BoundingBox) -> bool {
+        match self {
+            Self::Geometry => geometry_bbox_may_intersect(stats, query),
+            Self::Geography => geography_bbox_may_intersect(stats, query),
+        }
+    }
+
+    /// Evaluates whether a single non-null ISO WKB value matches `query` under
+    /// this geospatial kind's semantics.
+    #[inline]
+    #[must_use]
+    pub fn wkb_matches_bbox(self, wkb: &[u8], query: &BoundingBox) -> bool {
+        wkb_matches_bbox(wkb, query, self)
+    }
 }
 
 /// Borrowed view of a geospatial logical type (`GEOMETRY` or `GEOGRAPHY`).
