@@ -20,7 +20,8 @@ use super::malformed::allocation_bound;
 use super::*;
 use crate::bloom_filter::BloomFilterHeader;
 use crate::metadata::tests::fixtures::{
-    Rng as FixtureRng, compare_offset_index, decoded_min_max, footer_of, native_bytes, random_file,
+    Rng as FixtureRng, assert_geo_stats_parity, compare_offset_index, decoded_min_max, footer_of,
+    native_bytes, random_file,
 };
 use crate::page_header::{
     DataPageV1Header, DataPageV2Header, DictionaryPageHeader, PageHeaderOptions, PageKind,
@@ -429,6 +430,7 @@ fn assert_footer_parity_with_parquet(
             if let (Some(os), Some(ts)) = (oc.statistics(), tc.statistics()) {
                 assert_stats_parity(os, ts, our_cols[col].physical_type(), &tag);
             }
+            assert_geo_stats_parity(oc.geospatial_statistics(), tc.geo_statistics(), &tag);
         }
     }
 }

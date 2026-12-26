@@ -8,6 +8,7 @@ use super::{
     require,
 };
 use crate::errors::Result;
+use crate::geospatial::{BoundingBox, GeospatialStatistics};
 use crate::metadata::fields::*;
 use crate::metadata::row_group::{
     ColumnChunkCore, FLAG_BLOOM_LENGTH, FLAG_BLOOM_OFFSET, FLAG_COLUMN_INDEX_LENGTH,
@@ -520,6 +521,15 @@ fn read_column_meta_data_fast(
         } else {
             read_size_statistics_fast_into(r, core, pools, index, total_cols, leaf_format)?;
         }
+        last = FIELD_CM_SIZE_STATISTICS as u8;
+        b = r.byte_opt()?;
+    }
+    if b == short_tag(FIELD_CM_GEOSPATIAL_STATISTICS, last, FieldType::Struct) {
+        if options.skip_geospatial_statistics {
+            skip_geospatial_statistics_fast(r)?;
+        } else {
+            read_geospatial_statistics_fast_into(r, core, pools, index)?;
+        }
         b = r.byte_opt()?;
     }
     (b == 0).then_some(())
@@ -596,6 +606,12 @@ fn read_column_meta_data(
             }
             (FIELD_CM_SIZE_STATISTICS, FieldType::Struct) if !options.skip_size_statistics => {
                 read_size_statistics_into(r, core, pools, index, total_cols, leaf_format)?;
+            }
+            (FIELD_CM_GEOSPATIAL_STATISTICS, FieldType::Struct)
+                if !options.skip_geospatial_statistics =>
+            {
+                let geo = read_geospatial_statistics(r)?;
+                pools.set_geospatial_statistics(core, index, Some(geo));
             }
             _ => r.skip(f.ty)?,
         }
@@ -814,6 +830,250 @@ fn skip_size_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
     }
     *r = saved;
     r.skip_struct_top().ok()
+}
+
+/// Skips canonical ascending `BoundingBox` fields `1..=8` (`double`) and the
+/// stop byte, returning `None` on any non-canonical layout or EOF without
+/// rewinding `r`.
+#[inline(always)]
+fn skip_bounding_box_canonical(r: &mut Decoder<'_>) -> Option<()> {
+    let mut b = r.byte_opt()?;
+    let mut last = 0u8;
+    for field in FIELD_BBOX_XMIN..=FIELD_BBOX_MMAX {
+        if b == short_tag(field, last, FieldType::Double) {
+            r.skip_bytes_opt(8)?;
+            last = field as u8;
+            b = r.byte_opt()?;
+        }
+    }
+    (b == 0).then_some(())
+}
+
+/// Skips canonical ascending `GeospatialStatistics` fields `1..=2` and the
+/// stop byte, returning `None` on any non-canonical layout, EOF, or overflow
+/// without rewinding `r`.
+#[inline(always)]
+pub(super) fn skip_geospatial_statistics_canonical(r: &mut Decoder<'_>) -> Option<()> {
+    let mut b = r.byte_opt()?;
+    let mut last = 0u8;
+    if b == tag(FIELD_GS_BBOX, 0, FieldType::Struct) {
+        skip_bounding_box_canonical(r)?;
+        last = FIELD_GS_BBOX as u8;
+        b = r.byte_opt()?;
+    }
+    if b == short_tag(FIELD_GS_GEOSPATIAL_TYPES, last, FieldType::List) {
+        r.skip_varint_list_canonical(5)?;
+        b = r.byte_opt()?;
+    }
+    (b == 0).then_some(())
+}
+
+#[inline(always)]
+fn skip_geospatial_statistics_fast(r: &mut Decoder<'_>) -> Option<()> {
+    let saved = r.clone();
+    if skip_geospatial_statistics_canonical(r).is_some() {
+        return Some(());
+    }
+    *r = saved;
+    r.skip_struct_top().ok()
+}
+
+#[inline(always)]
+fn read_bounding_box_fast(r: &mut Decoder<'_>) -> Option<BoundingBox> {
+    if r.byte_opt()? != tag(FIELD_BBOX_XMIN, 0, FieldType::Double) {
+        return None;
+    }
+    let xmin = r.double_opt()?;
+    if r.byte_opt()? != tag(FIELD_BBOX_XMAX, FIELD_BBOX_XMIN, FieldType::Double) {
+        return None;
+    }
+    let xmax = r.double_opt()?;
+    if r.byte_opt()? != tag(FIELD_BBOX_YMIN, FIELD_BBOX_XMAX, FieldType::Double) {
+        return None;
+    }
+    let ymin = r.double_opt()?;
+    if r.byte_opt()? != tag(FIELD_BBOX_YMAX, FIELD_BBOX_YMIN, FieldType::Double) {
+        return None;
+    }
+    let ymax = r.double_opt()?;
+
+    let mut bbox = BoundingBox::new(xmin, xmax, ymin, ymax);
+    let mut b = r.byte_opt()?;
+    if b == 0 {
+        return Some(bbox);
+    }
+    let mut last = FIELD_BBOX_YMAX as u8;
+    if b == short_tag(FIELD_BBOX_ZMIN, last, FieldType::Double) {
+        let zmin = r.double_opt()?;
+        last = FIELD_BBOX_ZMIN as u8;
+        b = r.byte_opt()?;
+        if b == short_tag(FIELD_BBOX_ZMAX, last, FieldType::Double) {
+            let zmax = r.double_opt()?;
+            bbox = bbox.with_z_range(zmin, zmax);
+            last = FIELD_BBOX_ZMAX as u8;
+            b = r.byte_opt()?;
+        }
+    } else if b == short_tag(FIELD_BBOX_ZMAX, last, FieldType::Double) {
+        r.skip_bytes_opt(8)?;
+        last = FIELD_BBOX_ZMAX as u8;
+        b = r.byte_opt()?;
+    }
+    if b == short_tag(FIELD_BBOX_MMIN, last, FieldType::Double) {
+        let mmin = r.double_opt()?;
+        last = FIELD_BBOX_MMIN as u8;
+        b = r.byte_opt()?;
+        if b == short_tag(FIELD_BBOX_MMAX, last, FieldType::Double) {
+            let mmax = r.double_opt()?;
+            bbox = bbox.with_m_range(mmin, mmax);
+            b = r.byte_opt()?;
+        }
+    } else if b == short_tag(FIELD_BBOX_MMAX, last, FieldType::Double) {
+        r.skip_bytes_opt(8)?;
+        b = r.byte_opt()?;
+    }
+    (b == 0).then_some(bbox)
+}
+
+#[cold]
+#[inline(never)]
+fn read_bounding_box(r: &mut Decoder<'_>) -> DecodeResult<BoundingBox> {
+    const REQUIRED: [&str; 4] = [
+        "BoundingBox.xmin",
+        "BoundingBox.xmax",
+        "BoundingBox.ymin",
+        "BoundingBox.ymax",
+    ];
+    let (mut xmin, mut xmax, mut ymin, mut ymax) = (0.0, 0.0, 0.0, 0.0);
+    let (mut zmin, mut zmax, mut mmin, mut mmax) = (None, None, None, None);
+    let mut seen = 0u8;
+    let mut fields = Fields::default();
+    while let Some(f) = fields.next(r)? {
+        match (f.id, f.ty) {
+            (FIELD_BBOX_XMIN, FieldType::Double) => {
+                xmin = r.double()?;
+                seen |= 1;
+            }
+            (FIELD_BBOX_XMAX, FieldType::Double) => {
+                xmax = r.double()?;
+                seen |= 2;
+            }
+            (FIELD_BBOX_YMIN, FieldType::Double) => {
+                ymin = r.double()?;
+                seen |= 4;
+            }
+            (FIELD_BBOX_YMAX, FieldType::Double) => {
+                ymax = r.double()?;
+                seen |= 8;
+            }
+            (FIELD_BBOX_ZMIN, FieldType::Double) => zmin = Some(r.double()?),
+            (FIELD_BBOX_ZMAX, FieldType::Double) => zmax = Some(r.double()?),
+            (FIELD_BBOX_MMIN, FieldType::Double) => mmin = Some(r.double()?),
+            (FIELD_BBOX_MMAX, FieldType::Double) => mmax = Some(r.double()?),
+            _ => r.skip(f.ty)?,
+        }
+    }
+    require(seen, &REQUIRED)?;
+    let mut bbox = BoundingBox::new(xmin, xmax, ymin, ymax);
+    if let (Some(zmin), Some(zmax)) = (zmin, zmax) {
+        bbox = bbox.with_z_range(zmin, zmax);
+    }
+    if let (Some(mmin), Some(mmax)) = (mmin, mmax) {
+        bbox = bbox.with_m_range(mmin, mmax);
+    }
+    Ok(bbox)
+}
+
+#[inline(always)]
+fn read_geospatial_types_fast(r: &mut Decoder<'_>) -> Option<Vec<i32>> {
+    let b = r.byte_opt()?;
+    if b == 0x00 || b == 0x05 {
+        return Some(Vec::new());
+    }
+    if b & 0x0f != 5 {
+        return None;
+    }
+    let short = b >> 4;
+    let len = if short != 15 {
+        usize::from(short)
+    } else {
+        let len = r.varint_opt()?;
+        if len > r.remaining() as u64 {
+            return None;
+        }
+        len as usize
+    };
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if len > r.remaining() {
+        return None;
+    }
+    let mut types = Vec::with_capacity(len);
+    for _ in 0..len {
+        types.push(r.i32_opt()?);
+    }
+    Some(types)
+}
+
+fn read_geospatial_types(r: &mut Decoder<'_>) -> DecodeResult<Option<Vec<i32>>> {
+    let len = r.list_header()?.expect(ElementType::I32)?;
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut types = Vec::with_capacity(capacity(len, r.remaining(), 1));
+    for _ in 0..len {
+        types.push(r.i32()?);
+    }
+    Ok(Some(types))
+}
+
+#[inline(always)]
+fn read_geospatial_statistics_fast_into(
+    r: &mut Decoder<'_>,
+    core: &mut ColumnChunkCore,
+    pools: &mut RowGroupPools,
+    index: usize,
+) -> Option<()> {
+    let mut bbox = None;
+    let mut geospatial_types = None;
+    let mut b = r.byte_opt()?;
+    let mut last = 0u8;
+    if b == tag(FIELD_GS_BBOX, 0, FieldType::Struct) {
+        bbox = Some(read_bounding_box_fast(r)?);
+        last = FIELD_GS_BBOX as u8;
+        b = r.byte_opt()?;
+    }
+    if b == short_tag(FIELD_GS_GEOSPATIAL_TYPES, last, FieldType::List) {
+        geospatial_types = Some(read_geospatial_types_fast(r)?);
+        b = r.byte_opt()?;
+    }
+    if b != 0 {
+        return None;
+    }
+    pools.set_geospatial_statistics(
+        core,
+        index,
+        Some(GeospatialStatistics::new(bbox, geospatial_types)),
+    );
+    Some(())
+}
+
+#[cold]
+#[inline(never)]
+fn read_geospatial_statistics(r: &mut Decoder<'_>) -> DecodeResult<GeospatialStatistics> {
+    let mut bbox = None;
+    let mut geospatial_types = None;
+    let mut fields = Fields::default();
+    while let Some(f) = fields.next(r)? {
+        match (f.id, f.ty) {
+            (FIELD_GS_BBOX, FieldType::Struct) => bbox = Some(read_bounding_box(r)?),
+            (FIELD_GS_GEOSPATIAL_TYPES, FieldType::List) => {
+                geospatial_types = read_geospatial_types(r)?;
+            }
+            _ => r.skip(f.ty)?,
+        }
+    }
+    Ok(GeospatialStatistics::new(bbox, geospatial_types))
 }
 
 #[inline(always)]
@@ -1454,6 +1714,54 @@ mod tests {
             }
             meta.push((16, V::Struct(ss)));
         }
+        // Field 17: geospatial_statistics (bbox XY/XYZ/XYM/XYZM, partial Z/M, missing required, empty).
+        if rng.chance(55) {
+            let mut gs = Vec::new();
+            if rng.chance(75) {
+                let mut bb = Vec::new();
+                if rng.chance(95) {
+                    bb.push((1, V::Double(rng.boundary_f64_bits())));
+                }
+                if rng.chance(95) {
+                    bb.push((2, V::Double(rng.boundary_f64_bits())));
+                }
+                if rng.chance(95) {
+                    bb.push((3, V::Double(rng.boundary_f64_bits())));
+                }
+                if rng.chance(95) {
+                    bb.push((4, V::Double(rng.boundary_f64_bits())));
+                }
+                match rng.below(5) {
+                    0 => {
+                        bb.push((5, V::Double(rng.boundary_f64_bits())));
+                        bb.push((6, V::Double(rng.boundary_f64_bits())));
+                    }
+                    1 => bb.push((5, V::Double(rng.boundary_f64_bits()))),
+                    2 => bb.push((6, V::Double(rng.boundary_f64_bits()))),
+                    _ => {}
+                }
+                match rng.below(5) {
+                    0 => {
+                        bb.push((7, V::Double(rng.boundary_f64_bits())));
+                        bb.push((8, V::Double(rng.boundary_f64_bits())));
+                    }
+                    1 => bb.push((7, V::Double(rng.boundary_f64_bits()))),
+                    2 => bb.push((8, V::Double(rng.boundary_f64_bits()))),
+                    _ => {}
+                }
+                gs.push((1, V::Struct(bb)));
+            }
+            if rng.chance(70) {
+                let len = match rng.below(5) {
+                    0 => 0,
+                    1 => 16,
+                    _ => rng.range_usize(1, 5),
+                };
+                let vals = (0..len).map(|_| V::I32(rng.boundary_i32())).collect();
+                gs.push((2, V::List(ElementType::I32, vals)));
+            }
+            meta.push((17, V::Struct(gs)));
+        }
 
         let mut chunk = Vec::new();
         if rng.chance(25) {
@@ -1532,11 +1840,12 @@ mod tests {
                     })
                     .collect();
 
-                for mask in 0u8..8 {
+                for mask in 0u8..16 {
                     let options = MetadataOptions::new()
                         .with_skip_statistics(mask & 1 != 0)
                         .with_skip_size_statistics(mask & 2 != 0)
-                        .with_skip_encoding_stats(mask & 4 != 0);
+                        .with_skip_encoding_stats(mask & 4 != 0)
+                        .with_skip_geospatial_statistics(mask & 8 != 0);
 
                     let before = live_bytes();
                     {

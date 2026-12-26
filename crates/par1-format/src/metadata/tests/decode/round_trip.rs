@@ -100,7 +100,8 @@ fn random_metadata_round_trips() {
     let skip_all = MetadataOptions::new()
         .with_skip_statistics(true)
         .with_skip_size_statistics(true)
-        .with_skip_encoding_stats(true);
+        .with_skip_encoding_stats(true)
+        .with_skip_geospatial_statistics(true);
     let (mut chunks, mut column_indexes, mut offset_indexes) = (0, 0, 0);
     for case in 0..500 {
         let file = random_file(&mut rng);
@@ -171,6 +172,7 @@ fn random_metadata_round_trips() {
             want.clear_statistics();
             want.clear_encoding_stats();
             want.clear_size_statistics();
+            want.clear_geospatial_statistics();
             assert_eq!(*s, want, "case {case}");
         }
 

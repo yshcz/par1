@@ -401,3 +401,37 @@ fn zero_row_deep_nested_schema_fits_under_base_path_budget_while_bombs_fail() {
         small_bomb.len()
     );
 }
+
+/// An oversized `GeospatialStatistics.geospatial_types` list cannot pre-allocate
+/// beyond the input size.
+#[test]
+fn oversized_geospatial_types_list_is_bounded() {
+    let (props, schema, row_groups) = small_file();
+    let mut bytes = Vec::new();
+    encode_footer_body(&mut bytes, &props, &schema, &row_groups, true).unwrap();
+    let mut tree = parse(&bytes);
+    let meta = column_meta_data(&mut tree, 0, 0);
+    // Replace with a minimal geospatial_types list whose raw wire header we
+    // patch to declare 1 << 28 elements without matching payload bytes.
+    meta.push((
+        17,
+        V::Struct(vec![(2, V::List(ElementType::I32, vec![V::I32(1); 15]))]),
+    ));
+    let mut lying = emit(&tree, Quirks::default());
+    // Locate the long list header `0xf5, 0x0f` (`len = 15, elem = I32`) inside field 17.
+    let pos = lying
+        .windows(2)
+        .rposition(|w| w == [0xf5, 0x0f])
+        .expect("long geospatial_types list header");
+    let mut replacement = vec![0xf5];
+    varint(&mut replacement, 1u64 << 28);
+    lying.splice(pos..pos + 2, replacement);
+
+    let (result, peak) = peak_allocation(|| decode_footer_body(&lying, &MetadataOptions::new()));
+    assert!(result.is_err());
+    assert!(
+        peak <= allocation_bound(lying.len()),
+        "{peak} bytes for {}",
+        lying.len()
+    );
+}

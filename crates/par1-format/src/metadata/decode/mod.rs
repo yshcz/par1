@@ -63,7 +63,7 @@
 //! - Validated but not stored: `ColumnMetaData.type` (checked against the
 //!   schema leaf).
 //! - Skipped: `path_in_schema` (optional for writers), column key-value
-//!   metadata, geospatial statistics, and footer encryption fields.
+//!   metadata, and footer encryption fields.
 //! - Rejected: encrypted column chunks return
 //!   [`ParquetErrorKind::NYI`](crate::errors::ParquetErrorKind::NYI).
 //!
@@ -211,6 +211,7 @@ pub struct MetadataOptions {
     skip_statistics: bool,
     skip_size_statistics: bool,
     skip_encoding_stats: bool,
+    skip_geospatial_statistics: bool,
 }
 
 impl MetadataOptions {
@@ -220,6 +221,7 @@ impl MetadataOptions {
             skip_statistics: false,
             skip_size_statistics: false,
             skip_encoding_stats: false,
+            skip_geospatial_statistics: false,
         }
     }
 
@@ -248,6 +250,14 @@ impl MetadataOptions {
         }
     }
 
+    /// Sets whether `ColumnMetaData.geospatial_statistics` is skipped.
+    pub const fn with_skip_geospatial_statistics(self, skip: bool) -> Self {
+        Self {
+            skip_geospatial_statistics: skip,
+            ..self
+        }
+    }
+
     /// Whether the statistics are skipped.
     pub const fn skip_statistics(&self) -> bool {
         self.skip_statistics
@@ -261,6 +271,11 @@ impl MetadataOptions {
     /// Whether the encoding stats are skipped.
     pub const fn skip_encoding_stats(&self) -> bool {
         self.skip_encoding_stats
+    }
+
+    /// Whether the geospatial statistics are skipped.
+    pub const fn skip_geospatial_statistics(&self) -> bool {
+        self.skip_geospatial_statistics
     }
 }
 
