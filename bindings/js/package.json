@@ -8,6 +8,9 @@
     },
     "#native-reader": {
       "types": "./engine/native/loader-reader.d.ts"
+    },
+    "#native-writer": {
+      "types": "./engine/native/loader-writer.d.ts"
     }
   },
   "engines": {
