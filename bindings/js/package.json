@@ -26,6 +26,7 @@
     "build:ts": "pnpm -r run build:ts",
     "build": "pnpm run build:native && pnpm run build:ts",
     "typecheck": "pnpm -r run typecheck",
+    "smoke:pack": "pnpm -r run smoke:pack",
     "test": "pnpm -r run test",
     "test:bun": "pnpm -r run test:bun",
     "test:deno": "pnpm -r run test:deno"
