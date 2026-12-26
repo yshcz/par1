@@ -89,6 +89,7 @@ pub mod bitmap;
 pub mod buffer;
 pub mod column;
 pub mod error;
+pub mod geospatial;
 pub mod mask;
 pub mod offset;
 pub mod pred;
@@ -105,6 +106,7 @@ pub use bitmap::{BitBuf, BitBuilder};
 pub use buffer::{BufOwner, BufPool, ColumnPool, DictId, InitBuf, IrBuf, RawBuf};
 pub use column::{DictKeys, DictKeysRef, Dictionary, IrColumn, IrData, SharedDict};
 pub use error::{IrError, IrErrorKind, Result};
+pub use geospatial::{GeospatialKind, GeospatialRef, GeospatialType};
 pub use mask::BitSlice;
 pub use offset::{ListViewRanges, Offset, OffsetSlice, Offsets};
 pub use pred::{
