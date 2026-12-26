@@ -19,6 +19,9 @@ import {
   writeParquetToBufferSync,
 } from "@par1/par1";
 import {
+  DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_PART_SIZE,
+  createSink,
   createSource,
   parseUri,
   s3,
@@ -280,6 +283,7 @@ function createMockS3(hooks = {}) {
 describe("@par1/s3", () => {
   it("parses valid s3:// URIs and rejects malformed inputs", () => {
     assert.strictEqual(s3.createSource, createSource);
+    assert.strictEqual(s3.createSink, createSink);
     assert.strictEqual(s3.parseUri, parseUri);
     assert.equal("s3" in s3, false);
     assert.deepEqual(s3.parseUri("s3://my-bucket/events/2026.parquet"), {
@@ -332,8 +336,34 @@ describe("@par1/s3", () => {
     }
   });
 
-  it("validates s3.createSource options upfront without I/O", () => {
+  it("preserves verbatim Hive/Spark percent-encoded keys in S3 commands", async () => {
+    const mock = createMockS3();
+    const schema = p.schema({ id: p.int32() });
+    const uri = "s3://my-bucket/t/ts=2024-01-01 00%3A00%3A00/part-0.parquet";
+    const expectedKey = "t/ts=2024-01-01 00%3A00%3A00/part-0.parquet";
+
+    const sink = s3.createSink({ client: mock.client, uri });
+    await writeParquet(sink, schema, [{ id: 7 }]);
+
+    const putKeys = mock.calls
+      .filter((c) => c.command instanceof PutObjectCommand)
+      .map((c) => c.command.input.Key);
+    assert.deepEqual(putKeys, [expectedKey]);
+    assert.deepEqual(
+      await readParquetRows(s3.createSource({ client: mock.client, uri })),
+      [{ id: 7 }],
+    );
+
+    const getKeys = mock.calls
+      .filter((c) => c.command instanceof GetObjectCommand)
+      .map((c) => c.command.input.Key);
+    assert.ok(getKeys.length > 0 && getKeys.every((k) => k === expectedKey));
+  });
+
+  it("validates s3.createSource and s3.createSink options upfront without I/O", () => {
     const { client, calls } = createMockS3();
+    assert.equal(DEFAULT_PART_SIZE, 10 * 1024 * 1024);
+    assert.equal(DEFAULT_MAX_CONCURRENCY, 8);
 
     const invalidSourceCases = [
       null,
@@ -351,6 +381,23 @@ describe("@par1/s3", () => {
     for (const opts of invalidSourceCases) {
       assert.throws(
         () => s3.createSource(opts),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+      );
+    }
+
+    const invalidSinkCases = [
+      null,
+      { client: {}, bucket: "b", key: "k" },
+      { client, uri: "s3://b/k", bucket: "b", key: "k" },
+      { client, bucket: "b", key: "k", partSize: 0 },
+      { client, bucket: "b", key: "k", partSize: -10 },
+      { client, bucket: "b", key: "k", maxConcurrency: 0 },
+      { client, bucket: "b", key: "k", maxConcurrency: 2.5 },
+    ];
+
+    for (const opts of invalidSinkCases) {
+      assert.throws(
+        () => s3.createSink(opts),
         (err) => err instanceof ParquetError && err.code === "invalid-input",
       );
     }
@@ -603,4 +650,411 @@ describe("@par1/s3", () => {
     assert.ok(mockZero.calls[0].command instanceof HeadObjectCommand);
   });
 
+  it("uploads small Parquet files with a single PutObjectCommand and forwards object headers", async () => {
+    const schema = p.schema({ id: p.int64(), label: p.string() });
+    const rows = [
+      { id: 1n, label: "one" },
+      { id: 2n, label: "two" },
+    ];
+
+    const mock = createMockS3();
+    const metadata = { pipeline: "nightly" };
+    const sink = s3.createSink({
+      client: mock.client,
+      uri: "s3://lake/small/events.parquet",
+      contentType: "application/vnd.apache.parquet",
+      cacheControl: "max-age=3600",
+      metadata,
+      storageClass: "STANDARD_IA",
+      serverSideEncryption: "aws:kms",
+      sseKmsKeyId: "kms-key-1",
+      tagging: "env=test",
+      expectedBucketOwner: "111122223333",
+      requestPayer: "requester",
+    });
+    // Mutating caller's metadata object after construction must not affect upload headers.
+    metadata.pipeline = "mutated";
+
+    assert.equal(sink.result, null);
+    const stats = await writeParquet(sink, schema, rows, { compression: "zstd" });
+    assert.equal(stats.numRows, 2);
+    assert.ok(sink.result !== null);
+    assert.equal(typeof sink.result.etag, "string");
+    assert.equal(typeof sink.result.versionId, "string");
+
+    // Must use exactly one PutObjectCommand and zero multipart calls.
+    assert.equal(mock.calls.length, 1);
+    assert.ok(mock.calls[0].command instanceof PutObjectCommand);
+
+    const putInput = mock.calls[0].command.input;
+    assert.equal(putInput.ContentType, "application/vnd.apache.parquet");
+    assert.equal(putInput.CacheControl, "max-age=3600");
+    assert.deepEqual(putInput.Metadata, { pipeline: "nightly" });
+    assert.equal(putInput.StorageClass, "STANDARD_IA");
+    assert.equal(putInput.ServerSideEncryption, "aws:kms");
+    assert.equal(putInput.SSEKMSKeyId, "kms-key-1");
+    assert.equal(putInput.Tagging, "env=test");
+    assert.equal(putInput.ExpectedBucketOwner, "111122223333");
+    assert.equal(putInput.RequestPayer, "requester");
+
+    // Round-trip via s3.createSource.
+    const readBack = await readParquetRows(
+      s3.createSource({ client: mock.client, uri: "s3://lake/small/events.parquet" }),
+      { requestedSchema: schema },
+    );
+    assert.deepEqual(readBack, rows);
+
+    // close() is idempotent and abort() after completion is a no-op.
+    const callsAfterRead = mock.calls.length;
+    await sink.close();
+    await sink.abort("late");
+    assert.equal(mock.calls.length, callsAfterRead);
+    await assert.rejects(
+      () => sink.write(new Uint8Array([1])),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+  });
+
+  it("streams large Parquet files over multipart upload with uniform non-final parts and bounded concurrency", async () => {
+    const schema = p.schema({
+      id: p.int64(),
+      payload: p.string(),
+    });
+    const rows = Array.from({ length: 1500 }, (_, i) => ({
+      id: BigInt(i),
+      payload: `row-${i}-${"x".repeat(40)}`,
+    }));
+
+    let inFlightParts = 0;
+    let peakConcurrency = 0;
+    const uploadedPartSizes = [];
+    const partSize = 4096;
+    const maxConcurrency = 3;
+
+    const mock = createMockS3({
+      async beforeSend(cmd) {
+        if (cmd instanceof UploadPartCommand) {
+          inFlightParts += 1;
+          peakConcurrency = Math.max(peakConcurrency, inFlightParts);
+          uploadedPartSizes.push({
+            partNumber: cmd.input.PartNumber,
+            size: cmd.input.Body.byteLength,
+          });
+          // Deliberately finish earlier parts slower to verify PartNumber sorting on complete.
+          await new Promise((r) => setTimeout(r, cmd.input.PartNumber % 2 === 0 ? 2 : 8));
+          inFlightParts -= 1;
+        }
+      },
+    });
+
+    const sink = s3.createSink({
+      client: mock.client,
+      bucket: "lake",
+      key: "large/stream.parquet",
+      partSize,
+      maxConcurrency,
+      expectedBucketOwner: "999988887777",
+      requestPayer: "requester",
+    });
+
+    const writeRes = await withParquetWriter(
+      sink,
+      schema,
+      { compression: "uncompressed", maxRowGroupRows: 500, chunkBytes: 1024 },
+      async (writer) => {
+        await writer.writeRows(rows.slice(0, 750));
+        await writer.writeRows(rows.slice(750));
+      },
+    );
+
+    assert.equal(writeRes.numRows, rows.length);
+    assert.ok(sink.result?.etag);
+    assert.equal(mock.uploads.size, 0, "Multipart upload must be finalized");
+    assert.ok(uploadedPartSizes.length >= 4, `Expected >=4 parts, got ${uploadedPartSizes.length}`);
+    assert.ok(
+      peakConcurrency <= maxConcurrency,
+      `Peak concurrency ${peakConcurrency} exceeded limit ${maxConcurrency}`,
+    );
+
+    // Every non-final part must be cut to exact partSize bytes (required by S3 and R2).
+    const sortedParts = [...uploadedPartSizes].sort((a, b) => a.partNumber - b.partNumber);
+    for (let i = 0; i < sortedParts.length - 1; i += 1) {
+      assert.equal(
+        sortedParts[i].size,
+        partSize,
+        `Non-final part ${sortedParts[i].partNumber} must have exact size ${partSize}`,
+      );
+    }
+
+    assert.ok(
+      sortedParts[sortedParts.length - 1].size > 0 &&
+        sortedParts[sortedParts.length - 1].size <= partSize,
+    );
+
+    // Verify ExpectedBucketOwner / RequestPayer forwarded to all multipart commands.
+    for (const c of mock.calls) {
+      assert.equal(c.command.input.ExpectedBucketOwner, "999988887777");
+      assert.equal(c.command.input.RequestPayer, "requester");
+    }
+
+    // Round-trip verify exact data integrity.
+    const roundTripped = await readParquetRows(
+      s3.createSource({ client: mock.client, bucket: "lake", key: "large/stream.parquet" }),
+      { requestedSchema: schema },
+    );
+    assert.deepEqual(roundTripped, rows);
+  });
+
+  it("protects against caller buffer mutation and exact-partSize single PutObject boundary", async () => {
+    const mock = createMockS3();
+    const sink = s3.createSink({
+      client: mock.client,
+      bucket: "b",
+      key: "exact.bin",
+      partSize: 16,
+    });
+
+    const reusable = new Uint8Array(8);
+    reusable.fill(0x41);
+    await sink.write(reusable);
+    reusable.fill(0xff); // Mutate immediately after write returns.
+
+    const second = new Uint8Array(8).fill(0x42);
+    await sink.write(second);
+    second.fill(0x00);
+
+    await sink.close();
+
+    assert.equal(mock.calls.length, 1);
+    assert.ok(mock.calls[0].command instanceof PutObjectCommand);
+    const stored = mock.getStored("b", "exact.bin");
+    assert.deepEqual(
+      Array.from(stored.data),
+      [0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42],
+    );
+  });
+
+  it("aborts incomplete multipart uploads on part failure, writer errors, and mid-create abort", async () => {
+    // 1. Part 2 fails -> sibling part cancelled, writer triggers AbortMultipartUpload without aborted signal.
+    let siblingAborted = false;
+    let abortCmdOptions = null;
+    const mockPartFail = createMockS3({
+      async beforeSend(cmd, opts) {
+        if (cmd instanceof UploadPartCommand) {
+          if (cmd.input.PartNumber === 1) {
+            return await new Promise((_, reject) => {
+              opts?.abortSignal?.addEventListener("abort", () => {
+                siblingAborted = true;
+                const err = new Error("aborted sibling");
+                err.name = "AbortError";
+                reject(err);
+              });
+            });
+          }
+          if (cmd.input.PartNumber === 2) {
+            throw makeS3Error("InternalError", "Simulated S3 500 on part 2", 500);
+          }
+        }
+
+        if (cmd instanceof AbortMultipartUploadCommand) {
+          abortCmdOptions = opts;
+        }
+      },
+    });
+
+    const schema = p.schema({ id: p.int32(), text: p.string() });
+    const rows = Array.from({ length: 400 }, (_, i) => ({ id: i, text: `val-${i}-${"z".repeat(40)}` }));
+    const failingSink = s3.createSink({
+      client: mockPartFail.client,
+      bucket: "b",
+      key: "fail.parquet",
+      partSize: 1024,
+      maxConcurrency: 2,
+    });
+
+    await assert.rejects(
+      () => writeParquet(failingSink, schema, rows, { compression: "uncompressed", chunkBytes: 512 }),
+      (err) => err instanceof ParquetError && err.code === "io",
+    );
+    assert.equal(siblingAborted, true, "In-flight sibling part should be aborted immediately");
+    assert.equal(mockPartFail.uploads.size, 0, "Incomplete multipart upload must be aborted");
+    assert.ok(mockPartFail.calls.some((c) => c.command instanceof AbortMultipartUploadCommand));
+    assert.equal(
+      abortCmdOptions?.abortSignal,
+      undefined,
+      "Cleanup AbortMultipartUpload must not carry an already-aborted signal",
+    );
+    assert.equal(failingSink.result, null);
+
+    // 2. Abort racing with an in-flight CreateMultipartUpload must still clean up the created UploadId.
+    let releaseCreate;
+    const createStarted = new Promise((r) => {
+      releaseCreate = r;
+    });
+    let resolveCreateResponse;
+    const mockCreateRace = createMockS3({
+      async beforeSend(cmd) {
+        if (cmd instanceof CreateMultipartUploadCommand) {
+          releaseCreate();
+          // Simulate S3 completing CreateMultipartUpload on the wire despite local abort race.
+          await new Promise((r) => {
+            resolveCreateResponse = r;
+          });
+          mockCreateRace.uploads.set("upload-race", {
+            bucket: cmd.input.Bucket,
+            key: cmd.input.Key,
+            meta: {},
+            parts: new Map(),
+          });
+          return { $metadata: { httpStatusCode: 200 }, UploadId: "upload-race" };
+        }
+      },
+    });
+
+    const raceSink = s3.createSink({
+      client: mockCreateRace.client,
+      bucket: "b",
+      key: "race.parquet",
+      partSize: 8,
+    });
+
+    const writePromise = raceSink.write(new Uint8Array(20)).catch((e) => e);
+    await createStarted;
+    const abortPromise = raceSink.abort("cancel during create");
+    resolveCreateResponse();
+    const writeErr = await writePromise;
+    await abortPromise;
+
+    assert.ok(writeErr instanceof ParquetError && writeErr.code === "aborted");
+    assert.equal(
+      mockCreateRace.uploads.size,
+      0,
+      "UploadId created during abort race must still be cleaned up via AbortMultipartUpload",
+    );
+
+    // 3. Failed AbortMultipartUpload remains retryable.
+    let failFirstAbort = true;
+    const mockRetryAbort = createMockS3({
+      beforeSend(cmd) {
+        if (cmd instanceof AbortMultipartUploadCommand && failFirstAbort) {
+          failFirstAbort = false;
+          throw makeS3Error("ServiceUnavailable", "Transient 503 during abort", 503);
+        }
+      },
+    });
+
+    const retrySink = s3.createSink({
+      client: mockRetryAbort.client,
+      bucket: "b",
+      key: "retry-abort.parquet",
+      partSize: 8,
+    });
+
+    await retrySink.write(new Uint8Array(12));
+    assert.equal(mockRetryAbort.uploads.size, 1);
+    await assert.rejects(
+      () => retrySink.abort("first attempt"),
+      (err) => err instanceof ParquetError && err.code === "io",
+    );
+    assert.equal(mockRetryAbort.uploads.size, 1);
+
+    await retrySink.abort("second attempt");
+    assert.equal(mockRetryAbort.uploads.size, 0);
+  });
+
+  it("enforces the S3 10,000-part limit and rejects aborted external signals", async () => {
+    const mock = createMockS3();
+    const tinySink = s3.createSink({
+      client: mock.client,
+      bucket: "b",
+      key: "too-many-parts.bin",
+      partSize: 1,
+      maxConcurrency: 16,
+    });
+
+    await assert.rejects(
+      () => tinySink.write(new Uint8Array(10_001)),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+
+    await tinySink.abort();
+    assert.equal(mock.uploads.size, 0);
+
+    const ac = new AbortController();
+    ac.abort(new Error("user cancelled"));
+    const cancelledSink = s3.createSink({
+      client: mock.client,
+      bucket: "b",
+      key: "cancelled.parquet",
+      signal: ac.signal,
+    });
+
+    await assert.rejects(
+      () => cancelledSink.write(new Uint8Array([1, 2, 3])),
+      (err) => err instanceof ParquetError && err.code === "aborted",
+    );
+
+    // Concurrent overlapping write() calls on the sink serialize cleanly without duplicate CreateMultipartUpload.
+    const overlapMock = createMockS3({
+      async beforeSend(cmd) {
+        if (cmd instanceof CreateMultipartUploadCommand) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      },
+    });
+
+    const overlapSink = s3.createSink({
+      client: overlapMock.client,
+      bucket: "b",
+      key: "overlap.bin",
+      partSize: 8,
+    });
+
+    await Promise.all([
+      overlapSink.write(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9])),
+      overlapSink.write(new Uint8Array([10, 11, 12])),
+      overlapSink.close(),
+    ]);
+
+    assert.equal(
+      overlapMock.calls.filter((c) => c.command instanceof CreateMultipartUploadCommand).length,
+      1,
+    );
+    assert.deepEqual(
+      Array.from(overlapMock.getStored("b", "overlap.bin").data),
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    );
+
+    // Concurrent initial readAt calls under pinETag detect mismatched ETags even without server 412.
+    let readSeq = 0;
+    const tearMock = createMockS3({
+      async beforeSend(cmd) {
+        if (cmd instanceof GetObjectCommand) {
+          const seq = ++readSeq;
+          return {
+            $metadata: { httpStatusCode: 206 },
+            ContentRange: `bytes 0-3/8`,
+            ETag: seq === 1 ? '"etag-a"' : '"etag-b"',
+            Body: makeSdkBody(new Uint8Array([1, 2, 3, 4])),
+          };
+        }
+      },
+    });
+
+    const tearSrc = s3.createSource({
+      client: tearMock.client,
+      bucket: "b",
+      key: "tear.bin",
+      pinETag: true,
+    });
+
+    const [first, second] = await Promise.allSettled([
+      tearSrc.readAt(0, 4),
+      tearSrc.readAt(0, 4),
+    ]);
+
+    assert.equal(first.status, "fulfilled");
+    assert.equal(second.status, "rejected");
+    assert.ok(second.reason instanceof ParquetError && second.reason.code === "io");
+  });
 });
