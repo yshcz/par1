@@ -86,14 +86,23 @@ fn extract_extension(metadata: &BTreeMap<String, String>) -> Option<(&str, Optio
     Some((name, payload))
 }
 
+/// Whether `metadata` declares a non-empty Arrow extension name.
+pub(super) fn has_extension(metadata: &BTreeMap<String, String>) -> bool {
+    extract_extension(metadata).is_some()
+}
+
 /// Whether two resolved leaf [`IrType`]s map to the same Arrow storage
-/// `DataType`, normalizing `IrType::Uuid` with `FixedSizeBinary(16)` and
-/// ignoring dictionary ordering flags.
+/// `DataType`, normalizing `IrType::Uuid` with `FixedSizeBinary(16)`,
+/// geospatial types with their matching plain binary layout, and ignoring
+/// dictionary ordering flags.
 pub(super) fn same_storage_type(mut a: &IrType, mut b: &IrType) -> bool {
     loop {
         match (a, b) {
             (IrType::Uuid, IrType::FixedSizeBinary(16))
             | (IrType::FixedSizeBinary(16), IrType::Uuid) => return true,
+            (a, b) if a.binary_layout().is_some() && a.binary_layout() == b.binary_layout() => {
+                return true;
+            }
             (
                 IrType::Dict {
                     key: k1, value: v1, ..

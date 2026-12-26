@@ -11,9 +11,13 @@
 //! - [`lossy`] identifies information a conversion can discard. Reading an
 //!   `INT96` timestamp in microseconds drops any sub-microsecond precision.
 
-use crate::schema::{IntervalUnit, IrType, LossyTarget, TimeUnit as TargetTimeUnit};
+use std::sync::Arc;
+
+use crate::schema::{BinaryLayout, IntervalUnit, IrType, LossyTarget, TimeUnit as TargetTimeUnit};
 use par1_format::schema::PrimitiveType;
-use par1_format::types::{ConvertedType, IntType, LogicalType, PhysicalType, TimeUnit};
+use par1_format::types::{
+    ConvertedType, EdgeInterpolationAlgorithm, IntType, LogicalType, PhysicalType, TimeUnit,
+};
 
 /// Maximum decimal precision supported by each [`IrType`] decimal width.
 const DECIMAL32_MAX_PRECISION: u8 = 9;
@@ -153,6 +157,12 @@ fn byte_array_type(leaf: &PrimitiveType) -> IrType {
     match (leaf.logical_type(), leaf.converted_type()) {
         (Some(LogicalType::String | LogicalType::Json), _)
         | (None, Some(ConvertedType::UTF8 | ConvertedType::JSON)) => IrType::Utf8,
+        (Some(LogicalType::Geometry(g)), _) => {
+            IrType::Geometry(BinaryLayout::Binary, Arc::new(g.clone()))
+        }
+        (Some(LogicalType::Geography(g)), _) => {
+            IrType::Geography(BinaryLayout::Binary, Arc::new(g.clone()))
+        }
         (Some(LogicalType::Decimal(decimal)), _) => {
             decimal_type(leaf, decimal.precision, decimal.scale).unwrap_or(IrType::Binary)
         }
@@ -223,8 +233,8 @@ fn arrow_time_unit(unit: TimeUnit) -> TargetTimeUnit {
 }
 
 /// Whether a decoder must produce `target` from a leaf of `physical` type whose
-/// [`default_type`] is `default`, constraining both embedded and
-/// caller-supplied schema hints.
+/// [`default_type`] is `default`, constraining requested schemas and
+/// non-geospatial schema hints.
 ///
 /// | Default type | Accepted targets besides itself |
 /// | --- | --- |
@@ -234,18 +244,27 @@ fn arrow_time_unit(unit: TimeUnit) -> TargetTimeUnit {
 /// | `Timestamp(u, Some(_))` | `Timestamp(u, Some(tz))` with non-empty `tz` |
 /// | `Timestamp(u, None)` | `Timestamp(u, Some(""))`; from `INT96`, `Timestamp(_, _)` (see [`lossy`]) |
 /// | `Utf8` | `LargeUtf8`, `Utf8View` |
-/// | `Binary` | `LargeBinary`, `BinaryView`, `Utf8`, `LargeUtf8`, `Utf8View` |
+/// | `Binary` | `LargeBinary`, `BinaryView`, `Utf8`, `LargeUtf8`, `Utf8View`; plus `Geometry`, `Geography` when `unannotated_binary` |
+/// | `Geometry(..)` | `Geometry(..)` (any binary layout), `Binary`, `LargeBinary`, `BinaryView` |
+/// | `Geography(..)` | `Geography(..)` (any binary layout), `Binary`, `LargeBinary`, `BinaryView` |
 /// | `Uuid` | `FixedSizeBinary(16)` |
 /// | `Interval(MonthDayNano)` | `Interval(YearMonth)`, `Interval(DayTime)` (see [`lossy`]) |
 /// | `Decimal128(p, s)`, `Decimal256(p, s)` | `Decimal32(p, s)`, `Decimal64(p, s)`, `Decimal128(p, s)`, `Decimal256(p, s)` that hold `p` digits |
 /// | any | `Dictionary(k, v)` with an integer `k`, `v` accepted and one of [`is_dictionary_value`] |
-pub(crate) fn accepts(default: &IrType, physical: PhysicalType, target: &IrType) -> bool {
+pub(crate) fn accepts(
+    default: &IrType,
+    physical: PhysicalType,
+    unannotated_binary: bool,
+    target: &IrType,
+) -> bool {
     use IrType::*;
     if default == target {
         return true;
     }
     match (default, target) {
-        (_, Dict { value, .. }) => is_dictionary_value(value) && accepts(default, physical, value),
+        (_, Dict { value, .. }) => {
+            is_dictionary_value(value) && accepts(default, physical, unannotated_binary, value)
+        }
         (Int32 | Int64, Timestamp(_, _))
         | (Int32, Time32(TargetTimeUnit::Second | TargetTimeUnit::Millisecond))
         | (
@@ -255,8 +274,11 @@ pub(crate) fn accepts(default: &IrType, physical: PhysicalType, target: &IrType)
         | (Date32, Date64)
         | (Utf8, LargeUtf8 | Utf8View)
         | (Binary, LargeBinary | BinaryView | Utf8 | LargeUtf8 | Utf8View)
+        | (Geometry(..), Geometry(..) | Binary | LargeBinary | BinaryView)
+        | (Geography(..), Geography(..) | Binary | LargeBinary | BinaryView)
         | (Uuid, FixedSizeBinary(16))
         | (Interval(_), Interval(_)) => true,
+        (Binary, Geometry(..) | Geography(..)) => unannotated_binary,
         (Timestamp(unit, default_tz), Timestamp(target_unit, target_tz)) => {
             // Per the Arrow spec (matching writer schema conversion and filter
             // binding), `None` and `Some("")` are timezone-naive while non-empty
@@ -317,6 +339,8 @@ pub(crate) fn is_dictionary_value(data_type: &IrType) -> bool {
             | Binary
             | LargeBinary
             | BinaryView
+            | Geometry(_, _)
+            | Geography(_, _)
             | FixedSizeBinary(_)
             | Uuid
     )
@@ -349,18 +373,29 @@ pub(crate) fn lossy(
     }
 }
 
-/// Resolves a leaf's target type from a schema `hint`: returns `Some(hint)`
-/// when [`accepts`] allows it, falls back to the hint's dictionary value type
-/// when only the dictionary wrapper is unsupported, and returns `None`
-/// otherwise.
+/// Resolves a leaf's target type from a schema `hint`.
+///
+/// For Parquet `GEOMETRY` and `GEOGRAPHY` columns, Parquet's own geospatial
+/// logical type is authoritative: any binary-storage hint (plain binary,
+/// geometry, or geography, optionally dictionary-wrapped) contributes only its
+/// [`BinaryLayout`] and dictionary wrapper while preserving Parquet's CRS and
+/// edge interpolation algorithm.
+///
+/// For unannotated `BYTE_ARRAY` columns, compatible geospatial hints with known
+/// edge interpolation algorithms are adopted directly.
 pub(crate) fn hinted_type(
     default: &IrType,
     physical: PhysicalType,
+    unannotated_binary: bool,
     hint: &IrType,
 ) -> Option<IrType> {
+    if default.is_geospatial() {
+        return reconcile_geospatial_hint(default, hint);
+    }
     let mut hint = hint;
     loop {
-        if accepts(default, physical, hint) {
+        if !has_unknown_geo_algorithm(hint) && accepts(default, physical, unannotated_binary, hint)
+        {
             return Some(hint.clone());
         }
         match hint {
@@ -370,8 +405,41 @@ pub(crate) fn hinted_type(
     }
 }
 
-/// `data_type` read as a string: binaries become the string type of the
-/// same layout, in a dictionary too.
+fn has_unknown_geo_algorithm(ty: &IrType) -> bool {
+    matches!(
+        ty.geospatial_ref().and_then(|g| g.algorithm()),
+        Some(EdgeInterpolationAlgorithm::_Unknown(_))
+    )
+}
+
+fn reconcile_geospatial_hint(default: &IrType, mut hint: &IrType) -> Option<IrType> {
+    loop {
+        match hint {
+            IrType::Dict {
+                key,
+                value,
+                ordered,
+            } => {
+                if let Some(layout) = value.binary_layout() {
+                    return Some(IrType::Dict {
+                        key: *key,
+                        value: Box::new(default.clone().with_binary_layout(layout)),
+                        ordered: *ordered,
+                    });
+                }
+                hint = value;
+            }
+            other => {
+                let layout = other.binary_layout()?;
+                return Some(default.clone().with_binary_layout(layout));
+            }
+        }
+    }
+}
+
+/// `data_type` read as a string: plain binaries become the string type of the
+/// same layout, in a dictionary too. Geospatial types (`Geometry`,
+/// `Geography`) are left unchanged.
 pub(crate) fn binary_as_string(mut data_type: IrType) -> IrType {
     let mut cur = &mut data_type;
     while let IrType::Dict { value, .. } = cur {
@@ -386,13 +454,19 @@ pub(crate) fn binary_as_string(mut data_type: IrType) -> IrType {
     data_type
 }
 
-/// `data_type` with strings and binaries as views; a dictionary is kept.
-pub(crate) fn view_type(data_type: IrType) -> IrType {
-    match data_type {
-        IrType::Utf8 | IrType::LargeUtf8 => IrType::Utf8View,
-        IrType::Binary | IrType::LargeBinary => IrType::BinaryView,
-        other => other,
+/// `data_type` with strings, binaries, and geospatial columns as views; a
+/// dictionary is kept.
+pub(crate) fn view_type(mut data_type: IrType) -> IrType {
+    match &mut data_type {
+        IrType::Utf8 | IrType::LargeUtf8 => return IrType::Utf8View,
+        IrType::Binary | IrType::LargeBinary => return IrType::BinaryView,
+        IrType::Geometry(layout @ (BinaryLayout::Binary | BinaryLayout::LargeBinary), _)
+        | IrType::Geography(layout @ (BinaryLayout::Binary | BinaryLayout::LargeBinary), _) => {
+            *layout = BinaryLayout::BinaryView;
+        }
+        _ => {}
     }
+    data_type
 }
 
 /// Whether `leaf` is a `BYTE_ARRAY` without a logical or converted type.

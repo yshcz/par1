@@ -391,6 +391,14 @@ impl SchemaMapping {
                 D::Struct(fields) => fields.iter().map(field_size).sum(),
                 D::Dict { value, .. } => size_of::<D>() + type_size(value),
                 D::Timestamp(_, Some(tz)) => tz.len(),
+                D::Geometry(_, g) => {
+                    size_of::<par1_format::types::GeometryType>()
+                        + g.crs.as_deref().map_or(0, str::len)
+                }
+                D::Geography(_, g) => {
+                    size_of::<par1_format::types::GeographyType>()
+                        + g.crs.as_deref().map_or(0, str::len)
+                }
                 _ => 0,
             }
         }
@@ -650,9 +658,30 @@ pub fn parquet_to_schema_with_hints(
 /// # Errors
 ///
 /// Returns an error on malformed Parquet nesting, unmatched or ambiguous
-/// fields, narrowing nullability, empty structs, or incompatible leaf types.
+/// fields, narrowing nullability, empty structs, or incompatible leaf types
+/// (including conflicting geospatial geometry/geography, edge interpolation
+/// algorithm, or CRS annotations).
 pub fn parquet_to_requested(
     schema: &SchemaDescriptor,
+    requested: &IrSchema,
+    matching: FieldMatching,
+) -> Result<SchemaMapping> {
+    parquet_to_requested_with_kv(schema, None, requested, matching)
+}
+
+/// Resolves `schema` against a caller-specified `requested` schema matched via
+/// `matching`, using optional footer `key_value_metadata` to resolve
+/// `"projjson:<key>"` geospatial CRS references during compatibility checks.
+///
+/// # Errors
+///
+/// Returns an error on malformed Parquet nesting, unmatched or ambiguous
+/// fields, narrowing nullability, empty structs, or incompatible leaf types
+/// (including conflicting geospatial geometry/geography, edge interpolation
+/// algorithm, or CRS annotations).
+pub fn parquet_to_requested_with_kv(
+    schema: &SchemaDescriptor,
+    key_value_metadata: Option<&[KeyValue]>,
     requested: &IrSchema,
     matching: FieldMatching,
 ) -> Result<SchemaMapping> {
@@ -662,6 +691,7 @@ pub fn parquet_to_requested(
         requested.fields(),
         matching,
         schema.columns(),
+        key_value_metadata,
         "",
     )?;
     Ok(SchemaMapping::new(
@@ -767,26 +797,40 @@ mod tests {
 
         // UTC-adjusted column accepts non-empty timezones of the same unit and
         // rejects None and Some("").
-        assert!(primitive::accepts(&def_utc, PhysicalType::INT64, &def_utc));
-        assert!(primitive::accepts(&def_utc, PhysicalType::INT64, &ny_tz));
         assert!(primitive::accepts(
             &def_utc,
             PhysicalType::INT64,
+            false,
+            &def_utc
+        ));
+        assert!(primitive::accepts(
+            &def_utc,
+            PhysicalType::INT64,
+            false,
+            &ny_tz
+        ));
+        assert!(primitive::accepts(
+            &def_utc,
+            PhysicalType::INT64,
+            false,
             &dict_of(ny_tz.clone())
         ));
         assert!(!primitive::accepts(
             &def_utc,
             PhysicalType::INT64,
+            false,
             &def_naive
         ));
         assert!(!primitive::accepts(
             &def_utc,
             PhysicalType::INT64,
+            false,
             &empty_tz
         ));
         assert!(!primitive::accepts(
             &def_utc,
             PhysicalType::INT64,
+            false,
             &dict_of(empty_tz.clone())
         ));
 
@@ -795,22 +839,31 @@ mod tests {
         assert!(primitive::accepts(
             &def_naive,
             PhysicalType::INT64,
+            false,
             &def_naive
         ));
         assert!(primitive::accepts(
             &def_naive,
             PhysicalType::INT64,
+            false,
             &empty_tz
         ));
         assert!(!primitive::accepts(
             &def_naive,
             PhysicalType::INT64,
+            false,
             &def_utc
         ));
-        assert!(!primitive::accepts(&def_naive, PhysicalType::INT64, &ny_tz));
         assert!(!primitive::accepts(
             &def_naive,
             PhysicalType::INT64,
+            false,
+            &ny_tz
+        ));
+        assert!(!primitive::accepts(
+            &def_naive,
+            PhysicalType::INT64,
+            false,
             &dict_of(ny_tz.clone())
         ));
 
@@ -821,7 +874,12 @@ mod tests {
             IrType::Timestamp(IrTimeUnit::Microsecond, Some("UTC".into())),
             IrType::Timestamp(IrTimeUnit::Nanosecond, Some("America/New_York".into())),
         ] {
-            assert!(primitive::accepts(&def_i96, PhysicalType::INT96, &target));
+            assert!(primitive::accepts(
+                &def_i96,
+                PhysicalType::INT96,
+                false,
+                &target
+            ));
         }
 
         // Direct IR HintSchema: incompatible hints fall back to defaults.
@@ -1227,5 +1285,485 @@ mod tests {
                 "col {i}"
             );
         }
+    }
+
+    #[test]
+    fn geospatial_schema_read_preserves_annotation_and_rejects_utf8() {
+        use par1_format::errors::ParquetErrorKind;
+        use par1_format::types::{EdgeInterpolationAlgorithm, LogicalType};
+
+        let geom = PrimitiveType::builder("geom", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::geometry(Some("EPSG:3857".to_string())))
+            .build()
+            .unwrap();
+        let geog = PrimitiveType::builder("geog", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::REQUIRED)
+            .with_logical_type(LogicalType::geography(
+                None,
+                Some(EdgeInterpolationAlgorithm::VINCENTY),
+            ))
+            .build()
+            .unwrap();
+        let plain = PrimitiveType::builder("plain", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .build()
+            .unwrap();
+        let root = GroupType::builder("r")
+            .with_fields(vec![geom.into(), geog.into(), plain.into()])
+            .build()
+            .unwrap();
+        let desc = SchemaDescriptor::new(root);
+
+        use crate::schema::BinaryLayout;
+
+        let expected_geom = IrType::geometry(Some("EPSG:3857".to_string()));
+        let expected_geog = IrType::geography(None, Some(EdgeInterpolationAlgorithm::VINCENTY));
+
+        // Default read + binary_as_string ignores geospatial leaves, converts only unannotated plain binary.
+        let opts = ReadSchemaOptions {
+            binary_as_string: true,
+            force_view_types: false,
+            int96: None,
+        };
+        let mapped = parquet_to_schema(&desc, None, &opts, None).unwrap();
+        assert_eq!(
+            mapped.schema().field(0).unwrap().data_type(),
+            &expected_geom
+        );
+        assert_eq!(
+            mapped.schema().field(1).unwrap().data_type(),
+            &expected_geog
+        );
+        assert_eq!(mapped.schema().field(2).unwrap().data_type(), &IrType::Utf8);
+        assert!(mapped.heap_size() > 0);
+
+        // Embedded HintSchema: LargeBinary & Dict(_, BinaryView) accepted while preserving geospatial;
+        // Utf8 hint is rejected for geospatial (falls back to default Geometry/Geography) but accepted for plain.
+        let hint = HintSchema {
+            fields: vec![
+                HintField {
+                    name: "geom".to_string(),
+                    data_type: HintType::Ir(IrType::LargeBinary),
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::from([("k".to_string(), "v".to_string())]),
+                },
+                HintField {
+                    name: "geog".to_string(),
+                    data_type: HintType::Ir(IrType::Utf8),
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::new(),
+                },
+                HintField {
+                    name: "plain".to_string(),
+                    data_type: HintType::Ir(IrType::Utf8),
+                    dict_is_ordered: None,
+                    metadata: BTreeMap::new(),
+                },
+            ],
+            metadata: BTreeMap::new(),
+        };
+        let hinted =
+            parquet_to_schema(&desc, None, &ReadSchemaOptions::default(), Some(&hint)).unwrap();
+        let f0 = hinted.schema().field(0).unwrap();
+        assert_eq!(
+            f0.data_type(),
+            &IrType::geometry_with_layout(BinaryLayout::LargeBinary, Some("EPSG:3857".to_string()))
+        );
+        assert_eq!(f0.metadata().get("k").map(String::as_str), Some("v"));
+        let f1 = hinted.schema().field(1).unwrap();
+        assert_eq!(f1.data_type(), &expected_geog);
+        assert_eq!(hinted.schema().field(2).unwrap().data_type(), &IrType::Utf8);
+
+        // force_view_types upgrades geospatial Binary/LargeBinary to BinaryView while preserving CRS.
+        let view_opts = ReadSchemaOptions {
+            force_view_types: true,
+            ..ReadSchemaOptions::default()
+        };
+        let viewed = parquet_to_schema(&desc, None, &view_opts, Some(&hint)).unwrap();
+        assert_eq!(
+            viewed.schema().field(0).unwrap().data_type(),
+            &IrType::geometry_with_layout(BinaryLayout::BinaryView, Some("EPSG:3857".to_string()))
+        );
+
+        // parquet_to_requested accepts Binary/LargeBinary/BinaryView/Dict and keeps caller's field verbatim.
+        let req_ok = IrSchema::new(vec![
+            IrField::new("geom", IrType::BinaryView, true)
+                .with_metadata([("caller".to_string(), "yes".to_string())]),
+            IrField::new(
+                "geog",
+                IrType::dict(
+                    DictKey::I32,
+                    IrType::geography_with_layout(
+                        BinaryLayout::LargeBinary,
+                        None,
+                        Some(EdgeInterpolationAlgorithm::VINCENTY),
+                    ),
+                ),
+                false,
+            ),
+        ]);
+        let req_mapped = parquet_to_requested(&desc, &req_ok, FieldMatching::Name).unwrap();
+        assert_eq!(req_mapped.schema().as_ref(), &req_ok);
+
+        // parquet_to_requested rejects Utf8, LargeUtf8, Utf8View, and Dict(_, Utf8) for geospatial columns.
+        for bad_ty in [
+            IrType::Utf8,
+            IrType::LargeUtf8,
+            IrType::Utf8View,
+            IrType::dict(DictKey::I32, IrType::Utf8),
+        ] {
+            let req_bad = IrSchema::new(vec![IrField::new("geom", bad_ty, true)]);
+            let err = parquet_to_requested(&desc, &req_bad, FieldMatching::Name).unwrap_err();
+            assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+        }
+
+        // parquet_to_requested rejects geospatial planar/edges/algorithm conflicts.
+        let conflicting_requests = [
+            // Requesting Geography on a Parquet Geometry column
+            IrSchema::new(vec![IrField::new(
+                "geom",
+                IrType::geography(None, None),
+                true,
+            )]),
+            // Requesting Geometry on a Parquet Geography column
+            IrSchema::new(vec![IrField::new("geog", IrType::geometry(None), false)]),
+            // Requesting mismatched Geography algorithm (spherical vs vincenty)
+            IrSchema::new(vec![IrField::new(
+                "geog",
+                IrType::geography(None, None),
+                false,
+            )]),
+            IrSchema::new(vec![IrField::new(
+                "geog",
+                IrType::geography(None, Some(EdgeInterpolationAlgorithm::KARNEY)),
+                false,
+            )]),
+        ];
+        for req_conflict in conflicting_requests {
+            let err = parquet_to_requested(&desc, &req_conflict, FieldMatching::Name).unwrap_err();
+            assert!(
+                matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+                "{err}"
+            );
+        }
+
+        // Default (None) and explicit SPHERICAL geography algorithms are compatible, while
+        // Parquet _Unknown algorithm codes reject any geospatial requested field.
+        let geog_default_sph = PrimitiveType::builder("sph_none", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::geography(None, None))
+            .build()
+            .unwrap();
+        let geog_explicit_sph = PrimitiveType::builder("sph_explicit", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::geography(
+                None,
+                Some(EdgeInterpolationAlgorithm::SPHERICAL),
+            ))
+            .build()
+            .unwrap();
+        let geog_unknown = PrimitiveType::builder("geog_unk", PhysicalType::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::geography(
+                None,
+                Some(EdgeInterpolationAlgorithm::_Unknown(99)),
+            ))
+            .build()
+            .unwrap();
+        let sph_desc = SchemaDescriptor::new(
+            GroupType::builder("r")
+                .with_fields(vec![
+                    geog_default_sph.into(),
+                    geog_explicit_sph.into(),
+                    geog_unknown.into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let req_sph_equiv = IrSchema::new(vec![
+            IrField::new(
+                "sph_none",
+                IrType::geography(None, Some(EdgeInterpolationAlgorithm::SPHERICAL)),
+                true,
+            ),
+            IrField::new("sph_explicit", IrType::geography(None, None), true),
+        ]);
+        assert!(parquet_to_requested(&sph_desc, &req_sph_equiv, FieldMatching::Name).is_ok());
+
+        let req_unknown_geo = IrSchema::new(vec![IrField::new(
+            "geog_unk",
+            IrType::geography(None, None),
+            true,
+        )]);
+        let err =
+            parquet_to_requested(&sph_desc, &req_unknown_geo, FieldMatching::Name).unwrap_err();
+        assert!(
+            matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn requested_schema_crs_validation_and_hint_geospatial_propagation() {
+        use par1_format::errors::ParquetErrorKind;
+        use par1_format::metadata::KeyValue;
+        use par1_format::types::{EdgeInterpolationAlgorithm, LogicalType};
+
+        use crate::schema::BinaryLayout;
+
+        let projjson_3857 = r#"{"type":"ProjectedCRS","name":"WGS 84 / Pseudo-Mercator","id":{"authority":"EPSG","code":3857}}"#;
+        let projjson_3857_pretty = r#"{
+            "type": "ProjectedCRS",
+            "name": "WGS 84 / Pseudo-Mercator",
+            "id": { "authority": "EPSG", "code": 3857 }
+        }"#;
+        let projjson_crs84 = r#"{"type":"GeographicCRS","id":{"authority":"OGC","code":"CRS84"}}"#;
+        let kv = [KeyValue::new(
+            "epsg_3857".to_owned(),
+            Some(projjson_3857.to_owned()),
+        )];
+
+        let desc = SchemaDescriptor::new(
+            GroupType::builder("r")
+                .with_fields(vec![
+                    PrimitiveType::builder("g_3857", PhysicalType::BYTE_ARRAY)
+                        .with_repetition(Repetition::OPTIONAL)
+                        .with_logical_type(LogicalType::geometry(Some("EPSG:3857".to_owned())))
+                        .build()
+                        .unwrap()
+                        .into(),
+                    PrimitiveType::builder("g_default", PhysicalType::BYTE_ARRAY)
+                        .with_repetition(Repetition::OPTIONAL)
+                        .with_logical_type(LogicalType::geometry(None))
+                        .build()
+                        .unwrap()
+                        .into(),
+                    PrimitiveType::builder("g_srid0", PhysicalType::BYTE_ARRAY)
+                        .with_repetition(Repetition::OPTIONAL)
+                        .with_logical_type(LogicalType::geometry(Some("srid:0".to_owned())))
+                        .build()
+                        .unwrap()
+                        .into(),
+                    PrimitiveType::builder("g_proj", PhysicalType::BYTE_ARRAY)
+                        .with_repetition(Repetition::OPTIONAL)
+                        .with_logical_type(LogicalType::geometry(Some(
+                            "projjson:epsg_3857".to_owned(),
+                        )))
+                        .build()
+                        .unwrap()
+                        .into(),
+                    PrimitiveType::builder("gg_4267", PhysicalType::BYTE_ARRAY)
+                        .with_repetition(Repetition::OPTIONAL)
+                        .with_logical_type(LogicalType::geography(
+                            Some("EPSG:4267".to_owned()),
+                            None,
+                        ))
+                        .build()
+                        .unwrap()
+                        .into(),
+                    PrimitiveType::builder("plain_bin", PhysicalType::BYTE_ARRAY)
+                        .with_repetition(Repetition::OPTIONAL)
+                        .build()
+                        .unwrap()
+                        .into(),
+                    PrimitiveType::builder("bson_bin", PhysicalType::BYTE_ARRAY)
+                        .with_repetition(Repetition::OPTIONAL)
+                        .with_logical_type(LogicalType::Bson)
+                        .build()
+                        .unwrap()
+                        .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+
+        // Compatible requested CRS variants (canonical equivalents + KV-resolved projjson + plain binary).
+        let ok_req = IrSchema::new(vec![
+            IrField::new(
+                "g_3857",
+                IrType::geometry_with_layout(
+                    BinaryLayout::LargeBinary,
+                    Some("EPSG:3857".to_owned()),
+                ),
+                true,
+            ),
+            IrField::new(
+                "g_default",
+                IrType::geometry(Some(projjson_crs84.to_owned())),
+                true,
+            ),
+            IrField::new("g_srid0", IrType::geometry(Some("SRID:0".to_owned())), true),
+            IrField::new(
+                "g_proj",
+                IrType::geometry_with_layout(
+                    BinaryLayout::BinaryView,
+                    Some(projjson_3857_pretty.to_owned()),
+                ),
+                true,
+            ),
+            // Plain Binary without geospatial type is allowed on native GEOGRAPHY.
+            IrField::new("gg_4267", IrType::Binary, true),
+            // Explicit geospatial type is allowed on unannotated plain BYTE_ARRAY.
+            IrField::new("plain_bin", IrType::geography(None, None), true),
+        ]);
+        let mapped =
+            parquet_to_requested_with_kv(&desc, Some(&kv), &ok_req, FieldMatching::Name).unwrap();
+        assert_eq!(mapped.schema().as_ref(), &ok_req);
+
+        // EPSG:4326 and key-reordered PROJJSON also satisfy requested-schema compatibility.
+        let ok_interop = IrSchema::new(vec![
+            IrField::new(
+                "g_default",
+                IrType::geometry(Some("EPSG:4326".to_owned())),
+                true,
+            ),
+            IrField::new(
+                "g_proj",
+                IrType::geometry_with_layout(
+                    BinaryLayout::BinaryView,
+                    Some(
+                        r#"{"id":{"code":3857,"authority":"EPSG"},"name":"WGS 84 / Pseudo-Mercator","type":"ProjectedCRS"}"#
+                            .to_owned(),
+                    ),
+                ),
+                true,
+            ),
+        ]);
+        let mapped_interop =
+            parquet_to_requested_with_kv(&desc, Some(&kv), &ok_interop, FieldMatching::Name)
+                .unwrap();
+        assert_eq!(mapped_interop.schema().as_ref(), &ok_interop);
+
+        // Conflicting CRS requests must fail with InvalidInput.
+        let conflicting = [
+            IrField::new(
+                "g_3857",
+                IrType::geometry(Some("EPSG:4326".to_owned())),
+                true,
+            ),
+            IrField::new("g_3857", IrType::geometry(None), true),
+            IrField::new("g_3857", IrType::geometry(Some("srid:0".to_owned())), true),
+            IrField::new(
+                "g_default",
+                IrType::geometry(Some("srid:0".to_owned())),
+                true,
+            ),
+            IrField::new(
+                "g_proj",
+                IrType::geometry(Some("EPSG:3857".to_owned())),
+                true,
+            ),
+            IrField::new("gg_4267", IrType::geography(None, None), true),
+            // Requesting geospatial on non-unannotated BSON binary must fail.
+            IrField::new("bson_bin", IrType::geometry(None), true),
+            // Requesting _Unknown algorithm on unannotated binary must fail.
+            IrField::new(
+                "plain_bin",
+                IrType::geography(None, Some(EdgeInterpolationAlgorithm::_Unknown(77))),
+                true,
+            ),
+        ];
+        for bad_field in conflicting {
+            let name = bad_field.name().to_owned();
+            let err = parquet_to_requested_with_kv(
+                &desc,
+                Some(&kv),
+                &IrSchema::new(vec![bad_field]),
+                FieldMatching::Name,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+                "expected InvalidInput for {name}, got {err}"
+            );
+        }
+
+        // Geospatial hints propagate onto unannotated BYTE_ARRAY, resist binary_as_string,
+        // and never override authoritative Parquet GEOMETRY/GEOGRAPHY or non-unannotated columns.
+        let hint = HintSchema {
+            fields: vec![
+                HintField {
+                    name: "g_3857".to_owned(),
+                    data_type: HintType::Ir(IrType::geography(None, None)),
+                    dict_is_ordered: None,
+                    metadata: Default::default(),
+                },
+                HintField {
+                    name: "g_default".to_owned(),
+                    data_type: HintType::Ir(IrType::Binary),
+                    dict_is_ordered: None,
+                    metadata: Default::default(),
+                },
+                HintField {
+                    name: "g_srid0".to_owned(),
+                    data_type: HintType::Ir(IrType::Binary),
+                    dict_is_ordered: None,
+                    metadata: Default::default(),
+                },
+                HintField {
+                    name: "g_proj".to_owned(),
+                    data_type: HintType::Ir(IrType::Binary),
+                    dict_is_ordered: None,
+                    metadata: Default::default(),
+                },
+                HintField {
+                    name: "gg_4267".to_owned(),
+                    data_type: HintType::Ir(IrType::Binary),
+                    dict_is_ordered: None,
+                    metadata: Default::default(),
+                },
+                HintField {
+                    name: "plain_bin".to_owned(),
+                    data_type: HintType::Ir(IrType::geography_with_layout(
+                        BinaryLayout::LargeBinary,
+                        None,
+                        None,
+                    )),
+                    dict_is_ordered: None,
+                    metadata: Default::default(),
+                },
+                HintField {
+                    name: "bson_bin".to_owned(),
+                    data_type: HintType::Ir(IrType::geography(None, None)),
+                    dict_is_ordered: None,
+                    metadata: Default::default(),
+                },
+            ],
+            metadata: Default::default(),
+        };
+        let opts = ReadSchemaOptions {
+            binary_as_string: true,
+            ..ReadSchemaOptions::default()
+        };
+        let hinted = parquet_to_schema(&desc, Some(&kv), &opts, Some(&hint)).unwrap();
+        // g_3857 keeps authoritative Parquet GEOMETRY(EPSG:3857) despite conflicting geography hint.
+        assert_eq!(
+            hinted.schema().field(0).unwrap().data_type(),
+            &IrType::geometry(Some("EPSG:3857".to_owned()))
+        );
+        // plain_bin adopts spherical Geography hint and stays LargeBinary even with binary_as_string = true.
+        assert_eq!(
+            hinted.schema().field(5).unwrap().data_type(),
+            &IrType::geography_with_layout(BinaryLayout::LargeBinary, None, None)
+        );
+        // bson_bin is not unannotated binary -> ignores geospatial hint.
+        assert_eq!(
+            hinted.schema().field(6).unwrap().data_type(),
+            &IrType::Binary
+        );
+
+        // force_view_types upgrades embedded/hinted geospatial on unannotated BYTE_ARRAY to BinaryView
+        // while preserving its Geography semantics.
+        let view_opts = ReadSchemaOptions {
+            force_view_types: true,
+            binary_as_string: true,
+            ..ReadSchemaOptions::default()
+        };
+        let viewed = parquet_to_schema(&desc, Some(&kv), &view_opts, Some(&hint)).unwrap();
+        assert_eq!(
+            viewed.schema().field(5).unwrap().data_type(),
+            &IrType::geography_with_layout(BinaryLayout::BinaryView, None, None)
+        );
     }
 }
