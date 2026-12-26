@@ -1,6 +1,6 @@
-//! Geospatial logical type representations and canonical CRS comparison
-//! shared across `par1-ir`, `par1-writer`, `par1-reader`, `par1-arrow`, and
-//! `par1-row`.
+//! Geospatial logical type representations, canonical CRS comparison, and
+//! ISO WKB bounding shared across `par1-ir`, `par1-writer`, `par1-reader`,
+//! `par1-arrow`, and `par1-row`.
 //!
 //! # Components
 //!
@@ -8,11 +8,17 @@
 //!   [`ResolvedGeospatialType`], [`CanonicalCrs`]: planar `GEOMETRY` and
 //!   geodesic `GEOGRAPHY` logical type metadata, plus their CRS- and
 //!   algorithm-resolved form.
+//! - [`WkbGeometryBounder`]: pure-Rust, zero-dependency ISO WKB parser and
+//!   column-chunk [`GeospatialStatistics`] accumulator supporting all 28 ISO
+//!   geometry type codes (`XY`, `XYZ`, `XYM`, `XYZM`), mixed parent/child
+//!   endianness, per-scalar `NaN` skipping, and safe `±Inf` / depth / overflow
+//!   handling.
 
 #[doc(hidden)]
 pub mod crs;
 #[doc(hidden)]
 pub mod json;
+mod wkb;
 
 use std::fmt;
 
@@ -21,6 +27,7 @@ pub use par1_format::geospatial::{BoundingBox, GeospatialStatistics};
 use par1_format::metadata::KeyValue;
 use par1_format::types::LogicalType;
 pub use par1_format::types::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
+pub use wkb::{MAX_WKB_DEPTH, WkbGeometryBounder};
 
 /// Distinguishes planar `GEOMETRY` from geodesic `GEOGRAPHY` semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
