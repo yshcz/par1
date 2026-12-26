@@ -339,7 +339,9 @@ fn compact_child_runs(
             validate_runs(runs, len, out_len)?;
             Ok(IrColumn::from_null(out_len))
         }
-        Err(IrData::BinaryView(leaf)) if matches!(ty, D::BinaryView) => {
+        Err(IrData::BinaryView(leaf))
+            if ty.binary_layout() == Some(par1_ir::schema::BinaryLayout::BinaryView) =>
+        {
             let validity =
                 gather_validity_runs(validity.as_ref().map(Validity::mask), runs, out_len)?;
             let leaf = leaf.compact_runs(runs, out_len, INPLACE_SHRINK_BYTES)?;

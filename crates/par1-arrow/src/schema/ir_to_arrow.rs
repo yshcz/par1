@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType as A, Field as ArrowField, Schema as ArrowSchema};
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::schema::{DictKey, IntervalUnit, IrField, IrMap, IrSchema, IrType as I, TimeUnit};
+use par1_ir::schema::{
+    BinaryLayout, DictKey, IntervalUnit, IrField, IrMap, IrSchema, IrType as I, TimeUnit,
+};
 
 use super::depth::{MAX_TYPE_DEPTH, next_depth};
 
@@ -209,9 +211,15 @@ fn scalar_type_to_arrow(data: &I) -> Result<A> {
         I::Float64 => A::Float64,
         I::Date32 => A::Date32,
         I::Date64 => A::Date64,
-        I::Binary => A::Binary,
-        I::LargeBinary => A::LargeBinary,
-        I::BinaryView => A::BinaryView,
+        I::Binary
+        | I::Geometry(BinaryLayout::Binary, _)
+        | I::Geography(BinaryLayout::Binary, _) => A::Binary,
+        I::LargeBinary
+        | I::Geometry(BinaryLayout::LargeBinary, _)
+        | I::Geography(BinaryLayout::LargeBinary, _) => A::LargeBinary,
+        I::BinaryView
+        | I::Geometry(BinaryLayout::BinaryView, _)
+        | I::Geography(BinaryLayout::BinaryView, _) => A::BinaryView,
         I::Utf8 => A::Utf8,
         I::LargeUtf8 => A::LargeUtf8,
         I::Utf8View => A::Utf8View,

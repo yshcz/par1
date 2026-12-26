@@ -720,7 +720,9 @@ fn gather_inner(ty: &D, nullable: bool, spans: &[Span<'_>], merge_dicts: bool) -
             let (raw, out_len, _) = bits.finish_raw();
             Ok(IrColumn::from_bool(raw, 0, out_len, validity)?)
         }
-        D::Binary => gather_byte_values::<i32, _>(
+        D::Binary
+        | D::Geometry(par1_ir::schema::BinaryLayout::Binary, _)
+        | D::Geography(par1_ir::schema::BinaryLayout::Binary, _) => gather_byte_values::<i32, _>(
             spans,
             len,
             validity,
@@ -730,16 +732,20 @@ fn gather_inner(ty: &D, nullable: bool, spans: &[Span<'_>], merge_dicts: bool) -
             },
             |leaf, v| Ok(IrColumn::from_binary(leaf, v)?),
         ),
-        D::LargeBinary => gather_byte_values::<i64, _>(
-            spans,
-            len,
-            validity,
-            |d| match d {
-                IrData::LargeBinary(leaf) => Some(leaf),
-                _ => None,
-            },
-            |leaf, v| Ok(IrColumn::from_large_binary(leaf, v)?),
-        ),
+        D::LargeBinary
+        | D::Geometry(par1_ir::schema::BinaryLayout::LargeBinary, _)
+        | D::Geography(par1_ir::schema::BinaryLayout::LargeBinary, _) => {
+            gather_byte_values::<i64, _>(
+                spans,
+                len,
+                validity,
+                |d| match d {
+                    IrData::LargeBinary(leaf) => Some(leaf),
+                    _ => None,
+                },
+                |leaf, v| Ok(IrColumn::from_large_binary(leaf, v)?),
+            )
+        }
         D::Utf8 => gather_byte_values::<i32, _>(
             spans,
             len,
@@ -760,7 +766,9 @@ fn gather_inner(ty: &D, nullable: bool, spans: &[Span<'_>], merge_dicts: bool) -
             },
             |leaf, v| Ok(IrColumn::from_large_utf8(leaf, v)?),
         ),
-        D::BinaryView => gather_view_values(
+        D::BinaryView
+        | D::Geometry(par1_ir::schema::BinaryLayout::BinaryView, _)
+        | D::Geography(par1_ir::schema::BinaryLayout::BinaryView, _) => gather_view_values(
             spans,
             len,
             validity,
@@ -913,7 +921,9 @@ pub(crate) fn gather_child(
     }
     let ty = field.data_type();
     match (ty, child.data()) {
-        (D::BinaryView, IrData::BinaryView(leaf)) => {
+        (t, IrData::BinaryView(leaf))
+            if t.binary_layout() == Some(par1_ir::schema::BinaryLayout::BinaryView) =>
+        {
             let validity = gather_validity_runs(child.mask(), runs, len)?;
             return Ok(IrColumn::from_binary_view(
                 leaf.gather_runs(runs, len)?,
@@ -927,7 +937,13 @@ pub(crate) fn gather_child(
                 validity,
             )?);
         }
-        (D::BinaryView | D::Utf8View, _) | (_, IrData::BinaryView(_) | IrData::Utf8View(_)) => {
+        (t, _)
+            if matches!(t, D::Utf8View)
+                || t.binary_layout() == Some(par1_ir::schema::BinaryLayout::BinaryView) =>
+        {
+            return Err(invalid());
+        }
+        (_, IrData::BinaryView(_) | IrData::Utf8View(_)) => {
             return Err(invalid());
         }
         _ => {}

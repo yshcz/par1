@@ -6,7 +6,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::BitSlice;
 use par1_ir::bit::BitChunks;
 use par1_ir::column::Scalar;
-use par1_ir::schema::IrType;
+use par1_ir::schema::{BinaryLayout, IrType};
 
 use super::super::bloom::ChunkHashes;
 use super::super::dict_input::{KeyedLeafView, Remap};
@@ -38,10 +38,16 @@ impl ByteKind {
         Some(match data_type {
             IrType::Utf8 => Self::Utf8,
             IrType::LargeUtf8 => Self::LargeUtf8,
-            IrType::Binary => Self::Binary,
-            IrType::LargeBinary => Self::LargeBinary,
             IrType::Utf8View => Self::Utf8View,
-            IrType::BinaryView => Self::BinaryView,
+            IrType::Binary
+            | IrType::Geometry(BinaryLayout::Binary, _)
+            | IrType::Geography(BinaryLayout::Binary, _) => Self::Binary,
+            IrType::LargeBinary
+            | IrType::Geometry(BinaryLayout::LargeBinary, _)
+            | IrType::Geography(BinaryLayout::LargeBinary, _) => Self::LargeBinary,
+            IrType::BinaryView
+            | IrType::Geometry(BinaryLayout::BinaryView, _)
+            | IrType::Geography(BinaryLayout::BinaryView, _) => Self::BinaryView,
             _ => return None,
         })
     }

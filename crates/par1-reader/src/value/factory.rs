@@ -15,7 +15,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::{CompressionCodec, PhysicalType};
 use par1_ir::buffer::RawBuf;
 use par1_ir::column::{DayTime as IrDayTime, Int256, IrBuf, MonthDayNano, Scalar};
-use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
+use par1_ir::schema::{BinaryLayout, IntervalUnit, IrType, TimeUnit};
 use par1_kernel::plain::decode::{Int96Unit, MAX_DECIMAL_LEN};
 
 use crate::file::validate::ValidatedOffsetIndex;
@@ -396,18 +396,33 @@ pub(crate) fn build_decoder(
 
         (P::BYTE_ARRAY, D::Utf8) => Ok(Some(offsets_dec::<i32>(true, utf8, max_batch_bytes))),
         (P::BYTE_ARRAY, D::LargeUtf8) => Ok(Some(offsets_dec::<i64>(true, utf8, max_batch_bytes))),
-        (P::BYTE_ARRAY, D::Binary) => Ok(Some(offsets_dec::<i32>(
+        (
+            P::BYTE_ARRAY,
+            D::Binary
+            | D::Geometry(BinaryLayout::Binary, _)
+            | D::Geography(BinaryLayout::Binary, _),
+        ) => Ok(Some(offsets_dec::<i32>(
             false,
             Utf8Mode::Strict,
             max_batch_bytes,
         ))),
-        (P::BYTE_ARRAY, D::LargeBinary) => Ok(Some(offsets_dec::<i64>(
+        (
+            P::BYTE_ARRAY,
+            D::LargeBinary
+            | D::Geometry(BinaryLayout::LargeBinary, _)
+            | D::Geography(BinaryLayout::LargeBinary, _),
+        ) => Ok(Some(offsets_dec::<i64>(
             false,
             Utf8Mode::Strict,
             max_batch_bytes,
         ))),
         (P::BYTE_ARRAY, D::Utf8View) => Ok(Some(views_dec(true, utf8, max_batch_bytes, page_pool))),
-        (P::BYTE_ARRAY, D::BinaryView) => Ok(Some(views_dec(
+        (
+            P::BYTE_ARRAY,
+            D::BinaryView
+            | D::Geometry(BinaryLayout::BinaryView, _)
+            | D::Geography(BinaryLayout::BinaryView, _),
+        ) => Ok(Some(views_dec(
             false,
             Utf8Mode::Strict,
             max_batch_bytes,

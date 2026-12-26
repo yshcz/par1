@@ -114,6 +114,6 @@ pub use pred::{
     row_number,
 };
 pub use scalar::{Pod, Scalar};
-pub use schema::{DictKey, FieldMatching, IrField, IrMap, IrSchema, IrType};
+pub use schema::{BinaryLayout, DictKey, FieldMatching, IrField, IrMap, IrSchema, IrType};
 pub use validity::Validity;
 pub use values::{BinaryValues, BinaryViews, Utf8Values, Utf8Views};

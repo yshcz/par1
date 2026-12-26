@@ -70,8 +70,8 @@ impl GeospatialKind {
 
 /// Borrowed view of a geospatial logical type (`GEOMETRY` or `GEOGRAPHY`).
 ///
-/// Allows callers to inspect CRS, algorithm, and planar vs. geodesic semantics
-/// without cloning CRS strings.
+/// Returned by [`crate::IrType::geospatial_ref`] so callers can inspect CRS,
+/// algorithm, and planar vs. geodesic semantics without cloning CRS strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GeospatialRef<'a> {
     /// Planar `GEOMETRY` (linear edge interpolation).
@@ -205,7 +205,9 @@ impl fmt::Display for GeospatialRef<'_> {
 /// Owned geospatial logical type metadata (`GEOMETRY` or `GEOGRAPHY`).
 ///
 /// Mirrors Parquet's [`LogicalType::Geometry`] and [`LogicalType::Geography`]
-/// annotations independently of binary storage layout.
+/// annotations independently of [`crate::BinaryLayout`]. Use
+/// [`crate::IrType::geometry`], [`crate::IrType::geography`], or
+/// [`crate::IrType::with_geospatial`] to construct geospatial IR types.
 ///
 /// CRS strings are passed through as opaque metadata without a bundled CRS
 /// registry (such as PROJ); callers constructing [`Self::Geography`] are
