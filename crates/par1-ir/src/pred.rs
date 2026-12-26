@@ -10,6 +10,7 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use par1_format::geospatial::BoundingBox;
 
 /// One level in a [`ColumnSelector::Steps`] path.
 ///
@@ -60,7 +61,7 @@ impl ColumnStep {
 /// Fluent comparison and pattern methods (`eq`, `ne`, `lt`, `le`, `gt`, `ge`,
 /// `between`, `in_range`, `is_in`, `not_in`, `starts_with`, `ends_with`,
 /// `contains`, `not_contains`, `like`, `not_like`, `like_escape`,
-/// `not_like_escape`) build [`ColumnCondition`] values with SQL three-valued
+/// `not_like_escape`, `bbox_intersects`) build [`ColumnCondition`] values with SQL three-valued
 /// NULL semantics (`null_allowed = false`). Chain [`ColumnCondition::or_null`]
 /// to allow NULL rows to match as well, or use [`Self::is_null`] and
 /// [`Self::is_not_null`].
@@ -371,6 +372,39 @@ impl ColumnSelector {
             negated: true,
         })
     }
+
+    /// Matches rows whose geospatial ISO WKB bounding box may intersect `bbox`.
+    ///
+    /// This is a **bounding-box candidate filter**, not exact geometry
+    /// intersection (`ST_Intersects`):
+    ///
+    /// - **`GEOMETRY` (planar)**: evaluates each primitive component's
+    ///   axis-aligned bounding box (`Multi*` and `GeometryCollection` match if
+    ///   any primitive component's bbox intersects `bbox`). Empty geometries do
+    ///   not match; malformed WKB or `±Inf` coordinates fail closed (`true`).
+    /// - **`GEOGRAPHY` (spherical / ellipsoidal)**: evaluates `Point`,
+    ///   `MultiPoint`, point-only `GeometryCollection` (equating `-180.0` and
+    ///   `+180.0`), and empty geometries accurately, and fails closed (`true`)
+    ///   on non-empty `LineString` and `Polygon` components, out-of-range
+    ///   coordinates outside `[-180, 180] × [-90, 90]`, and malformed WKB so
+    ///   geodesic edges and pole-enclosing polygons are never falsely dropped.
+    ///   Consequently, both scan filters and `prune_row_groups_by_bbox` /
+    ///   `row_group_may_match_bbox` prune `GEOGRAPHY` row groups only when
+    ///   `geospatial_types` proves the chunk is point-only; callers that
+    ///   explicitly trust raw geodesic coverage boxes from a known writer can
+    ///   inspect `StatisticsConverter::row_group_geospatial_statistics` and
+    ///   call `geography_bbox_may_intersect` directly.
+    /// - **Column eligibility**: requires a binary geospatial column (Parquet
+    ///   `GEOMETRY` or `GEOGRAPHY`, or `geoarrow.wkb` metadata from an embedded
+    ///   `ARROW:schema` or requested schema). Unannotated plain `BYTE_ARRAY`
+    ///   columns fail with `InvalidInput` unless mapped via a requested
+    ///   geospatial schema.
+    ///
+    /// NULL rows do not match unless [`ColumnCondition::or_null`] is chained.
+    #[must_use]
+    pub fn bbox_intersects(&self, bbox: BoundingBox) -> ColumnCondition {
+        self.cond(Predicate::BboxIntersects(bbox))
+    }
 }
 
 impl From<&str> for ColumnSelector {
@@ -557,6 +591,14 @@ pub enum Predicate {
         /// Whether the match result is inverted (`NOT LIKE`).
         negated: bool,
     },
+    /// Bounding-box candidate predicate on a binary geospatial ISO WKB column
+    /// (`GEOMETRY`, `GEOGRAPHY`, or `geoarrow.wkb`).
+    ///
+    /// Evaluates component-wise planar bounding boxes for `GEOMETRY` and
+    /// fails closed on non-empty `GEOGRAPHY` lines and polygons, malformed WKB,
+    /// and non-finite coordinates; see [`ColumnSelector::bbox_intersects`] for
+    /// full semantics.
+    BboxIntersects(BoundingBox),
 }
 
 /// A single-column structured condition built from a [`ColumnSelector`] or a
@@ -985,5 +1027,19 @@ mod tests {
             row_group_index().is_not_null(),
             ColumnCondition::new(ColumnSelector::RowGroupIndex, Predicate::IsNotNull)
         );
+    }
+
+    #[test]
+    fn fluent_bbox_intersects_predicate() {
+        let bbox = BoundingBox::new(-10.0, 10.0, -5.0, 5.0).with_z_range(0.0, 100.0);
+        let cond = col("geom").bbox_intersects(bbox);
+        assert_eq!(
+            cond,
+            ColumnCondition::new(col("geom"), Predicate::BboxIntersects(bbox))
+        );
+        assert!(!cond.null_allowed);
+        let nullable = cond.or_null();
+        assert!(nullable.null_allowed);
+        assert_eq!(nullable.pred, Predicate::BboxIntersects(bbox));
     }
 }
