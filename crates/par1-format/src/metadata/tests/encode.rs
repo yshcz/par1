@@ -439,3 +439,123 @@ fn offsets_shift_unless_they_overflow() {
     assert!(index.shift_offsets(i64::MAX).is_err());
     assert_eq!(index.page_locations()[1].offset(), 10);
 }
+
+#[test]
+fn geospatial_statistics_match_parquet_bytes() {
+    use crate::geospatial::{BoundingBox, GeospatialStatistics};
+
+    let cases: Vec<(Option<i64>, Option<GeospatialStatistics>)> = vec![
+        (None, None),
+        (None, Some(GeospatialStatistics::default())),
+        (Some(128), Some(GeospatialStatistics::default())),
+        (
+            None,
+            Some(GeospatialStatistics::new(
+                Some(BoundingBox::new(-180.0, 180.0, -90.0, 90.0)),
+                None,
+            )),
+        ),
+        (
+            Some(64),
+            Some(GeospatialStatistics::new(
+                Some(BoundingBox::new(170.0, -170.0, -45.0, 45.0).with_z_range(0.0, 500.0)),
+                Some(vec![1, 1001]),
+            )),
+        ),
+        (
+            None,
+            Some(GeospatialStatistics::new(
+                Some(
+                    BoundingBox::new(-0.0, 0.0, f64::NEG_INFINITY, f64::INFINITY)
+                        .with_m_range(1.0, 2.0),
+                ),
+                Some((1..=18).collect()),
+            )),
+        ),
+        (
+            Some(32),
+            Some(GeospatialStatistics::new(
+                Some(
+                    BoundingBox::new(f64::from_bits(0x7ff8_0000_0000_0042), 1.0, 2.0, 3.0)
+                        .with_z_range(-10.0, 10.0)
+                        .with_m_range(100.0, 200.0),
+                ),
+                Some(vec![1, 2, 3, 2004, 3007]),
+            )),
+        ),
+        (
+            None,
+            Some(GeospatialStatistics::new(None, Some(vec![1, 3, 7]))),
+        ),
+    ];
+
+    let fields = cases
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let logical = if i % 2 == 0 {
+                pq::LogicalType::geometry(Some("OGC:CRS84".to_string()))
+            } else {
+                pq::LogicalType::geography(
+                    Some("OGC:CRS84".to_string()),
+                    Some(pq::EdgeInterpolationAlgorithm::SPHERICAL),
+                )
+            };
+            Arc::new(
+                pqt::Type::primitive_type_builder(&format!("g{i}"), pq::Type::BYTE_ARRAY)
+                    .with_repetition(pq::Repetition::OPTIONAL)
+                    .with_logical_type(Some(logical))
+                    .build()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let schemas = Schemas::new(
+        pqt::Type::group_type_builder("geo")
+            .with_fields(fields)
+            .build()
+            .unwrap(),
+    );
+    let chunks: Vec<Chunk> = cases
+        .into_iter()
+        .map(|(unencoded, geo)| Chunk {
+            native: ColumnChunkMetadata::new()
+                .with_unencoded_byte_array_data_bytes(unencoded)
+                .with_geospatial_statistics(geo),
+            stats: None,
+        })
+        .collect();
+    let rg =
+        RowGroupMetadata::from_columns(chunks.iter().map(|c| c.native.clone())).with_num_rows(10);
+    let reference_rg = pqm::RowGroupMetaData::builder(Arc::clone(&schemas.reference))
+        .set_column_metadata(
+            chunks
+                .iter()
+                .zip(schemas.reference.columns())
+                .map(|(c, d)| reference_chunk(c, Arc::clone(d)))
+                .collect(),
+        )
+        .set_num_rows(10)
+        .build()
+        .unwrap();
+    let properties = FileProperties::new(
+        2,
+        10,
+        Some("par1 geo test".to_string()),
+        None,
+        Some(FileProperties::column_orders_for(&schemas.native)),
+    );
+    let file = File {
+        schemas,
+        properties,
+        row_groups: vec![rg],
+        chunks: vec![chunks],
+        reference_row_groups: vec![reference_rg],
+        indexes: Vec::new(),
+        page_index: false,
+        write_path_in_schema: true,
+    };
+    let (native, row_groups) = native_bytes(&file);
+    assert_same_bytes(&native, &reference_bytes(&file), "geospatial statistics");
+    check_read_back(&file, &native, &row_groups);
+}
