@@ -10,6 +10,10 @@
 //! Floating-point predicates preserve IEEE 754 `NaN` and `-0.0 == +0.0`
 //! semantics bit-for-bit against Rust's `PartialOrd`.
 
+#[cfg(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 use crate::bitpack::low_bits;
 
 /// Maximum `IN` / `NotIn` set length handled via branchless SIMD register
@@ -154,6 +158,12 @@ fn match_words_scalar<T: Copy>(values: &[T], out: &mut [u64], mut matches: impl 
 /// inclusive modular window `x.wrapping_sub(lo) <= span` with
 /// `0 < span < U::MAX`; empty, single-value, and full-domain bounds fold to
 /// `AlwaysFalse`, `Eq`, and `AlwaysTrue`.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
+#[cfg_attr(miri, allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 enum NormIntU<'a, U> {
     AlwaysFalse,
@@ -164,6 +174,11 @@ enum NormIntU<'a, U> {
     LargeIn { inv: bool },
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 macro_rules! impl_norm_int {
     ($fn_name:ident, $t:ty, $u:ty, $to_u:expr) => {
         #[inline]
@@ -258,13 +273,47 @@ macro_rules! impl_norm_int {
     };
 }
 
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 impl_norm_int!(norm_i8, i8, u8, i8::cast_unsigned);
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 impl_norm_int!(norm_u8, u8, u8, std::convert::identity);
+#[cfg(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 impl_norm_int!(norm_i16, i16, u16, i16::cast_unsigned);
+#[cfg(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 impl_norm_int!(norm_u16, u16, u16, std::convert::identity);
+#[cfg(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 impl_norm_int!(norm_i32, i32, u32, i32::cast_unsigned);
+#[cfg(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 impl_norm_int!(norm_u32, u32, u32, std::convert::identity);
+#[cfg(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 impl_norm_int!(norm_i64, i64, u64, i64::cast_unsigned);
+#[cfg(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 impl_norm_int!(norm_u64, u64, u64, std::convert::identity);
 
 /// Normalized IEEE 754 floating-point predicate. Exclusive bounds tighten via
@@ -272,8 +321,8 @@ impl_norm_int!(norm_u64, u64, u64, std::convert::identity);
 /// `BetweenInc` against `±INFINITY`, and `NotEq` inverts `Eq` (preserving
 /// `NaN != x == true` and `-0.0 == +0.0`).
 #[cfg(any(
-    test,
-    all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
 ))]
 #[derive(Debug, Clone, Copy)]
 enum NormFloat<'a, F> {
@@ -286,8 +335,8 @@ enum NormFloat<'a, F> {
 }
 
 #[cfg(any(
-    test,
-    all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
 ))]
 macro_rules! impl_norm_float {
     ($fn_name:ident, $f:ty) => {
@@ -408,16 +457,21 @@ macro_rules! impl_norm_float {
 }
 
 #[cfg(any(
-    test,
-    all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
 ))]
 impl_norm_float!(norm_f32, f32);
 #[cfg(any(
-    test,
-    all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri))
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
 ))]
 impl_norm_float!(norm_f64, f64);
 
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 #[inline]
 fn cast_slice_bits<A: par1_ir::Pod, B: par1_ir::Pod>(values: &[A]) -> &[B] {
     A::cast_pod_slice(values)
@@ -486,6 +540,10 @@ fn tail_float<F: Copy + PartialOrd>(tail: &[F], norm: NormFloat<'_, F>) -> u64 {
     w
 }
 
+#[cfg(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri))
+))]
 #[inline(never)]
 fn fill_const_words(len: usize, val: bool, out: &mut [u64]) {
     let n_words = len.div_ceil(64);
@@ -1485,20 +1543,18 @@ impl_match_primitive!(f64, match_f64, match_float_scalar);
 
 #[cfg(test)]
 mod tests {
-    use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
 
     use super::*;
+    use crate::test_sizes::{StdRng, or_miri};
 
     fn check_int<T: MatchPrimitive + Ord + std::fmt::Debug>(
         all_values: &[T],
         edges: &[T],
         label: &str,
     ) {
-        use crate::test_sizes::or_miri;
-
         let mut preds: Vec<(String, PrimPred<'_, T>)> = Vec::new();
-        let miri_edges = [edges[0], edges[edges.len() / 2], edges[edges.len() - 1]];
+        let miri_edges = [edges[0], edges[edges.len() - 1]];
         let active_edges = or_miri(edges, &miri_edges[..]);
         for &e in active_edges {
             preds.push((format!("Eq({e:?})"), PrimPred::Eq(e)));
@@ -1514,7 +1570,7 @@ mod tests {
             (edges[1], edges[edges.len() - 2]),
             (edges[2], edges[2]),
         ];
-        let active_pairs = or_miri(&pairs[..], &pairs[..2]);
+        let active_pairs = or_miri(&pairs[..], &pairs[..1]);
         for &(lo, hi) in active_pairs {
             for lo_inc in [false, true] {
                 for hi_inc in [false, true] {
@@ -1533,7 +1589,7 @@ mod tests {
         let mut sets: Vec<Vec<T>> = Vec::new();
         let set_sizes = or_miri(
             &[0usize, 1, 2, 3, 4, 7, 8, 9, 13][..],
-            &[0usize, 1, 4, 8, 9][..],
+            &[0usize, 1, 8, 9][..],
         );
         for &sz in set_sizes {
             let mut s: Vec<T> = all_values.iter().step_by(7).take(sz).copied().collect();
@@ -1550,7 +1606,7 @@ mod tests {
             &[
                 0usize, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 259,
             ][..],
-            &[0usize, 1, 15, 64, 65][..],
+            &[0usize, 1, 65][..],
         );
         for &len in lens {
             let slice = &all_values[..len];
@@ -1573,27 +1629,66 @@ mod tests {
 
         let mut v_i8: Vec<i8> = vec![i8::MIN, i8::MIN + 1, -1, 0, 1, i8::MAX - 1, i8::MAX];
         v_i8.extend((0..n).map(|_| rng.random::<i8>()));
-        check_int(&v_i8, &[i8::MIN, -1, 0, 1, i8::MAX], "i8");
+        check_int(
+            &v_i8,
+            or_miri(
+                &[i8::MIN, -1, 0, 1, i8::MAX][..],
+                &[i8::MIN, 0, i8::MAX][..],
+            ),
+            "i8",
+        );
 
         let mut v_u8: Vec<u8> = vec![0, 1, 127, 128, 254, 255];
         v_u8.extend((0..n).map(|_| rng.random::<u8>()));
-        check_int(&v_u8, &[0, 1, 127, 128, 255], "u8");
+        check_int(
+            &v_u8,
+            or_miri(&[0, 1, 127, 128, 255][..], &[0, 128, 255][..]),
+            "u8",
+        );
 
         let mut v_i16: Vec<i16> = vec![i16::MIN, i16::MIN + 1, -1, 0, 1, i16::MAX - 1, i16::MAX];
         v_i16.extend((0..n).map(|_| rng.random::<i16>()));
-        check_int(&v_i16, &[i16::MIN, -1, 0, 1, i16::MAX], "i16");
+        check_int(
+            &v_i16,
+            or_miri(
+                &[i16::MIN, -1, 0, 1, i16::MAX][..],
+                &[i16::MIN, 0, i16::MAX][..],
+            ),
+            "i16",
+        );
 
         let mut v_u16: Vec<u16> = vec![0, 1, 0x7FFF, 0x8000, u16::MAX - 1, u16::MAX];
         v_u16.extend((0..n).map(|_| rng.random::<u16>()));
-        check_int(&v_u16, &[0, 1, 0x7FFF, 0x8000, u16::MAX], "u16");
+        check_int(
+            &v_u16,
+            or_miri(
+                &[0, 1, 0x7FFF, 0x8000, u16::MAX][..],
+                &[0, 0x8000, u16::MAX][..],
+            ),
+            "u16",
+        );
 
         let mut v_i32: Vec<i32> = vec![i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX];
         v_i32.extend((0..n).map(|_| rng.random::<i32>()));
-        check_int(&v_i32, &[i32::MIN, -1, 0, 1, i32::MAX], "i32");
+        check_int(
+            &v_i32,
+            or_miri(
+                &[i32::MIN, -1, 0, 1, i32::MAX][..],
+                &[i32::MIN, 0, i32::MAX][..],
+            ),
+            "i32",
+        );
 
         let mut v_u32: Vec<u32> = vec![0, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX - 1, u32::MAX];
         v_u32.extend((0..n).map(|_| rng.random::<u32>()));
-        check_int(&v_u32, &[0, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX], "u32");
+        check_int(
+            &v_u32,
+            or_miri(
+                &[0, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX][..],
+                &[0, 0x8000_0000, u32::MAX][..],
+            ),
+            "u32",
+        );
 
         let mut v_i64: Vec<i64> = vec![
             i64::MIN,
@@ -1610,7 +1705,10 @@ mod tests {
         v_i64.extend((0..n).map(|_| rng.random::<i64>()));
         check_int(
             &v_i64,
-            &[i64::MIN, -(1i64 << 32), -1, 0, 1, 1i64 << 32, i64::MAX],
+            or_miri(
+                &[i64::MIN, -(1i64 << 32), -1, 0, 1, 1i64 << 32, i64::MAX][..],
+                &[i64::MIN, 0, i64::MAX][..],
+            ),
             "i64",
         );
 
@@ -1627,7 +1725,10 @@ mod tests {
         v_u64.extend((0..n).map(|_| rng.random::<u64>()));
         check_int(
             &v_u64,
-            &[0, 1, u32::MAX as u64, 1u64 << 63, u64::MAX],
+            or_miri(
+                &[0, 1, u32::MAX as u64, 1u64 << 63, u64::MAX][..],
+                &[0, 1u64 << 63, u64::MAX][..],
+            ),
             "u64",
         );
     }
@@ -1635,7 +1736,9 @@ mod tests {
     #[test]
     fn simd_compare_and_small_in_float_nan_and_signed_zero_differential() {
         let mut rng = StdRng::seed_from_u64(0xB1_F10A_7000);
-        let f32_vals: Vec<f32> = (0..300usize)
+        let n = or_miri(300usize, 70usize);
+        let lens: &[usize] = or_miri(&[0, 1, 7, 16, 63, 64, 65, 129, 259], &[0, 1, 64, 65]);
+        let f32_vals: Vec<f32> = (0..n)
             .map(|i| match i % 11 {
                 0 => -0.0f32,
                 1 => 0.0f32,
@@ -1650,15 +1753,18 @@ mod tests {
                 _ => rng.random_range(-100.0f32..100.0f32),
             })
             .collect();
-        let f32_edges = [
-            f32::NEG_INFINITY,
-            -1.5,
-            -0.0,
-            0.0,
-            1.5,
-            f32::INFINITY,
-            f32::NAN,
-        ];
+        let f32_edges: &[f32] = or_miri(
+            &[
+                f32::NEG_INFINITY,
+                -1.5,
+                -0.0,
+                0.0,
+                1.5,
+                f32::INFINITY,
+                f32::NAN,
+            ],
+            &[f32::NEG_INFINITY, -0.0, 1.5, f32::NAN],
+        );
         let f32_sets: [Vec<f32>; 5] = [
             vec![],
             vec![0.0],
@@ -1666,12 +1772,13 @@ mod tests {
             vec![-0.0, 1.5, f32::INFINITY, f32::NAN],
             vec![-10.0, -0.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
         ];
-        for &len in &[0usize, 1, 7, 16, 63, 64, 65, 129, 259] {
+        let active_f32_sets = or_miri(&f32_sets[..], &f32_sets[2..]);
+        for &len in lens {
             let slice = &f32_vals[..len];
             let nw = len.div_ceil(64);
             let mut got = vec![0u64; nw];
             let mut exp = vec![0u64; nw];
-            for &e in &f32_edges {
+            for &e in f32_edges {
                 for pred in [
                     PrimPred::Eq(e),
                     PrimPred::NotEq(e),
@@ -1699,7 +1806,7 @@ mod tests {
                     assert_eq!(got, exp, "f32 {pred:?} len={len}");
                 }
             }
-            for s in &f32_sets {
+            for s in active_f32_sets {
                 for pred in [PrimPred::In(s.as_slice()), PrimPred::NotIn(s.as_slice())] {
                     f32::match_words_into(slice, pred, &mut got);
                     match_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));
@@ -1708,7 +1815,7 @@ mod tests {
             }
         }
 
-        let f64_vals: Vec<f64> = (0..300usize)
+        let f64_vals: Vec<f64> = (0..n)
             .map(|i| match i % 11 {
                 0 => -0.0f64,
                 1 => 0.0f64,
@@ -1723,15 +1830,18 @@ mod tests {
                 _ => rng.random_range(-100.0f64..100.0f64),
             })
             .collect();
-        let f64_edges = [
-            f64::NEG_INFINITY,
-            -1.5,
-            -0.0,
-            0.0,
-            1.5,
-            f64::INFINITY,
-            f64::NAN,
-        ];
+        let f64_edges: &[f64] = or_miri(
+            &[
+                f64::NEG_INFINITY,
+                -1.5,
+                -0.0,
+                0.0,
+                1.5,
+                f64::INFINITY,
+                f64::NAN,
+            ],
+            &[f64::NEG_INFINITY, -0.0, 1.5, f64::NAN],
+        );
         let f64_sets: [Vec<f64>; 5] = [
             vec![],
             vec![0.0],
@@ -1739,12 +1849,13 @@ mod tests {
             vec![-0.0, 1.5, f64::INFINITY, f64::NAN],
             vec![-10.0, -0.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
         ];
-        for &len in &[0usize, 1, 7, 16, 63, 64, 65, 129, 259] {
+        let active_f64_sets = or_miri(&f64_sets[..], &f64_sets[2..]);
+        for &len in lens {
             let slice = &f64_vals[..len];
             let nw = len.div_ceil(64);
             let mut got = vec![0u64; nw];
             let mut exp = vec![0u64; nw];
-            for &e in &f64_edges {
+            for &e in f64_edges {
                 for pred in [
                     PrimPred::Eq(e),
                     PrimPred::NotEq(e),
@@ -1772,7 +1883,7 @@ mod tests {
                     assert_eq!(got, exp, "f64 {pred:?} len={len}");
                 }
             }
-            for s in &f64_sets {
+            for s in active_f64_sets {
                 for pred in [PrimPred::In(s.as_slice()), PrimPred::NotIn(s.as_slice())] {
                     f64::match_words_into(slice, pred, &mut got);
                     match_words_scalar(slice, &mut exp, |v| match_float_scalar(v, pred));

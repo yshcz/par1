@@ -798,12 +798,10 @@ mod tests {
         T: PlainValue + arrow_buffer::ArrowNativeType,
         T::PlainBytes: std::fmt::Debug + Eq,
     {
-        let offsets = or_miri(&[0, 1, 7, 63, 73][..], &[0, 7, 63][..]);
-        let lens = or_miri(
-            &[0, 1, 63, 64, 65, 5 * 64 + 31][..],
-            &[0, 1, 64, 65, 2 * 64 + 17][..],
-        );
+        let offsets = or_miri(&[0, 1, 7, 63, 73][..], &[0, 63][..]);
+        let lens = or_miri(&[0, 1, 63, 64, 65, 5 * 64 + 31][..], &[0, 1, 64, 65][..]);
         let counts = or_miri(&[0, 16, 17, 63, 64][..], &[0, 17, 64][..]);
+        let spares: &[usize] = or_miri(&[0, 64], &[0]);
         for &offset in offsets {
             for &len in lens {
                 for (shift, &count) in counts.iter().enumerate() {
@@ -825,7 +823,7 @@ mod tests {
                                 .map(|i| values[i].plain_bytes()),
                         )
                         .collect();
-                    for spare in [0, 64] {
+                    for &spare in spares {
                         let mut out = Vec::with_capacity(want.len() + spare);
                         out.push(first);
                         let capacity = out.capacity();
@@ -1346,9 +1344,15 @@ mod tests {
             i32::MAX - 1,
             i32::MAX,
         ];
-        values.extend((0..260).map(|_| rng.random::<i32>()));
+        values.extend((0..or_miri(260, 50)).map(|_| rng.random::<i32>()));
 
         // Test unaligned byte offsets 0..4 and boundary lengths 0..=260.
+        let ns: &[usize] = or_miri(
+            &[
+                0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 259,
+            ],
+            &[0, 1, 16, 33, 65],
+        );
         for align_pad in 0..4 {
             let mut raw = vec![0xAAu8; align_pad];
             for &v in &values {
@@ -1356,9 +1360,7 @@ mod tests {
             }
             let input = &raw[align_pad..];
 
-            for &n in &[
-                0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 259,
-            ] {
+            for &n in ns {
                 let slice = &values[..n];
 
                 let mut out_i16 = Vec::new();

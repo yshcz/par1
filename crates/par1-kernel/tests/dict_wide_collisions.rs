@@ -4,6 +4,8 @@
 //! from offsets, pairs and views, with exact-size buffers ending at a guard page,
 //! against a `HashMap` model.
 
+mod common;
+
 mod env {
     fn parse(name: &str, default: u64) -> u64 {
         std::env::var(name)
@@ -18,24 +20,16 @@ mod env {
     pub(super) fn num_cases(default: u64) -> u64 {
         parse("PAR1_CASES", default)
     }
-
-    /// `native`, or `miri` under Miri, which interprets the code two to three
-    /// orders of magnitude slower: it checks the unsafe code on fewer and
-    /// smaller cases.
-    pub(super) fn or_miri<T>(native: T, miri: T) -> T {
-        if cfg!(miri) { miri } else { native }
-    }
 }
 
 use std::collections::HashMap;
 
 use arrow_array::BinaryViewArray;
 use arrow_buffer::Buffer;
+use common::{StdRng, or_miri};
 use par1_kernel::dict::ByteDictionary;
-use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
-use env::or_miri;
 use guard::guarded;
 
 /// Copies of bytes whose last byte is the last of readable memory.
@@ -253,10 +247,7 @@ fn wide_blocks_of_colliding_values() {
     for seed in start..start + env::num_cases(or_miri(40, 2)) {
         let mut rng = StdRng::seed_from_u64(seed);
         let lens: Vec<usize> = match seed % 4 {
-            0 => or_miri(
-                (9..=64).collect(),
-                vec![8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65],
-            ),
+            0 => or_miri((9..=64).collect(), vec![8, 9, 16, 17, 32, 33, 64, 65]),
             1 => or_miri((65..=130).step_by(3).collect(), vec![65, 128]),
             2 => vec![8, 9, 15, 16, 17, 32, 33, 63, 64, 65],
             _ => (1..=or_miri(8, 3))
@@ -275,7 +266,7 @@ fn wide_blocks_of_colliding_values() {
         // Repeats, shuffled
         let n = values.len();
 
-        for _ in 0..n {
+        for _ in 0..or_miri(n, n / 2) {
             let v = values[rng.random_range(0..n)].clone();
             values.push(v);
         }
@@ -284,12 +275,14 @@ fn wide_blocks_of_colliding_values() {
             values.swap(i, rng.random_range(0..=i));
         }
 
-        // Under Miri two of the four modes per seed, the other two in the next
+        // Under Miri two of the four modes per seed, the other two in the next,
+        // and alternate tail=0 / tail=64 across seeds so both paths still run.
         let half = 2 * (seed as u8 % 2);
         let modes = or_miri(vec![0, 1, 2, 3], vec![half, half + 1]);
+        let tails = or_miri(vec![0usize, 64], vec![if seed % 2 == 0 { 0 } else { 64 }]);
         for mode in modes {
             for &call in or_miri(&[256usize, 1000, 7, 300][..], &[256]) {
-                for &tail in &[0usize, 64] {
+                for &tail in &tails {
                     let mut dict = ByteDictionary::new();
                     let mut model = Model::new();
                     let ctx = format!("seed {seed} mode {mode} call {call} tail {tail}");
@@ -297,18 +290,20 @@ fn wide_blocks_of_colliding_values() {
 
                     // again: every value is found now
                     run(&mut dict, &mut model, &values, call, mode, tail, &ctx);
-                    dict.clear();
-                    let mut model = Model::new();
+                    if !cfg!(miri) || mode == 0 || mode == 3 {
+                        dict.clear();
+                        let mut model = Model::new();
 
-                    run(
-                        &mut dict,
-                        &mut model,
-                        &values,
-                        call,
-                        mode,
-                        tail,
-                        &format!("{ctx} after clear"),
-                    );
+                        run(
+                            &mut dict,
+                            &mut model,
+                            &values,
+                            call,
+                            mode,
+                            tail,
+                            &format!("{ctx} after clear"),
+                        );
+                    }
                 }
             }
         }

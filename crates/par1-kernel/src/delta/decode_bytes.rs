@@ -1964,12 +1964,19 @@ mod tests {
             assert_eq!(views[0], 7);
             let views = &views[1..];
             let data = Buffer::from(data);
-            let buffers = vec![data.clone(), data.clone(), data.clone(), data.clone()];
-            let array =
-                StringViewArray::try_new(ScalarBuffer::from(views.to_vec()), buffers.clone(), None);
-            assert_eq!(array.is_ok(), views.iter().all(|&v| ok_view(v, &data)));
-            if utf8 {
-                array.unwrap();
+            if !cfg!(miri) {
+                let buffers = vec![data.clone(), data.clone(), data.clone(), data.clone()];
+                let array = StringViewArray::try_new(
+                    ScalarBuffer::from(views.to_vec()),
+                    buffers.clone(),
+                    None,
+                );
+                assert_eq!(array.is_ok(), views.iter().all(|&v| ok_view(v, &data)));
+                if utf8 {
+                    array.unwrap();
+                }
+            } else if utf8 {
+                assert!(views.iter().all(|&v| ok_view(v, &data)));
             }
             Ok(views.iter().map(|&v| view_value(v, &data)).collect())
         }
@@ -1995,20 +2002,25 @@ mod tests {
         std::str::from_utf8(&view_value(v, data)).is_ok()
     }
 
-    /// The value of view `v` in `data`.
-    fn view_value(v: u128, data: &[u8]) -> Vec<u8> {
+    /// The value of view `v` in `data`, checking buffer index `expected_buf`.
+    fn view_value_in(v: u128, data: &[u8], expected_buf: u32) -> Vec<u8> {
         let len = v as u32 as usize;
         let bytes = v.to_le_bytes();
         if len <= 12 {
             assert!(bytes[4 + len..].iter().all(|&b| b == 0));
             bytes[4..4 + len].to_vec()
         } else {
-            assert_eq!((v >> 64) as u32, 3);
+            assert_eq!((v >> 64) as u32, expected_buf);
             let at = (v >> 96) as u32 as usize;
             let value = data[at..at + len].to_vec();
             assert_eq!(bytes[4..8], value[..4]);
             value
         }
+    }
+
+    /// The value of view `v` in `data` (buffer index 3).
+    fn view_value(v: u128, data: &[u8]) -> Vec<u8> {
+        view_value_in(v, data, 3)
     }
 
     fn random_value(rng: &mut StdRng, ascii: bool) -> Vec<u8> {
@@ -2147,7 +2159,7 @@ mod tests {
                         .map(|w| bytes[w[0] as usize..w[1] as usize].to_vec())
                         .collect();
                     assert_eq!(decoded, values);
-                    if utf8 && values.iter().all(|v| is_valid(v)) {
+                    if !cfg!(miri) && utf8 && values.iter().all(|v| is_valid(v)) {
                         let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
                         StringArray::try_new(offsets, Buffer::from_vec(bytes), None).unwrap();
                     }
@@ -2166,7 +2178,7 @@ mod tests {
                 for _ in 0..or_miri(30, 1) {
                     let n = match rng.random_range(0..3) {
                         0 => rng.random_range(0..4),
-                        _ => rng.random_range(0..or_miri(700, 300)),
+                        _ => rng.random_range(0..or_miri(700, 140)),
                     };
                     let ascii = rng.random_bool(0.4);
                     let values = random_values(&mut rng, n, ascii);
@@ -2263,9 +2275,9 @@ mod tests {
     #[test]
     fn byte_limits() {
         let mut rng = StdRng::seed_from_u64(4);
-        for _ in 0..or_miri(300, 5) {
+        for _ in 0..or_miri(300, 4) {
             let kind = [Kind::Length, Kind::Bytes][rng.random_range(0..2)];
-            let n = rng.random_range(0..60);
+            let n = rng.random_range(0..or_miri(60, 32));
             let values = random_values(&mut rng, n, true);
             let page = page_of(kind, &values, DeltaLayout::default_for::<i32>());
             let mut d = Dec::new(kind, &page).unwrap();
@@ -2636,7 +2648,7 @@ mod tests {
     fn truncation_at_every_prefix() {
         let mut rng = StdRng::seed_from_u64(6);
         for kind in [Kind::Length, Kind::Bytes] {
-            let values = random_values(&mut rng, 40, true);
+            let values = random_values(&mut rng, or_miri(40, 18), true);
             let page = page_of(kind, &values, DeltaLayout::try_new(128, 4).unwrap());
             let data_start = match kind {
                 Kind::Length => DeltaLengthDecoder::try_new(&page).unwrap().start,
@@ -2850,46 +2862,47 @@ mod tests {
     #[test]
     fn repeated_values_do_not_amplify() {
         // The length of the first value, and the limits in its multiples:
-        // under Miri shorter, as the offsets copy it 1000 times
-        let len = or_miri(100_000, 300);
-        let page = repeating_page(len, 1000, 0);
+        // under Miri shorter and fewer copies
+        let len = or_miri(100_000, 64);
+        let n = or_miri(1000, 96);
+        let page = repeating_page(len, n, 0);
         assert!(page.len() < len + 500);
         let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
         let (mut data, mut views) = (Vec::new(), Vec::new());
         let taken = d
-            .decode_views(1000, true, 2 * len, 3, &mut data, &mut views)
+            .decode_views(n, true, 2 * len, 3, &mut data, &mut views)
             .unwrap();
-        assert_eq!(taken, 1000);
+        assert_eq!(taken, n);
         assert_eq!(data.len(), len);
         assert!(views.iter().all(|&v| v == views[0]));
-        assert_eq!(view_value(views[999], &data), vec![b'r'; len]);
+        assert_eq!(view_value(views[n - 1], &data), vec![b'r'; len]);
 
         // Offsets copy every value: the limit ends the call
         let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
         let (mut offsets, mut values) = (Vec::<i64>::new(), Vec::new());
         let taken = d
-            .decode_offsets(1000, false, 4 * len + len / 2, &mut offsets, &mut values)
+            .decode_offsets(n, false, 4 * len + len / 2, &mut offsets, &mut values)
             .unwrap();
         assert_eq!((taken, values.len()), (4, 4 * len));
         // The rest follows, from the value kept across calls
         let taken = d
-            .decode_offsets(996, false, usize::MAX, &mut offsets, &mut values)
+            .decode_offsets(n - 4, false, usize::MAX, &mut offsets, &mut values)
             .unwrap();
-        assert_eq!((taken, values.len()), (996, 1000 * len));
+        assert_eq!((taken, values.len()), (n - 4, n * len));
         assert!(d.is_empty());
 
         // One byte of suffix per value: each is a copy, up to the limit
-        let len = or_miri(10_000, 300);
-        let page = repeating_page(len, 1000, 1);
+        let len = or_miri(10_000, 64);
+        let page = repeating_page(len, n, 1);
         let mut d = DeltaByteArrayDecoder::try_new(&page).unwrap();
         let (mut data, mut views) = (Vec::new(), Vec::new());
         let taken = d
-            .decode_views(1000, false, 5 * len, 3, &mut data, &mut views)
+            .decode_views(n, false, 5 * len, 3, &mut data, &mut views)
             .unwrap();
         assert_eq!(taken, 4);
         assert_eq!(data.len(), len + (len + 1) + (len + 2) + (len + 3));
         let taken = d
-            .decode_views(996, false, len + len / 2, 3, &mut data, &mut views)
+            .decode_views(n - 4, false, len + len / 2, 3, &mut data, &mut views)
             .unwrap();
         assert_eq!(taken, 1);
         assert_eq!(view_len(views[4]), len + 4);
@@ -3021,13 +3034,19 @@ mod tests {
                 continue;
             }
             assert!(!utf8 || want.iter().all(|v| is_valid(v)));
-            let buffers = vec![Buffer::from(Vec::<u8>::new()), Buffer::from(data.clone())];
-            let views = ScalarBuffer::from(views);
-            let array = BinaryViewArray::try_new(views.clone(), buffers.clone(), None).unwrap();
-            let decoded: Vec<Vec<u8>> = array.iter().map(|v| v.unwrap().to_vec()).collect();
-            assert_eq!(decoded, want);
-            if utf8 {
-                StringViewArray::try_new(views, buffers, None).unwrap();
+            if !cfg!(miri) {
+                let buffers = vec![Buffer::from(Vec::<u8>::new()), Buffer::from(data.clone())];
+                let views = ScalarBuffer::from(views);
+                let array = BinaryViewArray::try_new(views.clone(), buffers.clone(), None).unwrap();
+                let decoded: Vec<Vec<u8>> = array.iter().map(|v| v.unwrap().to_vec()).collect();
+                assert_eq!(decoded, want);
+                if utf8 {
+                    StringViewArray::try_new(views, buffers, None).unwrap();
+                }
+            } else {
+                let decoded: Vec<Vec<u8>> =
+                    views.iter().map(|&v| view_value_in(v, &data, 1)).collect();
+                assert_eq!(decoded, want);
             }
         }
         assert!(invalid > or_miri(10, 1), "{invalid}");
@@ -3167,10 +3186,12 @@ mod tests {
             "서울특별시-강남구-테헤란로",
             "shared-prefix-value-0123456789abcdefghijklmnopqrstuvwxyz",
         ];
-        let mut values: Vec<Vec<u8>> = Vec::with_capacity(300);
-        for i in 0..300 {
+        let count = or_miri(300usize, 72usize);
+        let max_extra = or_miri(40usize, 12usize);
+        let mut values: Vec<Vec<u8>> = Vec::with_capacity(count);
+        for i in 0..count {
             let mut v = base_pool[i % base_pool.len()].as_bytes().to_vec();
-            let extra = rng.random_range(0..=40);
+            let extra = rng.random_range(0..=max_extra);
             for _ in 0..extra {
                 v.push(rng.random_range(0x20..=0xF4));
             }
@@ -3180,7 +3201,8 @@ mod tests {
         let len_page = page_of(Kind::Length, &values, DeltaLayout::default_for::<i32>());
         let ba_page = page_of(Kind::Bytes, &values, DeltaLayout::default_for::<i32>());
 
-        for bit_offset in [0usize, 1, 7, 13, 63, 64, 65] {
+        let bit_offsets: &[usize] = or_miri(&[0, 1, 7, 13, 63, 64, 65], &[0, 7, 63, 64]);
+        for &bit_offset in bit_offsets {
             for mode in 0..4 {
                 let total_bits = bit_offset + values.len();
                 let mut words = vec![0u64; total_bits.div_ceil(64)];

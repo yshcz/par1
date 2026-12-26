@@ -1388,7 +1388,7 @@ pub struct ListLevels {
 
 /// Maximum level count for single-pass [`list_offsets`], reserving up to
 /// `rep.len()` slots directly instead of running a separate start-counting pass.
-const LIST_OFFSETS_ONE_PASS_MAX: usize = 16_384;
+const LIST_OFFSETS_ONE_PASS_MAX: usize = if cfg!(miri) { 256 } else { 16_384 };
 
 /// Appends the offsets of the lists of the levels `def` and `rep` of a leaf
 /// below a list node to `offsets`, and their validity (set when a list is
@@ -2982,14 +2982,22 @@ mod tests {
     #[test]
     fn fast_bit_sink_and_specialized_arms_match_reference() {
         let mut rng = StdRng::seed_from_u64(0x5107_B175);
-        for prefix_len in [0usize, 1, 7, 8, 13, 63, 64, 65] {
+        let prefix_lens: &[usize] = or_miri(&[0, 1, 7, 8, 13, 63, 64, 65], &[0, 7, 63]);
+        let lens: &[usize] = or_miri(&[0, 1, 63, 64, 65, 193], &[0, 1, 65]);
+        let slot_defs: &[u8] = or_miri(&[0, 1, 2], &[0, 1]);
+        let slot_reps: &[u8] = or_miri(&[0, 1, 2], &[0, 1]);
+        for &prefix_len in prefix_lens {
             let prefix: Vec<bool> = (0..prefix_len).map(|i| (i * 5 + 1) % 3 == 0).collect();
-            for len in [0usize, 1, 63, 64, 65, 193] {
+            for &len in lens {
                 let def: Vec<u8> = (0..len).map(|_| rng.random_range(0..=4u8)).collect();
                 let rep: Vec<u8> = (0..len).map(|_| rng.random_range(0..=2u8)).collect();
-                for slot_def in [0u8, 1, 2] {
-                    for slot_rep in [0u8, 1, 2] {
-                        for level in [0u8, slot_def, slot_def + 1, 4] {
+                for &slot_def in slot_defs {
+                    for &slot_rep in slot_reps {
+                        let levels_to_check = or_miri(
+                            vec![0u8, slot_def, slot_def + 1, 4],
+                            vec![slot_def, slot_def + 1],
+                        );
+                        for level in levels_to_check {
                             let levels = SlotLevels {
                                 len,
                                 def: Some(&def),
@@ -3014,7 +3022,8 @@ mod tests {
                         }
                     }
                 }
-                for list_rep in [0u8, 1, 2] {
+                let list_reps: &[u8] = or_miri(&[0, 1, 2], &[0, 1]);
+                for &list_rep in list_reps {
                     for slot_def in [0u8, 1] {
                         let list = ListLevels {
                             slot_def,

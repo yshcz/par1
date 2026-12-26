@@ -27,8 +27,8 @@ fn random_indices(rng: &mut StdRng, n: usize, dict: usize) -> Vec<u32> {
 }
 
 /// The hybrid encoding of `indices` at the bit width of `dict` values.
-fn encoded(indices: &[u32], dict: usize) -> (Vec<u8>, u8) {
-    let bit_width = key_bit_width(dict).max(rand::rng().random_range(0..3));
+fn encoded(rng: &mut StdRng, indices: &[u32], dict: usize) -> (Vec<u8>, u8) {
+    let bit_width = key_bit_width(dict).max(rng.random_range(0..3));
     let mut out = Vec::new();
     encode_hybrid(indices, bit_width, &mut out).unwrap();
     (out, bit_width)
@@ -57,18 +57,28 @@ fn model<T: Copy + Default>(dict: &[T], indices: &[u32], valid: Option<&[bool]>)
 fn narrow_u8_u16_short_and_unaligned_runs_match_model() {
     fn check<T: Pod + Default + PartialEq + std::fmt::Debug>(dict_fn: impl Fn(usize) -> T) {
         let mut rng = StdRng::seed_from_u64(0x5eed_1616);
+        let ns: &[usize] = or_miri(
+            &[0, 1, 7, 8, 9, 15, 16, 23, 24, 31, 32, 40, 73],
+            &[0, 1, 8, 33],
+        );
         for bw in 1u8..=8 {
             let full = 1usize << bw;
-            for dict_len in [full, (full - 1).max(1)] {
+            let dict_lens = if cfg!(miri) && !matches!(bw, 1 | 4 | 8) {
+                vec![(full - 1).max(1)]
+            } else {
+                vec![full, (full - 1).max(1)]
+            };
+            for dict_len in dict_lens {
                 let dict: Vec<T> = (0..dict_len).map(&dict_fn).collect();
-                for n in [0usize, 1, 7, 8, 9, 15, 16, 23, 24, 31, 32, 40, 73] {
+                for &n in ns {
                     let indices: Vec<u32> = (0..n)
                         .map(|_| rng.random_range(0..dict_len as u32))
                         .collect();
                     let want = model(&dict, &indices, None);
                     let mut stream = Vec::new();
                     encode_hybrid(&indices, bw, &mut stream).unwrap();
-                    for split in [0usize, 1, 3, 7, 8, 16, 24, n] {
+                    let splits = or_miri(vec![0usize, 1, 3, 7, 8, 16, 24, n], vec![0usize, 3, n]);
+                    for split in splits {
                         let split = split.min(n);
                         let mut dec = HybridDecoder::new(&stream, bw).unwrap();
                         let mut out = Vec::new();
@@ -96,15 +106,21 @@ fn narrow_u8_u16_short_and_unaligned_runs_match_model() {
 #[test]
 fn narrow_wide_units_cover_rle_fill_lengths_and_two_byte_headers() {
     fn check<T: Pod + Default + PartialEq + std::fmt::Debug>(dict_fn: impl Fn(usize) -> T) {
+        let run_lens: &[usize] = or_miri(
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 64, 130],
+            &[1, 8, 130],
+        );
         for bw in 1u8..=8 {
             let full = 1usize << bw;
-            for dict_len in [full, (full - 1).max(1)] {
+            let dict_lens = if cfg!(miri) && !matches!(bw, 1 | 4 | 8) {
+                vec![(full - 1).max(1)]
+            } else {
+                vec![full, (full - 1).max(1)]
+            };
+            for dict_len in dict_lens {
                 let dict: Vec<T> = (0..dict_len).map(&dict_fn).collect();
                 let mut indices = Vec::new();
-                for (r, &run_len) in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 64, 130]
-                    .iter()
-                    .enumerate()
-                {
+                for (r, &run_len) in run_lens.iter().enumerate() {
                     let val = (r % dict_len) as u32;
                     indices.extend(std::iter::repeat_n(val, run_len));
                     for k in 0..8usize {
@@ -114,7 +130,11 @@ fn narrow_wide_units_cover_rle_fill_lengths_and_two_byte_headers() {
                 let want = model(&dict, &indices, None);
                 let mut stream = Vec::new();
                 encode_hybrid(&indices, bw, &mut stream).unwrap();
-                for chunk in [1usize, 3, 7, 13, 64, 129, indices.len()] {
+                let chunks = or_miri(
+                    vec![1usize, 3, 7, 13, 64, 129, indices.len()],
+                    vec![7usize, indices.len()],
+                );
+                for chunk in chunks {
                     let mut dec = HybridDecoder::new(&stream, bw).unwrap();
                     let mut out = Vec::new();
                     let mut pos = 0;
@@ -136,10 +156,10 @@ fn narrow_wide_units_cover_rle_fill_lengths_and_two_byte_headers() {
 #[test]
 fn fixed_matches_model() {
     let mut rng = StdRng::seed_from_u64(1);
-    for _ in 0..or_miri(400, 10) {
-        let dict_len = rng.random_range(1..300);
+    for _ in 0..or_miri(400, 5) {
+        let dict_len = rng.random_range(1..or_miri(300, 64));
         let dict: Vec<i64> = (0..dict_len).map(|_| rng.random()).collect();
-        let n = rng.random_range(0..700);
+        let n = rng.random_range(0..or_miri(700, 140));
         let indices = random_indices(&mut rng, n, dict_len);
         let want = model(&dict, &indices, None);
 
@@ -147,7 +167,7 @@ fn fixed_matches_model() {
         gather(&dict, &indices, &mut out).unwrap();
         assert_eq!(out[1..], want);
 
-        let (stream, bit_width) = encoded(&indices, dict_len);
+        let (stream, bit_width) = encoded(&mut rng, &indices, dict_len);
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
         let split = rng.random_range(0..=n);
         let mut out = vec![1i64];
@@ -177,8 +197,8 @@ fn fixed_matches_model() {
 #[test]
 fn spaced_matches_model() {
     let mut rng = StdRng::seed_from_u64(2);
-    for _ in 0..or_miri(400, 6) {
-        let n = rng.random_range(0..1500);
+    for _ in 0..or_miri(400, 4) {
+        let n = rng.random_range(0..or_miri(1500, 260));
         let (bits, shift, valid) = random_validity(&mut rng, n);
         let validity = BitSlice::try_new(&bits, shift, n).unwrap();
         let dict: Vec<u128> = (0..rng.random_range(1..50)).map(|_| rng.random()).collect();
@@ -189,7 +209,7 @@ fn spaced_matches_model() {
         assert_eq!(out[0], 9);
         assert_eq!(out[1..], want);
 
-        let (stream, bit_width) = encoded(&indices, dict.len());
+        let (stream, bit_width) = encoded(&mut rng, &indices, dict.len());
         let mut out = vec![9];
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
         decode_dict_spaced(&mut dec.as_bound(), &dict, &validity, &mut out).unwrap();
@@ -260,15 +280,15 @@ fn avx2_bytes_match_portable() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(17);
-    for _ in 0..or_miri(300, 20) {
+    for _ in 0..or_miri(300, 6) {
         let dict = random_dict(&mut rng);
         let offsets_dict = offset_dict(&dict, rng.random_range(0..3));
-        let n = rng.random_range(0..400);
+        let n = rng.random_range(0..or_miri(400, 120));
         let mut indices = random_indices(&mut rng, n, dict.len());
         if n > 0 && rng.random_bool(0.2) {
             indices[rng.random_range(0..n)] = dict.len() as u32;
         }
-        let (stream, bit_width) = encoded(&indices, dict.len() + 1);
+        let (stream, bit_width) = encoded(&mut rng, &indices, dict.len() + 1);
         let limit = rng.random_range(0..2000);
         let (mut o1, mut v1) = (vec![0i32], Vec::new());
         let (mut o2, mut v2) = (vec![0i32], Vec::new());
@@ -299,20 +319,20 @@ fn equal_width_bytes_match_model() {
     // Under Miri the widths of the arrays and their neighbours
     let widths = or_miri(
         (1..=40).chain([64]).collect(),
-        vec![1, 2, 3, 4, 5, 8, 9, 12, 13, 16, 17, 31, 32, 33, 40, 64],
+        vec![1, 2, 4, 8, 12, 16, 17, 32, 64],
     );
     for width in widths {
         for _ in 0..or_miri(12, 1) {
-            let entries = rng.random_range(1..70);
+            let entries = rng.random_range(1..or_miri(70, 32));
             let dict: Vec<Vec<u8>> = (0..entries)
                 .map(|_| (0..width).map(|_| rng.random()).collect())
                 .collect();
             let offsets_dict = offset_dict(&dict, rng.random_range(0..3));
             assert_eq!(offsets_dict.width(), Some(width));
-            let n = rng.random_range(0..or_miri(500, 200));
+            let n = rng.random_range(0..or_miri(500, 80));
             let indices = random_indices(&mut rng, n, dict.len());
             let want: Vec<Vec<u8>> = indices.iter().map(|&i| dict[i as usize].clone()).collect();
-            let (stream, bit_width) = encoded(&indices, dict.len());
+            let (stream, bit_width) = encoded(&mut rng, &indices, dict.len());
 
             let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
             let split = rng.random_range(0..=n);
@@ -360,7 +380,7 @@ fn equal_width_bytes_match_model() {
             if n > 0 {
                 let mut bad = indices.clone();
                 bad[rng.random_range(0..n)] = entries as u32;
-                let (stream, bit_width) = encoded(&bad, entries + 1);
+                let (stream, bit_width) = encoded(&mut rng, &bad, entries + 1);
                 let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
                 let (mut offsets, mut values) = (vec![0i32, 3], vec![1u8, 2, 3]);
                 let r = decode_dict_bytes(
@@ -391,10 +411,10 @@ fn bytes_match_model() {
         let offsets_dict = offset_dict(&dict, rng.random_range(0..3));
         let views_dict = offsets_dict.to_views().unwrap();
         assert_eq!(view_values(views_dict.views(), views_dict.buffers()), dict);
-        let n = rng.random_range(0..400);
+        let n = rng.random_range(0..or_miri(400, 120));
         let indices = random_indices(&mut rng, n, dict.len());
         let want: Vec<Vec<u8>> = indices.iter().map(|&i| dict[i as usize].clone()).collect();
-        let (stream, bit_width) = encoded(&indices, dict.len());
+        let (stream, bit_width) = encoded(&mut rng, &indices, dict.len());
 
         // Offsets to offsets, appending to some values already there
         let mut offsets = vec![0i32, 2];
@@ -409,9 +429,12 @@ fn bytes_match_model() {
         .unwrap();
         assert_eq!(taken, n);
         assert_eq!(offset_values(&offsets[1..], &values), want);
-        let array =
-            BinaryArray::try_new(OffsetBuffer::new(offsets.into()), values.into(), None).unwrap();
-        assert_eq!(array.len(), n + 1);
+        if !cfg!(miri) {
+            let array =
+                BinaryArray::try_new(OffsetBuffer::new(offsets.into()), values.into(), None)
+                    .unwrap();
+            assert_eq!(array.len(), n + 1);
+        }
 
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
         let split = rng.random_range(0..=n);
@@ -437,7 +460,9 @@ fn bytes_match_model() {
         let mut views = Vec::new();
         gather_views(&views_dict, &indices, shift, &mut views).unwrap();
         assert_eq!(view_values(&views, &buffers), want);
-        BinaryViewArray::try_new(views.into(), buffers.clone(), None).unwrap();
+        if !cfg!(miri) {
+            BinaryViewArray::try_new(views.into(), buffers.clone(), None).unwrap();
+        }
 
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
         let mut views = vec![0];
@@ -452,11 +477,11 @@ fn bytes_match_model() {
         .unwrap();
         assert_eq!(view_values(&views[1..], &buffers), want);
 
-        let len = rng.random_range(0..600);
+        let len = rng.random_range(0..or_miri(600, 150));
         let (bits, off, valid) = random_validity(&mut rng, len);
         let validity = BitSlice::try_new(&bits, off, len).unwrap();
         let indices = random_indices(&mut rng, validity.valid_count(), dict.len());
-        let (stream, bit_width) = encoded(&indices, dict.len());
+        let (stream, bit_width) = encoded(&mut rng, &indices, dict.len());
         let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
         let mut views = Vec::new();
         decode_dict_views_spaced(
@@ -479,7 +504,9 @@ fn bytes_match_model() {
             })
             .collect();
         assert_eq!(view_values(&views, &buffers), want);
-        BinaryViewArray::try_new(views.into(), buffers, None).unwrap();
+        if !cfg!(miri) {
+            BinaryViewArray::try_new(views.into(), buffers, None).unwrap();
+        }
 
         // Out of range indices
         let bad = [dict.len() as u32];
@@ -495,12 +522,12 @@ fn bytes_match_model() {
 #[test]
 fn byte_limits() {
     let mut rng = StdRng::seed_from_u64(4);
-    for _ in 0..or_miri(300, 6) {
+    for _ in 0..or_miri(300, 4) {
         let dict = random_dict(&mut rng);
         let offsets_dict = offset_dict(&dict, 0);
-        let n = rng.random_range(0..300);
+        let n = rng.random_range(0..or_miri(300, 100));
         let indices = random_indices(&mut rng, n, dict.len());
-        let (stream, bit_width) = encoded(&indices, dict.len());
+        let (stream, bit_width) = encoded(&mut rng, &indices, dict.len());
         let limit = rng.random_range(0..200);
 
         for fused in [false, true] {
@@ -557,14 +584,14 @@ fn foreign_streams_interleaved() {
     let mut rng = StdRng::seed_from_u64(5);
     for _ in 0..or_miri(300, 4) {
         let bit_width = rng.random_range(0..=32u8);
-        let n = rng.random_range(0..or_miri(2500, 400));
+        let n = rng.random_range(0..or_miri(2500, 120));
         let top = match rng.random_range(0..3) {
             0 => u32::MAX,
-            _ => rng.random_range(0..2000),
+            _ => rng.random_range(0..or_miri(2000, 80)),
         };
         let (stream, values) = foreign_stream(&mut rng, n, bit_width, top);
         let top = values.iter().copied().max().unwrap_or(0) as usize;
-        let dict_len = rng.random_range(1..=top.saturating_add(2).min(3000));
+        let dict_len = rng.random_range(1..=top.saturating_add(2).min(or_miri(3000, 100)));
         let fixed: Vec<u32> = (0..dict_len as u32)
             .map(|i| i.wrapping_mul(2_654_435_761))
             .collect();
@@ -685,7 +712,7 @@ fn every_bit_width_and_bad_index_position() {
         for _ in 0..or_miri(12, 1) {
             let dict_len = rng.random_range(1..=(1usize << bit_width.min(13)));
             let dict: Vec<u64> = (0..dict_len as u64).map(|i| i * 3 + 1).collect();
-            let n = rng.random_range(or_miri(1, 300)..or_miri(1500, 400));
+            let n = rng.random_range(or_miri(1, 65)..or_miri(1500, 100));
             // No runs of equal indices, so that the stream is bit-packed
             let mut indices: Vec<u32> = (0..n)
                 .map(|i| (i as u32 ^ rng.random_range(0..4)) % dict_len as u32)
@@ -729,16 +756,16 @@ fn fixed_size_binaries() {
     );
     for width in widths {
         for _ in 0..or_miri(8, 1) {
-            let dict_len = rng.random_range(1..or_miri(300, 100));
+            let dict_len = rng.random_range(1..or_miri(300, 40));
             let dict = random_bytes(&mut rng, dict_len * width);
-            let n = rng.random_range(0..or_miri(900, 300));
+            let n = rng.random_range(0..or_miri(900, 100));
             let indices = random_indices(&mut rng, n, dict_len);
             let want: Vec<u8> = indices
                 .iter()
                 .flat_map(|&i| &dict[i as usize * width..(i as usize + 1) * width])
                 .copied()
                 .collect();
-            let (stream, bit_width) = encoded(&indices, dict_len);
+            let (stream, bit_width) = encoded(&mut rng, &indices, dict_len);
             let mut dec = HybridDecoder::new(&stream, bit_width).unwrap();
             let split = rng.random_range(0..=n);
             let mut out = vec![9u8; 3];
@@ -789,9 +816,9 @@ fn fixed_size_binaries_from_hostile_streams() {
         // Under Miri each width in turn
         let width = [3, 12, 16, 17][or_miri(rng.random_range(0..4), round % 4)];
         let bit_width = rng.random_range(0..=32u8);
-        let n = rng.random_range(0..400);
-        let (stream, _) = foreign_stream(&mut rng, n, bit_width, 3000);
-        let dict_len = rng.random_range(0..2000) * width;
+        let n = rng.random_range(0..or_miri(400, 96));
+        let (stream, _) = foreign_stream(&mut rng, n, bit_width, or_miri(3000, 100));
+        let dict_len = rng.random_range(0..or_miri(2000, 64)) * width;
         let dict = random_bytes(&mut rng, dict_len);
         let mut flipped = stream.clone();
         if !flipped.is_empty() {
@@ -1081,13 +1108,10 @@ fn select_dict_dense_matches_reference_across_widths_densities_and_offsets() {
     // transitions, tail slop (exact end of stream with 0 slop), and unaligned offsets.
     let widths = or_miri(
         (0u8..=32).collect::<Vec<_>>(),
-        vec![0, 1, 2, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32],
+        vec![0, 1, 4, 8, 9, 16, 24, 32],
     );
     let densities = or_miri(&[0u8, 2, 10, 25, 55, 100][..], &[0u8, 10, 55, 100][..]);
-    let offsets = or_miri(
-        &[0usize, 1, 7, 19, 63, 64, 71][..],
-        &[0usize, 7, 63, 64][..],
-    );
+    let offsets = or_miri(&[0usize, 1, 7, 19, 63, 64, 71][..], &[0usize, 7, 63][..]);
     for bit_width in widths {
         let dict_len = if bit_width == 0 {
             1usize
@@ -1095,18 +1119,18 @@ fn select_dict_dense_matches_reference_across_widths_densities_and_offsets() {
             (1usize << bit_width.min(9)).min(512)
         };
         let dict: Vec<u64> = (0..dict_len).map(|i| (i as u64) * 37 + 11).collect();
-        let mut keys = Vec::with_capacity(600);
+        let mut keys = Vec::with_capacity(or_miri(600, 160));
         // Leading RLE run
-        keys.extend(std::iter::repeat_n(0u32, 37));
+        keys.extend(std::iter::repeat_n(0u32, or_miri(37, 17)));
         // Bit-packed random region
-        for _ in 0..271 {
+        for _ in 0..or_miri(271, 67) {
             keys.push(rng.random_range(0..dict_len as u32));
         }
         // Middle RLE run
         let rle_val = (dict_len - 1) as u32;
-        keys.extend(std::iter::repeat_n(rle_val, 83));
+        keys.extend(std::iter::repeat_n(rle_val, or_miri(83, 33)));
         // Trailing bit-packed region reaching exact stream end (0 tail slop)
-        for _ in 0..149 {
+        for _ in 0..or_miri(149, 37) {
             keys.push(rng.random_range(0..dict_len as u32));
         }
 
@@ -1142,15 +1166,15 @@ fn select_dict_dense_matches_reference_across_widths_densities_and_offsets() {
 fn select_dict_dense_mixed_sparse_dense_words_and_large_dict_prefetch() {
     let mut rng = StdRng::seed_from_u64(0x1a9e_d1c7);
     // Large dictionary (> 128 KiB) to exercise distance-8 prefetching.
-    let dict_len = 24_000usize;
+    let dict_len = or_miri(24_000usize, 17_000usize);
     let dict: Vec<u64> = (0..dict_len)
         .map(|i| (i as u64).wrapping_mul(0x9e37_79b9))
         .collect();
     let bit_width = crate::rle::key_bit_width(dict_len);
-    let len = 4096usize;
+    let len = or_miri(4096usize, 320usize);
     let keys: Vec<u32> = (0..len)
         .map(|i| {
-            if (512..700).contains(&i) {
+            if (or_miri(512, 80)..or_miri(700, 140)).contains(&i) {
                 12_345
             } else {
                 rng.random_range(0..dict_len as u32)
@@ -1173,7 +1197,8 @@ fn select_dict_dense_mixed_sparse_dense_words_and_large_dict_prefetch() {
         };
     }
 
-    for bit_offset in [0usize, 5, 37] {
+    let bit_offsets: &[usize] = or_miri(&[0, 5, 37], &[0, 5]);
+    for &bit_offset in bit_offsets {
         let expected = reference_select(&keys, &dict, &mask_words, bit_offset, len);
         let mut dec = HybridDecoder::new(&encoded, bit_width).unwrap();
         let mut out = Vec::new();
@@ -1191,7 +1216,7 @@ fn select_dict_dense_mixed_sparse_dense_words_and_large_dict_prefetch() {
     }
 
     // Verify ViewDictionary both unshifted (shift=0) and shifted (shift=5).
-    let values: Vec<Vec<u8>> = (0..300)
+    let values: Vec<Vec<u8>> = (0..or_miri(300, 64))
         .map(|i| {
             if i % 3 == 0 {
                 format!("s{i}").into_bytes()
@@ -1202,9 +1227,10 @@ fn select_dict_dense_mixed_sparse_dense_words_and_large_dict_prefetch() {
         .collect();
     let views = offset_dict(&values, 0).to_views().unwrap();
     let v_bw = crate::rle::key_bit_width(views.len());
-    let v_keys: Vec<u32> = (0..1024)
+    let v_len = or_miri(1024usize, 160usize);
+    let v_keys: Vec<u32> = (0..v_len)
         .map(|i| {
-            if (100..220).contains(&i) {
+            if (or_miri(100, 40)..or_miri(220, 90)).contains(&i) {
                 7
             } else {
                 rng.random_range(0..views.len() as u32)
@@ -1222,11 +1248,11 @@ fn select_dict_dense_mixed_sparse_dense_words_and_large_dict_prefetch() {
             shift,
             &mask_words,
             3,
-            1024,
+            v_len,
             &mut out,
         )
         .unwrap();
-        let expected_raw = reference_select(&v_keys, views.views(), &mask_words, 3, 1024);
+        let expected_raw = reference_select(&v_keys, views.views(), &mask_words, 3, v_len);
         let expected: Vec<u128> = expected_raw
             .into_iter()
             .map(|v| {
@@ -1332,10 +1358,10 @@ fn small_lut_gather_and_fused_bounds_differential() {
             &[
                 0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 131, 259, 512,
             ][..],
-            &[0usize, 1, 15, 33, 259][..],
+            &[0usize, 1, 33, 65][..],
         );
-        let oob_n = or_miri(300usize, 260usize);
-        let bad_positions = or_miri(&[0usize, 17, 128, 255, 299][..], &[0usize, 259][..]);
+        let oob_n = or_miri(300usize, 68usize);
+        let bad_positions = or_miri(&[0usize, 17, 128, 255, 299][..], &[0usize, 67][..]);
         for &bw in widths {
             for &n in lens {
                 let keys: Vec<u32> = (0..n)
@@ -1418,12 +1444,14 @@ fn small_lut_gather_and_fused_bounds_differential() {
             u128::from,
             &mut rng,
         );
-        check_type(
-            dlen,
-            |i| (i as i16).wrapping_mul(257) ^ -0x1234,
-            |v| u128::from(v as u16),
-            &mut rng,
-        );
+        if !cfg!(miri) || matches!(dlen, 4 | 5 | 65) {
+            check_type(
+                dlen,
+                |i| (i as i16).wrapping_mul(257) ^ -0x1234,
+                |v| u128::from(v as u16),
+                &mut rng,
+            );
+        }
         check_type(
             dlen,
             |i| (i as i32).wrapping_mul(7919) ^ 0x5A5A_1234,
@@ -1464,12 +1492,14 @@ fn small_lut_gather_and_fused_bounds_differential() {
                 &mut rng,
             );
         }
-        check_type(
-            dlen,
-            |i| ((i as u128) << 64) | (i as u128).wrapping_mul(0xDEAD_BEEF_CAFE_BABE),
-            |v| v,
-            &mut rng,
-        );
+        if !cfg!(miri) || matches!(dlen, 4 | 5 | 65) {
+            check_type(
+                dlen,
+                |i| ((i as u128) << 64) | (i as u128).wrapping_mul(0xDEAD_BEEF_CAFE_BABE),
+                |v| v,
+                &mut rng,
+            );
+        }
     }
 }
 

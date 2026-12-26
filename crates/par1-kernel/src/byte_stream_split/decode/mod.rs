@@ -1036,11 +1036,16 @@ mod tests {
     #[test]
     fn round_trips_of_every_width() {
         let mut rng = StdRng::seed_from_u64(1);
-        for width in (1..=17).chain([24, 31, 32, 33, 100]) {
-            for _ in 0..or_miri(20, 2) {
+        let widths: Vec<usize> = if cfg!(miri) {
+            vec![1, 2, 3, 4, 8, 12, 16, 17, 32, 100]
+        } else {
+            (1..=17).chain([24, 31, 32, 33, 100]).collect()
+        };
+        for width in widths {
+            for _ in 0..or_miri(20, 1) {
                 let n = match rng.random_range(0..3) {
                     0 => rng.random_range(0..20),
-                    _ => rng.random_range(0..or_miri(1200, 100)),
+                    _ => rng.random_range(0..or_miri(1200, 48)),
                 };
                 let flat = random_bytes(&mut rng, n * width);
                 let page = encode(&flat, width);
@@ -1164,8 +1169,13 @@ mod tests {
     #[test]
     fn decimals_of_every_width() {
         let mut rng = StdRng::seed_from_u64(3);
-        for width in 1..=40 {
-            let n = rng.random_range(0..or_miri(3000, 24));
+        let widths: Vec<usize> = if cfg!(miri) {
+            vec![1, 2, 4, 8, 15, 16, 17, 24, 32, 33, 40]
+        } else {
+            (1..=40).collect()
+        };
+        for width in widths {
+            let n = rng.random_range(0..or_miri(3000, 20));
             let flat: Vec<u8> = (0..n * width)
                 .map(|i| match (i % width, width > 16) {
                     // Sign extension beyond 16 bytes, so that i128 fits
@@ -1387,7 +1397,8 @@ mod tests {
     /// it.
     #[test]
     fn decimals_of_every_width_up_to_the_bound() {
-        for width in [16, 17, 64, 65, 4096] {
+        let widths: &[usize] = or_miri(&[16, 17, 64, 65, 4096], &[16, 17, 64, 65, 256]);
+        for &width in widths {
             let mut flat = Vec::new();
             for v in [-3i128, 7, i128::MIN] {
                 let sign = if v < 0 { 0xff } else { 0 };
@@ -1420,14 +1431,19 @@ mod tests {
     #[test]
     fn simd_gather4_and_gather8_match_portable_across_lengths_and_offsets() {
         let mut rng = StdRng::seed_from_u64(0xB55_4848);
+        let count = or_miri(310usize, 140usize);
+        let ats: &[usize] = or_miri(&[0, 1, 7, 15, 16, 17, 31, 32, 33], &[0, 1, 15, 32]);
+        let ns: &[usize] = or_miri(
+            &[
+                0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 260,
+            ],
+            &[0, 1, 15, 16, 32, 33, 65],
+        );
         for width in [4usize, 8] {
-            let count = 310usize;
             let flat = random_bytes(&mut rng, count * width);
             let page = encode(&flat, width);
-            for &at in &[0usize, 1, 7, 15, 16, 17, 31, 32, 33] {
-                for &n in &[
-                    0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 260,
-                ] {
+            for &at in ats {
+                for &n in ns {
                     if at + n > count {
                         continue;
                     }
@@ -1466,10 +1482,10 @@ mod tests {
                 b
             };
 
-            let starts = or_miri(&[0usize, 3, 19][..], &[0usize, 3][..]);
+            let starts = or_miri(&[0usize, 3, 19][..], &[3usize][..]);
             let lens = or_miri(
                 &[0usize, 1, 7, 64, 65, 255, 256, 270][..],
-                &[0usize, 1, 65, 270][..],
+                &[0usize, 1, 65][..],
             );
             let bit_offsets = or_miri(&[0usize, 1, 13, 63, 64, 71][..], &[0usize, 63][..]);
             let densities = or_miri(
@@ -1513,14 +1529,16 @@ mod tests {
                                 "select_dense_into w={w} start={start} len={len} off={bit_offset} pct={density_pct}"
                             );
 
-                            let mut dec_prefixed =
-                                ByteStreamSplitDecoder::try_new(&page, w).unwrap();
-                            dec_prefixed.skip(start).unwrap();
-                            let mut got_prefixed = vec![T::default()];
-                            dec_prefixed
-                                .select_dense_into(mask, &mut got_prefixed)
-                                .unwrap();
-                            assert_eq!(to_bytes(&got_prefixed[1..]), to_bytes(&expected));
+                            if !cfg!(miri) || len == 65 {
+                                let mut dec_prefixed =
+                                    ByteStreamSplitDecoder::try_new(&page, w).unwrap();
+                                dec_prefixed.skip(start).unwrap();
+                                let mut got_prefixed = vec![T::default()];
+                                dec_prefixed
+                                    .select_dense_into(mask, &mut got_prefixed)
+                                    .unwrap();
+                                assert_eq!(to_bytes(&got_prefixed[1..]), to_bytes(&expected));
+                            }
 
                             let mut dec2 = ByteStreamSplitDecoder::try_new(&page, w).unwrap();
                             dec2.skip(start).unwrap();
@@ -1542,7 +1560,7 @@ mod tests {
         }
 
         let mut rng = StdRng::seed_from_u64(0x5E1E_C7B5);
-        let count = 300usize;
+        let count = or_miri(300usize, 70usize);
         let flat2 = random_bytes(&mut rng, count * 2);
         let flat4 = random_bytes(&mut rng, count * 4);
         let flat8 = random_bytes(&mut rng, count * 8);

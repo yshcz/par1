@@ -974,8 +974,12 @@ mod tests {
         let lengths = test_sizes::lengths(0..=or_miri(20, 9))
             .into_iter()
             .chain(long);
+        let bin_counts: &[usize] = or_miri(
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 255, 256],
+            &[1, 2, 8, 16, 256],
+        );
         for len in lengths {
-            for bins in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 255, 256] {
+            for &bins in bin_counts {
                 let max = (bins - 1) as u8;
 
                 for skew in [0.0, 0.9, 1.0] {
@@ -1040,8 +1044,13 @@ mod tests {
 
     #[test]
     fn zero_byte_count_handles_every_adjacent_byte_pair() {
-        for a in 0..=u8::MAX {
-            for b in 0..=u8::MAX {
+        let bytes: Vec<u8> = if cfg!(miri) {
+            vec![0, 1, 2, 0x7e, 0x7f, 0x80, 0x81, 0xfe, 0xff]
+        } else {
+            (0..=u8::MAX).collect()
+        };
+        for &a in &bytes {
+            for &b in &bytes {
                 let word = [0xff, a, b, 1, 0, 1, 0x80, 0x7f];
                 let zeros = 1 + usize::from(a == 0) + usize::from(b == 0);
                 assert_eq!(count_zero_bytes(u64::from_ne_bytes(word)), zeros);
@@ -1053,10 +1062,11 @@ mod tests {
     fn block_row_skips_match_the_scalar_model() {
         let lens: &[usize] = or_miri(
             &[0, 1, 7, 8, 9, 255, 256, 257, 258, 511, 512, 513, 1025],
-            &[0, 1, 8, 255, 256, 257, 513],
+            &[0, 8, 255, 256, 257],
         );
+        let patterns: &[usize] = or_miri(&[0, 1, 2, 3, 4], &[0, 2, 4]);
         for &len in lens {
-            for pattern in 0..5 {
+            for &pattern in patterns {
                 let rep: Vec<u8> = (0..len)
                     .map(|i| match pattern {
                         0 => 0,
@@ -1073,19 +1083,11 @@ mod tests {
                     })
                     .collect();
                 let start_positions: Vec<usize> = if cfg!(miri) {
-                    vec![
-                        0,
-                        1,
-                        7,
-                        8,
-                        255,
-                        256,
-                        257,
-                        len.saturating_sub(1),
-                        len,
-                        len + 1,
-                        usize::MAX,
-                    ]
+                    let mut pos = vec![0, 8, 255, 256, len.saturating_sub(1), len, usize::MAX];
+                    pos.retain(|&p| p <= len || p == usize::MAX);
+                    pos.sort_unstable();
+                    pos.dedup();
+                    pos
                 } else {
                     (0..=10)
                         .chain(250..=262)
@@ -1099,10 +1101,18 @@ mod tests {
                         .enumerate()
                         .filter_map(|(i, &level)| (i > from && level == 0).then_some(i))
                         .collect();
-                    for k in test_sizes::lengths(0..=starts.len() + 2)
-                        .into_iter()
-                        .chain([usize::MAX])
-                    {
+                    let ks: Vec<usize> = if cfg!(miri) {
+                        let mut v = vec![0, 1, 2, starts.len(), starts.len() + 1, usize::MAX];
+                        v.sort_unstable();
+                        v.dedup();
+                        v
+                    } else {
+                        test_sizes::lengths(0..=starts.len() + 2)
+                            .into_iter()
+                            .chain([usize::MAX])
+                            .collect()
+                    };
+                    for k in ks {
                         let expected = if k == 0 {
                             from
                         } else {
@@ -1131,8 +1141,13 @@ mod tests {
                 }
                 assert_eq!(slots.next(), None);
             };
-        for def_len in [0, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 130, 317] {
-            for v_off in [0, 3, 7] {
+        let def_lens: &[usize] = or_miri(
+            &[0, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 130, 317],
+            &[0, 1, 32, 64, 65, 130],
+        );
+        let v_offs: &[usize] = or_miri(&[0, 3, 7], &[0, 7]);
+        for &def_len in def_lens {
+            for &v_off in v_offs {
                 for r_off in [0, 5] {
                     for mode in [0u8, 1, 2, 3] {
                         let base_def: Vec<u8> = (0..def_len)

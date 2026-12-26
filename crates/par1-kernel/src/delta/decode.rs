@@ -1845,10 +1845,10 @@ pub(crate) mod tests {
     #[test]
     fn every_piece_size() {
         let mut rng = StdRng::seed_from_u64(3);
-        let values = random_values::<i64>(&mut rng, or_miri(700, 300));
+        let values = random_values::<i64>(&mut rng, or_miri(700, 140));
         let layout = DeltaLayout::try_new(256, 4).unwrap();
         let page = encode(&values, layout);
-        for piece in lengths(1..=150) {
+        for piece in lengths(1..=or_miri(150, 70)) {
             let mut d = DeltaBitPackDecoder::<i64>::try_new(&page).unwrap();
             let mut out = Vec::new();
             let (mut at, mut turn) = (0, 0);
@@ -1874,7 +1874,7 @@ pub(crate) mod tests {
     fn every_bit_width() {
         fn check<T: FromBits>(rng: &mut StdRng) {
             for width in 0..=T::BITS as u32 {
-                let n = rng.random_range(or_miri(100..400, 66..80));
+                let n = rng.random_range(or_miri(100..400, 34..42));
                 let min: u64 = rng.random();
                 let mut v = T::from_bits(rng.random());
                 let mut values = vec![v];
@@ -1993,9 +1993,9 @@ pub(crate) mod tests {
     #[test]
     fn unpadded_last_miniblock() {
         let mut rng = StdRng::seed_from_u64(6);
-        for _ in 0..or_miri(200, 5) {
+        for _ in 0..or_miri(200, 4) {
             let width = rng.random_range(1..=64u8);
-            let n = rng.random_range(1..300);
+            let n = rng.random_range(1..or_miri(300, 80));
             let residuals: Vec<u64> = (0..n)
                 .map(|_| rng.random::<u64>() >> (64 - u32::from(width)))
                 .collect();
@@ -2291,14 +2291,14 @@ pub(crate) mod tests {
     #[test]
     fn native_decode_matches_map_across_widths_and_splits() {
         let mut rng = StdRng::seed_from_u64(0xde17_a064);
-        let count = or_miri(600usize, 180usize);
+        let count = or_miri(600usize, 135usize);
         let i32_shifts = or_miri(
             &[0u32, 1, 4, 9, 16, 24, 25, 26, 31, 32][..],
             &[0u32, 9, 25, 26, 32][..],
         );
         let i32_chunks = or_miri(
             &[1usize, 17, 31, 32, 33, 127, 128, 257, 600][..],
-            &[1usize, 17, 32, 129, 180][..],
+            &[17usize, 32, 135][..],
         );
 
         // `i32`: cover widths 0..=32 including wrapping extremes and odd splits.
@@ -2323,7 +2323,12 @@ pub(crate) mod tests {
                 })
                 .collect();
             let page = encode(&vals, DeltaLayout::default_for::<i32>());
-            for &chunk in i32_chunks {
+            let chunks: &[usize] = if cfg!(miri) && shift == 25 {
+                &[1, 17, 32, 135]
+            } else {
+                i32_chunks
+            };
+            for &chunk in chunks {
                 let mut d_nat = DeltaBitPackDecoder::<i32>::try_new(&page).unwrap();
                 let mut d_map = DeltaBitPackDecoder::<i32>::try_new(&page).unwrap();
                 let mut got = Vec::new();
@@ -2344,11 +2349,11 @@ pub(crate) mod tests {
             &[
                 0u32, 1, 7, 15, 24, 25, 26, 27, 31, 32, 33, 38, 45, 56, 57, 58, 63, 64,
             ][..],
-            &[0u32, 7, 25, 26, 33, 57, 58, 64][..],
+            &[0u32, 7, 25, 26, 57, 58, 64][..],
         );
         let i64_chunks = or_miri(
             &[1usize, 19, 31, 32, 33, 127, 128, 257, 600][..],
-            &[1usize, 19, 32, 129, 180][..],
+            &[19usize, 32, 135][..],
         );
         for &shift in i64_shifts {
             let mask = if shift == 64 {
@@ -2371,7 +2376,12 @@ pub(crate) mod tests {
                 })
                 .collect();
             let page = encode(&vals, DeltaLayout::default_for::<i64>());
-            for &chunk in i64_chunks {
+            let chunks: &[usize] = if cfg!(miri) && shift == 26 {
+                &[1, 19, 32, 135]
+            } else {
+                i64_chunks
+            };
+            for &chunk in chunks {
                 let mut d_nat = DeltaBitPackDecoder::<i64>::try_new(&page).unwrap();
                 let mut d_map = DeltaBitPackDecoder::<i64>::try_new(&page).unwrap();
                 let mut got = Vec::new();

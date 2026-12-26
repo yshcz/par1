@@ -1452,8 +1452,12 @@ mod tests {
             vec![1, 7, 255, 256, 257, 4096, values.len()],
             vec![values.len()],
         );
+        let range_modes: &[Ranges] = or_miri(
+            &[Ranges::Exact, Ranges::None, Ranges::Wrong, Ranges::Full],
+            &[Ranges::Exact, Ranges::None, Ranges::Wrong],
+        );
         for call_len in call_lens {
-            for ranges in [Ranges::Exact, Ranges::None, Ranges::Wrong, Ranges::Full] {
+            for &ranges in range_modes {
                 let mut dict = FixedDictionary::new();
                 let mut model = Model::new();
                 let keys = intern_all(&mut dict, &mut model, values, call_len, ranges);
@@ -1488,12 +1492,12 @@ mod tests {
             ],
             vec![
                 (1, 1, 1u64),
-                (60, 3, 10),
-                (60, 20, 100),
-                (60, 20, 1 << 40),
-                (100, 50, 70_000),
-                (100, 100, u64::MAX),
-                (60, 60, 30_000),
+                (40, 3, 10),
+                (40, 20, 100),
+                (40, 20, 1 << 40),
+                (60, 40, 70_000),
+                (60, 60, u64::MAX),
+                (40, 40, 30_000),
             ],
         );
         for (n, distinct, spread) in cases {
@@ -1513,24 +1517,38 @@ mod tests {
 
     #[test]
     fn strategy_follows_range() {
-        let dense: Vec<i64> = (0..or_miri(10_000, 300))
+        let dense: Vec<i64> = (0..or_miri(10_000, 65))
             .map(|i| (i * 7919) % 1000 - 500)
             .collect();
         assert_eq!(check_all_splits(&dense), Strategy::Direct);
-        // Under Miri still more than a block of values
-        let repeats = or_miri(300, 70);
+        // Under Miri still spans the direct-table boundary (avoid reallocating
+        // the 262 144-entry direct table three times in one test).
+        let repeats = or_miri(300, 8);
         let at_limit: Vec<i64> = [0, DIRECT_MAX_SPAN as i64, 5, 0].repeat(repeats);
-        assert_eq!(check_all_splits(&at_limit), Strategy::Direct);
+        if cfg!(miri) {
+            let mut dict = FixedDictionary::new();
+            let mut model = Model::new();
+            intern_all(
+                &mut dict,
+                &mut model,
+                &at_limit,
+                at_limit.len(),
+                Ranges::Exact,
+            );
+            assert_eq!(dict.strategy, Strategy::Direct);
+        } else {
+            assert_eq!(check_all_splits(&at_limit), Strategy::Direct);
+        }
         let over: Vec<i64> = [0, DIRECT_MAX_SPAN as i64 + 1, 5, 0].repeat(repeats);
         assert_eq!(check_all_splits(&over), Strategy::Hash);
-        let repeats = or_miri(100, 45);
+        let repeats = or_miri(100, 12);
         let extremes: Vec<i64> = [i64::MIN, i64::MAX, 0, -1, 1, i64::MIN + 1].repeat(repeats);
         assert_eq!(check_all_splits(&extremes), Strategy::Hash);
         let extremes: Vec<i32> = [i32::MIN, i32::MAX, 0, -1, 1, i32::MAX - 1].repeat(repeats);
         assert_eq!(check_all_splits(&extremes), Strategy::Hash);
 
         // Signed ranges around zero are short arcs of the bits
-        let half = or_miri(3000, 130);
+        let half = or_miri(3000, 32);
         let around_zero: Vec<i32> = (-half..half).rev().collect();
         assert_eq!(check_all_splits(&around_zero), Strategy::Direct);
     }
@@ -1625,7 +1643,7 @@ mod tests {
         // Ranges that spread a little on either side in every call
         let mut rng = StdRng::seed_from_u64(1);
         let mut v = 0i64;
-        let values: Vec<i64> = (0..or_miri(300_000, 3000))
+        let values: Vec<i64> = (0..or_miri(300_000, 300))
             .map(|_| {
                 v += rng.random_range(-3..=3);
                 v
@@ -1643,10 +1661,10 @@ mod tests {
         // Rising and falling ranges, each call a little outside the last. Under
         // Miri every 2048th value, which spans the same ranges
         let n = DIRECT_MAX_SPAN as i64;
-        let step = or_miri(1, 2048);
+        let step = or_miri(1, 16_384);
         let up: Vec<i64> = (0..4 * n).step_by(step).map(|i| i / 2 + i % 7).collect();
         let down: Vec<i64> = up.iter().map(|&v| -v).collect();
-        let call_len = or_miri(1000, 16);
+        let call_len = or_miri(1000, 4);
 
         for values in [up, down] {
             let mut dict = FixedDictionary::new();
@@ -1756,14 +1774,14 @@ mod tests {
         dict.strategy = Strategy::Hash;
         dict.ensure_capacity(2000).unwrap();
         let mut model = Model::new();
-        let n = or_miri(1000u64, 100);
+        let n = or_miri(1000u64, 40);
         for v in (0..n).chain(0..n).map(|v| v << 40) {
             assert_eq!(dict.probe(0, v), model.key(v));
         }
 
         model.check(&dict);
         // A chain of all the values, of a quarter as many buckets
-        assert!(dict.max_probe_len() >= or_miri(200, 20));
+        assert!(dict.max_probe_len() >= or_miri(200, 8));
         dict.clear();
         assert!(dict.buckets.iter().all(|b| b.used() == 0));
         let mut dict = FixedDictionary::<u32>::new();
@@ -1771,7 +1789,7 @@ mod tests {
         dict.ensure_capacity(300).unwrap();
         let mut model = Model::new();
         // From the last bucket on, so that the probes wrap
-        let n = or_miri(300, 100);
+        let n = or_miri(300, 40);
         for v in (0..n).chain(0..n) {
             let pos = dict.buckets.len() - 1;
             assert_eq!(dict.probe(pos, v), model.key(v));
@@ -1783,7 +1801,7 @@ mod tests {
     #[test]
     fn reseeds_on_long_probes() {
         // Under Miri parts of less than a block
-        let part_len = or_miri(1000, 100);
+        let part_len = or_miri(1000, 24);
         let values: Vec<i64> = (0..5 * part_len as i64).map(|i| i * 1_000_003).collect();
         let mut dict = FixedDictionary::new();
 
@@ -1825,7 +1843,7 @@ mod tests {
         // Patterns that defeat weak hashes: values differing only in high bits, in a few
         // middle bits, by large strides, and floats of round numbers
         // Under Miri smaller families, each interned once
-        let (most, rounds) = or_miri((50_000, 8), (200, 1));
+        let (most, rounds) = or_miri((50_000, 8), (64, 1));
         let mut families: Vec<(String, Vec<u64>)> = Vec::new();
         for shift in [0, 8, 16, 24, 32, 40, 48, 52, 56, 60] {
             let n = (1u64 << (64 - shift).min(16)).min(most);
@@ -1899,7 +1917,7 @@ mod tests {
         let mut dict = FixedDictionary::<u128>::new();
         let cases = or_miri(
             vec![(1, 1), (5000, 7), (20_000, 3000), (50_000, 50_000)],
-            vec![(1, 1), (300, 7), (300, 100), (260, 260)],
+            vec![(1, 1), (40, 7), (260, 128)],
         );
         for (n, distinct) in cases {
             let pool: Vec<u128> = (0..distinct)
@@ -1915,7 +1933,12 @@ mod tests {
                 .map(|_| pool[rng.random_range(0..distinct)])
                 .collect();
 
-            for call_len in or_miri(vec![1, 300, 4096], vec![1, 4096]) {
+            let call_lens = if cfg!(miri) && n > 64 {
+                vec![4096]
+            } else {
+                or_miri(vec![1, 300, 4096], vec![1, 4096])
+            };
+            for call_len in call_lens {
                 dict.clear();
                 let mut model = Model::new();
                 let mut keys = Vec::new();

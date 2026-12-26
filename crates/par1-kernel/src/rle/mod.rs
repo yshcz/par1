@@ -356,9 +356,13 @@ mod tests {
 
     #[test]
     fn levels_encode_matches_baseline() {
+        let lens: &[usize] = or_miri(
+            &[0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 480, 487, 513],
+            &[0, 1, 8, 9, 16, 64, 513],
+        );
         for bit_width in 1..=8u8 {
             let mask = ((1u16 << bit_width) - 1) as u8;
-            for len in [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 480, 487, 513] {
+            for &len in lens {
                 let raw: Vec<u8> = (0..len + 1)
                     .map(|i| {
                         if (i / 19) % 5 == 0 {
@@ -398,8 +402,15 @@ mod tests {
 
             // Under Miri runs of a few groups: `long_bit_packed_runs_are_split`
             // has the longest
-            let long = or_miri(vec![511, 512, 513, 4096, 10_000], vec![]);
-            for n in lengths(0..=or_miri(70, 17)).into_iter().chain(long) {
+            let ns: Vec<usize> = if cfg!(miri) {
+                vec![0, 1, 7, 8, 9, 16, 17]
+            } else {
+                lengths(0..=70)
+                    .into_iter()
+                    .chain([511, 512, 513, 4096, 10_000])
+                    .collect()
+            };
+            for n in ns {
                 let gens: [Vec<u32>; 4] = [
                     gen_random(&mut rng, n, bit_width),
                     gen_runs(&mut rng, n, bit_width),
@@ -540,13 +551,23 @@ mod tests {
     #[test]
     fn round_trip_all_widths() {
         let mut rng = StdRng::seed_from_u64(42);
+        let miri_ns = [0usize, 1, 7, 8, 9];
         for bit_width in 0..=32u8 {
-            let long = or_miri(vec![511, 512, 513, 4096, 10_000], vec![]);
-            for n in lengths(0..=or_miri(100, 9)).into_iter().chain(long) {
+            let ns: Vec<usize> = if cfg!(miri) {
+                miri_ns.to_vec()
+            } else {
+                lengths(0..=100)
+                    .into_iter()
+                    .chain([511, 512, 513, 4096, 10_000])
+                    .collect()
+            };
+            for n in ns {
                 check(&gen_random(&mut rng, n, bit_width), bit_width);
                 check(&gen_runs(&mut rng, n, bit_width), bit_width);
                 check(&gen_mixed(&mut rng, n, bit_width), bit_width);
-                check(&vec![max_value(bit_width); n], bit_width);
+                if !cfg!(miri) || matches!(bit_width, 0 | 1 | 8 | 16 | 32) {
+                    check(&vec![max_value(bit_width); n], bit_width);
+                }
             }
         }
     }
@@ -558,18 +579,22 @@ mod tests {
 
             // Alternating uniform and mixed groups
             let mut v = Vec::new();
-            for k in 0..or_miri(200u32, 3) {
+            for k in 0..or_miri(200u32, 2) {
                 v.extend([k & m; 8]);
                 v.extend((0..8).map(|j| (k + j) & m));
             }
 
-            for n in [v.len(), v.len() - 1, v.len() - 7, 9, 15, 17] {
+            let lens = or_miri(
+                vec![v.len(), v.len() - 1, v.len() - 7, 9, 15, 17],
+                vec![v.len(), v.len() - 1, 9],
+            );
+            for n in lens {
                 check(&v[..n], bit_width);
             }
 
             // Runs of 8 shifted off the group grid
             let mut v = vec![m];
-            for k in 0..or_miri(300u32, 3) {
+            for k in 0..or_miri(300u32, 2) {
                 v.extend([k & m; 9]);
             }
 

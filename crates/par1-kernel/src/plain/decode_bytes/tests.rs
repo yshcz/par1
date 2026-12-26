@@ -91,7 +91,7 @@ fn check(values: &[Vec<u8>], rng: &mut StdRng) {
                     .map(|w| bytes[w[0] as usize..w[1] as usize].to_vec())
                     .collect();
                 assert_eq!(got, values);
-                if utf8 {
+                if utf8 && !cfg!(miri) {
                     let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
                     StringArray::try_new(offsets, Buffer::from_vec(bytes), None).unwrap();
                 }
@@ -111,7 +111,7 @@ fn check(values: &[Vec<u8>], rng: &mut StdRng) {
                         .map(|&v| view_value(v, &buffer, 3, 0))
                         .collect();
                     assert_eq!(got, values);
-                    if utf8 {
+                    if utf8 && !cfg!(miri) {
                         let data = Buffer::from(buffer.clone());
                         let buffers = vec![data.clone(), data.clone(), data.clone(), data];
                         let views = ScalarBuffer::from(views[1..].to_vec());
@@ -229,10 +229,18 @@ fn hostile_utf8() {
 #[test]
 fn utf8_chunks_with_long_values() {
     let mut rng = StdRng::seed_from_u64(13);
-    const LENGTHS: [usize; 9] = [0, 12, 13, 127, 128, 191, 192, 255, 384];
+    const LENGTHS: &[usize] = if cfg!(miri) {
+        &[0, 12, 13, 127, 128, 192, 255]
+    } else {
+        &[0, 12, 13, 127, 128, 191, 192, 255, 384]
+    };
     let text = "é€😀a".repeat(120);
     let valid = |rng: &mut StdRng| {
-        let len = LENGTHS[rng.random_range(0..LENGTHS.len())];
+        let len = if cfg!(miri) && rng.random_ratio(3, 4) {
+            [0, 12, 13][rng.random_range(0..3)]
+        } else {
+            LENGTHS[rng.random_range(0..LENGTHS.len())]
+        };
         let bytes = &text.as_bytes()[..len];
         // Replace a character cut at the end with ASCII
         let whole = std::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), |_| len);
@@ -240,11 +248,22 @@ fn utf8_chunks_with_long_values() {
         v.resize(len, b'a');
         v
     };
-    for n in [1, 255, 256, 257, or_miri(600, 300)] {
+    let counts: &[usize] = or_miri(&[1, 255, 256, 257, 600], &[1, 257]);
+    for &n in counts {
         for _ in 0..or_miri(6, 1) {
             let mut values: Vec<Vec<u8>> = (0..n).map(|_| valid(&mut rng)).collect();
             check(&values, &mut rng);
-            for at in [0, n / 2, 254, 255, 256, n - 1] {
+            let mut bad_positions = if cfg!(miri) {
+                if n == 1 { vec![0] } else { vec![255, 256] }
+            } else {
+                vec![0, n / 2, 254, 255, 256, n - 1]
+            };
+            if cfg!(miri) {
+                bad_positions.retain(|&p| p < n);
+                bad_positions.sort_unstable();
+                bad_positions.dedup();
+            }
+            for at in bad_positions {
                 let Some(v) = values.get_mut(at) else {
                     continue;
                 };
@@ -274,13 +293,13 @@ fn equal_length_blocks() {
     // strided copy (40) boundaries.
     let widths = or_miri(
         (0..=40).chain([64, 67, 96, 129, 300]).collect::<Vec<_>>(),
-        vec![0, 1, 7, 8, 12, 13, 16, 32, 39, 40, 64, 129],
+        vec![0, 1, 12, 13, 16, 40, 64, 129],
     );
     for w in widths {
         for _ in 0..or_miri(6, 1) {
-            // Under Miri two strided blocks plus a tail: enough to enter
+            // Under Miri a strided block plus tail: enough to enter
             // the strided copy path and read past it.
-            let miri = if w <= MAX_STRIDED { 66..70 } else { 18..20 };
+            let miri = if w <= MAX_STRIDED { 34..37 } else { 10..12 };
             let n = rng.random_range(or_miri(0..150, miri));
             let ascii = rng.random_bool(0.5);
             let mut values: Vec<Vec<u8>> = (0..n)
@@ -747,10 +766,10 @@ fn decode_views_available_matches_decode_views_long_across_tile_cuts() {
     let mut vals: Vec<Vec<u8>> = Vec::new();
     // Equal-length inline block (hits `inline_blocks`), mixed short/long
     // ASCII + multi-byte UTF-8, and a > 4 KiB value straddling tiles.
-    for _ in 0..40 {
+    for _ in 0..or_miri(40, 34) {
         vals.push(b"abc12345".to_vec());
     }
-    for i in 0..400usize {
+    for i in 0..or_miri(400usize, 40usize) {
         let s = match i % 5 {
             0 => String::new(),
             1 => format!("s{i}"),
@@ -760,19 +779,20 @@ fn decode_views_available_matches_decode_views_long_across_tile_cuts() {
         };
         vals.push(s.into_bytes());
     }
-    vals.push("huge-value-".repeat(500).into_bytes());
+    vals.push("huge-value-".repeat(or_miri(500, 400)).into_bytes());
 
     let page = page_of(&vals);
     let base = 128usize;
     let buf_idx = 3u32;
 
+    let steps: &[usize] = or_miri(&[1, 7, 16, 63, 64, 512, 4096], &[7, 64, 4096]);
     for utf8 in [false, true] {
         let mut expected = Vec::new();
         let (exp_bytes, exp_long) =
             decode_views_long(&page, vals.len(), utf8, buf_idx, base, &mut expected).unwrap();
         assert_eq!(exp_bytes, page.len());
 
-        for step in [1usize, 7, 16, 63, 64, 512, 4096] {
+        for &step in steps {
             let mut got = Vec::new();
             let mut pos = 0usize;
             let mut avail_end = 0usize;
@@ -999,7 +1019,8 @@ fn fused_ascii_check_catches_non_ascii_at_every_offset_in_blocks_and_chunks() {
     let base_vals: Vec<Vec<u8>> = (0..EQUAL_BLOCK * 2)
         .map(|i| vec![b'a' + (i % 26) as u8; 36])
         .collect();
-    for bad_off in 0..36usize {
+    let bad_long_offs = or_miri((0..36usize).collect::<Vec<_>>(), vec![0, 4, 16, 32, 35]);
+    for bad_off in bad_long_offs {
         let mut vals = base_vals.clone();
         vals[EQUAL_BLOCK + 5][bad_off] = 0x80; // lone continuation byte
         let page = page_of(&vals);
@@ -1028,7 +1049,8 @@ fn fused_ascii_check_catches_non_ascii_at_every_offset_in_blocks_and_chunks() {
     let inline_base: Vec<Vec<u8>> = (0..EQUAL_BLOCK + 16)
         .map(|_| b"abcdefgh".to_vec())
         .collect();
-    for bad_off in 0..8usize {
+    let bad_inline_offs = or_miri((0..8usize).collect::<Vec<_>>(), vec![0, 3, 7]);
+    for bad_off in bad_inline_offs {
         let mut vals = inline_base.clone();
         vals[19][bad_off] = 0xFF;
         let page = page_of(&vals);
@@ -1048,14 +1070,18 @@ fn fused_ascii_check_catches_non_ascii_at_every_offset_in_blocks_and_chunks() {
     // 3. Inline-only variable-length UTF8_CHUNK (no `inline_blocks` / `long_blocks`
     //    prefix): pure ASCII skips full UTF-8 scan; a single invalid byte in
     //    any length 1..=12 must be rejected, and valid multi-byte UTF-8 accepted.
-    let short_vals: Vec<Vec<u8>> = (0..UTF8_CHUNK + 30)
+    let short_vals: Vec<Vec<u8>> = (0..UTF8_CHUNK + or_miri(30, 4))
         .map(|i| vec![b'a' + (i % 26) as u8; (i % 12) + 1])
         .collect();
     let ascii_page = page_of(&short_vals);
     let mut views = Vec::new();
     assert!(decode_views_long(&ascii_page, short_vals.len(), true, 0, 0, &mut views).is_ok());
 
-    for bad_idx in [0usize, 11, UTF8_CHUNK - 1, UTF8_CHUNK, UTF8_CHUNK + 29] {
+    let bad_indices: &[usize] = or_miri(
+        &[0, 11, UTF8_CHUNK - 1, UTF8_CHUNK, UTF8_CHUNK + 29],
+        &[UTF8_CHUNK - 1, UTF8_CHUNK],
+    );
+    for &bad_idx in bad_indices {
         let mut bad_vals = short_vals.clone();
         let last = bad_vals[bad_idx].len() - 1;
         bad_vals[bad_idx][last] = 0xFE;

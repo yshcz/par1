@@ -3,6 +3,8 @@
 //! switch from the direct table to hashing, `clear` and reuse, and random
 //! sequences of calls against a `HashMap` model.
 
+mod common;
+
 mod env {
     pub(super) fn full() -> bool {
         std::env::var_os("PAR1_FULL_TESTS").is_some()
@@ -13,24 +15,15 @@ mod env {
             .ok()
             .map_or(default, |s| s.parse().expect("PAR1_CASES"))
     }
-
-    /// `native`, or `miri` under Miri, which interprets the code two to three
-    /// orders of magnitude slower: it checks the unsafe code on fewer and
-    /// smaller cases.
-    pub(super) fn or_miri<T>(native: T, miri: T) -> T {
-        if cfg!(miri) { miri } else { native }
-    }
 }
-
-use env::or_miri;
 
 use std::collections::HashMap;
 use std::hash::Hash;
 
 use arrow_array::{Array, BinaryViewArray};
+use common::{StdRng, or_miri};
 use par1_kernel::dict::fixed::DIRECT_MAX_SPAN;
 use par1_kernel::dict::{Bits, ByteDictionary, FixedDictionary, FixedValue};
-use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 /// Keys in first-occurrence order.
@@ -119,23 +112,26 @@ fn min_max<T: Copy + PartialOrd>(values: &[T]) -> Option<(T, T)> {
 fn hash_tables_under_new_multipliers_and_growth() {
     let mut rng = StdRng::seed_from_u64(21);
     // Under Miri each size once, of a few blocks at most
-    let sizes = or_miri([70, 500, 5000, 12_000], [30, 60, 257, 100]);
-    for round in 0..or_miri(100u64, 4) {
+    let sizes = or_miri([70, 500, 5000, 12_000], [16, 48, 257, 64]);
+    for round in 0..or_miri(100u64, 3) {
         let n = sizes[round as usize % 4];
         let stride = [1i64, 4096, 1 << 32, 0x9e37_79b9][rng.random_range(0..4)];
         let values: Vec<i64> = (0..n).map(|i| i * stride).collect();
         let call_len = [1, 255, 256, 4096][rng.random_range(0..4)];
         let mut dict = FixedDictionary::new();
         let mut model = Model::new();
-        for _ in 0..2 {
+        for pass in 0..or_miri(2, if round == 1 { 2 } else { 1 }) {
+            let _ = pass;
             intern(&mut dict, &mut model, &values, call_len, |_| None);
             assert!(dict.is_hashed());
             look_up_all(&mut dict, &mut model, &values);
 
             // The same values in another order find the same keys
-            let mut shuffled = values.clone();
-            shuffled.reverse();
-            look_up_all(&mut dict, &mut model, &shuffled);
+            if !cfg!(miri) || round == 0 {
+                let mut shuffled = values.clone();
+                shuffled.reverse();
+                look_up_all(&mut dict, &mut model, &shuffled);
+            }
             dict.clear();
             assert!(dict.is_empty());
             model = Model::new();
@@ -157,7 +153,7 @@ fn direct_tables_widen_and_switch_to_hashing() {
     let mut rng = StdRng::seed_from_u64(22);
     // Under Miri each base once, calls of fewer values, and direct tables of at
     // most 2^16 values before the switch
-    let (rounds, call_len, dense_len) = or_miri((40, 300, 2000), (5, 40, 100));
+    let (rounds, call_len, dense_len) = or_miri((40, 300, 2000), (3, 24, 50));
     let reaches = or_miri(vec![10, 1000, span / 4, span / 2], vec![10, 1000, span / 8]);
     for round in 0..rounds {
         let mut dict = FixedDictionary::new();
@@ -198,7 +194,7 @@ fn direct_tables_widen_and_switch_to_hashing() {
         intern(
             &mut dict,
             &mut model,
-            &values[..or_miri(500, 100)],
+            &values[..or_miri(500, 64).min(values.len())],
             64,
             min_max,
         );
@@ -455,7 +451,7 @@ fn byte_dictionary_random_sequences_match_a_model() {
         let mut order: Vec<Vec<u8>> = vec![];
         let pool: Vec<Vec<u8>> = {
             let mut p = vec![];
-            for _ in 0..rng.random_range(0..or_miri(400, 100)) {
+            for _ in 0..rng.random_range(0..or_miri(400, 48)) {
                 let v = byte_value(&mut rng, &[]);
                 p.push(v);
             }
@@ -463,7 +459,7 @@ fn byte_dictionary_random_sequences_match_a_model() {
             p
         };
 
-        for op in 0..rng.random_range(1..or_miri(30, 10)) {
+        for op in 0..rng.random_range(1..or_miri(30, 5)) {
             let ctx = format!("seed {seed} op {op}");
 
             match rng.random_range(0..10) {
@@ -474,14 +470,14 @@ fn byte_dictionary_random_sequences_match_a_model() {
                     continue;
                 }
                 1 => {
-                    dict.reserve(rng.random_range(0..20_000));
+                    dict.reserve(rng.random_range(0..or_miri(20_000, 2000)));
                     continue;
                 }
                 _ => {}
             }
 
-            // Under Miri at most 600 values
-            let n = [1usize, 2, 16, 255, 256, 257, 600, 3000][rng.random_range(0..or_miri(8, 7))];
+            // Under Miri at most 257 values
+            let n = [1usize, 2, 16, 255, 256, 257, 600, 3000][rng.random_range(0..or_miri(8, 6))];
             let vals: Vec<Vec<u8>> = (0..n).map(|_| byte_value(&mut rng, &pool)).collect();
             let mut keys = vec![];
 

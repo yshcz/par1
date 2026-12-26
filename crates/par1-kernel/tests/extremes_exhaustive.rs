@@ -2,9 +2,11 @@
 //! `min` / `max` over `&[u8]`, checked after every value, on adversarial pools,
 //! exhaustive permutations and random walks.
 
+mod common;
+
+use common::{StdRng, or_miri};
 use par1_kernel::plain::bytes::{encode_min_max, encode_pairs_min_max};
 use par1_kernel::stats::{Extremes, MinMax, prefix_key};
-use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 mod env {
@@ -13,15 +15,7 @@ mod env {
             .ok()
             .map_or(default, |s| s.parse().expect("PAR1_CASES"))
     }
-
-    /// `native`, or `miri` under Miri, which interprets the code two to three
-    /// orders of magnitude slower: it checks the unsafe code on fewer cases.
-    pub(super) fn or_miri<T>(native: T, miri: T) -> T {
-        if cfg!(miri) { miri } else { native }
-    }
 }
-
-use env::or_miri;
 
 fn naive<'a>(vals: &[&'a [u8]]) -> (&'a [u8], &'a [u8]) {
     (*vals.iter().min().unwrap(), *vals.iter().max().unwrap())
