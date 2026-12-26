@@ -1,0 +1,74 @@
+{
+  "name": "@par1/reader",
+  "version": "0.2.0",
+  "description": "Lightweight native Parquet reader for Node.js, Bun, and Deno powered by par1",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yshcz/par1.git",
+    "directory": "bindings/js/packages/reader"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.4.0"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/packages/reader/ts/index.d.ts",
+      "import": "./dist/packages/reader/ts/index.js"
+    }
+  },
+  "imports": {
+    "#native-loader": {
+      "types": "./dist/packages/reader/ts/native/loader.d.ts",
+      "default": "./dist/packages/reader/ts/native/loader.js"
+    },
+    "#native-reader": {
+      "types": "./dist/packages/reader/ts/native/loader.d.ts",
+      "default": "./dist/packages/reader/ts/native/loader.js"
+    }
+  },
+  "dependencies": {
+    "@par1/core": "workspace:^"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": "^3.0.0",
+    "@napi-rs/cli": "^3.0.0",
+    "@par1/s3": "workspace:^",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "napi": {
+    "binaryName": "par1-reader",
+    "packageName": "@par1/reader",
+    "constEnum": false,
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build:native": "cargo build --manifest-path ../../native/Cargo.toml --release --locked --no-default-features --features reader,codecs && node ../../scripts/stage-binary.mjs --package reader --release",
+    "build:native:debug": "cargo build --manifest-path ../../native/Cargo.toml --locked --no-default-features --features reader,codecs && node ../../scripts/stage-binary.mjs --package reader",
+    "build:native:napi": "napi build --manifest-path ../../native/Cargo.toml --no-default-features --features reader,codecs --platform --binary-only --release",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "pnpm run build:native && pnpm run build:ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --strict --exactOptionalPropertyTypes --verbatimModuleSyntax --module NodeNext --moduleResolution NodeNext --target ES2023 --lib ES2023,ESNext.Disposable --skipLibCheck test/typecheck.ts",
+    "test": "node --test test/reader.test.mjs",
+    "test:bun": "bun test test",
+    "test:deno": "deno test --no-check --allow-all test"
+  }
+}

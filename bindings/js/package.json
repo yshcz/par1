@@ -21,8 +21,8 @@
     "@types/node": "^22.15.0"
   },
   "scripts": {
-    "build:native": "pnpm --filter @par1/par1 run build:native",
-    "build:native:debug": "pnpm --filter @par1/par1 run build:native:debug",
+    "build:native": "pnpm --filter @par1/par1 run build:native && pnpm --filter @par1/reader run build:native",
+    "build:native:debug": "pnpm --filter @par1/par1 run build:native:debug && pnpm --filter @par1/reader run build:native:debug",
     "build:ts": "pnpm -r run build:ts",
     "build": "pnpm run build:native && pnpm run build:ts",
     "typecheck": "pnpm -r run typecheck",

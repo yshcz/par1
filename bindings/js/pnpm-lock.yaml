@@ -40,6 +40,28 @@ importers:
         specifier: ^5.8.3
         version: 5.9.3
 
+  packages/reader:
+    dependencies:
+      '@par1/core':
+        specifier: workspace:^
+        version: link:../core
+    devDependencies:
+      '@aws-sdk/client-s3':
+        specifier: ^3.0.0
+        version: 3.1194.0
+      '@napi-rs/cli':
+        specifier: ^3.0.0
+        version: 3.12.0(@emnapi/core@2.0.0-beta.3)(@emnapi/runtime@2.0.0-beta.3)(@types/node@22.20.8)
+      '@par1/s3':
+        specifier: workspace:^
+        version: link:../s3
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.8
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+
   packages/s3:
     dependencies:
       '@par1/core':

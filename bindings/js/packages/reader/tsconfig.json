@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "../..",
+    "outDir": "dist"
+  },
+  "include": [
+    "ts/**/*.ts",
+    "../../engine/core-reexports.ts",
+    "../../engine/native/addon.ts",
+    "../../engine/native/loader.ts",
+    "../../engine/native/reader-types.ts",
+    "../../engine/data/**/*.ts",
+    "../../engine/reader/**/*.ts"
+  ]
+}
