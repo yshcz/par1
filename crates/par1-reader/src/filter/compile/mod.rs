@@ -17,8 +17,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
+use par1_format::geospatial::BoundingBox;
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_ir::column::Int256;
+use par1_ir::geospatial::GeospatialKind;
 use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrSchema, IrType, LossyTarget};
 
@@ -109,6 +111,9 @@ pub(crate) struct PruneCaps {
     pub(crate) stats_eq: bool,
     /// Whether bloom filter (`Sbbf`) probing is sound for this predicate.
     pub(crate) bloom: bool,
+    /// Whether row-group `GeospatialStatistics.bbox` pruning is sound for this
+    /// predicate.
+    pub(crate) geo_bbox: bool,
     /// Optional inclusive physical `INT32` domain `[lo, hi]` required on a
     /// row group or page's trusted `(min, max)` statistics before pruning is
     /// sound (used for `INT32 -> Int8/Int16/UInt8/UInt16` narrowing targets so
@@ -122,6 +127,7 @@ impl PruneCaps {
         stats_order: false,
         stats_eq: false,
         bloom: false,
+        geo_bbox: false,
         domain_guard: None,
     };
 
@@ -140,6 +146,7 @@ impl PruneCaps {
             stats_order: self.stats_order && other.stats_order,
             stats_eq: self.stats_eq && other.stats_eq,
             bloom: self.bloom && other.bloom,
+            geo_bbox: self.geo_bbox && other.geo_bbox,
             domain_guard,
         }
     }
@@ -325,6 +332,13 @@ pub(crate) enum BytesPred {
     /// General SQL `LIKE` / `NOT LIKE` pattern that did not fold to an exact,
     /// prefix, suffix, or substring predicate.
     Like(Arc<CompiledLike>),
+    /// Geospatial ISO WKB bounding-box intersection predicate.
+    BboxIntersects {
+        /// Validated query bounding box.
+        bbox: BoundingBox,
+        /// Planar (`Geometry`) vs geodesic (`Geography`) semantics.
+        kind: GeospatialKind,
+    },
 }
 
 impl BytesPred {
@@ -357,6 +371,7 @@ impl BytesPred {
             Self::Contains(c) => c.matches(slice),
             Self::NotContains(c) => !c.matches(slice),
             Self::Like(like) => like.matches(slice),
+            Self::BboxIntersects { bbox, kind } => kind.wkb_matches_bbox(slice, bbox),
         }
     }
 }
@@ -548,7 +563,7 @@ impl CompiledPred {
 
 /// Canonical normalized predicate over a non-null virtual `Int64` column.
 ///
-/// Compiled through `bind_predicate(&IrType::Int64, None, pred, false)`
+/// Compiled through `bind_predicate(&IrType::Int64, None, None, pred, false)`
 /// with zero duplicated integer coercion or bound-tightening logic:
 /// `IsNull` folds to `AlwaysFalse`; `IsNotNull` folds to `AlwaysTrue`;
 /// `Value { pred: TypedPred::Int64(ord), .. }` maps to `Ord(ord)`.
@@ -1109,7 +1124,13 @@ pub(crate) fn compile_ir_predicate(
     pred: &Predicate,
     null_allowed: bool,
 ) -> Result<CompiledPredKind> {
-    bind::bind_predicate(unwrap_dictionary_value(data_type), None, pred, null_allowed)
+    bind::bind_predicate(
+        unwrap_dictionary_value(data_type),
+        None,
+        None,
+        pred,
+        null_allowed,
+    )
 }
 
 #[cfg(test)]

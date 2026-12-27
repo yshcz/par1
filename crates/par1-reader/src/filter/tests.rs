@@ -225,6 +225,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
             stats_order: true,
             stats_eq: true,
             bloom: true,
+            geo_bbox: false,
             domain_guard: Some((0, 255)),
         }
     );
@@ -3769,4 +3770,302 @@ fn compiled_condition_rejects_mismatched_types_and_lengths() {
         .evaluate(&i64_col, Some(short_ancestor.mask()))
         .unwrap_err();
     assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
+}
+
+#[test]
+fn bbox_intersects_compile_caps_validation_and_intersect() {
+    use par1_format::geospatial::BoundingBox;
+
+    let (descr, mapping) = make_schema(vec![
+        prim(
+            "geom",
+            Repetition::OPTIONAL,
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::geometry(None)),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "geog",
+            Repetition::OPTIONAL,
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::geography(None, None)),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "bin",
+            Repetition::OPTIONAL,
+            PhysicalType::BYTE_ARRAY,
+            None,
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "str",
+            Repetition::OPTIONAL,
+            PhysicalType::BYTE_ARRAY,
+            Some(LogicalType::String),
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "num",
+            Repetition::OPTIONAL,
+            PhysicalType::INT32,
+            None,
+            None,
+            None,
+            None,
+        ),
+        prim(
+            "flba",
+            Repetition::OPTIONAL,
+            PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            None,
+            None,
+            Some(16),
+            None,
+        ),
+    ]);
+    let ctx = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        utf8_replace: false,
+        virtual_columns: &[],
+    };
+
+    let q1 = BoundingBox::new(0.0, 10.0, 0.0, 10.0);
+    let q2 = BoundingBox::new(20.0, 30.0, 20.0, 30.0);
+
+    // Geometry: geo_bbox = true, stats_order/stats_eq/bloom = false, kind = Geometry.
+    let t_geom = resolve_target(&ctx, &col("geom")).unwrap();
+    let c_geom = compile_pred(
+        &t_geom,
+        descr.column(0),
+        false,
+        &Predicate::BboxIntersects(q1),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        c_geom.caps,
+        PruneCaps {
+            geo_bbox: true,
+            ..PruneCaps::NONE
+        }
+    );
+    assert!(matches!(
+        c_geom.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+                bbox,
+                kind: par1_ir::geospatial::GeospatialKind::Geometry,
+            }),
+            null_allowed: false,
+        } if bbox == q1
+    ));
+
+    // Geography: geo_bbox = true, kind = Geography.
+    let t_geog = resolve_target(&ctx, &col("geog")).unwrap();
+    let c_geog = compile_pred(
+        &t_geog,
+        descr.column(1),
+        false,
+        &Predicate::BboxIntersects(q1),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        c_geog.caps,
+        PruneCaps {
+            geo_bbox: true,
+            ..PruneCaps::NONE
+        }
+    );
+    assert!(matches!(
+        c_geog.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+                kind: par1_ir::geospatial::GeospatialKind::Geography,
+                ..
+            }),
+            ..
+        }
+    ));
+
+    // Plain unannotated Binary without geospatial metadata fails with InvalidInput.
+    let t_bin = resolve_target(&ctx, &col("bin")).unwrap();
+    let err_bin = compile_pred(
+        &t_bin,
+        descr.column(2),
+        false,
+        &Predicate::BboxIntersects(q1),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_bin.kind(),
+            par1_format::errors::ParquetErrorKind::InvalidInput(_)
+        ),
+        "unannotated plain binary: {err_bin}"
+    );
+
+    // Plain Binary with resolved geospatial type (from embedded ARROW:schema or
+    // requested schema) compiles for row-level eval with geo_bbox = false and exact
+    // planar/geodesic semantics.
+    let mut t_bin_geom = t_bin.clone();
+    t_bin_geom.data_type = IrType::geometry(None);
+    let c_bin_geom = compile_pred(
+        &t_bin_geom,
+        descr.column(2),
+        false,
+        &Predicate::BboxIntersects(q1),
+        false,
+    )
+    .unwrap();
+    assert_eq!(c_bin_geom.caps, PruneCaps::NONE);
+    assert!(matches!(
+        c_bin_geom.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+                kind: par1_ir::geospatial::GeospatialKind::Geometry,
+                ..
+            }),
+            ..
+        }
+    ));
+
+    let mut t_bin_geog = t_bin.clone();
+    t_bin_geog.data_type = IrType::geography(None, None);
+    let c_bin_geog = compile_pred(
+        &t_bin_geog,
+        descr.column(2),
+        false,
+        &Predicate::BboxIntersects(q1),
+        false,
+    )
+    .unwrap();
+    assert_eq!(c_bin_geog.caps, PruneCaps::NONE);
+    assert!(matches!(
+        c_bin_geog.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+                kind: par1_ir::geospatial::GeospatialKind::Geography,
+                ..
+            }),
+            ..
+        }
+    ));
+
+    // Native GEOMETRY/GEOGRAPHY requested as plain Binary still compiles with
+    // authoritative native semantics and geo_bbox pruning enabled.
+    let mut t_geog_plain = t_geog.clone();
+    t_geog_plain.data_type = IrType::Binary;
+    let c_geog_plain = compile_pred(
+        &t_geog_plain,
+        descr.column(1),
+        false,
+        &Predicate::BboxIntersects(q1),
+        false,
+    )
+    .unwrap();
+    assert!(c_geog_plain.caps.geo_bbox);
+    assert!(matches!(
+        c_geog_plain.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+                kind: par1_ir::geospatial::GeospatialKind::Geography,
+                ..
+            }),
+            ..
+        }
+    ));
+
+    // Non-binary columns (Utf8, Int32, FixedSizeBinary) fail with InvalidInput.
+    for (name, col_idx) in [("str", 3), ("num", 4), ("flba", 5)] {
+        let target = resolve_target(&ctx, &col(name)).unwrap();
+        let err = compile_pred(
+            &target,
+            descr.column(col_idx),
+            false,
+            &Predicate::BboxIntersects(q1),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::InvalidInput(_)
+            ),
+            "column {name}: {err}"
+        );
+    }
+
+    // Invalid query bbox fails with InvalidInput.
+    for bad in [
+        BoundingBox::new(f64::NAN, 1.0, 0.0, 1.0),
+        BoundingBox::new(0.0, 1.0, 5.0, 1.0),
+        BoundingBox::new(0.0, 1.0, 0.0, 1.0).with_z_range(2.0, 1.0),
+    ] {
+        let err = compile_pred(
+            &t_geom,
+            descr.column(0),
+            false,
+            &Predicate::BboxIntersects(bad),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            par1_format::errors::ParquetErrorKind::InvalidInput(_)
+        ));
+    }
+
+    // Two BboxIntersects on the same leaf MUST NOT intersect into one query box.
+    let c_geom2 = compile_pred(
+        &t_geom,
+        descr.column(0),
+        false,
+        &Predicate::BboxIntersects(q2),
+        false,
+    )
+    .unwrap();
+    assert!(c_geom.intersect(&c_geom2).is_none());
+
+    // IsNull / IsNotNull folding still works and preserves geo_bbox capability.
+    let c_geom_or_null = compile_pred(
+        &t_geom,
+        descr.column(0),
+        false,
+        &Predicate::BboxIntersects(q1),
+        true,
+    )
+    .unwrap();
+    let is_not_null = compile_pred(
+        &t_geom,
+        descr.column(0),
+        false,
+        &Predicate::IsNotNull,
+        false,
+    )
+    .unwrap();
+    let folded = c_geom_or_null.intersect(&is_not_null).unwrap();
+    assert!(!folded.passes_null());
+    assert!(folded.caps.geo_bbox);
+
+    let is_null = compile_pred(&t_geom, descr.column(0), false, &Predicate::IsNull, false).unwrap();
+    assert_eq!(
+        c_geom.intersect(&is_null).unwrap().kind,
+        CompiledPredKind::AlwaysFalse
+    );
+    assert_eq!(
+        c_geom_or_null.intersect(&is_null).unwrap().kind,
+        CompiledPredKind::IsNull
+    );
 }

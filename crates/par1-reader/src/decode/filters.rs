@@ -17,7 +17,7 @@ use par1_format::types::{Encoding, PageType, PhysicalType};
 use par1_ir::bit::{BitChunks, low_bits};
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::BufPool;
-use par1_ir::schema::IrType;
+use par1_ir::schema::{BinaryLayout, IrType};
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, Validity};
 
 use super::state::{DecodeState, FilterBinding, FilterMetrics, chunk_ended};
@@ -43,6 +43,11 @@ use crate::transform::{
     compact_column, compact_column_view, compact_shared_column, compact_sparse_view_column,
     compact_validity, gather_u16_indices,
 };
+
+#[inline]
+fn is_view_ir_type(ty: &IrType) -> bool {
+    matches!(ty, IrType::Utf8View) || ty.binary_layout() == Some(BinaryLayout::BinaryView)
+}
 
 /// Minimum input rows a filter must observe before adaptive filter ordering
 /// overrides its cold-start static ordering with runtime cost-per-drop stats.
@@ -764,10 +769,7 @@ impl FilterStats {
             };
         }
         if col_idx < state.output_columns()
-            && matches!(
-                state.columns[col_idx].ir_type,
-                IrType::Utf8View | IrType::BinaryView
-            )
+            && is_view_ir_type(&state.columns[col_idx].ir_type)
             && win.columns[col_idx].is_undecoded()
             && !win.shared_view_columns.contains(&col_idx)
         {
@@ -917,15 +919,8 @@ impl FilterStats {
             compiled.kind,
             CompiledPredKind::IsNull | CompiledPredKind::IsNotNull
         );
-        let is_var_bytes = matches!(
-            state.columns[col_idx].ir_type,
-            IrType::Utf8
-                | IrType::LargeUtf8
-                | IrType::Utf8View
-                | IrType::Binary
-                | IrType::LargeBinary
-                | IrType::BinaryView
-        );
+        let is_var_bytes = state.columns[col_idx].ir_type.is_utf8()
+            || state.columns[col_idx].ir_type.binary_layout().is_some();
         let spec = SingleColFilter {
             filter_id,
             col_idx,
@@ -999,7 +994,7 @@ impl FilterStats {
         spec: &SingleColFilter<'_>,
         exclusive_filter_only: bool,
     ) -> DictFilterMode {
-        let is_view = matches!(col_ty, IrType::Utf8View | IrType::BinaryView);
+        let is_view = is_view_ir_type(col_ty);
         if exclusive_filter_only {
             if spec.exclusive_skip_denom > 0
                 && !win.sel.is_all()
@@ -1838,10 +1833,7 @@ impl DecodeState {
                         collect_u16_positions(next_len, rel_sel)
                     }
                 };
-                let is_view = matches!(
-                    self.columns[c].ir_type,
-                    IrType::Utf8View | IrType::BinaryView
-                );
+                let is_view = is_view_ir_type(&self.columns[c].ir_type);
                 if is_view && next_len.saturating_mul(4) < col.len() {
                     let gathered = gather_u16_indices(&col, &self.columns[c].ir_type, &next_pos)?;
                     let compacted = compact_sparse_view_column(gathered, &[], 0, false)?;

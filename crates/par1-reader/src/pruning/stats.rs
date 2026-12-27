@@ -419,7 +419,8 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
                 BytesPred::EndsWith(_)
                 | BytesPred::Contains(_)
                 | BytesPred::NotContains(_)
-                | BytesPred::Like(_) => (true, true),
+                | BytesPred::Like(_)
+                | BytesPred::BboxIntersects { .. } => (true, true),
             }
         }
     }
