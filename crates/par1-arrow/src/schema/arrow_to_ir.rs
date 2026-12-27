@@ -172,9 +172,9 @@ pub fn schema_from_arrow(schema: &ArrowSchema) -> Result<IrSchema> {
 ///
 /// Unlike [`schema_from_arrow`], this enforces writer schema rules: it checks
 /// nesting depth limits, unwraps `RunEndEncoded` wrappers while hoisting inner
-/// value nullability and dictionary ordering onto the enclosing [`IrField`],
-/// validates that map entries are two-field structs with non-nullable valid
-/// map keys, and rejects union fields.
+/// value nullability, dictionary ordering, and extension metadata onto the
+/// enclosing [`IrField`], validates that map entries are two-field structs with
+/// non-nullable valid map keys, and rejects union fields.
 #[cfg(feature = "writer")]
 pub fn write_schema_from_arrow(schema: &ArrowSchema) -> Result<IrSchema> {
     write_schema_inner(schema)
@@ -193,9 +193,9 @@ pub(crate) fn write_schema_inner(schema: &ArrowSchema) -> Result<IrSchema> {
 /// files.
 ///
 /// Checks nesting depth limits, unwraps `RunEndEncoded` wrappers while
-/// hoisting inner value nullability and dictionary ordering onto the returned
-/// [`IrField`], validates map entry structure and map key types, and rejects
-/// union fields.
+/// hoisting inner value nullability, dictionary ordering, and extension
+/// metadata onto the returned [`IrField`], validates map entry structure and
+/// map key types, and rejects union fields.
 #[cfg(feature = "writer")]
 pub fn write_field_from_arrow(field: &ArrowField) -> Result<IrField> {
     super::depth::check_depth([field.data_type()])?;
@@ -457,12 +457,48 @@ fn translate_hint_field(root: &ArrowField, policy: VirtualHintPolicy) -> Result<
     Ok(fields_out.pop().expect("root field built"))
 }
 
-fn make_hint_field(field: &ArrowField, data_type: HintType) -> HintField {
+fn is_binary_hint_type(mut ty: &HintType) -> bool {
+    while let HintType::Dict { value, .. } = ty {
+        ty = value;
+    }
+    matches!(ty, HintType::Ir(I::Binary | I::LargeBinary | I::BinaryView))
+}
+
+fn make_hint_field(field: &ArrowField, mut data_type: HintType) -> HintField {
+    let mut metadata = sanitize_hint_field_metadata(field);
+    let is_geoarrow_wkb = metadata
+        .get(super::geoarrow::ARROW_EXTENSION_NAME_KEY)
+        .is_some_and(|name| name == super::geoarrow::GEOARROW_WKB_EXTENSION_NAME);
+    if is_geoarrow_wkb {
+        if is_binary_hint_type(&data_type)
+            && let Ok(geo) = super::geoarrow::geospatial_from_geoarrow_metadata(
+                metadata
+                    .get(super::geoarrow::ARROW_EXTENSION_METADATA_KEY)
+                    .map(String::as_str),
+            )
+        {
+            let mut cur = &mut data_type;
+            while let HintType::Dict { value, .. } = cur {
+                cur = value;
+            }
+            if let HintType::Ir(ir) = cur {
+                let base = std::mem::replace(ir, I::Null);
+                *ir = base
+                    .with_geospatial(geo)
+                    .expect("checked binary hint storage");
+            }
+        } else {
+            // Strip invalid or non-binary `geoarrow.wkb` declarations so Arrow
+            // extension metadata and IR geospatial types stay consistent.
+            metadata.remove(super::geoarrow::ARROW_EXTENSION_NAME_KEY);
+            metadata.remove(super::geoarrow::ARROW_EXTENSION_METADATA_KEY);
+        }
+    }
     HintField {
         name: field.name().clone(),
         data_type,
         dict_is_ordered: field.dict_is_ordered(),
-        metadata: sanitize_hint_field_metadata(field),
+        metadata,
     }
 }
 
@@ -498,6 +534,7 @@ enum Step<'a> {
         field: &'a ArrowField,
         nullable: bool,
         dict_is_ordered: bool,
+        ext_field: Option<&'a ArrowField>,
     },
     Struct(usize),
     Wrap(WrapIr),
@@ -513,24 +550,43 @@ enum WrapIr {
     Map(bool),
 }
 
+struct UnwrappedField<'a> {
+    data_type: &'a A,
+    nullable: bool,
+    dict_is_ordered: Option<bool>,
+    ext_field: Option<&'a ArrowField>,
+    rem: usize,
+}
+
 fn unwrap_write_field(
     field: &ArrowField,
     policy: Policy,
     mut rem: usize,
-) -> Result<(&A, bool, Option<bool>, usize)> {
-    let mut current_type = field.data_type();
+) -> Result<UnwrappedField<'_>> {
+    let mut data_type = field.data_type();
     let mut nullable = field.is_nullable();
     let mut dict_is_ordered = field.dict_is_ordered();
+    let mut ext_field = field
+        .metadata()
+        .contains_key(super::geoarrow::ARROW_EXTENSION_NAME_KEY)
+        .then_some(field);
     if policy.is_write() {
-        while let A::RunEndEncoded(_, values) = current_type {
+        while let A::RunEndEncoded(_, values) = data_type {
             rem = next_depth(rem)?;
             nullable |= values.is_nullable();
             if let Some(ordered) = values.dict_is_ordered() {
                 dict_is_ordered = Some(ordered);
             }
-            current_type = values.data_type();
+            if ext_field.is_none()
+                && values
+                    .metadata()
+                    .contains_key(super::geoarrow::ARROW_EXTENSION_NAME_KEY)
+            {
+                ext_field = Some(values.as_ref());
+            }
+            data_type = values.data_type();
         }
-        let mut scan = current_type;
+        let mut scan = data_type;
         let mut scan_rem = rem;
         loop {
             match scan {
@@ -541,13 +597,26 @@ fn unwrap_write_field(
                 A::RunEndEncoded(_, values) => {
                     scan_rem = next_depth(scan_rem)?;
                     nullable |= values.is_nullable();
+                    if ext_field.is_none()
+                        && values
+                            .metadata()
+                            .contains_key(super::geoarrow::ARROW_EXTENSION_NAME_KEY)
+                    {
+                        ext_field = Some(values.as_ref());
+                    }
                     scan = values.data_type();
                 }
                 _ => break,
             }
         }
     }
-    Ok((current_type, nullable, dict_is_ordered, rem))
+    Ok(UnwrappedField {
+        data_type,
+        nullable,
+        dict_is_ordered,
+        ext_field,
+        rem,
+    })
 }
 
 fn unwrap_write_type(mut data: &A, policy: Policy, mut rem: usize) -> Result<(&A, usize)> {
@@ -577,14 +646,14 @@ fn run_steps(mut stack: Vec<Step<'_>>, policy: Policy) -> Result<(Vec<IrField>, 
     while let Some(step) = stack.pop() {
         match step {
             Step::EnterField(field, rem) => {
-                let (current_type, nullable, dict_is_ordered, rem) =
-                    unwrap_write_field(field, policy, rem)?;
+                let unwrapped = unwrap_write_field(field, policy, rem)?;
                 stack.push(Step::BuildField {
                     field,
-                    nullable,
-                    dict_is_ordered: dict_is_ordered.unwrap_or(false),
+                    nullable: unwrapped.nullable,
+                    dict_is_ordered: unwrapped.dict_is_ordered.unwrap_or(false),
+                    ext_field: unwrapped.ext_field,
                 });
-                stack.push(Step::EnterType(current_type, rem));
+                stack.push(Step::EnterType(unwrapped.data_type, unwrapped.rem));
             }
             Step::EnterType(data, rem) => {
                 let (data, rem) = unwrap_write_type(data, policy, rem)?;
@@ -669,15 +738,52 @@ fn run_steps(mut stack: Vec<Step<'_>>, policy: Policy) -> Result<(Vec<IrField>, 
                 field,
                 nullable,
                 dict_is_ordered,
+                ext_field,
             } => {
                 let mut data_type = types_out.pop().expect("field type built");
                 if let I::Dict { ordered, .. } = &mut data_type {
                     *ordered = dict_is_ordered;
                 }
-                fields_out.push(
-                    IrField::new(field.name(), data_type, nullable)
-                        .with_metadata(field.metadata().clone()),
-                );
+                let mut metadata = field.metadata().clone();
+                if let Some(src) = ext_field
+                    && !std::ptr::eq(src, field)
+                {
+                    if let Some(ext_name) = src
+                        .metadata()
+                        .get(super::geoarrow::ARROW_EXTENSION_NAME_KEY)
+                    {
+                        metadata.insert(
+                            super::geoarrow::ARROW_EXTENSION_NAME_KEY.to_owned(),
+                            ext_name.clone(),
+                        );
+                    }
+                    match src
+                        .metadata()
+                        .get(super::geoarrow::ARROW_EXTENSION_METADATA_KEY)
+                    {
+                        Some(ext_meta) => {
+                            metadata.insert(
+                                super::geoarrow::ARROW_EXTENSION_METADATA_KEY.to_owned(),
+                                ext_meta.clone(),
+                            );
+                        }
+                        None => {
+                            metadata.remove(super::geoarrow::ARROW_EXTENSION_METADATA_KEY);
+                        }
+                    }
+                }
+                if let Some(src) = ext_field
+                    && let Some(geo) = super::geoarrow::geospatial_from_arrow_metadata(
+                        field.name(),
+                        src.metadata(),
+                        &data_type,
+                    )?
+                {
+                    data_type = data_type.with_geospatial(geo)?;
+                }
+                let ir_field =
+                    IrField::new(field.name(), data_type, nullable).with_metadata(metadata);
+                fields_out.push(ir_field);
             }
             Step::Struct(count) => {
                 let start = fields_out.len() - count;

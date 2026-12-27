@@ -2148,12 +2148,6 @@ fn out_of_scope_annotations_read_as_their_storage() {
     };
     let root = GroupType::builder("m")
         .with_fields(vec![
-            primitive("geometry", P::BYTE_ARRAY, Some(LogicalType::geometry(None))),
-            primitive(
-                "geography",
-                P::BYTE_ARRAY,
-                Some(LogicalType::geography(None, None)),
-            ),
             group(
                 "variant",
                 Some(LogicalType::variant(Some(1))),
@@ -2176,8 +2170,6 @@ fn out_of_scope_annotations_read_as_their_storage() {
     assert_eq!(
         types(&mapping),
         [
-            DataType::Binary,
-            DataType::Binary,
             DataType::Struct(Fields::from(vec![binary("metadata"), binary("value")])),
             DataType::Struct(Fields::from(vec![Field::new("uri", DataType::Utf8, true)])),
         ]

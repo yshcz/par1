@@ -1,8 +1,12 @@
 //! Conversion of an Arrow schema to a native Parquet schema, and the
 //! `ARROW:schema` key-value pair that embeds the Arrow schema in a file.
 //!
-//! Canonical extension types (JSON, UUID), Variant, File, and geospatial
-//! logical types are not mapped.
+//! Arrow fields carrying the `geoarrow.wkb` extension type map to Parquet
+//! `GEOMETRY` and `GEOGRAPHY` logical types. CRS strings and PROJJSON objects
+//! are passed through as opaque metadata without a bundled CRS registry, so
+//! callers writing `GEOGRAPHY` columns (non-planar `"edges"`) are responsible
+//! for supplying a geographic CRS (`[-180, 180] × [-90, 90]`). Canonical
+//! extension types (JSON, UUID), Variant, and File are not mapped.
 
 use std::sync::Arc;
 
@@ -262,6 +266,26 @@ fn needs_metadata_normalization(data_type: &DataType) -> bool {
     }
 }
 
+#[cfg(feature = "ipc")]
+fn hoist_extension_metadata(field: &mut Field, inner: &Field) {
+    use super::geoarrow::{ARROW_EXTENSION_METADATA_KEY, ARROW_EXTENSION_NAME_KEY};
+
+    if field.metadata().contains_key(ARROW_EXTENSION_NAME_KEY) {
+        return;
+    }
+    let Some(ext_name) = inner.metadata().get(ARROW_EXTENSION_NAME_KEY) else {
+        return;
+    };
+    let mut meta = field.metadata().clone();
+    meta.insert(ARROW_EXTENSION_NAME_KEY.to_owned(), ext_name.clone());
+    if let Some(ext_meta) = inner.metadata().get(ARROW_EXTENSION_METADATA_KEY) {
+        meta.insert(ARROW_EXTENSION_METADATA_KEY.to_owned(), ext_meta.clone());
+    } else {
+        meta.remove(ARROW_EXTENSION_METADATA_KEY);
+    }
+    field.set_metadata(meta);
+}
+
 /// `field` without the run-end encoding and nested dictionaries that the
 /// Parquet reader does not rebuild.
 #[cfg(feature = "ipc")]
@@ -269,14 +293,16 @@ fn normalize_metadata_field(field: &Field) -> Field {
     match field.data_type() {
         DataType::RunEndEncoded(_, values) => {
             let values = normalize_metadata_field(values);
-            field
+            let mut out = field
                 .clone()
                 .with_data_type(values.data_type().clone())
-                .with_nullable(field.is_nullable() || values.is_nullable())
+                .with_nullable(field.is_nullable() || values.is_nullable());
+            hoist_extension_metadata(&mut out, &values);
+            out
         }
         DataType::Dictionary(key, value_type) => {
             // Dictionary values have no field: a non-nullable stand-in keeps
-            // the nullability of run-end encoded values.
+            // the nullability and extension metadata of run-end encoded values.
             let values =
                 normalize_metadata_field(&Field::new("", value_type.as_ref().clone(), false));
             let value_type = values.data_type();
@@ -285,10 +311,12 @@ fn normalize_metadata_field(field: &Field) -> Field {
             } else {
                 DataType::Dictionary(key.clone(), Box::new(value_type.clone()))
             };
-            field
+            let mut out = field
                 .clone()
                 .with_data_type(data_type)
-                .with_nullable(field.is_nullable() || values.is_nullable())
+                .with_nullable(field.is_nullable() || values.is_nullable());
+            hoist_extension_metadata(&mut out, &values);
+            out
         }
         data_type => field
             .clone()
