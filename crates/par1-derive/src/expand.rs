@@ -16,7 +16,7 @@ use syn::{
 
 use crate::attrs::{
     BloomAttr, CompressionAttr, ContainerAttrs, EncodingAttr, FieldAttrs, FieldDefault,
-    LogicalAttr, RenameRule, StatsAttr, VariantAttrs, single_lifetime,
+    GeoAlgorithmAttr, LogicalAttr, RenameRule, StatsAttr, VariantAttrs, single_lifetime,
 };
 
 fn wire_name(ident: &Ident, rename: Option<&str>, rename_all: Option<RenameRule>) -> String {
@@ -95,6 +95,14 @@ fn expand_delegating_reader(
                 column: &#lt #krate::__rt::ir::IrColumn,
             ) -> #krate::__rt::Result<Self::Reader> {
                 #krate::__rt::bind_map_reader::<Self>(field, column)
+            }
+
+            fn bind_with_metadata(
+                field: &#lt #krate::__rt::ir::schema::IrField,
+                column: &#lt #krate::__rt::ir::IrColumn,
+                metadata: #krate::__rt::BindMetadata<'_>,
+            ) -> #krate::__rt::Result<Self::Reader> {
+                #krate::__rt::bind_map_reader_with_metadata::<Self>(field, column, metadata)
             }
         }
     }
@@ -371,10 +379,12 @@ fn expand_named_struct(
             let ident = f.ident;
             let static_ty = replace_lifetimes_with_static(f.ty);
             let doc = format!("Typed handle for column `{}`.", f.col_name);
-            let handle_ty = if matches!(f.attrs.logical, Some(LogicalAttr::Float16)) {
-                quote! { #krate::Col<#krate::F16> }
-            } else {
-                quote! { <#static_ty as #krate::ParquetFieldCol>::Handle }
+            let handle_ty = match f.attrs.logical {
+                Some(LogicalAttr::Float16) => quote! { #krate::Col<#krate::F16> },
+                Some(LogicalAttr::Geometry { .. } | LogicalAttr::Geography { .. }) => {
+                    quote! { #krate::GeospatialCol }
+                }
+                _ => quote! { <#static_ty as #krate::ParquetFieldCol>::Handle },
             };
             quote! {
                 #[doc = #doc]
@@ -389,10 +399,14 @@ fn expand_named_struct(
             let static_ty = replace_lifetimes_with_static(f.ty);
             let col_name = &f.col_name;
             let fid = opt_tokens(f.attrs.field_id);
-            let make_handle = if matches!(f.attrs.logical, Some(LogicalAttr::Float16)) {
-                quote! { #krate::Col::<#krate::F16>::from_steps(steps) }
-            } else {
-                quote! { <#static_ty as #krate::ParquetFieldCol>::make_handle(steps) }
+            let make_handle = match f.attrs.logical {
+                Some(LogicalAttr::Float16) => {
+                    quote! { #krate::Col::<#krate::F16>::from_steps(steps) }
+                }
+                Some(LogicalAttr::Geometry { .. } | LogicalAttr::Geography { .. }) => {
+                    quote! { #krate::GeospatialCol::from_steps(steps) }
+                }
+                _ => quote! { <#static_ty as #krate::ParquetFieldCol>::make_handle(steps) },
             };
             quote! {
                 #ident: {
@@ -760,6 +774,12 @@ fn expand_named_struct_read(
                 Some(LogicalAttr::Decimal { .. }) => {
                     quote! { <#ty as #krate::DecimalRead<#lt>>::DecimalReader }
                 }
+                Some(LogicalAttr::Geometry { .. }) => {
+                    quote! { <#ty as #krate::GeometryRead<#lt>>::GeometryReader }
+                }
+                Some(LogicalAttr::Geography { .. }) => {
+                    quote! { <#ty as #krate::GeographyRead<#lt>>::GeographyReader }
+                }
                 _ => quote! { <#ty as #krate::ParquetValueRead<#lt>>::Reader },
             };
             if f.attrs.default.is_some() {
@@ -784,13 +804,30 @@ fn expand_named_struct_read(
                 Some(LogicalAttr::Decimal { .. }) => {
                     quote! { <#ty as #krate::DecimalRead<#lt>>::bind_decimal(__field, __col)? }
                 }
-                _ => quote! { <#ty as #krate::ParquetValueRead<#lt>>::bind(__field, __col)? },
+                Some(LogicalAttr::Geometry { .. }) => {
+                    quote! { <#ty as #krate::GeometryRead<#lt>>::bind_geometry(__field, __col)? }
+                }
+                Some(LogicalAttr::Geography { .. }) => {
+                    quote! { <#ty as #krate::GeographyRead<#lt>>::bind_geography(__field, __col)? }
+                }
+                _ => quote! {
+                    <#ty as #krate::ParquetValueRead<#lt>>::bind_with_metadata(
+                        __field,
+                        __col,
+                        __metadata,
+                    )?
+                },
             };
             let logical_check = if f.attrs.logical.is_some() {
                 let expected = build_field_expr(krate, f);
                 quote! {
                     let __expected = #expected;
-                    #krate::check_expected_type(#col_name, __expected.data_type(), __field.data_type())?;
+                    #krate::check_expected_type_with_metadata(
+                        #col_name,
+                        __expected.data_type(),
+                        __field.data_type(),
+                        __metadata,
+                    )?;
                 }
             } else {
                 quote! {}
@@ -860,6 +897,21 @@ fn expand_named_struct_read(
                 __cols: &#lt [#krate::__rt::ir::IrColumn],
                 __len: usize,
             ) -> #krate::__rt::Result<Self> {
+                Self::bind_parts_with_metadata(
+                    __fields,
+                    __cols,
+                    __len,
+                    #krate::__rt::BindMetadata::None,
+                )
+            }
+
+            fn bind_parts_with_metadata(
+                __fields: &#lt [#krate::__rt::ir::schema::IrField],
+                __cols: &#lt [#krate::__rt::ir::IrColumn],
+                __len: usize,
+                __metadata: #krate::__rt::BindMetadata<'_>,
+            ) -> #krate::__rt::Result<Self> {
+                let _ = __metadata;
                 #(#bind_stmts)*
                 ::std::result::Result::Ok(Self {
                     #(#active_idents,)*
@@ -896,10 +948,21 @@ fn expand_named_struct_read(
             type BatchReader = #batch_reader_ident<#lt>;
 
             fn bind_batch(batch: &#lt #krate::__rt::ir::IrBatch) -> #krate::__rt::Result<Self::BatchReader> {
-                <#batch_reader_ident<#lt> as #krate::__rt::StructReader<#lt, Self>>::bind_parts(
+                Self::bind_batch_with_metadata(
+                    batch,
+                    #krate::__rt::BindMetadata::Map(batch.schema().metadata()),
+                )
+            }
+
+            fn bind_batch_with_metadata(
+                batch: &#lt #krate::__rt::ir::IrBatch,
+                metadata: #krate::__rt::BindMetadata<'_>,
+            ) -> #krate::__rt::Result<Self::BatchReader> {
+                <#batch_reader_ident<#lt> as #krate::__rt::StructReader<#lt, Self>>::bind_parts_with_metadata(
                     batch.schema().fields(),
                     batch.columns(),
                     batch.num_rows(),
+                    metadata,
                 )
             }
         }
@@ -916,6 +979,18 @@ fn expand_named_struct_read(
                 #krate::__rt::StructColumnReader::<#lt, #batch_reader_ident<#lt>>::bind::<Self>(
                     field,
                     column,
+                )
+            }
+
+            fn bind_with_metadata(
+                field: &#lt #krate::__rt::ir::schema::IrField,
+                column: &#lt #krate::__rt::ir::IrColumn,
+                metadata: #krate::__rt::BindMetadata<'_>,
+            ) -> #krate::__rt::Result<Self::Reader> {
+                #krate::__rt::StructColumnReader::<#lt, #batch_reader_ident<#lt>>::bind_with_metadata::<Self>(
+                    field,
+                    column,
+                    metadata,
                 )
             }
         }
@@ -991,17 +1066,19 @@ fn expand_transparent_struct(
         quote! { <#inner_ty as #krate::ParquetType>::data_type() }
     };
 
-    let (handle_ty, make_handle_body) = if matches!(inner_attrs.logical, Some(LogicalAttr::Float16))
-    {
-        (
+    let (handle_ty, make_handle_body) = match inner_attrs.logical {
+        Some(LogicalAttr::Float16) => (
             quote! { #krate::Col<#krate::F16> },
             quote! { #krate::Col::<#krate::F16>::from_steps(steps) },
-        )
-    } else {
-        (
+        ),
+        Some(LogicalAttr::Geometry { .. } | LogicalAttr::Geography { .. }) => (
+            quote! { #krate::GeospatialCol },
+            quote! { #krate::GeospatialCol::from_steps(steps) },
+        ),
+        _ => (
             quote! { <#static_inner_ty as #krate::ParquetFieldCol>::Handle },
             quote! { <#static_inner_ty as #krate::ParquetFieldCol>::make_handle(steps) },
-        )
+        ),
     };
 
     let schema_tokens = quote! {
@@ -1063,6 +1140,12 @@ fn expand_transparent_struct(
                 Some(LogicalAttr::Decimal { .. }) => {
                     quote! { <#inner_ty as #krate::DecimalRead<#lt>>::DecimalReader }
                 }
+                Some(LogicalAttr::Geometry { .. }) => {
+                    quote! { <#inner_ty as #krate::GeometryRead<#lt>>::GeometryReader }
+                }
+                Some(LogicalAttr::Geography { .. }) => {
+                    quote! { <#inner_ty as #krate::GeographyRead<#lt>>::GeographyReader }
+                }
                 _ => quote! { <#inner_ty as #krate::ParquetValueRead<#lt>>::Reader },
             };
             let bind_inner = match inner_attrs.logical {
@@ -1072,7 +1155,19 @@ fn expand_transparent_struct(
                 Some(LogicalAttr::Decimal { .. }) => {
                     quote! { <#inner_ty as #krate::DecimalRead<#lt>>::bind_decimal(field, column)? }
                 }
-                _ => quote! { <#inner_ty as #krate::ParquetValueRead<#lt>>::bind(field, column)? },
+                Some(LogicalAttr::Geometry { .. }) => {
+                    quote! { <#inner_ty as #krate::GeometryRead<#lt>>::bind_geometry(field, column)? }
+                }
+                Some(LogicalAttr::Geography { .. }) => {
+                    quote! { <#inner_ty as #krate::GeographyRead<#lt>>::bind_geography(field, column)? }
+                }
+                _ => quote! {
+                    <#inner_ty as #krate::ParquetValueRead<#lt>>::bind_with_metadata(
+                        field,
+                        column,
+                        metadata,
+                    )?
+                },
             };
             quote! {
                 impl<#lt> #krate::__rt::MapRead<#lt> for #name #ty_generics #where_clause {
@@ -1091,10 +1186,19 @@ fn expand_transparent_struct(
                         field: &#lt #krate::__rt::ir::schema::IrField,
                         column: &#lt #krate::__rt::ir::IrColumn,
                     ) -> #krate::__rt::Result<Self::Reader> {
-                        #krate::check_expected_type(
+                        Self::bind_with_metadata(field, column, #krate::__rt::BindMetadata::None)
+                    }
+
+                    fn bind_with_metadata(
+                        field: &#lt #krate::__rt::ir::schema::IrField,
+                        column: &#lt #krate::__rt::ir::IrColumn,
+                        metadata: #krate::__rt::BindMetadata<'_>,
+                    ) -> #krate::__rt::Result<Self::Reader> {
+                        #krate::check_expected_type_with_metadata(
                             field.name(),
                             &<Self as #krate::ParquetType>::data_type(),
                             field.data_type(),
+                            metadata,
                         )?;
                         ::std::result::Result::Ok(#krate::__rt::MapReader::new(#bind_inner))
                     }
@@ -1349,6 +1453,15 @@ fn build_field_expr_with_ty(
         },
         Some(LogicalAttr::Float16) => quote! { #krate::float16_field::<#ty>(#col_name) },
         Some(LogicalAttr::Uuid) => quote! { #krate::uuid_field::<#ty>(#col_name) },
+        Some(LogicalAttr::Geometry { crs }) => {
+            let crs_tokens = opt_tokens(crs.as_deref());
+            quote! { #krate::geometry_field::<#ty>(#col_name, #crs_tokens) }
+        }
+        Some(LogicalAttr::Geography { crs, algorithm }) => {
+            let crs_tokens = opt_tokens(crs.as_deref());
+            let alg_tokens = geo_algorithm_tokens(krate, *algorithm);
+            quote! { #krate::geography_field::<#ty>(#col_name, #crs_tokens, #alg_tokens) }
+        }
     };
     if let Some(id) = attrs.field_id {
         quote! { #krate::field_with_id(#base, #id) }
@@ -1368,6 +1481,27 @@ fn opt_tokens<T: quote::ToTokens>(v: Option<T>) -> TokenStream {
     match v {
         Some(val) => quote! { ::std::option::Option::Some(#val) },
         None => quote! { ::std::option::Option::None },
+    }
+}
+
+fn geo_algorithm_tokens(krate: &Path, algorithm: Option<GeoAlgorithmAttr>) -> TokenStream {
+    match algorithm {
+        None => quote! { ::std::option::Option::None },
+        Some(GeoAlgorithmAttr::Spherical) => quote! {
+            ::std::option::Option::Some(#krate::__rt::format::types::EdgeInterpolationAlgorithm::SPHERICAL)
+        },
+        Some(GeoAlgorithmAttr::Vincenty) => quote! {
+            ::std::option::Option::Some(#krate::__rt::format::types::EdgeInterpolationAlgorithm::VINCENTY)
+        },
+        Some(GeoAlgorithmAttr::Thomas) => quote! {
+            ::std::option::Option::Some(#krate::__rt::format::types::EdgeInterpolationAlgorithm::THOMAS)
+        },
+        Some(GeoAlgorithmAttr::Andoyer) => quote! {
+            ::std::option::Option::Some(#krate::__rt::format::types::EdgeInterpolationAlgorithm::ANDOYER)
+        },
+        Some(GeoAlgorithmAttr::Karney) => quote! {
+            ::std::option::Option::Some(#krate::__rt::format::types::EdgeInterpolationAlgorithm::KARNEY)
+        },
     }
 }
 
@@ -1645,12 +1779,119 @@ mod tests {
             "#[parquet(transparent)] struct Ts(#[parquet(timestamp_ms, tz = \"UTC\")] i64);",
             "#[parquet(transparent)] struct Half(#[parquet(float16)] u16);",
             "#[parquet(transparent)] struct Id(#[parquet(uuid)] [u8; 16]);",
+            "#[parquet(transparent)] struct Geom(#[parquet(geometry)] Vec<u8>);",
+            "#[parquet(transparent)] struct GeomCrs(#[parquet(geometry(crs = \"EPSG:3857\"))] Vec<u8>);",
+            "#[parquet(transparent)] struct Geog(#[parquet(geography(crs = \"OGC:CRS84\", algorithm = \"karney\"))] Vec<u8>);",
         ];
 
         for src in valid {
             for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
                 expand_src(src, mode)
                     .unwrap_or_else(|err| panic!("unexpected error for `{src}`: {err}"));
+            }
+        }
+    }
+
+    #[test]
+    fn geospatial_attrs_parse_valid_options_and_reject_invalid_forms() {
+        let valid = [
+            "struct G { #[parquet(geometry)] g: Vec<u8> }",
+            "struct G { #[parquet(geometry())] g: Vec<u8> }",
+            "struct G { #[parquet(geometry(crs = \"EPSG:3857\"))] g: Vec<u8> }",
+            "struct G { #[parquet(geometry(crs = \"EPSG:3857\",))] g: Option<Vec<u8>> }",
+            "struct G<'a> { #[parquet(geometry(crs = \"projjson:local\"))] g: &'a [u8] }",
+            "struct G { #[parquet(geography)] g: Vec<u8> }",
+            "struct G { #[parquet(geography())] g: Vec<u8> }",
+            "struct G { #[parquet(geography(crs = \"OGC:CRS84\"))] g: Vec<u8> }",
+            "struct G { #[parquet(geography(algorithm = \"spherical\"))] g: Vec<u8> }",
+            "struct G { #[parquet(geography(algorithm = \"vincenty\"))] g: Vec<u8> }",
+            "struct G { #[parquet(geography(algorithm = \"thomas\"))] g: Vec<u8> }",
+            "struct G { #[parquet(geography(algorithm = \"andoyer\"))] g: Vec<u8> }",
+            "struct G { #[parquet(geography(algorithm = \"karney\"))] g: Vec<u8> }",
+            "struct G { #[parquet(geography(crs = \"EPSG:4326\", algorithm = \"karney\",))] g: Option<Vec<u8>> }",
+        ];
+        for src in valid {
+            for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+                expand_src(src, mode)
+                    .unwrap_or_else(|err| panic!("unexpected error for `{src}`: {err}"));
+            }
+        }
+
+        let invalid = [
+            (
+                "struct Bad { #[parquet(geometry(crs = \"\"))] g: Vec<u8> }",
+                "`crs` must not be empty",
+            ),
+            (
+                "struct Bad { #[parquet(geography(crs = \"\"))] g: Vec<u8> }",
+                "`crs` must not be empty",
+            ),
+            (
+                "struct Bad { #[parquet(geometry(algorithm = \"spherical\"))] g: Vec<u8> }",
+                "`algorithm` is only valid on `geography(...)`",
+            ),
+            (
+                "struct Bad { #[parquet(geometry(crs = \"A\", crs = \"B\"))] g: Vec<u8> }",
+                "duplicate `crs` in `geometry(...)`",
+            ),
+            (
+                "struct Bad { #[parquet(geography(crs = \"A\", crs = \"B\"))] g: Vec<u8> }",
+                "duplicate `crs` in `geography(...)`",
+            ),
+            (
+                "struct Bad { #[parquet(geography(algorithm = \"spherical\", algorithm = \"karney\"))] g: Vec<u8> }",
+                "duplicate `algorithm` in `geography(...)`",
+            ),
+            (
+                "struct Bad { #[parquet(geography(algorithm = \"SPHERICAL\"))] g: Vec<u8> }",
+                "unknown geography algorithm \"SPHERICAL\"",
+            ),
+            (
+                "struct Bad { #[parquet(geography(algorithm = \"planar\"))] g: Vec<u8> }",
+                "unknown geography algorithm \"planar\"",
+            ),
+            (
+                "struct Bad { #[parquet(geometry(edges = \"planar\"))] g: Vec<u8> }",
+                "unknown `geometry` option \"edges\"",
+            ),
+            (
+                "struct Bad { #[parquet(geography(edges = \"spherical\"))] g: Vec<u8> }",
+                "unknown `geography` option \"edges\"",
+            ),
+            (
+                "struct Bad { #[parquet(geometry = \"EPSG:3857\")] g: Vec<u8> }",
+                "use `geometry(crs = \"...\")`",
+            ),
+            (
+                "struct Bad { #[parquet(geography = \"OGC:CRS84\")] g: Vec<u8> }",
+                "use `geography(crs = \"...\", algorithm = \"...\")`",
+            ),
+            (
+                "struct Bad { #[parquet(geometry, geography)] g: Vec<u8> }",
+                "conflicting or duplicate logical type attribute",
+            ),
+            (
+                "struct Bad { #[parquet(geometry, uuid)] g: Vec<u8> }",
+                "conflicting or duplicate logical type attribute",
+            ),
+            (
+                "struct Bad { #[parquet(geometry, tz = \"UTC\")] g: Vec<u8> }",
+                "`tz` requires `timestamp_ms`, `timestamp_us`, or `timestamp_ns`",
+            ),
+            (
+                "struct Bad { #[parquet(skip, geometry)] g: Vec<u8> }",
+                "`skip` cannot be combined",
+            ),
+        ];
+        for (src, expected) in invalid {
+            for mode in [Mode::ROW, Mode::READ, Mode::WRITE, Mode::SCHEMA] {
+                let err = expand_src(src, mode)
+                    .expect_err(&format!("expected error for `{src}`"))
+                    .to_string();
+                assert!(
+                    err.contains(expected),
+                    "for `{src}`, expected error containing `{expected}`, got `{err}`"
+                );
             }
         }
     }
