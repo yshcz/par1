@@ -63,11 +63,25 @@ fn f16_is_nan(bits: u16) -> bool {
     bits & 0x7C00 == 0x7C00 && bits & 0x03FF != 0
 }
 
+/// Whether `descr` is a Parquet `GEOMETRY` or `GEOGRAPHY` column.
+pub fn is_geospatial(descr: &ColumnDescriptor) -> bool {
+    descr.physical_type() == PhysicalType::BYTE_ARRAY
+        && matches!(
+            descr.logical_type_ref(),
+            Some(
+                parquet::basic::LogicalType::Geometry(_)
+                    | parquet::basic::LogicalType::Geography(_)
+            )
+        )
+}
+
 /// Whether the column's values have no order, so that it can have no
 /// min and max.
 pub fn unordered(descr: &ColumnDescriptor) -> bool {
-    descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
-        && flba_order(descr) == FlbaOrder::Undefined
+    (descr.physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+        && flba_order(descr) == FlbaOrder::Undefined)
+        || (descr.physical_type() == PhysicalType::BYTE_ARRAY
+            && descr.sort_order() == SortOrder::UNDEFINED)
 }
 
 fn is_float(descr: &ColumnDescriptor) -> bool {
@@ -496,6 +510,97 @@ fn check_bloom_filter(
     }
 }
 
+fn geo_stats_equal(
+    actual: Option<&parquet::geospatial::statistics::GeospatialStatistics>,
+    expected: Option<&par1_format::geospatial::GeospatialStatistics>,
+) -> bool {
+    match (actual, expected) {
+        (None, None) => true,
+        (Some(a), Some(e)) => {
+            let types_eq = a.geospatial_types().map(Vec::as_slice) == e.geospatial_types();
+            let bbox_eq = match (a.bounding_box(), e.bbox()) {
+                (None, None) => true,
+                (Some(ab), Some(eb)) => {
+                    ab.get_xmin().to_bits() == eb.xmin().to_bits()
+                        && ab.get_xmax().to_bits() == eb.xmax().to_bits()
+                        && ab.get_ymin().to_bits() == eb.ymin().to_bits()
+                        && ab.get_ymax().to_bits() == eb.ymax().to_bits()
+                        && ab.get_zmin().map(f64::to_bits) == eb.zmin().map(f64::to_bits)
+                        && ab.get_zmax().map(f64::to_bits) == eb.zmax().map(f64::to_bits)
+                        && ab.get_mmin().map(f64::to_bits) == eb.mmin().map(f64::to_bits)
+                        && ab.get_mmax().map(f64::to_bits) == eb.mmax().map(f64::to_bits)
+                }
+                _ => false,
+            };
+            types_eq && bbox_eq
+        }
+        _ => false,
+    }
+}
+
+fn check_geospatial_statistics(
+    ctx: &str,
+    descr: &ColumnDescriptor,
+    col: &ColumnChunkMetaData,
+    plain: &[Vec<u8>],
+    props: Option<&WriteOptions>,
+    errs: &mut Vec<String>,
+) {
+    let actual = col.geo_statistics();
+    if !is_geospatial(descr) {
+        if actual.is_some() {
+            errs.push(format!(
+                "{ctx}: unexpected geospatial_statistics on non-geospatial column"
+            ));
+        }
+        return;
+    }
+
+    let is_geometry = matches!(
+        descr.logical_type_ref(),
+        Some(parquet::basic::LogicalType::Geometry(_))
+    );
+
+    if let Some(props) = props {
+        let level = props.column_statistics(&native_path(descr.path()));
+        if level == StatisticsLevel::None {
+            if actual.is_some() {
+                errs.push(format!(
+                    "{ctx}: geospatial_statistics emitted despite StatisticsLevel::None"
+                ));
+            }
+            return;
+        }
+        if !props.has_custom_geo_stats() {
+            let expected = if is_geometry {
+                let mut bounder = par1_ir::geospatial::WkbGeometryBounder::new();
+                for wkb in plain {
+                    bounder.update_wkb(wkb);
+                }
+                bounder.finish()
+            } else {
+                None
+            };
+            if !geo_stats_equal(actual, expected.as_ref()) {
+                errs.push(format!(
+                    "{ctx}: geospatial_statistics {actual:?} != expected {expected:?}"
+                ));
+            }
+        }
+    } else if is_geometry && actual.is_some() {
+        let mut bounder = par1_ir::geospatial::WkbGeometryBounder::new();
+        for wkb in plain {
+            bounder.update_wkb(wkb);
+        }
+        let expected = bounder.finish();
+        if !geo_stats_equal(actual, expected.as_ref()) {
+            errs.push(format!(
+                "{ctx}: geospatial_statistics {actual:?} != expected {expected:?}"
+            ));
+        }
+    }
+}
+
 /// Checks that the distinct count of the chunk `col`, if any, counts its
 /// PLAIN values `values`, and with `props`, that the chunk has one exactly
 /// where `parquet` writes one.
@@ -740,6 +845,11 @@ fn check_statistics(
     if unordered(descr) {
         if min.is_some() || max.is_some() {
             errs.push(format!("{ctx}: min/max of a column without order"));
+        }
+        if stats.min_is_exact() || stats.max_is_exact() {
+            errs.push(format!(
+                "{ctx}: min/max exactness set on a column without order"
+            ));
         }
         return;
     }
@@ -1353,6 +1463,7 @@ pub fn check_file_with(file: &Bytes, props: Option<&WriteOptions>) -> Vec<String
 
             check_bloom_filter(&ctx, file, col, &data_pages, &plain, props, &mut errs);
             check_distinct_count(&ctx, col, &plain, props, &mut errs);
+            check_geospatial_statistics(&ctx, descr, col, &plain, props, &mut errs);
             check_stored_pages(
                 &ctx,
                 file,
@@ -1485,6 +1596,10 @@ pub fn check_file_with(file: &Bytes, props: Option<&WriteOptions>) -> Vec<String
 
             // column index
             if let Some(ci) = page_index.column_index(c) {
+                if is_geospatial(descr) {
+                    errs.push(format!("{ctx}: column index on geospatial column"));
+                    continue;
+                }
                 if unordered(descr)
                     && ranges
                         .iter()
