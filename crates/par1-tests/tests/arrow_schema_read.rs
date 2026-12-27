@@ -2177,6 +2177,507 @@ fn out_of_scope_annotations_read_as_their_storage() {
     assert!(assert_agrees(&schema, None, "out of scope annotations"));
 }
 
+#[test]
+fn geospatial_annotations_read_as_geoarrow_wkb() {
+    use par1_arrow::schema::{
+        ARROW_EXTENSION_METADATA_KEY, ARROW_EXTENSION_NAME_KEY, GEOARROW_WKB_EXTENSION_NAME,
+    };
+    use par1_format::types::{EdgeInterpolationAlgorithm, PhysicalType as P};
+
+    let geo_leaf = |name: &str, logical: LogicalType, id: Option<i32>| -> SchemaType {
+        let mut b = PrimitiveType::builder(name, P::BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(logical);
+        if let Some(id) = id {
+            b = b.with_id(id);
+        }
+        b.build().unwrap().into()
+    };
+
+    let list_of = |name: &str, item: SchemaType| -> SchemaType {
+        let repeated = GroupType::builder("list")
+            .with_repetition(Repetition::REPEATED)
+            .with_fields(vec![item])
+            .build()
+            .unwrap();
+        GroupType::builder(name)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::List)
+            .with_converted_type(ConvertedType::LIST)
+            .with_fields(vec![repeated.into()])
+            .build()
+            .unwrap()
+            .into()
+    };
+
+    let map_of = |name: &str, key: SchemaType, val: SchemaType| -> SchemaType {
+        let entries = GroupType::builder("key_value")
+            .with_repetition(Repetition::REPEATED)
+            .with_fields(vec![key, val])
+            .build()
+            .unwrap();
+        GroupType::builder(name)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_logical_type(LogicalType::Map)
+            .with_converted_type(ConvertedType::MAP)
+            .with_fields(vec![entries.into()])
+            .build()
+            .unwrap()
+            .into()
+    };
+
+    let projjson = r#"{"type":"GeographicCRS","id":{"authority":"EPSG","code":4267}}"#;
+    let map_key = PrimitiveType::builder("key", P::BYTE_ARRAY)
+        .with_repetition(Repetition::REQUIRED)
+        .with_logical_type(LogicalType::geometry(Some("srid:0".to_owned())))
+        .build()
+        .unwrap()
+        .into();
+
+    let root = GroupType::builder("m")
+        .with_fields(vec![
+            geo_leaf("geom_default", LogicalType::geometry(None), Some(1)),
+            geo_leaf(
+                "geom_empty_crs",
+                LogicalType::geometry(Some(String::new())),
+                None,
+            ),
+            geo_leaf(
+                "geom_srid0_lower",
+                LogicalType::geometry(Some("srid:0".to_owned())),
+                None,
+            ),
+            geo_leaf(
+                "geom_srid0_upper",
+                LogicalType::geometry(Some("SRID:0".to_owned())),
+                None,
+            ),
+            geo_leaf(
+                "geom_epsg",
+                LogicalType::geometry(Some("EPSG:3857".to_owned())),
+                None,
+            ),
+            geo_leaf(
+                "geom_srid",
+                LogicalType::geometry(Some("srid:5070".to_owned())),
+                None,
+            ),
+            geo_leaf(
+                "geom_projjson_ref",
+                LogicalType::geometry(Some("projjson:epsg_5070".to_owned())),
+                None,
+            ),
+            geo_leaf(
+                "geom_projjson_inline",
+                LogicalType::geometry(Some(projjson.to_owned())),
+                None,
+            ),
+            geo_leaf(
+                "geom_bare_num",
+                LogicalType::geometry(Some("5070".to_owned())),
+                None,
+            ),
+            geo_leaf("geog_default", LogicalType::geography(None, None), None),
+            geo_leaf(
+                "geog_spherical",
+                LogicalType::geography(None, Some(EdgeInterpolationAlgorithm::SPHERICAL)),
+                None,
+            ),
+            geo_leaf(
+                "geog_vincenty",
+                LogicalType::geography(None, Some(EdgeInterpolationAlgorithm::VINCENTY)),
+                None,
+            ),
+            geo_leaf(
+                "geog_thomas",
+                LogicalType::geography(None, Some(EdgeInterpolationAlgorithm::THOMAS)),
+                None,
+            ),
+            geo_leaf(
+                "geog_andoyer",
+                LogicalType::geography(None, Some(EdgeInterpolationAlgorithm::ANDOYER)),
+                None,
+            ),
+            geo_leaf(
+                "geog_karney",
+                LogicalType::geography(
+                    Some("EPSG:4267".to_owned()),
+                    Some(EdgeInterpolationAlgorithm::KARNEY),
+                ),
+                None,
+            ),
+            GroupType::builder("nested_struct")
+                .with_repetition(Repetition::OPTIONAL)
+                .with_fields(vec![geo_leaf(
+                    "g",
+                    LogicalType::geometry(Some("EPSG:3857".to_owned())),
+                    Some(42),
+                )])
+                .build()
+                .unwrap()
+                .into(),
+            list_of(
+                "nested_list",
+                geo_leaf("element", LogicalType::geometry(None), None),
+            ),
+            map_of(
+                "nested_map",
+                map_key,
+                geo_leaf(
+                    "value",
+                    LogicalType::geography(Some("srid:0".to_owned()), None),
+                    None,
+                ),
+            ),
+            PrimitiveType::builder("plain_bin", P::BYTE_ARRAY)
+                .with_repetition(Repetition::OPTIONAL)
+                .build()
+                .unwrap()
+                .into(),
+        ])
+        .build()
+        .unwrap();
+
+    let schema = SchemaDescriptor::try_new(root).unwrap();
+    let mapping = parquet_to_arrow(&schema, None, &ArrowSchemaOptions::default()).unwrap();
+
+    let expected_meta = [
+        (0, r#"{"crs":"OGC:CRS84"}"#),
+        (1, r#"{"crs":"OGC:CRS84"}"#),
+        (2, "{}"),
+        (3, "{}"),
+        (4, r#"{"crs":"EPSG:3857"}"#),
+        (5, r#"{"crs":"srid:5070"}"#),
+        (6, r#"{"crs":"projjson:epsg_5070"}"#),
+        (
+            7,
+            r#"{"crs":{"type":"GeographicCRS","id":{"authority":"EPSG","code":4267}}}"#,
+        ),
+        (8, r#"{"crs":"5070"}"#),
+        (9, r#"{"crs":"OGC:CRS84","edges":"spherical"}"#),
+        (10, r#"{"crs":"OGC:CRS84","edges":"spherical"}"#),
+        (11, r#"{"crs":"OGC:CRS84","edges":"vincenty"}"#),
+        (12, r#"{"crs":"OGC:CRS84","edges":"thomas"}"#),
+        (13, r#"{"crs":"OGC:CRS84","edges":"andoyer"}"#),
+        (14, r#"{"crs":"EPSG:4267","edges":"karney"}"#),
+        (15, r#"{"crs":"EPSG:3857"}"#),
+        (16, r#"{"crs":"OGC:CRS84"}"#),
+        (17, "{}"),
+        (18, r#"{"edges":"spherical"}"#),
+    ];
+
+    for (leaf, expected_json) in expected_meta {
+        let field = mapping.field_for_leaf(leaf).unwrap();
+        assert_eq!(field.data_type(), &DataType::Binary, "leaf {leaf}");
+        assert_eq!(
+            field
+                .metadata()
+                .get(ARROW_EXTENSION_NAME_KEY)
+                .map(String::as_str),
+            Some(GEOARROW_WKB_EXTENSION_NAME),
+            "leaf {leaf}"
+        );
+        assert_eq!(
+            field
+                .metadata()
+                .get(ARROW_EXTENSION_METADATA_KEY)
+                .map(String::as_str),
+            Some(expected_json),
+            "leaf {leaf}"
+        );
+    }
+    assert_eq!(
+        mapping
+            .field_for_leaf(0)
+            .unwrap()
+            .metadata()
+            .get(PARQUET_FIELD_ID_META_KEY)
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        mapping
+            .field_for_leaf(15)
+            .unwrap()
+            .metadata()
+            .get(PARQUET_FIELD_ID_META_KEY)
+            .map(String::as_str),
+        Some("42")
+    );
+    // Plain unannotated binary has no geoarrow.wkb metadata.
+    assert!(
+        mapping
+            .field_for_leaf(19)
+            .unwrap()
+            .metadata()
+            .get(ARROW_EXTENSION_NAME_KEY)
+            .is_none()
+    );
+
+    // binary_as_string affects only plain_bin, leaving all geospatial leaves as Binary + geoarrow.wkb.
+    let bin_as_str = parquet_to_arrow(
+        &schema,
+        None,
+        &ArrowSchemaOptions {
+            binary_as_string: true,
+            ..ArrowSchemaOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bin_as_str.field_for_leaf(0).unwrap().data_type(),
+        &DataType::Binary
+    );
+    assert_eq!(
+        bin_as_str.field_for_leaf(19).unwrap().data_type(),
+        &DataType::Utf8
+    );
+
+    // force_view_types upgrades geospatial leaves to BinaryView while retaining geoarrow.wkb.
+    let view_mapped = parquet_to_arrow(
+        &schema,
+        None,
+        &ArrowSchemaOptions {
+            force_view_types: true,
+            ..ArrowSchemaOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        view_mapped.field_for_leaf(0).unwrap().data_type(),
+        &DataType::BinaryView
+    );
+    assert_eq!(
+        view_mapped
+            .field_for_leaf(0)
+            .unwrap()
+            .metadata()
+            .get(ARROW_EXTENSION_METADATA_KEY)
+            .map(String::as_str),
+        Some(r#"{"crs":"OGC:CRS84"}"#)
+    );
+
+    // Unknown algorithm code errors when synthesizing geoarrow.wkb.
+    let bad_root = GroupType::builder("m")
+        .with_fields(vec![geo_leaf(
+            "bad",
+            LogicalType::geography(None, Some(EdgeInterpolationAlgorithm::_Unknown(42))),
+            None,
+        )])
+        .build()
+        .unwrap();
+    let bad_schema = SchemaDescriptor::try_new(bad_root).unwrap();
+    assert!(parquet_to_arrow(&bad_schema, None, &ArrowSchemaOptions::default()).is_err());
+
+    // Requested schemas accept binary/dict variants (with or without geoarrow.wkb) and reject Utf8*.
+    let req_ok = Schema::new(vec![
+        Field::new("geom_default", DataType::BinaryView, true),
+        Field::new(
+            "geog_karney",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::LargeBinary)),
+            true,
+        )
+        .with_metadata(HashMap::from([
+            (
+                ARROW_EXTENSION_NAME_KEY.to_owned(),
+                GEOARROW_WKB_EXTENSION_NAME.to_owned(),
+            ),
+            (
+                ARROW_EXTENSION_METADATA_KEY.to_owned(),
+                r#"{"crs":"EPSG:4267","edges":"karney"}"#.to_owned(),
+            ),
+        ])),
+    ]);
+    let req_mapped = parquet_to_arrow_requested(&schema, &req_ok, FieldMatching::Name).unwrap();
+    assert_eq!(req_mapped.schema().as_ref(), &req_ok);
+
+    for bad_dt in [
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Utf8View,
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+    ] {
+        let req_bad = Schema::new(vec![Field::new("geom_default", bad_dt, true)]);
+        assert!(parquet_to_arrow_requested(&schema, &req_bad, FieldMatching::Name).is_err());
+    }
+
+    // Requested schemas with conflicting geoarrow.wkb planar/edges/algorithm fail.
+    for (col_name, conflicting_meta) in [
+        ("geog_karney", r#"{"crs":"EPSG:4267"}"#),
+        ("geog_karney", r#"{"crs":"EPSG:4267","edges":"spherical"}"#),
+        ("geom_default", r#"{"crs":"OGC:CRS84","edges":"spherical"}"#),
+    ] {
+        let req_conflict = Schema::new(vec![
+            Field::new(col_name, DataType::Binary, true).with_metadata(HashMap::from([
+                (
+                    ARROW_EXTENSION_NAME_KEY.to_owned(),
+                    GEOARROW_WKB_EXTENSION_NAME.to_owned(),
+                ),
+                (
+                    ARROW_EXTENSION_METADATA_KEY.to_owned(),
+                    conflicting_meta.to_owned(),
+                ),
+            ])),
+        ]);
+        assert!(
+            parquet_to_arrow_requested(&schema, &req_conflict, FieldMatching::Name).is_err(),
+            "expected conflict error for {col_name} with {conflicting_meta}"
+        );
+    }
+
+    // Resolving "projjson:<key>" via FileMetaData.key_value_metadata (including across projections).
+    let projjson_kv = [KeyValue::new("epsg_5070".to_owned(), projjson.to_owned())];
+    let resolved_mapping =
+        parquet_to_arrow(&schema, Some(&projjson_kv), &ArrowSchemaOptions::default()).unwrap();
+    let expected_resolved = format!(r#"{{"crs":{projjson}}}"#);
+    assert_eq!(
+        resolved_mapping
+            .field_for_leaf(6)
+            .unwrap()
+            .metadata()
+            .get(ARROW_EXTENSION_METADATA_KEY)
+            .map(String::as_str),
+        Some(expected_resolved.as_str())
+    );
+    let proj_leaf6 = resolved_mapping.project_leaves(&[6]).unwrap();
+    assert_eq!(
+        proj_leaf6
+            .field_for_leaf(6)
+            .unwrap()
+            .metadata()
+            .get(ARROW_EXTENSION_METADATA_KEY)
+            .map(String::as_str),
+        Some(expected_resolved.as_str())
+    );
+
+    // Embedded ARROW:schema preserves storage variants and rich geoarrow.wkb metadata verbatim.
+    #[cfg(feature = "ipc")]
+    {
+        let geo_meta = |meta: &str| {
+            HashMap::from([
+                (
+                    ARROW_EXTENSION_NAME_KEY.to_owned(),
+                    GEOARROW_WKB_EXTENSION_NAME.to_owned(),
+                ),
+                (ARROW_EXTENSION_METADATA_KEY.to_owned(), meta.to_owned()),
+            ])
+        };
+        let arrow_in = Schema::new(vec![
+            Field::new("a", DataType::LargeBinary, true).with_metadata(geo_meta(
+                r#"{"crs":"OGC:CRS84","crs_type":"authority_code"}"#,
+            )),
+            Field::new(
+                "b",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::BinaryView)),
+                true,
+            )
+            .with_dict_is_ordered(true)
+            .with_metadata(geo_meta(r#"{"crs":"EPSG:3857","edges":"planar"}"#)),
+            Field::new(
+                "nested",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("g", DataType::BinaryView, true)
+                        .with_metadata(geo_meta(r#"{"crs":"OGC:CRS84","edges":"vincenty"}"#)),
+                ])),
+                true,
+            ),
+        ]);
+        let pq_from_arrow = arrow_to_parquet_schema(&arrow_in, false, None).unwrap();
+        let mut kvs = None;
+        embed_arrow_schema(&arrow_in, &mut kvs);
+
+        let with_embedded = parquet_to_arrow(
+            &pq_from_arrow,
+            kvs.as_deref(),
+            &ArrowSchemaOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(with_embedded.schema().as_ref(), &arrow_in);
+
+        let without_embedded = parquet_to_arrow(
+            &pq_from_arrow,
+            kvs.as_deref(),
+            &ArrowSchemaOptions {
+                use_embedded_arrow_schema: false,
+                ..ArrowSchemaOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            without_embedded.schema().field(0).data_type(),
+            &DataType::Binary
+        );
+        assert_eq!(
+            without_embedded
+                .schema()
+                .field(0)
+                .metadata()
+                .get(ARROW_EXTENSION_METADATA_KEY)
+                .map(String::as_str),
+            Some(r#"{"crs":"OGC:CRS84"}"#)
+        );
+        assert_eq!(
+            without_embedded
+                .field_for_leaf(2)
+                .unwrap()
+                .metadata()
+                .get(ARROW_EXTENSION_METADATA_KEY)
+                .map(String::as_str),
+            Some(r#"{"crs":"OGC:CRS84","edges":"vincenty"}"#)
+        );
+
+        // Unknown algorithm code STILL fails even with a valid embedded ARROW:schema.
+        let bad_hint = Schema::new(vec![
+            Field::new("bad", DataType::Binary, true)
+                .with_metadata(geo_meta(r#"{"crs":"OGC:CRS84","edges":"spherical"}"#)),
+        ]);
+        let bad_kvs = embedded(&bad_hint);
+        assert!(
+            parquet_to_arrow(&bad_schema, Some(&bad_kvs), &ArrowSchemaOptions::default()).is_err()
+        );
+
+        // Conflicting embedded geoarrow.wkb is replaced with synthesized authoritative Parquet metadata.
+        let conflict_pq = SchemaDescriptor::try_new(
+            GroupType::builder("m")
+                .with_fields(vec![geo_leaf(
+                    "g",
+                    LogicalType::geography(
+                        Some("EPSG:4267".to_owned()),
+                        Some(EdgeInterpolationAlgorithm::KARNEY),
+                    ),
+                    None,
+                )])
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let conflict_hint = Schema::new(vec![
+            Field::new("g", DataType::BinaryView, true)
+                .with_metadata(geo_meta(r#"{"crs":"OGC:CRS84"}"#)),
+        ]);
+        let conflict_kvs = embedded(&conflict_hint);
+        let reconciled = parquet_to_arrow(
+            &conflict_pq,
+            Some(&conflict_kvs),
+            &ArrowSchemaOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            reconciled.schema().field(0).data_type(),
+            &DataType::BinaryView
+        );
+        assert_eq!(
+            reconciled
+                .schema()
+                .field(0)
+                .metadata()
+                .get(ARROW_EXTENSION_METADATA_KEY)
+                .map(String::as_str),
+            Some(r#"{"crs":"EPSG:4267","edges":"karney"}"#)
+        );
+    }
+}
+
 #[cfg(feature = "ipc")]
 /// The lossy part of the first leaf of `mapping`, in pre-order.
 fn first_lossy(mapping: &ArrowSchemaMapping) -> Option<LossyTarget> {
