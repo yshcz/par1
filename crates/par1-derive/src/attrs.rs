@@ -334,6 +334,35 @@ impl FieldDefault {
     }
 }
 
+/// Geodesic edge interpolation algorithm declared on `#[parquet(geography(...))]`.
+#[derive(Clone, Copy)]
+pub enum GeoAlgorithmAttr {
+    Spherical,
+    Vincenty,
+    Thomas,
+    Andoyer,
+    Karney,
+}
+
+impl GeoAlgorithmAttr {
+    fn parse(lit: &LitStr) -> Result<Self> {
+        match lit.value().as_str() {
+            "spherical" => Ok(Self::Spherical),
+            "vincenty" => Ok(Self::Vincenty),
+            "thomas" => Ok(Self::Thomas),
+            "andoyer" => Ok(Self::Andoyer),
+            "karney" => Ok(Self::Karney),
+            other => Err(Error::new(
+                lit.span(),
+                format!(
+                    "unknown geography algorithm {other:?}; expected one of: \
+                     \"spherical\", \"vincenty\", \"thomas\", \"andoyer\", or \"karney\""
+                ),
+            )),
+        }
+    }
+}
+
 /// Logical type annotation declared on a struct field.
 #[derive(Clone)]
 pub enum LogicalAttr {
@@ -344,9 +373,19 @@ pub enum LogicalAttr {
     TimestampMs,
     TimestampUs,
     TimestampNs,
-    Decimal { precision: u8, scale: i8 },
+    Decimal {
+        precision: u8,
+        scale: i8,
+    },
     Float16,
     Uuid,
+    Geometry {
+        crs: Option<String>,
+    },
+    Geography {
+        crs: Option<String>,
+        algorithm: Option<GeoAlgorithmAttr>,
+    },
 }
 
 impl LogicalAttr {
@@ -547,6 +586,118 @@ impl FieldAttrs {
                 }
                 "float16" => set_once(&mut out.logical, LogicalAttr::Float16, span, DUP_LOGICAL)?,
                 "uuid" => set_once(&mut out.logical, LogicalAttr::Uuid, span, DUP_LOGICAL)?,
+                "geometry" => parse_once(&mut out.logical, span, DUP_LOGICAL, || {
+                    if input.peek(Token![=]) {
+                        return Err(Error::new(
+                            span,
+                            "use `geometry(crs = \"...\")` instead of `geometry = ...`",
+                        ));
+                    }
+                    let mut crs = None;
+                    if input.peek(syn::token::Paren) {
+                        let content;
+                        parenthesized!(content in input);
+                        while !content.is_empty() {
+                            let gkey: Ident = content.parse()?;
+                            let _: Token![=] = content.parse()?;
+                            match gkey.to_string().as_str() {
+                                "crs" => parse_once(
+                                    &mut crs,
+                                    gkey.span(),
+                                    "duplicate `crs` in `geometry(...)`",
+                                    || {
+                                        let lit: LitStr = content.parse()?;
+                                        if lit.value().is_empty() {
+                                            return Err(Error::new(
+                                                lit.span(),
+                                                "`crs` must not be empty; omit `crs` for the default OGC:CRS84 CRS",
+                                            ));
+                                        }
+                                        Ok(lit.value())
+                                    },
+                                )?,
+                                "algorithm" => {
+                                    return Err(Error::new(
+                                        gkey.span(),
+                                        "`algorithm` is only valid on `geography(...)`, not `geometry(...)`",
+                                    ));
+                                }
+                                other => {
+                                    return Err(Error::new(
+                                        gkey.span(),
+                                        format!(
+                                            "unknown `geometry` option {other:?}; expected `crs`"
+                                        ),
+                                    ));
+                                }
+                            }
+                            if content.peek(Token![,]) {
+                                let _: Token![,] = content.parse()?;
+                            } else if !content.is_empty() {
+                                return Err(content.error("expected `,` in `geometry(...)`"));
+                            }
+                        }
+                    }
+                    Ok(LogicalAttr::Geometry { crs })
+                })?,
+                "geography" => parse_once(&mut out.logical, span, DUP_LOGICAL, || {
+                    if input.peek(Token![=]) {
+                        return Err(Error::new(
+                            span,
+                            "use `geography(crs = \"...\", algorithm = \"...\")` instead of `geography = ...`",
+                        ));
+                    }
+                    let mut crs = None;
+                    let mut algorithm = None;
+                    if input.peek(syn::token::Paren) {
+                        let content;
+                        parenthesized!(content in input);
+                        while !content.is_empty() {
+                            let gkey: Ident = content.parse()?;
+                            let _: Token![=] = content.parse()?;
+                            match gkey.to_string().as_str() {
+                                "crs" => parse_once(
+                                    &mut crs,
+                                    gkey.span(),
+                                    "duplicate `crs` in `geography(...)`",
+                                    || {
+                                        let lit: LitStr = content.parse()?;
+                                        if lit.value().is_empty() {
+                                            return Err(Error::new(
+                                                lit.span(),
+                                                "`crs` must not be empty; omit `crs` for the default OGC:CRS84 CRS",
+                                            ));
+                                        }
+                                        Ok(lit.value())
+                                    },
+                                )?,
+                                "algorithm" => parse_once(
+                                    &mut algorithm,
+                                    gkey.span(),
+                                    "duplicate `algorithm` in `geography(...)`",
+                                    || {
+                                        let lit: LitStr = content.parse()?;
+                                        GeoAlgorithmAttr::parse(&lit)
+                                    },
+                                )?,
+                                other => {
+                                    return Err(Error::new(
+                                        gkey.span(),
+                                        format!(
+                                            "unknown `geography` option {other:?}; expected `crs` or `algorithm`"
+                                        ),
+                                    ));
+                                }
+                            }
+                            if content.peek(Token![,]) {
+                                let _: Token![,] = content.parse()?;
+                            } else if !content.is_empty() {
+                                return Err(content.error("expected `,` in `geography(...)`"));
+                            }
+                        }
+                    }
+                    Ok(LogicalAttr::Geography { crs, algorithm })
+                })?,
                 "decimal" => parse_once(&mut out.logical, span, DUP_LOGICAL, || {
                     let content;
                     parenthesized!(content in input);

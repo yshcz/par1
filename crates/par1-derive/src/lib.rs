@@ -42,7 +42,8 @@
 //!   `ParquetListElement`, `ParquetFieldCol`, and
 //!   `ParquetValueRead`/`ParquetValueWrite`) by delegating to their inner
 //!   field. The inner field accepts logical type attributes (`date`, `time_*`,
-//!   `timestamp_*`, `tz`, `decimal(p, s)`, `float16`, `uuid`), while
+//!   `timestamp_*`, `tz`, `decimal(p, s)`, `float16`, `uuid`, `geometry`,
+//!   `geography`), while
 //!   field-naming, default, skip, and writer storage attributes belong on the
 //!   enclosing struct field and are rejected at compile time. Transparent
 //!   structs do not implement `ParquetSchema`, `cols()`, `ParquetRead`,
@@ -142,6 +143,14 @@
 //! - `decimal(p, s)`: `Decimal32` on `i32` (`1 <= p <= 9`), `Decimal64` on
 //!   `i64` (`1 <= p <= 18`), or `Decimal128` on `i128` (`1 <= p <= 38`), plus
 //!   `Option` wrappers, with `0 <= s <= p`.
+//! - `geometry` or `geometry(crs = "<crs>")`: planar `GEOMETRY` WKB on
+//!   `Vec<u8>`, `&[u8]`, `bytes::Bytes`, `Geometry<T>`, or `Option`. Omitting
+//!   `crs` uses `OGC:CRS84`; `crs = ""` is rejected.
+//! - `geography` or `geography(crs = "<crs>", algorithm = "<alg>")`: geodesic
+//!   `GEOGRAPHY` WKB on `Vec<u8>`, `&[u8]`, `bytes::Bytes`, `Geography<T>`, or
+//!   `Option`. Omitting `crs` uses `OGC:CRS84`; `algorithm` accepts
+//!   `"spherical"`, `"vincenty"`, `"thomas"`, `"andoyer"`, or `"karney"`
+//!   (default `"spherical"`).
 //!
 //! ## Writer storage attributes
 //!
@@ -187,7 +196,8 @@ use expand::Mode;
 ///
 /// Supports `#[parquet(...)]` attributes for naming and evolution (`rename`,
 /// `rename_all`, `field_id`, `default`, `skip`), logical types (`date`,
-/// `time_*`, `timestamp_*`, `tz`, `decimal(p, s)`, `float16`, `uuid`), and
+/// `time_*`, `timestamp_*`, `tz`, `decimal(p, s)`, `float16`, `uuid`,
+/// `geometry`, `geography`), and
 /// writer settings (compression, encoding, `dict`/`no_dict`, `bloom`, `stats`,
 /// `sort_by`). See the [crate-level attribute guide](crate#attributes) for the
 /// full reference, valid ranges, and defaults.
