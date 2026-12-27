@@ -212,24 +212,24 @@ fn push_flat_leaf<C: ColumnInput>(
 impl WriteLeaf {
     /// Prepares a flat or compact nested leaf directly from a [`ColumnInput`].
     ///
+    /// Preserves the input's own [`IrType`] from [`ColumnInput::leaf_type`],
+    /// validates flat storage layout, dictionary keys, run ends, and any
+    /// precomputed [`Levels`], and defers logical-type and CRS compatibility
+    /// checks against the target column to [`ColumnEncoder`](crate::ColumnEncoder).
+    ///
     /// # Errors
     ///
-    /// Returns an error for incompatible storage, invalid dictionary keys or
-    /// run ends, or levels inconsistent with the leaf's slots and validity.
-    pub fn try_from_input<C: ColumnInput>(
-        data_type: IrType,
-        input: C,
-        levels: Option<Arc<Levels>>,
-    ) -> Result<Self> {
-        check_flat(&data_type)?;
-        if !types_compatible(&data_type, &input.leaf_type()?) {
-            return Err(invalid("leaf storage compatible with field type"));
-        }
+    /// Returns an error for nested or unsupported input types, malformed
+    /// storage, invalid dictionary keys or run ends, or levels inconsistent
+    /// with the leaf's slots and validity.
+    pub fn try_from_input<C: ColumnInput>(input: C, levels: Option<Arc<Levels>>) -> Result<Self> {
+        let leaf_type = input.leaf_type()?;
+        check_flat(&leaf_type)?;
         let data = normalize_window(input, 0, input.len(), None)?;
         if let Some(levels) = &levels {
             check_levels(levels, &data)?;
         }
-        Ok(Self::new(data, data_type, levels))
+        Ok(Self::new(data, leaf_type, levels))
     }
 }
 
@@ -308,8 +308,8 @@ pub(crate) fn types_compatible(expected: &IrType, actual: &IrType) -> bool {
             types_compatible(f.key.data_type(), a.key.data_type())
                 && types_compatible(f.value.data_type(), a.value.data_type())
         }
-        (Utf8 | Utf8View | LargeUtf8, Utf8 | Utf8View | LargeUtf8)
-        | (Binary | BinaryView | LargeBinary, Binary | BinaryView | LargeBinary) => true,
+        (Utf8 | Utf8View | LargeUtf8, Utf8 | Utf8View | LargeUtf8) => true,
+        (f, a) if f.binary_layout().is_some() && a.binary_layout().is_some() => true,
         (f, a) => f == a,
     }
 }

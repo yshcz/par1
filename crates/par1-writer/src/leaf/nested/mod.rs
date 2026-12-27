@@ -24,7 +24,7 @@ use par1_ir::{BitSlice, Offset, Validity};
 
 use super::{
     LeafSink, ShredError, WriteLeaf, build_validity, check_flat, normalize_window, projected,
-    required_null_message, typed_slice, value_row,
+    required_null_message, typed_slice, types_compatible, value_row,
 };
 use crate::input::{ColumnInput, InputKind};
 use crate::invalid;
@@ -882,6 +882,9 @@ impl Frontier {
     ) -> std::result::Result<WriteLeaf, ShredError> {
         let leaf_type = input.leaf_type()?;
         check_flat(&leaf_type)?;
+        if !types_compatible(expected.data_type(), &leaf_type) {
+            return Err(invalid("leaf storage compatible with field type").into());
+        }
         let data = if let Some(order) = self.child_order.as_deref() {
             let _ = self.window_validity(input.len(), None)?;
             let reach = self.reach();
