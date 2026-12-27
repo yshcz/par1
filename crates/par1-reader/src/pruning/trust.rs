@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 
+use par1_format::geospatial::GeospatialStatistics;
 use par1_format::metadata::{ColumnChunk, ColumnIndex, FileProperties, FooterView};
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::{MinMaxEncoding, Statistics};
@@ -68,6 +69,8 @@ pub(crate) struct ResolvedStats<'a> {
     /// under `TYPE_DEFINED_ORDER`, or prefix-truncated below `type_length` on
     /// plain `FIXED_LEN_BYTE_ARRAY`).
     pub(crate) max_synthesized: bool,
+    /// Optional row-group column-chunk geospatial statistics (`None` for pages).
+    pub(crate) geo_stats: Option<&'a GeospatialStatistics>,
 }
 
 impl ResolvedStats<'_> {
@@ -85,6 +88,7 @@ impl ResolvedStats<'_> {
             converter_max: None,
             min_synthesized: false,
             max_synthesized: false,
+            geo_stats: None,
         }
     }
 
@@ -96,9 +100,10 @@ impl ResolvedStats<'_> {
         null_count: Option<u64>,
         nan_count: Option<u64>,
     ) -> Self {
-        let all_null = match (num_values, null_count) {
-            (Some(nv), Some(nc)) if nv > 0 => nc >= nv,
-            _ => false,
+        let (null_count, all_null) = match (num_values, null_count) {
+            (Some(nv), Some(nc)) if nc > nv => (None, false),
+            (Some(nv), Some(nc)) if nv > 0 && nc == nv => (Some(nc), true),
+            (_, nc) => (nc, false),
         };
         let nan_count = if !is_float {
             Some(0)
@@ -306,10 +311,12 @@ pub(crate) fn resolve_row_group_stats<'a>(
     let is_float = is_float_column(descr);
     let is_required = descr.max_def_level() == 0;
     let num_values = u64::try_from(chunk.num_values()).ok();
+    let geo_stats = chunk.geospatial_statistics();
     let Some(stats) = chunk.statistics() else {
         return ResolvedStats {
             num_values,
             null_count: is_required.then_some(0),
+            geo_stats,
             ..ResolvedStats::unknown(is_float)
         };
     };
@@ -322,16 +329,43 @@ pub(crate) fn resolve_row_group_stats<'a>(
         return ResolvedStats {
             num_values,
             null_count: Some(0),
+            geo_stats,
+            ..ResolvedStats::unknown(is_float)
+        };
+    }
+
+    if !is_required && matches!((num_values, raw_null_count), (Some(nv), Some(nc)) if nc > nv) {
+        // Impossible `null_count > num_values`; fail closed on the chunk's
+        // statistics (including geospatial statistics).
+        return ResolvedStats {
+            num_values,
             ..ResolvedStats::unknown(is_float)
         };
     }
 
     let null_count = if is_required { Some(0) } else { raw_null_count };
     let raw_nan_count = stats.nan_count();
+    if is_float && nan_count_exceeds_capacity(num_values, null_count, raw_nan_count) {
+        return ResolvedStats {
+            num_values,
+            null_count: is_required.then_some(0),
+            geo_stats,
+            ..ResolvedStats::unknown(is_float)
+        };
+    }
+
     let mut out = ResolvedStats::of_counts(is_float, num_values, null_count, raw_nan_count);
-    if out.all_null
-        || (is_float && nan_count_exceeds_capacity(num_values, null_count, raw_nan_count))
-    {
+    if out.all_null && geo_stats.is_some_and(|g| !g.is_empty()) {
+        // Contradictory metadata: Statistics claims every value is NULL while
+        // GeospatialStatistics records non-null geospatial metadata. Fail
+        // closed on both payloads.
+        return ResolvedStats {
+            num_values,
+            ..ResolvedStats::unknown(is_float)
+        };
+    }
+    out.geo_stats = geo_stats;
+    if out.all_null {
         return out;
     }
 
@@ -357,6 +391,11 @@ pub(crate) fn resolve_page_stats<'a>(
     let raw_null_i64 = column_index
         .null_counts()
         .and_then(|cs| cs.get(page_idx).copied());
+    let raw_null_count = raw_null_i64.and_then(|c| u64::try_from(c).ok());
+    let raw_nan_i64 = column_index
+        .nan_counts()
+        .and_then(|cs| cs.get(page_idx).copied());
+    let nan_count = raw_nan_i64.and_then(|c| u64::try_from(c).ok());
 
     // A leaf with `max_def_level == 0` cannot contain NULLs; treat any
     // `null_pages[i] == true` or non-zero `null_counts[i]` as corrupt page
@@ -369,21 +408,34 @@ pub(crate) fn resolve_page_stats<'a>(
         };
     }
 
-    let null_count = if is_required {
-        Some(0)
-    } else {
-        raw_null_i64.and_then(|c| u64::try_from(c).ok())
-    };
-    let nan_count = column_index
-        .nan_counts()
-        .and_then(|cs| cs.get(page_idx).copied())
-        .and_then(|c| u64::try_from(c).ok());
+    if !is_required
+        && (raw_null_i64.is_some_and(|nc| nc < 0)
+            || matches!((page_value_count, raw_null_count), (Some(nv), Some(nc)) if nc > nv)
+            || (is_null_page
+                && matches!((page_value_count, raw_null_count), (Some(nv), Some(nc)) if nv > 0 && nc < nv)))
+    {
+        return ResolvedStats {
+            num_values: page_value_count,
+            ..ResolvedStats::unknown(is_float)
+        };
+    }
+
+    let null_count = if is_required { Some(0) } else { raw_null_count };
+    let corrupt_nan_count = is_float
+        && (raw_nan_i64.is_some_and(|c| c < 0)
+            || nan_count_exceeds_capacity(page_value_count, null_count, nan_count)
+            || (is_null_page && nan_count.is_some_and(|nans| nans > 0)));
+    if corrupt_nan_count {
+        return ResolvedStats {
+            num_values: page_value_count,
+            null_count: is_required.then_some(0),
+            ..ResolvedStats::unknown(is_float)
+        };
+    }
 
     let mut out = ResolvedStats::of_counts(is_float, page_value_count, null_count, nan_count);
-    out.all_null |= is_null_page;
-    if out.all_null
-        || (is_float && nan_count_exceeds_capacity(page_value_count, null_count, nan_count))
-    {
+    out.all_null |= !is_required && is_null_page;
+    if out.all_null {
         return out;
     }
 

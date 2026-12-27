@@ -26,7 +26,7 @@ use par1_format::schema::SchemaDescriptor;
 use par1_ir::pred::ColumnSelector;
 use par1_ir::schema::IrSchema;
 use par1_ir::schema::read::{
-    HintSchema, SchemaMapping, parquet_to_requested, parquet_to_schema,
+    HintSchema, SchemaMapping, parquet_to_requested_with_kv, parquet_to_schema,
     parquet_to_schema_with_hints,
 };
 
@@ -319,8 +319,9 @@ impl ParquetFile {
     /// This reuses the footer and page indexes. Inference hints do not
     /// apply. Use [`Self::with_schema_hint`] for optional preferences.
     pub fn with_requested_schema(&self, schema: &IrSchema) -> Result<Self> {
-        self.remap(parquet_to_requested(
+        self.remap(parquet_to_requested_with_kv(
             self.parquet_schema(),
+            self.footer.properties().key_value_metadata(),
             schema,
             self.schema_options.field_matching(),
         )?)

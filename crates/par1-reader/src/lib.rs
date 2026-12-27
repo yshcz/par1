@@ -110,10 +110,11 @@
 //!
 //! The reader supports data pages v1 and v2, nested projection, dictionary
 //! and view output, virtual columns ([`VirtualColumn`]), optional page CRC-32
-//! checks, strict or lossy UTF-8 handling ([`Utf8Mode`]), and `PLAIN`,
-//! `RLE_DICTIONARY`, `RLE`, `DELTA_*`, and `BYTE_STREAM_SPLIT` encodings.
-//! Encryption, Variant, Geometry, Geography, and `ALP` are currently
-//! unsupported.
+//! checks, strict or lossy UTF-8 handling ([`Utf8Mode`]), native `GEOMETRY`
+//! and `GEOGRAPHY` columns with bounding-box pruning
+//! ([`ColumnSelector::bbox_intersects`], [`prune_row_groups_by_bbox`]), and
+//! `PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_*`, and `BYTE_STREAM_SPLIT`
+//! encodings. Encryption, Variant, and `ALP` are currently unsupported.
 //!
 //! [Apache Parquet]: https://parquet.apache.org/
 
@@ -152,7 +153,11 @@ pub use io::{
     RangeKind, ReadAt, RequestId,
 };
 pub use metadata::{BloomFilterLoader, MetadataLoader, PageIndexLoader};
-pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
+pub use pruning::{
+    BoundingBox, GeospatialStatistics, StatisticsConverter, StatisticsTrustPolicy,
+    check_bloom_filter, geography_bbox_may_intersect, geometry_bbox_may_intersect,
+    prune_row_groups_by_bbox, row_group_may_match_bbox,
+};
 pub use scan::{MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason};
 pub use settings::{
     Columns, FetchPolicy, FieldMatching, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,

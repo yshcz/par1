@@ -4,7 +4,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::column::IrBuf;
-use par1_ir::schema::{IrType as T, TimeUnit};
+use par1_ir::schema::{BinaryLayout, IrType as T, TimeUnit};
 use par1_ir::{
     BinaryValues, BinaryViews, IrColumn, Offsets, RawBuf, Utf8Values, Utf8Views, Validity,
 };
@@ -82,15 +82,19 @@ pub(super) fn stat_column(
         T::Decimal64(..) => lanes!(|v| i64::try_from(v.as_decimal()?.to_i128()?).ok()),
         T::Decimal128(..) => lanes!(|v| v.as_decimal()?.to_i128()),
         T::Decimal256(..) => lanes!(StatValueRef::as_decimal),
-        T::Binary | T::LargeBinary | T::Utf8 | T::LargeUtf8 | T::Utf8View | T::BinaryView => {
-            let is_utf8 = target.is_utf8();
+        t if t.is_utf8() || t.binary_layout().is_some() => {
+            let is_utf8 = t.is_utf8();
             let bytes = values.iter().map(|v| {
                 v.and_then(StatValueRef::as_bytes)
                     .filter(|b| !is_utf8 || std::str::from_utf8(b).is_ok())
             });
-            match target {
-                T::Binary | T::Utf8 => offset_bytes::<i32>(is_utf8, bytes, valid),
-                T::LargeBinary | T::LargeUtf8 => offset_bytes::<i64>(is_utf8, bytes, valid),
+            match (t, t.binary_layout()) {
+                (T::Utf8, _) | (_, Some(BinaryLayout::Binary)) => {
+                    offset_bytes::<i32>(is_utf8, bytes, valid)
+                }
+                (T::LargeUtf8, _) | (_, Some(BinaryLayout::LargeBinary)) => {
+                    offset_bytes::<i64>(is_utf8, bytes, valid)
+                }
                 _ => view_bytes(is_utf8, bytes, valid),
             }
         }

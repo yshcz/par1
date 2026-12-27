@@ -10,11 +10,17 @@
 //! Bloom Filters ([`check_bloom_filter`]) yourself.
 
 pub(crate) mod bloom;
+pub mod geospatial;
 pub(crate) mod page_index;
 mod stat_columns;
 pub(crate) mod stats;
 pub(crate) mod trust;
 pub(crate) mod virtual_cols;
+
+pub use geospatial::{
+    BoundingBox, GeospatialStatistics, geography_bbox_may_intersect, geometry_bbox_may_intersect,
+    prune_row_groups_by_bbox, row_group_may_match_bbox,
+};
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +32,7 @@ use par1_format::schema::ColumnDescriptor;
 use par1_format::types::PhysicalType;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::column::IrBuf;
+use par1_ir::geospatial::validate_query_bbox;
 use par1_ir::schema::{IrField, IrType};
 use par1_ir::{IrColumn, Validity};
 
@@ -186,9 +193,11 @@ impl<'a> StatisticsConverter<'a> {
     }
 
     /// The null count of each of `row_groups` as an [`IrType::UInt64`] column;
-    /// NULL where unknown (or `0` when
-    /// [`Self::with_missing_null_counts_as_zero`] is `true` or the leaf has
-    /// `max_def_level == 0`).
+    /// always `0` for `REQUIRED` columns (`max_def_level() == 0`), and NULL
+    /// where unknown or corrupt (such as `null_count > num_values` or an
+    /// all-NULL claim contradicting non-empty `GeospatialStatistics`) for
+    /// nullable columns (missing counts become `0` when
+    /// [`Self::with_missing_null_counts_as_zero`] is `true`).
     pub fn row_group_null_counts(&self, row_groups: &[usize]) -> Result<IrColumn> {
         let is_required = self.file.parquet_schema().column(self.leaf).max_def_level() == 0;
         let mut counts = Vec::with_capacity(row_groups.len());
@@ -198,15 +207,26 @@ impl<'a> StatisticsConverter<'a> {
                 if is_required {
                     Some(0)
                 } else {
-                    rg_meta
-                        .try_column(self.leaf)?
-                        .statistics()
-                        .and_then(|s| s.null_count())
+                    let chunk = rg_meta.try_column(self.leaf)?;
+                    let num_values = u64::try_from(chunk.num_values()).ok();
+                    match chunk.statistics().and_then(|s| s.null_count()) {
+                        None => self.missing_null_counts_as_zero.then_some(0),
+                        Some(nc) => {
+                            let corrupt = num_values.is_some_and(|nv| {
+                                nc > nv
+                                    || (nv > 0
+                                        && nc == nv
+                                        && chunk
+                                            .geospatial_statistics()
+                                            .is_some_and(|g| !g.is_empty()))
+                            });
+                            (!corrupt).then_some(nc)
+                        }
+                    }
                 }
             } else {
-                None
-            }
-            .or_else(|| self.missing_null_counts_as_zero.then_some(0));
+                self.missing_null_counts_as_zero.then_some(0)
+            };
             counts.push(count);
         }
         counts_column(counts)
@@ -243,6 +263,56 @@ impl<'a> StatisticsConverter<'a> {
     /// [`IrType::Boolean`] column; NULL where unknown or untrusted.
     pub fn row_group_is_max_exact(&self, row_groups: &[usize]) -> Result<IrColumn> {
         self.row_group_exactness(row_groups, false)
+    }
+
+    /// The column-chunk [`GeospatialStatistics`] of each of `row_groups`, in
+    /// that order; `None` where omitted or skipped while decoding the footer.
+    pub fn row_group_geospatial_statistics(
+        &self,
+        row_groups: &[usize],
+    ) -> Result<Vec<Option<GeospatialStatistics>>> {
+        let mut out = Vec::with_capacity(row_groups.len());
+        for &rg in row_groups {
+            let rg_meta = self.row_group(rg)?;
+            let stats = if self.leaf < rg_meta.num_columns() {
+                rg_meta
+                    .try_column(self.leaf)?
+                    .geospatial_statistics()
+                    .cloned()
+            } else {
+                None
+            };
+            out.push(stats);
+        }
+        Ok(out)
+    }
+
+    /// Evaluates whether each of `row_groups` may contain rows whose geospatial
+    /// value intersects `query` (or are NULL when `null_allowed` is `true`).
+    ///
+    /// Supports both `GEOMETRY` and `GEOGRAPHY` columns using the same
+    /// fail-closed bounding-box and null-count semantics as
+    /// [`row_group_may_match_bbox`].
+    pub fn row_group_bbox_may_intersect(
+        &self,
+        row_groups: &[usize],
+        query: &BoundingBox,
+        null_allowed: bool,
+    ) -> Result<Vec<bool>> {
+        validate_query_bbox(query)?;
+        let descr = self.file.parquet_schema().column(self.leaf);
+        let mut out = Vec::with_capacity(row_groups.len());
+        for &rg in row_groups {
+            let rg_meta = self.row_group(rg)?;
+            let keep = if self.leaf < rg_meta.num_columns() {
+                let chunk = rg_meta.try_column(self.leaf)?;
+                row_group_may_match_bbox(&chunk, descr, query, null_allowed)?
+            } else {
+                true
+            };
+            out.push(keep);
+        }
+        Ok(out)
     }
 
     /// The minimum of each page of `row_group`, from the loaded page index;

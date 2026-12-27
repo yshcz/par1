@@ -243,6 +243,11 @@ pub(crate) fn validate_column_index(
         return false;
     }
 
+    let is_required = descr.max_def_level() == 0;
+    if is_required && (0..n).any(|i| column_index.is_null_page(i)) {
+        return false;
+    }
+
     let non_repeated = descr.max_rep_level() == 0;
     let is_required = descr.max_def_level() == 0;
     if is_required && (0..n).any(|i| column_index.is_null_page(i)) {
