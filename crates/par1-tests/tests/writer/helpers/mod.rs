@@ -744,7 +744,14 @@ pub fn check_boundary_order(index: &ColumnIndexMetaData, descr: &ColumnDescripto
         ColumnIndexMetaData::INT64(i) => order(pages!(i), |a, b| a > b),
         ColumnIndexMetaData::FLOAT(i) => order(pages!(i), |a, b| a.total_cmp(b).is_gt()),
         ColumnIndexMetaData::DOUBLE(i) => order(pages!(i), |a, b| a.total_cmp(b).is_gt()),
-        ColumnIndexMetaData::BYTE_ARRAY(i) => order(pages!(i), |a, b| a > b),
+        ColumnIndexMetaData::BYTE_ARRAY(i) => {
+            assert!(
+                descr.sort_order() != SortOrder::UNDEFINED,
+                "unexpected column index on unordered BYTE_ARRAY {}",
+                descr.path()
+            );
+            order(pages!(i), |a, b| a > b)
+        }
         ColumnIndexMetaData::FIXED_LEN_BYTE_ARRAY(i) => {
             let Some(gt) = flba_index_order(descr) else {
                 // Intervals have a column index only if all pages are null

@@ -6,6 +6,7 @@ mod byte_statistics;
 mod composed_input;
 mod dictionary_cache;
 mod dictionary_input;
+mod geospatial;
 mod ree_nullable_values;
 mod representation;
 mod roundtrip;

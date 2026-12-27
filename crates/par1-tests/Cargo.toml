@@ -33,7 +33,7 @@ flate2-zlib-rs = [
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 bytes = { workspace = true }
-par1-arrow = { workspace = true, features = ["writer"] }
+par1-arrow = { workspace = true, features = ["reader", "writer"] }
 par1-format = { workspace = true }
 par1-writer = { workspace = true }
 parquet = { workspace = true, features = ["arrow"] }
