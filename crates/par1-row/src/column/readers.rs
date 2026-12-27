@@ -14,11 +14,13 @@ use std::ops::Range;
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::column::Scalar;
-use par1_ir::schema::{IrField, IrType};
+use par1_ir::geospatial::GeospatialKind;
+use par1_ir::schema::{BinaryLayout, IrField, IrType};
 use par1_ir::{
     BinaryValues, BinaryViews, BitSlice, DictKeysRef, IrColumn, IrData, Utf8Values, Utf8Views,
 };
 
+use crate::__rt::BindMetadata;
 use crate::{ColumnReader, DecimalRead, ParquetListElement, ParquetValueRead};
 
 pub(super) fn type_mismatch(field: &IrField, expected: &str) -> ParquetError {
@@ -556,17 +558,30 @@ impl<'a> BytesReader<'a> {
         let name = field.name();
         let inner = MaybeDict::bind(name, field.data_type(), column, &mut |ty, col| {
             let kind = match (ty, col.data()) {
-                (IrType::Binary, IrData::Binary(slice)) => BytesReaderKind::Offsets32(slice),
+                (
+                    IrType::Binary
+                    | IrType::Geometry(BinaryLayout::Binary, _)
+                    | IrType::Geography(BinaryLayout::Binary, _),
+                    IrData::Binary(slice),
+                ) => BytesReaderKind::Offsets32(slice),
                 (IrType::Utf8, IrData::Utf8(slice)) => {
                     BytesReaderKind::Offsets32(slice.as_binary())
                 }
-                (IrType::LargeBinary, IrData::LargeBinary(slice)) => {
-                    BytesReaderKind::Offsets64(slice)
-                }
+                (
+                    IrType::LargeBinary
+                    | IrType::Geometry(BinaryLayout::LargeBinary, _)
+                    | IrType::Geography(BinaryLayout::LargeBinary, _),
+                    IrData::LargeBinary(slice),
+                ) => BytesReaderKind::Offsets64(slice),
                 (IrType::LargeUtf8, IrData::LargeUtf8(slice)) => {
                     BytesReaderKind::Offsets64(slice.as_binary())
                 }
-                (IrType::BinaryView, IrData::BinaryView(slice)) => BytesReaderKind::Views(slice),
+                (
+                    IrType::BinaryView
+                    | IrType::Geometry(BinaryLayout::BinaryView, _)
+                    | IrType::Geography(BinaryLayout::BinaryView, _),
+                    IrData::BinaryView(slice),
+                ) => BytesReaderKind::Views(slice),
                 (IrType::Utf8View, IrData::Utf8View(slice)) => {
                     BytesReaderKind::Views(slice.as_binary())
                 }
@@ -588,6 +603,55 @@ impl<'a> BytesReader<'a> {
                     }
                 }
                 _ => return Err(type_mismatch(field, "&[u8]")),
+            };
+            Ok(LeafReader::new(name, col, kind))
+        })?;
+        Ok(Self { inner })
+    }
+
+    pub(crate) fn bind_geospatial(
+        field: &'a IrField,
+        column: &'a IrColumn,
+        expected_kind: GeospatialKind,
+    ) -> Result<Self> {
+        let label = match expected_kind {
+            GeospatialKind::Geometry => "Geometry",
+            GeospatialKind::Geography => "Geography",
+        };
+        let name = field.name();
+        let inner = MaybeDict::bind(name, field.data_type(), column, &mut |ty, col| {
+            let kind = match (expected_kind, ty, col.data()) {
+                (
+                    GeospatialKind::Geometry,
+                    IrType::Geometry(BinaryLayout::Binary, _),
+                    IrData::Binary(slice),
+                )
+                | (
+                    GeospatialKind::Geography,
+                    IrType::Geography(BinaryLayout::Binary, _),
+                    IrData::Binary(slice),
+                ) => BytesReaderKind::Offsets32(slice),
+                (
+                    GeospatialKind::Geometry,
+                    IrType::Geometry(BinaryLayout::LargeBinary, _),
+                    IrData::LargeBinary(slice),
+                )
+                | (
+                    GeospatialKind::Geography,
+                    IrType::Geography(BinaryLayout::LargeBinary, _),
+                    IrData::LargeBinary(slice),
+                ) => BytesReaderKind::Offsets64(slice),
+                (
+                    GeospatialKind::Geometry,
+                    IrType::Geometry(BinaryLayout::BinaryView, _),
+                    IrData::BinaryView(slice),
+                )
+                | (
+                    GeospatialKind::Geography,
+                    IrType::Geography(BinaryLayout::BinaryView, _),
+                    IrData::BinaryView(slice),
+                ) => BytesReaderKind::Views(slice),
+                _ => return Err(type_mismatch(field, label)),
             };
             Ok(LeafReader::new(name, col, kind))
         })?;
@@ -847,6 +911,16 @@ impl<'a, T: ParquetValueRead<'a>> ParquetValueRead<'a> for Option<T> {
             inner: T::bind(field, column)?,
         })
     }
+
+    fn bind_with_metadata(
+        field: &'a IrField,
+        column: &'a IrColumn,
+        metadata: BindMetadata<'_>,
+    ) -> Result<Self::Reader> {
+        Ok(OptionReader {
+            inner: T::bind_with_metadata(field, column, metadata)?,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -939,6 +1013,14 @@ impl<'a, T: ParquetListElement + ParquetValueRead<'a>> ParquetValueRead<'a> for 
     type Reader = ListReader<'a, T::Reader>;
 
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader> {
+        Self::bind_with_metadata(field, column, BindMetadata::None)
+    }
+
+    fn bind_with_metadata(
+        field: &'a IrField,
+        column: &'a IrColumn,
+        metadata: BindMetadata<'_>,
+    ) -> Result<Self::Reader> {
         let Some(elem_field) = field.data_type().list_element() else {
             return Err(type_mismatch(field, "Vec<T>"));
         };
@@ -973,7 +1055,7 @@ impl<'a, T: ParquetListElement + ParquetValueRead<'a>> ParquetValueRead<'a> for 
             ),
             _ => return Err(type_mismatch(field, "Vec<T>")),
         };
-        let child = T::bind(elem_field, child_col)?;
+        let child = T::bind_with_metadata(elem_field, child_col, metadata)?;
         Ok(ListReader {
             ranges: LeafReader::new(field.name(), column, layout),
             child,
@@ -1080,7 +1162,20 @@ where
     type Reader = MapReader<'a, K::Reader, V::Reader, K, V>;
 
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader> {
-        MapReader::bind_map(field, column, K::bind, V::bind)
+        Self::bind_with_metadata(field, column, BindMetadata::None)
+    }
+
+    fn bind_with_metadata(
+        field: &'a IrField,
+        column: &'a IrColumn,
+        metadata: BindMetadata<'_>,
+    ) -> Result<Self::Reader> {
+        MapReader::bind_map(
+            field,
+            column,
+            |k_field, k_col| K::bind_with_metadata(k_field, k_col, metadata),
+            |v_field, v_col| V::bind_with_metadata(v_field, v_col, metadata),
+        )
     }
 }
 
@@ -1119,7 +1214,20 @@ where
     type Reader = MapReader<'a, K::Reader, V::Reader, K, V>;
 
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader> {
-        MapReader::bind_map(field, column, K::bind, V::bind)
+        Self::bind_with_metadata(field, column, BindMetadata::None)
+    }
+
+    fn bind_with_metadata(
+        field: &'a IrField,
+        column: &'a IrColumn,
+        metadata: BindMetadata<'_>,
+    ) -> Result<Self::Reader> {
+        MapReader::bind_map(
+            field,
+            column,
+            |k_field, k_col| K::bind_with_metadata(k_field, k_col, metadata),
+            |v_field, v_col| V::bind_with_metadata(v_field, v_col, metadata),
+        )
     }
 }
 

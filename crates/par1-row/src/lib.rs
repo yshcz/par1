@@ -60,7 +60,8 @@
 //! | `f32`, `f64` | `Float32`, `Float64` | IEEE 754 single/double |
 //! | `i128` | `Decimal128(38, 0)` | Validates `\|v\| < 10^p`; override with `#[parquet(decimal(p, s))]` |
 //! | `String`, `&str` | `Utf8` | Reads `Utf8`, `LargeUtf8`, `Utf8View`, `Dict` |
-//! | `Vec<u8>`, `&[u8]`, `bytes::Bytes` | `Binary` | Raw bytes, not `List(UInt8)` |
+//! | `Vec<u8>`, `&[u8]`, `bytes::Bytes` | `Binary` | Raw bytes, not `List(UInt8)`; also reads raw WKB from `Geometry`/`Geography`, or annotate with `#[parquet(geometry)]` / `#[parquet(geography)]` |
+//! | [`Geometry<T>`], [`Geography<T>`] | `Geometry`, `Geography` | Planar or geodesic WKB bytes (`T` in `Vec<u8>`, `&[u8]`, `bytes::Bytes`); default CRS `OGC:CRS84`, `SPHERICAL` edges |
 //! | `[u8; N]` | `FixedSizeBinary(N)` | `[u8; 16]` + `#[parquet(uuid)]` maps to `Uuid` |
 //! | `Option<T>` | Nullable `T` | Sets `NULLABLE = true` |
 //! | `Vec<T>`, `&[T]` (`T: ParquetListElement`) | `List(T)` | Read lists into `Vec<T>`. Borrowed slices support writing only. |
@@ -136,15 +137,21 @@ pub mod writer;
 
 use std::sync::Arc;
 
-use par1_format::types::{Compression, Encoding};
+use par1_format::types::{Compression, EdgeInterpolationAlgorithm, Encoding};
 use par1_ir::schema::{IrField, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY, TimeUnit};
 use par1_ir::{IrBatch, IrColumn};
 
-pub use cols::{BytesColType, Col, IntoColScalar, OpaqueCol, ParquetEnumStr, ParquetFieldCol};
+pub use cols::{
+    BytesColType, Col, GeospatialCol, IntoColScalar, OpaqueCol, ParquetEnumStr, ParquetFieldCol,
+};
+pub use column::{
+    Geography, GeographyRead, GeographyTarget, Geometry, GeometryRead, GeometryTarget,
+};
 #[cfg(feature = "derive")]
 pub use par1_derive::{ParquetRead, ParquetRow, ParquetSchema, ParquetWrite};
 pub use par1_format::F16;
 pub use par1_format::errors::{ParquetError, Result};
+pub use par1_format::geospatial::BoundingBox;
 pub use par1_ir::pred;
 pub use par1_ir::pred::{
     ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col, row_group_index,
@@ -162,18 +169,46 @@ pub use writer::{
 /// `par1_row`.
 #[doc(hidden)]
 pub mod __rt {
+    use std::collections::BTreeMap;
     use std::marker::PhantomData;
     use std::sync::Arc;
 
     pub use par1_format as format;
     pub use par1_format::F16;
     pub use par1_format::errors::{ParquetError, Result};
+    use par1_format::metadata::KeyValue;
     pub use par1_ir as ir;
     use par1_ir::schema::{IrField, IrSchema, IrType};
     use par1_ir::{BitSlice, IrBatch, IrColumn, IrData};
 
     use crate::column::readers::{mask_is_null, out_of_bounds, unexpected_null};
     use crate::{ColumnBuilder, ColumnReader, ParquetSchema, ParquetValueRead, RowBatchBuilder};
+
+    /// File- or batch-level key-value metadata used to resolve `projjson:<key>`
+    /// CRS references during per-batch reader binding.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub enum BindMetadata<'a> {
+        /// No external key-value metadata is available.
+        #[default]
+        None,
+        /// Parquet file footer `key_value_metadata`.
+        KeyValues(&'a [KeyValue]),
+        /// Schema metadata map attached to an [`IrBatch`].
+        Map(&'a BTreeMap<String, String>),
+    }
+
+    impl<'a> BindMetadata<'a> {
+        /// Resolves `key` to its string value using Parquet's last-non-null
+        /// lookup semantics for file footer metadata.
+        #[must_use]
+        pub fn lookup(self, key: &str) -> Option<&'a str> {
+            match self {
+                Self::None => None,
+                Self::KeyValues(kvs) => par1_ir::geospatial::crs::lookup_kv(Some(kvs), key),
+                Self::Map(map) => map.get(key).map(String::as_str),
+            }
+        }
+    }
 
     /// Maps values of type `T` into a wrapped [`ColumnBuilder`] `B`.
     pub trait MapWrite<B, T: ?Sized> {
@@ -274,7 +309,16 @@ pub mod __rt {
         field: &'a IrField,
         column: &'a IrColumn,
     ) -> Result<MapReader<<M::Inner as ParquetValueRead<'a>>::Reader, M>> {
-        M::Inner::bind(field, column).map(MapReader::new)
+        bind_map_reader_with_metadata::<M>(field, column, BindMetadata::None)
+    }
+
+    /// Binds `M::Inner` with `metadata` and wraps its reader in [`MapReader`].
+    pub fn bind_map_reader_with_metadata<'a, M: MapRead<'a>>(
+        field: &'a IrField,
+        column: &'a IrColumn,
+        metadata: BindMetadata<'_>,
+    ) -> Result<MapReader<<M::Inner as ParquetValueRead<'a>>::Reader, M>> {
+        M::Inner::bind_with_metadata(field, column, metadata).map(MapReader::new)
     }
 
     impl<'a, R, M> ColumnReader<'a, M> for MapReader<R, M>
@@ -365,6 +409,18 @@ pub mod __rt {
         /// Binds child field readers against parallel fields and columns.
         fn bind_parts(fields: &'a [IrField], cols: &'a [IrColumn], len: usize) -> Result<Self>;
 
+        /// Binds child field readers against parallel fields and columns using
+        /// `metadata` to resolve `projjson:<key>` CRS references.
+        fn bind_parts_with_metadata(
+            fields: &'a [IrField],
+            cols: &'a [IrColumn],
+            len: usize,
+            metadata: BindMetadata<'_>,
+        ) -> Result<Self> {
+            let _ = metadata;
+            Self::bind_parts(fields, cols, len)
+        }
+
         /// Reads row `row` without repeating outer bounds checks.
         fn read_at(&self, row: usize) -> Result<T>;
     }
@@ -382,6 +438,18 @@ pub mod __rt {
     impl<'a, R> StructColumnReader<'a, R> {
         /// Binds a nested `Struct` column using `R`.
         pub fn bind<T>(field: &'a IrField, column: &'a IrColumn) -> Result<Self>
+        where
+            R: StructReader<'a, T>,
+        {
+            Self::bind_with_metadata::<T>(field, column, BindMetadata::None)
+        }
+
+        /// Binds a nested `Struct` column using `R` and file/batch `metadata`.
+        pub fn bind_with_metadata<T>(
+            field: &'a IrField,
+            column: &'a IrColumn,
+            metadata: BindMetadata<'_>,
+        ) -> Result<Self>
         where
             R: StructReader<'a, T>,
         {
@@ -411,7 +479,12 @@ pub mod __rt {
                 offset: column.offset(),
                 len: column.len(),
                 nulls: column.mask(),
-                inner: R::bind_parts(child_fields, child_cols, column.len())?,
+                inner: R::bind_parts_with_metadata(
+                    child_fields,
+                    child_cols,
+                    column.len(),
+                    metadata,
+                )?,
             })
         }
     }
@@ -794,6 +867,18 @@ pub trait ParquetValueRead<'a>: Sized {
 
     /// Binds `column` (described by `field`) once for a batch.
     fn bind(field: &'a IrField, column: &'a IrColumn) -> Result<Self::Reader>;
+
+    /// Binds `column` once for a batch using `metadata` to resolve
+    /// `projjson:<key>` CRS references on geospatial columns.
+    #[doc(hidden)]
+    fn bind_with_metadata(
+        field: &'a IrField,
+        column: &'a IrColumn,
+        metadata: __rt::BindMetadata<'_>,
+    ) -> Result<Self::Reader> {
+        let _ = metadata;
+        Self::bind(field, column)
+    }
 }
 
 /// Per-batch bound row reader yielding values of type `T`.
@@ -827,6 +912,17 @@ pub trait ParquetRead<'a>: ParquetSchema + Sized {
 
     /// Binds all required columns of `batch` once before reading rows.
     fn bind_batch(batch: &'a IrBatch) -> Result<Self::BatchReader>;
+
+    /// Binds all required columns of `batch` using `metadata` to resolve
+    /// `projjson:<key>` CRS references on geospatial columns.
+    #[doc(hidden)]
+    fn bind_batch_with_metadata(
+        batch: &'a IrBatch,
+        metadata: __rt::BindMetadata<'_>,
+    ) -> Result<Self::BatchReader> {
+        let _ = metadata;
+        Self::bind_batch(batch)
+    }
 }
 
 /// Iterator over the rows of a single bound [`IrBatch`].
@@ -970,9 +1066,20 @@ pub trait ParquetRowView: ParquetSchema + Sized {
 /// Binds `batch` once and returns an iterator over rows of type `T`.
 ///
 /// Works for both owned and zero-copy borrowed `#[derive(ParquetRead)]`
-/// structs.
+/// structs. Resolves `"projjson:<key>"` geospatial CRS references against
+/// `batch.schema().metadata()`; when a key is absent, the reference stays an
+/// opaque CRS string (matching only the identical `"projjson:<key>"` string
+/// and rejecting distinct references, inline PROJJSON, or CRS aliases).
 pub fn iter_batch<'a, T: ParquetRead<'a>>(batch: &'a IrBatch) -> Result<BatchRows<'a, T>> {
-    let reader = T::bind_batch(batch)?;
+    iter_batch_with_metadata(batch, __rt::BindMetadata::Map(batch.schema().metadata()))
+}
+
+#[cfg_attr(not(feature = "reader"), allow(dead_code))]
+pub(crate) fn iter_batch_with_metadata<'a, T: ParquetRead<'a>>(
+    batch: &'a IrBatch,
+    metadata: __rt::BindMetadata<'_>,
+) -> Result<BatchRows<'a, T>> {
+    let reader = T::bind_batch_with_metadata(batch, metadata)?;
     let len = reader.len();
     Ok(BatchRows {
         reader,
@@ -1310,15 +1417,58 @@ pub fn decimal_field<T: DecimalTarget, const P: u8, const S: i8>(name: &str) -> 
     IrField::new(name, T::decimal_type(P, S), T::NULLABLE)
 }
 
+/// Builds a `Geometry` [`IrField`] after checking `T: GeometryTarget` at
+/// compile time.
+#[doc(hidden)]
+#[must_use]
+pub fn geometry_field<T: GeometryTarget>(name: &str, crs: Option<&str>) -> IrField {
+    IrField::new(name, IrType::geometry(crs.map(str::to_owned)), T::NULLABLE)
+}
+
+/// Builds a `Geography` [`IrField`] after checking `T: GeographyTarget` at
+/// compile time.
+#[doc(hidden)]
+#[must_use]
+pub fn geography_field<T: GeographyTarget>(
+    name: &str,
+    crs: Option<&str>,
+    algorithm: Option<EdgeInterpolationAlgorithm>,
+) -> IrField {
+    IrField::new(
+        name,
+        IrType::geography(crs.map(str::to_owned), algorithm),
+        T::NULLABLE,
+    )
+}
+
 /// Verifies that `actual` matches `expected` when a field declares an explicit
 /// logical type annotation (unwrapping `Dictionary` value types).
 ///
 /// For `Timestamp`, matches on exact unit and UTC-adjustment semantics
 /// (non-empty timezone vs `None` / empty) because Parquet's native
 /// `LogicalType::Timestamp` records `isAdjustedToUTC: bool` rather than an
-/// IANA timezone name.
+/// IANA timezone name. For `Geometry` and `Geography`, delegates to
+/// `par1-ir`'s geospatial compatibility rules across variable-width binary
+/// layouts and `Dict` wrappers.
 #[doc(hidden)]
 pub fn check_expected_type(name: &str, expected: &IrType, actual: &IrType) -> Result<()> {
+    check_expected_type_with_metadata(name, expected, actual, __rt::BindMetadata::None)
+}
+
+/// Like [`check_expected_type`], using `metadata` to resolve `projjson:<key>`
+/// CRS references on geospatial columns.
+///
+/// Unresolved `projjson:<key>` references follow `par1-ir`'s `CanonicalCrs::Opaque`
+/// rule: identical unresolved reference strings compare equal, whereas distinct
+/// references, inline PROJJSON objects, and CRS aliases require metadata
+/// resolution to match.
+#[doc(hidden)]
+pub fn check_expected_type_with_metadata(
+    name: &str,
+    expected: &IrType,
+    actual: &IrType,
+    metadata: __rt::BindMetadata<'_>,
+) -> Result<()> {
     let mut inner = actual;
     while let IrType::Dict { value, .. } = inner {
         inner = value;
@@ -1333,6 +1483,18 @@ pub fn check_expected_type(name: &str, expected: &IrType, actual: &IrType) -> Re
             IrType::Decimal32(ep, es) | IrType::Decimal64(ep, es) | IrType::Decimal128(ep, es),
             IrType::Decimal32(ap, as_) | IrType::Decimal64(ap, as_) | IrType::Decimal128(ap, as_),
         ) => ep == ap && es == as_,
+        (IrType::Geometry(_, _) | IrType::Geography(_, _), _) => {
+            match (expected.geospatial_ref(), inner.geospatial_ref()) {
+                (Some(exp_geo), Some(act_geo)) => {
+                    par1_ir::geospatial::crs::geospatial_ref_compatible_with_lookup(
+                        exp_geo,
+                        act_geo,
+                        |key| metadata.lookup(key),
+                    )
+                }
+                _ => false,
+            }
+        }
         (e, a) => e == a,
     };
     if !matches {
@@ -1527,5 +1689,103 @@ mod tests {
         assert_eq!(with_leaf_id.path(), vec!["outer", "a"]);
         assert_eq!(with_leaf_id.field_id(), Some(11));
         assert!(!with_leaf_id.has_default());
+    }
+
+    #[test]
+    fn check_expected_type_with_metadata_validates_geospatial_crs_and_algorithms() {
+        use std::collections::BTreeMap;
+
+        use par1_format::metadata::KeyValue;
+        use par1_ir::schema::{BinaryLayout, DictKey};
+
+        let projjson_3857_a = r#"{"type":"ProjectedCRS","name":"WGS 84 / Pseudo-Mercator","id":{"authority":"EPSG","code":3857}}"#;
+        let projjson_3857_b = r#"{"id":{"code":3857,"authority":"EPSG"},"name":"WGS 84 / Pseudo-Mercator","type":"ProjectedCRS"}"#;
+        let projjson_4326 = r#"{"type":"GeographicCRS","id":{"authority":"EPSG","code":4326}}"#;
+
+        let kvs = [
+            KeyValue::new("local".to_owned(), Some(projjson_3857_a.to_owned())),
+            KeyValue::new("wgs84".to_owned(), Some(projjson_4326.to_owned())),
+        ];
+        let map = BTreeMap::from([
+            ("local".to_owned(), projjson_3857_a.to_owned()),
+            ("wgs84".to_owned(), projjson_4326.to_owned()),
+        ]);
+
+        // Layouts and dictionary wrappers match; CRS84 <-> EPSG:4326 aliases match.
+        let geom_default = IrType::geometry(None);
+        let geom_4326_view =
+            IrType::geometry_with_layout(BinaryLayout::BinaryView, Some("EPSG:4326".to_owned()));
+        let geom_4326_dict = IrType::dict(
+            DictKey::I32,
+            IrType::geometry_with_layout(BinaryLayout::LargeBinary, Some("OGC:CRS84".to_owned())),
+        );
+        check_expected_type("g", &geom_default, &geom_4326_view).unwrap();
+        check_expected_type("g", &geom_default, &geom_4326_dict).unwrap();
+
+        // projjson:<key> resolves through both KeyValues and Map metadata, and matches reordered PROJJSON.
+        let geom_proj_key = IrType::geometry(Some("projjson:local".to_owned()));
+        let geom_proj_inline = IrType::geometry(Some(projjson_3857_b.to_owned()));
+        check_expected_type_with_metadata(
+            "g",
+            &geom_proj_inline,
+            &geom_proj_key,
+            __rt::BindMetadata::KeyValues(&kvs),
+        )
+        .unwrap();
+        check_expected_type_with_metadata(
+            "g",
+            &geom_proj_inline,
+            &geom_proj_key,
+            __rt::BindMetadata::Map(&map),
+        )
+        .unwrap();
+        // Without metadata, unresolved projjson:<key> cannot match inline PROJJSON or default CRS.
+        assert!(matches!(
+            check_expected_type_with_metadata(
+                "g",
+                &geom_proj_inline,
+                &geom_proj_key,
+                __rt::BindMetadata::None,
+            )
+            .unwrap_err()
+            .kind(),
+            ParquetErrorKind::InvalidInput(_)
+        ));
+        check_expected_type_with_metadata(
+            "g",
+            &geom_default,
+            &IrType::geometry(Some("projjson:wgs84".to_owned())),
+            __rt::BindMetadata::KeyValues(&kvs),
+        )
+        .unwrap();
+
+        // Geography defaults omitted algorithm to SPHERICAL and rejects mismatches, Geometry, and plain Binary.
+        let geog_default = IrType::geography(None, None);
+        let geog_sph = IrType::geography_with_layout(
+            BinaryLayout::BinaryView,
+            Some("EPSG:4326".to_owned()),
+            Some(EdgeInterpolationAlgorithm::SPHERICAL),
+        );
+        let geog_karney = IrType::geography(None, Some(EdgeInterpolationAlgorithm::KARNEY));
+        check_expected_type("gg", &geog_default, &geog_sph).unwrap();
+
+        for (expected, actual) in [
+            (&geog_default, &geog_karney),
+            (&geog_default, &geom_default),
+            (&geom_default, &geog_default),
+            (&geom_default, &IrType::Binary),
+            (&geog_default, &IrType::BinaryView),
+            (&geom_default, &IrType::Utf8),
+            (
+                &geom_default,
+                &IrType::geometry(Some("EPSG:3857".to_owned())),
+            ),
+        ] {
+            let err = check_expected_type("col", expected, actual).unwrap_err();
+            assert!(
+                matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
+                "expected InvalidInput for expected={expected}, actual={actual}, got {err:?}"
+            );
+        }
     }
 }

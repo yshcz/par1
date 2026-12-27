@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::F16;
+use par1_format::geospatial::BoundingBox;
 
 use crate::ParquetListElement;
 use crate::pred::{ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue};
@@ -475,11 +476,125 @@ impl From<OpaqueCol> for ColumnSelector {
     }
 }
 
+/// A compile-time typed handle to a Parquet geospatial leaf column
+/// (`GEOMETRY` or `GEOGRAPHY`, `max_rep == 0`).
+///
+/// Generated on `<Struct>Cols` by `T::cols()` for [`crate::Geometry`],
+/// [`crate::Geography`], and byte fields annotated with
+/// `#[parquet(geometry)]` or `#[parquet(geography)]`. Exposes null checks and
+/// bounding-box intersection predicates without byte-order comparisons or
+/// string pattern operations:
+///
+/// ```compile_fail
+/// use par1_row::GeospatialCol;
+///
+/// let col = GeospatialCol::from_path(vec!["geom".into()]);
+/// let _ = col.eq(b"wkb".as_slice());
+/// ```
+///
+/// ```compile_fail
+/// use par1_row::GeospatialCol;
+///
+/// let col = GeospatialCol::from_path(vec!["geom".into()]);
+/// let _ = col.like(b"%");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeospatialCol {
+    key: FieldKey,
+}
+
+impl GeospatialCol {
+    /// Creates a handle referencing a geospatial column by Parquet path
+    /// segments.
+    #[must_use]
+    pub fn from_path(path: Vec<String>) -> Self {
+        Self {
+            key: FieldKey::Path(path),
+        }
+    }
+
+    /// Creates a handle referencing a geospatial column by Parquet `field_id`.
+    #[must_use]
+    pub fn from_field_id(field_id: i32) -> Self {
+        Self {
+            key: FieldKey::FieldId(field_id),
+        }
+    }
+
+    /// Creates a handle referencing a geospatial column by step-by-step path
+    /// segments and per-level `field_id`s.
+    #[must_use]
+    pub fn from_steps(steps: Vec<ColumnStep>) -> Self {
+        Self {
+            key: FieldKey::from_steps(steps),
+        }
+    }
+
+    /// Returns the Parquet path segments if addressed purely by name path.
+    #[must_use]
+    pub fn path(&self) -> Option<&[String]> {
+        self.key.path()
+    }
+
+    /// Returns the leaf's Parquet `field_id` if one is configured.
+    #[must_use]
+    pub fn field_id(&self) -> Option<i32> {
+        self.key.field_id()
+    }
+
+    /// Returns the step-by-step path if addressed via `field_id` steps.
+    #[must_use]
+    pub fn steps(&self) -> Option<&[ColumnStep]> {
+        self.key.steps()
+    }
+
+    /// Converts this column handle into a [`ColumnSelector`].
+    #[must_use]
+    pub fn selector(&self) -> ColumnSelector {
+        self.key.selector()
+    }
+
+    /// Matches rows where this column is NULL.
+    #[must_use]
+    pub fn is_null(&self) -> ColumnCondition {
+        ColumnCondition::new(self.selector(), Predicate::IsNull)
+    }
+
+    /// Matches rows where this column is not NULL.
+    #[must_use]
+    pub fn is_not_null(&self) -> ColumnCondition {
+        ColumnCondition::new(self.selector(), Predicate::IsNotNull)
+    }
+
+    /// Matches rows whose WKB geometry or geography bounding box may intersect
+    /// `bbox` (evaluated in the column's CRS, using planar or geodesic
+    /// semantics according to the column's geospatial type).
+    #[must_use]
+    pub fn bbox_intersects(&self, bbox: BoundingBox) -> ColumnCondition {
+        self.selector().bbox_intersects(bbox)
+    }
+}
+
+impl From<&GeospatialCol> for ColumnSelector {
+    fn from(col: &GeospatialCol) -> Self {
+        col.selector()
+    }
+}
+
+impl From<GeospatialCol> for ColumnSelector {
+    fn from(col: GeospatialCol) -> Self {
+        col.selector()
+    }
+}
+
 /// Maps a Rust field type to the handle type exposed on `<Struct>Cols`.
 ///
 /// - Primitives, strings (`String`, `&str`), binary buffers (`Vec<u8>`,
 ///   `&[u8]`, `bytes::Bytes`, `[u8; N]`), derived unit enums, and enabled
 ///   `uuid::Uuid` / `jiff` / `chrono` types resolve to [`Col`].
+/// - Geospatial wrappers ([`crate::Geometry`], [`crate::Geography`]) and
+///   fields annotated with `#[parquet(geometry)]` or `#[parquet(geography)]`
+///   resolve to [`GeospatialCol`].
 /// - Derived nested named structs resolve to their generated `<Inner>Cols`.
 /// - `Option<T>` and `#[parquet(transparent)]` tuple structs delegate to their
 ///   inner type's `Handle`.
