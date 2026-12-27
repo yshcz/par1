@@ -66,7 +66,7 @@ impl LeafColumn {
         let rows = data.len();
         let leaves = shred_column_with_mode(
             &ir_field,
-            ArrayInput::new(&data),
+            ArrayInput::with_ir_type(&data, ir_field.data_type()),
             ShredMode::DeferRequiredNulls,
         )?;
         let mut arrow_types = Vec::with_capacity(leaves.len());

@@ -238,5 +238,11 @@ mod tests {
             adapter::ColumnEncoder::write;
         let _: fn(&_, &_) -> Result<Vec<LeafColumn>> = LeafColumn::compute;
         let _: fn(&LeafColumn) -> Option<&Arc<Levels>> = LeafColumn::levels;
+        type GeoStatsFn =
+            fn(&adapter::ColumnDescriptor) -> Option<Box<dyn adapter::GeoStatsAccumulator>>;
+        let _: fn(adapter::WriteOptions, GeoStatsFn) -> adapter::WriteOptions =
+            adapter::WriteOptions::with_geo_stats::<GeoStatsFn>;
+        let _: fn(&adapter::WriteOptions) -> bool = adapter::WriteOptions::has_custom_geo_stats;
+        let _: Option<&dyn adapter::GeoStatsAccumulator> = None;
     }
 }

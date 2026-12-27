@@ -23,7 +23,8 @@ pub use par1_writer::options::{
     DataPageVersion, DeltaBinaryPackedOptions, StatisticsLevel,
 };
 use par1_writer::{
-    ColumnPath, Compression, Encoding, KeyValue, Result, SchemaDescriptor, SortingColumn,
+    ColumnDescriptor, ColumnPath, Compression, Encoding, GeoStatsAccumulator, KeyValue, Result,
+    SchemaDescriptor, SortingColumn,
 };
 
 /// Options for [`ParquetWriter`](super::ParquetWriter),
@@ -204,6 +205,11 @@ impl WriteOptions {
     }
 
     /// Appends a single key-value entry to the file footer metadata.
+    ///
+    /// For geospatial columns declaring `"projjson:<key>"` CRS references,
+    /// initial metadata provided here (or via [`Self::with_key_value_metadata`])
+    /// is the sole source used to resolve those keys during writing; incoming
+    /// `RecordBatch` schema metadata is not consulted.
     pub fn with_metadata(mut self, key: impl Into<String>, value: Option<String>) -> Self {
         self.native = self.native.with_metadata(key, value);
         self
@@ -253,6 +259,24 @@ impl WriteOptions {
     /// order.
     pub fn with_parquet_schema(mut self, schema: SchemaDescriptor) -> Self {
         self.native = self.native.with_parquet_schema(schema);
+        self
+    }
+
+    /// Sets a custom constructor for per-column-chunk
+    /// [`GeospatialStatistics`](super::GeospatialStatistics) on `GEOMETRY` and
+    /// `GEOGRAPHY` columns.
+    ///
+    /// When unset, `par1` computes ISO WKB bounding boxes and geometry type
+    /// codes for `GEOMETRY` columns using
+    /// [`WkbGeometryBounder`](par1_ir::geospatial::WkbGeometryBounder) and
+    /// omits geospatial statistics for `GEOGRAPHY` columns. Returning `None`
+    /// from `builder` omits geospatial statistics for that column. Ignored for
+    /// columns with [`StatisticsLevel::None`].
+    pub fn with_geo_stats<F>(mut self, builder: F) -> Self
+    where
+        F: Fn(&ColumnDescriptor) -> Option<Box<dyn GeoStatsAccumulator>> + Send + Sync + 'static,
+    {
+        self.native = self.native.with_geo_stats(builder);
         self
     }
 
@@ -435,6 +459,12 @@ impl WriteOptions {
         self.native.parquet_schema()
     }
 
+    /// Whether a custom geospatial statistics accumulator constructor is
+    /// configured via [`Self::with_geo_stats`].
+    pub fn has_custom_geo_stats(&self) -> bool {
+        self.native.has_custom_geo_stats()
+    }
+
     /// File-wide default [`ColumnOptions`].
     pub fn column_defaults(&self) -> &ColumnOptions {
         self.native.column_defaults()
@@ -552,6 +582,10 @@ impl WriteOptions {
         if self.embed_arrow_schema {
             let kvs = native.key_value_metadata();
             let mut metadata = (!kvs.is_empty()).then(|| kvs.to_vec());
+            #[cfg(feature = "ipc")]
+            if let Some(entries) = &mut metadata {
+                entries.retain(|kv| kv.key() != crate::schema::ARROW_SCHEMA_META_KEY);
+            }
             embed_arrow_schema(schema, &mut metadata);
             native = native.with_replaced_key_value_metadata(metadata.unwrap_or_default());
         }
