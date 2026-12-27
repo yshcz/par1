@@ -6,24 +6,27 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_format::errors::{ParquetError, Result};
-use par1_format::types::{PhysicalType, TimeUnit as FormatTimeUnit};
+use par1_format::types::{LogicalType, PhysicalType, TimeUnit as FormatTimeUnit};
 use par1_ir::column::Int256;
+use par1_ir::geospatial::{GeospatialRef, validate_query_bbox};
 use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 
 use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
 use super::super::{Predicate, ScalarValue};
 use super::bind_float::{bind_float16, bind_float32, bind_float64};
-use super::bound::{bind_bound, string_pred_invalid};
+use super::bound::{bbox_pred_invalid, bind_bound, string_pred_invalid};
 use super::{
     BytesPred, CmpPred, CompiledPredKind, MS_PER_DAY, OrdPred, TypedPred, fixed_byte_width,
 };
 
-/// Binds a [`Predicate`] to `val_ty` (with optional Parquet `physical` type
-/// for `INT32 DATE -> Date64` day-domain narrowing), performing `IsNull` /
-/// `IsNotNull` folding and NULL-aware constant folding.
+/// Binds a [`Predicate`] to `val_ty` (with optional Parquet `physical` and
+/// `logical_type` metadata for `INT32 DATE -> Date64` narrowing and geospatial
+/// columns), performing `IsNull` / `IsNotNull` folding and NULL-aware constant
+/// folding.
 pub(super) fn bind_predicate(
     val_ty: &IrType,
     physical: Option<PhysicalType>,
+    logical_type: Option<&LogicalType>,
     predicate: &Predicate,
     null_allowed: bool,
 ) -> Result<CompiledPredKind> {
@@ -44,9 +47,27 @@ pub(super) fn bind_predicate(
                 CompiledPredKind::IsNotNull
             });
         }
+        Predicate::BboxIntersects(bbox) => {
+            if physical.is_some_and(|p| p != PhysicalType::BYTE_ARRAY)
+                || val_ty.binary_layout().is_none()
+            {
+                return Err(bbox_pred_invalid());
+            }
+            let Some(kind) = logical_type
+                .and_then(GeospatialRef::from_logical_type)
+                .or_else(|| val_ty.geospatial_ref())
+                .map(GeospatialRef::kind)
+            else {
+                return Err(bbox_pred_invalid());
+            };
+            validate_query_bbox(bbox)?;
+            return Ok(CompiledPredKind::Value {
+                pred: TypedPred::Bytes(BytesPred::BboxIntersects { bbox: *bbox, kind }),
+                null_allowed,
+            });
+        }
         _ => {}
     }
-
     match val_ty {
         IrType::Null => Ok(if null_allowed {
             CompiledPredKind::AlwaysTrue

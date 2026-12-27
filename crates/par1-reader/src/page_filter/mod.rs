@@ -290,12 +290,12 @@ fn plain_bytes_mode(physical: PhysicalType, target: &IrType, utf8: Utf8Mode) -> 
     if physical != PhysicalType::BYTE_ARRAY {
         return None;
     }
-    match target {
-        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => {
-            (utf8 == Utf8Mode::Strict).then_some(true)
-        }
-        IrType::Binary | IrType::LargeBinary | IrType::BinaryView => Some(false),
-        _ => None,
+    if target.is_utf8() {
+        (utf8 == Utf8Mode::Strict).then_some(true)
+    } else if target.binary_layout().is_some() {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -311,11 +311,11 @@ fn raw_dict_bytes_policy(
         IrType::Dict { value, .. } => value.as_ref(),
         other => other,
     };
-    match value_type {
-        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => {
-            Some(Utf8Policy::from_mode(true, utf8))
-        }
-        IrType::Binary | IrType::LargeBinary | IrType::BinaryView => Some(Utf8Policy::Binary),
-        _ => None,
+    if value_type.is_utf8() {
+        Some(Utf8Policy::from_mode(true, utf8))
+    } else if value_type.binary_layout().is_some() {
+        Some(Utf8Policy::Binary)
+    } else {
+        None
     }
 }

@@ -12,6 +12,14 @@ pub(super) fn string_pred_invalid() -> ParquetError {
     )
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn bbox_pred_invalid() -> ParquetError {
+    ParquetError::invalid_input(
+        "BboxIntersects is only valid on binary geospatial columns (GEOMETRY, GEOGRAPHY, or geoarrow.wkb)",
+    )
+}
+
 /// A bound of a [`Predicate::Range`](super::super::Predicate::Range) with its
 /// scalar read by `scalar`.
 pub(super) fn bind_bound<T>(

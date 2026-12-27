@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{ConvertedType, PhysicalType, SortOrder};
+use par1_format::types::{ConvertedType, LogicalType, PhysicalType, SortOrder};
 use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrField, IrSchema, IrType, ParquetField, ParquetFieldKind};
 
@@ -280,7 +280,7 @@ pub(crate) fn compile_virtual_pred(
     target: VirtualColumnKind,
     pred: &Predicate,
 ) -> Result<CompiledVirtualPred> {
-    let kind = match bind_predicate(&IrType::Int64, None, pred, false)? {
+    let kind = match bind_predicate(&IrType::Int64, None, None, pred, false)? {
         CompiledPredKind::AlwaysTrue | CompiledPredKind::IsNotNull => VirtualPredKind::AlwaysTrue,
         CompiledPredKind::AlwaysFalse | CompiledPredKind::IsNull => VirtualPredKind::AlwaysFalse,
         CompiledPredKind::Value {
@@ -632,6 +632,7 @@ pub(crate) fn compile_pred(
     let kind = bind_predicate(
         target.value_type(),
         Some(descriptor.physical_type()),
+        descriptor.logical_type(),
         pred,
         null_allowed,
     )?;
@@ -658,6 +659,22 @@ fn compute_caps(
 ) -> PruneCaps {
     let val_ty = target.value_type();
     let physical = descriptor.physical_type();
+
+    // Geospatial bounding-box predicates use column-chunk `GeospatialStatistics`
+    // rather than ordered min/max or Bloom filters, so they remain eligible for
+    // `geo_bbox` pruning even though `GEOMETRY`/`GEOGRAPHY` have `SortOrder::UNDEFINED`.
+    if matches!(typed, TypedPred::Bytes(BytesPred::BboxIntersects { .. })) {
+        let geo_bbox = target.lossy.is_none()
+            && physical == PhysicalType::BYTE_ARRAY
+            && matches!(
+                descriptor.logical_type(),
+                Some(LogicalType::Geometry(_) | LogicalType::Geography(_))
+            );
+        return PruneCaps {
+            geo_bbox,
+            ..PruneCaps::NONE
+        };
+    }
 
     // Lossy targets (INT96 sub-unit truncation, INTERVAL narrowing),
     // INT96 (even Nanosecond), and SortOrder::UNDEFINED (GEOMETRY, GEOGRAPHY,
@@ -712,7 +729,8 @@ fn compute_caps(
             BytesPred::EndsWith(_)
             | BytesPred::Contains(_)
             | BytesPred::NotContains(_)
-            | BytesPred::Like(_) => {
+            | BytesPred::Like(_)
+            | BytesPred::BboxIntersects { .. } => {
                 return PruneCaps::NONE;
             }
             BytesPred::StartsWith(_) => {
@@ -749,6 +767,7 @@ fn compute_caps(
         stats_order,
         stats_eq,
         bloom,
+        geo_bbox: false,
         domain_guard,
     }
 }
