@@ -619,6 +619,15 @@ fn unwrap_write_field(
     })
 }
 
+/// Peels `RunEndEncoded` wrappers from `field` using the writer schema policy
+/// and returns the unwrapped Arrow data type together with the outermost field
+/// carrying `ARROW:extension:name` (including REE-hoisted inner value fields).
+#[cfg(feature = "writer")]
+pub(crate) fn unwrap_write_field_ext(field: &ArrowField) -> Result<(&A, Option<&ArrowField>)> {
+    let unwrapped = unwrap_write_field(field, Policy::Write, MAX_TYPE_DEPTH)?;
+    Ok((unwrapped.data_type, unwrapped.ext_field))
+}
+
 fn unwrap_write_type(mut data: &A, policy: Policy, mut rem: usize) -> Result<(&A, usize)> {
     if policy.is_write() {
         while let A::RunEndEncoded(_, values) = data {

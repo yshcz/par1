@@ -13,7 +13,7 @@
 //! |---|---|
 //! | [`ParquetWriter`] | Synchronous writer to any [`std::io::Write`] sink |
 //! | [`AsyncParquetWriter`] | Runtime-agnostic async writer to any [`AsyncWriteSink`] (such as `par1-object-store`) |
-//! | [`WriteOptions`] / [`ColumnOptions`] | Compression, encoding, data page version, row-group limits, statistics, page indexes, and Bloom filters |
+//! | [`WriteOptions`] / [`ColumnOptions`] | Compression, encoding, data page version, row-group limits, statistics, geospatial statistics accumulators, page indexes, and Bloom filters |
 //! | [`ColumnEncoder`] / [`LeafColumn`] | Column-parallel encoding across worker threads into [`EncodedChunk`]s |
 //! | [`RowGroupWriter`] / [`AsyncRowGroupWriter`] | Scoped row-group assembly from pre-encoded [`EncodedChunk`]s |
 //!
@@ -114,12 +114,14 @@ pub use options::{
     DeltaBinaryPackedOptions, StatisticsLevel, WriteOptions,
 };
 pub use par1_writer::file;
+pub use par1_writer::geospatial;
 pub use par1_writer::io;
 pub use par1_writer::{
-    AsyncWriteSink, BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnPath, Compression,
-    CompressionCodec, DecodedFooter, EncodedChunk, Encoding, FileMetadata, FileProperties,
-    GzipLevel, KeyValue, PageIndexSet, ParquetError, Result, RowGroupMetadata, SchemaDescriptor,
-    SortingColumn, WriteFuture, WriteMetrics, ZstdLevel,
+    AsyncWriteSink, BoundingBox, BrotliLevel, ColumnCloseResult, ColumnDescriptor, ColumnPath,
+    Compression, CompressionCodec, DecodedFooter, EncodedChunk, Encoding, FileMetadata,
+    FileProperties, GeoStatsAccumulator, GeospatialStatistics, GzipLevel, KeyValue, PageIndexSet,
+    ParquetError, Result, RowGroupMetadata, SchemaDescriptor, SortingColumn, WriteFuture,
+    WriteMetrics, ZstdLevel,
 };
 
 fn check_batch_schema(expected: &Schema, batch: &RecordBatch) -> Result<()> {
@@ -130,10 +132,16 @@ fn check_batch_schema(expected: &Schema, batch: &RecordBatch) -> Result<()> {
             batch.num_columns(),
         )));
     }
-    for (field, column) in expected.fields().iter().zip(batch.columns()) {
+    for ((field, batch_field), column) in expected
+        .fields()
+        .iter()
+        .zip(batch.schema_ref().fields())
+        .zip(batch.columns())
+    {
         if !types_compatible(field.data_type(), column.data_type()) {
             return Err(incompatible(field, column.data_type()));
         }
+        input::check_field_extensions(batch_field)?;
     }
     Ok(())
 }
@@ -144,22 +152,36 @@ fn shred_batch(
     batch: &RecordBatch,
     out: &mut Vec<WriteLeaf>,
 ) -> Result<()> {
-    if !std::ptr::eq(expected_arrow, batch.schema_ref().as_ref()) {
+    let same_schema = std::ptr::eq(expected_arrow, batch.schema_ref().as_ref());
+    if !same_schema {
         check_batch_schema(expected_arrow, batch)?;
     }
     out.clear();
     let rows = batch.num_rows();
-    for (field, column) in expected_ir.fields().iter().zip(batch.columns()) {
+    let batch_fields = batch.schema_ref().fields();
+    for ((field, batch_field), column) in expected_ir
+        .fields()
+        .iter()
+        .zip(batch_fields.iter())
+        .zip(batch.columns())
+    {
         let data = column.to_data();
         if data.len() != rows {
             return Err(ParquetError::invalid_input(
                 "Column length does not match batch row count",
             ));
         }
-        shred_column_into(field, ArrayInput::new(&data), rows, out)?;
+        let input = if same_schema {
+            ArrayInput::with_ir_type(&data, field.data_type())
+        } else {
+            ArrayInput::with_field(&data, batch_field.as_ref())
+        };
+        shred_column_into(field, input, rows, out)?;
     }
     Ok(())
 }
+
+const EMBEDDED_ARROW_SCHEMA_MUTATION_ERROR: &str = "Cannot append 'ARROW:schema' metadata after writer creation when embed_arrow_schema is enabled; disable embed_arrow_schema to supply custom Arrow schema metadata";
 
 /// Synchronous Parquet writer encoding `arrow-rs` [`RecordBatch`] values or
 /// pre-encoded [`EncodedChunk`]s to any [`std::io::Write`] sink.
@@ -185,6 +207,17 @@ fn shred_batch(
 ///   internal encoder buffers are allocated. Call [`Self::flush_row_group`]
 ///   before switching from buffered rows to pre-encoded chunks.
 ///
+/// # Geospatial CRS metadata
+///
+/// Any `"projjson:<key>"` CRS reference on the writer schema or incoming
+/// batches is resolved exclusively against this writer's initial file metadata
+/// ([`WriteOptions::with_metadata`]), never against incoming batch schema
+/// metadata. The writer does not reproject coordinates; callers combining
+/// batches from multiple sources are responsible for keeping shared
+/// `"projjson:<key>"` definitions consistent. Pre-encoded [`EncodedChunk`]s
+/// retain the resolved geospatial type established by their encoder and are
+/// checked against the destination file when appended.
+///
 /// # Error handling
 ///
 /// Schema mismatches or attempts to append chunks while rows are buffered
@@ -194,6 +227,8 @@ pub struct ParquetWriter<W> {
     inner: par1_writer::ParquetWriter<W>,
     schema: SchemaRef,
     leaves: Vec<WriteLeaf>,
+    arrow_schema_embedded: bool,
+    arrow_schema_mutation_error: Option<&'static str>,
 }
 
 impl<W> fmt::Debug for ParquetWriter<W> {
@@ -221,12 +256,15 @@ impl<W: Write> ParquetWriter<W> {
     /// I/O.
     pub fn try_new_with(sink: W, schema: SchemaRef, options: WriteOptions) -> Result<Self> {
         let ir = ir_schema(&schema)?;
+        let arrow_schema_embedded = cfg!(feature = "ipc") && options.embed_arrow_schema();
         let native_options = options.into_native_for_schema(&schema, &ir)?;
         let inner = par1_writer::ParquetWriter::try_new_with(sink, Arc::new(ir), native_options)?;
         Ok(Self {
             inner,
             schema,
             leaves: Vec::new(),
+            arrow_schema_embedded,
+            arrow_schema_mutation_error: None,
         })
     }
 
@@ -267,7 +305,20 @@ impl<W: Write> ParquetWriter<W> {
 
     /// Appends a key-value pair to the file footer unless the writer has
     /// failed.
+    ///
+    /// Keys referenced by a geospatial `"projjson:<key>"` CRS — and
+    /// `ARROW:schema` when [`WriteOptions::embed_arrow_schema`] is enabled
+    /// with the `ipc` feature — are frozen at writer creation; appending one
+    /// here causes [`Self::finish`] to fail with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn append_metadata(&mut self, key: impl Into<String>, value: Option<String>) {
+        let key = key.into();
+        if self.arrow_schema_embedded && key == crate::schema::ARROW_SCHEMA_META_KEY {
+            if self.inner.check_open().is_ok() && self.arrow_schema_mutation_error.is_none() {
+                self.arrow_schema_mutation_error = Some(EMBEDDED_ARROW_SCHEMA_MUTATION_ERROR);
+            }
+            return;
+        }
         self.inner.append_metadata(key, value);
     }
 
@@ -335,6 +386,10 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
     pub fn finish(self) -> Result<FileMetadata> {
+        self.inner.check_open()?;
+        if let Some(err) = self.arrow_schema_mutation_error {
+            return Err(ParquetError::invalid_input(err));
+        }
         self.inner.finish()
     }
 
@@ -345,6 +400,10 @@ impl<W: Write> ParquetWriter<W> {
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
     pub fn finish_into_inner(self) -> Result<(FileMetadata, W)> {
+        self.inner.check_open()?;
+        if let Some(err) = self.arrow_schema_mutation_error {
+            return Err(ParquetError::invalid_input(err));
+        }
         self.inner.finish_into_inner()
     }
 }
@@ -396,6 +455,17 @@ impl<W: Write> RowGroupWriter<'_, W> {
 /// [`Self::flush_row_group`] to close one early or before switching from
 /// buffered writes to pre-encoded chunks.
 ///
+/// # Geospatial CRS metadata
+///
+/// Any `"projjson:<key>"` CRS reference on the writer schema or incoming
+/// batches is resolved exclusively against this writer's initial file metadata
+/// ([`WriteOptions::with_metadata`]), never against incoming batch schema
+/// metadata. The writer does not reproject coordinates; callers combining
+/// batches from multiple sources are responsible for keeping shared
+/// `"projjson:<key>"` definitions consistent. Pre-encoded [`EncodedChunk`]s
+/// retain the resolved geospatial type established by their encoder and are
+/// checked against the destination file when appended.
+///
 /// # Errors and cancellation
 ///
 /// Schema mismatches or mode-mixing errors leave the writer open. A sink error
@@ -411,6 +481,8 @@ pub struct AsyncParquetWriter<W> {
     inner: par1_writer::AsyncParquetWriter<W>,
     schema: SchemaRef,
     leaves: Vec<WriteLeaf>,
+    arrow_schema_embedded: bool,
+    arrow_schema_mutation_error: Option<&'static str>,
 }
 
 impl<W> fmt::Debug for AsyncParquetWriter<W> {
@@ -438,6 +510,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     /// Returns an error for invalid options or unsupported schemas.
     pub fn try_new_with(sink: W, schema: SchemaRef, options: WriteOptions) -> Result<Self> {
         let ir = ir_schema(&schema)?;
+        let arrow_schema_embedded = cfg!(feature = "ipc") && options.embed_arrow_schema();
         let native_options = options.into_native_for_schema(&schema, &ir)?;
         let inner =
             par1_writer::AsyncParquetWriter::try_new_with(sink, Arc::new(ir), native_options)?;
@@ -445,6 +518,8 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
             inner,
             schema,
             leaves: Vec::new(),
+            arrow_schema_embedded,
+            arrow_schema_mutation_error: None,
         })
     }
 
@@ -485,7 +560,20 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
 
     /// Appends a key-value pair to the file footer unless the writer has
     /// failed.
+    ///
+    /// Keys referenced by a geospatial `"projjson:<key>"` CRS — and
+    /// `ARROW:schema` when [`WriteOptions::embed_arrow_schema`] is enabled
+    /// with the `ipc` feature — are frozen at writer creation; appending one
+    /// here causes [`Self::finish`] to fail with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn append_metadata(&mut self, key: impl Into<String>, value: Option<String>) {
+        let key = key.into();
+        if self.arrow_schema_embedded && key == crate::schema::ARROW_SCHEMA_META_KEY {
+            if self.inner.check_open().is_ok() && self.arrow_schema_mutation_error.is_none() {
+                self.arrow_schema_mutation_error = Some(EMBEDDED_ARROW_SCHEMA_MUTATION_ERROR);
+            }
+            return;
+        }
         self.inner.append_metadata(key, value);
     }
 
@@ -562,6 +650,12 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
     pub async fn finish(self) -> Result<FileMetadata> {
+        if let Some(err) = self.arrow_schema_mutation_error
+            && self.inner.check_open().is_ok()
+        {
+            let _ = self.inner.abort().await;
+            return Err(ParquetError::invalid_input(err));
+        }
         self.inner.finish().await
     }
 
@@ -573,6 +667,12 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
     pub async fn finish_into_inner(self) -> Result<(FileMetadata, W)> {
+        if let Some(err) = self.arrow_schema_mutation_error
+            && self.inner.check_open().is_ok()
+        {
+            let _ = self.inner.abort().await;
+            return Err(ParquetError::invalid_input(err));
+        }
         self.inner.finish_into_inner().await
     }
 
@@ -724,12 +824,17 @@ impl ColumnEncoder {
 
 const _: () = {
     const fn assert_send<T: Send>() {}
+    const fn assert_sync<T: Sync>() {}
     const fn assert_clone<T: Clone>() {}
+    const fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
 
     assert_send::<ColumnEncoder>();
     assert_send::<ParquetWriter<Vec<u8>>>();
     assert_send::<AsyncParquetWriter<Vec<u8>>>();
     assert_send::<AsyncParquetWriter<Box<dyn AsyncWriteSink>>>();
+    assert_send::<WriteOptions>();
+    assert_sync::<WriteOptions>();
+    assert_unwind_safe::<WriteOptions>();
     assert_clone::<WriteOptions>();
 };
 
