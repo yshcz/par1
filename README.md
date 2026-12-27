@@ -50,8 +50,9 @@ The project is in early development. Public APIs may change.
 - [x] Plain, dictionary, RLE, delta, and byte-stream-split encodings
 - [x] Snappy, ZSTD, LZ4, GZIP, and Brotli compression
 - [x] Runtime SIMD dispatch (AVX2/BMI2 on x86_64, NEON on aarch64)
+- [x] Geometry and Geography logical types, geospatial statistics, and bounding-box pruning
 - [ ] ALP floating-point encoding
-- [ ] Variant, Geometry/Geography
+- [ ] Variant
 - [ ] Parquet Modular Encryption
 
 ## Quick start

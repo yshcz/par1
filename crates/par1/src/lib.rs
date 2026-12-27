@@ -202,7 +202,7 @@
 //! separate [`par1-arrow`] and [`par1-object-store`] crates rather than
 //! feature flags on `par1`.
 //!
-//! Parquet Modular Encryption, `ALP`, Variant, Geometry, Geography, and
+//! Parquet Modular Encryption, `ALP`, Variant, and
 //! content-defined chunking are currently unsupported.
 //!
 //! # Modules
@@ -247,6 +247,7 @@
 pub use par1_compress as compress;
 pub use par1_format as format;
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
+pub use par1_format::geospatial::{BoundingBox, GeospatialStatistics};
 pub use par1_io as io;
 pub use par1_io::{AsyncReadAt, AsyncWriteSink, IoFuture, IoHints, ReadAt, WriteFuture};
 pub use par1_ir as ir;
@@ -277,9 +278,9 @@ pub use writer::{
     AsyncParquetWriter, AsyncRowGroupWriter, BloomFilterOptions, BloomFilterPosition, BrotliLevel,
     ColumnCloseResult, ColumnDescriptor, ColumnEncoder, ColumnOptions, ColumnPath, Compression,
     CompressionCodec, DataPageVersion, DecodedFooter, DeltaBinaryPackedOptions, EncodedChunk,
-    Encoding, FileMetadata, FileProperties, GzipLevel, KeyValue, PageIndexSet, ParquetWriter,
-    RowGroupMetadata, RowGroupWriter, SchemaDescriptor, SortingColumn, StatisticsLevel, WriteLeaf,
-    WriteMetrics, WriteOptions, ZstdLevel,
+    Encoding, FileMetadata, FileProperties, GeoStatsAccumulator, GzipLevel, KeyValue, PageIndexSet,
+    ParquetWriter, RowGroupMetadata, RowGroupWriter, SchemaDescriptor, SortingColumn,
+    StatisticsLevel, WriteLeaf, WriteMetrics, WriteOptions, ZstdLevel,
 };
 // The reader.
 #[cfg(feature = "reader")]
@@ -292,6 +293,8 @@ pub use reader::{
     ParquetScan, PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder, ScanMetrics,
     ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex,
     StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
+    geography_bbox_may_intersect, geometry_bbox_may_intersect, prune_row_groups_by_bbox,
+    row_group_may_match_bbox,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -316,6 +319,8 @@ mod tests {
         let _: fn(Opts, BloomFilterPosition) -> Opts = Opts::with_bloom_filter_position;
         let _: fn(Opts, Vec<SortingColumn>) -> Opts = Opts::with_sorting_columns;
         let _: fn(Opts, SchemaDescriptor) -> Opts = Opts::with_parquet_schema;
+        type GeoStatsFn = fn(&ColumnDescriptor) -> Option<Box<dyn GeoStatsAccumulator>>;
+        let _: fn(Opts, GeoStatsFn) -> Opts = Opts::with_geo_stats::<GeoStatsFn>;
         let _: fn(Opts, Col) -> Opts = Opts::with_column_defaults;
         let _: fn(Opts, ColumnPath, Col) -> Opts = Opts::with_column;
         let _: fn(Opts, Encoding) -> Opts = Opts::with_encoding;
@@ -327,6 +332,8 @@ mod tests {
         let _: fn(&Opts) -> BloomFilterPosition = Opts::bloom_filter_position;
         let _: fn(&Opts) -> &[KeyValue] = Opts::key_value_metadata;
         let _: fn(&Opts) -> &[SortingColumn] = Opts::sorting_columns;
+        let _: fn(&Opts) -> bool = Opts::has_custom_geo_stats;
+        let _: Option<&dyn GeoStatsAccumulator> = None;
         let _: fn(&Opts, &ColumnPath) -> usize = Opts::column_data_page_bytes;
         let _: fn(&Opts, &ColumnPath) -> Option<Encoding> = Opts::column_encoding;
         let _: fn(&Opts, &ColumnPath) -> Compression = Opts::column_compression;
@@ -549,5 +556,21 @@ mod reader_tests {
             reader::RowGroupChunksIter<'_>,
         )> = None;
         let _ = reader::check_bloom_filter;
+        let _: fn(&BoundingBox, &BoundingBox) -> bool = geometry_bbox_may_intersect;
+        let _: fn(&BoundingBox, &BoundingBox) -> bool = geography_bbox_may_intersect;
+        let _: fn(
+            &ColumnChunk<'_>,
+            &format::schema::ColumnDescriptor,
+            &BoundingBox,
+            bool,
+        ) -> Result<bool> = row_group_may_match_bbox;
+        let _: fn(&ParquetFile, &'static str, &BoundingBox, bool) -> Result<Vec<bool>> =
+            prune_row_groups_by_bbox;
+        type GeoStatsList = Vec<Option<GeospatialStatistics>>;
+        let _: fn(&StatisticsConverter<'_>, &[usize]) -> Result<GeoStatsList> =
+            |c, rgs| c.row_group_geospatial_statistics(rgs);
+        type BboxKeepFn =
+            for<'a> fn(&StatisticsConverter<'a>, &[usize], &BoundingBox, bool) -> Result<Vec<bool>>;
+        let _: BboxKeepFn = |c, rgs, q, n| c.row_group_bbox_may_intersect(rgs, q, n);
     }
 }
