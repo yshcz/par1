@@ -1,11 +1,12 @@
 //! Arrow-typed metadata pruning helpers for custom row-group and page
 //! skipping.
 //!
-//! Extract row-group and page min/max, null-count, distinct-count, and
-//! page-row-count statistics as Arrow arrays with [`StatisticsConverter`]
-//! under a chosen [`StatisticsTrustPolicy`], or probe loaded Split Block Bloom
-//! Filters with [`check_bloom_filter`]. Pass the surviving row groups and
-//! optional per-row-group selections into
+//! Extract row-group and page min/max, null-count, distinct-count,
+//! page-row-count, and geospatial statistics with [`StatisticsConverter`]
+//! under a chosen [`StatisticsTrustPolicy`], prune geospatial row groups via
+//! [`prune_row_groups_by_bbox`] and [`row_group_may_match_bbox`], or probe
+//! loaded Split Block Bloom Filters with [`check_bloom_filter`]. Pass the
+//! surviving row groups and optional per-row-group selections into
 //! [`ScanOptions::with_rows`](super::ScanOptions::with_rows) via
 //! [`Rows::builder`](super::Rows::builder).
 //!
@@ -55,7 +56,11 @@ use arrow_array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow_schema::{DataType, FieldRef};
 
 use super::{ParquetError, ParquetFile, Result};
-pub use par1_reader::pruning::{StatisticsTrustPolicy, check_bloom_filter};
+pub use par1_reader::pruning::{
+    BoundingBox, GeospatialStatistics, StatisticsTrustPolicy, check_bloom_filter,
+    geography_bbox_may_intersect, geometry_bbox_may_intersect, prune_row_groups_by_bbox,
+    row_group_may_match_bbox,
+};
 
 fn wrong_type() -> ParquetError {
     ParquetError::general("unexpected statistics type")
@@ -196,6 +201,32 @@ impl<'a> StatisticsConverter<'a> {
             .downcast_ref::<BooleanArray>()
             .cloned()
             .ok_or_else(wrong_type)
+    }
+
+    /// The geospatial statistics of each of `row_groups`, in that order;
+    /// `None` where absent.
+    pub fn row_group_geospatial_statistics(
+        &self,
+        row_groups: &[usize],
+    ) -> Result<Vec<Option<GeospatialStatistics>>> {
+        self.inner.row_group_geospatial_statistics(row_groups)
+    }
+
+    /// Evaluates whether each of `row_groups` may contain rows matching
+    /// `query`, in the same order as `row_groups`.
+    ///
+    /// Fails closed (returns `true`) whenever geospatial bounds are absent,
+    /// invalid, or non-geospatial. When `null_allowed` is `true`, only row
+    /// groups known to be null-free (`null_count == Some(0)`) can be pruned on
+    /// disjoint bounding boxes.
+    pub fn row_group_bbox_may_intersect(
+        &self,
+        row_groups: &[usize],
+        query: &BoundingBox,
+        null_allowed: bool,
+    ) -> Result<Vec<bool>> {
+        self.inner
+            .row_group_bbox_may_intersect(row_groups, query, null_allowed)
     }
 
     /// The minimum of each page of `row_group`, from the page index; `None`

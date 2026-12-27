@@ -2,10 +2,10 @@
 
 use std::{io, sync::Arc};
 
-use crate::convert::{field_to_arrow, schema_to_arrow};
 use crate::schema::arrow_to_ir::{
     physical_hint_schema_from_arrow, reject_virtual_columns_in_schema,
 };
+use crate::schema::ir_to_arrow::{field_to_arrow_with_kv, schema_to_arrow_with_kv};
 use crate::schema::read::embedded_hint_schema;
 use crate::schema_from_arrow;
 use arrow_schema::{FieldRef, SchemaRef, TimeUnit};
@@ -440,7 +440,8 @@ impl ParquetFile {
         native: par1_reader::ParquetFile,
         use_embedded_arrow_schema: bool,
     ) -> Result<Self> {
-        let schema = schema_to_arrow(native.schema())?;
+        let kv = native.footer().properties().key_value_metadata();
+        let schema = schema_to_arrow_with_kv(native.schema(), kv)?;
         debug_assert!(
             reject_virtual_columns_in_schema(&schema).is_ok(),
             "physical ParquetFile schema must not contain parquet.virtual.* extension fields"
@@ -450,7 +451,7 @@ impl ParquetFile {
                 native
                     .leaf_mapping()
                     .field_for_leaf(i)
-                    .map(field_to_arrow)
+                    .map(|field| field_to_arrow_with_kv(field, kv))
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;

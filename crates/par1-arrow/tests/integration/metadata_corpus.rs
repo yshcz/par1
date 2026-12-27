@@ -94,6 +94,64 @@ const DIFFERENT_ON_PURPOSE: &[(&str, &str)] = &[
         "plaintext_footer_crypto_metadata.parquet",
         "par1-format does not read encrypted column chunks (NYI)",
     ),
+    // Geospatial logical types: par1 maps GEOMETRY/GEOGRAPHY to geoarrow.wkb,
+    // whereas the parquet dev-dependency does not enable its geospatial feature.
+    (
+        "broken/geography_out_of_range.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "broken/geoparquet_wrong_geometry_types.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "broken/variant_metadata_geometry.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "corrupt/geometry_add_wkb_type_oob.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/crs-arbitrary-value.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/crs-default.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/crs-geography.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/crs-projjson.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/crs-srid.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/geography-lines.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/geography-points.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/geography-polygons.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/geospatial.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
+    (
+        "geospatial/geospatial-with-nan.parquet",
+        "GEOMETRY/GEOGRAPHY maps to geoarrow.wkb; arrow-rs dev-dependency lacks the geospatial feature",
+    ),
 ];
 
 /// What happened to one file.

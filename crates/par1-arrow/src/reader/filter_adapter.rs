@@ -7,11 +7,12 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::convert::{
-    ArrowBatchConverter, ArrowColumnConverter, boolean_array_to_bitmap, schema_to_arrow,
-    type_to_arrow,
+    ArrowBatchConverter, ArrowColumnConverter, boolean_array_to_bitmap, type_to_arrow,
 };
+use crate::schema::ir_to_arrow::schema_to_arrow_with_kv;
 use arrow_schema::{DataType as ArrowType, SchemaRef};
 use par1_format::errors::Result;
+use par1_format::metadata::KeyValue;
 use par1_ir::schema::{IrSchema, IrType};
 use par1_ir::{BitBuf, IrBatch, IrColumn};
 
@@ -25,9 +26,13 @@ pub(super) fn column_filter(filter: Arc<dyn ArrayFilter>) -> Arc<dyn NativeColum
     })
 }
 
-pub(super) fn batch_filter(filter: Arc<dyn BatchFilter>) -> Arc<dyn NativeBatchFilter> {
+pub(super) fn batch_filter(
+    filter: Arc<dyn BatchFilter>,
+    key_value_metadata: Option<Arc<[KeyValue]>>,
+) -> Arc<dyn NativeBatchFilter> {
     Arc::new(BatchAdapter {
         filter,
+        key_value_metadata,
         schemas: OnceLock::new(),
     })
 }
@@ -64,11 +69,13 @@ impl NativeColumnFilter for ColumnAdapter {
 
 struct BatchAdapter {
     filter: Arc<dyn BatchFilter>,
+    key_value_metadata: Option<Arc<[KeyValue]>>,
     schemas: OnceLock<(Arc<IrSchema>, SchemaRef)>,
 }
 
 impl NativeBatchFilter for BatchAdapter {
     fn filter(&self, batch: &IrBatch) -> Result<BitBuf> {
+        let kv = self.key_value_metadata.as_deref();
         let (native, arrow) = match self.schemas.get() {
             Some((cached_native, cached_arrow))
                 if Arc::ptr_eq(batch.schema_arc(), cached_native)
@@ -77,7 +84,7 @@ impl NativeBatchFilter for BatchAdapter {
                 (Arc::clone(cached_native), Arc::clone(cached_arrow))
             }
             cached => {
-                let arrow = schema_to_arrow(batch.schema())?;
+                let arrow = schema_to_arrow_with_kv(batch.schema(), kv)?;
                 let native = Arc::clone(batch.schema_arc());
                 if cached.is_none() {
                     let _ = self.schemas.set((Arc::clone(&native), Arc::clone(&arrow)));
@@ -85,7 +92,7 @@ impl NativeBatchFilter for BatchAdapter {
                 (native, arrow)
             }
         };
-        let mut converter = ArrowBatchConverter::with_schemas(native, arrow);
+        let mut converter = ArrowBatchConverter::with_schemas_with_kv(native, arrow, kv);
         let record_batch = converter.convert(batch.clone())?;
         boolean_array_to_bitmap(&self.filter.filter(&record_batch)?)
     }
@@ -156,9 +163,12 @@ mod tests {
         let int_batch = IrBatch::try_new(int_schema, vec![int_col], 2).unwrap();
         let float_batch = IrBatch::try_new(float_schema, vec![float_col], 2).unwrap();
 
-        let batch_adapter = batch_filter(Arc::new(|batch: &arrow_array::RecordBatch| {
-            GreaterThanTen.filter(batch.column(0).as_ref())
-        }));
+        let batch_adapter = batch_filter(
+            Arc::new(|batch: &arrow_array::RecordBatch| {
+                GreaterThanTen.filter(batch.column(0).as_ref())
+            }),
+            None,
+        );
         assert_eq!(
             bitmap_to_boolean_array(batch_adapter.filter(&int_batch).unwrap()),
             BooleanArray::from(vec![false, true])
@@ -249,45 +259,48 @@ mod tests {
         ]));
         let pure_virtual_batch =
             IrBatch::try_new(pure_virtual_schema, vec![rn_col.clone(), rg_col], 4).unwrap();
-        let pure_virtual_adapter = batch_filter(Arc::new(|batch: &RecordBatch| {
-            assert_eq!(batch.num_columns(), 2);
-            assert_eq!(batch.schema().field(0).name(), "row_number");
-            assert!(batch.schema().field(0).is_nullable());
-            assert!(is_virtual_column(batch.schema().field(0)));
-            assert_eq!(
-                batch
-                    .schema()
-                    .field(0)
-                    .try_extension_type::<RowNumber>()
-                    .unwrap(),
-                RowNumber
-            );
-            assert_eq!(
-                batch
-                    .schema()
-                    .field(1)
-                    .try_extension_type::<RowGroupIndex>()
-                    .unwrap(),
-                RowGroupIndex
-            );
-            let rns = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let rgs = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let mask: Vec<bool> = rns
-                .values()
-                .iter()
-                .zip(rgs.values())
-                .map(|(&rn, &rg)| rn >= 11 && rg == 2)
-                .collect();
-            Ok(BooleanArray::from(mask))
-        }));
+        let pure_virtual_adapter = batch_filter(
+            Arc::new(|batch: &RecordBatch| {
+                assert_eq!(batch.num_columns(), 2);
+                assert_eq!(batch.schema().field(0).name(), "row_number");
+                assert!(batch.schema().field(0).is_nullable());
+                assert!(is_virtual_column(batch.schema().field(0)));
+                assert_eq!(
+                    batch
+                        .schema()
+                        .field(0)
+                        .try_extension_type::<RowNumber>()
+                        .unwrap(),
+                    RowNumber
+                );
+                assert_eq!(
+                    batch
+                        .schema()
+                        .field(1)
+                        .try_extension_type::<RowGroupIndex>()
+                        .unwrap(),
+                    RowGroupIndex
+                );
+                let rns = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let rgs = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let mask: Vec<bool> = rns
+                    .values()
+                    .iter()
+                    .zip(rgs.values())
+                    .map(|(&rn, &rg)| rn >= 11 && rg == 2)
+                    .collect();
+                Ok(BooleanArray::from(mask))
+            }),
+            None,
+        );
         assert_eq!(
             bitmap_to_boolean_array(pure_virtual_adapter.filter(&pure_virtual_batch).unwrap()),
             BooleanArray::from(vec![false, false, true, true])
@@ -307,25 +320,28 @@ mod tests {
             IrField::new("row_number", IrType::Int64, false),
         ]));
         let mixed_batch = IrBatch::try_new(mixed_schema, vec![phys_col, rn_col], 4).unwrap();
-        let mixed_adapter = batch_filter(Arc::new(|batch: &RecordBatch| {
-            let ids = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let rns = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let mask: Vec<bool> = ids
-                .values()
-                .iter()
-                .zip(rns.values())
-                .map(|(&id, &rn)| id == rn || id > 60)
-                .collect();
-            Ok(BooleanArray::from(mask))
-        }));
+        let mixed_adapter = batch_filter(
+            Arc::new(|batch: &RecordBatch| {
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let rns = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let mask: Vec<bool> = ids
+                    .values()
+                    .iter()
+                    .zip(rns.values())
+                    .map(|(&id, &rn)| id == rn || id > 60)
+                    .collect();
+                Ok(BooleanArray::from(mask))
+            }),
+            None,
+        );
         assert_eq!(
             bitmap_to_boolean_array(mixed_adapter.filter(&mixed_batch).unwrap()),
             BooleanArray::from(vec![true, false, true, false])
@@ -334,11 +350,14 @@ mod tests {
         // Zero-column BatchFilter (`Columns::None`) preserves row count.
         let empty_schema = Arc::new(IrSchema::new(vec![]));
         let zero_col_batch = IrBatch::try_new(empty_schema, vec![], 3).unwrap();
-        let zero_col_adapter = batch_filter(Arc::new(|batch: &RecordBatch| {
-            assert_eq!(batch.num_columns(), 0);
-            assert_eq!(batch.num_rows(), 3);
-            Ok(BooleanArray::from(vec![true, false, true]))
-        }));
+        let zero_col_adapter = batch_filter(
+            Arc::new(|batch: &RecordBatch| {
+                assert_eq!(batch.num_columns(), 0);
+                assert_eq!(batch.num_rows(), 3);
+                Ok(BooleanArray::from(vec![true, false, true]))
+            }),
+            None,
+        );
         assert_eq!(
             bitmap_to_boolean_array(zero_col_adapter.filter(&zero_col_batch).unwrap()),
             BooleanArray::from(vec![true, false, true])
