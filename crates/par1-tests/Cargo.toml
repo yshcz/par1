@@ -79,5 +79,9 @@ required-features = ["ipc"]
 name = "writer_ir_input"
 required-features = ["ipc"]
 
+[[test]]
+name = "geospatial"
+required-features = ["ipc"]
+
 [lints]
 workspace = true
