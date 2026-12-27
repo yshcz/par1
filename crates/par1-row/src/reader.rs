@@ -95,6 +95,18 @@ use crate::{
     BatchRows, ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, RowFieldStep, iter_batch,
 };
 
+fn validate_empty_view<T: ParquetRowView>(schema: &Arc<IrSchema>) -> Result<()> {
+    let empty = IrBatch::empty(Arc::clone(schema))?;
+    let _ = iter_batch::<T::View<'_>>(&empty)?;
+    Ok(())
+}
+
+fn validate_empty_read<T: for<'a> ParquetRead<'a>>(schema: &Arc<IrSchema>) -> Result<()> {
+    let empty = IrBatch::empty(Arc::clone(schema))?;
+    let _ = T::bind_batch(&empty)?;
+    Ok(())
+}
+
 fn find_parquet_field<'a>(
     fields: &'a [ParquetField],
     step: &RowFieldStep,
@@ -271,6 +283,12 @@ pub fn read_from_bytes<T: for<'a> ParquetRead<'a>>(bytes: impl Into<Bytes>) -> R
 ///
 /// # Error handling
 ///
+/// Schema and logical type mismatches (including `Timestamp`, `Decimal`, and
+/// `Uuid`) are validated against the projected schema during batch binding.
+/// Even when a file is empty or a filter eliminates every row, the reader
+/// validates the projected schema once before reporting end-of-stream so type
+/// mismatches never return an empty result silently.
+///
 /// Error termination is sticky for I/O and decode failures: once
 /// [`Self::next_batch`] or [`Iterator::next`] returns a read or row-decoding
 /// error, any partially decoded rows from the failing batch are discarded and
@@ -282,6 +300,7 @@ pub struct RowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
     slot: Option<IrBatch>,
     done: bool,
+    validated: bool,
     reader: ParquetReader<R>,
 }
 
@@ -332,6 +351,7 @@ impl<T, R: ReadAt> RowReader<T, R> {
             buffered: VecDeque::new(),
             slot: None,
             done: false,
+            validated: false,
             reader,
         }
     }
@@ -406,6 +426,10 @@ impl<T: ParquetRowView, R: ReadAt> RowReader<T, R> {
                 }
                 Ok(false) => {
                     self.done = true;
+                    if !self.validated {
+                        validate_empty_view::<T>(self.reader.schema())?;
+                        self.validated = true;
+                    }
                     return Ok(None);
                 }
                 Err(err) => {
@@ -419,7 +443,10 @@ impl<T: ParquetRowView, R: ReadAt> RowReader<T, R> {
             .as_ref()
             .expect("next_batch_into populated non-empty batch slot");
         match iter_batch::<T::View<'_>>(batch) {
-            Ok(rows) => Ok(Some(rows)),
+            Ok(rows) => {
+                self.validated = true;
+                Ok(Some(rows))
+            }
             Err(err) => {
                 self.done = true;
                 Err(err)
@@ -432,6 +459,10 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
     fn refill(&mut self) -> Result<bool> {
         loop {
             if !self.reader.next_batch_into(&mut self.slot)? {
+                if !self.validated {
+                    validate_empty_read::<T>(self.reader.schema())?;
+                    self.validated = true;
+                }
                 return Ok(false);
             }
             let batch = self
@@ -444,6 +475,7 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
             }
             {
                 let bound = T::bind_batch(&batch)?;
+                self.validated = true;
                 let len = bound.len();
                 self.buffered.reserve(len);
                 for i in 0..len {
@@ -524,6 +556,12 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> Iterator for RowReader<T, R> {
 ///
 /// # Error handling
 ///
+/// Schema and logical type mismatches (including `Timestamp`, `Decimal`, and
+/// `Uuid`) are validated against the projected schema during batch binding.
+/// Even when a file is empty or a filter eliminates every row, the reader
+/// validates the projected schema once before reporting end-of-stream so type
+/// mismatches never return an empty result silently.
+///
 /// Error termination is sticky for I/O and decode failures: once
 /// [`Self::next_batch`] or [`Self::next`] returns a read or row-decoding
 /// error, any partially decoded rows from the failing batch are discarded and
@@ -534,6 +572,7 @@ pub struct AsyncRowReader<T, R: ?Sized> {
     buffered: VecDeque<T>,
     slot: Option<IrBatch>,
     done: bool,
+    validated: bool,
     reader: AsyncParquetReader<R>,
 }
 
@@ -576,6 +615,7 @@ impl<T, R: AsyncReadAt> AsyncRowReader<T, R> {
             buffered: VecDeque::new(),
             slot: None,
             done: false,
+            validated: false,
             reader,
         }
     }
@@ -651,6 +691,10 @@ impl<T: ParquetRowView, R: AsyncReadAt> AsyncRowReader<T, R> {
                 }
                 Ok(false) => {
                     self.done = true;
+                    if !self.validated {
+                        validate_empty_view::<T>(self.reader.schema())?;
+                        self.validated = true;
+                    }
                     return Ok(None);
                 }
                 Err(err) => {
@@ -664,7 +708,10 @@ impl<T: ParquetRowView, R: AsyncReadAt> AsyncRowReader<T, R> {
             .as_ref()
             .expect("next_batch_into populated non-empty batch slot");
         match iter_batch::<T::View<'_>>(batch) {
-            Ok(rows) => Ok(Some(rows)),
+            Ok(rows) => {
+                self.validated = true;
+                Ok(Some(rows))
+            }
             Err(err) => {
                 self.done = true;
                 Err(err)
@@ -687,6 +734,10 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
                 Ok(true) => {}
                 Ok(false) => {
                     self.done = true;
+                    if !self.validated {
+                        validate_empty_read::<T>(self.reader.schema())?;
+                        self.validated = true;
+                    }
                     return Ok(None);
                 }
                 Err(err) => {
@@ -711,6 +762,7 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
             });
             match filled {
                 Ok(()) => {
+                    self.validated = true;
                     self.reader.recycle_batch(batch);
                     return Ok(self.buffered.pop_front());
                 }
