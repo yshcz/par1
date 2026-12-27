@@ -22,10 +22,12 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::RowGroupMetadata;
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
+use par1_ir::geospatial::ResolvedGeospatialType;
 use par1_ir::schema::{IrSchema, ir_to_parquet_schema};
 
 use crate::column::{ColumnEncoder, EncodedChunk};
-use crate::file::FramerOptions;
+use crate::file::{ColumnCloseResult, FramerOptions};
+use crate::geospatial::GeospatialSchema;
 use crate::leaf::{WriteLeaf, compute_leaves, incompatible, types_compatible};
 use crate::options::WriteOptions;
 
@@ -51,18 +53,23 @@ pub struct WriteMetrics {
     pub memory_bytes: usize,
 }
 
-/// Validates `options` and `schema`, resolves the Parquet [`SchemaDescriptor`],
-/// verifies column encoder support eagerly, and builds [`FramerOptions`].
-pub(super) fn resolve_file(
-    schema: &IrSchema,
-    options: &WriteOptions,
-) -> Result<(Arc<SchemaDescriptor>, FramerOptions)> {
+/// Pre-validated file framing inputs produced by [`resolve_file`].
+pub(super) struct ResolvedFile {
+    pub(super) parquet: Arc<SchemaDescriptor>,
+    pub(super) framer_options: FramerOptions,
+    pub(super) geospatial: Option<Arc<GeospatialSchema>>,
+}
+
+/// Validates `options` and `schema`, resolves the Parquet [`SchemaDescriptor`]
+/// and frozen [`GeospatialSchema`] (if any), verifies column encoder support
+/// eagerly, and builds [`FramerOptions`].
+pub(super) fn resolve_file(schema: &IrSchema, options: &WriteOptions) -> Result<ResolvedFile> {
     options.validate()?;
     let parquet = match options.parquet_schema() {
         Some(parquet) => parquet.clone(),
         None => ir_to_parquet_schema(schema, options.coerce_types(), options.schema_root())?,
     };
-    ColumnEncoder::validate_for_schema(schema, &parquet, options)?;
+    let geospatial = ColumnEncoder::validate_for_schema(schema, &parquet, options)?;
 
     let kvs = options.key_value_metadata();
     let sorting = options.sorting_columns();
@@ -75,27 +82,27 @@ pub(super) fn resolve_file(
         offset_index_disabled: !options.offset_index(),
         write_path_in_schema: options.write_path_in_schema(),
     };
-    Ok((Arc::new(parquet), framer_options))
+    Ok(ResolvedFile {
+        parquet: Arc::new(parquet),
+        framer_options,
+        geospatial,
+    })
 }
 
-/// Validates that `got` matches the leaf column count of `descr`.
-pub(super) fn check_row_group_columns(descr: &SchemaDescriptor, got: usize) -> Result<()> {
-    let expected = descr.num_columns();
-    if got != expected {
-        return Err(ParquetError::general_fmt(format_args!(
-            "Column length mismatch: {expected} != {got}"
-        )));
-    }
-    Ok(())
+/// Validates that `chunk` has not been appended yet and returns its total byte
+/// length and close metadata.
+pub(super) fn chunk_close_and_len(chunk: &EncodedChunk) -> Result<(u64, &ColumnCloseResult)> {
+    let close = chunk
+        .close_result()
+        .ok_or_else(|| ParquetError::general("column chunk already appended"))?;
+    let write_length = chunk.slices().map(|s| s.len() as u64).sum();
+    Ok((write_length, close))
 }
 
 /// Validates that `chunk` has not been appended yet and returns its total byte
 /// length.
 pub(super) fn chunk_byte_len(chunk: &EncodedChunk) -> Result<u64> {
-    if chunk.close_result().is_none() {
-        return Err(ParquetError::general("column chunk already appended"));
-    }
-    Ok(chunk.slices().map(|s| s.len() as u64).sum())
+    chunk_close_and_len(chunk).map(|(len, _)| len)
 }
 
 /// Decision for the next slice in a sequential `write_leaves` loop.
@@ -117,10 +124,34 @@ pub(super) struct EncoderState {
     pub(super) buffered_rows: usize,
     max_row_group_rows: Option<usize>,
     max_row_group_bytes: Option<usize>,
+    /// Shared frozen geospatial schema computed once at writer creation when
+    /// the Parquet or IR schema contains any geospatial column (`None`
+    /// otherwise so non-geospatial writers skip spatial allocation).
+    pub(super) geospatial: Option<Arc<GeospatialSchema>>,
+}
+
+/// Looks up a pre-resolved geospatial type for leaf `col_idx` from the sparse
+/// sorted slice produced by [`EncoderState::prepare_leaves`].
+#[inline]
+pub(super) fn pre_resolved_for(
+    observed: &[(usize, ResolvedGeospatialType)],
+    col_idx: usize,
+) -> Option<&ResolvedGeospatialType> {
+    if observed.is_empty() {
+        return None;
+    }
+    observed
+        .binary_search_by_key(&col_idx, |(idx, _)| *idx)
+        .ok()
+        .map(|pos| &observed[pos].1)
 }
 
 impl EncoderState {
-    pub(super) fn new(schema: Arc<IrSchema>, options: WriteOptions) -> Self {
+    pub(super) fn new(
+        schema: Arc<IrSchema>,
+        options: WriteOptions,
+        geospatial: Option<Arc<GeospatialSchema>>,
+    ) -> Self {
         let max_row_group_rows = options.max_row_group_rows();
         let max_row_group_bytes = options.max_row_group_bytes();
         Self {
@@ -130,11 +161,17 @@ impl EncoderState {
             buffered_rows: 0,
             max_row_group_rows,
             max_row_group_bytes,
+            geospatial,
         }
     }
 
     pub(super) fn column_encoders(&self, parquet: &SchemaDescriptor) -> Result<Vec<ColumnEncoder>> {
-        ColumnEncoder::try_new_for_schema(&self.schema, parquet, &self.options)
+        ColumnEncoder::try_new_for_schema_with_geospatial(
+            &self.schema,
+            parquet,
+            &self.options,
+            self.geospatial.as_deref(),
+        )
     }
 
     pub(super) fn check_no_buffered_rows(&self) -> Result<()> {
@@ -157,25 +194,33 @@ impl EncoderState {
         parquet: &SchemaDescriptor,
         num_rows: usize,
         leaves: &[WriteLeaf],
-    ) -> Result<()> {
+    ) -> Result<Vec<(usize, ResolvedGeospatialType)>> {
         if leaves.len() != parquet.num_columns() || leaves.iter().any(|leaf| leaf.len() != num_rows)
         {
             return Err(ParquetError::invalid_input(
                 "Leaf count or row count does not match the writer",
             ));
         }
+        let mut freshly_created = None;
         let encoders = match &mut self.encoders {
             Some(encoders) => encoders,
-            None => {
-                let created =
-                    ColumnEncoder::try_new_for_schema(&self.schema, parquet, &self.options)?;
-                self.encoders.insert(created)
-            }
+            None => freshly_created.insert(ColumnEncoder::try_new_for_schema_with_geospatial(
+                &self.schema,
+                parquet,
+                &self.options,
+                self.geospatial.as_deref(),
+            )?),
         };
-        for (encoder, leaf) in encoders.iter_mut().zip(leaves) {
-            encoder.check(leaf)?;
+        let mut observed = Vec::new();
+        for (idx, (encoder, leaf)) in encoders.iter_mut().zip(leaves).enumerate() {
+            if let Some(resolved) = encoder.check(leaf)? {
+                observed.push((idx, resolved));
+            }
         }
-        Ok(())
+        if let Some(created) = freshly_created {
+            self.encoders = Some(created);
+        }
+        Ok(observed)
     }
 
     pub(super) fn decide_split(&self, remaining: usize) -> SplitDecision {
@@ -212,13 +257,14 @@ impl EncoderState {
         leaves: &[WriteLeaf],
         start: usize,
         end: usize,
+        observed: &[(usize, ResolvedGeospatialType)],
     ) -> Result<()> {
         let encoders = self
             .encoders
             .as_mut()
             .expect("prepare_leaves initializes encoders");
-        for (encoder, leaf) in encoders.iter_mut().zip(leaves) {
-            encoder.write_range(leaf, start, end)?;
+        for (idx, (encoder, leaf)) in encoders.iter_mut().zip(leaves).enumerate() {
+            encoder.write_range(leaf, start, end, pre_resolved_for(observed, idx))?;
         }
         self.buffered_rows += end - start;
         Ok(())

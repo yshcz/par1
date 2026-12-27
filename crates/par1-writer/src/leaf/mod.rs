@@ -323,17 +323,15 @@ pub(crate) fn check_flat(ty: &IrType) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_type(ty: &IrType) -> Result<()> {
-    match ty {
-        IrType::Struct(fields) => fields
-            .iter()
-            .try_for_each(|field| check_type(field.data_type())),
+pub(crate) fn check_field(field: &IrField) -> Result<()> {
+    match field.data_type() {
+        IrType::Struct(fields) => fields.iter().try_for_each(check_field),
         IrType::Map(map) => {
-            check_type(map.key.data_type())?;
-            check_type(map.value.data_type())
+            check_field(&map.key)?;
+            check_field(&map.value)
         }
-        _ => match ty.list_element() {
-            Some(field) => check_type(field.data_type()),
+        ty => match ty.list_element() {
+            Some(child) => check_field(child),
             None => check_flat(ty),
         },
     }

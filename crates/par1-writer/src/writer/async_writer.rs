@@ -8,6 +8,7 @@ use par1_format::errors::Result;
 use par1_format::metadata::{FileMetadata, KeyValue, RowGroupMetadata};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
+use par1_ir::geospatial::ResolvedGeospatialType;
 use par1_ir::schema::IrSchema;
 
 use crate::column::{ColumnEncoder, EncodedChunk};
@@ -17,7 +18,7 @@ use crate::leaf::WriteLeaf;
 use crate::options::WriteOptions;
 
 use super::async_framer::AsyncFileFramer;
-use super::{EncoderState, SplitDecision, WriteMetrics, check_row_group_columns, resolve_file};
+use super::{EncoderState, SplitDecision, WriteMetrics, resolve_file};
 
 /// Asynchronous Parquet writer encoding native [`IrBatch`] values or
 /// pre-encoded [`EncodedChunk`]s to any [`AsyncWriteSink`].
@@ -33,6 +34,18 @@ use super::{EncoderState, SplitDecision, WriteMetrics, check_row_group_columns, 
 /// gathered bytes to the sink without closing the open row group; call
 /// [`Self::flush_row_group`] to close one early or before switching from
 /// buffered writes to pre-encoded chunks.
+///
+/// # Geospatial CRS metadata
+///
+/// Any `"projjson:<key>"` CRS reference on the writer schema or incoming
+/// batches/leaves is resolved exclusively against this writer's initial file
+/// metadata ([`WriteOptions::with_metadata`]), never against incoming
+/// [`IrBatch`] schema metadata. The writer does not reproject coordinates;
+/// callers combining data from multiple source files are responsible for
+/// keeping shared `"projjson:<key>"` definitions consistent. Pre-encoded
+/// [`EncodedChunk`]s preserve the resolved geospatial type established by their
+/// encoder and are validated against the destination file when appended via
+/// [`Self::write_row_group`] or [`Self::begin_row_group`].
 ///
 /// # Errors and cancellation
 ///
@@ -124,11 +137,15 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     /// Returns an error for invalid options, unsupported schemas or
     /// encodings, or a codec disabled at compile time.
     pub fn try_new_with(sink: W, schema: Arc<IrSchema>, options: WriteOptions) -> Result<Self> {
-        let (parquet, framer_options) = resolve_file(&schema, &options)?;
-        Ok(Self {
-            framer: AsyncFileFramer::new(sink, parquet, framer_options),
-            enc: EncoderState::new(schema, options),
-        })
+        let resolved = resolve_file(&schema, &options)?;
+        let framer = AsyncFileFramer::with_geospatial(
+            sink,
+            resolved.parquet,
+            resolved.framer_options,
+            resolved.geospatial.clone(),
+        );
+        let enc = EncoderState::new(schema, options, resolved.geospatial);
+        Ok(Self { framer, enc })
     }
 
     /// Creates one independent, `Send` [`ColumnEncoder`] per Parquet leaf
@@ -168,6 +185,11 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
 
     /// Appends a key-value pair to the file footer after those in
     /// [`WriteOptions`]. Ignored if the writer has failed.
+    ///
+    /// Keys referenced by a geospatial `"projjson:<key>"` CRS are frozen at
+    /// writer creation and must be provided via [`WriteOptions::with_metadata`];
+    /// appending one here causes [`Self::finish`] to fail with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn append_metadata(&mut self, key: impl Into<String>, value: Option<String>) {
         if self.state() == State::Open {
             self.framer
@@ -205,9 +227,10 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     /// encoding, or failed sink I/O.
     pub async fn write_leaves(&mut self, num_rows: usize, leaves: &[WriteLeaf]) -> Result<()> {
         self.check_usable()?;
-        self.enc
+        let observed = self
+            .enc
             .prepare_leaves(self.framer.schema_descr(), num_rows, leaves)?;
-        let result = self.write_checked(num_rows, leaves).await;
+        let result = self.write_checked(num_rows, leaves, &observed).await;
         self.fail_on_err(result)
     }
 
@@ -251,7 +274,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     pub async fn write_row_group(&mut self, chunks: &mut [EncodedChunk]) -> Result<()> {
         self.check_usable()?;
         self.enc.check_no_buffered_rows()?;
-        check_row_group_columns(self.framer.schema_descr(), chunks.len())?;
+        self.framer.check_row_group_chunks(chunks)?;
         let mut rg = self.begin_row_group()?;
         for chunk in chunks {
             rg.append(chunk).await?;
@@ -348,13 +371,18 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
         self.framer.abort().await
     }
 
-    async fn write_checked(&mut self, num_rows: usize, leaves: &[WriteLeaf]) -> Result<()> {
+    async fn write_checked(
+        &mut self,
+        num_rows: usize,
+        leaves: &[WriteLeaf],
+        observed: &[(usize, ResolvedGeospatialType)],
+    ) -> Result<()> {
         let mut start = 0;
         while start < num_rows {
             match self.enc.decide_split(num_rows - start) {
                 SplitDecision::FlushFirst => self.flush_row_group_inner().await?,
                 SplitDecision::Take(take) => {
-                    self.enc.write_rows(leaves, start, start + take)?;
+                    self.enc.write_rows(leaves, start, start + take, observed)?;
                     start += take;
                     if self.enc.is_row_group_full() {
                         self.flush_row_group_inner().await?;

@@ -520,6 +520,7 @@ fn decide_split_caps_take_when_average_row_size_is_zero() {
         buffered_rows,
         max_row_group_rows: None,
         max_row_group_bytes: Some(max_row_group_bytes),
+        geospatial: None,
     };
 
     assert!(matches!(
