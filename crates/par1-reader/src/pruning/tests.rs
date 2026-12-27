@@ -6360,3 +6360,154 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     assert_eq!(pruned_unmatched.outcome, RowGroupStatsOutcome::Partial);
     assert_eq!(pruned_unmatched.matched_filters, vec![false]);
 }
+
+#[test]
+fn nullable_corrupt_null_and_nan_counts_fail_closed() {
+    // 1) Row-group level: OPTIONAL INT32 with `null_count > num_values` (11 > 10)
+    //    must fail closed on bounds, null_count, and all_null.
+    let int_schema = schema_with_fields(vec![prim_field(
+        "x",
+        PhysicalType::INT32,
+        None,
+        None,
+        None,
+        None,
+    )]);
+    let int_orders = FileProperties::column_orders_for(&int_schema);
+    let rg0_corrupt = Statistics::new(Some(StatValue::from(1i32)), Some(StatValue::from(5i32)))
+        .with_null_count(Some(11));
+    let int_meta = make_reader_metadata(
+        Arc::clone(&int_schema),
+        Some("par1"),
+        Some(int_orders),
+        vec![single_col_rg(10, Some(rg0_corrupt))],
+        SchemaOptions::default(),
+    );
+    let int_descr = int_meta.parquet_schema().column(0);
+    let c0 = int_meta.footer_view().row_group(0).try_column(0).unwrap();
+    let r0 = resolve_row_group_stats(
+        int_meta.footer().properties(),
+        0,
+        int_descr,
+        &c0,
+        StatisticsTrustPolicy::SpecCompliant,
+    );
+    assert_eq!(r0.null_count, None);
+    assert!(!r0.all_null);
+    assert!(r0.min.is_none());
+    assert!(r0.max.is_none());
+    for pred in [
+        Predicate::IsNull,
+        Predicate::IsNotNull,
+        Predicate::Eq(ScalarValue::Int32(99)),
+    ] {
+        assert_eq!(
+            eval_single_predicate(
+                &int_meta,
+                0,
+                pred,
+                false,
+                false,
+                StatisticsTrustPolicy::SpecCompliant,
+            ),
+            PruningResult::Partial
+        );
+    }
+
+    // 2) Row-group level: OPTIONAL DOUBLE with `nan_count > num_values - null_count`
+    //    must fail closed instead of setting `all_non_null_are_nan = true`.
+    let dbl_schema = schema_with_fields(vec![prim_field(
+        "f",
+        PhysicalType::DOUBLE,
+        None,
+        None,
+        None,
+        None,
+    )]);
+    let dbl_orders = FileProperties::column_orders_for(&dbl_schema);
+    let rg_bad_nan = Statistics::new(Some(StatValue::from(1.0f64)), Some(StatValue::from(2.0f64)))
+        .with_null_count(Some(3))
+        .with_nan_count(Some(8)); // 3 + 8 = 11 > 10
+    let dbl_meta = make_reader_metadata(
+        Arc::clone(&dbl_schema),
+        Some("par1"),
+        Some(dbl_orders),
+        vec![single_col_rg(10, Some(rg_bad_nan))],
+        SchemaOptions::default(),
+    );
+    let dbl_descr = dbl_meta.parquet_schema().column(0);
+    let cf0 = dbl_meta.footer_view().row_group(0).try_column(0).unwrap();
+    let rf0 = resolve_row_group_stats(
+        dbl_meta.footer().properties(),
+        0,
+        dbl_descr,
+        &cf0,
+        StatisticsTrustPolicy::SpecCompliant,
+    );
+    assert_eq!(rf0.null_count, None);
+    assert_eq!(rf0.nan_count, None);
+    assert!(!rf0.all_non_null_are_nan);
+    assert!(rf0.min.is_none());
+    assert_eq!(
+        eval_single_predicate(
+            &dbl_meta,
+            0,
+            Predicate::Eq(ScalarValue::Float64(1.5)),
+            false,
+            false,
+            StatisticsTrustPolicy::SpecCompliant,
+        ),
+        PruningResult::Partial
+    );
+
+    // 3) Page level: corrupt `null_count > page_value_count`, negative `null_count`,
+    //    `is_null_page = true` with `null_count < page_value_count`, and
+    //    `nan_count > page_value_count - null_count` all fail closed.
+    let mut cib = ColumnIndexBuilder::new(PhysicalType::DOUBLE);
+    // Page 0: null_count (6) > page_value_count (5)
+    cib.append(
+        false,
+        &1.0f64.to_le_bytes(),
+        &2.0f64.to_le_bytes(),
+        Some(6),
+        None,
+    );
+    // Page 1: negative null_count (-1)
+    cib.append(
+        false,
+        &1.0f64.to_le_bytes(),
+        &2.0f64.to_le_bytes(),
+        Some(-1),
+        None,
+    );
+    // Page 2: is_null_page = true contradicts null_count = 2 < page_value_count = 5
+    cib.append(true, &[], &[], Some(2), None);
+    // Page 3: nan_count (4) > page_value_count (5) - null_count (2) = 3
+    cib.append(
+        false,
+        &1.0f64.to_le_bytes(),
+        &2.0f64.to_le_bytes(),
+        Some(2),
+        Some(4),
+    );
+    // Page 4: is_null_page = true contradicts nan_count = 1
+    cib.append(true, &[], &[], Some(5), Some(1));
+    let ci = cib.build().unwrap();
+
+    for page_idx in 0..5 {
+        let p = resolve_page_stats(
+            dbl_meta.footer().properties(),
+            0,
+            dbl_descr,
+            &ci,
+            page_idx,
+            Some(5),
+        );
+        assert_eq!(p.null_count, None, "page {page_idx}");
+        assert!(!p.all_null, "page {page_idx}");
+        assert_eq!(p.nan_count, None, "page {page_idx}");
+        assert!(!p.all_non_null_are_nan, "page {page_idx}");
+        assert!(p.min.is_none(), "page {page_idx}");
+        assert!(p.max.is_none(), "page {page_idx}");
+    }
+}

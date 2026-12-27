@@ -3,17 +3,17 @@
 
 use std::cmp::Ordering;
 
-use par1_format::errors::Result;
-use par1_format::metadata::FooterView;
-use par1_ir::column::Int256;
-
 use super::StatisticsTrustPolicy;
+use super::geospatial::geospatial_stats_may_match_bbox;
 use super::trust::{ResolvedStats, StatValueRef, resolve_row_group_stats};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::compile::{
     BytesPred, CmpPred, CompiledPred, CompiledPredKind, FilterPlan, FilterProg, FloatPred, OrdPred,
     PruneCaps, TypedPred,
 };
+use par1_format::errors::Result;
+use par1_format::metadata::FooterView;
+use par1_ir::column::Int256;
 
 /// 3-value metadata pruning outcome for one predicate on a row group or page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,8 +419,16 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
                 BytesPred::EndsWith(_)
                 | BytesPred::Contains(_)
                 | BytesPred::NotContains(_)
-                | BytesPred::Like(_)
-                | BytesPred::BboxIntersects { .. } => (true, true),
+                | BytesPred::Like(_) => (true, true),
+                BytesPred::BboxIntersects { bbox, kind } => {
+                    if !caps.geo_bbox {
+                        return (true, true);
+                    }
+                    let Some(geo) = stats.geo_stats else {
+                        return (true, true);
+                    };
+                    (geospatial_stats_may_match_bbox(geo, bbox, *kind), true)
+                }
             }
         }
     }
