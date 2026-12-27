@@ -17,7 +17,7 @@
 //! | [`AsyncParquetReader`] | Runtime-agnostic async reader (`next_batch().await`) over any [`AsyncReadAt`] source |
 //! | [`ParquetFile`] | Parsed file metadata shared across scans (`Clone`, no file handle); supports [`FooterMode::Lazy`] |
 //! | [`ParquetScan`] | Pull-driven scan emitting byte-range [`IoRequest`]s for custom I/O loops |
-//! | [`pruning`] | Arrow-typed statistics ([`StatisticsConverter`]) and Bloom filters ([`check_bloom_filter`]) |
+//! | [`pruning`] | Arrow-typed statistics ([`StatisticsConverter`]), geospatial bounding-box pruning ([`prune_row_groups_by_bbox`]), and Bloom filters ([`check_bloom_filter`]) |
 //!
 //! Use [`ScanOptions`] to choose the rows and columns in each batch.
 //!
@@ -139,7 +139,11 @@ pub mod virtual_type;
 pub use decode::{AsyncParquetReader, ParquetReader, ParquetScan, ScanOptions};
 pub use fields::{LeafMapping, MetadataLoader, OpenOptions, ParquetFile, SchemaOptions};
 
-pub use pruning::{StatisticsConverter, StatisticsTrustPolicy, check_bloom_filter};
+pub use pruning::{
+    BoundingBox, GeospatialStatistics, StatisticsConverter, StatisticsTrustPolicy,
+    check_bloom_filter, geography_bbox_may_intersect, geometry_bbox_may_intersect,
+    prune_row_groups_by_bbox, row_group_may_match_bbox,
+};
 pub use settings_impl::{
     ArrayFilter, BatchFilter, Filter, GroupRows, IntoGroupRows, Rows, RowsBuilder, VirtualColumn,
 };
@@ -193,8 +197,9 @@ pub mod file {
 /// Column and batch filters.
 pub mod filter {
     pub use super::{
-        ArrayFilter, BatchFilter, ColumnCondition, ColumnSelector, ColumnStep, DynamicFilter,
-        Filter, FilterOrder, Predicate, ScalarValue, col, row_group_index, row_number,
+        ArrayFilter, BatchFilter, BoundingBox, ColumnCondition, ColumnSelector, ColumnStep,
+        DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue, col, row_group_index,
+        row_number,
     };
 }
 

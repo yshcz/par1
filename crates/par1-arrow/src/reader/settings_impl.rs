@@ -144,7 +144,10 @@ impl From<ColumnCondition> for Filter {
 
 impl Filter {
     // Keep native hooks private: their input must come from the decoder.
-    pub(super) fn into_native(self) -> par1_reader::filter::Filter {
+    pub(super) fn into_native(
+        self,
+        key_value_metadata: Option<Arc<[par1_format::metadata::KeyValue]>>,
+    ) -> par1_reader::filter::Filter {
         use par1_reader::filter::Filter as Native;
         match self {
             Filter::Pred {
@@ -163,7 +166,7 @@ impl Filter {
             },
             Filter::Batch { columns, filter } => Native::Batch {
                 columns,
-                filter: filter_adapter::batch_filter(filter),
+                filter: filter_adapter::batch_filter(filter, key_value_metadata),
             },
         }
     }

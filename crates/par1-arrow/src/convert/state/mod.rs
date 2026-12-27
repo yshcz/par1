@@ -215,13 +215,34 @@ impl ArrowBatchConverter {
         Ok(Self::from_parts(schema, arrow))
     }
 
-    /// Reuses an Arrow schema already translated from `native`.
+    /// Creates a converter for a read's native output `schema`, resolving
+    /// `"projjson:<key>"` geospatial CRS references against
+    /// `key_value_metadata` when available.
+    #[cfg(feature = "reader")]
+    pub(crate) fn try_new_with_kv(
+        schema: Arc<IrSchema>,
+        key_value_metadata: Option<&[par1_format::metadata::KeyValue]>,
+    ) -> Result<Self> {
+        let arrow =
+            crate::schema::ir_to_arrow::schema_to_arrow_with_kv(&schema, key_value_metadata)?;
+        Ok(Self::from_parts(schema, arrow))
+    }
+
+    /// Reuses an Arrow schema already translated from `native` with
+    /// `key_value_metadata`.
     ///
     /// The caller must pass the matching schema, including field and schema
     /// metadata. A debug assertion checks that the two schemas agree.
     #[cfg(feature = "reader")]
-    pub(crate) fn with_schemas(native: Arc<IrSchema>, arrow: SchemaRef) -> Self {
-        debug_assert!(schema_to_arrow(&native).is_ok_and(|expected| expected == arrow));
+    pub(crate) fn with_schemas_with_kv(
+        native: Arc<IrSchema>,
+        arrow: SchemaRef,
+        key_value_metadata: Option<&[par1_format::metadata::KeyValue]>,
+    ) -> Self {
+        debug_assert!(
+            crate::schema::ir_to_arrow::schema_to_arrow_with_kv(&native, key_value_metadata)
+                .is_ok_and(|expected| expected == arrow)
+        );
         Self::from_parts(native, arrow)
     }
 

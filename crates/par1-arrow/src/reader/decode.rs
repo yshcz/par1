@@ -122,7 +122,8 @@ pub struct ParquetScan {
 
 impl ParquetScan {
     fn try_new(file: ParquetFile, options: ScanOptions) -> Result<Self> {
-        let native = file.native.scan(options.try_into_native()?)?;
+        let kv = file.footer().properties().key_value_metadata();
+        let native = file.native.scan(options.try_into_native(kv)?)?;
 
         // An unprojected read without virtual columns retains the native file's
         // schema, whose Arrow counterpart was already assembled when opening
@@ -131,12 +132,13 @@ impl ParquetScan {
         // embedded Arrow schema hints and preserves physical field and schema
         // metadata alongside the appended virtual fields.
         let converter = if Arc::ptr_eq(native.schema(), file.native.schema()) {
-            ArrowBatchConverter::with_schemas(
+            ArrowBatchConverter::with_schemas_with_kv(
                 Arc::clone(native.schema()),
                 Arc::clone(file.arrow_schema()),
+                kv,
             )
         } else {
-            ArrowBatchConverter::try_new(Arc::clone(native.schema()))?
+            ArrowBatchConverter::try_new_with_kv(Arc::clone(native.schema()), kv)?
         };
 
         Ok(Self {
@@ -547,7 +549,10 @@ impl ScanOptions {
         self
     }
 
-    fn try_into_native(self) -> Result<par1_reader::ScanOptions> {
+    fn try_into_native(
+        self,
+        key_value_metadata: Option<&[par1_format::metadata::KeyValue]>,
+    ) -> Result<par1_reader::ScanOptions> {
         let mut native = self.native.with_rows(self.rows.try_into_native()?);
         if !self.virtual_columns.is_empty() {
             let virtual_columns = self
@@ -558,7 +563,20 @@ impl ScanOptions {
             native = native.with_virtual_columns(virtual_columns);
         }
         if !self.filters.is_empty() {
-            native = native.with_filters(self.filters.into_iter().map(Filter::into_native));
+            let batch_kv: Option<Arc<[par1_format::metadata::KeyValue]>> = if self
+                .filters
+                .iter()
+                .any(|f| matches!(f, Filter::Batch { .. }))
+            {
+                key_value_metadata.map(Arc::from)
+            } else {
+                None
+            };
+            native = native.with_filters(
+                self.filters
+                    .into_iter()
+                    .map(|f| f.into_native(batch_kv.clone())),
+            );
         }
         Ok(native)
     }
