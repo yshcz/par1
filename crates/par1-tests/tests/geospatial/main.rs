@@ -4,5 +4,6 @@
 
 #![forbid(unsafe_code)]
 
+mod adversarial;
 mod helpers;
 mod pruning_differential;
