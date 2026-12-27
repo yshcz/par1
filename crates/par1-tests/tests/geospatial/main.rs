@@ -6,4 +6,5 @@
 
 mod adversarial;
 mod helpers;
+mod interop_and_nested;
 mod pruning_differential;
