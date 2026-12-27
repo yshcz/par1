@@ -6,6 +6,7 @@
 //! never per value, so a trait object costs nothing measurable here.
 
 use par1_format::errors::Result;
+use par1_format::geospatial::GeospatialStatistics;
 use par1_format::schema::ColumnPath;
 use par1_format::statistics::{MinMaxEncoding, Statistics};
 use par1_format::types::Encoding;
@@ -205,6 +206,12 @@ pub(crate) trait ValueEncoder: Send + std::fmt::Debug {
         signed: bool,
         distinct: Option<u64>,
     ) -> Statistics;
+
+    /// Returns the chunk's geospatial statistics, if any, and resets the
+    /// geospatial accumulator for the next chunk.
+    fn take_geospatial_statistics(&mut self) -> Option<GeospatialStatistics> {
+        None
+    }
 
     /// Resets the chunk state for the next chunk, keeping the buffers.
     fn reset(&mut self);

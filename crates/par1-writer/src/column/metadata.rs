@@ -9,7 +9,7 @@ use par1_format::metadata::{
     ColumnChunkMetadata, ColumnIndexBuilder, LevelHistogram, OffsetIndexBuilder, PageEncodingStats,
 };
 use par1_format::schema::ColumnDescriptor;
-use par1_format::types::{Compression, Encoding, EncodingMask, PageType};
+use par1_format::types::{Compression, Encoding, EncodingMask, LogicalType, PageType};
 use par1_kernel::levels::add_histogram;
 
 use super::page::{DataPage, PageSizes};
@@ -89,7 +89,12 @@ impl ChunkMetrics {
     pub(super) fn new(settings: MetadataSettings, descr: &ColumnDescriptor) -> Self {
         let mut column_index = ColumnIndexBuilder::new(descr.physical_type());
 
-        if settings.statistics != StatisticsLevel::Page {
+        if settings.statistics != StatisticsLevel::Page
+            || matches!(
+                descr.logical_type(),
+                Some(LogicalType::Geometry(_) | LogicalType::Geography(_))
+            )
+        {
             column_index.to_invalid();
         }
 
@@ -311,6 +316,7 @@ impl ChunkMetrics {
                 self.settings.signed,
                 distinct,
             )));
+            metadata.set_geospatial_statistics(values.take_geospatial_statistics());
             metadata.set_unencoded_byte_array_data_bytes(self.unencoded_bytes);
             metadata.set_definition_level_histogram(self.def_histogram.take());
             metadata.set_repetition_level_histogram(self.rep_histogram.take());
