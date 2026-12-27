@@ -726,6 +726,12 @@ impl WriteOptions {
     }
 
     /// Appends a single key-value entry to the file footer metadata.
+    ///
+    /// For geospatial columns declaring `"projjson:<key>"` CRS references,
+    /// initial metadata provided here (or via [`Self::with_key_value_metadata`])
+    /// is the sole source used to resolve those keys during writing; duplicate
+    /// keys referenced by `"projjson:<key>"` are rejected, and incoming batch
+    /// schema metadata is not consulted.
     pub fn with_metadata(mut self, key: impl Into<String>, value: Option<String>) -> Self {
         self.key_value_metadata
             .push(KeyValue::new(key.into(), value));

@@ -438,7 +438,7 @@ mod tests {
                 let mut row = 0;
                 while row < leaf.len() {
                     let end = (row + rng.random_range(1..300)).min(leaf.len());
-                    encoder.write_range(&leaf, row, end).unwrap();
+                    encoder.write_range(&leaf, row, end, None).unwrap();
                     row = end;
                     let page = &encoder.page;
 

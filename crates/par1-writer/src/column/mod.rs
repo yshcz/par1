@@ -23,19 +23,25 @@ mod referred_tests;
 pub(crate) mod store;
 mod values;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::levels::{Levels, MAX_LEVEL};
 use par1_ir::schema::{IrField, IrSchema, IrType};
 
 use self::dict_input::keyed_values;
+use crate::geospatial::{
+    CrsMetadata, GeospatialColumn, GeospatialSchema, GeospatialState, accepts_observed_geospatial,
+    validate_geospatial_storage,
+};
 use crate::leaf::{
-    LeafColumnData, WriteLeaf, check_flat, check_type, incompatible, leaf_fields, types_compatible,
+    LeafColumnData, WriteLeaf, check_field, check_flat, incompatible, leaf_fields, types_compatible,
 };
 use par1_compress::{Compressor, SegmentBuf};
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
 use par1_format::types::{Compression, Encoding, PhysicalType};
+use par1_ir::geospatial::ResolvedGeospatialType;
 
 use crate::options::WriteOptions;
 
@@ -144,6 +150,8 @@ pub struct ColumnEncoder {
     bloom_for_dictionary_chunks: bool,
     /// Whether non-null decimal values are checked against `±(10^precision - 1)`.
     validate_decimal_precision: bool,
+    /// Per-column geospatial validation and chunk observation state.
+    geospatial: GeospatialState,
 }
 
 impl std::fmt::Debug for ColumnEncoder {
@@ -232,6 +240,18 @@ impl ColumnEncoder {
     ) -> Result<Self> {
         options.validate()?;
         check_supported(field, &descr, options)?;
+        let col = GeospatialColumn::try_new(field, &descr, options.key_value_metadata())?;
+        let geospatial =
+            GeospatialState::new_standalone(col, field, &descr, options.key_value_metadata());
+        Self::try_new_checked(field, descr, options, geospatial)
+    }
+
+    fn try_new_checked(
+        field: &IrField,
+        descr: Arc<ColumnDescriptor>,
+        options: &WriteOptions,
+        geospatial: GeospatialState,
+    ) -> Result<Self> {
         let values = value_encoder(field, &descr, options)?;
         let pages = PageWriter::try_new(&descr, options, values.header_value_len())?;
         let settings = MetadataSettings::new(&descr, options);
@@ -250,6 +270,7 @@ impl ColumnEncoder {
             spare_dictionary: SegmentBuf::default(),
             bloom_for_dictionary_chunks: options.bloom_filter_for_dictionary(),
             validate_decimal_precision: options.validate_decimal_precision(),
+            geospatial,
         })
     }
 
@@ -261,22 +282,74 @@ impl ColumnEncoder {
         options: &WriteOptions,
     ) -> Result<Vec<Self>> {
         let leaves = schema_leaves(schema, parquet, options)?;
+        let geospatial = GeospatialSchema::try_new(&leaves, parquet, options.key_value_metadata())?;
+        Self::try_new_for_leaves(&leaves, parquet, options, geospatial.as_ref())
+    }
+
+    /// Creates encoders using a pre-validated [`GeospatialSchema`] shared with
+    /// the owning file writer.
+    pub(crate) fn try_new_for_schema_with_geospatial(
+        schema: &IrSchema,
+        parquet: &SchemaDescriptor,
+        options: &WriteOptions,
+        geospatial: Option<&GeospatialSchema>,
+    ) -> Result<Vec<Self>> {
+        let leaves = schema_leaves(schema, parquet, options)?;
+        Self::try_new_for_leaves(&leaves, parquet, options, geospatial)
+    }
+
+    fn try_new_for_leaves(
+        leaves: &[&IrField],
+        parquet: &SchemaDescriptor,
+        options: &WriteOptions,
+        geospatial: Option<&GeospatialSchema>,
+    ) -> Result<Vec<Self>> {
+        let has_plain_binary =
+            leaves
+                .iter()
+                .zip(parquet.columns())
+                .enumerate()
+                .any(|(idx, (field, descr))| {
+                    geospatial.is_none_or(|g| g.leaf(idx).is_none())
+                        && accepts_observed_geospatial(field, descr)
+                });
+        let shared_crs_metadata = if has_plain_binary {
+            match geospatial {
+                Some(g) => g.crs_metadata().cloned(),
+                None => CrsMetadata::from_metadata(options.key_value_metadata()).map(Arc::new),
+            }
+        } else {
+            None
+        };
         leaves
-            .into_iter()
+            .iter()
             .zip(parquet.columns())
-            .map(|(field, descr)| Self::try_new(field, Arc::clone(descr), options))
+            .enumerate()
+            .map(|(idx, (field, descr))| {
+                check_supported(field, descr, options)?;
+                let col = geospatial.and_then(|g| g.leaf(idx).cloned());
+                let state = GeospatialState::new_with_shared_crs(
+                    col,
+                    field,
+                    descr,
+                    shared_crs_metadata.clone(),
+                );
+                Self::try_new_checked(field, Arc::clone(descr), options, state)
+            })
             .collect()
     }
 
     /// Validates that every leaf column of `schema` and `parquet` is supported
-    /// under `options`, without constructing per-column encoders or allocating
-    /// encoder buffers.
+    /// under `options`, returning the precomputed [`GeospatialSchema`] (if any)
+    /// without constructing per-column encoders or allocating encoder buffers.
     pub(crate) fn validate_for_schema(
         schema: &IrSchema,
         parquet: &SchemaDescriptor,
         options: &WriteOptions,
-    ) -> Result<()> {
+    ) -> Result<Option<Arc<GeospatialSchema>>> {
         let leaves = schema_leaves(schema, parquet, options)?;
+        let geospatial = GeospatialSchema::try_new(&leaves, parquet, options.key_value_metadata())?
+            .map(Arc::new);
         let mut checked_codecs: Vec<Compression> = Vec::new();
         for (field, descr) in leaves.into_iter().zip(parquet.columns()) {
             check_supported(field, descr, options)?;
@@ -288,7 +361,7 @@ impl ColumnEncoder {
                 checked_codecs.push(codec);
             }
         }
-        Ok(())
+        Ok(geospatial)
     }
 
     /// The Parquet column this encoder writes.
@@ -306,8 +379,10 @@ impl ColumnEncoder {
     /// decimal of another scale) or that contains nulls in a required column.
     pub fn write(&mut self, leaf: &WriteLeaf) -> Result<()> {
         self.check_usable()?;
-        self.check(leaf)?;
-        self.write_checked(leaf)
+        let observed = self.check_range(leaf, 0..leaf.len())?;
+        let result = self.write_range_inner(leaf, 0, leaf.len(), None, observed.map(Cow::Owned));
+        self.failed = result.is_err();
+        result
     }
 
     /// Validates `leaf` against this encoder's schema, nesting levels,
@@ -318,7 +393,8 @@ impl ColumnEncoder {
     /// batch before the first slice is written.
     pub fn check_leaf(&mut self, leaf: &WriteLeaf) -> Result<()> {
         self.check_usable()?;
-        self.check(leaf)
+        let _ = self.check_range(leaf, 0..leaf.len())?;
+        Ok(())
     }
 
     /// Encodes the top-level row slice `range` of `leaf`.
@@ -340,22 +416,27 @@ impl ColumnEncoder {
                 leaf.len()
             )));
         }
-        self.check_range(leaf, range.clone())?;
+        let observed = self.check_range(leaf, range.clone())?;
         if range.is_empty() {
             return Ok(());
         }
-        self.write_range(leaf, range.start, range.end)
-    }
-
-    /// [`Self::write`] for a `leaf` that passed [`Self::check`].
-    pub(crate) fn write_checked(&mut self, leaf: &WriteLeaf) -> Result<()> {
-        self.write_range(leaf, 0, leaf.len())
+        let result =
+            self.write_range_inner(leaf, range.start, range.end, None, observed.map(Cow::Owned));
+        self.failed = result.is_err();
+        result
     }
 
     /// Writes the rows `start..end` of a `leaf` that passed [`Self::check`].
-    pub(crate) fn write_range(&mut self, leaf: &WriteLeaf, start: usize, end: usize) -> Result<()> {
+    pub(crate) fn write_range(
+        &mut self,
+        leaf: &WriteLeaf,
+        start: usize,
+        end: usize,
+        pre_resolved: Option<&ResolvedGeospatialType>,
+    ) -> Result<()> {
         self.check_usable()?;
-        let result = self.write_range_inner(leaf, start, end, None);
+        let result =
+            self.write_range_inner(leaf, start, end, None, pre_resolved.map(Cow::Borrowed));
         self.failed = result.is_err();
         result
     }
@@ -369,6 +450,7 @@ impl ColumnEncoder {
         leaf: &WriteLeaf,
         start: usize,
         end: usize,
+        pre_resolved: Option<&ResolvedGeospatialType>,
         write: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<(u64, EncodedChunk)> {
         self.check_usable()?;
@@ -378,7 +460,13 @@ impl ColumnEncoder {
             dict_written: false,
         };
         let result = self
-            .write_range_inner(leaf, start, end, Some(&mut stream))
+            .write_range_inner(
+                leaf,
+                start,
+                end,
+                Some(&mut stream),
+                pre_resolved.map(Cow::Borrowed),
+            )
             .and_then(|()| self.close_chunk_inner(Some(&mut stream)));
         self.failed = result.is_err();
         result.map(|chunk| (stream.written, chunk))
@@ -390,7 +478,15 @@ impl ColumnEncoder {
         start: usize,
         end: usize,
         stream: Option<&mut PageStream<'_>>,
+        pre_resolved: Option<Cow<'_, ResolvedGeospatialType>>,
     ) -> Result<()> {
+        if start < end {
+            self.geospatial.observe(
+                pre_resolved,
+                leaf.data_type().geospatial_ref(),
+                format_args!("column '{}'", self.descr.path()),
+            )?;
+        }
         match leaf.levels() {
             None => self.write_rows(leaf.data(), start, end, stream),
             Some(levels) => {
@@ -517,17 +613,33 @@ impl ColumnEncoder {
         Ok(decision)
     }
 
-    /// Returns the error [`Self::write`] would return for `leaf`, if any.
-    pub(crate) fn check(&mut self, leaf: &WriteLeaf) -> Result<()> {
+    /// Returns the error [`Self::write`] would return for `leaf`, if any,
+    /// together with the resolved geospatial type to record on non-empty row
+    /// ranges when a plain binary encoder observes a geospatial leaf.
+    pub(crate) fn check(&mut self, leaf: &WriteLeaf) -> Result<Option<ResolvedGeospatialType>> {
         self.check_range(leaf, 0..leaf.len())
     }
 
-    fn check_range(&mut self, leaf: &WriteLeaf, range: std::ops::Range<usize>) -> Result<()> {
+    /// Validates `leaf` over `range` without mutating encoder state, returning
+    /// the resolved geospatial type when a plain binary encoder validates a
+    /// geospatial leaf.
+    fn check_range(
+        &mut self,
+        leaf: &WriteLeaf,
+        range: std::ops::Range<usize>,
+    ) -> Result<Option<ResolvedGeospatialType>> {
         let array = leaf.data().as_ref();
 
         if !types_compatible(self.field.data_type(), leaf.data_type()) {
             return Err(incompatible(&self.field, leaf.data_type()));
         }
+
+        let observed_to_record = if let Some(leaf_geo) = leaf.data_type().geospatial_ref() {
+            self.geospatial
+                .validate_leaf(leaf_geo, format_args!("column '{}'", self.descr.path()))?
+        } else {
+            None
+        };
 
         let levels = leaf.levels().map(|l| (l.max_def, l.max_rep));
         let expected = self.nested.map(|n| (n.max_def, n.max_rep));
@@ -559,7 +671,7 @@ impl ColumnEncoder {
             };
             decimal::check_precision_range(self.field.data_type(), &self.descr, array, slot_range)?;
         }
-        Ok(())
+        Ok(observed_to_record)
     }
 
     /// Estimated encoded size of the current chunk, including buffered rows.
@@ -620,9 +732,11 @@ impl ColumnEncoder {
 
         self.chunk = ChunkMetrics::new(self.chunk.settings(), &self.descr);
         self.values.reset();
+        let resolved_geospatial = self.geospatial.finish_chunk();
 
         close.map(|mut close| {
             close.bloom_filter = summary.bloom_filter;
+            close.resolved_geospatial = resolved_geospatial;
             EncodedChunk::new(dictionary, pages, close)
         })
     }
@@ -703,9 +817,11 @@ impl ColumnEncoder {
 
 /// Returns [`ParquetErrorKind::NYI`](par1_format::errors::ParquetErrorKind::NYI) for a leaf column `descr` of `field`, or
 /// for writer properties of it, that would change the output and are not
-/// implemented yet.
+/// implemented yet, and [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+/// for incompatible geospatial storage declarations.
 fn check_supported(field: &IrField, descr: &ColumnDescriptor, props: &WriteOptions) -> Result<()> {
     check_flat(field.data_type())?;
+    validate_geospatial_storage(field, descr)?;
     let nyi = |what: &str| {
         Err(ParquetError::nyi_fmt(format_args!(
             "par1 does not support {what} yet"
@@ -741,7 +857,7 @@ fn schema_leaves<'a>(
 ) -> Result<Vec<&'a IrField>> {
     options.validate()?;
     for field in schema.fields() {
-        check_type(field.data_type())?;
+        check_field(field)?;
     }
 
     let leaves: Vec<&IrField> = schema
@@ -1140,5 +1256,80 @@ mod tests {
         }
         let (_, actual_list) = lw_par.finish_into_inner().unwrap();
         assert_eq!(actual_list, expected_list);
+    }
+
+    #[test]
+    fn observed_crs_bindings_skips_strings_and_non_json_metadata() {
+        use super::{ColumnEncoder, IrField, IrSchema, IrType};
+
+        let schema = IrSchema::new(vec![
+            IrField::new("id", IrType::Int32, false),
+            IrField::new("s", IrType::Utf8, false),
+            IrField::new("ls", IrType::LargeUtf8, false),
+            IrField::new("sv", IrType::Utf8View, false),
+            IrField::new("b", IrType::Binary, false),
+            IrField::new("bv", IrType::BinaryView, false),
+        ]);
+        let parquet = par1_ir::schema::ir_to_parquet_schema(&schema, false, None).unwrap();
+
+        // Without JSON entries or duplicates, no encoder allocates CrsMetadata.
+        let opts_plain = WriteOptions::new()
+            .with_metadata("ARROW:schema", Some("/////w==".to_owned()))
+            .with_metadata("big", Some("x".repeat(4096)));
+        let encoders_plain =
+            ColumnEncoder::try_new_for_schema(&schema, &parquet, &opts_plain).unwrap();
+        assert!(
+            encoders_plain
+                .iter()
+                .all(|e| e.geospatial.plain_binary_crs_metadata().is_none())
+        );
+
+        // With a JSON entry plus unrelated non-JSON metadata, only Binary/BinaryView
+        // encoders share one CrsMetadata containing solely the JSON entry.
+        let opts_json =
+            opts_plain.with_metadata("local", Some(r#"{"type":"ProjectedCRS"}"#.to_owned()));
+        let encoders_json =
+            ColumnEncoder::try_new_for_schema(&schema, &parquet, &opts_json).unwrap();
+        for (idx, enc) in encoders_json.iter().enumerate().take(4) {
+            assert!(
+                enc.geospatial.plain_binary_crs_metadata().is_none(),
+                "non-binary column {idx} must not hold CrsMetadata"
+            );
+        }
+        let b_meta = encoders_json[4]
+            .geospatial
+            .plain_binary_crs_metadata()
+            .expect("Binary encoder shares CrsMetadata");
+        let bv_meta = encoders_json[5]
+            .geospatial
+            .plain_binary_crs_metadata()
+            .expect("BinaryView encoder shares CrsMetadata");
+        assert!(Arc::ptr_eq(b_meta, bv_meta));
+        let kvs = b_meta.metadata().unwrap();
+        assert_eq!(kvs.len(), 1);
+        assert_eq!(kvs[0].key(), "local");
+
+        // A plain Binary field explicitly targeting Parquet STRING is Disabled
+        // and never holds CrsMetadata.
+        let bin_as_str_pq = par1_format::schema::SchemaDescriptor::new(
+            par1_format::schema::GroupType::builder("root")
+                .with_fields(vec![
+                    par1_format::schema::PrimitiveType::builder(
+                        "b",
+                        par1_format::types::PhysicalType::BYTE_ARRAY,
+                    )
+                    .with_repetition(par1_format::types::Repetition::REQUIRED)
+                    .with_logical_type(par1_format::types::LogicalType::String)
+                    .build()
+                    .unwrap()
+                    .into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let single_bin = IrSchema::new(vec![IrField::new("b", IrType::Binary, false)]);
+        let enc_str =
+            ColumnEncoder::try_new_for_schema(&single_bin, &bin_as_str_pq, &opts_json).unwrap();
+        assert!(enc_str[0].geospatial.plain_binary_crs_metadata().is_none());
     }
 }

@@ -9,6 +9,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{FileMetadata, KeyValue, RowGroupMetadata};
 use par1_format::schema::SchemaDescriptor;
 use par1_ir::IrBatch;
+use par1_ir::geospatial::ResolvedGeospatialType;
 use par1_ir::schema::IrSchema;
 
 use crate::column::{ColumnEncoder, EncodedChunk};
@@ -17,8 +18,8 @@ use crate::leaf::WriteLeaf;
 use crate::options::WriteOptions;
 
 use super::{
-    EncoderState, SplitDecision, WriteMetrics, check_row_group_columns, chunk_byte_len,
-    resolve_file,
+    EncoderState, SplitDecision, WriteMetrics, chunk_byte_len, chunk_close_and_len,
+    pre_resolved_for, resolve_file,
 };
 
 /// Synchronous Parquet writer encoding native [`IrBatch`] values or
@@ -43,6 +44,18 @@ use super::{
 ///   [`Self::begin_row_group`]. When only pre-encoded chunks are written, no
 ///   internal encoder buffers are allocated. Call [`Self::flush_row_group`]
 ///   before switching from buffered sequential writes to pre-encoded chunks.
+///
+/// # Geospatial CRS metadata
+///
+/// Any `"projjson:<key>"` CRS reference on the writer schema or incoming
+/// batches/leaves is resolved exclusively against this writer's initial file
+/// metadata ([`WriteOptions::with_metadata`]), never against incoming
+/// [`IrBatch`] schema metadata. The writer does not reproject coordinates;
+/// callers combining data from multiple source files are responsible for
+/// keeping shared `"projjson:<key>"` definitions consistent. Pre-encoded
+/// [`EncodedChunk`]s preserve the resolved geospatial type established by their
+/// encoder and are validated against the destination file when appended via
+/// [`Self::write_row_group`] or [`Self::begin_row_group`].
 ///
 /// # Error handling
 ///
@@ -125,12 +138,15 @@ impl<W: Write> ParquetWriter<W> {
     /// Returns an error for invalid options, unsupported schemas or
     /// encodings, a disabled codec, or failure to initialize the file.
     pub fn try_new_with(sink: W, schema: Arc<IrSchema>, options: WriteOptions) -> Result<Self> {
-        let (parquet, framer_options) = resolve_file(&schema, &options)?;
-        let framer = FileFramer::try_new(sink, parquet, framer_options)?;
-        Ok(Self {
-            framer,
-            enc: EncoderState::new(schema, options),
-        })
+        let resolved = resolve_file(&schema, &options)?;
+        let framer = FileFramer::try_new_with_geospatial(
+            sink,
+            resolved.parquet,
+            resolved.framer_options,
+            resolved.geospatial.clone(),
+        )?;
+        let enc = EncoderState::new(schema, options, resolved.geospatial);
+        Ok(Self { framer, enc })
     }
 
     /// Creates one independent, `Send` [`ColumnEncoder`] per Parquet leaf
@@ -172,6 +188,11 @@ impl<W: Write> ParquetWriter<W> {
 
     /// Appends a key-value pair to the file footer after those in
     /// [`WriteOptions`]. Ignored if the writer has failed.
+    ///
+    /// Keys referenced by a geospatial `"projjson:<key>"` CRS are frozen at
+    /// writer creation and must be provided via [`WriteOptions::with_metadata`];
+    /// appending one here causes [`Self::finish`] to fail with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
     pub fn append_metadata(&mut self, key: impl Into<String>, value: Option<String>) {
         if self.state() == State::Open {
             self.framer
@@ -219,9 +240,10 @@ impl<W: Write> ParquetWriter<W> {
     /// encoding, or failed sink I/O.
     pub fn write_leaves(&mut self, num_rows: usize, leaves: &[WriteLeaf]) -> Result<()> {
         self.check_usable()?;
-        self.enc
+        let observed = self
+            .enc
             .prepare_leaves(self.framer.schema_descr(), num_rows, leaves)?;
-        let result = self.write_checked(num_rows, leaves);
+        let result = self.write_checked(num_rows, leaves, &observed);
         self.fail_on_err(result)
     }
 
@@ -267,7 +289,8 @@ impl<W: Write> ParquetWriter<W> {
     pub fn write_row_group(&mut self, chunks: &mut [EncodedChunk]) -> Result<()> {
         self.check_usable()?;
         self.enc.check_no_buffered_rows()?;
-        check_row_group_columns(self.framer.schema_descr(), chunks.len())?;
+        self.framer
+            .check_row_group_closes(chunks.iter().map(chunk_close_and_len))?;
         let mut rg = self.begin_row_group()?;
         for chunk in chunks {
             rg.append(chunk)?;
@@ -334,17 +357,22 @@ impl<W: Write> ParquetWriter<W> {
         self.check_usable()
     }
 
-    fn write_checked(&mut self, num_rows: usize, leaves: &[WriteLeaf]) -> Result<()> {
+    fn write_checked(
+        &mut self,
+        num_rows: usize,
+        leaves: &[WriteLeaf],
+        observed: &[(usize, ResolvedGeospatialType)],
+    ) -> Result<()> {
         let mut start = 0;
         while start < num_rows {
             match self.enc.decide_split(num_rows - start) {
                 SplitDecision::FlushFirst => self.flush_row_group_inner()?,
                 SplitDecision::Take(take) if self.enc.can_stream_full_row_group(take) => {
-                    self.write_full_row_group_streamed(leaves, start, start + take)?;
+                    self.write_full_row_group_streamed(leaves, start, start + take, observed)?;
                     start += take;
                 }
                 SplitDecision::Take(take) => {
-                    self.enc.write_rows(leaves, start, start + take)?;
+                    self.enc.write_rows(leaves, start, start + take, observed)?;
                     start += take;
                     if self.enc.is_row_group_full() {
                         self.flush_row_group_inner()?;
@@ -360,6 +388,7 @@ impl<W: Write> ParquetWriter<W> {
         leaves: &[WriteLeaf],
         start: usize,
         end: usize,
+        observed: &[(usize, ResolvedGeospatialType)],
     ) -> Result<()> {
         self.framer
             .start_row_group_with_rows((end - start) as u64)?;
@@ -369,10 +398,11 @@ impl<W: Write> ParquetWriter<W> {
             .as_mut()
             .expect("prepare_leaves initializes encoders");
         let framer = &mut self.framer;
-        for (encoder, leaf) in encoders.iter_mut().zip(leaves) {
+        for (idx, (encoder, leaf)) in encoders.iter_mut().zip(leaves).enumerate() {
+            let pre_resolved = pre_resolved_for(observed, idx);
             let (streamed, mut chunk) = {
                 let mut write = |buf: &[u8]| framer.write_chunk_bytes(buf);
-                encoder.encode_chunk_streamed(leaf, start, end, &mut write)?
+                encoder.encode_chunk_streamed(leaf, start, end, pre_resolved, &mut write)?
             };
             append_streamed_chunk_sync(framer, streamed, &mut chunk)?;
             encoder.recycle(chunk);

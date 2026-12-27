@@ -27,6 +27,9 @@ use par1_format::metadata::{
     encode_column_index, encode_footer, encode_offset_index,
 };
 use par1_format::schema::{ColumnDescriptor, SchemaDescriptor};
+use par1_ir::geospatial::ResolvedGeospatialType;
+
+use crate::geospatial::GeospatialSchema;
 
 /// What a column writer hands over when it closes a chunk: its counts and
 /// metadata, and the bloom filter and page indexes to write after the row
@@ -52,6 +55,10 @@ pub struct ColumnCloseResult {
     pub column_index: Option<ColumnIndex>,
     /// The offset index, if enabled.
     pub offset_index: Option<OffsetIndex>,
+    /// Resolved geospatial type verified by the producing
+    /// [`ColumnEncoder`](crate::ColumnEncoder) against its frozen CRS bindings,
+    /// when the column carries Parquet or IR geospatial metadata.
+    pub(crate) resolved_geospatial: Option<ResolvedGeospatialType>,
 }
 
 impl ColumnCloseResult {
@@ -71,6 +78,7 @@ impl ColumnCloseResult {
             bloom_filter: None,
             column_index: None,
             offset_index: None,
+            resolved_geospatial: None,
         }
     }
 }
@@ -170,6 +178,12 @@ pub(crate) struct FramerCore {
     column_indexes: Vec<Option<ColumnIndex>>,
     offset_indexes: Vec<Option<OffsetIndex>>,
     kv_metadata: Vec<KeyValue>,
+    /// Shared frozen geospatial schema covering all leaf columns and referenced
+    /// `"projjson:<key>"` metadata keys (`None` for non-geospatial files).
+    geospatial: Option<Arc<GeospatialSchema>>,
+    /// Deferred error recorded if `append_key_value_metadata` tried to add or
+    /// redefine a CRS key referenced by `geospatial` after writer creation.
+    projjson_mutation_error: Option<String>,
     open: Option<RowGroupWriteState>,
     state: State,
 }
@@ -195,8 +209,22 @@ impl std::fmt::Debug for FramerCore {
 }
 
 impl FramerCore {
-    /// Creates framing state initialized right after the leading `PAR1` magic.
-    pub fn new(descr: Arc<SchemaDescriptor>, options: FramerOptions) -> Self {
+    /// Creates framing state initialized right after the leading `PAR1` magic,
+    /// validating and freezing any geospatial `"projjson:<key>"` CRS bindings
+    /// from `descr` and `options.key_value_metadata`.
+    pub fn try_new(descr: Arc<SchemaDescriptor>, options: FramerOptions) -> Result<Self> {
+        let initial_kvs = options.key_value_metadata.as_deref().unwrap_or(&[]);
+        let geospatial = GeospatialSchema::try_from_parquet(&descr, initial_kvs)?.map(Arc::new);
+        Ok(Self::with_geospatial(descr, options, geospatial))
+    }
+
+    /// Creates framing state initialized with a pre-validated
+    /// [`GeospatialSchema`] (including any IR/Arrow-only geospatial columns).
+    pub(crate) fn with_geospatial(
+        descr: Arc<SchemaDescriptor>,
+        options: FramerOptions,
+        geospatial: Option<Arc<GeospatialSchema>>,
+    ) -> Self {
         Self {
             offset: PARQUET_MAGIC.len() as u64,
             descr,
@@ -207,6 +235,8 @@ impl FramerCore {
             column_indexes: Vec::new(),
             offset_indexes: Vec::new(),
             kv_metadata: Vec::new(),
+            geospatial,
+            projjson_mutation_error: None,
             open: None,
             state: State::Open,
         }
@@ -262,10 +292,29 @@ impl FramerCore {
     }
 
     /// Adds a key-value pair to the footer while the file is [`State::Open`].
+    ///
+    /// Keys referenced by a geospatial `"projjson:<key>"` CRS are frozen at
+    /// creation; attempting to append one records a deferred error surfaced by
+    /// [`Self::check_finish`] without modifying footer metadata.
     pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
-        if self.state == State::Open {
-            self.kv_metadata.push(kv);
+        if self.state != State::Open {
+            return;
         }
+        if self
+            .geospatial
+            .as_deref()
+            .is_some_and(|geo| geo.references_crs_key(kv.key()))
+        {
+            if self.projjson_mutation_error.is_none() {
+                self.projjson_mutation_error = Some(format!(
+                    "Cannot append key-value metadata for '{}' referenced by a geospatial 'projjson:{}' CRS after writer creation; configure it via WriteOptions::with_metadata or FramerOptions::key_value_metadata",
+                    kv.key(),
+                    kv.key(),
+                ));
+            }
+            return;
+        }
+        self.kv_metadata.push(kv);
     }
 
     /// Advances the file byte offset after writing raw bytes.
@@ -327,12 +376,58 @@ impl FramerCore {
     /// shift from chunk-relative offsets to file offsets.
     pub fn check_chunk(&self, write_length: u64, close: &ColumnCloseResult) -> Result<i64> {
         self.state.check_open()?;
-        let write_offset = self.offset;
         let open = self
             .open
             .as_ref()
             .ok_or_else(|| general("No open row group"))?;
-        let position = open.columns.len();
+        self.validate_chunk_at(
+            open.columns.len(),
+            self.offset,
+            open.rows,
+            write_length,
+            close,
+        )
+    }
+
+    /// Validates every chunk of a complete row group up front before opening
+    /// the row group or writing any bytes to the sink, so validation failures
+    /// on later columns leave the writer open and every chunk unconsumed.
+    pub(crate) fn check_row_group_closes<'a>(
+        &self,
+        chunks: impl ExactSizeIterator<Item = Result<(u64, &'a ColumnCloseResult)>>,
+    ) -> Result<()> {
+        self.state.check_open()?;
+        if self.open.is_some() {
+            return Err(general("Previous row group was not closed"));
+        }
+        if chunks.len() != self.descr.num_columns() {
+            return Err(ParquetError::general_fmt(format_args!(
+                "Column length mismatch: {} != {}",
+                self.descr.num_columns(),
+                chunks.len()
+            )));
+        }
+        let mut expected_rows: Option<u64> = None;
+        let mut write_offset = self.offset;
+        for (position, item) in chunks.enumerate() {
+            let (write_length, close) = item?;
+            self.validate_chunk_at(position, write_offset, expected_rows, write_length, close)?;
+            expected_rows = Some(close.rows_written);
+            write_offset = write_offset
+                .checked_add(write_length)
+                .ok_or_else(|| general("file offset exceeds u64::MAX"))?;
+        }
+        Ok(())
+    }
+
+    fn validate_chunk_at(
+        &self,
+        position: usize,
+        write_offset: u64,
+        expected_rows: Option<u64>,
+        write_length: u64,
+        close: &ColumnCloseResult,
+    ) -> Result<i64> {
         let desc = self
             .descr
             .columns()
@@ -348,7 +443,14 @@ impl FramerCore {
             )));
         }
 
-        if let Some(rows) = open.rows
+        if let (Some(geo), Some(chunk_geo)) = (
+            self.geospatial.as_deref(),
+            close.resolved_geospatial.as_ref(),
+        ) {
+            geo.validate_chunk(position, chunk_geo, desc.path())?;
+        }
+
+        if let Some(rows) = expected_rows
             && rows != close.rows_written
         {
             return Err(ParquetError::general_fmt(format_args!(
@@ -441,11 +543,15 @@ impl FramerCore {
         Ok(())
     }
 
-    /// Checks that the file is ready to finish (open and no open row group).
+    /// Checks that the file is ready to finish (open, no open row group, and
+    /// no rejected `projjson:<key>` metadata mutation).
     pub fn check_finish(&self) -> Result<()> {
         self.state.check_open()?;
         if self.open.is_some() {
             return Err(general("Previous row group was not closed"));
+        }
+        if let Some(msg) = &self.projjson_mutation_error {
+            return Err(ParquetError::invalid_input(msg.clone()));
         }
         Ok(())
     }
@@ -713,14 +819,40 @@ impl<W: Write> FileFramer<W> {
     /// Creates a writer of a file with schema `descr` and `options` to `sink`
     /// and writes the leading magic.
     pub fn try_new(sink: W, descr: Arc<SchemaDescriptor>, options: FramerOptions) -> Result<Self> {
+        let core = FramerCore::try_new(descr, options)?;
         let mut sink = Gather::new(sink);
         sink.write_all(PARQUET_MAGIC)?;
 
         Ok(Self {
             sink,
-            core: FramerCore::new(descr, options),
+            core,
             scratch: Vec::new(),
         })
+    }
+
+    pub(crate) fn try_new_with_geospatial(
+        sink: W,
+        descr: Arc<SchemaDescriptor>,
+        options: FramerOptions,
+        geospatial: Option<Arc<GeospatialSchema>>,
+    ) -> Result<Self> {
+        let core = FramerCore::with_geospatial(descr, options, geospatial);
+        let mut sink = Gather::new(sink);
+        sink.write_all(PARQUET_MAGIC)?;
+
+        Ok(Self {
+            sink,
+            core,
+            scratch: Vec::new(),
+        })
+    }
+
+    pub(crate) fn check_row_group_closes<'a>(
+        &self,
+        chunks: impl ExactSizeIterator<Item = Result<(u64, &'a ColumnCloseResult)>>,
+    ) -> Result<()> {
+        self.check_writable()?;
+        self.core.check_row_group_closes(chunks)
     }
 
     /// The schema of the file.
@@ -777,7 +909,10 @@ impl<W: Write> FileFramer<W> {
     /// Adds a key-value pair to the footer, after those of the
     /// [`FramerOptions`].
     /// Ignored once the footer was written or an error left the file
-    /// incomplete.
+    /// incomplete. Keys referenced by a geospatial `"projjson:<key>"` CRS are
+    /// frozen at creation and cannot be appended here (doing so causes
+    /// [`Self::finish`] to fail with
+    /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)).
     pub fn append_key_value_metadata(&mut self, kv: KeyValue) {
         if self.state() == State::Open {
             self.core.append_key_value_metadata(kv);

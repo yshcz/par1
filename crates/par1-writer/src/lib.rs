@@ -31,15 +31,20 @@
 //!
 //! Supported inputs include primitive values, decimals, temporal values,
 //! strings, binary data, views, dictionaries, structs, lists, fixed-size
-//! lists, and maps. Custom [`ColumnInput`] implementations can also provide
-//! run-end encoded values. Use [`WriteOptions`] to configure page checksums,
-//! statistics, column and offset indexes, Bloom filters, or a custom schema.
-//! Content-defined chunking, `ALP`, and encryption are currently unsupported.
+//! lists, maps, and geospatial (`GEOMETRY` / `GEOGRAPHY`) WKB columns. Custom
+//! [`ColumnInput`] implementations can also provide run-end encoded values.
+//! Use [`WriteOptions`] to configure page checksums, statistics, geospatial
+//! statistics accumulators, column and offset indexes, Bloom filters, or a
+//! custom schema. Content-defined chunking, `ALP`, and encryption are
+//! currently unsupported.
 //!
 //! # Modules
 //!
 //! - [`options`]: [`WriteOptions`], [`ColumnOptions`], page/statistics/Bloom
 //!   filter settings, and validation.
+//! - [`geospatial`]: geospatial types and
+//!   [`WkbGeometryBounder`](geospatial::WkbGeometryBounder) for `GEOMETRY` and
+//!   `GEOGRAPHY` column chunks.
 //! - [`input`]: borrowed [`ColumnInput`] trait and [`IrColumnInput`] adapter
 //!   for leaf shredding.
 //! - [`levels`]: definition/repetition [`Levels`] and nested slot mappings
@@ -93,6 +98,7 @@
 
 mod column;
 pub mod file;
+pub mod geospatial;
 pub mod input;
 pub mod io;
 mod leaf;
@@ -123,6 +129,7 @@ pub use writer::{
 // The types of the format that the writer's API takes and returns, so that a
 // user need not name `par1_format`.
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
+pub use par1_format::geospatial::{BoundingBox, GeospatialStatistics};
 pub use par1_format::metadata::{
     DecodedFooter, FileMetadata, FileProperties, KeyValue, PageIndexSet, RowGroupMetadata,
     SortingColumn,
@@ -140,13 +147,18 @@ pub(crate) fn invalid(expected: &str) -> ParquetError {
 
 const _: () = {
     const fn assert_send<T: Send>() {}
+    const fn assert_sync<T: Sync>() {}
     const fn assert_clone<T: Clone>() {}
+    const fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
 
     assert_send::<ColumnEncoder>();
     assert_send::<EncodedChunk>();
     assert_send::<ParquetWriter<Vec<u8>>>();
     assert_send::<AsyncParquetWriter<Vec<u8>>>();
     assert_send::<AsyncParquetWriter<Box<dyn AsyncWriteSink>>>();
+    assert_send::<WriteOptions>();
+    assert_sync::<WriteOptions>();
+    assert_unwind_safe::<WriteOptions>();
     assert_clone::<WriteOptions>();
     assert_clone::<ColumnOptions>();
     assert_clone::<BloomFilterOptions>();

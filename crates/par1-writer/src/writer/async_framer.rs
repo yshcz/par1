@@ -18,9 +18,10 @@ use par1_ir::buffer::IrBuf;
 
 use crate::column::{ChunkSlice, EncodedChunk};
 use crate::file::{DIRECT_WRITE_MIN, FramerCore, FramerOptions, GATHER_CAPACITY, State};
+use crate::geospatial::GeospatialSchema;
 use crate::io::AsyncWriteSink;
 
-use super::chunk_byte_len;
+use super::{chunk_byte_len, chunk_close_and_len};
 
 /// Asynchronous counterpart to [`crate::file::FileFramer`].
 pub(super) struct AsyncFileFramer<W> {
@@ -84,12 +85,22 @@ impl<W> AsyncFileFramer<W> {
 }
 
 impl<W: AsyncWriteSink> AsyncFileFramer<W> {
-    pub(super) fn new(sink: W, descr: Arc<SchemaDescriptor>, options: FramerOptions) -> Self {
+    pub(super) fn with_geospatial(
+        sink: W,
+        descr: Arc<SchemaDescriptor>,
+        options: FramerOptions,
+        geospatial: Option<Arc<GeospatialSchema>>,
+    ) -> Self {
         Self {
             sink: AsyncGather::new(sink),
-            core: FramerCore::new(descr, options),
+            core: FramerCore::with_geospatial(descr, options, geospatial),
             scratch: Vec::new(),
         }
+    }
+
+    pub(super) fn check_row_group_chunks(&self, chunks: &[EncodedChunk]) -> Result<()> {
+        self.core
+            .check_row_group_closes(chunks.iter().map(chunk_close_and_len))
     }
 
     pub(super) fn start_row_group(&mut self) -> Result<()> {
