@@ -1,0 +1,8 @@
+//! Cross-crate geospatial interop, writer/reader round-trip, and differential
+//! bounding-box pruning tests across `par1-format`, `par1-ir`, `par1-writer`,
+//! `par1-reader`, `par1-arrow`, and `parquet` 60.2.0.
+
+#![forbid(unsafe_code)]
+
+mod helpers;
+mod pruning_differential;
