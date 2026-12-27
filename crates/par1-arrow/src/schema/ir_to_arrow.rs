@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType as A, Field as ArrowField, Schema as ArrowSchema};
 use par1_format::errors::{ParquetError, Result};
+use par1_format::metadata::KeyValue;
 use par1_ir::schema::{
     BinaryLayout, DictKey, IntervalUnit, IrField, IrMap, IrSchema, IrType as I, TimeUnit,
 };
@@ -12,10 +13,19 @@ use super::depth::{MAX_TYPE_DEPTH, next_depth};
 
 /// Translates an IR schema to Arrow without touching any column data.
 pub fn schema_to_arrow(schema: &IrSchema) -> Result<arrow_schema::SchemaRef> {
+    schema_to_arrow_with_kv(schema, None)
+}
+
+/// Translates an IR schema to Arrow, resolving `"projjson:<key>"` geospatial
+/// CRS references against `key_value_metadata` when available.
+pub(crate) fn schema_to_arrow_with_kv(
+    schema: &IrSchema,
+    key_value_metadata: Option<&[KeyValue]>,
+) -> Result<arrow_schema::SchemaRef> {
     let fields = schema
         .fields()
         .iter()
-        .map(field_to_arrow)
+        .map(|f| field_to_arrow_with_kv(f, key_value_metadata))
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(ArrowSchema::new_with_metadata(
         fields,
@@ -29,7 +39,20 @@ pub fn schema_to_arrow(schema: &IrSchema) -> Result<arrow_schema::SchemaRef> {
 
 /// Translates an IR field to Arrow iteratively within [`MAX_TYPE_DEPTH`].
 pub fn field_to_arrow(field: &IrField) -> Result<arrow_schema::FieldRef> {
-    let (mut fields_out, _) = translate_to_arrow(vec![Step::EnterField(field, MAX_TYPE_DEPTH)])?;
+    field_to_arrow_with_kv(field, None)
+}
+
+/// Translates an IR field to Arrow iteratively within [`MAX_TYPE_DEPTH`],
+/// resolving `"projjson:<key>"` geospatial CRS references against
+/// `key_value_metadata` when available.
+pub(crate) fn field_to_arrow_with_kv(
+    field: &IrField,
+    key_value_metadata: Option<&[KeyValue]>,
+) -> Result<arrow_schema::FieldRef> {
+    let (mut fields_out, _) = translate_to_arrow(
+        vec![Step::EnterField(field, MAX_TYPE_DEPTH)],
+        key_value_metadata,
+    )?;
     Ok(fields_out.pop().expect("root field built"))
 }
 
@@ -52,7 +75,10 @@ enum WrapArrow {
     Map(bool),
 }
 
-fn translate_to_arrow(mut stack: Vec<Step<'_>>) -> Result<(Vec<arrow_schema::FieldRef>, Vec<A>)> {
+fn translate_to_arrow(
+    mut stack: Vec<Step<'_>>,
+    key_value_metadata: Option<&[KeyValue]>,
+) -> Result<(Vec<arrow_schema::FieldRef>, Vec<A>)> {
     let mut fields_out: Vec<arrow_schema::FieldRef> = Vec::new();
     let mut types_out: Vec<A> = Vec::new();
     while let Some(step) = stack.pop() {
@@ -110,14 +136,21 @@ fn translate_to_arrow(mut stack: Vec<Step<'_>>) -> Result<(Vec<arrow_schema::Fie
             }
             Step::BuildField(field) => {
                 let data_type = types_out.pop().expect("field type built");
+                let mut metadata = field
+                    .metadata()
+                    .clone()
+                    .into_iter()
+                    .collect::<std::collections::HashMap<_, _>>();
+                if let Some(geo) = field.data_type().geospatial_ref() {
+                    super::geoarrow::apply_geoarrow_metadata(
+                        &data_type,
+                        &mut metadata,
+                        geo,
+                        key_value_metadata,
+                    )?;
+                }
                 let mut out = ArrowField::new(field.name(), data_type, field.is_nullable())
-                    .with_metadata(
-                        field
-                            .metadata()
-                            .clone()
-                            .into_iter()
-                            .collect::<std::collections::HashMap<_, _>>(),
-                    );
+                    .with_metadata(metadata);
                 if let I::Dict { ordered, .. } = field.data_type() {
                     out = out.with_dict_is_ordered(*ordered);
                 }
@@ -189,7 +222,7 @@ fn arrow_time(unit: TimeUnit) -> arrow_schema::TimeUnit {
 
 /// Translates an IR logical type to Arrow iteratively within [`MAX_TYPE_DEPTH`].
 pub fn type_to_arrow(data: &I) -> Result<A> {
-    let (_, mut types_out) = translate_to_arrow(vec![Step::EnterType(data, MAX_TYPE_DEPTH)])?;
+    let (_, mut types_out) = translate_to_arrow(vec![Step::EnterType(data, MAX_TYPE_DEPTH)], None)?;
     Ok(types_out.pop().expect("root type built"))
 }
 

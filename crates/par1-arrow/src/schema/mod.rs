@@ -12,6 +12,10 @@
 //!   via [`parquet_to_arrow_requested`].
 //! - Direct IR-to-Arrow translation: [`schema_to_arrow`] and [`type_to_arrow`]
 //!   translate `par1-ir` schemas and types directly to Arrow.
+//! - GeoArrow WKB support: Arrow fields with
+//!   [`ARROW_EXTENSION_NAME_KEY`] set to [`GEOARROW_WKB_EXTENSION_NAME`]
+//!   (`"geoarrow.wkb"`) map to and from Parquet `GEOMETRY` and `GEOGRAPHY`
+//!   logical types.
 //!
 //! # Example
 //!
@@ -38,10 +42,14 @@
 
 pub(crate) mod arrow_to_ir;
 pub(crate) mod depth;
+pub(crate) mod geoarrow;
 pub(crate) mod ir_to_arrow;
 pub mod read;
 pub mod write;
 
+pub use geoarrow::{
+    ARROW_EXTENSION_METADATA_KEY, ARROW_EXTENSION_NAME_KEY, GEOARROW_WKB_EXTENSION_NAME,
+};
 pub use ir_to_arrow::{schema_to_arrow, type_to_arrow};
 
 pub use read::{

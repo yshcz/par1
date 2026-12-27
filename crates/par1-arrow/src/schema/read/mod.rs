@@ -27,7 +27,7 @@ pub use par1_ir::schema::{FieldMatching, LossyTarget, MAX_NESTING_DEPTH};
 use super::arrow_to_ir::{
     hint_schema_from_arrow, ir_time, reject_virtual_columns_in_schema, schema_from_arrow,
 };
-use super::ir_to_arrow::field_to_arrow;
+use super::ir_to_arrow::field_to_arrow_with_kv;
 use super::write::ARROW_SCHEMA_META_KEY;
 
 /// How [`parquet_to_arrow`] chooses Arrow types.
@@ -76,7 +76,10 @@ pub type ParquetField = ir::ParquetField<FieldRef>;
 /// The shape of a [`ParquetField`].
 pub type ParquetFieldKind = ir::ParquetFieldKind<FieldRef>;
 
-fn arrow_field_from_ir(root: &ir::ParquetField) -> Result<ParquetField> {
+fn arrow_field_from_ir(
+    root: &ir::ParquetField,
+    key_value_metadata: Option<&[KeyValue]>,
+) -> Result<ParquetField> {
     fn wrap_field(base: &ir::IrField, data_type: DataType) -> FieldRef {
         let field = arrow_schema::Field::new(base.name(), data_type, base.is_nullable())
             .with_metadata(
@@ -100,7 +103,7 @@ fn arrow_field_from_ir(root: &ir::ParquetField) -> Result<ParquetField> {
             Step::Enter(node) => match node.kind() {
                 ir::ParquetFieldKind::Primitive { leaf } => out.push(
                     ParquetField::new(
-                        field_to_arrow(node.field())?,
+                        field_to_arrow_with_kv(node.field(), key_value_metadata)?,
                         node.rep_level(),
                         node.def_level(),
                         node.nullable(),
@@ -219,6 +222,50 @@ fn record_leaves(node: &ParquetField, root: usize, info: &mut [Option<(FieldRef,
     }
 }
 
+fn collect_projjson_keys<'a>(nodes: &'a [ir::ParquetField], out: &mut Vec<&'a str>) {
+    let mut stack: Vec<&ir::ParquetField> = nodes.iter().collect();
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            ir::ParquetFieldKind::Primitive { .. } => {
+                if let Some(key) = node
+                    .field()
+                    .data_type()
+                    .geospatial_ref()
+                    .and_then(|geo| geo.crs())
+                    .and_then(|crs| crs.strip_prefix(super::geoarrow::PROJJSON_CRS_PREFIX))
+                    && !key.is_empty()
+                {
+                    out.push(key);
+                }
+            }
+            ir::ParquetFieldKind::Struct { children } => stack.extend(children),
+            ir::ParquetFieldKind::List { element } => stack.push(element),
+            ir::ParquetFieldKind::Map { key, value } => {
+                stack.push(key);
+                stack.push(value);
+            }
+        }
+    }
+}
+
+fn retain_projjson_kv(
+    nodes: &[ir::ParquetField],
+    key_value_metadata: Option<&[KeyValue]>,
+) -> Option<Arc<[KeyValue]>> {
+    let kvs = key_value_metadata?;
+    let mut keys = Vec::new();
+    collect_projjson_keys(nodes, &mut keys);
+    if keys.is_empty() {
+        return None;
+    }
+    let retained: Vec<KeyValue> = kvs
+        .iter()
+        .filter(|kv| keys.iter().any(|&k| k == kv.key()))
+        .cloned()
+        .collect();
+    (!retained.is_empty()).then(|| retained.into())
+}
+
 /// The Arrow schema of a Parquet schema, assembly trees for each top-level
 /// field, and lookups between Arrow fields and leaf columns.
 #[derive(Debug, Clone)]
@@ -227,14 +274,19 @@ pub struct ArrowSchemaMapping {
     schema: SchemaRef,
     fields: Vec<ParquetField>,
     leaf_info: Vec<Option<(FieldRef, usize)>>,
+    projjson_kv: Option<Arc<[KeyValue]>>,
 }
 
 impl ArrowSchemaMapping {
-    fn from_ir(inner: ir_read::SchemaMapping) -> Result<Self> {
+    fn from_ir(
+        inner: ir_read::SchemaMapping,
+        projjson_kv: Option<Arc<[KeyValue]>>,
+    ) -> Result<Self> {
+        let kv = projjson_kv.as_deref();
         let fields = inner
             .fields()
             .iter()
-            .map(arrow_field_from_ir)
+            .map(|f| arrow_field_from_ir(f, kv))
             .collect::<Result<Vec<_>>>()?;
         let metadata: Metadata = inner
             .schema()
@@ -262,6 +314,7 @@ impl ArrowSchemaMapping {
             schema,
             fields,
             leaf_info,
+            projjson_kv,
         })
     }
 
@@ -329,12 +382,12 @@ impl ArrowSchemaMapping {
 
     /// Projects this mapping onto `leaves`, retaining enclosing groups and map keys.
     pub fn project_leaves(&self, leaves: &[usize]) -> Result<Self> {
-        Self::from_ir(self.inner.project_leaves(leaves)?)
+        Self::from_ir(self.inner.project_leaves(leaves)?, self.projjson_kv.clone())
     }
 
     /// Projects this mapping onto the top-level field indices `roots`.
     pub fn project_roots(&self, roots: &[usize]) -> Result<Self> {
-        Self::from_ir(self.inner.project_roots(roots)?)
+        Self::from_ir(self.inner.project_roots(roots)?, self.projjson_kv.clone())
     }
 }
 
@@ -378,7 +431,8 @@ pub fn parquet_to_arrow(
     };
     let mapping =
         ir_read::parquet_to_schema(schema, key_value_metadata, &ir_options, hint.as_ref())?;
-    ArrowSchemaMapping::from_ir(mapping)
+    let projjson_kv = retain_projjson_kv(mapping.fields(), key_value_metadata);
+    ArrowSchemaMapping::from_ir(mapping, projjson_kv)
 }
 
 /// Maps a requested Arrow schema to file columns using [`FieldMatching`].
@@ -403,7 +457,7 @@ pub fn parquet_to_arrow_requested(
         }
     })?;
     let mapping = ir_read::parquet_to_requested(schema, &ir_requested, matching)?;
-    ArrowSchemaMapping::from_ir(mapping)
+    ArrowSchemaMapping::from_ir(mapping, None)
 }
 
 #[cfg(test)]
