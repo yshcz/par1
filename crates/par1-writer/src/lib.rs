@@ -42,9 +42,9 @@
 //!
 //! - [`options`]: [`WriteOptions`], [`ColumnOptions`], page/statistics/Bloom
 //!   filter settings, and validation.
-//! - [`geospatial`]: geospatial types and
+//! - [`geospatial`]: [`GeoStatsAccumulator`] and
 //!   [`WkbGeometryBounder`](geospatial::WkbGeometryBounder) for `GEOMETRY` and
-//!   `GEOGRAPHY` column chunks.
+//!   `GEOGRAPHY` column chunk statistics.
 //! - [`input`]: borrowed [`ColumnInput`] trait and [`IrColumnInput`] adapter
 //!   for leaf shredding.
 //! - [`levels`]: definition/repetition [`Levels`] and nested slot mappings
@@ -111,6 +111,7 @@ mod writer;
 
 pub use column::{ColumnEncoder, EncodedChunk};
 pub use file::ColumnCloseResult;
+pub use geospatial::GeoStatsAccumulator;
 pub use input::{ColumnInput, InputKind, IrColumnInput, RunEndWidth};
 pub use io::{AsyncWriteSink, WriteFuture};
 pub use leaf::{
@@ -156,6 +157,7 @@ const _: () = {
     assert_send::<ParquetWriter<Vec<u8>>>();
     assert_send::<AsyncParquetWriter<Vec<u8>>>();
     assert_send::<AsyncParquetWriter<Box<dyn AsyncWriteSink>>>();
+    assert_send::<Box<dyn GeoStatsAccumulator>>();
     assert_send::<WriteOptions>();
     assert_sync::<WriteOptions>();
     assert_unwind_safe::<WriteOptions>();

@@ -8,6 +8,7 @@
 use std::fmt;
 
 use par1_format::errors::Result;
+use par1_format::geospatial::GeospatialStatistics;
 use par1_format::statistics::Statistics;
 use par1_format::types::Encoding;
 
@@ -119,6 +120,10 @@ pub(crate) trait DictFallbackBackend: Send {
         signed: bool,
         distinct: Option<u64>,
     ) -> Statistics;
+
+    fn take_geospatial_statistics(&mut self) -> Option<GeospatialStatistics> {
+        None
+    }
 
     fn finish_hashes(
         &self,
@@ -337,6 +342,10 @@ impl<B: DictFallbackBackend> ValueEncoder for DictFallbackEncoder<B> {
     ) -> Statistics {
         self.backend
             .take_chunk_statistics(&self.dict, null_count, signed, distinct)
+    }
+
+    fn take_geospatial_statistics(&mut self) -> Option<GeospatialStatistics> {
+        self.backend.take_geospatial_statistics()
     }
 
     fn set_hashes(&mut self, hashes: Box<ChunkHashes>) {

@@ -27,9 +27,31 @@
 //!   defaults to `None`.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::str::FromStr;
+use std::sync::Arc;
 
 pub use crate::file::BloomFilterPosition;
+use crate::geospatial::{GeoStats, GeoStatsAccumulator};
+
+type GeoStatsFn = dyn Fn(&par1_format::schema::ColumnDescriptor) -> Option<Box<dyn GeoStatsAccumulator>>
+    + Send
+    + Sync;
+
+struct SharedGeoStatsBuilder(AssertUnwindSafe<Arc<GeoStatsFn>>);
+
+impl Clone for SharedGeoStatsBuilder {
+    fn clone(&self) -> Self {
+        Self(AssertUnwindSafe(Arc::clone(&self.0.0)))
+    }
+}
+
+impl fmt::Debug for SharedGeoStatsBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SharedGeoStatsBuilder(..)")
+    }
+}
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::metadata::{KeyValue, SortingColumn};
@@ -567,6 +589,7 @@ pub struct WriteOptions {
     validate_decimal_precision: bool,
     schema_root: Option<String>,
     parquet_schema: Option<SchemaDescriptor>,
+    geo_stats: Option<SharedGeoStatsBuilder>,
     default_column: ColumnOptions,
     columns: HashMap<ColumnPath, ColumnOptions>,
 }
@@ -591,6 +614,7 @@ impl Default for WriteOptions {
             validate_decimal_precision: DEFAULT_VALIDATE_DECIMAL_PRECISION,
             schema_root: None,
             parquet_schema: None,
+            geo_stats: None,
             default_column: ColumnOptions::default(),
             columns: HashMap::new(),
         }
@@ -799,6 +823,26 @@ impl WriteOptions {
         self
     }
 
+    /// Sets a custom builder closure for per-column-chunk
+    /// [`GeospatialStatistics`](crate::GeospatialStatistics) accumulators on
+    /// `GEOMETRY` and `GEOGRAPHY` columns.
+    ///
+    /// When unset, the writer computes ISO WKB bounding boxes and geometry type
+    /// codes for `GEOMETRY` columns using
+    /// [`WkbGeometryBounder`](crate::geospatial::WkbGeometryBounder) and omits
+    /// geospatial statistics for `GEOGRAPHY` columns. Ignored for columns with
+    /// [`StatisticsLevel::None`].
+    pub fn with_geo_stats<F>(mut self, builder: F) -> Self
+    where
+        F: Fn(&par1_format::schema::ColumnDescriptor) -> Option<Box<dyn GeoStatsAccumulator>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.geo_stats = Some(SharedGeoStatsBuilder(AssertUnwindSafe(Arc::new(builder))));
+        self
+    }
+
     /// Replaces the file-wide default [`ColumnOptions`].
     pub fn with_column_defaults(mut self, defaults: ColumnOptions) -> Self {
         self.default_column = defaults;
@@ -993,6 +1037,22 @@ impl WriteOptions {
     /// Explicit Parquet schema override, if configured.
     pub fn parquet_schema(&self) -> Option<&SchemaDescriptor> {
         self.parquet_schema.as_ref()
+    }
+
+    /// Whether a custom geospatial statistics accumulator builder was
+    /// configured via [`Self::with_geo_stats`].
+    pub fn has_custom_geo_stats(&self) -> bool {
+        self.geo_stats.is_some()
+    }
+
+    pub(crate) fn create_geo_stats(
+        &self,
+        descr: &par1_format::schema::ColumnDescriptor,
+    ) -> Option<GeoStats> {
+        match &self.geo_stats {
+            Some(builder) => (builder.0.0)(descr).map(GeoStats::Custom),
+            None => GeoStats::default_for(descr),
+        }
     }
 
     /// File-wide default [`ColumnOptions`].
@@ -1228,5 +1288,18 @@ mod tests {
         );
         assert_eq!("page".parse::<StatisticsLevel>(), Ok(StatisticsLevel::Page));
         assert!("bad".parse::<StatisticsLevel>().is_err());
+    }
+
+    #[test]
+    fn geo_stats_option_clones_and_defaults_to_none() {
+        let default_opts = WriteOptions::new();
+        assert!(!default_opts.has_custom_geo_stats());
+
+        let configured = default_opts
+            .with_geo_stats(|_| Some(Box::new(crate::geospatial::WkbGeometryBounder::new())));
+        assert!(configured.has_custom_geo_stats());
+        let cloned = configured.clone();
+        assert!(cloned.has_custom_geo_stats());
+        assert_eq!(ColumnOptions::new(), ColumnOptions::default());
     }
 }

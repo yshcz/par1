@@ -11,18 +11,20 @@ use std::fmt;
 use std::ops::Range;
 
 use par1_format::errors::Result;
+use par1_format::geospatial::GeospatialStatistics;
 use par1_format::schema::ColumnDescriptor;
 use par1_format::statistics::Statistics;
-use par1_format::types::{ConvertedType, LogicalType};
+use par1_format::types::{ConvertedType, LogicalType, SortOrder};
 use par1_ir::BitSlice;
 
 use super::Segment;
 use super::bloom::{ChunkHashes, ChunkSummary};
 use super::dict_input::Cached;
 use super::dictionary::{AbandonPolicy, Dictionary};
-use super::input::validity;
+use super::input::{mask_window, validity};
 use super::lifecycle::{DictFallbackBackend, DictFallbackEncoder, DictTaken};
 use super::values::{PageStats, Step, ValuesPage, mark_seen_keys};
+use crate::geospatial::GeoStats;
 use crate::leaf::LeafColumnData;
 use crate::options::{StatisticsLevel, WriteOptions};
 use crate::stats::{IndexOrder, bytes_greater};
@@ -31,6 +33,7 @@ use input::{Gather, LEN_PREFIX, Limits, plan};
 use par1_kernel::dict::ByteDictionary;
 use par1_kernel::plain::bytes::PLAIN_SLACK;
 use par1_kernel::stats::{Extremes, prefix_key};
+use par1_kernel::validity::valid_runs;
 use stats::{ByteMinMax, Order, Truncation, truncate_max, truncate_min, truncated_statistics};
 
 /// Probe length that signals colliding input, abandoning the dictionary.
@@ -48,6 +51,9 @@ const MAX_RESERVED_STATISTICS_LEN: usize = 1 << 16;
 struct Config {
     page_bytes: usize,
     statistics: StatisticsLevel,
+    /// Whether min/max statistics are permitted (`statistics != None` and
+    /// `descr.sort_order() != SortOrder::UNDEFINED`).
+    min_max: bool,
     header_statistics: bool,
     truncation: Truncation,
 }
@@ -61,6 +67,10 @@ pub(crate) struct ByteArrayBackend {
     /// What page statistics of dictionary-encoded pages keep between pages.
     extrema: KeyExtrema,
     chunk_min_max: ByteMinMax,
+    /// Optional chunk-level geospatial statistics accumulator.
+    geo_stats: Option<GeoStats>,
+    /// Number of dictionary entries already observed by `geo_stats`.
+    dict_geo_seen: usize,
     gather: Gather,
     /// The input dictionary whose entries [`DictFallbackBackend::check_array`] checked last.
     checked_entries: Cached,
@@ -73,18 +83,31 @@ impl DictFallbackEncoder<ByteArrayBackend> {
     pub(crate) fn try_new(descr: &ColumnDescriptor, props: &WriteOptions) -> Result<Self> {
         let path = descr.path();
         let statistics = props.column_statistics(path);
+        let min_max =
+            statistics != StatisticsLevel::None && descr.sort_order() != SortOrder::UNDEFINED;
         let utf8 = descr.logical_type() == Some(&LogicalType::String)
             || descr.converted_type() == Some(ConvertedType::UTF8);
         let config = Config {
             page_bytes: props.column_data_page_bytes(path),
             statistics,
-            header_statistics: statistics == StatisticsLevel::Page
+            min_max,
+            header_statistics: min_max
+                && statistics == StatisticsLevel::Page
                 && props.column_page_header_statistics(path),
             truncation: Truncation {
                 utf8,
                 statistics: props.statistics_truncate_length(),
                 column_index: props.column_index_truncate_length(),
             },
+        };
+        let geo_stats = if statistics != StatisticsLevel::None
+            && matches!(
+                descr.logical_type(),
+                Some(LogicalType::Geometry(_) | LogicalType::Geography(_))
+            ) {
+            props.create_geo_stats(descr)
+        } else {
+            None
         };
 
         let policy = AbandonPolicy::of(descr, props);
@@ -94,6 +117,8 @@ impl DictFallbackEncoder<ByteArrayBackend> {
             page_bytes: 0,
             extrema: KeyExtrema::default(),
             chunk_min_max: ByteMinMax::default(),
+            geo_stats,
+            dict_geo_seen: 0,
             gather: Gather::default(),
             checked_entries: Cached::default(),
         };
@@ -221,12 +246,18 @@ impl ByteArrayBackend {
             src.insert_valid(nulls, offset, p.rows, hashes)?;
         }
 
-        if self.config.statistics != StatisticsLevel::None {
+        if self.config.min_max {
             let mut acc = None;
             src.extremes(nulls, offset, p.rows, &mut acc)?;
             if let Some(e) = acc {
                 page.merge(e.min(), e.max(), Order::Unsigned);
             }
+        }
+
+        if let Some(geo) = &mut self.geo_stats
+            && p.values > 0
+        {
+            feed_geospatial_source(src, nulls, offset, p.rows, geo)?;
         }
 
         self.page_values += p.values;
@@ -293,7 +324,7 @@ impl ByteArrayBackend {
         null_count: usize,
         out: &mut Vec<u8>,
     ) -> Result<Option<PageStats>> {
-        let want_stats = self.config.statistics != StatisticsLevel::None && self.page_values > 0;
+        let want_stats = self.config.min_max && self.page_values > 0;
         let mut acc: Option<Extremes<'_>> = None;
 
         match fallback {
@@ -313,6 +344,11 @@ impl ByteArrayBackend {
                             out,
                             want_stats.then_some(&mut acc),
                         )?;
+                        if let Some(geo) = &mut self.geo_stats
+                            && seg.len > seg.nulls
+                        {
+                            feed_geospatial_source(src, nulls, seg.offset, seg.len, geo)?;
+                        }
                     });
                 }
             }
@@ -337,6 +373,12 @@ impl ByteArrayBackend {
                                 out,
                                 &mut acc,
                             )?;
+                            if bytes
+                                && let Some(geo) = &mut self.geo_stats
+                                && seg.len > seg.nulls
+                            {
+                                feed_geospatial_source(src, nulls, seg.offset, seg.len, geo)?;
+                            }
                         });
                     }
                 }
@@ -385,6 +427,8 @@ impl DictFallbackBackend for ByteArrayBackend {
             .field("page_bytes", &self.page_bytes)
             .field("extrema", &self.extrema)
             .field("chunk_min_max", &self.chunk_min_max)
+            .field("geo_stats", &self.geo_stats)
+            .field("dict_geo_seen", &self.dict_geo_seen)
             .field("gather", &self.gather)
             .field("checked_entries", &self.checked_entries)
             .finish_non_exhaustive()
@@ -457,6 +501,10 @@ impl DictFallbackBackend for ByteArrayBackend {
         self.extrema.clear();
         self.page_values = 0;
         self.page_bytes = 0;
+        self.dict_geo_seen = 0;
+        if let Some(geo) = &mut self.geo_stats {
+            geo.reset();
+        }
     }
 
     fn estimated_fallback_page_bytes(&self, fallback: &Fallback, values: usize) -> usize {
@@ -500,12 +548,22 @@ impl DictFallbackBackend for ByteArrayBackend {
         let unencoded_bytes = (page_bytes - LEN_PREFIX * values) as i64;
         debug_assert_eq!(dict.keys.len(), values);
 
+        if let Some(geo) = &mut self.geo_stats {
+            let distinct = dict.values.len();
+            for k in self.dict_geo_seen..distinct {
+                geo.update_wkb(dict.values.value(k as u32));
+            }
+            self.dict_geo_seen = distinct;
+        }
+
         // Chunk-only statistics come from the dictionary in `take_chunk_statistics`
-        let min_max = if self.config.statistics == StatisticsLevel::Page && values > 0 {
-            key_min_max(&dict.values, &dict.keys, &mut self.extrema)
-        } else {
-            None
-        };
+        let min_max =
+            if self.config.min_max && self.config.statistics == StatisticsLevel::Page && values > 0
+            {
+                key_min_max(&dict.values, &dict.keys, &mut self.extrema)
+            } else {
+                None
+            };
         let stats = page_stats(&mut self.chunk_min_max, &self.config, min_max, null_count);
         (stats, Some(unencoded_bytes))
     }
@@ -542,6 +600,14 @@ impl DictFallbackBackend for ByteArrayBackend {
         _signed: bool,
         distinct: Option<u64>,
     ) -> Statistics {
+        if !self.config.min_max {
+            return Statistics::new(None, None)
+                .with_raw_min_is_exact(None)
+                .with_raw_max_is_exact(None)
+                .with_null_count(Some(null_count))
+                .with_distinct_count(distinct);
+        }
+
         if dict.has_dictionary_pages() && self.config.statistics == StatisticsLevel::Chunk {
             let mut acc: Option<Extremes<'_>> = None;
             let mut page = dict.values.page_bytes();
@@ -560,6 +626,12 @@ impl DictFallbackBackend for ByteArrayBackend {
 
         let t = self.config.truncation;
         bytes_statistics(self.chunk_min_max.get(), null_count, t, distinct)
+    }
+
+    fn take_geospatial_statistics(&mut self) -> Option<GeospatialStatistics> {
+        self.dict_geo_seen = 0;
+        let geo = self.geo_stats.as_mut()?;
+        geo.finish()
     }
 
     fn finish_hashes(
@@ -582,7 +654,28 @@ impl DictFallbackBackend for ByteArrayBackend {
         self.page_bytes = 0;
         self.extrema.clear();
         self.chunk_min_max.clear();
+        self.dict_geo_seen = 0;
+        if let Some(geo) = &mut self.geo_stats {
+            geo.reset();
+        }
     }
+}
+
+/// Feeds every valid WKB byte slice in `start..start + len` of `src` into `geo`.
+#[inline(never)]
+fn feed_geospatial_source(
+    src: &dyn DeltaSource<'_>,
+    nulls: Option<BitSlice<'_>>,
+    start: usize,
+    len: usize,
+    geo: &mut GeoStats,
+) -> Result<()> {
+    for (s, e) in valid_runs(mask_window(nulls, start, len)?, len) {
+        for i in start + s..start + e {
+            geo.update_wkb(src.value(i));
+        }
+    }
+    Ok(())
 }
 
 /// Pages without new values that lack the dictionary's smallest or largest value,
