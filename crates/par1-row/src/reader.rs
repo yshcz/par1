@@ -91,19 +91,36 @@ use par1_reader::{
     ScanMetrics, ScanOptions,
 };
 
+use crate::__rt::BindMetadata;
 use crate::{
-    BatchRows, ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, RowFieldStep, iter_batch,
+    BatchRows, ParquetRead, ParquetRowView, ParquetSchema, RowBatchReader, RowFieldStep,
+    iter_batch_with_metadata,
 };
 
-fn validate_empty_view<T: ParquetRowView>(schema: &Arc<IrSchema>) -> Result<()> {
+fn file_bind_metadata(file: &ParquetFile) -> BindMetadata<'_> {
+    match file.footer().properties().key_value_metadata() {
+        Some(kvs) => BindMetadata::KeyValues(kvs),
+        None => BindMetadata::None,
+    }
+}
+
+fn validate_empty_view<T: ParquetRowView>(
+    schema: &Arc<IrSchema>,
+    file: &ParquetFile,
+) -> Result<()> {
     let empty = IrBatch::empty(Arc::clone(schema))?;
-    let _ = iter_batch::<T::View<'_>>(&empty)?;
+    let metadata = file_bind_metadata(file);
+    let _ = iter_batch_with_metadata::<T::View<'_>>(&empty, metadata)?;
     Ok(())
 }
 
-fn validate_empty_read<T: for<'a> ParquetRead<'a>>(schema: &Arc<IrSchema>) -> Result<()> {
+fn validate_empty_read<T: for<'a> ParquetRead<'a>>(
+    schema: &Arc<IrSchema>,
+    file: &ParquetFile,
+) -> Result<()> {
     let empty = IrBatch::empty(Arc::clone(schema))?;
-    let _ = T::bind_batch(&empty)?;
+    let metadata = file_bind_metadata(file);
+    let _ = T::bind_batch_with_metadata(&empty, metadata)?;
     Ok(())
 }
 
@@ -283,11 +300,12 @@ pub fn read_from_bytes<T: for<'a> ParquetRead<'a>>(bytes: impl Into<Bytes>) -> R
 ///
 /// # Error handling
 ///
-/// Schema and logical type mismatches (including `Timestamp`, `Decimal`, and
-/// `Uuid`) are validated against the projected schema during batch binding.
-/// Even when a file is empty or a filter eliminates every row, the reader
-/// validates the projected schema once before reporting end-of-stream so type
-/// mismatches never return an empty result silently.
+/// Schema and logical type mismatches (including `Timestamp`, `Decimal`,
+/// `Uuid`, `Geometry`, and `Geography`) are validated against the projected
+/// schema and file key-value metadata during batch binding. Even when a file is
+/// empty or a filter eliminates every row, the reader validates the projected
+/// schema once before reporting end-of-stream so type mismatches never return
+/// an empty result silently.
 ///
 /// Error termination is sticky for I/O and decode failures: once
 /// [`Self::next_batch`] or [`Iterator::next`] returns a read or row-decoding
@@ -427,7 +445,7 @@ impl<T: ParquetRowView, R: ReadAt> RowReader<T, R> {
                 Ok(false) => {
                     self.done = true;
                     if !self.validated {
-                        validate_empty_view::<T>(self.reader.schema())?;
+                        validate_empty_view::<T>(self.reader.schema(), self.reader.file())?;
                         self.validated = true;
                     }
                     return Ok(None);
@@ -442,7 +460,8 @@ impl<T: ParquetRowView, R: ReadAt> RowReader<T, R> {
             .slot
             .as_ref()
             .expect("next_batch_into populated non-empty batch slot");
-        match iter_batch::<T::View<'_>>(batch) {
+        let metadata = file_bind_metadata(self.reader.file());
+        match iter_batch_with_metadata::<T::View<'_>>(batch, metadata) {
             Ok(rows) => {
                 self.validated = true;
                 Ok(Some(rows))
@@ -460,7 +479,7 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
         loop {
             if !self.reader.next_batch_into(&mut self.slot)? {
                 if !self.validated {
-                    validate_empty_read::<T>(self.reader.schema())?;
+                    validate_empty_read::<T>(self.reader.schema(), self.reader.file())?;
                     self.validated = true;
                 }
                 return Ok(false);
@@ -474,7 +493,8 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> RowReader<T, R> {
                 continue;
             }
             {
-                let bound = T::bind_batch(&batch)?;
+                let metadata = file_bind_metadata(self.reader.file());
+                let bound = T::bind_batch_with_metadata(&batch, metadata)?;
                 self.validated = true;
                 let len = bound.len();
                 self.buffered.reserve(len);
@@ -556,11 +576,12 @@ impl<T: for<'a> ParquetRead<'a>, R: ReadAt> Iterator for RowReader<T, R> {
 ///
 /// # Error handling
 ///
-/// Schema and logical type mismatches (including `Timestamp`, `Decimal`, and
-/// `Uuid`) are validated against the projected schema during batch binding.
-/// Even when a file is empty or a filter eliminates every row, the reader
-/// validates the projected schema once before reporting end-of-stream so type
-/// mismatches never return an empty result silently.
+/// Schema and logical type mismatches (including `Timestamp`, `Decimal`,
+/// `Uuid`, `Geometry`, and `Geography`) are validated against the projected
+/// schema and file key-value metadata during batch binding. Even when a file is
+/// empty or a filter eliminates every row, the reader validates the projected
+/// schema once before reporting end-of-stream so type mismatches never return
+/// an empty result silently.
 ///
 /// Error termination is sticky for I/O and decode failures: once
 /// [`Self::next_batch`] or [`Self::next`] returns a read or row-decoding
@@ -692,7 +713,7 @@ impl<T: ParquetRowView, R: AsyncReadAt> AsyncRowReader<T, R> {
                 Ok(false) => {
                     self.done = true;
                     if !self.validated {
-                        validate_empty_view::<T>(self.reader.schema())?;
+                        validate_empty_view::<T>(self.reader.schema(), self.reader.file())?;
                         self.validated = true;
                     }
                     return Ok(None);
@@ -707,7 +728,8 @@ impl<T: ParquetRowView, R: AsyncReadAt> AsyncRowReader<T, R> {
             .slot
             .as_ref()
             .expect("next_batch_into populated non-empty batch slot");
-        match iter_batch::<T::View<'_>>(batch) {
+        let metadata = file_bind_metadata(self.reader.file());
+        match iter_batch_with_metadata::<T::View<'_>>(batch, metadata) {
             Ok(rows) => {
                 self.validated = true;
                 Ok(Some(rows))
@@ -735,7 +757,7 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
                 Ok(false) => {
                     self.done = true;
                     if !self.validated {
-                        validate_empty_read::<T>(self.reader.schema())?;
+                        validate_empty_read::<T>(self.reader.schema(), self.reader.file())?;
                         self.validated = true;
                     }
                     return Ok(None);
@@ -753,7 +775,8 @@ impl<T: for<'a> ParquetRead<'a>, R: AsyncReadAt> AsyncRowReader<T, R> {
                 self.reader.recycle_batch(batch);
                 continue;
             }
-            let filled = iter_batch::<T>(&batch).and_then(|iter| {
+            let metadata = file_bind_metadata(self.reader.file());
+            let filled = iter_batch_with_metadata::<T>(&batch, metadata).and_then(|iter| {
                 self.buffered.reserve(iter.len());
                 for item in iter {
                     self.buffered.push_back(item?);

@@ -15,6 +15,9 @@
 //!   [`BoolReader`], [`BytesReader`], [`StrReader`], [`FixedBytesReader`],
 //!   [`OptionReader`], [`ListReader`], [`MapReader`], and
 //!   [`find_child_field`].
+//! - Geospatial codecs: [`WkbBuilder`], [`GeometryReader`], and
+//!   [`GeographyReader`] for [`Geometry`] (`IrType::Geometry`) and
+//!   [`Geography`] (`IrType::Geography`).
 //! - UUID codecs (`uuid` feature): `UuidBuilder` and `UuidReader` for
 //!   `uuid::Uuid` (`IrType::Uuid`).
 //! - Temporal codecs (`jiff` or `chrono` feature): `DateBuilder`, `DateReader`,
@@ -63,6 +66,7 @@
 //!   positioned strictly between the preceding and following whole seconds.
 
 mod builders;
+mod geospatial;
 pub(crate) mod readers;
 #[cfg(any(feature = "jiff", feature = "chrono"))]
 mod temporal;
@@ -72,6 +76,10 @@ mod uuid;
 pub use builders::{
     BoolBuilder, BytesBuilder, DecimalBuilder, FixedBytesBuilder, ListBuilder, MapBuilder,
     OffsetBytesBuilder, OptionBuilder, PrimitiveBuilder, StrBuilder,
+};
+pub use geospatial::{
+    Geography, GeographyRead, GeographyReader, GeographyTarget, Geometry, GeometryRead,
+    GeometryReader, GeometryTarget, WkbBuilder,
 };
 pub use readers::{
     BoolReader, BytesReader, DecimalReader, FixedBytesReader, ListReader, MapReader, OptionReader,
