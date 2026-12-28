@@ -3,6 +3,7 @@ import {
   type BinaryColumnView,
   type BooleanColumnView,
   type ColumnView,
+  type DataType,
   type DecimalColumnView,
   type DictColumnView,
   type DictKeyType,
@@ -20,6 +21,7 @@ import {
   type TimeUnit,
   type Utf8ColumnView,
 } from "@par1/core";
+import { BINARY_SOURCE_TYPE_SYMBOL } from "@par1/core/internal";
 import type { RawColumnPayload } from "../native/reader-types.js";
 import {
   buildValidity,
@@ -474,14 +476,27 @@ export function buildUtf8View(
   };
 }
 
+export function getBinarySourceType(col: BinaryColumnView): DataType | undefined {
+  const value = (col as unknown as Record<symbol, unknown>)[BINARY_SOURCE_TYPE_SYMBOL];
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    ((value as DataType).kind === "geometry" || (value as DataType).kind === "geography")
+  ) {
+    return value as DataType;
+  }
+  return undefined;
+}
+
 export function buildBinaryView(
   length: number,
   nullCount: number,
   data: Uint8Array,
   offsets: Int32Array | BigInt64Array,
   validity: Uint8Array | null,
+  sourceType?: DataType,
 ): BinaryColumnView {
-  return {
+  const view: BinaryColumnView = {
     kind: "binary",
     length,
     nullCount,
@@ -507,6 +522,20 @@ export function buildBinaryView(
       return out;
     },
   };
+
+  if (
+    sourceType !== undefined &&
+    (sourceType.kind === "geometry" || sourceType.kind === "geography")
+  ) {
+    Object.defineProperty(view, BINARY_SOURCE_TYPE_SYMBOL, {
+      value: sourceType,
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
+  }
+
+  return view;
 }
 
 export function buildDictView(
@@ -788,6 +817,7 @@ export function buildColumnView(
   raw: RawColumnPayload,
   slab: ArrayBuffer,
   externals: readonly ArrayBuffer[],
+  schemaType?: DataType,
 ): ColumnView {
   const length = raw.length;
   const nullCount = raw.nullCount;
@@ -889,42 +919,57 @@ export function buildColumnView(
     case "binary": {
       const data = toUint8View(raw.data, slab, externals);
       const offsets = toOffsetsView(raw.offsets, raw.offsetWidth, slab, externals);
-      return buildBinaryView(length, nullCount, data, offsets, validity);
+      return buildBinaryView(length, nullCount, data, offsets, validity, schemaType);
     }
 
     case "dictionary": {
       const keys = toTypedArray(raw.keyType, raw.keys, slab, externals);
-      const dictionary = buildColumnView(raw.dictionary, slab, externals);
+      const dictValType = schemaType?.kind === "dictionary" ? schemaType.value : schemaType;
+      const dictionary = buildColumnView(raw.dictionary, slab, externals, dictValType);
       return buildDictView(length, nullCount, raw.keyType, keys, dictionary, validity);
     }
 
     case "fixedSizeList": {
-      const values = buildColumnView(raw.values, slab, externals);
+      const itemType = schemaType?.kind === "fixed-size-list" ? schemaType.item.type : undefined;
+      const values = buildColumnView(raw.values, slab, externals, itemType);
       return buildFixedSizeListView(length, nullCount, raw.listSize, values, validity);
     }
 
     case "list": {
       const offsets = toOffsetsView(raw.offsets, raw.offsetWidth, slab, externals);
-      const values = buildColumnView(raw.values, slab, externals);
+      const itemType =
+        schemaType?.kind === "list" || schemaType?.kind === "large-list"
+          ? schemaType.item.type
+          : undefined;
+      const values = buildColumnView(raw.values, slab, externals, itemType);
       return buildListView(length, nullCount, offsets, undefined, values, validity);
     }
 
     case "listView": {
       const offsets = toOffsetsView(raw.offsets, raw.offsetWidth, slab, externals);
       const sizes = toOffsetsView(raw.sizes, raw.offsetWidth, slab, externals);
-      const values = buildColumnView(raw.values, slab, externals);
+      const itemType =
+        schemaType?.kind === "list-view" || schemaType?.kind === "large-list-view"
+          ? schemaType.item.type
+          : undefined;
+      const values = buildColumnView(raw.values, slab, externals, itemType);
       return buildListView(length, nullCount, offsets, sizes, values, validity);
     }
 
     case "struct": {
-      const childViews = raw.fields.map((f) => buildColumnView(f, slab, externals));
+      const schemaFields = schemaType?.kind === "struct" ? schemaType.fields : undefined;
+      const childViews = raw.fields.map((f, i) =>
+        buildColumnView(f, slab, externals, schemaFields?.[i]?.type),
+      );
       return buildStructView(length, nullCount, raw.fieldNames, childViews, validity);
     }
 
     case "map": {
       const offsets = toOffsetsView(raw.offsets, raw.offsetWidth, slab, externals);
-      const keys = buildColumnView(raw.keys, slab, externals);
-      const values = buildColumnView(raw.values, slab, externals);
+      const keyType = schemaType?.kind === "map" ? schemaType.key.type : undefined;
+      const valType = schemaType?.kind === "map" ? schemaType.value.type : undefined;
+      const keys = buildColumnView(raw.keys, slab, externals, keyType);
+      const values = buildColumnView(raw.values, slab, externals, valType);
       return buildMapView(length, nullCount, offsets, keys, values, validity);
     }
 

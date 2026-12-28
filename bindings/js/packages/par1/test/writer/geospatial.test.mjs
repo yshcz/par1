@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   ParquetError,
+  createParquetWriter,
   openParquet,
   p,
   readMetadataSync,
@@ -600,6 +601,231 @@ describe("@par1/par1 geospatial schema and WKB round-trip", () => {
           filter: p.col(colName).bboxIntersects({ xmin: 0, xmax: 10, ymin: 0, ymax: 10 }),
         }),
         (err) => err instanceof ParquetError && err.code === "invalid-input",
+      );
+    }
+  });
+
+  it("enforces geospatial type compatibility when writing reader ColumnBatches and ColumnViews", async () => {
+    const lineArc = wkbLineString([
+      [-60, 45],
+      [60, 45],
+    ]);
+    const pt = wkbPoint(10, 20);
+
+    const geogKarneySchema = p.schema({
+      g: p.geography({ crs: "OGC:CRS84", algorithm: "karney" }).nullable(),
+    });
+    const geogSphericalSchema = p.schema({
+      g: p.geography({ crs: "OGC:CRS84" }).nullable(),
+    });
+    const geomDefaultSchema = p.schema({ g: p.geometry().nullable() });
+    const geogThomasSchema = p.schema({
+      g: p.geography({ crs: "OGC:CRS84", algorithm: "thomas" }).nullable(),
+    });
+    const geog3857Schema = p.schema({
+      g: p.geography({ crs: "EPSG:3857", algorithm: "karney" }).nullable(),
+    });
+    const geog4326Schema = p.schema({
+      g: p.geography({ crs: "EPSG:4326", algorithm: "karney" }).nullable(),
+    });
+    const plainBinarySchema = p.schema({ g: p.binary().nullable() });
+
+    const karneyBytes = writeParquetToBufferSync(geogKarneySchema, [
+      { g: lineArc },
+      { g: pt },
+      { g: null },
+    ]);
+    const karneyBatches = await readParquet(karneyBytes);
+    const geomBytes = writeParquetToBufferSync(geomDefaultSchema, [{ g: pt }]);
+    const geomBatches = await readParquet(geomBytes);
+
+    // Incompatible batch -> target pairs must be rejected across sync, async, parallel,
+    // streaming writeBatch, direct ColumnView writeColumns, and sliced batches.
+    for (const [label, targetSchema] of [
+      ["Geography -> Geometry", geomDefaultSchema],
+      ["Geography(Karney) -> Geography(Thomas)", geogThomasSchema],
+      ["Geography(Karney) -> Geography(Spherical)", geogSphericalSchema],
+      ["Geography(CRS84) -> Geography(EPSG:3857)", geog3857Schema],
+    ]) {
+      assert.throws(
+        () => writeParquetToBufferSync(targetSchema, karneyBatches),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+        `${label} (sync)`,
+      );
+      await assert.rejects(
+        writeParquetToBuffer(targetSchema, karneyBatches),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+        `${label} (async)`,
+      );
+      await assert.rejects(
+        writeParquetToBuffer(targetSchema, karneyBatches, { parallelColumns: true }),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+        `${label} (parallel)`,
+      );
+      assert.throws(
+        () => writeParquetToBufferSync(targetSchema, { g: karneyBatches[0].column("g") }),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+        `${label} (writeColumns ColumnView)`,
+      );
+      assert.throws(
+        () => writeParquetToBufferSync(targetSchema, [karneyBatches[0].slice(0, 1)]),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+        `${label} (sliced ColumnBatch)`,
+      );
+      assert.throws(
+        () => writeParquetToBufferSync(targetSchema, [karneyBatches[0].slice(0, 0)]),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+        `${label} (0-row sliced ColumnBatch)`,
+      );
+    }
+
+    // Streaming writer rejects mismatched batch cleanly without poisoning subsequent valid writes.
+    const chunks = [];
+    const sink = {
+      async write(chunk) {
+        chunks.push(new Uint8Array(chunk));
+      },
+    };
+    const writer = await createParquetWriter(sink, geomDefaultSchema);
+    await assert.rejects(
+      writer.writeBatch(karneyBatches[0]),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+    await writer.writeBatch(geomBatches[0]);
+    const finishMeta = await writer.close();
+    assert.equal(finishMeta.numRows, 1);
+
+    // Compatible pairs: canonical CRS alias (CRS84 <-> EPSG:4326) and Geography -> plain Binary.
+    const aliasOut = writeParquetToBufferSync(geog4326Schema, karneyBatches);
+    assert.equal(readMetadataSync(aliasOut).numRows, 3);
+    const plainOut = await writeParquetToBuffer(plainBinarySchema, karneyBatches);
+    assert.equal(readMetadataSync(plainOut).numRows, 3);
+
+    // Mixing Geography and Geometry batches into a single plain Binary chunk is rejected.
+    await assert.rejects(
+      writeParquetToBuffer(plainBinarySchema, [karneyBatches[0], geomBatches[0]]),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+
+    // Raw Uint8Array rows/columns still use the target schema directly.
+    const rawOut = writeParquetToBufferSync(geomDefaultSchema, [{ g: lineArc }]);
+    assert.equal(readMetadataSync(rawOut).numRows, 1);
+
+    // Nested struct, list, and dictionary geospatial mismatches are also caught.
+    const nestedGeogSchema = p.schema({
+      s: p.struct({ loc: p.geography({ algorithm: "karney" }).nullable() }).nullable(),
+      l: p.list(p.geography().nullable()).nullable(),
+      d: p.dict("int32", p.geography({ algorithm: "karney" }).nullable()),
+    });
+    const nestedGeomSchema = p.schema({
+      s: p.struct({ loc: p.geometry().nullable() }).nullable(),
+      l: p.list(p.geometry().nullable()).nullable(),
+      d: p.dict("int32", p.geometry().nullable()),
+    });
+    const nestedBytes = writeParquetToBufferSync(nestedGeogSchema, [
+      { s: { loc: pt }, l: [pt], d: pt },
+    ]);
+    const nestedBatches = await readParquet(nestedBytes, { requestedSchema: nestedGeogSchema });
+    assert.throws(
+      () => writeParquetToBufferSync(nestedGeomSchema, nestedBatches),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+    assert.throws(
+      () => writeParquetToBufferSync(geomDefaultSchema, { g: nestedBatches[0].column("s.loc") }),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+  });
+
+  it("supports bboxIntersects when native GEOMETRY/GEOGRAPHY columns are requested as raw Binary variants", async () => {
+    const ptIn = wkbPoint(2, 3);
+    const ptOut = wkbPoint(50, 50);
+    const arcLine = wkbLineString([
+      [-60, 45],
+      [60, 45],
+    ]);
+
+    const writeSchema = p.schema({
+      id: p.int32(),
+      geom: p.geometry({ crs: "OGC:CRS84" }).nullable(),
+      geog: p.geography({ algorithm: "spherical" }).nullable(),
+      plain: p.binary().nullable(),
+    });
+    const bytes = writeParquetToBufferSync(writeSchema, [
+      { id: 1, geom: ptIn, geog: ptIn, plain: ptIn },
+      { id: 2, geom: null, geog: null, plain: null },
+      { id: 3, geom: ptOut, geog: arcLine, plain: ptOut },
+    ]);
+
+    const boxIn = { xmin: 0, xmax: 10, ymin: 0, ymax: 10 };
+    const northBox = { xmin: -10, xmax: 10, ymin: 55, ymax: 65 };
+
+    const rawBinSchemas = [
+      ["binary", p.schema({ id: p.int32(), geom: p.binary().nullable(), geog: p.binary().nullable(), plain: p.binary().nullable() })],
+      ["large-binary", p.schema({ id: p.int32(), geom: p.largeBinary().nullable(), geog: p.largeBinary().nullable(), plain: p.largeBinary().nullable() })],
+      [
+        "binary-view",
+        {
+          fields: [
+            { name: "id", type: { kind: "int32" }, nullable: false },
+            { name: "geom", type: { kind: "binary-view" }, nullable: true },
+            { name: "geog", type: { kind: "binary-view" }, nullable: true },
+            { name: "plain", type: { kind: "binary-view" }, nullable: true },
+          ],
+        },
+      ],
+      [
+        "dictionary<binary>",
+        p.schema({
+          id: p.int32(),
+          geom: p.dict("int32", p.binary().nullable()),
+          geog: p.dict("int32", p.binary().nullable()),
+          plain: p.dict("int32", p.binary().nullable()),
+        }),
+      ],
+    ];
+
+    for (const [label, reqSchema] of rawBinSchemas) {
+      // Standalone pushdown on GEOMETRY requested as raw binary.
+      const geomRows = await readParquetRows(bytes, {
+        requestedSchema: reqSchema,
+        columns: ["id"],
+        filter: p.col("geom").bboxIntersects(boxIn),
+      });
+      assert.deepEqual(geomRows, [{ id: 1 }], `${label}: geom pushdown`);
+
+      // Residual NOT(bboxIntersects) on GEOMETRY requested as raw binary (NULL excluded).
+      const notGeomRows = await readParquetRows(bytes, {
+        requestedSchema: reqSchema,
+        columns: ["id"],
+        filter: p.not(p.col("geom").bboxIntersects(boxIn)),
+      });
+      assert.deepEqual(notGeomRows, [{ id: 3 }], `${label}: geom residual NOT`);
+
+      // GEOGRAPHY requested as raw binary preserves fail-closed LineString semantics in both
+      // pushdown and compound OR queries.
+      const geogPushdown = await readParquetRows(bytes, {
+        requestedSchema: reqSchema,
+        columns: ["id"],
+        filter: p.col("geog").bboxIntersects(northBox),
+      });
+      assert.deepEqual(geogPushdown, [{ id: 3 }], `${label}: geog pushdown fail-closed`);
+
+      const geogOr = await readParquetRows(bytes, {
+        requestedSchema: reqSchema,
+        columns: ["id"],
+        filter: p.or(p.col("geog").bboxIntersects(boxIn), p.col("geog").bboxIntersects(northBox)),
+      });
+      assert.deepEqual(geogOr, [{ id: 1 }, { id: 3 }], `${label}: geog residual OR`);
+
+      // Unannotated plain binary column still rejects bboxIntersects.
+      await assert.rejects(
+        readParquetRows(bytes, {
+          requestedSchema: reqSchema,
+          columns: ["id"],
+          filter: p.col("plain").bboxIntersects(boxIn),
+        }),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+        `${label}: unannotated plain binary rejected`,
       );
     }
   });

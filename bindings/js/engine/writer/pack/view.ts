@@ -1,5 +1,5 @@
 import { ParquetError, type ColumnView, type DataType } from "@par1/core";
-import { sliceBitmap } from "@par1/core/internal";
+import { BINARY_SOURCE_TYPE_SYMBOL, sliceBitmap } from "@par1/core/internal";
 import type { RawWriteColumnPayload } from "../../native/writer-types.js";
 import {
   EMPTY_U8,
@@ -300,6 +300,14 @@ export function packColumnView(
         ? view.offsets
         : view.offsets.subarray(offset, offset + length + 1);
       const compacted = compactBytesView(subOffsets, view.data, length);
+      const rawSource = (view as unknown as Record<symbol, unknown>)[BINARY_SOURCE_TYPE_SYMBOL];
+      const sourceType =
+        typeof rawSource === "object" &&
+        rawSource !== null &&
+        ((rawSource as DataType).kind === "geometry" ||
+          (rawSource as DataType).kind === "geography")
+          ? (rawSource as DataType)
+          : undefined;
 
       return {
         kind: is64 ? "bytes64" : "bytes32",
@@ -308,6 +316,7 @@ export function packColumnView(
         offsets: asByteView(compacted.offsets),
         data: compacted.data,
         isUtf8: false,
+        ...(sourceType !== undefined ? { sourceType } : {}),
       };
     }
 

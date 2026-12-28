@@ -516,7 +516,7 @@ fn parse_ir_field(obj: &Object<'_>, depth: usize) -> napi::Result<IrField> {
     Ok(IrField::new(name, data_type, nullable).with_metadata(metadata))
 }
 
-fn parse_ir_type(obj: &Object<'_>, depth: usize) -> napi::Result<IrType> {
+pub(crate) fn parse_ir_type(obj: &Object<'_>, depth: usize) -> napi::Result<IrType> {
     if depth >= par1_bridge::ir::schema::MAX_TYPE_DEPTH {
         return Err(invalid_input(format!(
             "Schema type nesting depth exceeds maximum of {}",

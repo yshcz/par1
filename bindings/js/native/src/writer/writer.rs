@@ -269,10 +269,6 @@ impl WriterState {
             )));
         }
 
-        if num_rows == 0 {
-            return Ok(Vec::new());
-        }
-
         if !self.parallel_columns || leaves.len() <= 1 {
             let res = backend.write_leaves(num_rows, leaves);
             if let Err(err) = res {
