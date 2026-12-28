@@ -1,5 +1,11 @@
 import { freezeDataType, freezeField } from "./freeze.js";
-import type { DataType, Field, Schema } from "./types.js";
+import type {
+  BinaryLayout,
+  DataType,
+  EdgeInterpolationAlgorithm,
+  Field,
+  Schema,
+} from "./types.js";
 import type { NumericTypedArray } from "../types.js";
 
 declare abstract class TypedSchemaBrand<
@@ -78,6 +84,39 @@ export interface MapFieldOptions {
   readonly entriesName?: string | undefined;
   /** String annotations for the entries field. */
   readonly entriesMetadata?: Readonly<Record<string, string>> | undefined;
+}
+
+/** Options for a planar `GEOMETRY` field definition. */
+export interface GeometryFieldOptions {
+  /**
+   * Coordinate reference system identifier (for example `"OGC:CRS84"`,
+   * `"EPSG:4326"`, PROJJSON text, or `"projjson:<key>"`). Defaults to `null`
+   * (`OGC:CRS84` per the Parquet specification).
+   */
+  readonly crs?: string | null | undefined;
+  /**
+   * Variable-width binary buffer layout in memory. Defaults to `"binary"`
+   * (32-bit offsets).
+   */
+  readonly layout?: BinaryLayout | undefined;
+}
+
+/** Options for a geodesic `GEOGRAPHY` field definition. */
+export interface GeographyFieldOptions {
+  /**
+   * Coordinate reference system identifier. Defaults to `null` (`OGC:CRS84`).
+   */
+  readonly crs?: string | null | undefined;
+  /**
+   * Edge interpolation algorithm for geodesic edges. Defaults to `null`
+   * (`"spherical"` per the Parquet specification).
+   */
+  readonly algorithm?: EdgeInterpolationAlgorithm | null | undefined;
+  /**
+   * Variable-width binary buffer layout in memory. Defaults to `"binary"`
+   * (32-bit offsets).
+   */
+  readonly layout?: BinaryLayout | undefined;
 }
 
 export function makeFieldDef<

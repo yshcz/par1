@@ -1,14 +1,24 @@
 import { ParquetError } from "../errors.js";
+import { snapshotOptionKeys } from "../options.js";
 import { registerFrozenSchema } from "./freeze.js";
 import {
   makeFieldDef,
   toField,
   type AnyFieldDef,
   type FieldDef,
+  type GeographyFieldOptions,
+  type GeometryFieldOptions,
   type MapFieldOptions,
   type TypedSchema,
 } from "./field.js";
-import type { DictKeyType, Field, IntervalUnit, TimeUnit } from "./types.js";
+import type {
+  BinaryLayout,
+  DictKeyType,
+  EdgeInterpolationAlgorithm,
+  Field,
+  IntervalUnit,
+  TimeUnit,
+} from "./types.js";
 import type { Float16ArrayLike, NumericTypedArray } from "../types.js";
 
 // Keep read tags as file-local (non-exported) structural type aliases so
@@ -196,6 +206,112 @@ export function fixedBinary(byteWidth: number): FieldDef<Uint8Array, never, Uint
   return makeFieldDef<Uint8Array, never, Uint8Array, Uint8Array>({
     kind: "fixed-size-binary",
     byteWidth,
+  });
+}
+
+const GEOMETRY_OPTION_KEYS: ReadonlySet<string> = new Set(
+  Object.keys({
+    crs: true,
+    layout: true,
+  } satisfies Record<keyof GeometryFieldOptions, true>),
+);
+
+const GEOGRAPHY_OPTION_KEYS: ReadonlySet<string> = new Set(
+  Object.keys({
+    crs: true,
+    algorithm: true,
+    layout: true,
+  } satisfies Record<keyof GeographyFieldOptions, true>),
+);
+
+const BINARY_LAYOUTS: ReadonlySet<string> = new Set<BinaryLayout>([
+  "binary",
+  "large-binary",
+  "binary-view",
+]);
+
+const EDGE_ALGORITHMS: ReadonlySet<string> = new Set<EdgeInterpolationAlgorithm>([
+  "spherical",
+  "vincenty",
+  "thomas",
+  "andoyer",
+  "karney",
+]);
+
+function normalizeGeoCrs(crs: unknown, label: string): string | null {
+  if (crs === undefined || crs === null) {
+    return null;
+  }
+  if (typeof crs !== "string") {
+    throw new ParquetError("invalid-input", `${label} crs must be a string or null`);
+  }
+  return crs;
+}
+
+function normalizeGeoLayout(layout: unknown, label: string): BinaryLayout | undefined {
+  if (layout === undefined) {
+    return undefined;
+  }
+  if (typeof layout !== "string" || !BINARY_LAYOUTS.has(layout)) {
+    throw new ParquetError(
+      "invalid-input",
+      `${label} layout must be "binary", "large-binary", or "binary-view"`,
+    );
+  }
+  return layout === "binary" ? undefined : (layout as BinaryLayout);
+}
+
+function normalizeGeoAlgorithm(algorithm: unknown): EdgeInterpolationAlgorithm | null {
+  if (algorithm === undefined || algorithm === null) {
+    return null;
+  }
+  if (typeof algorithm !== "string" || !EDGE_ALGORITHMS.has(algorithm)) {
+    throw new ParquetError(
+      "invalid-input",
+      `geography() algorithm must be "spherical", "vincenty", "thomas", "andoyer", "karney", or null`,
+    );
+  }
+  return algorithm as EdgeInterpolationAlgorithm;
+}
+
+/**
+ * A planar geospatial column storing ISO WKB bytes (`GEOMETRY`). Each value is a
+ * `Uint8Array`. The optional CRS defaults to `null` (`OGC:CRS84`).
+ */
+export function geometry(
+  options?: GeometryFieldOptions,
+): FieldDef<Uint8Array, never, never, Uint8Array> {
+  const opts = snapshotOptionKeys<GeometryFieldOptions>(options, GEOMETRY_OPTION_KEYS, "geometry()");
+  const crs = normalizeGeoCrs(opts?.crs, "geometry()");
+  const layout = normalizeGeoLayout(opts?.layout, "geometry()");
+  return makeFieldDef<Uint8Array, never, never, Uint8Array>({
+    kind: "geometry",
+    crs,
+    ...(layout !== undefined ? { layout } : {}),
+  });
+}
+
+/**
+ * A geodesic geospatial column storing ISO WKB bytes (`GEOGRAPHY`). Each value is
+ * a `Uint8Array`. The optional CRS defaults to `null` (`OGC:CRS84`) and the edge
+ * interpolation algorithm defaults to `null` (`"spherical"`).
+ */
+export function geography(
+  options?: GeographyFieldOptions,
+): FieldDef<Uint8Array, never, never, Uint8Array> {
+  const opts = snapshotOptionKeys<GeographyFieldOptions>(
+    options,
+    GEOGRAPHY_OPTION_KEYS,
+    "geography()",
+  );
+  const crs = normalizeGeoCrs(opts?.crs, "geography()");
+  const algorithm = normalizeGeoAlgorithm(opts?.algorithm);
+  const layout = normalizeGeoLayout(opts?.layout, "geography()");
+  return makeFieldDef<Uint8Array, never, never, Uint8Array>({
+    kind: "geography",
+    crs,
+    algorithm,
+    ...(layout !== undefined ? { layout } : {}),
   });
 }
 

@@ -34,6 +34,8 @@ import {
   type FieldMatching,
   type FileMetadata,
   type FooterMode,
+  type GeographyFieldOptions,
+  type GeometryFieldOptions,
   type InferReadRow,
   type InferWriteRow,
   type IoHints,
@@ -278,7 +280,32 @@ function verifyReadInference(def: EventReadDefault, custom: EventReadDates): voi
 }
 void verifyReadInference;
 
-// Verify geospatial DataType variants and supporting literal unions across entrypoints.
+// Verify geospatial DataType variants, builders, and row inference.
+const geoSchemaDsl = p.schema({
+  geom: p.geometry({ crs: "OGC:CRS84" }),
+  geomOpt: p.geometry({ layout: "large-binary" }).nullable(),
+  geog: p.geography({ algorithm: "karney" }),
+  geogOpt: p.geography({ crs: "OGC:CRS84", layout: "binary-view" }).nullable(),
+});
+type GeoReadRow = p.infer<typeof geoSchemaDsl>;
+type GeoWriteRow = p.input<typeof geoSchemaDsl>;
+const _geoReadCheck: GeoReadRow = {
+  geom: new Uint8Array(),
+  geomOpt: null,
+  geog: new Uint8Array(),
+  geogOpt: new Uint8Array(),
+};
+const _geoWriteCheck: GeoWriteRow = _geoReadCheck;
+const _geoOptsCheck: [GeometryFieldOptions, GeographyFieldOptions] = [
+  { crs: "EPSG:4326", layout: "binary" },
+  { crs: null, algorithm: "vincenty", layout: "large-binary" },
+];
+// @ts-expect-error geometry() rejects unknown option keys
+p.geometry({ srid: 4326 });
+// @ts-expect-error geography() rejects unknown edge interpolation algorithms
+p.geography({ algorithm: "geodesic" });
+void [_geoReadCheck, _geoWriteCheck, _geoOptsCheck];
+
 const _geoTypes: readonly DataType[] = [
   { kind: "geometry" },
   { kind: "geometry", crs: null },
