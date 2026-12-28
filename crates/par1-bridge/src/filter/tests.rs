@@ -813,4 +813,110 @@ mod integration {
             .is_err()
         );
     }
+
+    #[test]
+    fn geospatial_columns_bind_and_lower_null_and_binary_filters() {
+        use par1_format::types::EdgeInterpolationAlgorithm;
+        use par1_ir::values::BinaryValues;
+
+        // Little-endian WKB Point(1.0, 2.0) and Point(3.0, 4.0).
+        let mut pt_a = Vec::with_capacity(21);
+        pt_a.push(1u8);
+        pt_a.extend_from_slice(&1u32.to_le_bytes());
+        pt_a.extend_from_slice(&1.0f64.to_le_bytes());
+        pt_a.extend_from_slice(&2.0f64.to_le_bytes());
+
+        let mut pt_b = Vec::with_capacity(21);
+        pt_b.push(1u8);
+        pt_b.extend_from_slice(&1u32.to_le_bytes());
+        pt_b.extend_from_slice(&3.0f64.to_le_bytes());
+        pt_b.extend_from_slice(&4.0f64.to_le_bytes());
+
+        let schema = Arc::new(IrSchema::new(vec![
+            IrField::new("id", IrType::Int32, false),
+            IrField::new("geom", IrType::geometry(Some("OGC:CRS84".to_owned())), true),
+            IrField::new(
+                "geog",
+                IrType::geography(None, Some(EdgeInterpolationAlgorithm::SPHERICAL)),
+                true,
+            ),
+        ]));
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&pt_a);
+        let mid = data.len() as i32;
+        data.extend_from_slice(&pt_b);
+        let end = data.len() as i32;
+
+        let make_geo_col = || {
+            let offsets =
+                Offsets::try_new(IrBuf::from_vec(vec![0i32, mid, mid, end]), 0, 3).unwrap();
+            let vals = BinaryValues::try_new(offsets, RawBuf::from_vec(data.clone())).unwrap();
+            let mut valid = BitBuilder::new(3);
+            valid.append(true);
+            valid.append(false);
+            valid.append(true);
+            IrColumn::from_binary(vals, valid.finish_validity()).unwrap()
+        };
+
+        let ids = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec(vec![10i32, 20, 30]),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let batch = IrBatch::try_new(
+            Arc::clone(&schema),
+            vec![ids, make_geo_col(), make_geo_col()],
+            3,
+        )
+        .unwrap();
+        let mut writer = ParquetWriter::try_new(Vec::new(), schema).unwrap();
+        writer.write(&batch).unwrap();
+        let (_meta, bytes) = writer.finish_into_inner().unwrap();
+        let bytes = Bytes::from(bytes);
+        let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+        let fs = FilterSchema::new(&file, &[]);
+        let bound_geom = fs.bind(&col("geom"), ColumnUse::Value).unwrap();
+        assert_eq!(
+            bound_geom.value_type(),
+            &IrType::geometry(Some("OGC:CRS84".to_owned()))
+        );
+        let bound_geog = fs.bind(&col("geog"), ColumnUse::Value).unwrap();
+        assert_eq!(
+            bound_geog.value_type(),
+            &IrType::geography(None, Some(EdgeInterpolationAlgorithm::SPHERICAL))
+        );
+
+        // Pushdown IsNull on Geometry and residual NOT(Eq(WKB)) on Geography.
+        let is_null_filters = fs.lower(&col("geom").is_null().into()).unwrap();
+        assert!(matches!(is_null_filters.as_slice(), [Filter::Pred { .. }]));
+        let mut null_ids = Vec::new();
+        let mut opts = ScanOptions::new().with_columns(Columns::names(["id"]));
+        for f in is_null_filters {
+            opts = opts.with_filter(f);
+        }
+        for b in ParquetReader::open_with(&bytes, opts).unwrap() {
+            let b = b.unwrap();
+            null_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i32>().unwrap());
+        }
+        assert_eq!(null_ids, vec![20]);
+
+        let not_a_expr = FilterExpr::negate(col("geog").eq(Bytes::from(pt_a)).into());
+        let not_a_filters = fs.lower(&not_a_expr).unwrap();
+        let mut opts2 = ScanOptions::new().with_columns(Columns::names(["id"]));
+        for f in not_a_filters {
+            opts2 = opts2.with_filter(f);
+        }
+        let mut not_a_ids = Vec::new();
+        for b in ParquetReader::open_with(&bytes, opts2).unwrap() {
+            let b = b.unwrap();
+            not_a_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i32>().unwrap());
+        }
+        // Row 1 is NULL -> NOT(UNKNOWN) = UNKNOWN -> excluded; only row 2 (id=30) matches.
+        assert_eq!(not_a_ids, vec![30]);
+    }
 }
