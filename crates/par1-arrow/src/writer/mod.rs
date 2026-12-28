@@ -650,13 +650,21 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
     pub async fn finish(self) -> Result<FileMetadata> {
-        if let Some(err) = self.arrow_schema_mutation_error
-            && self.inner.check_open().is_ok()
+        let Self {
+            inner,
+            schema,
+            leaves,
+            arrow_schema_mutation_error,
+            ..
+        } = self;
+        drop((schema, leaves));
+        if let Some(err) = arrow_schema_mutation_error
+            && inner.check_open().is_ok()
         {
-            let _ = self.inner.abort().await;
+            let _ = inner.abort().await;
             return Err(ParquetError::invalid_input(err));
         }
-        self.inner.finish().await
+        inner.finish().await
     }
 
     /// Finishes the file, commits the sink, and returns both its metadata and
@@ -667,13 +675,21 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     ///
     /// Returns an error for a failed writer or failed encoding or I/O.
     pub async fn finish_into_inner(self) -> Result<(FileMetadata, W)> {
-        if let Some(err) = self.arrow_schema_mutation_error
-            && self.inner.check_open().is_ok()
+        let Self {
+            inner,
+            schema,
+            leaves,
+            arrow_schema_mutation_error,
+            ..
+        } = self;
+        drop((schema, leaves));
+        if let Some(err) = arrow_schema_mutation_error
+            && inner.check_open().is_ok()
         {
-            let _ = self.inner.abort().await;
+            let _ = inner.abort().await;
             return Err(ParquetError::invalid_input(err));
         }
-        self.inner.finish_into_inner().await
+        inner.finish_into_inner().await
     }
 
     /// Aborts an incomplete write by calling [`AsyncWriteSink::abort`].

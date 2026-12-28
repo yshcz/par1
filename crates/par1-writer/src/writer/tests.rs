@@ -486,6 +486,21 @@ fn invalid_options_rejected_before_writing_bytes() {
 }
 
 #[test]
+fn short_row_groups_and_footer_release_unused_gather_capacity() {
+    let schema = sample_schema();
+    let mut writer =
+        AsyncParquetWriter::try_new(RecordingSink::default(), Arc::clone(&schema)).unwrap();
+    block_ready(writer.write(&sample_batch(&schema, 0, 1))).unwrap();
+    let (_, sink) = block_ready(writer.finish_into_inner()).unwrap();
+    assert!(sink.writes.len() >= 2);
+    for bytes in sink.writes {
+        // Converting uniquely owned Bytes back into a Vec recovers its allocation.
+        let buf = Vec::<u8>::from(bytes);
+        assert!(buf.capacity() <= 2 * buf.len());
+    }
+}
+
+#[test]
 fn async_writer_futures_are_send() {
     fn assert_send<F: Future + Send>(_: &F) {}
 
