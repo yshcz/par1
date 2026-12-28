@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use napi::bindgen_prelude::{Array, BigInt, FromNapiValue, Object, Uint8ArraySlice, Unknown};
 use napi::{JsValue, ValueType};
+use par1_bridge::format::geospatial::BoundingBox;
 use par1_bridge::ir::schema::IrType;
 use par1_bridge::reader::{
     ColumnCondition, ColumnSelector, ParquetFile, Predicate, ScalarValue, VirtualColumn,
@@ -562,8 +563,52 @@ fn parse_predicate(
                 negated: kind == "notLike",
             })
         }
+
+        "bboxIntersects" => {
+            let bbox_obj: Object<'_> =
+                obj.get("bbox").map_err(as_invalid_input)?.ok_or_else(|| {
+                    invalid_input("Predicate 'bboxIntersects' requires 'bbox' object")
+                })?;
+            Ok(Predicate::BboxIntersects(parse_bounding_box(&bbox_obj)?))
+        }
         other => Err(invalid_input(format!("Unknown predicate kind {other:?}"))),
     }
+}
+
+fn parse_bounding_box(obj: &Object<'_>) -> napi::Result<BoundingBox> {
+    let req = |key: &str| -> napi::Result<f64> {
+        obj.get::<f64>(key)
+            .map_err(as_invalid_input)?
+            .ok_or_else(|| invalid_input(format!("BoundingBox requires numeric '{key}'")))
+    };
+
+    let mut bbox = BoundingBox::new(req("xmin")?, req("xmax")?, req("ymin")?, req("ymax")?);
+
+    let zmin = obj.get::<f64>("zmin").map_err(as_invalid_input)?;
+    let zmax = obj.get::<f64>("zmax").map_err(as_invalid_input)?;
+    match (zmin, zmax) {
+        (Some(lo), Some(hi)) => bbox = bbox.with_z_range(lo, hi),
+        (None, None) => {}
+        _ => {
+            return Err(invalid_input(
+                "BoundingBox requires both 'zmin' and 'zmax' when specifying a Z range",
+            ));
+        }
+    }
+
+    let mmin = obj.get::<f64>("mmin").map_err(as_invalid_input)?;
+    let mmax = obj.get::<f64>("mmax").map_err(as_invalid_input)?;
+    match (mmin, mmax) {
+        (Some(lo), Some(hi)) => bbox = bbox.with_m_range(lo, hi),
+        (None, None) => {}
+        _ => {
+            return Err(invalid_input(
+                "BoundingBox requires both 'mmin' and 'mmax' when specifying an M range",
+            ));
+        }
+    }
+
+    Ok(bbox)
 }
 
 fn parse_range_bound(

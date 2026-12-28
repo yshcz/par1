@@ -522,6 +522,17 @@ export interface ColumnRef {
   like(pattern: string | Uint8Array, escape?: string): ConditionExpr;
   /** Matches non-null values that fail the same pattern test as `like()`. */
   notLike(pattern: string | Uint8Array, escape?: string): ConditionExpr;
+  /**
+   * Matches rows whose geospatial ISO WKB bounding box may intersect `bbox`
+   * (candidate bounding-box filter, not exact geometry intersection).
+   *
+   * Requires a `geometry` or `geography` column. `geometry` columns evaluate
+   * component-wise planar bounding boxes and prune row groups using footer
+   * `geospatialStatistics`. `geography` columns evaluate points accurately and
+   * fail closed on lines, polygons, and malformed WKB so geodesic edges are
+   * never falsely dropped.
+   */
+  bboxIntersects(bbox: BoundingBox): ConditionExpr;
 }
 
 /**
@@ -558,6 +569,8 @@ export interface FilterOperatorObject {
   readonly $like?: string | Uint8Array;
   /** Negated SQL LIKE pattern. */
   readonly $notLike?: string | Uint8Array;
+  /** Candidate geospatial bounding-box intersection on a `geometry` or `geography` column. */
+  readonly $bboxIntersects?: BoundingBox;
   /** True matches missing values. False matches present values. */
   readonly $isNull?: boolean;
   /**
