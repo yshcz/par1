@@ -9,3 +9,4 @@ mod geoarrow_reader;
 mod helpers;
 mod interop_and_nested;
 mod pruning_differential;
+mod writer_validation;
