@@ -35,7 +35,10 @@
 //! ```
 
 use par1_format::errors::{ParquetError, Result};
-use par1_ir::schema::{DictKey, IntervalUnit, IrSchema, IrType, MAX_TYPE_DEPTH, TimeUnit};
+use par1_format::types::EdgeInterpolationAlgorithm;
+use par1_ir::schema::{
+    BinaryLayout, DictKey, IntervalUnit, IrSchema, IrType, MAX_TYPE_DEPTH, TimeUnit,
+};
 
 /// Parses a standalone primitive [`IrType`] from its canonical binding name.
 ///
@@ -150,6 +153,46 @@ pub fn parse_dict_key(name: &str) -> Result<DictKey> {
     }
 }
 
+/// Parses a variable-width [`BinaryLayout`] (`"binary"`, `"large-binary"`,
+/// `"binary-view"`).
+///
+/// # Errors
+///
+/// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+/// for unrecognized binary layouts.
+pub fn parse_binary_layout(name: &str) -> Result<BinaryLayout> {
+    let mut buf = [0u8; 32];
+    match normalize_ascii_token(name, &mut buf) {
+        Some("binary") => Ok(BinaryLayout::Binary),
+        Some("large-binary") => Ok(BinaryLayout::LargeBinary),
+        Some("binary-view") => Ok(BinaryLayout::BinaryView),
+        _ => Err(ParquetError::invalid_input_fmt(format_args!(
+            "Unknown binary layout {name:?}"
+        ))),
+    }
+}
+
+/// Parses a Parquet [`EdgeInterpolationAlgorithm`] (`"spherical"`,
+/// `"vincenty"`, `"thomas"`, `"andoyer"`, `"karney"`).
+///
+/// # Errors
+///
+/// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+/// for unrecognized edge interpolation algorithms.
+pub fn parse_edge_interpolation_algorithm(name: &str) -> Result<EdgeInterpolationAlgorithm> {
+    let mut buf = [0u8; 32];
+    match normalize_ascii_token(name, &mut buf) {
+        Some("spherical") => Ok(EdgeInterpolationAlgorithm::SPHERICAL),
+        Some("vincenty") => Ok(EdgeInterpolationAlgorithm::VINCENTY),
+        Some("thomas") => Ok(EdgeInterpolationAlgorithm::THOMAS),
+        Some("andoyer") => Ok(EdgeInterpolationAlgorithm::ANDOYER),
+        Some("karney") => Ok(EdgeInterpolationAlgorithm::KARNEY),
+        _ => Err(ParquetError::invalid_input_fmt(format_args!(
+            "Unknown edge interpolation algorithm {name:?}"
+        ))),
+    }
+}
+
 /// Returns the canonical kebab-case type tag for `ty`.
 #[must_use]
 pub const fn type_name(ty: &IrType) -> &'static str {
@@ -179,6 +222,8 @@ pub const fn type_name(ty: &IrType) -> &'static str {
         IrType::Uuid => "uuid",
         IrType::LargeBinary => "large-binary",
         IrType::BinaryView => "binary-view",
+        IrType::Geometry(_, _) => "geometry",
+        IrType::Geography(_, _) => "geography",
         IrType::Utf8 => "utf8",
         IrType::LargeUtf8 => "large-utf8",
         IrType::Utf8View => "utf8-view",
@@ -231,6 +276,33 @@ pub const fn dict_key_name(key: DictKey) -> &'static str {
         DictKey::U16 => "uint16",
         DictKey::U32 => "uint32",
         DictKey::U64 => "uint64",
+    }
+}
+
+/// Returns the canonical kebab-case name for a [`BinaryLayout`].
+#[must_use]
+pub const fn binary_layout_name(layout: BinaryLayout) -> &'static str {
+    match layout {
+        BinaryLayout::Binary => "binary",
+        BinaryLayout::LargeBinary => "large-binary",
+        BinaryLayout::BinaryView => "binary-view",
+    }
+}
+
+/// Returns the canonical lowercase name for a known
+/// [`EdgeInterpolationAlgorithm`], or `None` for unknown wire codes read from
+/// a file.
+#[must_use]
+pub const fn edge_interpolation_algorithm_name(
+    algorithm: EdgeInterpolationAlgorithm,
+) -> Option<&'static str> {
+    match algorithm {
+        EdgeInterpolationAlgorithm::SPHERICAL => Some("spherical"),
+        EdgeInterpolationAlgorithm::VINCENTY => Some("vincenty"),
+        EdgeInterpolationAlgorithm::THOMAS => Some("thomas"),
+        EdgeInterpolationAlgorithm::ANDOYER => Some("andoyer"),
+        EdgeInterpolationAlgorithm::KARNEY => Some("karney"),
+        EdgeInterpolationAlgorithm::_Unknown(_) => None,
     }
 }
 
@@ -298,6 +370,13 @@ pub fn validate_type(root: &IrType) -> Result<()> {
             IrType::Decimal64(p, s) => validate_decimal(*p, *s, 18, "Decimal64")?,
             IrType::Decimal128(p, s) => validate_decimal(*p, *s, 38, "Decimal128")?,
             IrType::Decimal256(p, s) => validate_decimal(*p, *s, 76, "Decimal256")?,
+            IrType::Geography(_, geog) => {
+                if let Some(EdgeInterpolationAlgorithm::_Unknown(code)) = geog.algorithm {
+                    return Err(ParquetError::invalid_input_fmt(format_args!(
+                        "Unsupported edge interpolation algorithm ({code})"
+                    )));
+                }
+            }
             IrType::List(item)
             | IrType::ListView(item)
             | IrType::LargeList(item)
@@ -451,6 +530,61 @@ mod tests {
         ] {
             assert_eq!(parse_dict_key(dict_key_name(key)).unwrap(), key);
         }
+
+        for layout in [
+            BinaryLayout::Binary,
+            BinaryLayout::LargeBinary,
+            BinaryLayout::BinaryView,
+        ] {
+            assert_eq!(
+                parse_binary_layout(binary_layout_name(layout)).unwrap(),
+                layout
+            );
+        }
+        assert_eq!(
+            parse_binary_layout("large_binary").unwrap(),
+            BinaryLayout::LargeBinary
+        );
+        assert!(parse_binary_layout("fixed").is_err());
+
+        for alg in [
+            EdgeInterpolationAlgorithm::SPHERICAL,
+            EdgeInterpolationAlgorithm::VINCENTY,
+            EdgeInterpolationAlgorithm::THOMAS,
+            EdgeInterpolationAlgorithm::ANDOYER,
+            EdgeInterpolationAlgorithm::KARNEY,
+        ] {
+            let name = edge_interpolation_algorithm_name(alg).unwrap();
+            assert_eq!(parse_edge_interpolation_algorithm(name).unwrap(), alg);
+        }
+        assert_eq!(
+            edge_interpolation_algorithm_name(EdgeInterpolationAlgorithm::_Unknown(99)),
+            None
+        );
+        assert!(parse_edge_interpolation_algorithm("geodesic").is_err());
+        assert_eq!(type_name(&IrType::geometry(None)), "geometry");
+        assert_eq!(type_name(&IrType::geography(None, None)), "geography");
+    }
+
+    #[test]
+    fn validates_geospatial_types_and_rejects_unknown_algorithm() {
+        let valid = IrSchema::new(vec![
+            IrField::new("geom", IrType::geometry(Some("OGC:CRS84".to_owned())), true),
+            IrField::new(
+                "geog",
+                IrType::geography_with_layout(
+                    BinaryLayout::LargeBinary,
+                    Some("EPSG:4326".to_owned()),
+                    Some(EdgeInterpolationAlgorithm::KARNEY),
+                ),
+                true,
+            ),
+        ]);
+        validate_schema(&valid).unwrap();
+
+        let unknown_alg = IrType::geography(None, Some(EdgeInterpolationAlgorithm::_Unknown(77)));
+        let err = validate_type(&unknown_alg).unwrap_err();
+        assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
     }
 
     #[test]

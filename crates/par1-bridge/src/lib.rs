@@ -118,9 +118,9 @@ pub use write_sink::{ChunkedWriteSink, DEFAULT_CHUNK_SIZE};
 
 /// Re-exported `par1-format` types needed by language bindings.
 pub mod format {
-    /// Parquet wire compression codec names.
+    /// Parquet wire compression codec and geospatial algorithm names.
     pub mod types {
-        pub use par1_format::types::CompressionCodec;
+        pub use par1_format::types::{CompressionCodec, EdgeInterpolationAlgorithm};
     }
 }
 
@@ -152,8 +152,8 @@ pub mod ir {
     /// Schema definitions and Parquet layout helpers.
     pub mod schema {
         pub use par1_ir::schema::{
-            DictKey, IrField, IrMap, IrSchema, IrType, MAX_TYPE_DEPTH, PARQUET_FIELD_ID_META_KEY,
-            fixed_layout_of, ir_to_parquet_schema,
+            BinaryLayout, DictKey, IrField, IrMap, IrSchema, IrType, MAX_TYPE_DEPTH,
+            PARQUET_FIELD_ID_META_KEY, fixed_layout_of, ir_to_parquet_schema,
         };
     }
 }
