@@ -68,6 +68,49 @@ export type Utf8Mode = "strict" | "replace";
  */
 export type FieldMatching = "name" | "field-id" | "position";
 
+/**
+ * Axis-aligned spatial bounding box for a `GEOMETRY` or `GEOGRAPHY` column
+ * chunk or query predicate.
+ *
+ * `xmin` and `xmax` bound the X axis (`xmin > xmax` represents an antimeridian
+ * wraparound box matching `x >= xmin || x <= xmax`). `ymin` and `ymax` bound
+ * the Y axis. Optional `zmin`/`zmax` (elevation) and `mmin`/`mmax` (measure)
+ * must be supplied as pairs when present.
+ */
+export interface BoundingBox {
+  /** Minimum X coordinate (easting or westernmost longitude). */
+  readonly xmin: number;
+  /** Maximum X coordinate (easting or easternmost longitude). */
+  readonly xmax: number;
+  /** Minimum Y coordinate (northing or southernmost latitude). */
+  readonly ymin: number;
+  /** Maximum Y coordinate (northing or northernmost latitude). */
+  readonly ymax: number;
+  /** Minimum Z coordinate (elevation), paired with `zmax`. */
+  readonly zmin?: number | undefined;
+  /** Maximum Z coordinate (elevation), paired with `zmin`. */
+  readonly zmax?: number | undefined;
+  /** Minimum M coordinate (measure), paired with `mmax`. */
+  readonly mmin?: number | undefined;
+  /** Maximum M coordinate (measure), paired with `mmin`. */
+  readonly mmax?: number | undefined;
+}
+
+/**
+ * Per-column-chunk geospatial statistics recorded in Parquet footer metadata
+ * (Thrift `GeospatialStatistics`).
+ */
+export interface GeospatialStatistics {
+  /** Spatial bounding box of the chunk's geometries, or `null` when omitted. */
+  readonly bbox: BoundingBox | null;
+  /**
+   * Distinct ISO WKB geometry type codes observed in the chunk (for example
+   * `1` for 2D Point, `2` for 2D LineString, `1001` for 3D PointZ), or `null`
+   * when omitted or unknown.
+   */
+  readonly geospatialTypes: readonly number[] | null;
+}
+
 /** Storage details for one physical leaf in one row group. */
 export interface ColumnChunkInfo {
   /** Physical Parquet path, one name per level. */
@@ -89,6 +132,12 @@ export interface ColumnChunkInfo {
   readonly hasOffsetIndex: boolean;
   /** Whether the footer records a column index location for this chunk. */
   readonly hasColumnIndex: boolean;
+  /**
+   * Geospatial statistics recorded for this column chunk, when present in the
+   * Parquet footer. Omitted for non-geospatial chunks or when statistics were
+   * not written.
+   */
+  readonly geospatialStatistics?: GeospatialStatistics | undefined;
 }
 
 /** Summary metadata for one Parquet row group. */

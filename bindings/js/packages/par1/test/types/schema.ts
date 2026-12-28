@@ -23,6 +23,7 @@ import {
   type MapRowValue as _InternalMapRowVal,
   type AnyFieldDef,
   type BinaryLayout,
+  type BoundingBox,
   type ColumnEncoding,
   type ColumnsOf,
   type CompressionCodec,
@@ -36,6 +37,7 @@ import {
   type FooterMode,
   type GeographyFieldOptions,
   type GeometryFieldOptions,
+  type GeospatialStatistics,
   type InferReadRow,
   type InferWriteRow,
   type IoHints,
@@ -70,6 +72,10 @@ import {
   type IoHints as _LeakedWriterIoHints,
   // @ts-expect-error reader-only WireCompressionCodec must not be exported from @par1/par1/writer
   type WireCompressionCodec as _LeakedWriterWireCodec,
+  // @ts-expect-error reader-only BoundingBox must not be exported from @par1/par1/writer
+  type BoundingBox as _LeakedWriterBoundingBox,
+  // @ts-expect-error reader-only GeospatialStatistics must not be exported from @par1/par1/writer
+  type GeospatialStatistics as _LeakedWriterGeoStats,
   type BinaryLayout as WriterBinaryLayout,
   type ColumnEncoding as WriterColumnEncoding,
   type CompressionCodec as WriterCompressionCodec,
@@ -93,6 +99,7 @@ import {
   type AsyncBufferInput,
   type BinaryLayout as ReaderBinaryLayout,
   type BlobLike,
+  type BoundingBox as ReaderBoundingBox,
   type CompiledCodec,
   type CompiledFeatures,
   type EdgeInterpolationAlgorithm as ReaderEdgeAlgorithm,
@@ -100,6 +107,7 @@ import {
   type FileMetadata as ReaderFileMetadata,
   type Float16ArrayLike,
   type FooterMode as ReaderFooterMode,
+  type GeospatialStatistics as ReaderGeospatialStatistics,
   type IoHints as ReaderIoHints,
   type PrimitiveColumnType,
   type ScanMetrics as ReaderScanMetrics,
@@ -329,11 +337,15 @@ void [_geoTypes, _badGeoAlg, _badGeoLayout];
 // Verify root re-exports both reader-owned and writer-owned domain types.
 type _DomainOwnedTypes = [
   BinaryLayout,
+  BoundingBox,
   EdgeInterpolationAlgorithm,
+  GeospatialStatistics,
   WriterBinaryLayout,
   WriterEdgeAlgorithm,
   ReaderBinaryLayout,
+  ReaderBoundingBox,
   ReaderEdgeAlgorithm,
+  ReaderGeospatialStatistics,
   ColumnEncoding,
   CompressionCodec,
   DataPageVersion,

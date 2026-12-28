@@ -7,6 +7,8 @@ use napi::bindgen_prelude::{Array, Either, Null, Object};
 #[cfg(feature = "reader")]
 use par1_bridge::ParquetError;
 #[cfg(feature = "reader")]
+use par1_bridge::format::geospatial::{BoundingBox, GeospatialStatistics};
+#[cfg(feature = "reader")]
 use par1_bridge::format::types::CompressionCodec;
 #[cfg(feature = "reader")]
 use par1_bridge::io::IoHints;
@@ -200,6 +202,47 @@ pub(crate) fn ir_schema_to_js<'env>(
     Ok(obj)
 }
 
+#[cfg(feature = "reader")]
+fn bounding_box_to_js<'env>(env: &'env Env, bbox: &BoundingBox) -> napi::Result<Object<'env>> {
+    let mut obj = Object::new(env)?;
+    obj.set("xmin", bbox.xmin())?;
+    obj.set("xmax", bbox.xmax())?;
+    obj.set("ymin", bbox.ymin())?;
+    obj.set("ymax", bbox.ymax())?;
+    if let Some((zmin, zmax)) = bbox.z_range() {
+        obj.set("zmin", zmin)?;
+        obj.set("zmax", zmax)?;
+    }
+    if let Some((mmin, mmax)) = bbox.m_range() {
+        obj.set("mmin", mmin)?;
+        obj.set("mmax", mmax)?;
+    }
+    Ok(obj)
+}
+
+#[cfg(feature = "reader")]
+fn geospatial_statistics_to_js<'env>(
+    env: &'env Env,
+    stats: &GeospatialStatistics,
+) -> napi::Result<Object<'env>> {
+    let mut obj = Object::new(env)?;
+    match stats.bbox() {
+        Some(bbox) => obj.set("bbox", bounding_box_to_js(env, bbox)?)?,
+        None => obj.set("bbox", Null)?,
+    }
+    match stats.geospatial_types() {
+        Some(types) => {
+            let mut arr = env.create_array(types.len() as u32)?;
+            for (idx, &code) in types.iter().enumerate() {
+                arr.set(idx as u32, code)?;
+            }
+            obj.set("geospatialTypes", arr)?;
+        }
+        None => obj.set("geospatialTypes", Null)?,
+    }
+    Ok(obj)
+}
+
 /// Converts a [`ParquetFile`]'s footer metadata into the JS `FileMetadata` object.
 ///
 /// Respects `FooterMode::Lazy`: when the footer is lazy, `rowGroup.columns` is
@@ -266,6 +309,12 @@ pub(crate) fn parquet_file_metadata_to_js<'env>(
                 col_obj.set("hasBloomFilter", chunk.bloom_filter_offset().is_some())?;
                 col_obj.set("hasOffsetIndex", chunk.offset_index_offset().is_some())?;
                 col_obj.set("hasColumnIndex", chunk.column_index_offset().is_some())?;
+                if let Some(geo_stats) = chunk.geospatial_statistics() {
+                    col_obj.set(
+                        "geospatialStatistics",
+                        geospatial_statistics_to_js(env, geo_stats)?,
+                    )?;
+                }
                 cols.set(c_idx as u32, col_obj)?;
             }
             rg_obj.set("columns", cols)?;
