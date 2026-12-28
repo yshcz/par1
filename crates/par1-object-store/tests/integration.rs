@@ -493,8 +493,10 @@ fn writer_one_shot_and_metadata_options() {
         .with_attributes(attrs.clone())
         .with_tags(tags.clone());
     block_on(w.write(Bytes::from_static(b"012345"))).unwrap();
+    assert_eq!(w.buffered_bytes(), 6);
     block_on(w.flush()).unwrap();
     block_on(w.write(Bytes::from_static(b"6789"))).unwrap();
+    assert_eq!(w.buffered_bytes(), 10);
     assert!(w.put_result().is_none());
     block_on(w.complete()).unwrap();
     assert!(w.put_result().and_then(|r| r.e_tag.as_ref()).is_some());
@@ -561,6 +563,7 @@ fn writer_multipart_exact_part_sizes_zero_copy_and_concurrency() {
         Poll::Ready(Ok(()))
     ));
     drop(write_fut);
+    assert_eq!(writer.buffered_bytes(), 25);
     assert_eq!(metrics.peak_active_parts.load(Ordering::Acquire), 2);
     assert_eq!(metrics.active_parts.load(Ordering::Acquire), 2);
     assert_eq!(*metrics.part_sizes.lock().unwrap(), vec![10, 10, 10]);
@@ -588,6 +591,7 @@ fn writer_multipart_exact_part_sizes_zero_copy_and_concurrency() {
         Poll::Ready(Ok(()))
     ));
     drop(flush_fut);
+    assert_eq!(writer.buffered_bytes(), 5);
     assert_eq!(*metrics.part_sizes.lock().unwrap(), vec![10, 10, 10]);
 
     // `complete()` emits the final 5-byte part and finishes the upload.
@@ -605,6 +609,7 @@ fn writer_multipart_exact_part_sizes_zero_copy_and_concurrency() {
         Poll::Ready(Ok(()))
     ));
     drop(complete_fut);
+    assert_eq!(writer.buffered_bytes(), 0);
 
     assert!(writer.put_result().is_some());
     assert_eq!(*metrics.part_sizes.lock().unwrap(), vec![10, 10, 10, 5]);
@@ -650,6 +655,7 @@ fn writer_failure_abort_retry_and_cancellation_safety() {
         .with_part_size(4)
         .with_max_concurrency(2);
     assert!(block_on(w.write(Bytes::from_static(b"abcdefghij"))).is_err());
+    assert_eq!(w.buffered_bytes(), 0);
     assert!(block_on(w.complete()).is_err());
     assert_eq!(metrics.complete_calls.load(Ordering::Acquire), 0);
 
@@ -672,10 +678,12 @@ fn writer_failure_abort_retry_and_cancellation_safety() {
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
     }
     assert!(block_on(w.write(Bytes::from_static(b"x"))).is_err());
+    assert_eq!(w.buffered_bytes(), 9);
     assert!(block_on(w.flush()).is_err());
     assert!(block_on(w.complete()).is_err());
     block_on(w.abort()).unwrap();
     assert_eq!(metrics.abort_calls.load(Ordering::Acquire), 1);
+    assert_eq!(w.buffered_bytes(), 0);
 }
 
 #[test]
