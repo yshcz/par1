@@ -1,4 +1,4 @@
-import type { DictKeyType, Schema } from "@par1/core";
+import type { DataType, DictKeyType, Schema } from "@par1/core";
 import type { WriteMetrics } from "../writer/types.js";
 import type { NativeBaseAddon } from "./addon.js";
 
@@ -47,6 +47,7 @@ export type RawWriteColumnPayload =
       readonly offsets: Uint8Array;
       readonly data: Uint8Array;
       readonly isUtf8: boolean;
+      readonly sourceType?: DataType | undefined;
     })
   | (RawWriteColumnBase & {
       readonly kind: "jsStrings32" | "jsStrings64";

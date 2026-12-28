@@ -277,6 +277,35 @@ describe("@par1/writer standalone package", () => {
     assert.equal(geoRows[0].id, 1);
     assert.deepEqual(geoRows[0].geom, wkbPoint(126.98, 37.57));
 
+    // Cross-package raw Binary requestedSchema still supports bboxIntersects via Parquet logical type.
+    const rawBinReq = p.schema({ id: p.int32(), geom: p.binary().nullable() });
+    const rawBinRows = await readerMod.readParquetRows(geoBuf, {
+      requestedSchema: rawBinReq,
+      columns: ["id"],
+      filter: readerMod.col("geom").bboxIntersects({ xmin: 126, xmax: 128, ymin: 37, ymax: 38 }),
+    });
+    assert.deepEqual(rawBinRows, [{ id: 1 }]);
+
+    // Cross-package @par1/reader ColumnBatch -> @par1/writer enforces geospatial compatibility.
+    const geogSchema = p.schema({
+      id: p.int32(),
+      geom: p.geography({ crs: "OGC:CRS84", algorithm: "karney" }).nullable(),
+    });
+    const geogBuf = writeParquetToBufferSync(geogSchema, [{ id: 1, geom: wkbPoint(126.98, 37.57) }]);
+    const geogBatches = await readerMod.readParquet(geogBuf);
+    assert.throws(
+      () => writeParquetToBufferSync(geoSchema, geogBatches),
+      (err) => isParquetError(err) && err.code === "invalid-input",
+    );
+    const geogAliasSchema = p.schema({
+      id: p.int32(),
+      geom: p.geography({ crs: "EPSG:4326", algorithm: "karney" }).nullable(),
+    });
+    assert.equal(
+      readerMod.readMetadataSync(writeParquetToBufferSync(geogAliasSchema, geogBatches)).numRows,
+      1,
+    );
+
     // 4. High-concurrency (> 64 simultaneous Range GET failures in one step) still preserves
     // exact ParquetError code and cause without evicting earlier fetch errors.
     // Projecting every even column out of 200 creates 100 non-contiguous byte ranges separated

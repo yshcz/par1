@@ -11,7 +11,7 @@ use par1_bridge::schema::parse_dict_key;
 use par1_bridge::writer::{ColumnInput, InputKind, WriteLeaf, shred_column_into};
 
 use crate::error::{as_invalid_input, invalid_input, to_napi_error};
-use crate::schema::{parse_u32_number, parse_usize_number};
+use crate::schema::{parse_ir_type, parse_u32_number, parse_usize_number};
 
 fn check_napi_status(status: sys::napi_status, msg: impl FnOnce() -> String) -> napi::Result<()> {
     if status == SysStatus::napi_ok {
@@ -693,19 +693,43 @@ impl<'a, 'env> InputArena<'a, 'env> {
                 let offsets = self.push_owned(copy_aligned_raw(off_slice.as_ref(), elem_bytes)?);
                 let values = self.push_owned(copy_aligned_raw(val_slice.as_ref(), 1)?);
 
+                let explicit_source_ty = match obj
+                    .get::<Object<'_>>("sourceType")
+                    .map_err(as_invalid_input)?
+                {
+                    Some(src_obj) => {
+                        if schema_is_utf8 {
+                            return Err(invalid_input(format!(
+                                "{kind} UTF-8 payload cannot carry geospatial sourceType"
+                            )));
+                        }
+                        Some(parse_ir_type(&src_obj, 0)?)
+                    }
+                    None => None,
+                };
+
                 let layout = if is_64 {
                     BinaryLayout::LargeBinary
                 } else {
                     BinaryLayout::Binary
                 };
-                let leaf_ty = match target_logical {
-                    IrType::Geometry(_, geom) => IrType::Geometry(layout, Arc::clone(geom)),
-                    IrType::Geography(_, geog) => IrType::Geography(layout, Arc::clone(geog)),
-                    _ => match (is_64, schema_is_utf8) {
-                        (false, true) => IrType::Utf8,
-                        (false, false) => IrType::Binary,
-                        (true, true) => IrType::LargeUtf8,
-                        (true, false) => IrType::LargeBinary,
+                let leaf_ty = match explicit_source_ty.as_ref() {
+                    Some(IrType::Geometry(_, geom)) => IrType::Geometry(layout, Arc::clone(geom)),
+                    Some(IrType::Geography(_, geog)) => IrType::Geography(layout, Arc::clone(geog)),
+                    Some(other) => {
+                        return Err(invalid_input(format!(
+                            "{kind} payload sourceType must be geometry or geography, got {other}"
+                        )));
+                    }
+                    None => match target_logical {
+                        IrType::Geometry(_, geom) => IrType::Geometry(layout, Arc::clone(geom)),
+                        IrType::Geography(_, geog) => IrType::Geography(layout, Arc::clone(geog)),
+                        _ => match (is_64, schema_is_utf8) {
+                            (false, true) => IrType::Utf8,
+                            (false, false) => IrType::Binary,
+                            (true, true) => IrType::LargeUtf8,
+                            (true, false) => IrType::LargeBinary,
+                        },
                     },
                 };
                 if is_64 {

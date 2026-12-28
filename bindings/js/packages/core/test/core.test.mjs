@@ -74,6 +74,7 @@ describe("@par1/core", () => {
       "throwIfAborted",
       "raceWithAbort",
       "toParquetError",
+      "BINARY_SOURCE_TYPE_SYMBOL",
       "COLUMN_BATCH_BRAND",
       "isColumnBatchLike",
       "sliceBitmap",

@@ -275,6 +275,8 @@ export function buildColumnBatch<S extends Schema = Schema>(
   raw: RawBatchPayload,
   schema: S,
 ): ColumnBatch<S> {
-  const views = raw.columns.map((c) => buildColumnView(c, raw.slab, raw.externals));
+  const views = raw.columns.map((c, i) =>
+    buildColumnView(c, raw.slab, raw.externals, schema.fields[i]?.type),
+  );
   return createWindowedBatch<S>(schema, views, 0, raw.numRows);
 }

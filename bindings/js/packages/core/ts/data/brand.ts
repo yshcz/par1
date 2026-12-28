@@ -3,6 +3,14 @@ import type { ColumnBatch } from "./types.js";
 /** Internal brand symbol identifying a genuine `@par1/par1` {@link ColumnBatch}. */
 export const COLUMN_BATCH_BRAND: symbol = Symbol.for("par1.columnBatch");
 
+/**
+ * Internal symbol attaching the originating geospatial {@link DataType}
+ * (`geometry` or `geography`) to a reader-produced `BinaryColumnView` so
+ * writers preserve and validate input geospatial semantics across
+ * `writeBatch()`, `writeColumns()`, slicing, and split reader/writer packages.
+ */
+export const BINARY_SOURCE_TYPE_SYMBOL: symbol = Symbol.for("par1.binarySourceType");
+
 /** Runtime brand guard distinguishing genuine `@par1/par1` {@link ColumnBatch} instances from plain objects. */
 export function isColumnBatchLike(value: unknown): value is ColumnBatch {
   return (

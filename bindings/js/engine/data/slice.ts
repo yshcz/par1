@@ -17,6 +17,7 @@ import {
   buildPrimitiveView,
   buildStructView,
   buildUtf8View,
+  getBinarySourceType,
   type InternalDictView,
   type InternalPrimitiveView,
   type InternalUtf8View,
@@ -116,6 +117,7 @@ export function sliceColumnView(col: ColumnView, offset: number, length: number)
         col.data,
         col.offsets.subarray(offset, offset + length + 1),
         validity,
+        getBinarySourceType(col),
       );
 
     case "fixedSizeBinary":
@@ -260,7 +262,14 @@ export function maskColumnView(col: ColumnView, ancestorValidity: Uint8Array | n
     }
 
     case "binary":
-      return buildBinaryView(col.length, nullCount, col.data, col.offsets, validity);
+      return buildBinaryView(
+        col.length,
+        nullCount,
+        col.data,
+        col.offsets,
+        validity,
+        getBinarySourceType(col),
+      );
 
     case "fixedSizeBinary":
     case "uuid":
