@@ -22,6 +22,47 @@ function wkbPoint(x, y) {
   return new Uint8Array(buf);
 }
 
+/** Builds a little-endian ISO WKB 3D PointZ(x, y, z). */
+function wkbPointZ(x, y, z) {
+  const buf = new ArrayBuffer(29);
+  const view = new DataView(buf);
+  view.setUint8(0, 1);
+  view.setUint32(1, 1001, true); // wkbPointZ
+  view.setFloat64(5, x, true);
+  view.setFloat64(13, y, true);
+  view.setFloat64(21, z, true);
+  return new Uint8Array(buf);
+}
+
+/** Builds a little-endian ISO WKB 4D PointZM(x, y, z, m). */
+function wkbPointZM(x, y, z, m) {
+  const buf = new ArrayBuffer(37);
+  const view = new DataView(buf);
+  view.setUint8(0, 1);
+  view.setUint32(1, 3001, true); // wkbPointZM
+  view.setFloat64(5, x, true);
+  view.setFloat64(13, y, true);
+  view.setFloat64(21, z, true);
+  view.setFloat64(29, m, true);
+  return new Uint8Array(buf);
+}
+
+/** Builds a little-endian ISO WKB 2D LineString from `[x, y]` coordinate pairs. */
+function wkbLineString(points) {
+  const buf = new ArrayBuffer(9 + points.length * 16);
+  const view = new DataView(buf);
+  view.setUint8(0, 1);
+  view.setUint32(1, 2, true); // wkbLineString
+  view.setUint32(5, points.length, true);
+  let off = 9;
+  for (const [x, y] of points) {
+    view.setFloat64(off, x, true);
+    view.setFloat64(off + 8, y, true);
+    off += 16;
+  }
+  return new Uint8Array(buf);
+}
+
 describe("@par1/par1 geospatial schema and WKB round-trip", () => {
   it("round-trips GEOMETRY and GEOGRAPHY schemas, nested/dict columns, and ColumnBatches", async () => {
     const customCrs = JSON.stringify({
@@ -279,6 +320,63 @@ describe("@par1/par1 geospatial schema and WKB round-trip", () => {
         () => writeParquetToBufferSync(s, [{ g: wkbPoint(0, 0) }]),
         (err) => err instanceof ParquetError && err.code === "invalid-input",
       );
+    }
+  });
+
+  it("exposes per-chunk geospatialStatistics in FileMetadata for 2D/3D/4D GEOMETRY and omits when disabled", () => {
+    const s = p.schema({
+      id: p.int32(),
+      geom2d: p.geometry({ crs: "OGC:CRS84" }).nullable(),
+      geom3d: p.geometry().nullable(),
+      geom4d: p.geometry().nullable(),
+      geog: p.geography({ algorithm: "spherical" }).nullable(),
+    });
+
+    const rows = [
+      {
+        id: 1,
+        geom2d: wkbPoint(10, 20),
+        geom3d: wkbPointZ(1, 2, 100),
+        geom4d: wkbPointZM(-5, 5, 10, 0.5),
+        geog: wkbPoint(10, 20),
+      },
+      {
+        id: 2,
+        geom2d: wkbLineString([
+          [30, -10],
+          [40, 50],
+        ]),
+        geom3d: wkbPointZ(4, -3, 250),
+        geom4d: wkbPointZM(15, 25, 30, 2.5),
+        geog: null,
+      },
+    ];
+
+    const bytes = writeParquetToBufferSync(s, rows);
+    const meta = readMetadataSync(bytes);
+    const cols = new Map(meta.rowGroups[0].columns.map((c) => [c.path.join("."), c]));
+
+    assert.equal(cols.get("id").geospatialStatistics, undefined);
+    assert.deepEqual(cols.get("geom2d").geospatialStatistics, {
+      bbox: { xmin: 10, xmax: 40, ymin: -10, ymax: 50 },
+      geospatialTypes: [1, 2],
+    });
+    assert.deepEqual(cols.get("geom3d").geospatialStatistics, {
+      bbox: { xmin: 1, xmax: 4, ymin: -3, ymax: 2, zmin: 100, zmax: 250 },
+      geospatialTypes: [1001],
+    });
+    assert.deepEqual(cols.get("geom4d").geospatialStatistics, {
+      bbox: { xmin: -5, xmax: 15, ymin: 5, ymax: 25, zmin: 10, zmax: 30, mmin: 0.5, mmax: 2.5 },
+      geospatialTypes: [3001],
+    });
+    // Default writer policy omits geospatial statistics for GEOGRAPHY columns.
+    assert.equal(cols.get("geog").geospatialStatistics, undefined);
+
+    // StatisticsLevel::None suppresses geospatialStatistics on GEOMETRY columns too.
+    const noStatsBytes = writeParquetToBufferSync(s, rows, { statistics: "none" });
+    const noStatsMeta = readMetadataSync(noStatsBytes);
+    for (const c of noStatsMeta.rowGroups[0].columns) {
+      assert.equal(c.geospatialStatistics, undefined);
     }
   });
 });

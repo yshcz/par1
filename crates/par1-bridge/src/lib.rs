@@ -118,6 +118,11 @@ pub use write_sink::{ChunkedWriteSink, DEFAULT_CHUNK_SIZE};
 
 /// Re-exported `par1-format` types needed by language bindings.
 pub mod format {
+    /// Parquet geospatial statistics and bounding-box types.
+    pub mod geospatial {
+        pub use par1_format::geospatial::{BoundingBox, GeospatialStatistics};
+    }
+
     /// Parquet wire compression codec and geospatial algorithm names.
     pub mod types {
         pub use par1_format::types::{CompressionCodec, EdgeInterpolationAlgorithm};
