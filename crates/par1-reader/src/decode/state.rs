@@ -36,6 +36,10 @@ pub struct ScanMetrics {
     pub pages_decompressed: u64,
     /// Pages skipped without decompressing them.
     pub pages_skipped: u64,
+    /// Pages eliminated by Parquet `ColumnIndex`/`OffsetIndex` page-index pruning.
+    pub page_index_pages_pruned: u64,
+    /// Pages retained after Parquet `ColumnIndex`/`OffsetIndex` page-index evaluation.
+    pub page_index_pages_matched: u64,
     /// Rows decoded, before filters.
     pub rows_decoded: u64,
     /// Rows in the batches returned.
@@ -55,6 +59,14 @@ impl ScanMetrics {
         add(&mut self.row_groups_pruned, other.row_groups_pruned);
         add(&mut self.pages_decompressed, other.pages_decompressed);
         add(&mut self.pages_skipped, other.pages_skipped);
+        add(
+            &mut self.page_index_pages_pruned,
+            other.page_index_pages_pruned,
+        );
+        add(
+            &mut self.page_index_pages_matched,
+            other.page_index_pages_matched,
+        );
         add(&mut self.rows_decoded, other.rows_decoded);
         add(&mut self.rows_emitted, other.rows_emitted);
         add(
