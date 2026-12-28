@@ -15,6 +15,17 @@ export type DictKeyType =
   | "uint32"
   | "uint64";
 
+/** Variable-width binary buffer layout for geospatial columns. */
+export type BinaryLayout = "binary" | "large-binary" | "binary-view";
+
+/** Edge interpolation algorithm for Parquet `GEOGRAPHY` columns. */
+export type EdgeInterpolationAlgorithm =
+  | "spherical"
+  | "vincenty"
+  | "thomas"
+  | "andoyer"
+  | "karney";
+
 /** Standalone (non-parameterized) primitive logical type names. */
 export type PrimitiveTypeName =
   | "null"
@@ -60,6 +71,17 @@ export type DataType =
   | { readonly kind: "decimal128"; readonly precision: number; readonly scale: number }
   | { readonly kind: "decimal256"; readonly precision: number; readonly scale: number }
   | { readonly kind: "fixed-size-binary"; readonly byteWidth: number }
+  | {
+      readonly kind: "geometry";
+      readonly crs?: string | null | undefined;
+      readonly layout?: BinaryLayout | undefined;
+    }
+  | {
+      readonly kind: "geography";
+      readonly crs?: string | null | undefined;
+      readonly algorithm?: EdgeInterpolationAlgorithm | null | undefined;
+      readonly layout?: BinaryLayout | undefined;
+    }
   | { readonly kind: "list"; readonly item: Field }
   | { readonly kind: "large-list"; readonly item: Field }
   | { readonly kind: "list-view"; readonly item: Field }
