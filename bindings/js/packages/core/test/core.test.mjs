@@ -5,6 +5,8 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   ParquetError,
+  geography,
+  geometry,
   int32,
   int64,
   isParquetError,
@@ -139,6 +141,55 @@ describe("@par1/core", () => {
     });
     assert.equal(Object.isFrozen(geoSnap.fields[0].type), true);
     assert.equal(Object.isFrozen(geoSnap.fields[1].type), true);
+  });
+
+  it("constructs deeply frozen geometry() and geography() fields and validates options", () => {
+    const s = schema({
+      g0: geometry(),
+      g1: geometry({ crs: "EPSG:4326", layout: "large-binary" }),
+      g2: geometry({ layout: "binary" }).nullable(),
+      h0: geography(),
+      h1: geography({ crs: "OGC:CRS84", algorithm: "karney", layout: "binary-view" }).nullable(),
+    });
+
+    assert.deepEqual(s.fields[0].type, { kind: "geometry", crs: null });
+    assert.deepEqual(s.fields[1].type, {
+      kind: "geometry",
+      crs: "EPSG:4326",
+      layout: "large-binary",
+    });
+    assert.deepEqual(s.fields[2].type, { kind: "geometry", crs: null });
+    assert.equal(s.fields[2].nullable, true);
+    assert.deepEqual(s.fields[3].type, { kind: "geography", crs: null, algorithm: null });
+    assert.deepEqual(s.fields[4].type, {
+      kind: "geography",
+      crs: "OGC:CRS84",
+      algorithm: "karney",
+      layout: "binary-view",
+    });
+    assert.equal(Object.isFrozen(s.fields[1].type), true);
+    assert.equal(Object.isFrozen(s.fields[4].type), true);
+
+    assert.throws(
+      () => geometry({ srid: 4326 }),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+    assert.throws(
+      () => geometry({ crs: 4326 }),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+    assert.throws(
+      () => geometry({ layout: "fixed" }),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+    assert.throws(
+      () => geography({ edges: "karney" }),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
+    assert.throws(
+      () => geography({ algorithm: "geodesic" }),
+      (err) => err instanceof ParquetError && err.code === "invalid-input",
+    );
   });
 
   it("preserves error codes and causes across duplicate ParquetError copies and realms", () => {
