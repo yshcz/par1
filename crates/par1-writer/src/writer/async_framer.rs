@@ -254,9 +254,14 @@ impl<W: AsyncWriteSink> AsyncGather<W> {
 
     async fn drain(&mut self, core: &mut FramerCore) -> Result<()> {
         if !self.gathered.is_empty() {
-            // Independent allocation so an in-flight upload never pins a
-            // larger reusable slab.
-            let bytes = Bytes::from(std::mem::take(&mut self.gathered));
+            // A short row group or footer can otherwise retain the entire
+            // gather allocation until the object store finishes uploading.
+            let buf = std::mem::take(&mut self.gathered);
+            let bytes = if buf.len() < buf.capacity() / 2 {
+                Bytes::from(buf.into_boxed_slice())
+            } else {
+                Bytes::from(buf)
+            };
             self.inner_write(core, bytes).await?;
         }
         Ok(())

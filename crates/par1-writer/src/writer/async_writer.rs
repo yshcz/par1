@@ -335,7 +335,10 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
     pub async fn finish_into_inner(mut self) -> Result<(FileMetadata, W)> {
         let result = match self.check_usable() {
             Ok(()) => match self.flush_row_group_inner().await {
-                Ok(()) => self.framer.finish().await,
+                Ok(()) => {
+                    self.enc.encoders = None;
+                    self.framer.finish().await
+                }
                 Err(err) => Err(err),
             },
             Err(err) => Err(err),
@@ -343,6 +346,7 @@ impl<W: AsyncWriteSink> AsyncParquetWriter<W> {
         match result {
             Ok(metadata) => Ok((metadata, self.framer.into_sink())),
             Err(err) => {
+                self.enc.encoders = None;
                 self.framer.fail_and_abort().await;
                 Err(err)
             }
