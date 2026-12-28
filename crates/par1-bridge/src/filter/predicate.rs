@@ -235,7 +235,8 @@ impl<'a> BatchProjection<'a> {
                 leaf,
             } => {
                 self.selected_leaves[leaf] = true;
-                (ProjectedSlot::Physical(path), data_type, false)
+                let compile_type = self.schema.compile_type_for_leaf(leaf, &data_type);
+                (ProjectedSlot::Physical(path), compile_type, false)
             }
             BoundTarget::Group {
                 path,

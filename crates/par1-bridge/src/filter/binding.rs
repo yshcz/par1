@@ -16,7 +16,8 @@ use std::ops::Range;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::SchemaType;
-use par1_format::types::Repetition;
+use par1_format::types::{LogicalType, PhysicalType, Repetition};
+use par1_ir::geospatial::GeospatialType;
 use par1_ir::schema::{IrType, ParquetField, ParquetFieldKind};
 use par1_reader::{ColumnSelector, ColumnStep, ParquetFile, Predicate, VirtualColumn};
 
@@ -202,6 +203,42 @@ impl<'a> FilterSchema<'a> {
     #[must_use]
     pub const fn virtual_columns(&self) -> &'a [VirtualColumn] {
         self.virtual_columns
+    }
+
+    /// Returns the [`IrType`] used to compile a predicate against physical
+    /// `leaf`, attaching the file's Parquet `GEOMETRY` or `GEOGRAPHY` logical
+    /// type when a `BYTE_ARRAY` leaf is projected as a plain binary type.
+    ///
+    /// Matches `par1-reader`'s native predicate binding precedence: the file's
+    /// Parquet geospatial logical type takes precedence over the mapped IR
+    /// type, falling back to `data_type` when the file carries no geospatial
+    /// logical type.
+    pub(super) fn compile_type_for_leaf(&self, leaf: usize, data_type: &IrType) -> IrType {
+        let descr = self.file.parquet_schema().column(leaf);
+        if descr.physical_type() == PhysicalType::BYTE_ARRAY {
+            let parquet_geo = match descr.logical_type() {
+                Some(LogicalType::Geometry(g)) => Some(GeospatialType::Geometry(g.clone())),
+                Some(LogicalType::Geography(g)) => Some(GeospatialType::Geography(g.clone())),
+                _ => None,
+            };
+            if let Some(geo) = parquet_geo
+                && let Ok(enriched) = data_type.clone().with_geospatial(geo)
+            {
+                return enriched;
+            }
+        }
+        data_type.clone()
+    }
+
+    /// Returns the [`IrType`] used to compile a predicate against `column`.
+    pub(super) fn compile_type_for_column(&self, column: &BoundColumn) -> IrType {
+        match &column.0 {
+            BoundTarget::Virtual { .. } => IrType::Int64,
+            BoundTarget::Group { data_type, .. } => data_type.clone(),
+            BoundTarget::Primitive {
+                data_type, leaf, ..
+            } => self.compile_type_for_leaf(*leaf, data_type),
+        }
     }
 
     /// Binds `selector` against this schema for the requested [`ColumnUse`].

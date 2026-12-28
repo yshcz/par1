@@ -957,4 +957,179 @@ mod integration {
         // Row 1 (id=20) is NULL -> NOT(UNKNOWN) = UNKNOWN -> excluded; only row 2 (id=30) matches.
         assert_eq!(not_bbox_ids, vec![30]);
     }
+
+    #[test]
+    fn geospatial_bbox_filters_preserve_parquet_logical_type_when_requested_as_plain_binary() {
+        use par1_format::geospatial::BoundingBox;
+        use par1_format::types::EdgeInterpolationAlgorithm;
+        use par1_ir::values::BinaryValues;
+
+        let wkb_point = |x: f64, y: f64| -> Vec<u8> {
+            let mut v = Vec::with_capacity(21);
+            v.push(1u8);
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&x.to_le_bytes());
+            v.extend_from_slice(&y.to_le_bytes());
+            v
+        };
+        let wkb_line = |pts: &[(f64, f64)]| -> Vec<u8> {
+            let mut v = Vec::with_capacity(9 + pts.len() * 16);
+            v.push(1u8);
+            v.extend_from_slice(&2u32.to_le_bytes());
+            v.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+            for &(x, y) in pts {
+                v.extend_from_slice(&x.to_le_bytes());
+                v.extend_from_slice(&y.to_le_bytes());
+            }
+            v
+        };
+
+        let make_bin_col = |items: &[Option<&[u8]>]| -> IrColumn {
+            let mut offs = Vec::with_capacity(items.len() + 1);
+            let mut data = Vec::new();
+            let mut valid = BitBuilder::new(items.len());
+            offs.push(0i32);
+            for item in items {
+                if let Some(b) = item {
+                    data.extend_from_slice(b);
+                    valid.append(true);
+                } else {
+                    valid.append(false);
+                }
+                offs.push(data.len() as i32);
+            }
+            let offsets = Offsets::try_new(IrBuf::from_vec(offs), 0, items.len()).unwrap();
+            let vals = BinaryValues::try_new(offsets, RawBuf::from_vec(data)).unwrap();
+            IrColumn::from_binary(vals, valid.finish_validity()).unwrap()
+        };
+
+        let pt_a = wkb_point(1.0, 2.0);
+        let pt_b = wkb_point(20.0, 20.0);
+        let line_far = wkb_line(&[(-60.0, 45.0), (60.0, 45.0)]);
+
+        let write_schema = Arc::new(IrSchema::new(vec![
+            IrField::new("id", IrType::Int32, false),
+            IrField::new("geom", IrType::geometry(None), true),
+            IrField::new(
+                "geog",
+                IrType::geography(None, Some(EdgeInterpolationAlgorithm::SPHERICAL)),
+                true,
+            ),
+            IrField::new("plain_bin", IrType::Binary, true),
+        ]));
+        let ids = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec(vec![1i32, 2, 3]),
+            0,
+            3,
+            None,
+        )
+        .unwrap();
+        let geom_col = make_bin_col(&[Some(&pt_a), None, Some(&pt_b)]);
+        // Row 3 is a LineString outside `north_box` in planar space, which GEOGRAPHY fails closed.
+        let geog_col = make_bin_col(&[Some(&pt_a), None, Some(&line_far)]);
+        let plain_col = make_bin_col(&[Some(&pt_a), None, Some(&pt_b)]);
+
+        let batch = IrBatch::try_new(
+            Arc::clone(&write_schema),
+            vec![ids, geom_col, geog_col, plain_col],
+            3,
+        )
+        .unwrap();
+        let mut writer = ParquetWriter::try_new(Vec::new(), write_schema).unwrap();
+        writer.write(&batch).unwrap();
+        let (_meta, raw) = writer.finish_into_inner().unwrap();
+        let bytes = Bytes::from(raw);
+
+        let box_a = BoundingBox::new(0.0, 5.0, 0.0, 5.0);
+        let north_box = BoundingBox::new(-10.0, 10.0, 55.0, 65.0);
+
+        let req_variants = [
+            IrType::Binary,
+            IrType::LargeBinary,
+            IrType::BinaryView,
+            IrType::Dict {
+                key: DictKey::I32,
+                value: Box::new(IrType::Binary),
+                ordered: false,
+            },
+        ];
+
+        for req_ty in req_variants {
+            let req = IrSchema::new(vec![
+                IrField::new("id", IrType::Int32, false),
+                IrField::new("geom", req_ty.clone(), true),
+                IrField::new("geog", req_ty.clone(), true),
+                IrField::new("plain_bin", req_ty.clone(), true),
+            ]);
+            let file = ParquetFile::open(&bytes, OpenOptions::default())
+                .unwrap()
+                .with_requested_schema(&req)
+                .unwrap();
+            let fs = FilterSchema::new(&file, &[]);
+
+            // 1. Standalone pushdown on GEOMETRY requested as plain binary/dict-binary.
+            let geom_filters = fs
+                .lower(&col("geom").bbox_intersects(box_a).into())
+                .unwrap();
+            assert!(matches!(geom_filters.as_slice(), [Filter::Pred { .. }]));
+            let opts = ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filters(geom_filters);
+            let mut out_ids = Vec::new();
+            for b in file.scan(opts).unwrap().into_reader(bytes.clone()) {
+                let b = b.unwrap();
+                out_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i32>().unwrap());
+            }
+            assert_eq!(out_ids, vec![1], "pushdown geom for {req_ty:?}");
+
+            // 2. Residual NOT(BboxIntersects) on GEOMETRY requested as plain binary/dict-binary.
+            let not_geom = fs
+                .lower(&FilterExpr::negate(
+                    col("geom").bbox_intersects(box_a).into(),
+                ))
+                .unwrap();
+            assert!(matches!(not_geom.as_slice(), [Filter::Batch { .. }]));
+            let opts_not = ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filters(not_geom);
+            let mut not_ids = Vec::new();
+            for b in file.scan(opts_not).unwrap().into_reader(bytes.clone()) {
+                let b = b.unwrap();
+                not_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i32>().unwrap());
+            }
+            assert_eq!(not_ids, vec![3], "residual NOT geom for {req_ty:?}");
+
+            // 3. Residual OR on GEOGRAPHY requested as plain binary keeps GEOGRAPHY fail-closed
+            // semantics (row 3 LineString matches `north_box`, row 1 Point matches `box_a`).
+            let or_geog = fs
+                .lower(&FilterExpr::or([
+                    col("geog").bbox_intersects(box_a).into(),
+                    col("geog").bbox_intersects(north_box).into(),
+                ]))
+                .unwrap();
+            assert!(matches!(or_geog.as_slice(), [Filter::Batch { .. }]));
+            let opts_geog = ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filters(or_geog);
+            let mut geog_ids = Vec::new();
+            for b in file.scan(opts_geog).unwrap().into_reader(bytes.clone()) {
+                let b = b.unwrap();
+                geog_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i32>().unwrap());
+            }
+            assert_eq!(geog_ids, vec![1, 3], "residual OR geog for {req_ty:?}");
+
+            // 4. Plain unannotated BYTE_ARRAY without geospatial logical type is still rejected.
+            assert!(
+                fs.lower(&col("plain_bin").bbox_intersects(box_a).into())
+                    .is_err()
+            );
+            assert!(
+                fs.lower(&FilterExpr::negate(
+                    col("plain_bin").bbox_intersects(box_a).into()
+                ))
+                .is_err()
+            );
+        }
+    }
 }
