@@ -127,11 +127,117 @@ pub struct ObjectStoreWriter {
     state: WriterState,
 }
 
+struct InFlightPart {
+    fut: UploadPart,
+    bytes: usize,
+}
+
 struct ActiveUpload {
     upload: Box<dyn MultipartUpload>,
     staging: Vec<Bytes>,
     staging_len: usize,
-    in_flight: Vec<UploadPart>,
+    in_flight: Vec<InFlightPart>,
+    in_flight_len: usize,
+}
+
+impl ActiveUpload {
+    fn push_part(&mut self, payload: PutPayload) {
+        let bytes = payload.content_length();
+        let fut = self.upload.put_part(payload);
+        self.in_flight.push(InFlightPart { fut, bytes });
+        self.in_flight_len = self.in_flight_len.saturating_add(bytes);
+    }
+
+    /// Polls every pending `UploadPart` once, swap-removing ready entries and
+    /// subtracting their byte lengths from `in_flight_len`. Returns the first
+    /// `Err` encountered.
+    fn poll_ready_parts(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        let mut idx = 0;
+        while idx < self.in_flight.len() {
+            match self.in_flight[idx].fut.as_mut().poll(cx) {
+                Poll::Pending => idx += 1,
+                Poll::Ready(res) => {
+                    let part = self.in_flight.swap_remove(idx);
+                    self.in_flight_len = self.in_flight_len.saturating_sub(part.bytes);
+                    drop(part);
+                    if let Err(err) = res {
+                        return Err(to_io_error(err));
+                    }
+                }
+            }
+        }
+        if self.in_flight.is_empty() {
+            debug_assert_eq!(self.in_flight_len, 0);
+        }
+        Ok(())
+    }
+
+    async fn poll_once(&mut self) -> io::Result<()> {
+        poll_fn(|cx| Poll::Ready(self.poll_ready_parts(cx))).await
+    }
+
+    async fn wait_for_slot(&mut self, max_concurrency: usize) -> io::Result<()> {
+        poll_fn(|cx| {
+            if let Err(err) = self.poll_ready_parts(cx) {
+                return Poll::Ready(Err(err));
+            }
+            if self.in_flight.len() < max_concurrency {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    async fn drain_all(&mut self) -> io::Result<()> {
+        poll_fn(|cx| {
+            if let Err(err) = self.poll_ready_parts(cx) {
+                return Poll::Ready(Err(err));
+            }
+            if self.in_flight.is_empty() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    async fn emit_full_parts(
+        &mut self,
+        part_size: usize,
+        max_concurrency: usize,
+    ) -> io::Result<()> {
+        while self.staging_len >= part_size {
+            if self.in_flight.len() >= max_concurrency {
+                self.wait_for_slot(max_concurrency).await?;
+            }
+            let payload = take_exact_part(&mut self.staging, &mut self.staging_len, part_size);
+            self.push_part(payload);
+            // Poll once without blocking so lazy part futures start I/O right
+            // away and synchronous completions/errors surface immediately.
+            self.poll_once().await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_parts(&mut self, max_concurrency: usize) -> io::Result<()> {
+        if self.staging_len > 0 && self.in_flight.len() >= max_concurrency {
+            self.wait_for_slot(max_concurrency).await?;
+        }
+        if self.staging_len > 0 {
+            let payload = PutPayload::from_iter(std::mem::take(&mut self.staging));
+            self.staging_len = 0;
+            self.push_part(payload);
+        }
+        self.drain_all().await?;
+        debug_assert_eq!(self.staging_len, 0);
+        debug_assert!(self.staging.is_empty());
+        debug_assert_eq!(self.in_flight_len, 0);
+        debug_assert!(self.in_flight.is_empty());
+        Ok(())
+    }
 }
 
 enum WriterState {
@@ -244,6 +350,24 @@ impl ObjectStoreWriter {
         self.max_concurrency
     }
 
+    /// Returns the number of payload bytes currently held in memory by this
+    /// writer across buffered chunks, multipart staging, and in-flight part
+    /// uploads.
+    ///
+    /// Returns `0` once the upload has completed, failed, or been aborted. If a
+    /// write future was dropped mid-`.await`, any staged or in-flight buffers
+    /// still retained inside the writer remain counted until
+    /// [`AsyncWriteSink::abort`] or drop releases them.
+    pub fn buffered_bytes(&self) -> usize {
+        match &self.state {
+            WriterState::Buffering { len, .. } => *len,
+            WriterState::Uploading(active) => {
+                active.staging_len.saturating_add(active.in_flight_len)
+            }
+            WriterState::Failed { .. } | WriterState::Completed(_) | WriterState::Aborted => 0,
+        }
+    }
+
     /// Returns the [`PutResult`] (ETag, version, extensions) after
     /// [`AsyncWriteSink::complete`] succeeds, or `None` beforehand or on error.
     pub fn put_result(&self) -> Option<&PutResult> {
@@ -301,10 +425,12 @@ impl ObjectStoreWriter {
     fn fail_uploading(&mut self) {
         self.poisoned = true;
         let prev = std::mem::replace(&mut self.state, WriterState::Failed { upload: None });
-        if let WriterState::Uploading(active) = prev {
+        if let WriterState::Uploading(mut active) = prev {
             // Drop pending `UploadPart` futures before storing `upload` so a
             // follow-up `abort()` only awaits server-side cleanup.
-            drop(active.in_flight);
+            active.in_flight.clear();
+            active.in_flight_len = 0;
+            drop(active.staging);
             self.state = WriterState::Failed {
                 upload: Some(active.upload),
             };
@@ -316,34 +442,14 @@ impl ObjectStoreWriter {
     async fn emit_full_parts(&mut self) -> io::Result<()> {
         let part_size = self.part_size;
         let max_concurrency = self.max_concurrency;
-        loop {
-            let need_slot = match &self.state {
-                WriterState::Uploading(active) if active.staging_len >= part_size => {
-                    active.in_flight.len() >= max_concurrency
-                }
-                _ => return Ok(()),
-            };
-            if need_slot {
-                let WriterState::Uploading(active) = &mut self.state else {
-                    unreachable!("checked Uploading above");
-                };
-                if let Err(err) = wait_for_slot(&mut active.in_flight, max_concurrency).await {
-                    self.fail_uploading();
-                    return Err(err);
-                }
-            }
-            let WriterState::Uploading(active) = &mut self.state else {
-                unreachable!("checked Uploading above");
-            };
-            let payload = take_exact_part(&mut active.staging, &mut active.staging_len, part_size);
-            active.in_flight.push(active.upload.put_part(payload));
-            // Poll once without blocking so lazy part futures start I/O right
-            // away and synchronous completions/errors surface immediately.
-            if let Err(err) = poll_once(&mut active.in_flight).await {
-                self.fail_uploading();
-                return Err(err);
-            }
+        let WriterState::Uploading(active) = &mut self.state else {
+            return Ok(());
+        };
+        if let Err(err) = active.emit_full_parts(part_size, max_concurrency).await {
+            self.fail_uploading();
+            return Err(err);
         }
+        Ok(())
     }
 }
 
@@ -374,57 +480,6 @@ fn take_exact_part(
     }
     *staging_len -= part_size;
     PutPayload::from_iter(part)
-}
-
-/// Polls every pending `UploadPart` once, swap-removing completed `Ok` futures.
-/// Returns the first `Err` encountered after scanning ready entries.
-fn poll_ready_parts(in_flight: &mut Vec<UploadPart>, cx: &mut Context<'_>) -> io::Result<()> {
-    let mut idx = 0;
-    while idx < in_flight.len() {
-        match in_flight[idx].as_mut().poll(cx) {
-            Poll::Pending => idx += 1,
-            Poll::Ready(Ok(())) => {
-                drop(in_flight.swap_remove(idx));
-            }
-            Poll::Ready(Err(err)) => {
-                drop(in_flight.swap_remove(idx));
-                return Err(to_io_error(err));
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn poll_once(in_flight: &mut Vec<UploadPart>) -> io::Result<()> {
-    poll_fn(|cx| Poll::Ready(poll_ready_parts(in_flight, cx))).await
-}
-
-async fn wait_for_slot(in_flight: &mut Vec<UploadPart>, max_concurrency: usize) -> io::Result<()> {
-    poll_fn(|cx| {
-        if let Err(err) = poll_ready_parts(in_flight, cx) {
-            return Poll::Ready(Err(err));
-        }
-        if in_flight.len() < max_concurrency {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
-    })
-    .await
-}
-
-async fn drain_all(in_flight: &mut Vec<UploadPart>) -> io::Result<()> {
-    poll_fn(|cx| {
-        if let Err(err) = poll_ready_parts(in_flight, cx) {
-            return Poll::Ready(Err(err));
-        }
-        if in_flight.is_empty() {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Pending
-        }
-    })
-    .await
 }
 
 impl AsyncWriteSink for ObjectStoreWriter {
@@ -490,6 +545,7 @@ impl AsyncWriteSink for ObjectStoreWriter {
                     staging: chunks,
                     staging_len,
                     in_flight: Vec::new(),
+                    in_flight_len: 0,
                 });
             }
 
@@ -509,7 +565,7 @@ impl AsyncWriteSink for ObjectStoreWriter {
             let WriterState::Uploading(active) = &mut self.state else {
                 unreachable!("checked Uploading above");
             };
-            if let Err(err) = drain_all(&mut active.in_flight).await {
+            if let Err(err) = active.drain_all().await {
                 self.fail_uploading();
                 return Err(err);
             }
@@ -541,31 +597,10 @@ impl AsyncWriteSink for ObjectStoreWriter {
             }
 
             let max_concurrency = self.max_concurrency;
-            let need_final_slot = match &self.state {
-                WriterState::Uploading(active) => {
-                    active.staging_len > 0 && active.in_flight.len() >= max_concurrency
-                }
-                _ => unreachable!("check_open verified active state"),
-            };
-            if need_final_slot {
-                let WriterState::Uploading(active) = &mut self.state else {
-                    unreachable!("checked Uploading above");
-                };
-                if let Err(err) = wait_for_slot(&mut active.in_flight, max_concurrency).await {
-                    self.fail_uploading();
-                    return Err(err);
-                }
-            }
-
             let WriterState::Uploading(active) = &mut self.state else {
-                unreachable!("checked Uploading above");
+                unreachable!("check_open verified active state");
             };
-            if active.staging_len > 0 {
-                let payload = PutPayload::from_iter(std::mem::take(&mut active.staging));
-                active.staging_len = 0;
-                active.in_flight.push(active.upload.put_part(payload));
-            }
-            if let Err(err) = drain_all(&mut active.in_flight).await {
+            if let Err(err) = active.finish_parts(max_concurrency).await {
                 self.fail_uploading();
                 return Err(err);
             }
