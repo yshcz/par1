@@ -1,5 +1,7 @@
 import { ParquetError } from "@par1/core";
+import { snapshotOptionKeys } from "@par1/core/internal";
 import type {
+  BoundingBox,
   ColumnRef,
   ConditionExpr,
   FilterExpr,
@@ -46,7 +48,8 @@ export type PredAst =
   | { readonly kind: "contains"; readonly value: string | Uint8Array }
   | { readonly kind: "notContains"; readonly value: string | Uint8Array }
   | { readonly kind: "like"; readonly pattern: string | Uint8Array; readonly escape?: string | undefined }
-  | { readonly kind: "notLike"; readonly pattern: string | Uint8Array; readonly escape?: string | undefined };
+  | { readonly kind: "notLike"; readonly pattern: string | Uint8Array; readonly escape?: string | undefined }
+  | { readonly kind: "bboxIntersects"; readonly bbox: BoundingBox };
 
 const FILTER_EXPR_BRAND: unique symbol = Symbol.for("par1.filterExpr") as never;
 
@@ -82,6 +85,82 @@ function normalizeScalar(value: unknown): ScalarAst {
     "invalid-input",
     `Unsupported filter scalar value: ${String(value)}`,
   );
+}
+
+const BBOX_KEYS: ReadonlySet<string> = new Set(
+  Object.keys({
+    xmin: true,
+    xmax: true,
+    ymin: true,
+    ymax: true,
+    zmin: true,
+    zmax: true,
+    mmin: true,
+    mmax: true,
+  } satisfies Record<keyof BoundingBox, true>),
+);
+
+function normalizeBoundingBox(value: unknown, opName: string): BoundingBox {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Array.isArray(value) ||
+    value instanceof Uint8Array ||
+    value instanceof Date ||
+    Object.prototype.toString.call(value) === "[object Date]"
+  ) {
+    throw new ParquetError("invalid-input", `${opName} requires a BoundingBox object`);
+  }
+
+  const snap = snapshotOptionKeys<Record<string, unknown>>(value, BBOX_KEYS, opName);
+  const xmin = snap?.["xmin"];
+  const xmax = snap?.["xmax"];
+  const ymin = snap?.["ymin"];
+  const ymax = snap?.["ymax"];
+  if (
+    typeof xmin !== "number" ||
+    typeof xmax !== "number" ||
+    typeof ymin !== "number" ||
+    typeof ymax !== "number"
+  ) {
+    throw new ParquetError(
+      "invalid-input",
+      `${opName} requires numeric xmin, xmax, ymin, and ymax`,
+    );
+  }
+
+  const zmin = snap?.["zmin"];
+  const zmax = snap?.["zmax"];
+  if ((zmin !== undefined) !== (zmax !== undefined)) {
+    throw new ParquetError(
+      "invalid-input",
+      `${opName} requires both zmin and zmax when specifying a Z range`,
+    );
+  }
+  if (zmin !== undefined && (typeof zmin !== "number" || typeof zmax !== "number")) {
+    throw new ParquetError("invalid-input", `${opName} zmin and zmax must be numbers`);
+  }
+
+  const mmin = snap?.["mmin"];
+  const mmax = snap?.["mmax"];
+  if ((mmin !== undefined) !== (mmax !== undefined)) {
+    throw new ParquetError(
+      "invalid-input",
+      `${opName} requires both mmin and mmax when specifying an M range`,
+    );
+  }
+  if (mmin !== undefined && (typeof mmin !== "number" || typeof mmax !== "number")) {
+    throw new ParquetError("invalid-input", `${opName} mmin and mmax must be numbers`);
+  }
+
+  return {
+    xmin,
+    xmax,
+    ymin,
+    ymax,
+    ...(zmin !== undefined ? { zmin, zmax: zmax as number } : {}),
+    ...(mmin !== undefined ? { mmin, mmax: mmax as number } : {}),
+  };
 }
 
 function normalizeBytesArg(value: unknown, opName: string): string | Uint8Array {
@@ -222,6 +301,13 @@ function makeColumnRef(column: ColumnSelAst): ColumnRef {
         kind: "notLike",
         pattern: normalizeBytesArg(pattern, "notLike"),
         escape,
+      });
+    },
+
+    bboxIntersects(bbox: BoundingBox): ConditionExpr {
+      return makeCondition(column, {
+        kind: "bboxIntersects",
+        bbox: normalizeBoundingBox(bbox, "bboxIntersects"),
       });
     },
   };
@@ -492,6 +578,16 @@ function compileFieldOperators(column: ColumnSelAst, ops: FilterOperatorObject):
           makeCondAst(
             column,
             { kind: "notLike", pattern: normalizeBytesArg(val, "$notLike") },
+            nullAllowed,
+          ),
+        );
+        break;
+
+      case "$bboxIntersects":
+        out.push(
+          makeCondAst(
+            column,
+            { kind: "bboxIntersects", bbox: normalizeBoundingBox(val, "$bboxIntersects") },
             nullAllowed,
           ),
         );

@@ -918,5 +918,43 @@ mod integration {
         }
         // Row 1 is NULL -> NOT(UNKNOWN) = UNKNOWN -> excluded; only row 2 (id=30) matches.
         assert_eq!(not_a_ids, vec![30]);
+
+        // BboxIntersects pushdown (`Filter::Pred`) and residual `NOT(BboxIntersects)` (`Filter::Batch`).
+        let box_a = par1_format::geospatial::BoundingBox::new(0.0, 2.0, 0.0, 3.0);
+        let bbox_filters = fs
+            .lower(&col("geom").bbox_intersects(box_a).into())
+            .unwrap();
+        assert!(matches!(bbox_filters.as_slice(), [Filter::Pred { .. }]));
+        let mut opts_bbox = ScanOptions::new().with_columns(Columns::names(["id"]));
+        for f in bbox_filters {
+            opts_bbox = opts_bbox.with_filter(f);
+        }
+        let mut bbox_ids = Vec::new();
+        for b in ParquetReader::open_with(&bytes, opts_bbox).unwrap() {
+            let b = b.unwrap();
+            bbox_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i32>().unwrap());
+        }
+        assert_eq!(bbox_ids, vec![10]);
+
+        let not_bbox_filters = fs
+            .lower(&FilterExpr::negate(
+                col("geom").bbox_intersects(box_a).into(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            not_bbox_filters.as_slice(),
+            [Filter::Batch { .. }]
+        ));
+        let mut opts_not_bbox = ScanOptions::new().with_columns(Columns::names(["id"]));
+        for f in not_bbox_filters {
+            opts_not_bbox = opts_not_bbox.with_filter(f);
+        }
+        let mut not_bbox_ids = Vec::new();
+        for b in ParquetReader::open_with(&bytes, opts_not_bbox).unwrap() {
+            let b = b.unwrap();
+            not_bbox_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i32>().unwrap());
+        }
+        // Row 1 (id=20) is NULL -> NOT(UNKNOWN) = UNKNOWN -> excluded; only row 2 (id=30) matches.
+        assert_eq!(not_bbox_ids, vec![30]);
     }
 }

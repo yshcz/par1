@@ -242,6 +242,41 @@ describe("@par1/writer standalone package", () => {
       syncFile.close();
     }
 
+    // 3b. Cross-package geospatial schema, geospatialStatistics, and bboxIntersects pruning.
+    const wkbPoint = (x, y) => {
+      const b = new ArrayBuffer(21);
+      const v = new DataView(b);
+      v.setUint8(0, 1);
+      v.setUint32(1, 1, true);
+      v.setFloat64(5, x, true);
+      v.setFloat64(13, y, true);
+      return new Uint8Array(b);
+    };
+    const geoSchema = p.schema({
+      id: p.int32(),
+      geom: p.geometry({ crs: "OGC:CRS84" }).nullable(),
+    });
+    const geoBuf = writeParquetToBufferSync(
+      geoSchema,
+      [
+        { id: 1, geom: wkbPoint(126.98, 37.57) },
+        { id: 2, geom: wkbPoint(-74.0, 40.71) },
+      ],
+      { maxRowGroupRows: 1 },
+    );
+    const geoMeta = readerMod.readMetadataSync(geoBuf);
+    assert.deepEqual(geoMeta.rowGroups[0].columns[1].geospatialStatistics, {
+      bbox: { xmin: 126.98, xmax: 126.98, ymin: 37.57, ymax: 37.57 },
+      geospatialTypes: [1],
+    });
+    const geoRows = await readerMod.readParquetRows(geoBuf, {
+      requestedSchema: geoSchema,
+      filter: readerMod.col("geom").bboxIntersects({ xmin: 126, xmax: 128, ymin: 37, ymax: 38 }),
+    });
+    assert.equal(geoRows.length, 1);
+    assert.equal(geoRows[0].id, 1);
+    assert.deepEqual(geoRows[0].geom, wkbPoint(126.98, 37.57));
+
     // 4. High-concurrency (> 64 simultaneous Range GET failures in one step) still preserves
     // exact ParquetError code and cause without evicting earlier fetch errors.
     // Projecting every even column out of 200 creates 100 non-contiguous byte ranges separated

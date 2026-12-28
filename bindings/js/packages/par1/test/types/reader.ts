@@ -17,12 +17,14 @@ import {
   schema,
   type AsyncBufferSource,
   type AsyncReadSource,
+  type BoundingBox,
   type ColumnBatch,
   type ColumnView,
   type FilterExpr,
   type FilterInput,
   type FilterObject,
   type FilterOperatorObject,
+  type GeospatialStatistics,
   type HttpSource,
   type MaterializeOptions,
   type SizedReadSource,
@@ -423,4 +425,19 @@ export async function verifyReaderTyping(): Promise<void> {
     // @ts-expect-error SyncScanOptions must reject AbortSignal
     signal: new AbortController().signal,
   });
+
+  // Geospatial metadata statistics and bboxIntersects filter typing.
+  const meta = readMetadataSync(new Uint8Array(0));
+  const geoStats: GeospatialStatistics | undefined = meta.rowGroups[0]?.columns?.[0]?.geospatialStatistics;
+  const statsBbox: BoundingBox | null | undefined = geoStats?.bbox;
+  const statsTypes: readonly number[] | null | undefined = geoStats?.geospatialTypes;
+  const box2d: BoundingBox = { xmin: 0, xmax: 10, ymin: 0, ymax: 10 };
+  const box4d: BoundingBox = { xmin: 0, xmax: 10, ymin: 0, ymax: 10, zmin: 1, zmax: 5, mmin: 0, mmax: 1 };
+  const bboxExpr: FilterExpr = col("geom").bboxIntersects(box2d).orNull();
+  const bboxObj: FilterInput = { geom: { $bboxIntersects: box4d, $orNull: true } };
+  // @ts-expect-error BoundingBox requires ymax
+  const _badBboxMissing: BoundingBox = { xmin: 0, xmax: 10, ymin: 0 };
+  // @ts-expect-error explicit undefined $bboxIntersects is rejected
+  const _badBboxUndef: FilterOperatorObject = { $bboxIntersects: undefined };
+  void [statsBbox, statsTypes, bboxExpr, bboxObj, _badBboxMissing, _badBboxUndef];
 }

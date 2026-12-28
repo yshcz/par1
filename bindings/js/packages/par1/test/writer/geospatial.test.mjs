@@ -379,4 +379,228 @@ describe("@par1/par1 geospatial schema and WKB round-trip", () => {
       assert.equal(c.geospatialStatistics, undefined);
     }
   });
+
+  it("prunes row groups and evaluates 2D/3D/4D, wraparound, OR/NOT, and GEOGRAPHY bboxIntersects filters", async () => {
+    const s = p.schema({
+      id: p.int32(),
+      geom: p.geometry({ crs: "OGC:CRS84" }).nullable(),
+      geom4d: p.geometry().nullable(),
+      geog: p.geography({ algorithm: "spherical" }).nullable(),
+    });
+
+    // 4 row groups of 2 rows each: RG0 Seoul, RG1 London + NULL, RG2 US East, RG3 Pacific wraparound.
+    const rows = [
+      {
+        id: 1,
+        geom: wkbPoint(126.98, 37.57),
+        geom4d: wkbPointZM(126.98, 37.57, 50, 1.0),
+        geog: wkbPoint(126.98, 37.57),
+      },
+      {
+        id: 2,
+        geom: wkbPoint(127.05, 37.51),
+        geom4d: wkbPointZM(127.05, 37.51, 150, 2.0),
+        geog: wkbLineString([
+          [126.98, 37.57],
+          [127.05, 37.51],
+        ]),
+      },
+      {
+        id: 3,
+        geom: wkbPoint(-0.12, 51.5),
+        geom4d: wkbPointZM(-0.12, 51.5, 20, 5.0),
+        geog: wkbPoint(-0.12, 51.5),
+      },
+      {
+        id: 4,
+        geom: null,
+        geom4d: null,
+        geog: null,
+      },
+      {
+        id: 5,
+        geom: wkbPoint(-74.0, 40.71),
+        geom4d: wkbPointZM(-74.0, 40.71, 300, 9.0),
+        geog: wkbPoint(-74.0, 40.71),
+      },
+      {
+        id: 6,
+        geom: wkbPoint(-71.06, 42.36),
+        geom4d: wkbPointZM(-71.06, 42.36, 15, 3.0),
+        geog: wkbPoint(-71.06, 42.36),
+      },
+      {
+        id: 7,
+        geom: wkbPoint(178.44, -18.14),
+        geom4d: wkbPointZM(178.44, -18.14, 10, 0.5),
+        geog: wkbPoint(-179.5, -18.0),
+      },
+      {
+        id: 8,
+        geom: wkbPoint(175.0, -17.5),
+        geom4d: wkbPointZM(175.0, -17.5, 5, 0.25),
+        geog: wkbPoint(175.0, -17.5),
+      },
+    ];
+
+    const bytes = writeParquetToBufferSync(s, rows, { maxRowGroupRows: 2 });
+    const seoulBox = { xmin: 126.0, xmax: 128.0, ymin: 37.0, ymax: 38.0 };
+    const londonBox = { xmin: -1.0, xmax: 1.0, ymin: 51.0, ymax: 52.0 };
+    const nyBox = { xmin: -75.0, xmax: -73.0, ymin: 40.0, ymax: 41.0 };
+
+    // Top-level bboxIntersects prunes all 3 non-matching row groups via geospatialStatistics.
+    const file = await openParquet(bytes);
+    try {
+      const scan = file.scan({
+        columns: ["id"],
+        filter: p.col("geom").bboxIntersects(seoulBox),
+      });
+      const ids = [];
+      for await (const batch of scan) {
+        ids.push(...batch.toRows().map((r) => r.id));
+      }
+      assert.deepEqual(ids, [1, 2]);
+      assert.equal(scan.metrics().rowGroupsPruned, 3);
+
+      // Disabling rowGroupStats pruning returns identical rows with zero pruned groups.
+      const unpruned = file.scan({
+        columns: ["id"],
+        filter: p.col("geom").bboxIntersects(seoulBox),
+        pruning: { rowGroupStats: false },
+      });
+      const unprunedIds = [];
+      for await (const batch of unpruned) {
+        unprunedIds.push(...batch.toRows().map((r) => r.id));
+      }
+      assert.deepEqual(unprunedIds, [1, 2]);
+      assert.equal(unpruned.metrics().rowGroupsPruned, 0);
+    } finally {
+      file.close();
+    }
+
+    // Object shorthand ($bboxIntersects) + $orNull / .orNull().
+    const shorthandRows = await readParquetRows(bytes, {
+      columns: ["id"],
+      filter: { geom: { $bboxIntersects: seoulBox } },
+    });
+    assert.deepEqual(shorthandRows, [{ id: 1 }, { id: 2 }]);
+
+    const orNullRows = await readParquetRows(bytes, {
+      columns: ["id"],
+      filter: { geom: { $bboxIntersects: seoulBox, $orNull: true } },
+    });
+    assert.deepEqual(orNullRows, [{ id: 1 }, { id: 2 }, { id: 4 }]);
+
+    const dslOrNull = await readParquetRows(bytes, {
+      columns: ["id"],
+      filter: p.col("geom").bboxIntersects(londonBox).orNull(),
+    });
+    assert.deepEqual(dslOrNull, [{ id: 3 }, { id: 4 }]);
+
+    // Compound OR and SQL 3-valued NOT (row 4 is NULL -> NOT(UNKNOWN) = UNKNOWN -> excluded).
+    const orRows = await readParquetRows(bytes, {
+      columns: ["id"],
+      filter: p.or(p.col("geom").bboxIntersects(seoulBox), p.col("geom").bboxIntersects(nyBox)),
+    });
+    assert.deepEqual(orRows, [{ id: 1 }, { id: 2 }, { id: 5 }]);
+
+    const notLondon = await readParquetRows(bytes, {
+      columns: ["id"],
+      filter: p.not(p.col("geom").bboxIntersects(londonBox)),
+    });
+    assert.deepEqual(notLondon, [{ id: 1 }, { id: 2 }, { id: 5 }, { id: 6 }, { id: 7 }, { id: 8 }]);
+
+    // 3D Z and 4D M bounding-box queries.
+    const zFiltered = await readParquetRows(bytes, {
+      columns: ["id"],
+      filter: p.col("geom4d").bboxIntersects({
+        xmin: 126,
+        xmax: 128,
+        ymin: 37,
+        ymax: 38,
+        zmin: 100,
+        zmax: 200,
+      }),
+    });
+    assert.deepEqual(zFiltered, [{ id: 2 }]);
+
+    const zmFiltered = await readParquetRows(bytes, {
+      columns: ["id"],
+      filter: p.col("geom4d").bboxIntersects({
+        xmin: -180,
+        xmax: 180,
+        ymin: -90,
+        ymax: 90,
+        zmin: 200,
+        zmax: 400,
+        mmin: 8,
+        mmax: 10,
+      }),
+    });
+    assert.deepEqual(zmFiltered, [{ id: 5 }]);
+
+    // Antimeridian wraparound box (xmin > xmax) matches x >= 170 OR x <= -170.
+    const wrapBox = { xmin: 170, xmax: -170, ymin: -20, ymax: -15 };
+    const wrapGeom = await readParquetRows(bytes, {
+      columns: ["id"],
+      filter: p.col("geom").bboxIntersects(wrapBox),
+    });
+    assert.deepEqual(wrapGeom, [{ id: 7 }, { id: 8 }]);
+
+    // GEOGRAPHY evaluates Points accurately and fails closed on non-empty LineStrings (id=2).
+    const wrapGeog = await readParquetRows(bytes, {
+      columns: ["id"],
+      filter: p.col("geog").bboxIntersects(wrapBox),
+    });
+    assert.deepEqual(wrapGeog, [{ id: 2 }, { id: 7 }, { id: 8 }]);
+  });
+
+  it("rejects invalid BoundingBox inputs and bboxIntersects on non-geospatial columns", async () => {
+    const s = p.schema({
+      id: p.int32(),
+      raw: p.binary().nullable(),
+      geom: p.geometry().nullable(),
+    });
+    const bytes = writeParquetToBufferSync(s, [
+      { id: 1, raw: wkbPoint(1, 2), geom: wkbPoint(1, 2) },
+    ]);
+
+    const badBoxes = [
+      null,
+      123,
+      { minX: 0, xmax: 1, ymin: 0, ymax: 1 },
+      { xmin: 0, xmax: 1, ymin: 0 },
+      { xmin: 0, xmax: 1, ymin: 0, ymax: 1, zmin: 0 },
+      { xmin: 0, xmax: 1, ymin: 0, ymax: 1, mmax: 10 },
+      { xmin: 0, xmax: 1, ymin: 0, ymax: 1, zmin: "0", zmax: 1 },
+    ];
+    for (const bad of badBoxes) {
+      assert.throws(
+        () => p.col("geom").bboxIntersects(bad),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+      );
+    }
+
+    // Domain-invalid query boxes (NaN, ymin > ymax, zmin > zmax) fail at scan validation.
+    for (const domainBad of [
+      { xmin: Number.NaN, xmax: 1, ymin: 0, ymax: 1 },
+      { xmin: 0, xmax: 1, ymin: 5, ymax: 1 },
+      { xmin: 0, xmax: 1, ymin: 0, ymax: 1, zmin: 10, zmax: 2 },
+    ]) {
+      await assert.rejects(
+        readParquetRows(bytes, { filter: p.col("geom").bboxIntersects(domainBad) }),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+      );
+    }
+
+    // Plain binary and integer columns reject bboxIntersects with invalid-input.
+    for (const colName of ["raw", "id"]) {
+      await assert.rejects(
+        readParquetRows(bytes, {
+          filter: p.col(colName).bboxIntersects({ xmin: 0, xmax: 10, ymin: 0, ymax: 10 }),
+        }),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+      );
+    }
+  });
 });
