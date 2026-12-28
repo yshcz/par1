@@ -51,6 +51,11 @@ pub(crate) struct PageIndexPruneResult {
     /// missing/invalid column indexes). `None` conservatively treats all
     /// surviving rows as partial.
     pub(crate) partial_selection: Option<RowSelection>,
+    /// Total pages across filter columns whose `ColumnIndex` and `OffsetIndex`
+    /// were evaluated during page-index pruning.
+    pub(crate) pages_evaluated: u64,
+    /// Pages eliminated by page-index pruning across evaluated filter columns.
+    pub(crate) pages_pruned: u64,
 }
 
 impl PageIndexPruneResult {
@@ -59,6 +64,8 @@ impl PageIndexPruneResult {
             outcome: PageIndexPruning::Unchanged,
             validated_offset_indexes: Vec::new(),
             partial_selection: None,
+            pages_evaluated: 0,
+            pages_pruned: 0,
         }
     }
 
@@ -212,6 +219,7 @@ pub(crate) fn prune_pages_with_static_selection(
         .iter()
         .any(|cf| !cf.is_skipped(skip_filter) && !matches!(cf, FilterProg::Pred { .. }));
     let track_static_separately = !all_dynamic.is_empty() || static_initial_selection.is_some();
+    let mut pages_evaluated: u64 = 0;
     let mut pages_skipped: u64 = 0;
 
     for leaf in candidate_leaves {
@@ -273,6 +281,7 @@ pub(crate) fn prune_pages_with_static_selection(
             dynamic_preds,
         );
 
+        pages_evaluated = pages_evaluated.saturating_add(keep_all.len() as u64);
         let skipped_here = keep_all.iter().filter(|&&k| !k).count() as u64;
         pages_skipped = pages_skipped.saturating_add(skipped_here);
 
@@ -337,10 +346,17 @@ pub(crate) fn prune_pages_with_static_selection(
         }
     };
 
+    let pages_pruned = match outcome {
+        PageIndexPruning::AllExcluded { .. } => pages_evaluated,
+        PageIndexPruning::Unchanged | PageIndexPruning::Selection { .. } => pages_skipped,
+    };
+
     Ok(PageIndexPruneResult {
         outcome,
         validated_offset_indexes,
         partial_selection,
+        pages_evaluated,
+        pages_pruned,
     })
 }
 

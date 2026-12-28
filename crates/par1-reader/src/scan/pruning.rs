@@ -941,6 +941,10 @@ impl ParquetScan {
                                 .metrics
                                 .pages_skipped
                                 .saturating_add(pruned.validated_page_count());
+                            self.metrics.page_index_pages_pruned = self
+                                .metrics
+                                .page_index_pages_pruned
+                                .saturating_add(pruned.pages_evaluated);
                             let reason = if by_dynamic {
                                 SkipReason::DynamicFilterPruned
                             } else {
@@ -952,6 +956,14 @@ impl ParquetScan {
                             selection: pruned_sel,
                             ..
                         } => {
+                            self.metrics.page_index_pages_pruned = self
+                                .metrics
+                                .page_index_pages_pruned
+                                .saturating_add(pruned.pages_pruned);
+                            self.metrics.page_index_pages_matched =
+                                self.metrics.page_index_pages_matched.saturating_add(
+                                    pruned.pages_evaluated.saturating_sub(pruned.pages_pruned),
+                                );
                             selection = pruned_sel;
                             if pruned
                                 .partial_selection
