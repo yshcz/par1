@@ -285,7 +285,9 @@ export function packColumnView(
       if (
         effectiveTarget.kind !== "binary" &&
         effectiveTarget.kind !== "large-binary" &&
-        effectiveTarget.kind !== "binary-view"
+        effectiveTarget.kind !== "binary-view" &&
+        effectiveTarget.kind !== "geometry" &&
+        effectiveTarget.kind !== "geography"
       ) {
         throw new ParquetError(
           "invalid-input",

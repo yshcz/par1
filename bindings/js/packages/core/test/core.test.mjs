@@ -110,6 +110,35 @@ describe("@par1/core", () => {
     const plain = { fields: [{ name: "a", type: { kind: "utf8" }, nullable: true }] };
     freezeSchema(plain);
     assert.equal(Object.isFrozen(plain.fields[0].type), true);
+
+    const geoPlain = {
+      fields: [
+        {
+          name: "geom",
+          type: { kind: "geometry", crs: "EPSG:4326", layout: "large-binary" },
+          nullable: true,
+        },
+        {
+          name: "geog",
+          type: { kind: "geography", crs: "OGC:CRS84", algorithm: "karney", layout: "binary-view" },
+          nullable: true,
+        },
+      ],
+    };
+    const geoSnap = snapshotSchema(geoPlain);
+    assert.deepEqual(geoSnap.fields[0].type, {
+      kind: "geometry",
+      crs: "EPSG:4326",
+      layout: "large-binary",
+    });
+    assert.deepEqual(geoSnap.fields[1].type, {
+      kind: "geography",
+      crs: "OGC:CRS84",
+      algorithm: "karney",
+      layout: "binary-view",
+    });
+    assert.equal(Object.isFrozen(geoSnap.fields[0].type), true);
+    assert.equal(Object.isFrozen(geoSnap.fields[1].type), true);
   });
 
   it("preserves error codes and causes across duplicate ParquetError copies and realms", () => {

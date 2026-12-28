@@ -44,6 +44,7 @@ export {
 export type {
   AnyFieldDef,
   BinaryColumnView,
+  BinaryLayout,
   BooleanColumnView,
   ColumnBatch,
   ColumnView,
@@ -57,6 +58,7 @@ export type {
   DictColumnView,
   DictColumnViewOf,
   DictKeyType,
+  EdgeInterpolationAlgorithm,
   Field,
   FieldDef,
   FixedBinaryColumnView,

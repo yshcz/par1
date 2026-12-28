@@ -462,6 +462,9 @@ export function packJsArray(
       return packBinaryArray(values, false, validity, rowOffset);
     case "large-binary":
       return packBinaryArray(values, true, validity, rowOffset);
+    case "geometry":
+    case "geography":
+      return packBinaryArray(values, ty.layout === "large-binary", validity, rowOffset);
 
     case "fixed-size-list": {
       const size = ty.size;

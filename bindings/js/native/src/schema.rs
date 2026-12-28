@@ -5,16 +5,24 @@ use std::sync::Arc;
 use napi::Env;
 use napi::bindgen_prelude::{Array, Either, Null, Object};
 #[cfg(feature = "reader")]
+use par1_bridge::ParquetError;
+#[cfg(feature = "reader")]
 use par1_bridge::format::types::CompressionCodec;
 #[cfg(feature = "reader")]
 use par1_bridge::io::IoHints;
-use par1_bridge::ir::schema::{IrField, IrMap, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY};
+use par1_bridge::ir::schema::{
+    BinaryLayout, IrField, IrMap, IrSchema, IrType, PARQUET_FIELD_ID_META_KEY,
+};
 #[cfg(feature = "reader")]
 use par1_bridge::reader::ParquetFile;
 #[cfg(feature = "reader")]
-use par1_bridge::schema::{dict_key_name, interval_unit_name, time_unit_name, type_name};
 use par1_bridge::schema::{
-    parse_dict_key, parse_interval_unit, parse_primitive_type, parse_time_unit, validate_schema,
+    binary_layout_name, dict_key_name, edge_interpolation_algorithm_name, interval_unit_name,
+    time_unit_name, type_name,
+};
+use par1_bridge::schema::{
+    parse_binary_layout, parse_dict_key, parse_edge_interpolation_algorithm, parse_interval_unit,
+    parse_primitive_type, parse_time_unit, validate_schema,
 };
 
 use crate::error::{as_invalid_input, invalid_input, to_napi_error};
@@ -80,6 +88,38 @@ pub(crate) fn ir_type_to_js<'env>(env: &'env Env, ty: &IrType) -> napi::Result<O
         }
         IrType::FixedSizeBinary(width) => {
             obj.set("byteWidth", *width)?;
+        }
+
+        IrType::Geometry(layout, geom) => {
+            match geom.crs.as_deref() {
+                Some(c) => obj.set("crs", c)?,
+                None => obj.set("crs", Null)?,
+            }
+            if *layout != BinaryLayout::Binary {
+                obj.set("layout", binary_layout_name(*layout))?;
+            }
+        }
+
+        IrType::Geography(layout, geog) => {
+            match geog.crs.as_deref() {
+                Some(c) => obj.set("crs", c)?,
+                None => obj.set("crs", Null)?,
+            }
+            match geog.algorithm {
+                Some(alg) => {
+                    let name = edge_interpolation_algorithm_name(alg).ok_or_else(|| {
+                        to_napi_error(ParquetError::nyi_fmt(format_args!(
+                            "Unsupported edge interpolation algorithm ({})",
+                            i32::from(alg)
+                        )))
+                    })?;
+                    obj.set("algorithm", name)?;
+                }
+                None => obj.set("algorithm", Null)?,
+            }
+            if *layout != BinaryLayout::Binary {
+                obj.set("layout", binary_layout_name(*layout))?;
+            }
         }
 
         IrType::List(item)
@@ -535,6 +575,45 @@ fn parse_ir_type(obj: &Object<'_>, depth: usize) -> napi::Result<IrType> {
                 "byteWidth",
                 width_raw,
             )?))
+        }
+
+        "geometry" => {
+            let crs: Option<String> = match obj
+                .get::<Either<String, Null>>("crs")
+                .map_err(as_invalid_input)?
+            {
+                Some(Either::A(s)) => Some(s),
+                Some(Either::B(_)) | None => None,
+            };
+            let layout = match obj.get::<String>("layout").map_err(as_invalid_input)? {
+                Some(s) => parse_binary_layout(&s).map_err(to_napi_error)?,
+                None => BinaryLayout::Binary,
+            };
+            Ok(IrType::geometry_with_layout(layout, crs))
+        }
+
+        "geography" => {
+            let crs: Option<String> = match obj
+                .get::<Either<String, Null>>("crs")
+                .map_err(as_invalid_input)?
+            {
+                Some(Either::A(s)) => Some(s),
+                Some(Either::B(_)) | None => None,
+            };
+            let algorithm = match obj
+                .get::<Either<String, Null>>("algorithm")
+                .map_err(as_invalid_input)?
+            {
+                Some(Either::A(s)) => {
+                    Some(parse_edge_interpolation_algorithm(&s).map_err(to_napi_error)?)
+                }
+                Some(Either::B(_)) | None => None,
+            };
+            let layout = match obj.get::<String>("layout").map_err(as_invalid_input)? {
+                Some(s) => parse_binary_layout(&s).map_err(to_napi_error)?,
+                None => BinaryLayout::Binary,
+            };
+            Ok(IrType::geography_with_layout(layout, crs, algorithm))
         }
 
         "list" | "large-list" | "list-view" | "large-list-view" => {

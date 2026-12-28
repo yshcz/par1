@@ -198,6 +198,28 @@ function snapshotDataType(raw: unknown, depth: number): unknown {
       });
     }
 
+    case "geometry": {
+      const crs = raw["crs"];
+      const layout = raw["layout"];
+      return Object.freeze({
+        kind,
+        ...(crs !== undefined ? { crs } : {}),
+        ...(layout !== undefined ? { layout } : {}),
+      });
+    }
+
+    case "geography": {
+      const crs = raw["crs"];
+      const algorithm = raw["algorithm"];
+      const layout = raw["layout"];
+      return Object.freeze({
+        kind,
+        ...(crs !== undefined ? { crs } : {}),
+        ...(algorithm !== undefined ? { algorithm } : {}),
+        ...(layout !== undefined ? { layout } : {}),
+      });
+    }
+
     case "list":
     case "large-list":
     case "list-view":

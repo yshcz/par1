@@ -22,11 +22,14 @@ import {
   // @ts-expect-error internal helper MapRowValue is no longer publicly exported
   type MapRowValue as _InternalMapRowVal,
   type AnyFieldDef,
+  type BinaryLayout,
   type ColumnEncoding,
   type ColumnsOf,
   type CompressionCodec,
   type DataPageVersion,
+  type DataType,
   type DictColumnViewOf,
+  type EdgeInterpolationAlgorithm,
   type FetchPolicy,
   type FieldMatching,
   type FileMetadata,
@@ -65,9 +68,11 @@ import {
   type IoHints as _LeakedWriterIoHints,
   // @ts-expect-error reader-only WireCompressionCodec must not be exported from @par1/par1/writer
   type WireCompressionCodec as _LeakedWriterWireCodec,
+  type BinaryLayout as WriterBinaryLayout,
   type ColumnEncoding as WriterColumnEncoding,
   type CompressionCodec as WriterCompressionCodec,
   type DataPageVersion as WriterDataPageVersion,
+  type EdgeInterpolationAlgorithm as WriterEdgeAlgorithm,
   type StatisticsLevel as WriterStatisticsLevel,
 } from "../../ts/writer/index.js";
 import {
@@ -84,9 +89,11 @@ import {
   // @ts-expect-error writer-only CompressionCodec must not be exported from @par1/par1/reader
   type CompressionCodec as _LeakedReaderCompressionCodec,
   type AsyncBufferInput,
+  type BinaryLayout as ReaderBinaryLayout,
   type BlobLike,
   type CompiledCodec,
   type CompiledFeatures,
+  type EdgeInterpolationAlgorithm as ReaderEdgeAlgorithm,
   type FetchPolicy as ReaderFetchPolicy,
   type FileMetadata as ReaderFileMetadata,
   type Float16ArrayLike,
@@ -271,8 +278,35 @@ function verifyReadInference(def: EventReadDefault, custom: EventReadDates): voi
 }
 void verifyReadInference;
 
+// Verify geospatial DataType variants and supporting literal unions across entrypoints.
+const _geoTypes: readonly DataType[] = [
+  { kind: "geometry" },
+  { kind: "geometry", crs: null },
+  { kind: "geometry", crs: "OGC:CRS84", layout: "large-binary" },
+  { kind: "geography" },
+  { kind: "geography", crs: null, algorithm: null },
+  { kind: "geography", crs: "OGC:CRS84", algorithm: "karney", layout: "binary-view" },
+];
+const _badGeoAlg: DataType = {
+  kind: "geography",
+  // @ts-expect-error unknown edge interpolation algorithm must be rejected at compile time
+  algorithm: "geodesic",
+};
+const _badGeoLayout: DataType = {
+  kind: "geometry",
+  // @ts-expect-error invalid binary layout must be rejected at compile time
+  layout: "fixed",
+};
+void [_geoTypes, _badGeoAlg, _badGeoLayout];
+
 // Verify root re-exports both reader-owned and writer-owned domain types.
 type _DomainOwnedTypes = [
+  BinaryLayout,
+  EdgeInterpolationAlgorithm,
+  WriterBinaryLayout,
+  WriterEdgeAlgorithm,
+  ReaderBinaryLayout,
+  ReaderEdgeAlgorithm,
   ColumnEncoding,
   CompressionCodec,
   DataPageVersion,

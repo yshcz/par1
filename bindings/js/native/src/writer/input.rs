@@ -1,11 +1,12 @@
 use std::ffi::c_char;
+use std::sync::Arc;
 
 use napi::bindgen_prelude::{Array, Either, Null, Object, Uint8ArraySlice};
 use napi::sys::{self, Status as SysStatus, ValueType as SysValueType};
 use napi::{Env, JsValue};
 use par1_bridge::ir::BitSlice;
 use par1_bridge::ir::buffer::{InitBuf, IrBuf, RawBuf};
-use par1_bridge::ir::schema::{DictKey, IrSchema, IrType, fixed_layout_of};
+use par1_bridge::ir::schema::{BinaryLayout, DictKey, IrSchema, IrType, fixed_layout_of};
 use par1_bridge::schema::parse_dict_key;
 use par1_bridge::writer::{ColumnInput, InputKind, WriteLeaf, shred_column_into};
 
@@ -655,7 +656,11 @@ impl<'a, 'env> InputArena<'a, 'env> {
                 );
                 let schema_is_binary = matches!(
                     target_logical,
-                    IrType::Binary | IrType::LargeBinary | IrType::BinaryView
+                    IrType::Binary
+                        | IrType::LargeBinary
+                        | IrType::BinaryView
+                        | IrType::Geometry(_, _)
+                        | IrType::Geography(_, _)
                 );
                 if !schema_is_utf8 && !schema_is_binary {
                     return Err(invalid_input(format!(
@@ -688,11 +693,20 @@ impl<'a, 'env> InputArena<'a, 'env> {
                 let offsets = self.push_owned(copy_aligned_raw(off_slice.as_ref(), elem_bytes)?);
                 let values = self.push_owned(copy_aligned_raw(val_slice.as_ref(), 1)?);
 
-                let leaf_ty = match (is_64, schema_is_utf8) {
-                    (false, true) => IrType::Utf8,
-                    (false, false) => IrType::Binary,
-                    (true, true) => IrType::LargeUtf8,
-                    (true, false) => IrType::LargeBinary,
+                let layout = if is_64 {
+                    BinaryLayout::LargeBinary
+                } else {
+                    BinaryLayout::Binary
+                };
+                let leaf_ty = match target_logical {
+                    IrType::Geometry(_, geom) => IrType::Geometry(layout, Arc::clone(geom)),
+                    IrType::Geography(_, geog) => IrType::Geography(layout, Arc::clone(geog)),
+                    _ => match (is_64, schema_is_utf8) {
+                        (false, true) => IrType::Utf8,
+                        (false, false) => IrType::Binary,
+                        (true, true) => IrType::LargeUtf8,
+                        (true, false) => IrType::LargeBinary,
+                    },
                 };
                 if is_64 {
                     (leaf_ty, NodeKind::Bytes64 { offsets, values })
