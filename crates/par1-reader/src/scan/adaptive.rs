@@ -54,7 +54,7 @@ pub(super) fn resolve_fetch_strategy(
             if indexed_page_bytes == 0 && whole_rg_bytes == 0 {
                 return FetchStrategy::RowGroup;
             }
-            let filter_share_small = filter_bytes.saturating_mul(4) <= total_bytes;
+            let filter_share_small = filter_bytes.saturating_mul(2) <= total_bytes;
             let indexed_saved = match feedback.survival_ratio() {
                 Some(ratio) if ratio >= 0.5 => {
                     if feedback.row_group_hit_rate().is_none() {
@@ -65,10 +65,17 @@ pub(super) fn resolve_fetch_strategy(
                 Some(ratio) => (indexed_page_bytes as f64 * (1.0 - ratio)) as u64,
                 None => indexed_page_bytes,
             };
-            let whole_rg_saved = match feedback.row_group_hit_rate() {
-                Some(hit_rate) => (whole_rg_bytes as f64 * (1.0 - hit_rate)) as u64,
-                None => whole_rg_bytes,
+            let empty_rg_prob = match feedback.row_group_hit_rate() {
+                Some(hit_rate) => {
+                    let observed_empty = (1.0 - hit_rate).clamp(0.0, 1.0);
+                    let poisson_empty = feedback
+                        .survival_ratio()
+                        .map_or(0.0, |p| (-(p * target.selected_rows() as f64)).exp());
+                    observed_empty.max(poisson_empty)
+                }
+                None => 1.0,
             };
+            let whole_rg_saved = (whole_rg_bytes as f64 * empty_rg_prob) as u64;
             let est_saved = indexed_saved.saturating_add(whole_rg_saved);
             if filter_share_small && est_saved > hints.coalesce_gap() {
                 FetchStrategy::FilterFirst
@@ -327,6 +334,87 @@ mod tests {
                 &empty,
             ),
             FetchStrategy::FilterFirst
+        );
+
+        // Ultra-selective point lookup (`1 / 250_000` rows surviving) with one
+        // initial RG hit must keep `FilterFirst` via Poisson empty-RG estimate
+        // instead of collapsing to eager `RowGroup` for subsequent RGs.
+        let mut unindexed_large = make_leaf(1, ColumnUsage::OUTPUT, 4 * 1024 * 1024, 0);
+        unindexed_large.validated_oi = None;
+        let point_lookup_leaves = vec![
+            make_leaf(0, ColumnUsage::FILTER, 1024 * 1024, 0),
+            unindexed_large,
+        ];
+        let large_rg = RowSelection::all(250_000);
+        let mut ultra_selective = AdaptiveFeedback::default();
+        ultra_selective.record_survival_ratio(1.0 / 250_000.0);
+        ultra_selective.record_row_group_hit(true);
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                IoHints::REMOTE,
+                &point_lookup_leaves,
+                &large_rg,
+                None,
+                &ultra_selective,
+            ),
+            FetchStrategy::FilterFirst
+        );
+        // Moderate selectivity (5% of 250k rows -> virtually certain RG hit)
+        // still switches to `RowGroup` to save the second RTT.
+        let mut moderate = AdaptiveFeedback::default();
+        moderate.record_survival_ratio(0.05);
+        moderate.record_row_group_hit(true);
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                IoHints::REMOTE,
+                &point_lookup_leaves,
+                &large_rg,
+                None,
+                &moderate,
+            ),
+            FetchStrategy::RowGroup
+        );
+        // Filter share between 25% and 50% (3 MiB filter vs 7 MiB payload)
+        // allows `FilterFirst`; filter share > 50% stays `RowGroup`.
+        let mut payload_7m = make_leaf(1, ColumnUsage::OUTPUT, 3_500 * 1024, 0);
+        payload_7m.validated_oi = None;
+        let share_30_pct = vec![
+            make_leaf(0, ColumnUsage::FILTER, 1_500 * 1024, 0),
+            payload_7m,
+        ];
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                IoHints::REMOTE,
+                &share_30_pct,
+                &large_rg,
+                None,
+                &feedback,
+            ),
+            FetchStrategy::FilterFirst
+        );
+        let mut payload_4m = make_leaf(1, ColumnUsage::OUTPUT, 2_000 * 1024, 0);
+        payload_4m.validated_oi = None;
+        let share_60_pct = vec![
+            make_leaf(0, ColumnUsage::FILTER, 3_000 * 1024, 0),
+            payload_4m,
+        ];
+        assert_eq!(
+            resolve_fetch_strategy(
+                FetchPolicy::Adaptive,
+                true,
+                IoHints::REMOTE,
+                &share_60_pct,
+                &large_rg,
+                None,
+                &feedback,
+            ),
+            FetchStrategy::RowGroup
         );
     }
 }
