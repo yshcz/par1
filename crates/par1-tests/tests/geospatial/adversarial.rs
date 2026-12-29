@@ -183,11 +183,8 @@ fn adversarial_inf_wraparound_dynamic_filter_and_geography_soundness() {
         pred: Predicate,
     }
     impl DynamicFilter for DynBbox {
-        fn current(&self) -> Option<Predicate> {
-            Some(self.pred.clone())
-        }
-        fn generation(&self) -> u64 {
-            1
+        fn snapshot(&self) -> par1_arrow::reader::DynamicSnapshot {
+            par1_arrow::reader::DynamicSnapshot::new(1, Some(self.pred.clone()))
         }
     }
     let dyn_source = Arc::new(DynBbox {

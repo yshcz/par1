@@ -304,18 +304,16 @@ impl DynamicSwitch {
     }
 
     fn set(&self, pred: Predicate) {
-        *self.pred.lock().unwrap() = Some(pred);
+        let mut slot = self.pred.lock().unwrap();
+        *slot = Some(pred);
         self.generation.fetch_add(1, Ordering::Release);
     }
 }
 
 impl DynamicFilter for DynamicSwitch {
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    fn current(&self) -> Option<Predicate> {
-        self.pred.lock().unwrap().clone()
+    fn snapshot(&self) -> DynamicSnapshot {
+        let pred = self.pred.lock().unwrap();
+        DynamicSnapshot::new(self.generation.load(Ordering::Acquire), pred.clone())
     }
 }
 

@@ -296,11 +296,8 @@ fn virtual_filter_pruning_lazy_footer_offset_index_and_filter_toggle() {
     // 5. Dynamic virtual filter pruning excludes RGs with `DynamicFilterPruned` and 0 chunks.
     struct FixedDynRg;
     impl DynamicFilter for FixedDynRg {
-        fn generation(&self) -> u64 {
-            1
-        }
-        fn current(&self) -> Option<Predicate> {
-            Some(Predicate::Eq(ScalarValue::Int64(99)))
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            crate::filter::DynamicSnapshot::new(1, Some(Predicate::Eq(ScalarValue::Int64(99))))
         }
     }
     let pf_dyn = open_lazy();
@@ -696,11 +693,9 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
         }
     }
     impl DynamicFilter for MutableDyn {
-        fn generation(&self) -> u64 {
-            self.state.lock().unwrap().0
-        }
-        fn current(&self) -> Option<Predicate> {
-            self.state.lock().unwrap().1.clone()
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            let guard = self.state.lock().unwrap();
+            crate::filter::DynamicSnapshot::new(guard.0, guard.1.clone())
         }
     }
 
@@ -1537,11 +1532,9 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
         state: Mutex<(u64, Option<Predicate>)>,
     }
     impl DynamicFilter for ToggleDyn {
-        fn generation(&self) -> u64 {
-            self.state.lock().unwrap().0
-        }
-        fn current(&self) -> Option<Predicate> {
-            self.state.lock().unwrap().1.clone()
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            let guard = self.state.lock().unwrap();
+            crate::filter::DynamicSnapshot::new(guard.0, guard.1.clone())
         }
     }
     let dyn_src = Arc::new(ToggleDyn {
@@ -2010,11 +2003,8 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
     // VirtualDynamic, VirtualColumn, and pure-virtual Batch at the same boundary.
     struct FixedDynPred(Predicate);
     impl DynamicFilter for FixedDynPred {
-        fn generation(&self) -> u64 {
-            1
-        }
-        fn current(&self) -> Option<Predicate> {
-            Some(self.0.clone())
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            crate::filter::DynamicSnapshot::new(1, Some(self.0.clone()))
         }
     }
     assert_eq!(
@@ -2205,11 +2195,8 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
 
     struct FixedDyn(Option<Predicate>);
     impl DynamicFilter for FixedDyn {
-        fn generation(&self) -> u64 {
-            1
-        }
-        fn current(&self) -> Option<Predicate> {
-            self.0.clone()
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            crate::filter::DynamicSnapshot::new(1, self.0.clone())
         }
     }
 
@@ -2561,8 +2548,12 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
     }
 
     impl DynamicFilter for MutableDyn {
-        fn current(&self) -> Option<Predicate> {
-            self.pred.lock().unwrap().clone()
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            let pred = self.pred.lock().unwrap();
+            crate::filter::DynamicSnapshot::new(
+                self.generation.load(Ordering::Acquire),
+                pred.clone(),
+            )
         }
 
         fn generation(&self) -> u64 {
@@ -2758,11 +2749,8 @@ fn decode_only_with_bloom_filters_skips_virtually_excluded_future_rgs() {
 
     struct StaticDyn(Predicate);
     impl DynamicFilter for StaticDyn {
-        fn current(&self) -> Option<Predicate> {
-            Some(self.0.clone())
-        }
-        fn generation(&self) -> u64 {
-            1
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            crate::filter::DynamicSnapshot::new(1, Some(self.0.clone()))
         }
     }
 

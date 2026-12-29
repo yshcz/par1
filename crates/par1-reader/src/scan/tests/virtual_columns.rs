@@ -1091,17 +1091,13 @@ fn virtual_columns_rows_decoded_metrics_with_zero_column_filters() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, DynamicFilter, Filter, Predicate};
+    use crate::filter::{ColumnSelector, DynamicFilter, Filter};
     use crate::settings::{Columns, OpenOptions, Rows, VirtualColumn};
 
     struct EmptyDynamicFilter;
     impl DynamicFilter for EmptyDynamicFilter {
-        fn generation(&self) -> u64 {
-            1
-        }
-
-        fn current(&self) -> Option<Predicate> {
-            None
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            crate::filter::DynamicSnapshot::new(1, None)
         }
     }
 

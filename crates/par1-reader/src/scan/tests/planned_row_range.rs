@@ -478,11 +478,9 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
     #[derive(Debug)]
     struct DynBox(Mutex<(u64, Option<Predicate>)>);
     impl DynamicFilter for DynBox {
-        fn generation(&self) -> u64 {
-            self.0.lock().unwrap().0
-        }
-        fn current(&self) -> Option<Predicate> {
-            self.0.lock().unwrap().1.clone()
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            let g = self.0.lock().unwrap();
+            crate::filter::DynamicSnapshot::new(g.0, g.1.clone())
         }
     }
 
@@ -615,11 +613,9 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
     #[derive(Debug)]
     struct DynBox(Mutex<(u64, Option<Predicate>)>);
     impl DynamicFilter for DynBox {
-        fn generation(&self) -> u64 {
-            self.0.lock().unwrap().0
-        }
-        fn current(&self) -> Option<Predicate> {
-            self.0.lock().unwrap().1.clone()
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            let g = self.0.lock().unwrap();
+            crate::filter::DynamicSnapshot::new(g.0, g.1.clone())
         }
     }
 

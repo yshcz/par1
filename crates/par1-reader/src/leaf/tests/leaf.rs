@@ -1494,6 +1494,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
         let filter_key = DictCacheKey {
             filter_id: 0,
             target_type: IrType::Int32,
+            generation: 0,
         };
         let mut eval_eq_20 = |col: &IrColumn| -> Result<BitBuf> {
             let vs = col.as_scalar_slice::<i32>().expect("expected Int32");

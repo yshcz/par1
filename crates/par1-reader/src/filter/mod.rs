@@ -6,8 +6,10 @@
 //!
 //! The reader can evaluate [`row_number`] and [`row_group_index`] predicates
 //! from row counts alone. For file columns, it can check statistics, Bloom
-//! filters, and page indexes before fetching values. A [`DynamicFilter`]
-//! can tighten these checks as new information arrives during a scan.
+//! filters, and page indexes before fetching values, and offload structured
+//! predicates directly onto `PLAIN` and dictionary pages (caching dynamic
+//! dictionary results per generation). A [`DynamicFilter`] can tighten these
+//! checks as new information arrives during a scan.
 //!
 //! Use a [`ColumnFilter`] for a custom test on one column or a [`BatchFilter`]
 //! for a test on several columns. The reader can evaluate a column filter
@@ -96,72 +98,134 @@ where
     }
 }
 
-/// Single-column predicate source that may tighten monotonically during a read
-/// (for example top-N bounds or hash-join build keys).
+/// One consistent reading of a [`DynamicFilter`]: a generation together with
+/// the predicate it stands for.
 ///
-/// For metadata pruning to remain sound, each snapshot returned by
-/// [`Self::current`] must accept the same rows as, or a subset of, every
-/// earlier snapshot, including NULL rows. `None` accepts all rows.
+/// A row passes when `pred` is `None`, when its value satisfies `pred`, or
+/// when it is logically NULL and `null_allowed` is set. A top-K over
+/// `x ASC NULLS FIRST` whose current K-th value is `t`, for example, is
+/// `pred = x < t` with `null_allowed = true`.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct DynamicSnapshot {
+    /// Version of the predicate. Two snapshots of one source with the same
+    /// generation must carry the same `pred` and `null_allowed`.
+    pub generation: u64,
+    /// The predicate, or `None` when every row passes, NULL rows included.
+    pub pred: Option<Predicate>,
+    /// Whether logically NULL rows pass. Ignored when `pred` is `None` or when
+    /// targeting a non-null virtual column.
+    pub null_allowed: bool,
+}
+
+impl DynamicSnapshot {
+    /// A snapshot at `generation` that rows satisfying `pred` pass, and every
+    /// row passes when `pred` is `None`. NULL rows fail a `Some` predicate.
+    #[must_use]
+    pub fn new(generation: u64, pred: Option<Predicate>) -> Self {
+        Self {
+            generation,
+            pred,
+            null_allowed: false,
+        }
+    }
+
+    /// Sets whether logically NULL rows pass the predicate.
+    #[must_use]
+    pub fn with_null_allowed(mut self, null_allowed: bool) -> Self {
+        self.null_allowed = null_allowed;
+        self
+    }
+}
+
+/// Single-column predicate source that may tighten during a read (for example
+/// top-K bounds or hash-join build keys).
 ///
-/// Row-window execution may sample a fresh [`Self::current`] snapshot at each
-/// window boundary. Dyn-compatible.
+/// The reader takes a [`DynamicSnapshot`] at each row-group and row-window
+/// boundary and evaluates rows against that snapshot only.
+///
+/// # Contract
+///
+/// - **Monotonic**: each snapshot accepts the same rows as, or a subset of,
+///   the rows every earlier snapshot of the same source accepted, NULL rows
+///   included. A `None` predicate may become `Some`, a bound may tighten,
+///   and `null_allowed` may go from `true` to `false`, but a later snapshot
+///   never accepts a row (NULL or not) that an earlier one rejected. Row
+///   groups and pages excluded under an earlier snapshot are not revisited.
+/// - **Generation identifies content**: the generation changes whenever the
+///   predicate or `null_allowed` changes, and it never returns to an earlier
+///   value. The reader caches per-dictionary-page match masks keyed by
+///   generation, and resets adaptive ordering feedback when it changes.
+///
+/// Breaking the contract can make a read return wrong rows; it cannot cause
+/// undefined behavior. Dyn-compatible.
 ///
 /// # Example
 ///
 /// ```
-/// use std::sync::Arc;
-/// use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+/// use std::sync::{Arc, Mutex};
+/// use std::sync::atomic::{AtomicU64, Ordering};
 /// use par1_reader::ScanOptions;
-/// use par1_reader::filter::{DynamicFilter, Filter, Predicate, ScalarValue, col};
+/// use par1_reader::filter::{
+///     DynamicFilter, DynamicSnapshot, Filter, Predicate, ScalarValue, col,
+/// };
 ///
 /// struct MinBound {
-///     min_exclusive: AtomicI64,
+///     state: Mutex<(u64, Option<i64>)>,
 ///     generation: AtomicU64,
 /// }
 ///
 /// impl MinBound {
 ///     fn tighten(&self, new_min: i64) {
-///         let prev = self.min_exclusive.fetch_max(new_min, Ordering::AcqRel);
-///         if new_min > prev {
-///             self.generation.fetch_add(1, Ordering::Release);
+///         let mut state = self.state.lock().unwrap();
+///         if state.1.is_none_or(|cur| new_min > cur) {
+///             state.0 += 1;
+///             state.1 = Some(new_min);
+///             self.generation.store(state.0, Ordering::Release);
 ///         }
 ///     }
 /// }
 ///
 /// impl DynamicFilter for MinBound {
-///     fn generation(&self) -> u64 {
-///         self.generation.load(Ordering::Acquire)
-///     }
-///
-///     fn current(&self) -> Option<Predicate> {
-///         let bound = self.min_exclusive.load(Ordering::Acquire);
-///         (bound > i64::MIN).then(|| Predicate::Range {
+///     fn snapshot(&self) -> DynamicSnapshot {
+///         let state = self.state.lock().unwrap();
+///         let pred = state.1.map(|bound| Predicate::Range {
 ///             lower: Some((ScalarValue::Int64(bound), false)),
 ///             upper: None,
-///         })
+///         });
+///         DynamicSnapshot::new(state.0, pred)
+///     }
+///
+///     fn generation(&self) -> u64 {
+///         self.generation.load(Ordering::Acquire)
 ///     }
 /// }
 ///
 /// let bound = Arc::new(MinBound {
-///     min_exclusive: AtomicI64::new(i64::MIN),
+///     state: Mutex::new((0, None)),
 ///     generation: AtomicU64::new(0),
 /// });
-/// assert!(bound.current().is_none());
+/// assert!(bound.snapshot().pred.is_none());
 /// bound.tighten(100);
 /// assert_eq!(bound.generation(), 1);
-/// assert!(bound.current().is_some());
+/// assert!(bound.snapshot().pred.is_some());
 ///
 /// let _options = ScanOptions::new().with_filter(Filter::dynamic(col("score"), bound));
 /// ```
 pub trait DynamicFilter: Send + Sync {
-    /// Monotonically increasing version bumped whenever the predicate tightens.
-    ///
-    /// A generation change invalidates adaptive ordering feedback. Calls to
-    /// [`Self::generation`] and [`Self::current`] need not be atomic together.
-    fn generation(&self) -> u64;
+    /// Returns the current generation and predicate, read together so that
+    /// the predicate is the one the generation stands for.
+    fn snapshot(&self) -> DynamicSnapshot;
 
-    /// Current predicate snapshot, or `None` when every row passes.
-    fn current(&self) -> Option<Predicate>;
+    /// Returns the current generation alone.
+    ///
+    /// The reader uses it only to notice that the predicate changed (for
+    /// adaptive ordering), never to pair with a predicate. Defaults to
+    /// `self.snapshot().generation`; override it when cloning the predicate
+    /// is costly, such as a large hash-join key set.
+    fn generation(&self) -> u64 {
+        self.snapshot().generation
+    }
 }
 
 /// A dynamically tightening single-column condition. Comparison rules stay

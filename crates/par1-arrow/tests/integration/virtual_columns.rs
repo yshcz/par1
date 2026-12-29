@@ -1862,11 +1862,8 @@ fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metada
     //    ambiguity rejection, and compile-time wiring of virtual Column/Batch filters.
     struct AlwaysEmptyRg;
     impl DynamicFilter for AlwaysEmptyRg {
-        fn generation(&self) -> u64 {
-            1
-        }
-        fn current(&self) -> Option<Predicate> {
-            Some(Predicate::Eq(ScalarValue::Int64(99)))
+        fn snapshot(&self) -> par1_arrow::reader::DynamicSnapshot {
+            par1_arrow::reader::DynamicSnapshot::new(1, Some(Predicate::Eq(ScalarValue::Int64(99))))
         }
     }
 

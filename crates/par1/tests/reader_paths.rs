@@ -43,8 +43,8 @@ macro_rules! check_module_paths {
         None::<metadata::MetadataLoader<file::ParquetFooter>>;
 
     same_types!(reader, filter;
-        ColumnCondition, ColumnSelector, DynamicCondition, Filter, FilterOrder, FloatCompareMode,
-        Predicate, PredicateSemantics, ScalarValue, StringCompareMode,
+        ColumnCondition, ColumnSelector, DynamicCondition, DynamicSnapshot, Filter, FilterOrder,
+        FloatCompareMode, Predicate, PredicateSemantics, ScalarValue, StringCompareMode,
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     let _: fn(&'static str) -> filter::ColumnSelector = filter::col;
@@ -102,10 +102,10 @@ fn native_reader_module_paths() {
 #[test]
 fn reader_root_paths() {
     same_types!(par1, reader;
-        BloomFilterLoader, ColumnCondition, ColumnSelector, Columns, DynamicCondition, FetchId,
-        FetchPolicy, FieldMatching, Filter, FilterOrder, FloatCompareMode, FooterMode,
-        FooterOptions, GroupRows, IndexErrorPolicy, IoBudget, IoFetch, IoHints, IoIntent,
-        IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
+        BloomFilterLoader, ColumnCondition, ColumnSelector, Columns, DynamicCondition,
+        DynamicSnapshot, FetchId, FetchPolicy, FieldMatching, Filter, FilterOrder, FloatCompareMode,
+        FooterMode, FooterOptions, GroupRows, IndexErrorPolicy, IoBudget, IoFetch, IoHints,
+        IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
         PageIndexKind, PageIndexLoader, PageIndexPolicy, ParquetError, ParquetFile, ParquetFooter,
         ParquetScan, Predicate, PredicateSemantics, PruningOptions, RangeKind, RequestId, Rows,
         RowsBuilder, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions, SkipReason,

@@ -175,10 +175,12 @@ fn get_or_build_dict_mask(
     if dictionary.is_filter_disabled() {
         return Ok(None);
     }
-    if let Some(filter_state) = dictionary.filter_state()
-        && let Some(cached) = filter_state.cache.get(key)
-    {
-        return Ok(Some(Arc::clone(cached)));
+    if let Some(filter_state) = dictionary.filter_state_mut() {
+        if let Some(cached) = filter_state.cache.get(key) {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        // A dynamic filter at a new generation: its older masks are dead.
+        filter_state.evict_superseded(key);
     }
 
     let skip_large_dict =

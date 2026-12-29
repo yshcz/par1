@@ -1023,8 +1023,11 @@ impl StaticDynamicFilter {
 }
 
 impl DynamicFilter for StaticDynamicFilter {
-    fn current(&self) -> Option<Predicate> {
-        self.pred.clone()
+    fn snapshot(&self) -> par1_arrow::reader::DynamicSnapshot {
+        par1_arrow::reader::DynamicSnapshot::new(
+            self.generation.load(Ordering::Acquire),
+            self.pred.clone(),
+        )
     }
 
     fn generation(&self) -> u64 {

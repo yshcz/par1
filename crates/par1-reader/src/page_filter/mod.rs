@@ -102,7 +102,8 @@ pub(crate) struct PredFilterCtl<'a> {
     /// filter needs its values).
     pub(crate) exclusive_filter_only: bool,
     /// Optional dictionary-cache offload parameters (`None` disables dictionary
-    /// offload, e.g. for dynamic filters or when dictionary pruning is off).
+    /// offload, e.g. for nullability-only predicates or when dictionary pruning
+    /// is off).
     pub(crate) dict: Option<DictFilterCtl<'a>>,
 }
 

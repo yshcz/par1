@@ -111,7 +111,9 @@ fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
 
 use crate::file::{PageIndexProvider, ParquetFile, SharedPageIndex};
 use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg, FloatOrder};
-use crate::filter::{ColumnSelector, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue};
+use crate::filter::{
+    ColumnSelector, DynamicFilter, DynamicSnapshot, Filter, FilterOrder, Predicate, ScalarValue,
+};
 use crate::settings::{Columns, SchemaOptions, Utf8Mode};
 
 #[derive(Debug, Default)]
@@ -156,30 +158,42 @@ impl PageIndexProvider for TestPageIndex {
 
 struct TestDynamicFilter {
     generation: AtomicU64,
-    pred: Mutex<Option<Predicate>>,
+    state: Mutex<(Option<Predicate>, bool)>,
 }
 
 impl TestDynamicFilter {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             generation: AtomicU64::new(0),
-            pred: Mutex::new(None),
+            state: Mutex::new((None, false)),
         })
     }
 
     fn update(&self, pred: Predicate) {
-        *self.pred.lock().unwrap() = Some(pred);
+        self.update_with_null_allowed(pred, false);
+    }
+
+    fn update_with_null_allowed(&self, pred: Predicate, null_allowed: bool) {
+        // Bump under the lock so `snapshot` never pairs a stale generation
+        // with the new predicate or null_allowed flag.
+        let mut slot = self.state.lock().unwrap();
+        *slot = (Some(pred), null_allowed);
         self.generation.fetch_add(1, AtomicOrdering::Release);
     }
 }
 
 impl DynamicFilter for TestDynamicFilter {
-    fn generation(&self) -> u64 {
-        self.generation.load(AtomicOrdering::Acquire)
+    fn snapshot(&self) -> DynamicSnapshot {
+        let state = self.state.lock().unwrap();
+        DynamicSnapshot::new(
+            self.generation.load(AtomicOrdering::Acquire),
+            state.0.clone(),
+        )
+        .with_null_allowed(state.1)
     }
 
-    fn current(&self) -> Option<Predicate> {
-        self.pred.lock().unwrap().clone()
+    fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
     }
 }
 
@@ -5119,14 +5133,14 @@ fn page_index_partial_selection_edge_cases() {
     // 6. Dynamic filters remain conservatively unproved (`partial_selection = None`).
     struct ConstDynamic;
     impl crate::filter::DynamicFilter for ConstDynamic {
-        fn generation(&self) -> u64 {
-            1
-        }
-        fn current(&self) -> Option<Predicate> {
-            Some(Predicate::Range {
-                lower: Some((ScalarValue::Int64(10), true)),
-                upper: None,
-            })
+        fn snapshot(&self) -> DynamicSnapshot {
+            DynamicSnapshot::new(
+                1,
+                Some(Predicate::Range {
+                    lower: Some((ScalarValue::Int64(10), true)),
+                    upper: None,
+                }),
+            )
         }
     }
     let dyn_res = run(
@@ -6217,11 +6231,8 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     //    3-way static + dyn1 + dyn2 disjointness returns `DynamicExcluded`.
     struct BoxDyn(Mutex<Option<Predicate>>);
     impl DynamicFilter for BoxDyn {
-        fn generation(&self) -> u64 {
-            1
-        }
-        fn current(&self) -> Option<Predicate> {
-            self.0.lock().unwrap().clone()
+        fn snapshot(&self) -> DynamicSnapshot {
+            DynamicSnapshot::new(1, self.0.lock().unwrap().clone())
         }
     }
     let dyn1 = Arc::new(BoxDyn(Mutex::new(Some(Predicate::In(Arc::from([
@@ -7309,4 +7320,342 @@ fn ieee_total_order_omitted_nan_count_never_infers_nan_free_under_total_order() 
         page_res_1e308.partial_selection,
         Some(crate::selection::RowSelection::all(8))
     );
+}
+
+#[test]
+fn dynamic_filter_null_allowed_pruning_soundness() {
+    use crate::file::footer::RowGroupChunkCache;
+    use crate::selection::RowSelection;
+    use par1_format::bloom_filter::Sbbf;
+    use par1_kernel::bloom::hash_bytes;
+
+    // 1. Row-group statistics pruning:
+    //    RG 0: all-null (null_count = 10, no min/max)
+    //    RG 1: mixed nulls + out-of-range values [50, 100] (null_count = 2)
+    //    RG 2: unknown null_count + out-of-range values [50, 100]
+    //    RG 3: zero nulls + out-of-range values [50, 100] (null_count = 0)
+    let schema = schema_with_fields(vec![prim_field(
+        "x",
+        PhysicalType::INT32,
+        None,
+        None,
+        None,
+        None,
+    )]);
+    let orders = FileProperties::column_orders_for(&schema);
+    let make_rg = |stats: Statistics, bloom_offset: Option<i64>| {
+        let mut chunk = chunk_with_stats(10, Some(stats));
+        chunk.set_bloom_filter_offset(bloom_offset);
+        let mut rg = RowGroupMetadata::from_columns([chunk]);
+        rg.set_num_rows(10);
+        rg
+    };
+    let sv = |v: i32| StatValue::from_vec(v.to_le_bytes().to_vec());
+    let stats_rg = vec![
+        make_rg(Statistics::new(None, None).with_null_count(Some(10)), None),
+        make_rg(
+            Statistics::new(Some(sv(50)), Some(sv(100))).with_null_count(Some(2)),
+            Some(64),
+        ),
+        make_rg(Statistics::new(Some(sv(50)), Some(sv(100))), Some(64)),
+        make_rg(
+            Statistics::new(Some(sv(50)), Some(sv(100))).with_null_count(Some(0)),
+            Some(64),
+        ),
+    ];
+    let meta = make_reader_metadata(
+        Arc::clone(&schema),
+        Some("par1"),
+        Some(orders),
+        stats_rg,
+        SchemaOptions::default(),
+    );
+    let parquet = meta.footer_view();
+    let mut rg_chunks = RowGroupChunkCache::new();
+
+    let dyn_src = TestDynamicFilter::new();
+    let lt_10 = Predicate::Range {
+        lower: None,
+        upper: Some((ScalarValue::Int32(10), false)),
+    };
+    dyn_src.update_with_null_allowed(lt_10.clone(), true);
+    let compiled = compile_for_meta(
+        &meta,
+        &[Filter::dynamic(
+            ColumnSelector::Name("x".into()),
+            Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
+        )],
+        false,
+    );
+
+    // TopK `x ASC NULLS FIRST`: only RG 3 (proven zero nulls) may be pruned.
+    for rg_idx in 0..3 {
+        let res = prune_row_group(
+            parquet,
+            rg_idx,
+            &mut rg_chunks,
+            &compiled,
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+        .unwrap();
+        assert_eq!(
+            res.outcome,
+            RowGroupStatsOutcome::Partial,
+            "RG {rg_idx} must not be pruned when dynamic snapshot has null_allowed=true"
+        );
+    }
+    let rg3 = prune_row_group(
+        parquet,
+        3,
+        &mut rg_chunks,
+        &compiled,
+        StatisticsTrustPolicy::SpecCompliant,
+    )
+    .unwrap();
+    assert_eq!(rg3.outcome, RowGroupStatsOutcome::DynamicExcluded);
+
+    // Tighten null_allowed true -> false: all four RGs now prune cleanly.
+    dyn_src.update_with_null_allowed(lt_10, false);
+    for rg_idx in 0..4 {
+        let res = prune_row_group(
+            parquet,
+            rg_idx,
+            &mut rg_chunks,
+            &compiled,
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+        .unwrap();
+        assert_eq!(
+            res.outcome,
+            RowGroupStatsOutcome::DynamicExcluded,
+            "RG {rg_idx} must prune once null_allowed tightens to false"
+        );
+    }
+
+    // 2. Page-index pruning with dynamic null_allowed = true vs false.
+    //    2a) ColumnIndex WITH null_counts: all-null page 0 and mixed page 1 are
+    //        retained under null_allowed=true, while zero-null page 2 is skipped.
+    let pages_with_null_counts = vec![
+        TestPage {
+            null_page: true,
+            min: vec![],
+            max: vec![],
+            null_count: Some(4),
+            nan_count: None,
+            rows: 4,
+        },
+        TestPage {
+            null_page: false,
+            min: 50i32.to_le_bytes().to_vec(),
+            max: 100i32.to_le_bytes().to_vec(),
+            null_count: Some(1),
+            nan_count: None,
+            rows: 4,
+        },
+        TestPage {
+            null_page: false,
+            min: 50i32.to_le_bytes().to_vec(),
+            max: 100i32.to_le_bytes().to_vec(),
+            null_count: Some(0),
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    let (pi_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("x", PhysicalType::INT32, None, None, None, None),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &pages_with_null_counts,
+    );
+    let pi_dyn = TestDynamicFilter::new();
+    let lt_10 = Predicate::Range {
+        lower: None,
+        upper: Some((ScalarValue::Int32(10), false)),
+    };
+    pi_dyn.update_with_null_allowed(lt_10.clone(), true);
+    let pi_compiled = compile_for_meta(
+        &pi_meta,
+        &[Filter::dynamic(
+            ColumnSelector::Name("x".into()),
+            Arc::clone(&pi_dyn) as Arc<dyn DynamicFilter>,
+        )],
+        false,
+    );
+    let pi_allow_null =
+        super::page_index::prune_pages_attached(&pi_meta, 0, &pi_compiled, &[false], None, false);
+    match pi_allow_null {
+        super::page_index::PageIndexPruning::Selection {
+            selection,
+            pages_skipped,
+        } => {
+            assert_eq!(pages_skipped, 1);
+            assert_eq!(
+                selection,
+                RowSelection::from_ranges(12, std::iter::once(0..8))
+            );
+        }
+        other => panic!("expected pages 0..2 retained, got {other:?}"),
+    }
+
+    pi_dyn.update_with_null_allowed(lt_10.clone(), false);
+    assert_eq!(
+        super::page_index::prune_pages_attached(&pi_meta, 0, &pi_compiled, &[false], None, false),
+        super::page_index::PageIndexPruning::AllExcluded { by_dynamic: true }
+    );
+
+    //    2b) ColumnIndex WITHOUT null_counts: null_allowed=true must retain
+    //        all pages conservatively, while null_allowed=false prunes all.
+    let pages_without_null_counts = vec![
+        TestPage {
+            null_page: false,
+            min: 50i32.to_le_bytes().to_vec(),
+            max: 100i32.to_le_bytes().to_vec(),
+            null_count: None,
+            nan_count: None,
+            rows: 4,
+        },
+        TestPage {
+            null_page: false,
+            min: 50i32.to_le_bytes().to_vec(),
+            max: 100i32.to_le_bytes().to_vec(),
+            null_count: None,
+            nan_count: None,
+            rows: 4,
+        },
+    ];
+    let (pi_unk_meta, _, _) = build_single_leaf_page_index_meta(
+        prim_field("x", PhysicalType::INT32, None, None, None, None),
+        ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        SchemaOptions::default(),
+        BoundaryOrder::UNORDERED,
+        &pages_without_null_counts,
+    );
+    let pi_unk_dyn = TestDynamicFilter::new();
+    pi_unk_dyn.update_with_null_allowed(lt_10.clone(), true);
+    let pi_unk_compiled = compile_for_meta(
+        &pi_unk_meta,
+        &[Filter::dynamic(
+            ColumnSelector::Name("x".into()),
+            Arc::clone(&pi_unk_dyn) as Arc<dyn DynamicFilter>,
+        )],
+        false,
+    );
+    assert_eq!(
+        super::page_index::prune_pages_attached(
+            &pi_unk_meta,
+            0,
+            &pi_unk_compiled,
+            &[false],
+            None,
+            false
+        ),
+        super::page_index::PageIndexPruning::Selection {
+            selection: RowSelection::all(8),
+            pages_skipped: 0,
+        }
+    );
+    pi_unk_dyn.update_with_null_allowed(lt_10, false);
+    assert_eq!(
+        super::page_index::prune_pages_attached(
+            &pi_unk_meta,
+            0,
+            &pi_unk_compiled,
+            &[false],
+            None,
+            false
+        ),
+        super::page_index::PageIndexPruning::AllExcluded { by_dynamic: true }
+    );
+
+    // 3. Bloom filter pruning with dynamic Eq + null_allowed = true vs false.
+    let mut sbbf = Sbbf::new_with_ndv_fpp(100, 0.001).unwrap();
+    sbbf.insert_hash(hash_bytes(&50i32.to_le_bytes()));
+    let mut by_leaf = HashMap::new();
+    by_leaf.insert(0usize, sbbf);
+
+    let bloom_dyn = TestDynamicFilter::new();
+    let eq_missing = Predicate::Eq(ScalarValue::Int32(777));
+    bloom_dyn.update_with_null_allowed(eq_missing.clone(), true);
+    let bloom_compiled = compile_for_meta(
+        &meta,
+        &[Filter::dynamic(
+            ColumnSelector::Name("x".into()),
+            Arc::clone(&bloom_dyn) as Arc<dyn DynamicFilter>,
+        )],
+        false,
+    );
+
+    // RG 1 (null_count = 2) and RG 2 (null_count = None): NOT eligible / Keep.
+    for rg_idx in [1usize, 2] {
+        assert!(
+            super::bloom::bloom_probe_targets(
+                parquet,
+                rg_idx,
+                &mut rg_chunks,
+                &bloom_compiled,
+                &[false],
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            super::bloom::probe_bloom(
+                parquet,
+                rg_idx,
+                &mut rg_chunks,
+                &bloom_compiled,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            super::bloom::BloomPruningResult::Keep
+        );
+    }
+    // RG 3 (null_count = 0): eligible and DynamicExcluded despite null_allowed.
+    assert_eq!(
+        super::bloom::bloom_probe_targets(
+            parquet,
+            3,
+            &mut rg_chunks,
+            &bloom_compiled,
+            &[false],
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+        .unwrap(),
+        vec![0]
+    );
+    assert_eq!(
+        super::bloom::probe_bloom(
+            parquet,
+            3,
+            &mut rg_chunks,
+            &bloom_compiled,
+            &[false],
+            &by_leaf,
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+        .unwrap(),
+        super::bloom::BloomPruningResult::DynamicExcluded
+    );
+
+    // Tightening null_allowed true -> false makes RG 1 and RG 2 bloom-prunable.
+    bloom_dyn.update_with_null_allowed(eq_missing, false);
+    for rg_idx in [1usize, 2, 3] {
+        assert_eq!(
+            super::bloom::probe_bloom(
+                parquet,
+                rg_idx,
+                &mut rg_chunks,
+                &bloom_compiled,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            super::bloom::BloomPruningResult::DynamicExcluded
+        );
+    }
 }

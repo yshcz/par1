@@ -2921,18 +2921,23 @@ impl MutableDynamicPred {
     }
 
     fn tighten(&self, pred: Predicate) {
-        *self.pred.lock().unwrap() = Some(pred);
+        let mut slot = self.pred.lock().unwrap();
+        *slot = Some(pred);
         self.generation.fetch_add(1, Ordering::Release);
     }
 }
 
 impl DynamicFilter for MutableDynamicPred {
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+    fn snapshot(&self) -> par1_arrow::reader::DynamicSnapshot {
+        let pred = self.pred.lock().unwrap();
+        par1_arrow::reader::DynamicSnapshot::new(
+            self.generation.load(Ordering::Acquire),
+            pred.clone(),
+        )
     }
 
-    fn current(&self) -> Option<Predicate> {
-        self.pred.lock().unwrap().clone()
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 

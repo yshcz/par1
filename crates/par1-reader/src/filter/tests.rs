@@ -100,9 +100,9 @@ fn strings(values: &[Option<&str>]) -> IrColumn {
 fn eval_dynamic_snapshot(
     column: &IrColumn,
     filter: &FilterProg,
-    pred: Option<&Predicate>,
+    snapshot: &DynamicSnapshot,
 ) -> Result<BitBuf> {
-    let Some(snapshot) = filter.compile_dynamic_snapshot(pred)? else {
+    let Some(snapshot) = filter.compile_dynamic_snapshot(snapshot)? else {
         return Ok(bits(std::iter::repeat_n(true, column.len())));
     };
     filter_column(column, None, &snapshot)
@@ -1244,12 +1244,8 @@ struct StubDynamic {
 }
 
 impl DynamicFilter for StubDynamic {
-    fn generation(&self) -> u64 {
-        self.gen_num.load(Ordering::Relaxed)
-    }
-
-    fn current(&self) -> Option<Predicate> {
-        self.pred.clone()
+    fn snapshot(&self) -> DynamicSnapshot {
+        DynamicSnapshot::new(self.gen_num.load(Ordering::Relaxed), self.pred.clone())
     }
 }
 
@@ -1450,23 +1446,29 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         panic!("expected Column filter at index 3");
     }
 
-    // Dynamic snapshot evaluation: None passes all; Some(Eq(2)) rejects NULLs (no null_allowed).
+    // Dynamic snapshot evaluation: None passes all, NULL rows included, even
+    // when `null_allowed` is unset.
+    let dynamic = &compiled.filters()[2];
     assert_eq!(
-        bools(&eval_dynamic_snapshot(&x, &compiled.filters()[2], None).unwrap()),
+        bools(&eval_dynamic_snapshot(&x, dynamic, &DynamicSnapshot::new(0, None)).unwrap()),
         vec![true, true, true, true]
     );
+    // Some(Eq(2)) rejects NULLs without `null_allowed`.
+    let snapshot = dyn_source.snapshot();
+    assert!(!snapshot.null_allowed);
     assert_eq!(
-        bools(
-            &eval_dynamic_snapshot(&x, &compiled.filters()[2], dyn_source.current().as_ref())
-                .unwrap()
-        ),
+        bools(&eval_dynamic_snapshot(&x, dynamic, &snapshot).unwrap()),
         vec![true, false, false, false]
     );
-    // Dynamic IsNull still passes NULLs!
+    // With `null_allowed` (top-K over `NULLS FIRST`) NULL rows pass as well.
     assert_eq!(
-        bools(
-            &eval_dynamic_snapshot(&x, &compiled.filters()[2], Some(&Predicate::IsNull)).unwrap()
-        ),
+        bools(&eval_dynamic_snapshot(&x, dynamic, &snapshot.with_null_allowed(true)).unwrap()),
+        vec![true, false, true, false]
+    );
+    // Dynamic IsNull still passes NULLs!
+    let is_null = DynamicSnapshot::new(1, Some(Predicate::IsNull));
+    assert_eq!(
+        bools(&eval_dynamic_snapshot(&x, dynamic, &is_null).unwrap()),
         vec![false, false, true, false]
     );
 }
@@ -3324,11 +3326,8 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     // 4. Filter::Dynamic & Filter::Column compile to VirtualDynamic / VirtualColumn.
     struct EmptyDyn;
     impl DynamicFilter for EmptyDyn {
-        fn generation(&self) -> u64 {
-            0
-        }
-        fn current(&self) -> Option<Predicate> {
-            None
+        fn snapshot(&self) -> DynamicSnapshot {
+            DynamicSnapshot::new(0, None)
         }
     }
     let dyn_and_col = FilterPlan::compile(

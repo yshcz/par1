@@ -384,14 +384,22 @@ fn eval_filter(
             }
             Ok(out)
         }
-        Filter::Dynamic(cond) => match cond.source.current() {
-            None => Ok(vec![true; full_batch.num_rows()]),
-            Some(predicate) => {
-                let (array, ancestor_nulls) =
-                    resolve_target_array(metadata, full_batch, &cond.column)?;
-                eval_predicate_on_array(array.as_ref(), ancestor_nulls.as_ref(), &predicate, false)
+        Filter::Dynamic(cond) => {
+            let snapshot = cond.source.snapshot();
+            match &snapshot.pred {
+                None => Ok(vec![true; full_batch.num_rows()]),
+                Some(predicate) => {
+                    let (array, ancestor_nulls) =
+                        resolve_target_array(metadata, full_batch, &cond.column)?;
+                    eval_predicate_on_array(
+                        array.as_ref(),
+                        ancestor_nulls.as_ref(),
+                        predicate,
+                        snapshot.null_allowed,
+                    )
+                }
             }
-        },
+        }
         Filter::Batch {
             columns,
             filter: evaluator,

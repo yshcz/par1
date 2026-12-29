@@ -1129,7 +1129,8 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use crate::file::ParquetFile;
     use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
-        ColumnFilter, ColumnSelector, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue,
+        ColumnFilter, ColumnSelector, DynamicFilter, DynamicSnapshot, Filter, FilterOrder,
+        Predicate, ScalarValue,
     };
     use crate::settings::Columns;
     use crate::settings::OpenOptions;
@@ -1149,11 +1150,8 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
 
     struct StubDyn(AtomicU64);
     impl DynamicFilter for StubDyn {
-        fn generation(&self) -> u64 {
-            self.0.load(Ordering::SeqCst)
-        }
-        fn current(&self) -> Option<Predicate> {
-            None
+        fn snapshot(&self) -> DynamicSnapshot {
+            DynamicSnapshot::new(self.0.load(Ordering::SeqCst), None)
         }
     }
 

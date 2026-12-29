@@ -286,14 +286,14 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk, ColumnFilter, Columns,
-    CompiledCondition, DynamicCondition, DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder,
-    FooterMode, FooterOptions, GroupRows, IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch,
-    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
-    PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter,
-    ParquetReader, ParquetScan, PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder,
-    ScanMetrics, ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex, SkipReason,
-    SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
-    check_bloom_filter, geography_bbox_may_intersect, geometry_bbox_may_intersect,
+    CompiledCondition, DynamicCondition, DynamicFilter, DynamicSnapshot, FetchId, FetchPolicy,
+    Filter, FilterOrder, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy, IntoGroupRows,
+    IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader,
+    OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile,
+    ParquetFooter, ParquetReader, ParquetScan, PruningOptions, RangeKind, RequestId, RowGroup,
+    Rows, RowsBuilder, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex,
+    SkipReason, SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode,
+    VirtualColumn, check_bloom_filter, geography_bbox_may_intersect, geometry_bbox_may_intersect,
     prune_row_groups_by_bbox, row_group_may_match_bbox,
 };
 
@@ -529,7 +529,15 @@ mod reader_tests {
         let _: Option<IoFuture<u64>> = None;
 
         // Filters and pruning.
-        let _: Option<(ColumnSelector, Predicate, ColumnCondition, ScalarValue)> = None;
+        let _: Option<(
+            ColumnSelector,
+            Predicate,
+            ColumnCondition,
+            ScalarValue,
+            DynamicSnapshot,
+        )> = None;
+        let _: fn(u64, Option<Predicate>) -> DynamicSnapshot = DynamicSnapshot::new;
+        let _: fn(DynamicSnapshot, bool) -> DynamicSnapshot = DynamicSnapshot::with_null_allowed;
         let _: fn(&ir::IrType, &Predicate, bool) -> Result<CompiledCondition> =
             CompiledCondition::compile;
         let _: fn(&CompiledCondition) -> bool = CompiledCondition::passes_null;
