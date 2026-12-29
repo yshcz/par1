@@ -110,7 +110,7 @@ fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
 }
 
 use crate::file::{PageIndexProvider, ParquetFile, SharedPageIndex};
-use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg};
+use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg, FloatOrder};
 use crate::filter::{ColumnSelector, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue};
 use crate::settings::{Columns, SchemaOptions, Utf8Mode};
 
@@ -6440,4 +6440,873 @@ fn nullable_corrupt_null_and_nan_counts_fail_closed() {
         assert!(p.min.is_none(), "page {page_idx}");
         assert!(p.max.is_none(), "page {page_idx}");
     }
+}
+
+#[test]
+fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
+    use super::trust::{ResolvedStats, StatValueRef};
+    use crate::file::footer::RowGroupChunkCache;
+    use crate::filter::compile::{compile_pred_with_semantics, resolve_target};
+    use par1_format::bloom_filter::Sbbf;
+    use par1_kernel::bloom::hash_bytes;
+
+    let f64_col: SchemaType = SchemaType::primitive_builder("x", PhysicalType::DOUBLE)
+        .with_repetition(Repetition::OPTIONAL)
+        .build()
+        .unwrap()
+        .into();
+    let f32_col: SchemaType = SchemaType::primitive_builder("y", PhysicalType::FLOAT)
+        .with_repetition(Repetition::OPTIONAL)
+        .build()
+        .unwrap()
+        .into();
+    let f16_col: SchemaType =
+        SchemaType::primitive_builder("z", PhysicalType::FIXED_LEN_BYTE_ARRAY)
+            .with_repetition(Repetition::OPTIONAL)
+            .with_length(2)
+            .with_logical_type(LogicalType::Float16)
+            .build()
+            .unwrap()
+            .into();
+    let schema = SchemaDescriptor::new(
+        SchemaType::group_builder("root")
+            .with_fields(vec![f64_col, f32_col, f16_col])
+            .build()
+            .unwrap(),
+    );
+    let mapping = par1_ir::schema::read::parquet_to_schema(
+        &schema,
+        None,
+        &par1_ir::schema::read::ReadSchemaOptions::default(),
+        None,
+    )
+    .unwrap();
+    let ctl = CompileCtl {
+        parquet_schema: &schema,
+        mapping: &mapping,
+        virtual_columns: &[],
+        utf8_replace: false,
+        semantics: Default::default(),
+    };
+    let t64 = resolve_target(&ctl, &ColumnSelector::Name("x".into())).unwrap();
+    let t32 = resolve_target(&ctl, &ColumnSelector::Name("y".into())).unwrap();
+    let t16 = resolve_target(&ctl, &ColumnSelector::Name("z".into())).unwrap();
+
+    let stats_f64 = |min: f64, max: f64, nan_count: Option<u64>, all_nans: bool| ResolvedStats {
+        num_values: Some(10),
+        null_count: Some(0),
+        all_null: false,
+        nan_count,
+        all_non_null_are_nan: all_nans,
+        min: (!all_nans).then_some(StatValueRef::Float64(min)),
+        max: (!all_nans).then_some(StatValueRef::Float64(max)),
+        converter_min: (!all_nans).then_some(StatValueRef::Float64(min)),
+        converter_max: (!all_nans).then_some(StatValueRef::Float64(max)),
+        min_synthesized: false,
+        max_synthesized: false,
+        geo_stats: None,
+    };
+    let eval = |mode: FloatOrder, pred: &Predicate, st: &ResolvedStats<'_>| {
+        let compiled = compile_pred_with_semantics(
+            &t64,
+            schema.column(0),
+            false,
+            mode.semantics(),
+            pred,
+            false,
+        )
+        .unwrap();
+        prune_stats_pred(&compiled, st)
+    };
+
+    // Row 1: Finite Eq(v) / In(S) -> AllExcluded sound without nan_count in ALL 3 modes;
+    // AllMatched requires nan_count == Some(0).
+    let eq_100 = Predicate::Eq(ScalarValue::Float64(100.0));
+    let in_100 = Predicate::In(Arc::from([
+        ScalarValue::Float64(100.0),
+        ScalarValue::Float64(200.0),
+    ]));
+    let eq_42 = Predicate::Eq(ScalarValue::Float64(42.0));
+    for mode in [
+        FloatOrder::Ieee,
+        FloatOrder::TotalOrder,
+        FloatOrder::NanGreatest,
+    ] {
+        for pred in [&eq_100, &in_100] {
+            assert_eq!(
+                eval(mode, pred, &stats_f64(10.0, 50.0, None, false)),
+                PruningResult::AllExcluded
+            );
+            assert_eq!(
+                eval(mode, pred, &stats_f64(10.0, 50.0, Some(3), false)),
+                PruningResult::AllExcluded
+            );
+            assert_eq!(
+                eval(mode, pred, &stats_f64(0.0, 0.0, Some(10), true)),
+                PruningResult::AllExcluded
+            );
+        }
+        assert_eq!(
+            eval(mode, &eq_42, &stats_f64(42.0, 42.0, None, false)),
+            PruningResult::Partial
+        );
+        assert_eq!(
+            eval(mode, &eq_42, &stats_f64(42.0, 42.0, Some(0), false)),
+            PruningResult::AllMatched
+        );
+    }
+
+    // Row 2: Finite NotEq(v) / NotIn(S) -> AllMatched sound without nan_count in ALL 3 modes;
+    // AllExcluded requires nan_count == Some(0).
+    let neq_100 = Predicate::NotEq(ScalarValue::Float64(100.0));
+    let neq_42 = Predicate::NotEq(ScalarValue::Float64(42.0));
+    for mode in [
+        FloatOrder::Ieee,
+        FloatOrder::TotalOrder,
+        FloatOrder::NanGreatest,
+    ] {
+        assert_eq!(
+            eval(mode, &neq_100, &stats_f64(10.0, 50.0, None, false)),
+            PruningResult::AllMatched
+        );
+        assert_eq!(
+            eval(mode, &neq_42, &stats_f64(42.0, 42.0, None, false)),
+            PruningResult::Partial
+        );
+        assert_eq!(
+            eval(mode, &neq_42, &stats_f64(42.0, 42.0, Some(0), false)),
+            PruningResult::AllExcluded
+        );
+    }
+
+    // Row 3: Bounded 2-sided Range [lo, hi] -> AllExcluded sound without nan_count in ALL 3 modes!
+    let between = Predicate::Range {
+        lower: Some((ScalarValue::Float64(100.0), true)),
+        upper: Some((ScalarValue::Float64(200.0), true)),
+    };
+    let inside = Predicate::Range {
+        lower: Some((ScalarValue::Float64(0.0), true)),
+        upper: Some((ScalarValue::Float64(100.0), true)),
+    };
+    for mode in [
+        FloatOrder::Ieee,
+        FloatOrder::TotalOrder,
+        FloatOrder::NanGreatest,
+    ] {
+        assert_eq!(
+            eval(mode, &between, &stats_f64(10.0, 50.0, None, false)),
+            PruningResult::AllExcluded
+        );
+        assert_eq!(
+            eval(mode, &between, &stats_f64(10.0, 50.0, Some(2), false)),
+            PruningResult::AllExcluded
+        );
+        assert_eq!(
+            eval(mode, &inside, &stats_f64(10.0, 50.0, None, false)),
+            PruningResult::Partial
+        );
+        assert_eq!(
+            eval(mode, &inside, &stats_f64(10.0, 50.0, Some(0), false)),
+            PruningResult::AllMatched
+        );
+    }
+
+    // Row 4: Lower-only x >= 100.0 (excluded finites: [10, 50]; matched finites: [150, 200]).
+    let ge_100 = Predicate::Range {
+        lower: Some((ScalarValue::Float64(100.0), true)),
+        upper: None,
+    };
+    assert_eq!(
+        eval(
+            FloatOrder::Ieee,
+            &ge_100,
+            &stats_f64(10.0, 50.0, None, false)
+        ),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::Ieee,
+            &ge_100,
+            &stats_f64(150.0, 200.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::Ieee,
+            &ge_100,
+            &stats_f64(150.0, 200.0, Some(0), false)
+        ),
+        PruningResult::AllMatched
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &ge_100,
+            &stats_f64(10.0, 50.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &ge_100,
+            &stats_f64(10.0, 50.0, Some(0), false)
+        ),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &ge_100,
+            &stats_f64(150.0, 200.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &ge_100,
+            &stats_f64(150.0, 200.0, Some(0), false)
+        ),
+        PruningResult::AllMatched
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &ge_100,
+            &stats_f64(10.0, 50.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &ge_100,
+            &stats_f64(10.0, 50.0, Some(0), false)
+        ),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &ge_100,
+            &stats_f64(150.0, 200.0, None, false)
+        ),
+        PruningResult::AllMatched
+    );
+
+    // Row 5: Upper-only x <= 1e308 (including the [42.0, +NaN] case!).
+    let le_1e308 = Predicate::Range {
+        lower: None,
+        upper: Some((ScalarValue::Float64(1e308), true)),
+    };
+    let le_5 = Predicate::Range {
+        lower: None,
+        upper: Some((ScalarValue::Float64(5.0), true)),
+    };
+    assert_eq!(
+        eval(FloatOrder::Ieee, &le_5, &stats_f64(10.0, 50.0, None, false)),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::Ieee,
+            &le_1e308,
+            &stats_f64(42.0, 42.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::Ieee,
+            &le_1e308,
+            &stats_f64(42.0, 42.0, Some(0), false)
+        ),
+        PruningResult::AllMatched
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &le_5,
+            &stats_f64(10.0, 50.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &le_5,
+            &stats_f64(10.0, 50.0, Some(0), false)
+        ),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &le_1e308,
+            &stats_f64(42.0, 42.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &le_1e308,
+            &stats_f64(42.0, 42.0, Some(1), false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &le_1e308,
+            &stats_f64(42.0, 42.0, Some(0), false)
+        ),
+        PruningResult::AllMatched
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &le_5,
+            &stats_f64(10.0, 50.0, None, false)
+        ),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &le_1e308,
+            &stats_f64(42.0, 42.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &le_1e308,
+            &stats_f64(42.0, 42.0, Some(0), false)
+        ),
+        PruningResult::AllMatched
+    );
+
+    // Row 6 & 7: Eq(NaN) and NotEq(NaN).
+    let eq_nan = Predicate::Eq(ScalarValue::Float64(f64::NAN));
+    let neq_nan = Predicate::NotEq(ScalarValue::Float64(f64::NAN));
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &eq_nan,
+            &stats_f64(1.0, 2.0, Some(0), false)
+        ),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &eq_nan,
+            &stats_f64(1.0, 2.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &eq_nan,
+            &stats_f64(0.0, 0.0, Some(10), true)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &neq_nan,
+            &stats_f64(1.0, 2.0, Some(0), false)
+        ),
+        PruningResult::AllMatched
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &neq_nan,
+            &stats_f64(0.0, 0.0, Some(10), true)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &eq_nan,
+            &stats_f64(1.0, 2.0, Some(0), false)
+        ),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &eq_nan,
+            &stats_f64(0.0, 0.0, Some(10), true)
+        ),
+        PruningResult::AllMatched
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &neq_nan,
+            &stats_f64(1.0, 2.0, Some(0), false)
+        ),
+        PruningResult::AllMatched
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &neq_nan,
+            &stats_f64(0.0, 0.0, Some(10), true)
+        ),
+        PruningResult::AllExcluded
+    );
+
+    // Row 8: In([100.0, NaN]) / NotIn([100.0, NaN]).
+    let in_with_nan = Predicate::In(Arc::from([
+        ScalarValue::Float64(100.0),
+        ScalarValue::Float64(f64::NAN),
+    ]));
+    let not_in_with_nan = Predicate::NotIn(Arc::from([
+        ScalarValue::Float64(100.0),
+        ScalarValue::Float64(f64::NAN),
+    ]));
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &in_with_nan,
+            &stats_f64(1.0, 2.0, Some(0), false)
+        ),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::TotalOrder,
+            &in_with_nan,
+            &stats_f64(1.0, 2.0, None, false)
+        ),
+        PruningResult::Partial
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &in_with_nan,
+            &stats_f64(100.0, 100.0, None, false)
+        ),
+        PruningResult::AllMatched
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &not_in_with_nan,
+            &stats_f64(100.0, 100.0, None, false)
+        ),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        eval(
+            FloatOrder::NanGreatest,
+            &not_in_with_nan,
+            &stats_f64(1.0, 2.0, Some(0), false)
+        ),
+        PruningResult::AllMatched
+    );
+
+    // Row 9: NaN-bounded Ranges under TotalOrder (f32 and f16 too).
+    let gt_pos_inf_f32 = compile_pred_with_semantics(
+        &t32,
+        schema.column(1),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::Range {
+            lower: Some((ScalarValue::Float32(f32::INFINITY), false)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    let f32_no_nan = ResolvedStats {
+        num_values: Some(4),
+        null_count: Some(0),
+        all_null: false,
+        nan_count: Some(0),
+        all_non_null_are_nan: false,
+        min: Some(StatValueRef::Float32(-1.0)),
+        max: Some(StatValueRef::Float32(f32::INFINITY)),
+        converter_min: Some(StatValueRef::Float32(-1.0)),
+        converter_max: Some(StatValueRef::Float32(f32::INFINITY)),
+        min_synthesized: false,
+        max_synthesized: false,
+        geo_stats: None,
+    };
+    let f32_maybe_nan = ResolvedStats {
+        nan_count: None,
+        ..f32_no_nan
+    };
+    assert_eq!(
+        prune_stats_pred(&gt_pos_inf_f32, &f32_no_nan),
+        PruningResult::AllExcluded
+    );
+    assert_eq!(
+        prune_stats_pred(&gt_pos_inf_f32, &f32_maybe_nan),
+        PruningResult::Partial
+    );
+
+    let lt_pos_nan_f16 = compile_pred_with_semantics(
+        &t16,
+        schema.column(2),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::Range {
+            lower: None,
+            upper: Some((
+                ScalarValue::Bytes(Bytes::copy_from_slice(
+                    &F16::from_bits(0x7e01).to_le_bytes(),
+                )),
+                false,
+            )),
+        },
+        false,
+    )
+    .unwrap();
+    let f16_no_nan = ResolvedStats {
+        num_values: Some(4),
+        null_count: Some(0),
+        all_null: false,
+        nan_count: Some(0),
+        all_non_null_are_nan: false,
+        min: Some(StatValueRef::Float16(F16::from_f64(-1.0))),
+        max: Some(StatValueRef::Float16(F16::from_f64(1.0))),
+        converter_min: Some(StatValueRef::Float16(F16::from_f64(-1.0))),
+        converter_max: Some(StatValueRef::Float16(F16::from_f64(1.0))),
+        min_synthesized: false,
+        max_synthesized: false,
+        geo_stats: None,
+    };
+    let f16_maybe_nan = ResolvedStats {
+        nan_count: None,
+        ..f16_no_nan
+    };
+    assert_eq!(
+        prune_stats_pred(&lt_pos_nan_f16, &f16_no_nan),
+        PruningResult::AllMatched
+    );
+    assert_eq!(
+        prune_stats_pred(&lt_pos_nan_f16, &f16_maybe_nan),
+        PruningResult::Partial
+    );
+
+    // Bloom filter soundness across all 3 modes: finite Eq/In (±0.0 included) prunes;
+    // Eq(NaN) / In([1.0, NaN]) never prunes.
+    let mut sbbf = Sbbf::new_with_ndv_fpp(16, 0.01).unwrap();
+    sbbf.insert_hash(hash_bytes(&(-0.0f64).to_le_bytes()));
+    sbbf.insert_hash(hash_bytes(&42.0f64.to_le_bytes()));
+    let mut rg = RowGroupMetadata::from_columns([
+        {
+            let mut c = ColumnChunkMetadata::new();
+            c.set_num_values(2);
+            c.set_bloom_filter_offset(Some(100));
+            c.set_bloom_filter_length(Some(64));
+            c
+        },
+        ColumnChunkMetadata::new(),
+        ColumnChunkMetadata::new(),
+    ]);
+    rg.set_num_rows(2);
+    let meta = make_reader_metadata(
+        Arc::new(schema.clone()),
+        Some("par1"),
+        Some(vec![
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+        ]),
+        vec![rg],
+        SchemaOptions::default(),
+    );
+    let parquet = meta.footer_view();
+    let mut rg_chunks = RowGroupChunkCache::new();
+    let mut by_leaf = HashMap::new();
+    by_leaf.insert(0usize, sbbf);
+
+    for mode in [
+        FloatOrder::Ieee,
+        FloatOrder::TotalOrder,
+        FloatOrder::NanGreatest,
+    ] {
+        let mctl = CompileCtl {
+            semantics: mode.semantics(),
+            ..ctl
+        };
+        // +0.0 hits because -0.0 was inserted (dual probe).
+        let plan_zero = FilterPlan::compile(
+            &mctl,
+            &[Filter::pred(
+                ColumnSelector::Name("x".into()),
+                Predicate::Eq(ScalarValue::Float64(0.0)),
+            )],
+            FilterOrder::Fixed,
+        )
+        .unwrap();
+        assert_eq!(
+            super::bloom::probe_bloom(
+                parquet,
+                0,
+                &mut rg_chunks,
+                &plan_zero,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            super::bloom::BloomPruningResult::Keep
+        );
+        // 999.0 misses -> Excluded in all 3 modes.
+        let plan_miss = FilterPlan::compile(
+            &mctl,
+            &[Filter::pred(
+                ColumnSelector::Name("x".into()),
+                Predicate::Eq(ScalarValue::Float64(999.0)),
+            )],
+            FilterOrder::Fixed,
+        )
+        .unwrap();
+        assert_eq!(
+            super::bloom::probe_bloom(
+                parquet,
+                0,
+                &mut rg_chunks,
+                &plan_miss,
+                &[false],
+                &by_leaf,
+                StatisticsTrustPolicy::SpecCompliant,
+            )
+            .unwrap(),
+            super::bloom::BloomPruningResult::Excluded
+        );
+        // Eq(NaN) and In([999.0, NaN]) must NOT be bloom-pruned in TotalOrder or NanGreatest.
+        if mode != FloatOrder::Ieee {
+            for pred in [
+                Predicate::Eq(ScalarValue::Float64(f64::NAN)),
+                Predicate::In(Arc::from([
+                    ScalarValue::Float64(999.0),
+                    ScalarValue::Float64(f64::NAN),
+                ])),
+            ] {
+                let plan_nan = FilterPlan::compile(
+                    &mctl,
+                    &[Filter::pred(ColumnSelector::Name("x".into()), pred)],
+                    FilterOrder::Fixed,
+                )
+                .unwrap();
+                assert!(
+                    super::bloom::bloom_probe_targets(
+                        parquet,
+                        0,
+                        &mut rg_chunks,
+                        &plan_nan,
+                        &[false],
+                        StatisticsTrustPolicy::SpecCompliant,
+                    )
+                    .unwrap()
+                    .is_empty(),
+                    "NaN Eq/In must disable bloom targets in {mode:?}"
+                );
+                assert_eq!(
+                    super::bloom::probe_bloom(
+                        parquet,
+                        0,
+                        &mut rg_chunks,
+                        &plan_nan,
+                        &[false],
+                        &by_leaf,
+                        StatisticsTrustPolicy::SpecCompliant,
+                    )
+                    .unwrap(),
+                    super::bloom::BloomPruningResult::Keep,
+                    "NaN Eq/In must never bloom-prune in {mode:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ieee_total_order_omitted_nan_count_never_infers_nan_free_under_total_order() {
+    use crate::file::footer::RowGroupChunkCache;
+
+    let schema = schema_with_fields(vec![prim_field(
+        "f",
+        PhysicalType::DOUBLE,
+        None,
+        None,
+        None,
+        None,
+    )]);
+
+    // RG 0: min = max = 42.0, null_count = 0, nan_count omitted (e.g. mixed [42.0, +NaN]).
+    // RG 1: min = 1000.0, max = 2000.0, null_count = 0, nan_count omitted (e.g. [1000.0, -NaN]).
+    // RG 2: min = 1000.0, max = 2000.0, null_count = 0, explicit nan_count = 0.
+    let rg0_stats = Statistics::new(
+        Some(StatValue::from(42.0f64)),
+        Some(StatValue::from(42.0f64)),
+    )
+    .with_null_count(Some(0));
+    let rg1_stats = Statistics::new(
+        Some(StatValue::from(1000.0f64)),
+        Some(StatValue::from(2000.0f64)),
+    )
+    .with_null_count(Some(0));
+    let rg2_stats = Statistics::new(
+        Some(StatValue::from(1000.0f64)),
+        Some(StatValue::from(2000.0f64)),
+    )
+    .with_null_count(Some(0))
+    .with_nan_count(Some(0));
+
+    let mut cib = ColumnIndexBuilder::new(PhysicalType::DOUBLE);
+    // Page 0: [42.0, 42.0], nan_counts omitted.
+    cib.append(
+        false,
+        &42.0f64.to_le_bytes(),
+        &42.0f64.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    // Page 1: [1000.0, 2000.0], nan_counts omitted.
+    cib.append(
+        false,
+        &1000.0f64.to_le_bytes(),
+        &2000.0f64.to_le_bytes(),
+        Some(0),
+        None,
+    );
+    let mut oib = OffsetIndexBuilder::new();
+    oib.append(100, 64, 4, None);
+    oib.append(164, 64, 4, None);
+    let mut pi = TestPageIndex::default();
+    pi.col.insert((0, 0), Arc::new(cib.build().unwrap()));
+    pi.off.insert((0, 0), Arc::new(oib.build()));
+
+    let mut rg0 = RowGroupMetadata::from_columns([chunk_with_range(8, 100, 128, Some(rg0_stats))]);
+    rg0.set_num_rows(8);
+    let meta = make_reader_metadata(
+        schema,
+        Some("par1"),
+        Some(vec![ColumnOrder::IEEE_754_TOTAL_ORDER]),
+        vec![
+            rg0,
+            single_col_rg(4, Some(rg1_stats)),
+            single_col_rg(4, Some(rg2_stats)),
+        ],
+        SchemaOptions::default(),
+    )
+    .with_page_index(Arc::new(pi));
+
+    let ctl = CompileCtl {
+        parquet_schema: meta.parquet_schema(),
+        mapping: meta.leaf_mapping().mapping(),
+        virtual_columns: &[],
+        utf8_replace: false,
+        semantics: FloatOrder::TotalOrder.semantics(),
+    };
+
+    let parquet = meta.footer_view();
+    let mut rg_chunks = RowGroupChunkCache::new();
+
+    // 1. RG-level: f <= 1e308 on RG 0 ([42.0, 42.0], nan_count = None) MUST stay Partial
+    //    (never AllMatched, because +NaN may be present and fails <= 1e308).
+    let plan_le_1e308 = FilterPlan::compile(
+        &ctl,
+        &[Filter::pred(
+            ColumnSelector::Name("f".into()),
+            Predicate::Range {
+                lower: None,
+                upper: Some((ScalarValue::Float64(1e308), true)),
+            },
+        )],
+        FilterOrder::Fixed,
+    )
+    .unwrap();
+    let p_rg0 = prune_row_group(
+        parquet,
+        0,
+        &mut rg_chunks,
+        &plan_le_1e308,
+        StatisticsTrustPolicy::SpecCompliant,
+    )
+    .unwrap();
+    assert_eq!(p_rg0.outcome, RowGroupStatsOutcome::Partial);
+    assert_eq!(p_rg0.matched_filters, vec![false]);
+
+    // 2. RG-level: f <= 50.0 on RG 1 ([1000, 2000], nan_count = None) MUST stay Partial
+    //    (because -NaN may be present and passes <= 50.0), whereas RG 2 (nan_count = 0)
+    //    IS Excluded.
+    let plan_le_50 = FilterPlan::compile(
+        &ctl,
+        &[Filter::pred(
+            ColumnSelector::Name("f".into()),
+            Predicate::Range {
+                lower: None,
+                upper: Some((ScalarValue::Float64(50.0), true)),
+            },
+        )],
+        FilterOrder::Fixed,
+    )
+    .unwrap();
+    assert_eq!(
+        prune_row_group(
+            parquet,
+            1,
+            &mut rg_chunks,
+            &plan_le_50,
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+        .unwrap()
+        .outcome,
+        RowGroupStatsOutcome::Partial
+    );
+    assert_eq!(
+        prune_row_group(
+            parquet,
+            2,
+            &mut rg_chunks,
+            &plan_le_50,
+            StatisticsTrustPolicy::SpecCompliant,
+        )
+        .unwrap()
+        .outcome,
+        RowGroupStatsOutcome::Excluded
+    );
+
+    // 3. Page-index level: omitted ColumnIndex::nan_counts under IEEE_754_TOTAL_ORDER
+    //    MUST NOT prune page 1 ([1000, 2000]) for f <= 50.0 under TotalOrder, and MUST
+    //    keep page 0 ([42, 42]) partial for f <= 1e308 (partial_selection covers all rows).
+    assert_eq!(
+        super::page_index::prune_pages_attached(&meta, 0, &plan_le_50, &[false], None, false),
+        super::page_index::PageIndexPruning::Selection {
+            selection: crate::selection::RowSelection::all(8),
+            pages_skipped: 0,
+        }
+    );
+    let page_res_1e308 = super::page_index::prune_pages(
+        &meta,
+        meta.page_index().unwrap().as_ref(),
+        0,
+        &mut rg_chunks,
+        &plan_le_1e308,
+        &[false],
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        page_res_1e308.partial_selection,
+        Some(crate::selection::RowSelection::all(8))
+    );
 }

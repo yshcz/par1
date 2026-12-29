@@ -8,8 +8,8 @@ use super::geospatial::geospatial_stats_may_match_bbox;
 use super::trust::{ResolvedStats, StatValueRef, resolve_row_group_stats};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::compile::{
-    BytesPred, CmpPred, CompiledPred, CompiledPredKind, FilterPlan, FilterProg, FloatPred, OrdPred,
-    PruneCaps, TypedPred,
+    BytesPred, CmpPred, CompiledPred, CompiledPredKind, FilterPlan, FilterProg, FloatOrder,
+    FloatPred, FloatValue, OrdPred, PruneCaps, TypedPred,
 };
 use par1_format::errors::Result;
 use par1_format::metadata::FooterView;
@@ -296,39 +296,94 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
         );
         if pred.is_negated() { negated(res) } else { res }
     }
-    fn float_f64<'a, T: Copy>(
-        pred: &FloatPred<T>,
+    fn classify_float<'a, F: FloatValue>(
+        pred: &FloatPred<F>,
+        mode: FloatOrder,
         stats: &ResolvedStats<'a>,
         caps: PruneCaps,
-        get: impl Fn(StatValueRef<'a>) -> Option<f64>,
-        widen: impl Fn(T) -> f64,
+        get: impl Fn(StatValueRef<'a>) -> Option<F>,
     ) -> (bool, bool) {
         let min = stats
             .min
             .and_then(&get)
             .filter(|v| !v.is_nan())
-            .map(BoundVal::Float);
+            .map(|v| BoundVal::Float(v.to_f64_lossless()));
         let max = stats
             .max
             .and_then(&get)
             .filter(|v| !v.is_nan())
-            .map(BoundVal::Float);
-        let has_nans = stats.nan_count != Some(0);
+            .map(|v| BoundVal::Float(v.to_f64_lossless()));
         let all_nans = stats.all_non_null_are_nan;
-        let base = if all_nans {
-            (false, false)
-        } else {
-            classify_cmp_pred(
-                pred,
-                min,
-                max,
-                caps,
-                |v| BoundVal::Float(widen(*v)),
-                |&(v, inc)| (BoundVal::Float(widen(v)), inc),
-            )
+        let has_nans = all_nans || stats.nan_count != Some(0);
+        let combine = |reg: (bool, bool), nan: (bool, bool)| -> (bool, bool) {
+            let (f_pass, f_fail) = if all_nans { (false, false) } else { reg };
+            let (n_pass, n_fail) = if has_nans { nan } else { (false, false) };
+            (f_pass || n_pass, f_fail || n_fail)
         };
-        let res = with_nan(has_nans, all_nans, base);
-        if pred.is_negated() { negated(res) } else { res }
+
+        match pred {
+            FloatPred::Eq(v) | FloatPred::NotEq(v) => {
+                if !caps.stats_eq {
+                    return (true, true);
+                }
+                let (reg, nan) = if v.is_nan() {
+                    let nan = match mode {
+                        FloatOrder::Ieee => (false, true),
+                        FloatOrder::TotalOrder => (true, true),
+                        FloatOrder::NanGreatest => (true, false),
+                    };
+                    ((false, true), nan)
+                } else {
+                    let reg =
+                        classify_bounds_eq(BoundVal::Float(v.to_f64_lossless()), min, max, true);
+                    (reg, (false, true))
+                };
+                let res = combine(reg, nan);
+                if pred.is_negated() { negated(res) } else { res }
+            }
+            FloatPred::In(set) | FloatPred::NotIn(set) => {
+                if !caps.stats_eq {
+                    return (true, true);
+                }
+                // Non-NaN members form one contiguous sorted subslice in every mode:
+                // - Ieee: whole slice
+                // - TotalOrder: [-NaN...] [non-NaN...] [+NaN...]
+                // - NanGreatest: [non-NaN...] [NaN?]
+                let fin_start = set.iter().position(|v| !v.is_nan()).unwrap_or(set.len());
+                let fin_end = set
+                    .iter()
+                    .rposition(|v| !v.is_nan())
+                    .map_or(fin_start, |idx| idx + 1);
+                let fin_set = &set[fin_start..fin_end];
+                let set_has_nan = fin_set.len() < set.len();
+
+                let reg = if fin_set.is_empty() {
+                    (false, true)
+                } else {
+                    classify_bounds_in(min, max, true, fin_set.len(), &|i| {
+                        BoundVal::Float(fin_set[i].to_f64_lossless())
+                    })
+                };
+                let nan = if !set_has_nan {
+                    (false, true)
+                } else {
+                    match mode {
+                        FloatOrder::Ieee => (false, true),
+                        FloatOrder::TotalOrder => (true, true),
+                        FloatOrder::NanGreatest => (true, false),
+                    }
+                };
+                let res = combine(reg, nan);
+                if pred.is_negated() { negated(res) } else { res }
+            }
+            FloatPred::Range { lower, upper } => {
+                if !caps.stats_order {
+                    return (true, true);
+                }
+                let (reg, nan) = classify_float_range(*lower, *upper, mode, min, max);
+                combine(reg, nan)
+            }
+        }
     }
     macro_rules! int_pred {
         ($pred:expr, |$v:ident| $get:expr) => {
@@ -371,33 +426,9 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
             StatValueRef::as_decimal,
             std::convert::identity,
         ),
-        TypedPred::Float16(p, mode) => {
-            if p.is_ieee_equivalent(*mode) {
-                float_f64(
-                    p,
-                    stats,
-                    caps,
-                    |v| v.as_f16().map(par1_format::F16::to_f64),
-                    par1_format::F16::to_f64,
-                )
-            } else {
-                (true, true)
-            }
-        }
-        TypedPred::Float32(p, mode) => {
-            if p.is_ieee_equivalent(*mode) {
-                float_f64(p, stats, caps, |v| v.as_f32().map(f64::from), f64::from)
-            } else {
-                (true, true)
-            }
-        }
-        TypedPred::Float64(p, mode) => {
-            if p.is_ieee_equivalent(*mode) {
-                float_f64(p, stats, caps, StatValueRef::as_f64, std::convert::identity)
-            } else {
-                (true, true)
-            }
-        }
+        TypedPred::Float16(p, mode) => classify_float(p, *mode, stats, caps, StatValueRef::as_f16),
+        TypedPred::Float32(p, mode) => classify_float(p, *mode, stats, caps, StatValueRef::as_f32),
+        TypedPred::Float64(p, mode) => classify_float(p, *mode, stats, caps, StatValueRef::as_f64),
         TypedPred::Bytes(p) => {
             let min = stats
                 .min
@@ -479,12 +510,118 @@ impl BoundVal<'_> {
     }
 }
 
-/// Incorporates possible or universal `NaN` values into a positive float
-/// comparison outcome `(reg_pass, reg_fail)` before any `NotEq`/`NotIn`
-/// negation.
-fn with_nan(has_nans: bool, all_nans: bool, res: (bool, bool)) -> (bool, bool) {
-    let (reg_pass, reg_fail) = if all_nans { (false, false) } else { res };
-    (reg_pass, has_nans || reg_fail)
+/// Classifies a closed key interval `[lo, hi]` against optional range bounds.
+fn classify_key_interval<K: Ord + Copy>(
+    lo: K,
+    hi: K,
+    lower: Option<(K, bool)>,
+    upper: Option<(K, bool)>,
+) -> (bool, bool) {
+    debug_assert!(lo <= hi);
+    let lo_excluded = match lower {
+        Some((l, true)) => hi < l,
+        Some((l, false)) => hi <= l,
+        None => false,
+    };
+    let hi_excluded = match upper {
+        Some((h, true)) => lo > h,
+        Some((h, false)) => lo >= h,
+        None => false,
+    };
+    if lo_excluded || hi_excluded {
+        return (false, true);
+    }
+    let lo_matched = match lower {
+        None => true,
+        Some((l, true)) => lo >= l,
+        Some((l, false)) => lo > l,
+    };
+    let hi_matched = match upper {
+        None => true,
+        Some((h, true)) => hi <= h,
+        Some((h, false)) => hi < h,
+    };
+    if lo_matched && hi_matched {
+        (true, false)
+    } else {
+        (true, true)
+    }
+}
+
+/// Classifies `(regular_outcome, nan_outcome)` for a floating-point `Range`
+/// under `mode`, assuming `caps.stats_order == true`.
+fn classify_float_range<F: FloatValue>(
+    lower: Option<(F, bool)>,
+    upper: Option<(F, bool)>,
+    mode: FloatOrder,
+    min: Option<BoundVal<'_>>,
+    max: Option<BoundVal<'_>>,
+) -> ((bool, bool), (bool, bool)) {
+    match mode {
+        FloatOrder::Ieee => {
+            let reg = classify_bounds_range(
+                lower.map(|(v, inc)| (BoundVal::Float(v.to_f64_lossless()), inc)),
+                upper.map(|(v, inc)| (BoundVal::Float(v.to_f64_lossless()), inc)),
+                min,
+                max,
+                true,
+            );
+            (reg, (false, true))
+        }
+        FloatOrder::NanGreatest => {
+            let nan_passes = FloatPred::matches_range_by(
+                lower.as_ref(),
+                upper.as_ref(),
+                &F::CANONICAL_NAN,
+                |a, b| a.cmp_mode(*b, FloatOrder::NanGreatest),
+            );
+            let nan = if nan_passes {
+                (true, false)
+            } else {
+                (false, true)
+            };
+            let reg = if lower.is_some_and(|(v, _)| v.is_nan()) {
+                (false, true)
+            } else {
+                let fin_lo = lower.map(|(v, inc)| (BoundVal::Float(v.to_f64_lossless()), inc));
+                let fin_hi = upper
+                    .filter(|(v, _)| !v.is_nan())
+                    .map(|(v, inc)| (BoundVal::Float(v.to_f64_lossless()), inc));
+                classify_bounds_range(fin_lo, fin_hi, min, max, true)
+            };
+            (reg, nan)
+        }
+        FloatOrder::TotalOrder => {
+            let lo_k = lower.map(|(v, inc)| (v.to_total_order_key(), inc));
+            let hi_k = upper.map(|(v, inc)| (v.to_total_order_key(), inc));
+            let (neg_lo, neg_hi) = F::neg_nan_key_bounds();
+            let (pos_lo, pos_hi) = F::pos_nan_key_bounds();
+            let neg_nan = classify_key_interval(neg_lo, neg_hi, lo_k, hi_k);
+            let pos_nan = classify_key_interval(pos_lo, pos_hi, lo_k, hi_k);
+            let nan = (neg_nan.0 || pos_nan.0, neg_nan.1 || pos_nan.1);
+
+            let impossible_lo = lower.is_some_and(|(v, inc)| {
+                (v.is_nan() && !v.is_sign_negative())
+                    || (!inc && v.to_total_order_key() == F::INFINITY.to_total_order_key())
+            });
+            let impossible_hi = upper.is_some_and(|(v, inc)| {
+                (v.is_nan() && v.is_sign_negative())
+                    || (!inc && v.to_total_order_key() == F::NEG_INFINITY.to_total_order_key())
+            });
+            let reg = if impossible_lo || impossible_hi {
+                (false, true)
+            } else {
+                let fin_lo = lower
+                    .filter(|(v, _)| !v.is_nan())
+                    .map(|(v, inc)| (BoundVal::Float(v.to_f64_lossless()), inc));
+                let fin_hi = upper
+                    .filter(|(v, _)| !v.is_nan())
+                    .map(|(v, inc)| (BoundVal::Float(v.to_f64_lossless()), inc));
+                classify_bounds_range(fin_lo, fin_hi, min, max, true)
+            };
+            (reg, nan)
+        }
+    }
 }
 
 #[inline(never)]
