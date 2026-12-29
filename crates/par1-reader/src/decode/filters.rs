@@ -53,6 +53,13 @@ fn is_view_ir_type(ty: &IrType) -> bool {
 /// overrides its cold-start static ordering with runtime cost-per-drop stats.
 const MIN_ADAPTIVE_SAMPLES: f64 = 64.0;
 
+/// Exponential decay factor applied when folding row-group or cross-file
+/// feedback into existing accumulators.
+const DECAY: f64 = 0.5;
+
+/// Upper bound on accumulated runtime counters so repeated merges stay finite.
+const MAX_ACCUM: f64 = 1e15;
+
 /// Cold-start static ordering key for one compiled filter within a row group.
 ///
 /// Ordered lexicographically by `(tier, compressed_bytes, id)`:
@@ -66,9 +73,9 @@ const MIN_ADAPTIVE_SAMPLES: f64 = 64.0;
 /// - tier 7: physical or mixed `Filter::Batch` (`BatchFilter` callback)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ColdFilterKey {
-    pub(super) tier: u8,
-    pub(super) compressed_bytes: u64,
-    pub(super) id: usize,
+    pub(crate) tier: u8,
+    pub(crate) compressed_bytes: u64,
+    pub(crate) id: usize,
 }
 
 /// Returns whether a column chunk's data pages are dictionary-encoded.
@@ -226,12 +233,78 @@ pub(crate) struct FilterFeedback {
 }
 
 impl FilterFeedback {
+    /// Returns whether no valid input rows have been observed yet.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        let fields = [
+            self.rows_in,
+            self.rows_dropped,
+            self.rows_scanned,
+            self.run_nanos,
+        ];
+        self.rows_in <= 0.0 || fields.iter().any(|x| !x.is_finite() || *x < 0.0)
+    }
+
+    /// Returns a sanitized copy with finite, non-negative, bounded fields
+    /// (`0.0 <= rows_dropped <= rows_in <= rows_scanned <= MAX_ACCUM` and
+    /// `0.0 <= run_nanos <= MAX_ACCUM`), or [`Self::default`] if any field is
+    /// non-finite or negative, or if `rows_in == 0.0`.
+    fn sanitized(self) -> Self {
+        if self.is_empty() {
+            return Self::default();
+        }
+        let mut out = Self {
+            rows_in: self.rows_in,
+            rows_dropped: self.rows_dropped.min(self.rows_in),
+            rows_scanned: self.rows_scanned.max(self.rows_in),
+            run_nanos: self.run_nanos,
+        };
+        out.bound_accum();
+        if out.rows_in <= 0.0 {
+            return Self::default();
+        }
+        out
+    }
+
+    /// Scales all four accumulators proportionally if any exceeds [`MAX_ACCUM`]
+    /// so drop rate and per-row cost ratios stay invariant.
+    fn bound_accum(&mut self) {
+        let peak = self.rows_in.max(self.rows_scanned).max(self.run_nanos);
+        if peak > MAX_ACCUM {
+            let scale = MAX_ACCUM / peak;
+            self.rows_in *= scale;
+            self.rows_dropped = (self.rows_dropped * scale).min(self.rows_in);
+            self.rows_scanned = (self.rows_scanned * scale).max(self.rows_in);
+            self.run_nanos *= scale;
+        }
+    }
+
     /// Accumulates one observed window sample directly (intra-row-group).
     fn add_window(&mut self, rows_in: u64, rows_out: u64, rows_scanned: u64, run_nanos: u64) {
         self.rows_in += rows_in as f64;
         self.rows_dropped += rows_in.saturating_sub(rows_out) as f64;
         self.rows_scanned += rows_scanned.max(rows_in) as f64;
         self.run_nanos += run_nanos as f64;
+        self.bound_accum();
+    }
+
+    /// Folds `other` into `self` with exponential decay ([`DECAY`]), ignoring
+    /// empty or invalid inputs and keeping all accumulators bounded.
+    fn merge_decayed(&mut self, other: Self) {
+        let other = other.sanitized();
+        if other.is_empty() {
+            return;
+        }
+        let cur = self.sanitized();
+        if cur.is_empty() {
+            *self = other;
+            return;
+        }
+        self.rows_in = cur.rows_in * DECAY + other.rows_in;
+        self.rows_dropped = (cur.rows_dropped * DECAY + other.rows_dropped).min(self.rows_in);
+        self.rows_scanned = (cur.rows_scanned * DECAY + other.rows_scanned).max(self.rows_in);
+        self.run_nanos = cur.run_nanos * DECAY + other.run_nanos;
+        self.bound_accum();
     }
 
     /// Merges one row group's filter metrics with exponential decay (`0.5`) so
@@ -241,26 +314,26 @@ impl FilterFeedback {
         if metrics.rows_in == 0 {
             return;
         }
-        const DECAY: f64 = 0.5;
-        const MAX_ACCUM: f64 = 1e15;
-        let scanned = scanned_rows.max(metrics.rows_in) as f64;
-        self.rows_in = (self.rows_in * DECAY + metrics.rows_in as f64).min(MAX_ACCUM);
-        self.rows_dropped =
-            (self.rows_dropped * DECAY + metrics.rows_dropped() as f64).min(MAX_ACCUM);
-        self.rows_scanned = (self.rows_scanned * DECAY + scanned).min(MAX_ACCUM);
-        self.run_nanos = (self.run_nanos * DECAY + metrics.run_nanos as f64).min(MAX_ACCUM);
+        let sample = Self {
+            rows_in: metrics.rows_in as f64,
+            rows_dropped: metrics.rows_dropped() as f64,
+            rows_scanned: scanned_rows.max(metrics.rows_in) as f64,
+            run_nanos: metrics.run_nanos as f64,
+        };
+        self.merge_decayed(sample);
     }
 
     /// Returns whether this filter has accumulated enough input rows for
     /// runtime cost-per-drop ordering.
     #[inline]
     fn has_min_samples(&self) -> bool {
-        self.rows_in >= MIN_ADAPTIVE_SAMPLES
+        self.rows_in.is_finite() && self.rows_in >= MIN_ADAPTIVE_SAMPLES
     }
 
     /// The fraction of input rows that passed, once any row was observed.
     fn pass_ratio(&self) -> Option<f64> {
-        (self.rows_in > 0.0).then(|| 1.0 - self.rows_dropped / self.rows_in)
+        let fb = self.sanitized();
+        (!fb.is_empty()).then(|| (1.0 - fb.rows_dropped / fb.rows_in).clamp(0.0, 1.0))
     }
 }
 
@@ -295,10 +368,10 @@ pub(crate) fn rank_adaptive_filters(
 }
 
 fn filter_rank_key(id: usize, stats: &[FilterFeedback]) -> (u8, f64) {
-    let Some(fb) = stats.get(id) else {
+    let Some(fb) = stats.get(id).copied().map(FilterFeedback::sanitized) else {
         return (1, 0.0);
     };
-    if !fb.has_min_samples() || !fb.rows_in.is_finite() || !fb.run_nanos.is_finite() {
+    if !fb.has_min_samples() {
         return (1, 0.0);
     }
     let rows_scanned = fb.rows_scanned.max(fb.rows_in).max(1.0);
@@ -334,10 +407,40 @@ fn cmp_filter_rank(
         .then_with(|| cold_keys[a].cmp(&cold_keys[b]))
 }
 
-/// Runtime feedback aggregated by [`ParquetScan`](crate::ParquetScan)
-/// across completed and reported row groups for adaptive fetching and ordering.
+/// Runtime feedback gathered by a [`ParquetScan`](crate::ParquetScan) across
+/// completed row groups, reusable across files in a multi-file scan.
+///
+/// Captures exponentially weighted estimates of:
+/// - payload page/byte survival ratio (`0.0..=1.0`),
+/// - row-group hit rate (`0.0..=1.0`), and
+/// - per-filter cost and selectivity in filter registration order, paired with
+///   each [`DynamicFilter`](crate::DynamicFilter)'s last observed generation.
+///
+/// Extract a snapshot with
+/// [`ParquetScan::adaptive_feedback`](crate::ParquetScan::adaptive_feedback),
+/// seed a later file via
+/// [`ScanOptions::with_adaptive_feedback`](crate::ScanOptions::with_adaptive_feedback),
+/// or combine snapshots from concurrent file scans with [`Self::merge`].
+///
+/// Reusing feedback across files with different filter counts or tightened
+/// dynamic filters degrades safely without panicking or misindexing:
+/// mismatched filter counts discard per-filter ordering stats and fall back to
+/// cold-start order, while advancing a dynamic filter's generation resets only
+/// that filter's entry without disturbing sibling filters or file-level rates.
+///
+/// ```
+/// use par1_reader::{AdaptiveFeedback, ScanOptions};
+///
+/// let mut shared = AdaptiveFeedback::new();
+/// assert!(shared.is_empty());
+///
+/// let per_file = AdaptiveFeedback::default();
+/// shared.merge(&per_file);
+///
+/// let _opts = ScanOptions::new().with_adaptive_feedback(shared.clone());
+/// ```
 #[derive(Debug, Default, Clone)]
-pub(crate) struct AdaptiveFeedback {
+pub struct AdaptiveFeedback {
     /// EWMA of observed payload page (or row) survival ratios in `0.0..=1.0`.
     survival_ratio: Option<f64>,
     /// EWMA of whether complete row groups had at least one surviving row.
@@ -346,45 +449,248 @@ pub(crate) struct AdaptiveFeedback {
     filters: Vec<FilterFeedback>,
     /// Last observed generation per filter for [`FilterProg::Dynamic`] and
     /// [`FilterProg::VirtualDynamic`], so tightening a dynamic filter
-    /// invalidates stale cross-RG feedback.
+    /// invalidates stale cross-RG/cross-file feedback.
     dynamic_generations: Vec<Option<u64>>,
 }
 
 impl AdaptiveFeedback {
+    /// Empty feedback carrying no runtime observations.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether no survival ratio, row-group hit rate, or per-filter runtime
+    /// observation has been recorded yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.survival_ratio().is_none()
+            && self.row_group_hit_rate().is_none()
+            && self.filter_count() == 0
+    }
+
+    /// Number of filters currently carrying per-filter runtime feedback, or
+    /// `0` when no per-filter observations are retained.
+    #[must_use]
+    pub fn filter_count(&self) -> usize {
+        if self.filters.iter().any(|f| !f.is_empty()) {
+            self.filters.len()
+        } else {
+            0
+        }
+    }
+
+    /// EWMA of observed payload page (or row) survival ratio in `0.0..=1.0`,
+    /// if any filtered row group has been observed.
+    #[must_use]
+    pub fn survival_ratio(&self) -> Option<f64> {
+        sanitize_ratio(self.survival_ratio)
+    }
+
+    /// EWMA of whether complete filtered row groups had at least one surviving
+    /// row (`0.0..=1.0`), if any complete row group has been observed.
+    #[must_use]
+    pub fn row_group_hit_rate(&self) -> Option<f64> {
+        sanitize_ratio(self.row_group_hit_rate)
+    }
+
+    /// Combines runtime feedback from another scan (for example a concurrent
+    /// file scan over the same filter chain) into `self`.
+    ///
+    /// Non-finite or negative internal samples are ignored and accumulators
+    /// stay bounded. When both snapshots carry per-filter samples with
+    /// different filter counts, per-filter stats are cleared rather than
+    /// misindexed. When a [`DynamicFilter`](crate::DynamicFilter) slot has a
+    /// newer generation on one side, the newer generation's stats replace the
+    /// older side's entry while sibling filters and file-level rates merge
+    /// normally.
+    pub fn merge(&mut self, other: &Self) {
+        self.sanitize();
+        if let Some(ratio) = other.survival_ratio {
+            ewma(&mut self.survival_ratio, ratio);
+        }
+        if let Some(hit_rate) = other.row_group_hit_rate {
+            ewma(&mut self.row_group_hit_rate, hit_rate);
+        }
+
+        let self_has_samples = !self.filters.is_empty();
+        let other_has_samples = other.filters.iter().any(|f| !f.sanitized().is_empty());
+        let self_slots = self.slot_count();
+        let other_slots = other.slot_count();
+
+        match (self_has_samples, other_has_samples) {
+            (false, false) => {
+                if other_slots == 0 {
+                    return;
+                }
+                if self_slots == 0 {
+                    self.dynamic_generations
+                        .clone_from(&other.dynamic_generations);
+                } else if self_slots == other_slots {
+                    self.dynamic_generations.resize(self_slots, None);
+                    for (i, sg) in self.dynamic_generations.iter_mut().enumerate() {
+                        *sg = match (*sg, other.dynamic_gen(i)) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            _ => None,
+                        };
+                    }
+                } else {
+                    self.dynamic_generations.clear();
+                }
+            }
+            (true, false) => {
+                if self_slots == other_slots {
+                    self.dynamic_generations.resize(self_slots, None);
+                    self.invalidate_older_generations(&other.dynamic_generations);
+                }
+            }
+            (false, true) => {
+                let prev_gens = std::mem::take(&mut self.dynamic_generations);
+                self.filters = (0..other_slots)
+                    .map(|i| other.sanitized_filter(i))
+                    .collect();
+                self.dynamic_generations
+                    .clone_from(&other.dynamic_generations);
+                self.dynamic_generations.resize(other_slots, None);
+                if self_slots == other_slots {
+                    self.invalidate_older_generations(&prev_gens);
+                }
+            }
+            (true, true) => {
+                if self_slots != other_slots {
+                    self.clear_filters();
+                    return;
+                }
+                self.filters.resize(self_slots, FilterFeedback::default());
+                self.dynamic_generations.resize(self_slots, None);
+                for i in 0..self_slots {
+                    let o_fb = other.sanitized_filter(i);
+                    match (self.dynamic_generations[i], other.dynamic_gen(i)) {
+                        (None, None) => self.filters[i].merge_decayed(o_fb),
+                        (Some(a), Some(b)) if a == b => self.filters[i].merge_decayed(o_fb),
+                        (Some(a), Some(b)) if b > a => {
+                            self.filters[i] = o_fb;
+                            self.dynamic_generations[i] = Some(b);
+                        }
+                        (Some(_), Some(_)) => {}
+                        (Some(_), None) | (None, Some(_)) => {
+                            self.filters[i] = FilterFeedback::default();
+                            self.dynamic_generations[i] = None;
+                        }
+                    }
+                }
+                self.drop_empty_filters();
+            }
+        }
+    }
+
+    fn slot_count(&self) -> usize {
+        self.filters.len().max(self.dynamic_generations.len())
+    }
+
+    fn clear_filters(&mut self) {
+        self.filters.clear();
+        self.dynamic_generations.clear();
+    }
+
+    fn dynamic_gen(&self, idx: usize) -> Option<u64> {
+        self.dynamic_generations.get(idx).copied().flatten()
+    }
+
+    fn sanitized_filter(&self, idx: usize) -> FilterFeedback {
+        self.filters
+            .get(idx)
+            .copied()
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    /// Resets any dynamic filter slot whose recorded generation is older than
+    /// `other_gens`, advancing that slot to the newer generation.
+    fn invalidate_older_generations(&mut self, other_gens: &[Option<u64>]) {
+        for (i, sg) in self.dynamic_generations.iter_mut().enumerate() {
+            if let (Some(cur), Some(newer)) = (*sg, other_gens.get(i).copied().flatten())
+                && newer > cur
+            {
+                if let Some(slot) = self.filters.get_mut(i) {
+                    *slot = FilterFeedback::default();
+                }
+                *sg = Some(newer);
+            }
+        }
+        self.drop_empty_filters();
+    }
+
+    /// Sanitizes all fields in place so invalid or out-of-range values never
+    /// propagate into fetch or ordering decisions.
+    fn sanitize(&mut self) {
+        self.survival_ratio = sanitize_ratio(self.survival_ratio);
+        self.row_group_hit_rate = sanitize_ratio(self.row_group_hit_rate);
+        for fb in &mut self.filters {
+            *fb = fb.sanitized();
+        }
+        self.drop_empty_filters();
+    }
+
+    fn drop_empty_filters(&mut self) {
+        if self.filters.iter().all(FilterFeedback::is_empty) {
+            self.filters.clear();
+        }
+    }
+
+    /// Aligns seeded feedback with `plan` when constructing a
+    /// [`ParquetScan`](crate::ParquetScan): sanitizes all values, discards
+    /// per-filter stats when filter counts differ, and resets any filter slot
+    /// whose kind changed or whose dynamic generation moved.
+    pub(crate) fn prepare_for_plan(&mut self, plan: Option<&FilterPlan>) {
+        self.sanitize();
+        let Some(plan) = plan else {
+            self.clear_filters();
+            return;
+        };
+        let n = plan.filters().len();
+        let seeded_slots = self.slot_count();
+        if seeded_slots > 0 && seeded_slots != n {
+            self.clear_filters();
+        }
+        if !self.filters.is_empty() {
+            self.filters.resize(n, FilterFeedback::default());
+        }
+        self.dynamic_generations.resize(n, None);
+        self.align_generations(plan.filters());
+    }
+
     /// Clears stale cross-RG feedback for any [`FilterProg::Dynamic`] or
     /// [`FilterProg::VirtualDynamic`] whose generation changed since the
     /// previous row group.
     pub(crate) fn sync_dynamic_generations(&mut self, plan: &FilterPlan) {
-        let filters = plan.filters();
-        if self.dynamic_generations.len() < filters.len() {
-            self.dynamic_generations.resize(filters.len(), None);
+        if self.dynamic_generations.len() != plan.filters().len() {
+            self.prepare_for_plan(Some(plan));
+            return;
         }
+        self.align_generations(plan.filters());
+    }
+
+    /// Aligns `dynamic_generations` with `filters` (same length), clearing
+    /// per-filter stats for any slot whose dynamic generation or kind changed.
+    fn align_generations(&mut self, filters: &[FilterProg]) {
         for prog in filters {
-            if let Some(generation) = prog.dynamic_generation() {
-                let id = prog.id();
-                if let Some(prev) = self.dynamic_generations[id]
-                    && prev != generation
-                    && let Some(slot) = self.filters.get_mut(id)
-                {
+            let id = prog.id();
+            let current = prog.dynamic_generation();
+            if self.dynamic_generations[id] != current {
+                if let Some(slot) = self.filters.get_mut(id) {
                     *slot = FilterFeedback::default();
                 }
-                self.dynamic_generations[id] = Some(generation);
+                self.dynamic_generations[id] = current;
             }
         }
+        self.drop_empty_filters();
     }
 
     /// Records one row group's observed survival ratio (`0.0..=1.0`), ignoring
     /// non-finite values.
     pub(crate) fn record_survival_ratio(&mut self, ratio: f64) {
-        if !ratio.is_finite() {
-            return;
-        }
-        ewma(&mut self.survival_ratio, ratio.clamp(0.0, 1.0));
-    }
-
-    /// Observed survival ratio for adaptive fetching, if any.
-    pub(crate) fn survival_ratio(&self) -> Option<f64> {
-        self.survival_ratio
+        ewma(&mut self.survival_ratio, ratio);
     }
 
     /// Records whether a complete filtered row group had any survivors.
@@ -392,16 +698,13 @@ impl AdaptiveFeedback {
         ewma(&mut self.row_group_hit_rate, f64::from(u8::from(hit)));
     }
 
-    pub(crate) fn row_group_hit_rate(&self) -> Option<f64> {
-        self.row_group_hit_rate
-    }
-
     /// Merges per-filter measurements from a finished or reported row group.
     pub(crate) fn record_filter_metrics(&mut self, metrics: &[FilterMetrics], input_rows: &[u64]) {
         if metrics.is_empty() {
             return;
         }
-        if self.filters.len() < metrics.len() {
+        if self.filters.len() != metrics.len() {
+            self.filters.clear();
             self.filters
                 .resize(metrics.len(), FilterFeedback::default());
         }
@@ -409,6 +712,7 @@ impl AdaptiveFeedback {
             let input = input_rows.get(idx).copied().unwrap_or(m.rows_in);
             self.filters[idx].merge_row_group(m, input);
         }
+        self.drop_empty_filters();
     }
 
     /// Per-filter cross-row-group feedback slice.
@@ -419,14 +723,57 @@ impl AdaptiveFeedback {
     /// Computes the initial adaptive filter order for a new row group using
     /// cross-row-group feedback and `cold_keys`.
     pub(crate) fn rank_filters(&self, cold_keys: &[ColdFilterKey]) -> Vec<usize> {
+        if !self.filters.is_empty() && self.filters.len() != cold_keys.len() {
+            return rank_adaptive_filters(cold_keys, &[]);
+        }
         rank_adaptive_filters(cold_keys, &self.filters)
     }
 }
 
-/// Folds `sample` into the exponentially weighted average `avg` with
-/// weight one half, starting from the first sample.
+/// Clamps finite ratios into `0.0..=1.0`, discarding non-finite values.
+fn sanitize_ratio(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0))
+}
+
+/// Folds finite `sample` (clamped to `0.0..=1.0`) into the exponentially
+/// weighted average `avg` with weight one half, starting from the first
+/// sample.
 fn ewma(avg: &mut Option<f64>, sample: f64) {
-    *avg = Some(avg.map_or(sample, |prev| 0.5 * prev + 0.5 * sample));
+    if !sample.is_finite() {
+        return;
+    }
+    let sample = sample.clamp(0.0, 1.0);
+    let prev = sanitize_ratio(*avg);
+    *avg = Some(prev.map_or(sample, |p| 0.5 * p + 0.5 * sample));
+}
+
+#[cfg(test)]
+impl AdaptiveFeedback {
+    /// Constructs a raw snapshot (including potentially invalid floats) for
+    /// unit-testing sanitization and merge invariants.
+    pub(crate) fn from_raw_parts_for_test(
+        survival_ratio: Option<f64>,
+        row_group_hit_rate: Option<f64>,
+        filters: Vec<(f64, f64, f64, f64)>,
+        dynamic_generations: Vec<Option<u64>>,
+    ) -> Self {
+        Self {
+            survival_ratio,
+            row_group_hit_rate,
+            filters: filters
+                .into_iter()
+                .map(
+                    |(rows_in, rows_dropped, rows_scanned, run_nanos)| FilterFeedback {
+                        rows_in,
+                        rows_dropped,
+                        rows_scanned,
+                        run_nanos,
+                    },
+                )
+                .collect(),
+            dynamic_generations,
+        }
+    }
 }
 
 /// Ordered chain of filters active on one [`RowGroupDecoder`](super::RowGroupDecoder).
@@ -549,8 +896,11 @@ impl FilterRuntime {
         let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
             let cold_keys = cold_filter_keys(&plan, footer, row_group, rg_chunks)?;
             let run_order = adaptive.rank_filters(&cold_keys);
-            let mut prior = adaptive.filters().to_vec();
-            prior.resize(n, FilterFeedback::default());
+            let prior = if adaptive.filters().len() == n {
+                adaptive.filters().to_vec()
+            } else {
+                vec![FilterFeedback::default(); n]
+            };
             (cold_keys, prior, run_order)
         } else {
             (Vec::new(), Vec::new(), (0..n).collect())

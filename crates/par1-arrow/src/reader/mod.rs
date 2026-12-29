@@ -165,7 +165,7 @@ pub use par1_reader::io::{
     RangeKind, ReadAt, RequestId,
 };
 pub use par1_reader::metadata::{BloomFilterLoader, PageIndexLoader};
-pub use par1_reader::scan::{MemoryUsage, ScanMetrics, ScanPoll, SkipReason};
+pub use par1_reader::scan::{AdaptiveFeedback, MemoryUsage, ScanMetrics, ScanPoll, SkipReason};
 pub use par1_reader::settings::{
     Columns, FetchPolicy, FieldMatching, FooterMode, FooterOptions, IndexErrorPolicy,
     PageIndexPolicy, PruningOptions, Utf8Mode,
@@ -178,7 +178,9 @@ pub mod driver {
 
 /// Pull-driven scans, options, and scan metrics.
 pub mod scan {
-    pub use super::{MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason};
+    pub use super::{
+        AdaptiveFeedback, MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason,
+    };
 }
 
 /// Pull-driven metadata, page-index, and Bloom filter loaders.
@@ -221,7 +223,15 @@ const _: () = {
     const fn send_sync_static<T: Send + Sync + 'static + ?Sized>() {}
     const fn clone<T: Clone>() {}
     const fn copy<T: Copy>() {}
+    const fn default<T: Default>() {}
 
+    default::<AdaptiveFeedback>();
+    clone::<AdaptiveFeedback>();
+    send_sync_static::<AdaptiveFeedback>();
+    default::<FloatCompareMode>();
+    clone::<FloatCompareMode>();
+    send_sync_static::<FloatCompareMode>();
+    send_sync_static::<dyn DynamicFilter>();
     send_static::<ParquetScan>();
     send_static::<ParquetReader<std::fs::File>>();
     send_static::<AsyncParquetReader<Box<dyn AsyncReadAt>>>();

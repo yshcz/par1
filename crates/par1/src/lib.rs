@@ -285,16 +285,17 @@ pub use writer::{
 // The reader.
 #[cfg(feature = "reader")]
 pub use reader::{
-    AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk, ColumnFilter, Columns,
-    CompiledCondition, DynamicCondition, DynamicFilter, DynamicSnapshot, FetchId, FetchPolicy,
-    Filter, FilterOrder, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy, IntoGroupRows,
-    IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader,
-    OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile,
-    ParquetFooter, ParquetReader, ParquetScan, PruningOptions, RangeKind, RequestId, RowGroup,
-    Rows, RowsBuilder, ScanMetrics, ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex,
-    SkipReason, SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode,
-    VirtualColumn, check_bloom_filter, geography_bbox_may_intersect, geometry_bbox_may_intersect,
-    prune_row_groups_by_bbox, row_group_may_match_bbox,
+    AdaptiveFeedback, AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk,
+    ColumnFilter, Columns, CompiledCondition, DynamicCondition, DynamicFilter, DynamicSnapshot,
+    FetchId, FetchPolicy, Filter, FilterOrder, FooterMode, FooterOptions, GroupRows,
+    IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler,
+    LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader,
+    PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader, ParquetScan,
+    PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder, ScanMetrics, ScanOptions,
+    ScanPoll, SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter,
+    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
+    geography_bbox_may_intersect, geometry_bbox_may_intersect, prune_row_groups_by_bbox,
+    row_group_may_match_bbox,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -493,6 +494,7 @@ mod reader_tests {
         let _: fn(O, PruningOptions) -> O = O::with_pruning;
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
         let _: fn(O, IoHints) -> O = O::with_io_hints;
+        let _: fn(O, AdaptiveFeedback) -> O = O::with_adaptive_feedback;
         let _: fn() -> Rows = Rows::all;
         let _: fn(std::ops::Range<u64>) -> Rows = Rows::exclude_range;
         let _: fn(std::ops::RangeFull) -> Rows = Rows::exclude_range;
@@ -517,6 +519,10 @@ mod reader_tests {
         let _: fn(&mut S, &mut Option<ir::IrBatch>) -> Result<ScanPoll<()>> = S::poll_batch_into;
         let _: fn(&S) -> Option<usize> = S::peek_row_group_index;
         let _: fn(&S) -> Result<Option<std::ops::Range<u64>>> = S::planned_row_range;
+        let _: fn(&S) -> &AdaptiveFeedback = S::adaptive_feedback;
+        let _: fn(&mut AdaptiveFeedback, &AdaptiveFeedback) = AdaptiveFeedback::merge;
+        let _: fn(&Reader) -> &AdaptiveFeedback = ParquetReader::adaptive_feedback;
+        let _: fn(&AsyncReader) -> &AdaptiveFeedback = AsyncParquetReader::adaptive_feedback;
         let _: fn(&S) -> MemoryUsage = S::memory_usage;
         let _: fn() -> RequestId = RequestId::fresh;
         let _ = (

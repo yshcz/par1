@@ -251,6 +251,17 @@ fn settings_values() {
         )
     };
     assert_eq!(FetchPolicy::default(), FetchPolicy::Adaptive);
+    assert_eq!(FloatCompareMode::default(), FloatCompareMode::Ieee);
+    assert_eq!(
+        ScanOptions::new().float_compare_mode(),
+        FloatCompareMode::Ieee
+    );
+    assert_eq!(
+        ScanOptions::new()
+            .with_float_compare_mode(FloatCompareMode::TotalOrder)
+            .float_compare_mode(),
+        FloatCompareMode::TotalOrder
+    );
     assert_eq!(FilterOrder::default(), FilterOrder::Adaptive);
     let options = SchemaOptions::default();
     assert_eq!(options.utf8_mode(), Utf8Mode::Strict);
@@ -295,7 +306,7 @@ fn reader_module_paths_and_signatures() {
     let _: Option<reader::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>> =
         None::<driver::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
     same_types!(reader, scan;
-        MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, SkipReason,
+        AdaptiveFeedback, MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, SkipReason,
     );
     let _: Option<reader::ScanPoll<()>> = None::<scan::ScanPoll<()>>;
     same_types!(reader, metadata;

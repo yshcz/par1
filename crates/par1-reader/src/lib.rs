@@ -160,7 +160,9 @@ pub use pruning::{
     check_bloom_filter, geography_bbox_may_intersect, geometry_bbox_may_intersect,
     prune_row_groups_by_bbox, row_group_may_match_bbox,
 };
-pub use scan::{MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason};
+pub use scan::{
+    AdaptiveFeedback, MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, ScanPoll, SkipReason,
+};
 pub use settings::{
     Columns, FetchPolicy, FieldMatching, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,
     IntoGroupRows, OpenOptions, PageIndexPolicy, PruningOptions, Rows, RowsBuilder, SchemaOptions,
@@ -186,9 +188,15 @@ const _: () = {
     const fn send<T: Send + ?Sized>() {}
     const fn sync<T: Sync + ?Sized>() {}
     const fn clone<T: Clone>() {}
+    const fn default<T: Default>() {}
     const fn send_sync_static<T: Send + Sync + 'static + ?Sized>() {}
     const fn send_static<T: Send + 'static>() {}
 
+    default::<AdaptiveFeedback>();
+    clone::<AdaptiveFeedback>();
+    send_sync_static::<AdaptiveFeedback>();
+    default::<FloatCompareMode>();
+    clone::<FloatCompareMode>();
     send::<ParquetScan>();
     send::<MetadataLoader<ParquetFile>>();
     send::<MetadataLoader<ParquetFooter>>();

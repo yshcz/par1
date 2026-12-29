@@ -14,9 +14,10 @@ mod state;
 mod virtual_columns;
 mod window;
 
-pub(crate) use filters::{AdaptiveFeedback, FilterRuntime};
+pub use filters::AdaptiveFeedback;
+pub(crate) use filters::FilterRuntime;
 #[cfg(test)]
-pub(crate) use filters::{cold_filter_keys, rank_adaptive_filters};
+pub(crate) use filters::{ColdFilterKey, cold_filter_keys, rank_adaptive_filters};
 pub(crate) use output::OutputPlan;
 pub(crate) use row_group::{RowGroupDecoder, RowGroupInit};
 #[cfg(test)]

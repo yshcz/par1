@@ -4204,6 +4204,398 @@ fn deferred_bitmap_verification_skips_limit_and_stats_pruned_groups() {
     assert_eq!(r_prio.total_bitmap_verifications, 0);
 }
 
+#[test]
+fn adaptive_feedback_merge_sanitization_mismatch_and_dynamic_generations() {
+    use crate::decode::{AdaptiveFeedback, ColdFilterKey, FilterMetrics};
+
+    let keys2 = [
+        ColdFilterKey {
+            tier: 4,
+            compressed_bytes: 100,
+            id: 0,
+        },
+        ColdFilterKey {
+            tier: 5,
+            compressed_bytes: 500,
+            id: 1,
+        },
+    ];
+
+    // 1. Default feedback is empty and merging Default into populated is a no-op.
+    let empty = AdaptiveFeedback::new();
+    assert!(empty.is_empty());
+    assert_eq!(empty.filter_count(), 0);
+    assert_eq!(empty.survival_ratio(), None);
+    assert_eq!(empty.row_group_hit_rate(), None);
+
+    let mut a = AdaptiveFeedback::default();
+    a.record_survival_ratio(0.8);
+    a.record_row_group_hit(true);
+    a.record_filter_metrics(
+        &[
+            FilterMetrics {
+                rows_in: 500,
+                rows_out: 500,
+                run_nanos: 1_000,
+            },
+            FilterMetrics {
+                rows_in: 500,
+                rows_out: 25,
+                run_nanos: 1_000,
+            },
+        ],
+        &[500, 500],
+    );
+    assert!(!a.is_empty());
+    assert_eq!(a.filter_count(), 2);
+    assert_eq!(a.rank_filters(&keys2), vec![1, 0]);
+
+    let before_ratio = a.survival_ratio();
+    let before_hit = a.row_group_hit_rate();
+    a.merge(&empty);
+    assert_eq!(a.survival_ratio(), before_ratio);
+    assert_eq!(a.row_group_hit_rate(), before_hit);
+    assert_eq!(a.filter_count(), 2);
+    assert_eq!(a.rank_filters(&keys2), vec![1, 0]);
+
+    // Merging populated into empty copies learned order and ratios.
+    let mut adopted = AdaptiveFeedback::default();
+    adopted.merge(&a);
+    assert_eq!(adopted.survival_ratio(), Some(0.8));
+    assert_eq!(adopted.row_group_hit_rate(), Some(1.0));
+    assert_eq!(adopted.filter_count(), 2);
+    assert_eq!(adopted.rank_filters(&keys2), vec![1, 0]);
+
+    // 2. Concurrent scan merge combines ratios with EWMA and preserves boundedness
+    //    and drop-rate/cost ranking even across repeated merges near MAX_ACCUM.
+    let mut b = AdaptiveFeedback::default();
+    b.record_survival_ratio(0.2);
+    b.record_row_group_hit(false);
+    b.record_filter_metrics(
+        &[
+            FilterMetrics {
+                rows_in: 500,
+                rows_out: 490,
+                run_nanos: 2_000,
+            },
+            FilterMetrics {
+                rows_in: 500,
+                rows_out: 50,
+                run_nanos: 1_000,
+            },
+        ],
+        &[500, 500],
+    );
+    adopted.merge(&b);
+    assert!((adopted.survival_ratio().unwrap() - 0.5).abs() < 1e-9);
+    assert!((adopted.row_group_hit_rate().unwrap() - 0.5).abs() < 1e-9);
+    assert_eq!(adopted.rank_filters(&keys2), vec![1, 0]);
+
+    let huge = AdaptiveFeedback::from_raw_parts_for_test(
+        Some(0.6),
+        Some(1.0),
+        vec![
+            (1e15, 1e14, 1e15, 1e15), // 10% drop, 1 ns/row -> cost/drop = 10
+            (1e15, 9e14, 1e15, 1e15), // 90% drop, 1 ns/row -> cost/drop = 1.11
+        ],
+        vec![None, None],
+    );
+    let mut repeated = huge.clone();
+    for _ in 0..500 {
+        repeated.merge(&huge);
+    }
+    assert_eq!(repeated.rank_filters(&keys2), vec![1, 0]);
+    assert!(repeated.survival_ratio().unwrap().is_finite());
+
+    // 3. Non-finite, negative, and out-of-range inputs degrade safely without
+    //    poisoning ratios or panicking.
+    let corrupt = AdaptiveFeedback::from_raw_parts_for_test(
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        vec![
+            (f64::NAN, 10.0, 100.0, 50.0),
+            (-500.0, 10.0, 100.0, f64::NEG_INFINITY),
+        ],
+        vec![None, None],
+    );
+    assert!(corrupt.is_empty());
+    assert_eq!(corrupt.filter_count(), 0);
+    assert_eq!(corrupt.survival_ratio(), None);
+    assert_eq!(corrupt.row_group_hit_rate(), None);
+    assert_eq!(corrupt.rank_filters(&keys2), vec![0, 1]);
+
+    let mut clean = a.clone();
+    clean.merge(&corrupt);
+    assert_eq!(clean.survival_ratio(), Some(0.8));
+    assert_eq!(clean.row_group_hit_rate(), Some(1.0));
+    assert_eq!(clean.rank_filters(&keys2), vec![1, 0]);
+
+    let clamped = AdaptiveFeedback::from_raw_parts_for_test(
+        Some(2.5),
+        Some(-0.4),
+        vec![
+            (200.0, 999.0, 50.0, 100.0), // rows_dropped > rows_in, rows_scanned < rows_in
+            (200.0, 0.0, 200.0, 100.0),
+        ],
+        vec![None, None],
+    );
+    assert_eq!(clamped.survival_ratio(), Some(1.0));
+    assert_eq!(clamped.row_group_hit_rate(), Some(0.0));
+    assert_eq!(clamped.rank_filters(&keys2), vec![0, 1]);
+
+    // 4. Filter-count mismatch clears per-filter feedback safely without
+    //    misindexing or panicking, while keeping bounded file-level rates.
+    let mut three_filters = AdaptiveFeedback::default();
+    three_filters.record_survival_ratio(0.4);
+    three_filters.record_row_group_hit(true);
+    three_filters.record_filter_metrics(
+        &[
+            FilterMetrics {
+                rows_in: 200,
+                rows_out: 200,
+                run_nanos: 500,
+            },
+            FilterMetrics {
+                rows_in: 200,
+                rows_out: 200,
+                run_nanos: 500,
+            },
+            FilterMetrics {
+                rows_in: 200,
+                rows_out: 10,
+                run_nanos: 500,
+            },
+        ],
+        &[200, 200, 200],
+    );
+    assert_eq!(three_filters.filter_count(), 3);
+    // Ranking with mismatched key slice length falls back safely to cold order.
+    assert_eq!(three_filters.rank_filters(&keys2), vec![0, 1]);
+
+    let mut mismatched = three_filters.clone();
+    mismatched.merge(&a);
+    assert_eq!(mismatched.filter_count(), 0);
+    assert!((mismatched.survival_ratio().unwrap() - 0.6).abs() < 1e-9);
+    assert_eq!(mismatched.row_group_hit_rate(), Some(1.0));
+
+    // 5. Dynamic generation bump during concurrent merge: newer generation
+    //    wins regardless of merge order, while sibling filter 0 and ratios merge.
+    let gen1 = AdaptiveFeedback::from_raw_parts_for_test(
+        Some(0.8),
+        Some(1.0),
+        vec![
+            (500.0, 250.0, 500.0, 1_000.0), // static filter 0: 50% drop
+            (500.0, 0.0, 500.0, 1_000.0),   // dynamic filter 1 (gen 1): 0% drop -> Bucket 2
+        ],
+        vec![None, Some(1)],
+    );
+    let gen2 = AdaptiveFeedback::from_raw_parts_for_test(
+        Some(0.2),
+        Some(0.0),
+        vec![
+            (500.0, 250.0, 500.0, 1_000.0), // static filter 0: 50% drop
+            (500.0, 495.0, 500.0, 1_000.0), // dynamic filter 1 (gen 2): 99% drop -> #1!
+        ],
+        vec![None, Some(2)],
+    );
+    let mut old_then_new = gen1.clone();
+    old_then_new.merge(&gen2);
+    let mut new_then_old = gen2.clone();
+    new_then_old.merge(&gen1);
+    for merged in [&old_then_new, &new_then_old] {
+        assert_eq!(merged.filter_count(), 2);
+        assert_eq!(merged.rank_filters(&keys2), vec![1, 0]);
+        assert!((merged.survival_ratio().unwrap() - 0.5).abs() < 1e-9);
+        assert!((merged.row_group_hit_rate().unwrap() - 0.5).abs() < 1e-9);
+    }
+
+    // Merging a sample-free newer generation invalidates only the bumped slot
+    // in either direction, even when internal filter/generation vectors differ
+    // in length.
+    let gen3_empty =
+        AdaptiveFeedback::from_raw_parts_for_test(None, None, Vec::new(), vec![None, Some(3)]);
+    let mut bumped_into_samples = gen2.clone();
+    bumped_into_samples.merge(&gen3_empty);
+    assert_eq!(bumped_into_samples.rank_filters(&keys2), vec![0, 1]);
+
+    let mut samples_into_bumped = gen3_empty.clone();
+    samples_into_bumped.merge(&gen2);
+    assert_eq!(samples_into_bumped.rank_filters(&keys2), vec![0, 1]);
+
+    let short_filters = AdaptiveFeedback::from_raw_parts_for_test(
+        None,
+        None,
+        vec![(500.0, 250.0, 500.0, 1_000.0)],
+        vec![None, Some(1)],
+    );
+    let mut short_merged = short_filters;
+    short_merged.merge(&gen3_empty);
+    assert_eq!(short_merged.filter_count(), 1);
+}
+
+#[test]
+fn adaptive_feedback_cross_file_handoff_avoids_cold_probe_and_handles_mismatch() {
+    use arrow_array::{Int32Array, StringArray};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+    use crate::file::ParquetFile;
+    use crate::filter::{ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue};
+    use crate::io::{IoHints, RangeKind};
+    use crate::settings::{Columns, FetchPolicy, OpenOptions, PageIndexPolicy, PruningOptions};
+
+    // Single-RG file with small `k` (Int32, filter col) and large `payload`
+    // (Utf8, output-only col) without page index, so cold FetchPolicy::Adaptive
+    // under IoHints::REMOTE probes `k` first (2 I/O rounds).
+    let rows = 512usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let k: Int32Array = (0..rows).map(|i| (i % 100) as i32).collect();
+    let payload: StringArray = (0..rows)
+        .map(|i| Some(format!("row-{i:04}-{}", "x".repeat(96))))
+        .collect();
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(k), Arc::new(payload)]).unwrap();
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_offset_index_disabled(true)
+        .set_max_row_group_row_count(Some(rows))
+        .build();
+    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let file = Bytes::from(buf);
+    let meta = ParquetFile::open(
+        &file,
+        OpenOptions::default().with_page_index(PageIndexPolicy::Skip),
+    )
+    .unwrap();
+
+    let hints = IoHints::REMOTE.with_coalesce_gap(64);
+    let drive_and_count_rounds = |mut dec: ParquetScan| {
+        let mut rounds = 0usize;
+        let mut first_round_reqs = 0usize;
+        let mut emitted = 0usize;
+        let mut reqs = Vec::new();
+        loop {
+            match dec.poll_batch().unwrap() {
+                ScanPoll::Ready(batch) => emitted += batch.num_rows(),
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::NeedIo => {
+                    dec.drain_requests(&mut reqs);
+                    assert!(!reqs.is_empty());
+                    rounds += 1;
+                    if rounds == 1 {
+                        first_round_reqs = reqs
+                            .iter()
+                            .filter(|r| r.kind == RangeKind::ColumnChunk)
+                            .count();
+                    }
+                    for req in std::mem::take(&mut reqs) {
+                        dec.complete(req.id, slice_for(&file, &req.range)).unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        (
+            rounds,
+            first_round_reqs,
+            emitted,
+            dec.adaptive_feedback().clone(),
+        )
+    };
+
+    // High-survival filter (`k < 80`, 80% pass -> hit_rate = 1.0, survival = 0.8):
+    // File 1 (cold) probes `k` first, then fetches `payload` in round 2 (2 rounds).
+    let high_filter = Filter::pred(
+        ColumnSelector::Name("k".into()),
+        Predicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Int32(80), false)),
+        },
+    );
+    let make_opts = |filter: Filter| {
+        ScanOptions::new()
+            .with_columns(Columns::names(["payload"]))
+            .with_fetch_policy(FetchPolicy::Adaptive)
+            .with_io_hints(hints)
+            .with_pruning(PruningOptions::DECODE_ONLY)
+            .with_filter_order(FilterOrder::Adaptive)
+            .with_filter(filter)
+    };
+    let dec1 = meta.scan(make_opts(high_filter.clone())).unwrap();
+    let (cold_rounds, cold_r1_chunks, cold_rows, warm_fb) = drive_and_count_rounds(dec1);
+    assert_eq!(cold_rounds, 2, "cold adaptive scan must probe filter first");
+    assert_eq!(cold_r1_chunks, 1);
+    assert!(cold_rows > 350);
+    assert_eq!(warm_fb.row_group_hit_rate(), Some(1.0));
+    assert!(warm_fb.survival_ratio().is_some_and(|r| r >= 0.5));
+    assert_eq!(warm_fb.filter_count(), 1);
+
+    // File 2 (warm, seeded with warm_fb): fetches `k` + `payload` together in
+    // 1 single I/O round, avoiding the cold 2-round probe!
+    let dec2 = meta
+        .scan(make_opts(high_filter.clone()).with_adaptive_feedback(warm_fb.clone()))
+        .unwrap();
+    let (warm_rounds, warm_r1_chunks, warm_rows, _) = drive_and_count_rounds(dec2);
+    assert_eq!(
+        warm_rounds, 1,
+        "warm row_group_hit_rate must avoid cold 2-round probe on file 2"
+    );
+    assert_eq!(warm_r1_chunks, 2);
+    assert_eq!(warm_rows, cold_rows);
+
+    // Zero-hit filter (`k == 999`, 0% pass -> hit_rate = 0.0):
+    // File 1 learns hit_rate = 0.0; File 2 keeps FilterFirst and skips `payload` I/O!
+    let zero_filter = Filter::pred(
+        ColumnSelector::Name("k".into()),
+        Predicate::Eq(ScalarValue::Int32(999)),
+    );
+    let dec_z1 = meta.scan(make_opts(zero_filter.clone())).unwrap();
+    let (z1_rounds, z1_r1, z1_rows, z_fb) = drive_and_count_rounds(dec_z1);
+    assert_eq!((z1_rounds, z1_r1, z1_rows), (1, 1, 0));
+    assert_eq!(z_fb.row_group_hit_rate(), Some(0.0));
+
+    let dec_z2 = meta
+        .scan(make_opts(zero_filter).with_adaptive_feedback(z_fb))
+        .unwrap();
+    let (z2_rounds, z2_r1, z2_rows, _) = drive_and_count_rounds(dec_z2);
+    assert_eq!((z2_rounds, z2_r1, z2_rows), (1, 1, 0));
+
+    // Mismatched filter count (seeding a 2-filter ParquetScan with 1-filter
+    // warm_fb, and an unfiltered ParquetScan with warm_fb) degrades safely
+    // without panicking or misindexing.
+    let dec_mismatch = meta
+        .scan(
+            make_opts(high_filter.clone())
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("k".into()),
+                    Predicate::Range {
+                        lower: Some((ScalarValue::Int32(0), true)),
+                        upper: None,
+                    },
+                ))
+                .with_adaptive_feedback(warm_fb.clone()),
+        )
+        .unwrap();
+    assert_eq!(dec_mismatch.adaptive_feedback().filter_count(), 0);
+    let (_, _, mismatch_rows, after_mismatch_fb) = drive_and_count_rounds(dec_mismatch);
+    assert_eq!(mismatch_rows, cold_rows);
+    assert_eq!(after_mismatch_fb.filter_count(), 2);
+
+    let dec_unfiltered = meta
+        .scan(ScanOptions::new().with_adaptive_feedback(warm_fb))
+        .unwrap();
+    assert_eq!(dec_unfiltered.adaptive_feedback().filter_count(), 0);
+    let (_, _, unfiltered_rows, _) = drive_and_count_rounds(dec_unfiltered);
+    assert_eq!(unfiltered_rows, rows);
+}
+
 mod coordinates_and_plan_mutation;
 mod exclusions;
 mod planned_row_range;

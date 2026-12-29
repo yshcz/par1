@@ -267,6 +267,18 @@ impl ScanOptions {
         self
     }
 
+    /// Seeds adaptive filter ordering and fetch scheduling with runtime
+    /// feedback captured from an earlier read of the same filter chain.
+    ///
+    /// Reusing feedback across files with different filter counts discards
+    /// only per-filter ordering stats and falls back to cold-start order;
+    /// advancing a [`DynamicFilter`](crate::DynamicFilter)'s generation resets
+    /// only that filter's entry.
+    pub fn with_adaptive_feedback(mut self, feedback: crate::decode::AdaptiveFeedback) -> Self {
+        self.settings.adaptive_feedback = feedback;
+        self
+    }
+
     /// The limit on the estimated bytes of one row of the nested columns
     /// ([`ChunkOptions::max_row_bytes`]), for tests until `ScanOptions`
     /// exposes it.
@@ -282,6 +294,7 @@ pub(super) struct BuiltScan {
     pub(super) file: ParquetFile,
     pub(super) output_plan: OutputPlan,
     pub(super) exec: ExecSettings,
+    pub(super) adaptive_feedback: crate::decode::AdaptiveFeedback,
     pub(super) columns: Arc<[BoundColumn]>,
     pub(super) filter_plan: Option<Arc<FilterPlan>>,
     pub(super) filter_bindings: Arc<[FilterBinding]>,
@@ -375,6 +388,7 @@ impl ScanBuilder {
             file: self.file,
             output_plan: OutputPlan::new(ir_schema, output_columns, virtual_columns),
             exec,
+            adaptive_feedback: self.settings.adaptive_feedback,
             columns: columns.into(),
             filter_plan,
             filter_bindings: filter_bindings.into(),

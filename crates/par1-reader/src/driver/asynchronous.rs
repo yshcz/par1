@@ -14,7 +14,7 @@ use super::dispatch::AsyncDispatcher;
 use crate::file::{ParquetFile, ParquetFooter};
 use crate::io::{AsyncReadAt, IoBudget, IoHints};
 use crate::metadata::MetadataLoader;
-use crate::scan::{ParquetScan, ScanMetrics, ScanOptions, ScanPoll};
+use crate::scan::{AdaptiveFeedback, ParquetScan, ScanMetrics, ScanOptions, ScanPoll};
 use crate::settings::{FooterOptions, OpenOptions};
 
 async fn open_metadata_async<R: AsyncReadAt + ?Sized, O, T>(
@@ -208,6 +208,11 @@ impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
     /// The counters of the scan so far.
     pub fn metrics(&self) -> ScanMetrics {
         self.scan.metrics()
+    }
+
+    /// Runtime adaptive feedback gathered so far across completed row groups.
+    pub fn adaptive_feedback(&self) -> &AdaptiveFeedback {
+        self.scan.adaptive_feedback()
     }
 }
 
