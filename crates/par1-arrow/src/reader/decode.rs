@@ -9,9 +9,9 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use super::{
-    AsyncReadAt, Columns, FetchPolicy, Filter, FilterOrder, IoHints, IoRequest, MemoryUsage,
-    OpenOptions, ParquetFile, PredicateSemantics, PruningOptions, ReadAt, RequestId, Result, Rows,
-    ScanMetrics, ScanPoll, StringCompareMode, VirtualColumn,
+    AsyncReadAt, Columns, FetchPolicy, Filter, FilterOrder, FloatCompareMode, IoHints, IoRequest,
+    MemoryUsage, OpenOptions, ParquetFile, PredicateSemantics, PruningOptions, ReadAt, RequestId,
+    Result, Rows, ScanMetrics, ScanPoll, StringCompareMode, VirtualColumn,
 };
 
 impl ParquetFile {
@@ -410,6 +410,11 @@ impl ScanOptions {
         self.native.predicate_semantics()
     }
 
+    /// Default floating-point comparison mode.
+    pub fn float_compare_mode(&self) -> FloatCompareMode {
+        self.predicate_semantics().float_compare_mode()
+    }
+
     /// Default UTF-8 comparison mode.
     pub fn string_compare_mode(&self) -> StringCompareMode {
         self.predicate_semantics().string_compare_mode()
@@ -506,6 +511,13 @@ impl ScanOptions {
     pub fn with_predicate_semantics(mut self, semantics: PredicateSemantics) -> Self {
         self.native = self.native.with_predicate_semantics(semantics);
         self
+    }
+
+    /// Sets the default floating-point comparison mode for structured
+    /// predicates.
+    pub fn with_float_compare_mode(self, mode: FloatCompareMode) -> Self {
+        let semantics = self.predicate_semantics().with_float_compare_mode(mode);
+        self.with_predicate_semantics(semantics)
     }
 
     /// Sets the default mode for UTF-8 equality, membership, and ranges.

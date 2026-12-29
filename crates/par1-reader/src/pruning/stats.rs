@@ -371,18 +371,32 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
             StatValueRef::as_decimal,
             std::convert::identity,
         ),
-        TypedPred::Float16(p) => float_f64(
-            p,
-            stats,
-            caps,
-            |v| v.as_f16().map(par1_format::F16::to_f64),
-            par1_format::F16::to_f64,
-        ),
-        TypedPred::Float32(p) => {
-            float_f64(p, stats, caps, |v| v.as_f32().map(f64::from), f64::from)
+        TypedPred::Float16(p, mode) => {
+            if p.is_ieee_equivalent(*mode) {
+                float_f64(
+                    p,
+                    stats,
+                    caps,
+                    |v| v.as_f16().map(par1_format::F16::to_f64),
+                    par1_format::F16::to_f64,
+                )
+            } else {
+                (true, true)
+            }
         }
-        TypedPred::Float64(p) => {
-            float_f64(p, stats, caps, StatValueRef::as_f64, std::convert::identity)
+        TypedPred::Float32(p, mode) => {
+            if p.is_ieee_equivalent(*mode) {
+                float_f64(p, stats, caps, |v| v.as_f32().map(f64::from), f64::from)
+            } else {
+                (true, true)
+            }
+        }
+        TypedPred::Float64(p, mode) => {
+            if p.is_ieee_equivalent(*mode) {
+                float_f64(p, stats, caps, StatValueRef::as_f64, std::convert::identity)
+            } else {
+                (true, true)
+            }
         }
         TypedPred::Bytes(p) => {
             let min = stats

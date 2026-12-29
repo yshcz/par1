@@ -8,10 +8,10 @@ use std::cmp::Ordering;
 
 use par1_ir::column::Int256;
 
-use super::bind_float::{canonical_zero_f16, canonical_zero_f32};
+use super::bind_float::{FloatOrder, FloatRangeFold, FloatValue, finalize_float_range};
 use super::{
-    BytesPred, CmpPred, CompiledPred, CompiledPredKind, CompiledVirtualPred, F16, FloatPred,
-    OrdPred, PruneCaps, TypedPred, VirtualPredKind, fixed_byte_width, for_each_int_pred,
+    BytesPred, CmpPred, CompiledPred, CompiledPredKind, CompiledVirtualPred, FloatPred, OrdPred,
+    PruneCaps, TypedPred, VirtualPredKind, fixed_byte_width, for_each_int_pred,
 };
 use crate::settings::VirtualColumnKind;
 
@@ -90,7 +90,9 @@ impl CompiledPred {
                 }
                 CmpMerge::Pred(p) => p,
             };
-            let bloom = (self.caps.bloom || other.caps.bloom) && pred.point_count().is_some();
+            let bloom = (self.caps.bloom || other.caps.bloom)
+                && pred.point_count().is_some()
+                && !pred.has_nan_point();
             Some(Self {
                 target: self.target.clone(),
                 kind: CompiledPredKind::Value {
@@ -152,27 +154,27 @@ impl CompiledPred {
                         intersect_ord_i256(a, b, Int256::MIN, Int256::MAX)
                             .map(|m| map_merge(m, TypedPred::Decimal256)),
                     ),
-                    (TypedPred::Float16(a), TypedPred::Float16(b)) => {
-                        wrap_merge(intersect_float_via_f64(
-                            a,
-                            b,
-                            F16::to_f64,
-                            |v| canonical_zero_f16(F16::from_f64(v)),
-                            TypedPred::Float16,
-                        ))
+                    (TypedPred::Float16(a, ma), TypedPred::Float16(b, mb)) if ma == mb => {
+                        let mode = *ma;
+                        wrap_merge(
+                            intersect_float(a, b, mode)
+                                .map(|m| map_merge(m, |p| TypedPred::Float16(p, mode))),
+                        )
                     }
-                    (TypedPred::Float32(a), TypedPred::Float32(b)) => {
-                        wrap_merge(intersect_float_via_f64(
-                            a,
-                            b,
-                            f64::from,
-                            |v| canonical_zero_f32(v as f32),
-                            TypedPred::Float32,
-                        ))
+                    (TypedPred::Float32(a, ma), TypedPred::Float32(b, mb)) if ma == mb => {
+                        let mode = *ma;
+                        wrap_merge(
+                            intersect_float(a, b, mode)
+                                .map(|m| map_merge(m, |p| TypedPred::Float32(p, mode))),
+                        )
                     }
-                    (TypedPred::Float64(a), TypedPred::Float64(b)) => wrap_merge(
-                        intersect_float_f64(a, b).map(|m| map_merge(m, TypedPred::Float64)),
-                    ),
+                    (TypedPred::Float64(a, ma), TypedPred::Float64(b, mb)) if ma == mb => {
+                        let mode = *ma;
+                        wrap_merge(
+                            intersect_float(a, b, mode)
+                                .map(|m| map_merge(m, |p| TypedPred::Float64(p, mode))),
+                        )
+                    }
                     (
                         TypedPred::Bytes(BytesPred::Cmp(a)),
                         TypedPred::Bytes(BytesPred::Cmp(b)),
@@ -363,24 +365,49 @@ fn intersect_ord_i256(
 }
 
 #[inline(never)]
-fn intersect_float_via_f64<T: Copy>(
-    a: &FloatPred<T>,
-    b: &FloatPred<T>,
-    to: fn(T) -> f64,
-    from: fn(f64) -> T,
-    wrap: fn(FloatPred<T>) -> TypedPred,
-) -> Option<CmpMerge<TypedPred>> {
-    let wa = a.map(to);
-    let wb = b.map(to);
-    intersect_float_f64(&wa, &wb).map(|m| map_merge(m, |p| wrap(p.map(from))))
-}
+fn intersect_float<F: FloatValue>(
+    a: &FloatPred<F>,
+    b: &FloatPred<F>,
+    mode: FloatOrder,
+) -> Option<CmpMerge<FloatPred<F>>> {
+    // Under `NanGreatest`, `NotEq(NaN)` is equivalent to `x <= +inf`, so
+    // lifting it to a range lets conjunctions like `x != NaN AND x >= 0.0`
+    // merge cleanly into `Range [0.0, +inf]`.
+    let lift_nan_greatest = |p: &FloatPred<F>| -> Option<FloatPred<F>> {
+        if mode == FloatOrder::NanGreatest
+            && let FloatPred::NotEq(v) = p
+            && v.is_nan()
+        {
+            return Some(FloatPred::Range {
+                lower: None,
+                upper: Some((F::INFINITY, true)),
+            });
+        }
+        None
+    };
+    let a_lifted = lift_nan_greatest(a);
+    let b_lifted = lift_nan_greatest(b);
+    let a_ref = a_lifted.as_ref().unwrap_or(a);
+    let b_ref = b_lifted.as_ref().unwrap_or(b);
 
-#[inline(never)]
-fn intersect_float_f64(a: &FloatPred<f64>, b: &FloatPred<f64>) -> Option<CmpMerge<FloatPred<f64>>> {
-    // Stored float values are NaN-free and canonicalized (`-0.0` -> `+0.0`), so
-    // `f64::total_cmp` matches SQL ordering. Pass `fold_unbounded_to_full = false`
-    // because `NaN` fails even an unbounded float `Range`.
-    intersect_cmp_pred(a, b, f64::total_cmp, false, |_| true)
+    let fold_unbounded_to_full = mode != FloatOrder::Ieee;
+    let merged = intersect_cmp_pred(
+        a_ref,
+        b_ref,
+        |x, y| x.cmp_mode(*y, mode),
+        fold_unbounded_to_full,
+        |_| true,
+    )?;
+    Some(match merged {
+        CmpMerge::Pred(FloatPred::Range { lower, upper }) => {
+            match finalize_float_range(lower, upper, mode) {
+                FloatRangeFold::Empty => CmpMerge::Empty,
+                FloatRangeFold::Full => CmpMerge::Full,
+                FloatRangeFold::Pred(p) => CmpMerge::Pred(p),
+            }
+        }
+        other => other,
+    })
 }
 
 fn tighter_bound<T: Clone>(

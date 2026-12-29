@@ -770,10 +770,10 @@ pub(crate) fn filter_fixed_rows(
         (PlainFixedKind::U32, TypedPred::UInt32(p)) => dispatch!(PlainU32, ord_pred_to_prim(p)),
         (PlainFixedKind::I64, TypedPred::Int64(p)) => dispatch!(PlainI64, ord_pred_to_prim(p)),
         (PlainFixedKind::U64, TypedPred::UInt64(p)) => dispatch!(PlainU64, ord_pred_to_prim(p)),
-        (PlainFixedKind::F32, TypedPred::Float32(p)) => {
+        (PlainFixedKind::F32, TypedPred::Float32(p, fmode)) if p.is_ieee_equivalent(*fmode) => {
             dispatch!(PlainF32, Some(float_pred_to_prim(p)))
         }
-        (PlainFixedKind::F64, TypedPred::Float64(p)) => {
+        (PlainFixedKind::F64, TypedPred::Float64(p, fmode)) if p.is_ieee_equivalent(*fmode) => {
             dispatch!(PlainF64, Some(float_pred_to_prim(p)))
         }
         (PlainFixedKind::I32ToI16, TypedPred::Int16(p)) => {
@@ -1116,7 +1116,8 @@ mod tests {
             raw_f64.extend_from_slice(&v.to_le_bytes());
         }
         let chunk = build_v1_page(&raw_f64, None, f64_vals.len(), None);
-        let pred_f64 = TypedPred::Float64(FloatPred::Eq(0.0));
+        let pred_f64 =
+            TypedPred::Float64(FloatPred::Eq(0.0), crate::filter::compile::FloatOrder::Ieee);
         let pages = Pages::new(chunk, 0, f64_vals.len() as u64, None, 4 << 20, false);
         let mut leaf = FlatLeaf::new(
             pages,

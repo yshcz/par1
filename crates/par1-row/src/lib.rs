@@ -154,8 +154,8 @@ pub use par1_format::errors::{ParquetError, Result};
 pub use par1_format::geospatial::BoundingBox;
 pub use par1_ir::pred;
 pub use par1_ir::pred::{
-    ColumnCondition, ColumnSelector, ColumnStep, Predicate, PredicateSemantics, ScalarValue,
-    StringCompareMode, col, row_group_index, row_number,
+    ColumnCondition, ColumnSelector, ColumnStep, FloatCompareMode, Predicate, PredicateSemantics,
+    ScalarValue, StringCompareMode, col, row_group_index, row_number,
 };
 #[cfg(feature = "reader")]
 pub use reader::{AsyncRowReader, RowReader, read_file, read_from_bytes, resolve_columns};

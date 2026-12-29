@@ -33,8 +33,8 @@ use crate::nested::NestedField;
 use crate::nested::leaf::NestedLeafDecoder;
 use crate::selection::{RowSelection, complement_ranges, merge_ranges};
 use crate::settings::{
-    Columns, FetchPolicy, GroupRowsRepr, PredicateSemantics, PruningOptions, ResolvedColumns, Rows,
-    RowsRepr, StringCompareMode, Utf8Mode, VirtualColumn, resolve_columns,
+    Columns, FetchPolicy, FloatCompareMode, GroupRowsRepr, PredicateSemantics, PruningOptions,
+    ResolvedColumns, Rows, RowsRepr, StringCompareMode, Utf8Mode, VirtualColumn, resolve_columns,
 };
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
@@ -87,6 +87,11 @@ impl ScanOptions {
     /// Default comparison rules for static predicates and dynamic snapshots.
     pub fn predicate_semantics(&self) -> PredicateSemantics {
         self.settings.semantics
+    }
+
+    /// Default floating-point comparison mode.
+    pub fn float_compare_mode(&self) -> FloatCompareMode {
+        self.predicate_semantics().float_compare_mode()
     }
 
     /// Default UTF-8 comparison mode.
@@ -181,6 +186,13 @@ impl ScanOptions {
     pub fn with_predicate_semantics(mut self, semantics: PredicateSemantics) -> Self {
         self.settings.semantics = semantics;
         self
+    }
+
+    /// Sets the default floating-point comparison mode for structured
+    /// predicates.
+    pub fn with_float_compare_mode(self, mode: FloatCompareMode) -> Self {
+        let semantics = self.predicate_semantics().with_float_compare_mode(mode);
+        self.with_predicate_semantics(semantics)
     }
 
     /// Sets the default mode for UTF-8 equality, membership, and ranges.

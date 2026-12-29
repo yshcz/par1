@@ -15,8 +15,8 @@ use par1_kernel::bitops::pack_flags64;
 use par1_kernel::compare::{MatchPrimitive, PrimPred};
 
 use super::compile::{
-    BytesPred, CompiledPred, CompiledPredKind, FloatPred, MS_PER_DAY_I64, OrdPred, TypedPred,
-    for_each_int_pred,
+    BytesPred, CompiledPred, CompiledPredKind, FloatOrder, FloatPred, FloatValue, MS_PER_DAY_I64,
+    OrdPred, TypedPred, for_each_int_pred,
 };
 use super::{BatchFilter, ColumnFilter};
 use par1_format::F16;
@@ -410,6 +410,57 @@ fn match_prim_float<T: MatchPrimitive + PartialOrd>(
 }
 
 #[inline(never)]
+fn match_prim_float_keyed<T, K>(
+    values: &[T],
+    valid: Validity<'_>,
+    predicate: &FloatPred<T>,
+    to_key: fn(T) -> K,
+) -> BitBuf
+where
+    T: Copy,
+    K: MatchPrimitive + Copy + Default,
+{
+    const STACK_WORDS: usize = 128;
+    let keyed = predicate.map(to_key);
+    let prim = float_pred_to_prim(&keyed);
+    let n_words = values.len().div_ceil(64);
+    let mut chunk = [K::default(); 64];
+    let mut eval = |out: &mut [u64]| {
+        for (dst, raw) in out.iter_mut().zip(values.chunks(64)) {
+            for (c, &v) in chunk.iter_mut().zip(raw.iter()) {
+                *c = to_key(v);
+            }
+            *dst = K::match_word(&chunk[..raw.len()], prim);
+        }
+    };
+    if n_words <= STACK_WORDS {
+        let mut stack = [0u64; STACK_WORDS];
+        eval(&mut stack[..n_words]);
+        valid.apply_slice(values.len(), &stack[..n_words], false)
+    } else {
+        let mut words = vec![0u64; n_words];
+        eval(&mut words);
+        valid.apply_slice(values.len(), &words, false)
+    }
+}
+
+fn match_float<T: FloatValue + MatchPrimitive + PartialOrd>(
+    values: &[T],
+    valid: Validity<'_>,
+    predicate: &FloatPred<T>,
+    mode: FloatOrder,
+) -> BitBuf
+where
+    T::Key: MatchPrimitive + Default,
+{
+    if predicate.is_ieee_equivalent(mode) {
+        match_prim_float(values, valid, predicate)
+    } else {
+        match_prim_float_keyed(values, valid, predicate, mode.key_fn())
+    }
+}
+
+#[inline(never)]
 fn fill_compare_words<T: Copy>(values: &[T], out: &mut [u64], matches: impl Fn(T) -> bool) {
     let (blocks, tail) = values.as_chunks::<64>();
     for (dst, block) in out.iter_mut().zip(blocks.iter()) {
@@ -463,22 +514,50 @@ fn match_ord_words<T: Ord + Copy>(
     }
 }
 
-/// Evaluates a `Float16` predicate by exact widening to `f64` in 64-element
-/// chunks and reusing `f64`'s SIMD matcher.
+/// Evaluates a `Float16` predicate under `mode`: `Ieee`-equivalent predicates
+/// widen losslessly to `f64` for `f64` SIMD matching; total-order predicates
+/// map raw `F16` bits directly to `i16` keys without widening through `f64` so
+/// `NaN` sign and payload bits are preserved verbatim.
 #[inline(never)]
-fn match_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>) -> BitBuf {
-    let widened = p.map(F16::to_f64);
-    let prim = float_pred_to_prim(&widened);
-    let n_words = values.len().div_ceil(64);
-    let mut words = vec![0u64; n_words];
-    let mut chunk = [0.0f64; 64];
-    for (dst, raw) in words.iter_mut().zip(values.chunks(64)) {
-        for (c, &b) in chunk.iter_mut().zip(raw.iter()) {
-            *c = F16::from_bits(b).to_f64();
+fn match_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>, mode: FloatOrder) -> BitBuf {
+    if p.is_ieee_equivalent(mode) {
+        let widened = p.map(F16::to_f64);
+        let prim = float_pred_to_prim(&widened);
+        let n_words = values.len().div_ceil(64);
+        let mut words = vec![0u64; n_words];
+        let mut chunk = [0.0f64; 64];
+        for (dst, raw) in words.iter_mut().zip(values.chunks(64)) {
+            for (c, &b) in chunk.iter_mut().zip(raw.iter()) {
+                *c = F16::from_bits(b).to_f64();
+            }
+            *dst = f64::match_word(&chunk[..raw.len()], prim);
         }
-        *dst = f64::match_word(&chunk[..raw.len()], prim);
+        valid.apply_slice(values.len(), &words, false)
+    } else {
+        let to_key = mode.key_fn::<F16>();
+        let keyed = p.map(to_key);
+        let prim = float_pred_to_prim(&keyed);
+        const STACK_WORDS: usize = 128;
+        let n_words = values.len().div_ceil(64);
+        let mut chunk = [0i16; 64];
+        let mut eval = |out: &mut [u64]| {
+            for (dst, raw) in out.iter_mut().zip(values.chunks(64)) {
+                for (c, &b) in chunk.iter_mut().zip(raw.iter()) {
+                    *c = to_key(F16::from_bits(b));
+                }
+                *dst = i16::match_word(&chunk[..raw.len()], prim);
+            }
+        };
+        if n_words <= STACK_WORDS {
+            let mut stack = [0u64; STACK_WORDS];
+            eval(&mut stack[..n_words]);
+            valid.apply_slice(values.len(), &stack[..n_words], false)
+        } else {
+            let mut words = vec![0u64; n_words];
+            eval(&mut words);
+            valid.apply_slice(values.len(), &words, false)
+        }
     }
-    valid.apply_slice(values.len(), &words, false)
 }
 
 #[inline(never)]
@@ -701,20 +780,23 @@ pub(crate) fn match_predicate(
                                 valid,
                                 &scale_ord_pred_days_to_ms(p),
                             ),
-                            P::Float16(p) => match_f16(
+                            P::Float16(p, mode) => match_f16(
                                 column.as_scalar_slice::<u16>().ok_or_else(layout_error)?,
                                 valid,
                                 p,
+                                *mode,
                             ),
-                            P::Float32(p) => match_prim_float(
+                            P::Float32(p, mode) => match_float(
                                 column.as_scalar_slice::<f32>().ok_or_else(layout_error)?,
                                 valid,
                                 p,
+                                *mode,
                             ),
-                            P::Float64(p) => match_prim_float(
+                            P::Float64(p, mode) => match_float(
                                 column.as_scalar_slice::<f64>().ok_or_else(layout_error)?,
                                 valid,
                                 p,
+                                *mode,
                             ),
                             P::Decimal128(p) => match_ord_words(
                                 column.as_scalar_slice::<i128>().ok_or_else(layout_error)?,
@@ -1171,7 +1253,7 @@ mod tests {
             F16::is_nan,
             |v, mask, pred| {
                 let raw: Vec<u16> = v.iter().map(|x| x.to_bits()).collect();
-                match_f16(&raw, mask, pred)
+                match_f16(&raw, mask, pred, FloatOrder::Ieee)
             },
         );
         check_float(
@@ -1390,16 +1472,22 @@ mod tests {
             None,
         )
         .unwrap();
-        let eq = val_kind(TypedPred::Float16(FloatPred::Eq(F16::ZERO)), false);
+        let eq = val_kind(
+            TypedPred::Float16(FloatPred::Eq(F16::ZERO), FloatOrder::Ieee),
+            false,
+        );
         assert_eq!(
             actual(&match_predicate(&col, None, &eq).unwrap()),
             [true, true, false, false, false]
         );
         let range = val_kind(
-            TypedPred::Float16(FloatPred::Range {
-                lower: None,
-                upper: None,
-            }),
+            TypedPred::Float16(
+                FloatPred::Range {
+                    lower: None,
+                    upper: None,
+                },
+                FloatOrder::Ieee,
+            ),
             false,
         );
         assert_eq!(

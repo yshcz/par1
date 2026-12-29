@@ -738,8 +738,11 @@ fn compute_caps(
     let mut stats_order = !is_utf8_replace;
     let mut stats_eq = true;
 
-    // Bloom filters apply only to Eq/In, and never to BOOLEAN or variable-length
-    // BYTE_ARRAY DECIMAL (multiple encodings of the same numeric value).
+    // Bloom filters apply only to Eq/In, never to BOOLEAN or variable-length
+    // BYTE_ARRAY DECIMAL (multiple encodings of the same numeric value), and
+    // never to float Eq/In predicates containing a NaN literal (different NaN
+    // bit patterns hash differently under NanGreatest, and third-party writers
+    // may canonicalize or omit NaN entries).
     let is_variable_byte_array_decimal = physical == PhysicalType::BYTE_ARRAY
         && matches!(
             val_ty,
@@ -750,7 +753,8 @@ fn compute_caps(
         );
     let mut bloom = physical != PhysicalType::BOOLEAN
         && !is_variable_byte_array_decimal
-        && typed.point_count().is_some();
+        && typed.point_count().is_some()
+        && !typed.has_nan_point();
 
     // Predicate-specific restrictions on byte predicates.
     if let TypedPred::Bytes(bp) = typed {
