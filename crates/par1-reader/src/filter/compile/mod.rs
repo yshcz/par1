@@ -34,6 +34,8 @@ pub(crate) use bind::{
     try_scalar_as_i128,
 };
 pub(crate) use bind_float::{FloatOrder, FloatValue, exact_f16};
+#[cfg(test)]
+pub(crate) use bind_float::{f64_nan_greatest_key, f64_total_order_key};
 pub(crate) use par1_format::F16;
 pub(crate) use target::{
     FilterTarget, compile_pred_with_semantics, compile_virtual_pred, resolve_batch_columns,
