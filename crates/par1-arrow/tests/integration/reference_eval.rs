@@ -212,11 +212,10 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("f32".into()),
-            pred: Predicate::Eq(ScalarValue::Float32(0.0)),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("f32".into()),
+            Predicate::Eq(ScalarValue::Float32(0.0)),
+        )),
     )
     .unwrap();
     assert_eq!(collect_i32(&res.batches, 0), vec![Some(0), Some(1)]);
@@ -244,11 +243,10 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res_f16 = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("f16".into()),
-            pred: Predicate::Eq(ScalarValue::Float32(1.0001_f32)),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("f16".into()),
+            Predicate::Eq(ScalarValue::Float32(1.0001_f32)),
+        )),
     )
     .unwrap();
     assert_eq!(res_f16.total_rows(), 0);
@@ -257,13 +255,12 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res_f16_bytes = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("f16".into()),
-            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("f16".into()),
+            Predicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
                 &F16::from_f32(0.0).to_le_bytes(),
             ))),
-            null_allowed: false,
-        }),
+        )),
     )
     .unwrap();
     assert_eq!(
@@ -293,11 +290,13 @@ fn uint8_out_of_domain_with_null_allowed() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("u".into()),
-            pred: Predicate::Eq(ScalarValue::Int32(-1)),
-            null_allowed: true,
-        }),
+        &ReferenceQuery::new().with_filter(
+            Filter::pred(
+                ColumnSelector::Name("u".into()),
+                Predicate::Eq(ScalarValue::Int32(-1)),
+            )
+            .or_null(),
+        ),
     )
     .unwrap();
     assert_eq!(collect_i32(&res.batches, 0), vec![Some(1), Some(3)]);
@@ -306,11 +305,10 @@ fn uint8_out_of_domain_with_null_allowed() {
     let res_false = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("u".into()),
-            pred: Predicate::Eq(ScalarValue::Int32(-1)),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("u".into()),
+            Predicate::Eq(ScalarValue::Int32(-1)),
+        )),
     )
     .unwrap();
     assert_eq!(res_false.total_rows(), 0);
@@ -320,16 +318,17 @@ fn uint8_out_of_domain_with_null_allowed() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("u".into()),
-                pred: Predicate::IsNull,
-                null_allowed: false,
-            })
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("u".into()),
-                pred: Predicate::Eq(ScalarValue::Int32(7)),
-                null_allowed: true,
-            }),
+            .with_filter(Filter::pred(
+                ColumnSelector::Name("u".into()),
+                Predicate::IsNull,
+            ))
+            .with_filter(
+                Filter::pred(
+                    ColumnSelector::Name("u".into()),
+                    Predicate::Eq(ScalarValue::Int32(7)),
+                )
+                .or_null(),
+            ),
     )
     .unwrap();
     assert_eq!(collect_i32(&res_conj.batches, 0), vec![Some(1), Some(3)]);
@@ -403,21 +402,19 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         evaluate_file(
             &file,
             &meta,
-            &ReferenceQuery::new().with_filter(Filter::Pred {
-                column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
-                pred: Predicate::Eq(ScalarValue::Int32(0)),
-                null_allowed: false,
-            }),
+            &ReferenceQuery::new().with_filter(Filter::pred(
+                ColumnSelector::Path(vec!["s".into(), "x".into()]),
+                Predicate::Eq(ScalarValue::Int32(0)),
+            )),
         )
         .unwrap(),
         evaluate_batches(
             &meta,
             std::slice::from_ref(&batch),
-            &ReferenceQuery::new().with_filter(Filter::Pred {
-                column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
-                pred: Predicate::Eq(ScalarValue::Int32(0)),
-                null_allowed: false,
-            }),
+            &ReferenceQuery::new().with_filter(Filter::pred(
+                ColumnSelector::Path(vec!["s".into(), "x".into()]),
+                Predicate::Eq(ScalarValue::Int32(0)),
+            )),
         )
         .unwrap(),
     ] {
@@ -428,11 +425,10 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_null = evaluate_batches(
         &meta,
         std::slice::from_ref(&batch),
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
-            pred: Predicate::IsNull,
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Path(vec!["s".into(), "x".into()]),
+            Predicate::IsNull,
+        )),
     )
     .unwrap();
     assert_eq!(collect_i32(&res_null.batches, 0), vec![Some(20)]);
@@ -467,11 +463,10 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_deep = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Path(vec!["outer".into(), "inner".into(), "k".into()]),
-            pred: Predicate::Eq(ScalarValue::Int32(0)),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Path(vec!["outer".into(), "inner".into(), "k".into()]),
+            Predicate::Eq(ScalarValue::Int32(0)),
+        )),
     )
     .unwrap();
     assert_eq!(collect_i32(&res_deep.batches, 0), vec![Some(10)]);
@@ -482,11 +477,13 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         &meta,
         &ReferenceQuery::new()
             .with_columns(Columns::paths([["s", "y"]]))
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
-                pred: Predicate::Eq(ScalarValue::Int32(0)),
-                null_allowed: true,
-            }),
+            .with_filter(
+                Filter::pred(
+                    ColumnSelector::Path(vec!["s".into(), "x".into()]),
+                    Predicate::Eq(ScalarValue::Int32(0)),
+                )
+                .or_null(),
+            ),
     )
     .unwrap();
     assert_eq!(res_partial.total_rows(), 2); // rows 0 and 1
@@ -844,10 +841,8 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     let res_dyn_none = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Dynamic {
-            column: ColumnSelector::Name("x".into()),
-            source: dyn_none,
-        }),
+        &ReferenceQuery::new()
+            .with_filter(Filter::dynamic(ColumnSelector::Name("x".into()), dyn_none)),
     )
     .unwrap();
     assert_eq!(res_dyn_none.total_rows(), 9);
@@ -860,10 +855,8 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     let res_dyn_some = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Dynamic {
-            column: ColumnSelector::Name("x".into()),
-            source: dyn_some,
-        }),
+        &ReferenceQuery::new()
+            .with_filter(Filter::dynamic(ColumnSelector::Name("x".into()), dyn_some)),
     )
     .unwrap();
     assert_eq!(
@@ -901,14 +894,13 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &meta,
         &ReferenceQuery::new()
             .with_columns(Columns::None)
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("y".into()),
-                pred: Predicate::Range {
+            .with_filter(Filter::pred(
+                ColumnSelector::Name("y".into()),
+                Predicate::Range {
                     lower: Some((ScalarValue::Int32(4), true)),
                     upper: None,
                 },
-                null_allowed: false,
-            }),
+            )),
     )
     .unwrap();
     assert_eq!(res_none.schema.fields().len(), 0);
@@ -936,14 +928,13 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &meta,
         &ReferenceQuery::new()
             .with_entries(plan)
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Name("x".into()),
-                pred: Predicate::Range {
+            .with_filter(Filter::pred(
+                ColumnSelector::Name("x".into()),
+                Predicate::Range {
                     lower: Some((ScalarValue::Int32(8), true)),
                     upper: None,
                 },
-                null_allowed: false,
-            })
+            ))
             .with_offset(2)
             .with_limit(3),
     )
@@ -1029,11 +1020,10 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("u64".into()),
-            pred: Predicate::Eq(ScalarValue::Int128(i128::from(u64::MAX))),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("u64".into()),
+            Predicate::Eq(ScalarValue::Int128(i128::from(u64::MAX))),
+        )),
     )
     .unwrap();
     assert_eq!(res.total_rows(), 1);
@@ -1103,11 +1093,10 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
     let res_views = evaluate_file(
         &view_file,
         &view_meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Leaf(1),
-            pred: Predicate::StartsWith(Bytes::from_static(b"longer_")),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Leaf(1),
+            Predicate::StartsWith(Bytes::from_static(b"longer_")),
+        )),
     )
     .unwrap();
     assert_eq!(collect_i32(&res_views.batches, 0), vec![Some(1)]);
@@ -1315,11 +1304,8 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
 
         for (col, pred) in preds {
             for null_allowed in [false, true] {
-                let filter = Filter::Pred {
-                    column: ColumnSelector::Name(col.into()),
-                    pred: pred.clone(),
-                    null_allowed,
-                };
+                let filter = Filter::pred(ColumnSelector::Name(col.into()), pred.clone())
+                    .with_null_allowed(null_allowed);
                 let meta = open_meta(&file);
                 let expected = evaluate_file(
                     &file,

@@ -155,8 +155,8 @@ pub use par1_reader::file::{
     ParquetFooter, RowGroup, RowGroupChunksIter, RowGroupsIter, SharedPageIndex, SparsePageIndex,
 };
 pub use par1_reader::filter::{
-    ColumnCondition, ColumnSelector, ColumnStep, DynamicFilter, FilterOrder, Predicate,
-    ScalarValue, col, row_group_index, row_number,
+    ColumnCondition, ColumnSelector, ColumnStep, DynamicCondition, DynamicFilter, FilterOrder,
+    Predicate, ScalarValue, col, row_group_index, row_number,
 };
 pub use par1_reader::io;
 pub use par1_reader::io::{
@@ -198,8 +198,8 @@ pub mod file {
 pub mod filter {
     pub use super::{
         ArrayFilter, BatchFilter, BoundingBox, ColumnCondition, ColumnSelector, ColumnStep,
-        DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue, col, row_group_index,
-        row_number,
+        DynamicCondition, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue, col,
+        row_group_index, row_number,
     };
 }
 
@@ -236,6 +236,7 @@ const _: () = {
     send_sync_static::<RowsBuilder>();
     send_sync_static::<GroupRows>();
     send_sync_static::<Filter>();
+    send_sync_static::<DynamicCondition>();
     send_sync_static::<dyn ArrayFilter>();
     send_sync_static::<dyn BatchFilter>();
     clone::<ParquetFile>();

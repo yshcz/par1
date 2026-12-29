@@ -606,6 +606,7 @@ pub enum Predicate {
 ///
 /// Converts directly into `par1_reader::Filter` via `From` / `Into`.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ColumnCondition {
     /// Selected leaf column.
     pub column: ColumnSelector,
@@ -628,8 +629,14 @@ impl ColumnCondition {
 
     /// Allows logically NULL rows to pass this predicate.
     #[must_use]
-    pub const fn or_null(mut self) -> Self {
-        self.null_allowed = true;
+    pub const fn or_null(self) -> Self {
+        self.with_null_allowed(true)
+    }
+
+    /// Sets whether logically NULL rows also pass this predicate.
+    #[must_use]
+    pub const fn with_null_allowed(mut self, allowed: bool) -> Self {
+        self.null_allowed = allowed;
         self
     }
 }
@@ -1017,11 +1024,8 @@ mod tests {
         );
         assert_eq!(
             row_number().is_null().or_null(),
-            ColumnCondition {
-                column: ColumnSelector::RowNumber,
-                pred: Predicate::IsNull,
-                null_allowed: true,
-            }
+            ColumnCondition::new(ColumnSelector::RowNumber, Predicate::IsNull)
+                .with_null_allowed(true)
         );
         assert_eq!(
             row_group_index().is_not_null(),

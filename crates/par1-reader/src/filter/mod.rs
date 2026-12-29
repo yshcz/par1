@@ -151,10 +151,7 @@ where
 /// assert_eq!(bound.generation(), 1);
 /// assert!(bound.current().is_some());
 ///
-/// let _options = ScanOptions::new().with_filter(Filter::Dynamic {
-///     column: col("score"),
-///     source: bound,
-/// });
+/// let _options = ScanOptions::new().with_filter(Filter::dynamic(col("score"), bound));
 /// ```
 pub trait DynamicFilter: Send + Sync {
     /// Monotonically increasing version bumped whenever the predicate tightens.
@@ -165,6 +162,38 @@ pub trait DynamicFilter: Send + Sync {
 
     /// Current predicate snapshot, or `None` when every row passes.
     fn current(&self) -> Option<Predicate>;
+}
+
+/// A dynamically tightening single-column condition.
+///
+/// Converts directly into [`Filter`] via `From` / `Into`.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct DynamicCondition {
+    /// Target physical leaf or virtual column.
+    pub column: ColumnSelector,
+    /// Dynamic predicate source.
+    pub source: Arc<dyn DynamicFilter>,
+}
+
+impl DynamicCondition {
+    /// Creates a new dynamic condition targeting `column`.
+    #[must_use]
+    pub fn new(column: impl Into<ColumnSelector>, source: Arc<dyn DynamicFilter>) -> Self {
+        Self {
+            column: column.into(),
+            source,
+        }
+    }
+}
+
+impl fmt::Debug for DynamicCondition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicCondition")
+            .field("column", &self.column)
+            .field("generation", &self.source.generation())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A condition on the rows returned by a scan. Each row must pass every
@@ -222,23 +251,11 @@ pub trait DynamicFilter: Send + Sync {
 pub enum Filter {
     /// A comparison on one column. For a virtual column, the reader can
     /// determine which rows match from the footer alone.
-    Pred {
-        /// Target physical leaf or virtual column.
-        column: ColumnSelector,
-        /// Structured predicate.
-        pred: Predicate,
-        /// Whether logically NULL rows also pass (no effect on non-null virtual columns).
-        null_allowed: bool,
-    },
+    Pred(ColumnCondition),
     /// A predicate that can tighten during a scan. The reader checks for
     /// updates between windows, even if a virtual predicate has already
     /// narrowed the selection for the whole group.
-    Dynamic {
-        /// Target physical leaf or virtual column.
-        column: ColumnSelector,
-        /// Dynamic predicate source.
-        source: Arc<dyn DynamicFilter>,
-    },
+    Dynamic(DynamicCondition),
     /// A custom test on one column. A virtual input supplies non-null
     /// `Int64` values computed from row positions.
     Column {
@@ -261,17 +278,34 @@ pub enum Filter {
 }
 
 impl Filter {
+    /// Builds a structured single-column predicate filter with
+    /// `null_allowed = false`.
+    #[must_use]
+    pub fn pred(column: impl Into<ColumnSelector>, pred: Predicate) -> Self {
+        Self::Pred(ColumnCondition::new(column.into(), pred))
+    }
+
+    /// Builds a dynamically tightening single-column predicate filter.
+    #[must_use]
+    pub fn dynamic(column: impl Into<ColumnSelector>, source: Arc<dyn DynamicFilter>) -> Self {
+        Self::Dynamic(DynamicCondition::new(column, source))
+    }
+
     /// Allows logically NULL rows to pass a [`Filter::Pred`] predicate.
     ///
     /// Leaves non-predicate filter variants unchanged.
     #[must_use]
     pub fn or_null(self) -> Self {
+        self.with_null_allowed(true)
+    }
+
+    /// Sets whether logically NULL rows pass a [`Filter::Pred`] predicate.
+    ///
+    /// Leaves non-predicate filter variants unchanged.
+    #[must_use]
+    pub fn with_null_allowed(self, allowed: bool) -> Self {
         match self {
-            Self::Pred { column, pred, .. } => Self::Pred {
-                column,
-                pred,
-                null_allowed: true,
-            },
+            Self::Pred(cond) => Self::Pred(cond.with_null_allowed(allowed)),
             other => other,
         }
     }
@@ -279,32 +313,21 @@ impl Filter {
 
 impl From<ColumnCondition> for Filter {
     fn from(cond: ColumnCondition) -> Self {
-        Self::Pred {
-            column: cond.column,
-            pred: cond.pred,
-            null_allowed: cond.null_allowed,
-        }
+        Self::Pred(cond)
+    }
+}
+
+impl From<DynamicCondition> for Filter {
+    fn from(cond: DynamicCondition) -> Self {
+        Self::Dynamic(cond)
     }
 }
 
 impl fmt::Debug for Filter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Pred {
-                column,
-                pred,
-                null_allowed,
-            } => f
-                .debug_struct("Pred")
-                .field("column", column)
-                .field("pred", pred)
-                .field("null_allowed", null_allowed)
-                .finish(),
-            Self::Dynamic { column, source } => f
-                .debug_struct("Dynamic")
-                .field("column", column)
-                .field("generation", &source.generation())
-                .finish_non_exhaustive(),
+            Self::Pred(cond) => f.debug_tuple("Pred").field(cond).finish(),
+            Self::Dynamic(cond) => f.debug_tuple("Dynamic").field(cond).finish(),
             Self::Column { column, .. } => f
                 .debug_struct("Column")
                 .field("column", column)

@@ -223,74 +223,62 @@ impl Pred {
             ColumnSelector::Path(path.iter().map(|&s| s.to_owned()).collect())
         };
         match self {
-            Self::EqStr(_, v) => Filter::Pred {
+            Self::EqStr(_, v) => Filter::pred(
                 column,
-                pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(v.as_bytes()))),
-                null_allowed: false,
-            },
-            Self::InStr(_, vals) => Filter::Pred {
+                Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(v.as_bytes()))),
+            ),
+            Self::InStr(_, vals) => Filter::pred(
                 column,
-                pred: Predicate::In(
+                Predicate::In(
                     vals.iter()
                         .map(|&v| ScalarValue::Bytes(Bytes::from_static(v.as_bytes())))
                         .collect(),
                 ),
-                null_allowed: false,
-            },
-            Self::LikeStr(_, pat) => Filter::Pred {
+            ),
+            Self::LikeStr(_, pat) => Filter::pred(
                 column,
-                pred: Predicate::Like {
+                Predicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: false,
                 },
-                null_allowed: false,
-            },
-            Self::GeI32(_, v) => Filter::Pred {
+            ),
+            Self::GeI32(_, v) => Filter::pred(
                 column,
-                pred: Predicate::Range {
+                Predicate::Range {
                     lower: Some((ScalarValue::Int32(v), true)),
                     upper: None,
                 },
-                null_allowed: false,
-            },
-            Self::IsNotNull(_) => Filter::Pred {
+            ),
+            Self::IsNotNull(_) => Filter::pred(column, Predicate::IsNotNull),
+            Self::GtF64(_, v) => Filter::pred(
                 column,
-                pred: Predicate::IsNotNull,
-                null_allowed: false,
-            },
-            Self::GtF64(_, v) => Filter::Pred {
-                column,
-                pred: Predicate::Range {
+                Predicate::Range {
                     lower: Some((ScalarValue::Float64(v), false)),
                     upper: None,
                 },
-                null_allowed: false,
-            },
-            Self::LtF64(_, v) => Filter::Pred {
+            ),
+            Self::LtF64(_, v) => Filter::pred(
                 column,
-                pred: Predicate::Range {
+                Predicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float64(v), false)),
                 },
-                null_allowed: false,
-            },
-            Self::GeF64(_, v) => Filter::Pred {
+            ),
+            Self::GeF64(_, v) => Filter::pred(
                 column,
-                pred: Predicate::Range {
+                Predicate::Range {
                     lower: Some((ScalarValue::Float64(v), true)),
                     upper: None,
                 },
-                null_allowed: false,
-            },
-            Self::LeF64(_, v) => Filter::Pred {
+            ),
+            Self::LeF64(_, v) => Filter::pred(
                 column,
-                pred: Predicate::Range {
+                Predicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float64(v), true)),
                 },
-                null_allowed: false,
-            },
+            ),
         }
     }
 }

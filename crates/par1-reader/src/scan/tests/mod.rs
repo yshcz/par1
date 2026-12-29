@@ -275,11 +275,10 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
             let mut options = ScanOptions::new()
                 .with_fetch_policy(policy)
                 .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("id".into()),
-                    pred: Predicate::Eq(ScalarValue::Int64(0)),
-                    null_allowed: false,
-                });
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("id".into()),
+                    Predicate::Eq(ScalarValue::Int64(0)),
+                ));
             if let Some(limit) = limit {
                 options = options.with_limit(limit);
             }
@@ -366,11 +365,10 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_columns(Columns::names(["id"]))
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("keep".into()),
-                    pred: Predicate::Eq(ScalarValue::Bool(true)),
-                    null_allowed: false,
-                })
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("keep".into()),
+                    Predicate::Eq(ScalarValue::Bool(true)),
+                ))
                 .with_limit(2),
         )
         .unwrap();
@@ -453,17 +451,15 @@ fn filter_first_prefetch_options(filter_a: bool) -> crate::scan::ScanOptions {
     use crate::io::IoHints;
     use crate::{Columns, FetchPolicy, PruningOptions, ScanOptions};
 
-    let mut filters = vec![Filter::Pred {
-        column: ColumnSelector::Name("id".into()),
-        pred: Predicate::NotEq(ScalarValue::Int64(-1)),
-        null_allowed: false,
-    }];
+    let mut filters = vec![Filter::pred(
+        ColumnSelector::Name("id".into()),
+        Predicate::NotEq(ScalarValue::Int64(-1)),
+    )];
     if filter_a {
-        filters.push(Filter::Pred {
-            column: ColumnSelector::Name("a".into()),
-            pred: Predicate::NotEq(ScalarValue::Int64(-1)),
-            null_allowed: false,
-        });
+        filters.push(Filter::pred(
+            ColumnSelector::Name("a".into()),
+            Predicate::NotEq(ScalarValue::Int64(-1)),
+        ));
     }
     ScanOptions::new()
         .with_fetch_policy(FetchPolicy::FilterFirst)
@@ -1236,46 +1232,37 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
             filter: Arc::new(DummyArrayFilter),
         },
         // id 2: Variable-width PLAIN BYTE_ARRAY (tier 3, size 150)
-        Filter::Pred {
-            column: ColumnSelector::Name("varlen_plain".into()),
-            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"s1"))),
-            null_allowed: false,
-        },
+        Filter::pred(
+            ColumnSelector::Name("varlen_plain".into()),
+            Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"s1"))),
+        ),
         // id 3: Fixed-width PLAIN (tier 2, size 300, id 3)
-        Filter::Pred {
-            column: ColumnSelector::Name("fixed_large".into()),
-            pred: Predicate::Eq(ScalarValue::Int64(200)),
-            null_allowed: false,
-        },
+        Filter::pred(
+            ColumnSelector::Name("fixed_large".into()),
+            Predicate::Eq(ScalarValue::Int64(200)),
+        ),
         // id 4: Fixed-width PLAIN (tier 2, size 300, id 4 -> tie-breaks after id 3)
-        Filter::Pred {
-            column: ColumnSelector::Name("fixed_small".into()),
-            pred: Predicate::Eq(ScalarValue::Int32(20)),
-            null_allowed: false,
-        },
+        Filter::pred(
+            ColumnSelector::Name("fixed_small".into()),
+            Predicate::Eq(ScalarValue::Int32(20)),
+        ),
         // id 5: Dict-encoded (tier 1, size 800)
-        Filter::Pred {
-            column: ColumnSelector::Name("dict_large".into()),
-            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))),
-            null_allowed: false,
-        },
+        Filter::pred(
+            ColumnSelector::Name("dict_large".into()),
+            Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))),
+        ),
         // id 6: Dict-encoded (tier 1, size 200 -> before id 5)
-        Filter::Pred {
-            column: ColumnSelector::Name("dict_small".into()),
-            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"a"))),
-            null_allowed: false,
-        },
+        Filter::pred(
+            ColumnSelector::Name("dict_small".into()),
+            Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"a"))),
+        ),
         // id 7: IsNull (tier 0, even though compressed size is 9000)
-        Filter::Pred {
-            column: ColumnSelector::Name("null_col".into()),
-            pred: Predicate::IsNull,
-            null_allowed: false,
-        },
+        Filter::pred(ColumnSelector::Name("null_col".into()), Predicate::IsNull),
         // id 8: Dynamic on dict_small (tier 1, size 200, id 8 -> after id 6)
-        Filter::Dynamic {
-            column: ColumnSelector::Name("dict_small".into()),
-            source: Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
-        },
+        Filter::dynamic(
+            ColumnSelector::Name("dict_small".into()),
+            Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
+        ),
     ];
 
     let ctl = CompileCtl {
@@ -1440,10 +1427,11 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
     let want: Vec<i64> = (0..ROWS)
         .filter(|i| i % 37 == 0 && !(2000..5000).contains(i) && i % 2 == 0)
         .collect();
-    let eq = |column: &str| Filter::Pred {
-        column: ColumnSelector::Name(column.into()),
-        pred: Predicate::Eq(ScalarValue::Int32(0)),
-        null_allowed: false,
+    let eq = |column: &str| {
+        Filter::pred(
+            ColumnSelector::Name(column.into()),
+            Predicate::Eq(ScalarValue::Int32(0)),
+        )
     };
 
     for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
@@ -1609,11 +1597,10 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
                     ScanOptions::new()
                         .with_columns(Columns::names(["url", "id", "payload"]))
                         .with_filters([
-                            Filter::Pred {
-                                column: ColumnSelector::Name("gate".into()),
-                                pred: Predicate::Eq(ScalarValue::Int32(0)),
-                                null_allowed: false,
-                            },
+                            Filter::pred(
+                                ColumnSelector::Name("gate".into()),
+                                Predicate::Eq(ScalarValue::Int32(0)),
+                            ),
                             Filter::Column {
                                 column: ColumnSelector::Name("url".into()),
                                 filter: Arc::new(ContainsMarker),
@@ -1710,11 +1697,10 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["phrase", "id", "payload"]))
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("phrase".into()),
-                    pred: Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
-                    null_allowed: false,
-                })
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("phrase".into()),
+                    Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+                ))
                 .with_fetch_policy(FetchPolicy::RowGroup)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_size(BATCH)
@@ -1815,11 +1801,10 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
         "expected explicit bloom filter lengths"
     );
 
-    let miss_filter = Filter::Pred {
-        column: ColumnSelector::Name("k".into()),
-        pred: Predicate::Eq(ScalarValue::Int64(77)),
-        null_allowed: false,
-    };
+    let miss_filter = Filter::pred(
+        ColumnSelector::Name("k".into()),
+        Predicate::Eq(ScalarValue::Int64(77)),
+    );
     let slice_req =
         |range: &std::ops::Range<u64>| file.slice(range.start as usize..range.end as usize);
 
@@ -1949,11 +1934,10 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     let mut dec = meta
         .scan(
             ScanOptions::new()
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("k".into()),
-                    pred: Predicate::Eq(ScalarValue::Int64(42)),
-                    null_allowed: false,
-                })
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("k".into()),
+                    Predicate::Eq(ScalarValue::Int64(42)),
+                ))
                 .with_pruning(PruningOptions::ALL)
                 .with_io_hints(IoHints::REMOTE),
         )
@@ -2292,14 +2276,13 @@ fn batch_releases_row_selection_cursor_storage_after_drain() {
             .scan(
                 ScanOptions::new()
                     .with_rows(rows)
-                    .with_filter(Filter::Pred {
-                        column: ColumnSelector::Name("id".into()),
-                        pred: Predicate::Range {
+                    .with_filter(Filter::pred(
+                        ColumnSelector::Name("id".into()),
+                        Predicate::Range {
                             lower: Some((ScalarValue::Int64(0), true)),
                             upper: None,
                         },
-                        null_allowed: false,
-                    })
+                    ))
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_limit(4),
             )
@@ -2383,13 +2366,14 @@ fn batch_evicts_lazy_page_indexes_and_tracks_parent_cache_memory() {
     .unwrap();
     assert!(meta.page_index().is_none());
 
-    let filter = || Filter::Pred {
-        column: ColumnSelector::Name("id".into()),
-        pred: Predicate::Range {
-            lower: Some((ScalarValue::Int64(10), true)),
-            upper: Some((ScalarValue::Int64(225), false)),
-        },
-        null_allowed: false,
+    let filter = || {
+        Filter::pred(
+            ColumnSelector::Name("id".into()),
+            Predicate::Range {
+                lower: Some((ScalarValue::Int64(10), true)),
+                upper: Some((ScalarValue::Int64(225), false)),
+            },
+        )
     };
 
     // Drive plan `[2, 0, 2]` through `poll_batch`, verifying per-RG lazy page-index
@@ -2543,11 +2527,10 @@ fn lazy_unfiltered_row_group_does_not_decode_inactive_filter_chunk() {
             ScanOptions::new()
                 .with_columns(Columns::names(["a"]))
                 .with_rows(Rows::builder().row_group_unfiltered(0, ..).build())
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("bad_filter_col".into()),
-                    pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
-                    null_allowed: false,
-                })
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("bad_filter_col".into()),
+                    Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
+                ))
                 .with_window_bytes(256),
         )
         .unwrap()
@@ -2591,11 +2574,10 @@ fn lazy_unfiltered_row_group_does_not_decode_inactive_filter_chunk() {
             ScanOptions::new()
                 .with_columns(Columns::names(["a"]))
                 .with_rows(Rows::builder().row_group_unfiltered(0, ..).build())
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("bad_filter_col".into()),
-                    pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
-                    null_allowed: false,
-                }),
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("bad_filter_col".into()),
+                    Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
+                )),
         )
         .unwrap()
         .into_reader(corrupt.clone())
@@ -2609,11 +2591,10 @@ fn lazy_unfiltered_row_group_does_not_decode_inactive_filter_chunk() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["a"]))
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("bad_filter_col".into()),
-                    pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
-                    null_allowed: false,
-                }),
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("bad_filter_col".into()),
+                    Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
+                )),
         )
         .unwrap();
     let err = match filtered.poll_batch() {
@@ -2701,11 +2682,10 @@ fn bloom_lookahead_caps_inspected_entries_when_no_targets_adoptable() {
         OpenOptions::new().with_footer_mode(FooterMode::Lazy),
     )
     .unwrap();
-    let filter = Filter::Pred {
-        column: ColumnSelector::Name("k".into()),
-        pred: Predicate::Eq(ScalarValue::Int64(51)),
-        null_allowed: false,
-    };
+    let filter = Filter::pred(
+        ColumnSelector::Name("k".into()),
+        Predicate::Eq(ScalarValue::Int64(51)),
+    );
 
     let mut reader = lazy
         .scan(
@@ -2835,13 +2815,14 @@ fn lazy_page_index_location_scans_are_single_pass_and_cancel_safe() {
     writer.finish().unwrap();
     let indexed = Bytes::from(out);
 
-    let filter = || Filter::Pred {
-        column: ColumnSelector::Name("id".into()),
-        pred: Predicate::Range {
-            lower: Some((ScalarValue::Int64(20), true)),
-            upper: Some((ScalarValue::Int64(40), false)),
-        },
-        null_allowed: false,
+    let filter = || {
+        Filter::pred(
+            ColumnSelector::Name("id".into()),
+            Predicate::Range {
+                lower: Some((ScalarValue::Int64(20), true)),
+                upper: Some((ScalarValue::Int64(40), false)),
+            },
+        )
     };
 
     // 1. Both CI & OI missing: filter leaf `id` was already decoded into `rg_chunks`
@@ -3515,14 +3496,13 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["val"]))
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("id".into()),
-                    pred: Predicate::Range {
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("id".into()),
+                    Predicate::Range {
                         lower: Some((ScalarValue::Int64(0), true)),
                         upper: None,
                     },
-                    null_allowed: false,
-                })
+                ))
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_batch_size(16),
@@ -3619,14 +3599,13 @@ fn repeated_row_group_lazy_page_index_eviction_scales_linearly() {
         )
         .unwrap();
 
-        let filter = Filter::Pred {
-            column: ColumnSelector::Name("id".into()),
-            pred: Predicate::Range {
+        let filter = Filter::pred(
+            ColumnSelector::Name("id".into()),
+            Predicate::Range {
                 lower: Some((ScalarValue::Int64(4), true)),
                 upper: Some((ScalarValue::Int64(12), false)),
             },
-            null_allowed: false,
-        };
+        );
         let mut reader = meta
             .scan(
                 ScanOptions::new()
@@ -3949,14 +3928,13 @@ fn fatal_io_error_releases_plan_and_shared_row_mask() {
         .scan(
             ScanOptions::new()
                 .with_rows(Rows::mask(make_mask()))
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("id".into()),
-                    pred: Predicate::Range {
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("id".into()),
+                    Predicate::Range {
                         lower: Some((ScalarValue::Int64(0), true)),
                         upper: None,
                     },
-                    null_allowed: false,
-                })
+                ))
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_io_hints(IoHints::REMOTE)
@@ -4143,14 +4121,13 @@ fn deferred_bitmap_verification_skips_limit_and_stats_pruned_groups() {
     assert_eq!(r_lim1.total_bitmap_verifications, 1);
 
     // 3. Stats pruning skips RG 0 and RG 2 without popcounting their bitmaps.
-    let filter_rg1 = Filter::Pred {
-        column: ColumnSelector::Name("id".into()),
-        pred: Predicate::Range {
+    let filter_rg1 = Filter::pred(
+        ColumnSelector::Name("id".into()),
+        Predicate::Range {
             lower: Some((ScalarValue::Int64(104), true)),
             upper: Some((ScalarValue::Int64(120), false)),
         },
-        null_allowed: false,
-    };
+    );
     let mut r_stats = meta
         .scan(
             ScanOptions::new()

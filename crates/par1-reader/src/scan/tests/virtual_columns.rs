@@ -764,14 +764,13 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
     let async_opts = ScanOptions::new()
         .with_columns(Columns::None)
         .with_virtual_columns(vcols())
-        .with_filter(Filter::Pred {
-            column: ColumnSelector::Name("id".into()),
-            pred: Predicate::Range {
+        .with_filter(Filter::pred(
+            ColumnSelector::Name("id".into()),
+            Predicate::Range {
                 lower: Some((ScalarValue::Int64(20), true)),
                 upper: Some((ScalarValue::Int64(100), false)),
             },
-            null_allowed: false,
-        })
+        ))
         .with_batch_size(6)
         .with_offset(3)
         .with_limit(20);
@@ -1216,10 +1215,10 @@ fn virtual_columns_rows_decoded_metrics_with_zero_column_filters() {
             ScanOptions::new()
                 .with_columns(Columns::None)
                 .with_virtual_columns(vcols())
-                .with_filter(Filter::Dynamic {
-                    column: ColumnSelector::Name("id".into()),
-                    source: Arc::new(EmptyDynamicFilter),
-                })
+                .with_filter(Filter::dynamic(
+                    ColumnSelector::Name("id".into()),
+                    Arc::new(EmptyDynamicFilter),
+                ))
                 .with_offset(4),
         )
         .unwrap()
@@ -1435,14 +1434,13 @@ fn virtual_columns_row_number_offsets_multiple_and_lazy_footer() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_virtual_columns(vcols())
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("id".into()),
-                    pred: Predicate::Range {
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("id".into()),
+                    Predicate::Range {
                         lower: Some((ScalarValue::Int64(15), true)),
                         upper: Some((ScalarValue::Int64(90), false)),
                     },
-                    null_allowed: false,
-                })
+                ))
                 .with_offset(2)
                 .with_limit(10)
                 .with_batch_size(4),
@@ -1629,11 +1627,10 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_virtual_columns(vcols())
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("val".into()),
-                    pred: Predicate::Eq(ScalarValue::Int64(1)),
-                    null_allowed: false,
-                })
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("val".into()),
+                    Predicate::Eq(ScalarValue::Int64(1)),
+                ))
                 .with_batch_size(50),
         )
         .unwrap();

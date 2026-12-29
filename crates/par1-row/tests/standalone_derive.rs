@@ -139,11 +139,11 @@ fn standalone_batch_roundtrip_and_cols() {
     );
     assert_eq!(
         cols.status.eq(Status::Completed).or_null(),
-        ColumnCondition {
-            column: ColumnSelector::Name("status".to_string()),
-            pred: Predicate::Eq(ScalarValue::Bytes(bytes::Bytes::from_static(b"done"))),
-            null_allowed: true,
-        }
+        ColumnCondition::new(
+            ColumnSelector::Name("status".to_string()),
+            Predicate::Eq(ScalarValue::Bytes(bytes::Bytes::from_static(b"done"))),
+        )
+        .with_null_allowed(true)
     );
     assert_eq!(cols.name.path(), Some(&["name".to_string()][..]));
 }

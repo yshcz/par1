@@ -880,11 +880,7 @@ impl FilterPlan {
 
         for (id, filter) in filters.iter().enumerate() {
             match filter {
-                Filter::Pred {
-                    column,
-                    pred,
-                    null_allowed,
-                } => match resolve_filter_target(ctl, column)? {
+                Filter::Pred(cond) => match resolve_filter_target(ctl, &cond.column)? {
                     FilterTarget::Physical(resolved) => {
                         has_physical_stats_filters = true;
                         let descriptor = ctl.parquet_schema.column(resolved.leaf);
@@ -892,8 +888,8 @@ impl FilterPlan {
                             &resolved,
                             descriptor,
                             ctl.utf8_replace,
-                            pred,
-                            *null_allowed,
+                            &cond.pred,
+                            cond.null_allowed,
                         )?;
                         if matches!(pred.kind, CompiledPredKind::AlwaysFalse) {
                             statically_false = true;
@@ -902,21 +898,21 @@ impl FilterPlan {
                     }
                     FilterTarget::Virtual(kind) => {
                         record_virtual(kind);
-                        let pred = compile_virtual_pred(kind, pred)?;
+                        let pred = compile_virtual_pred(kind, &cond.pred)?;
                         if matches!(pred.kind, VirtualPredKind::AlwaysFalse) {
                             statically_false = true;
                         }
                         compiled.push(FilterProg::VirtualPred { id, pred });
                     }
                 },
-                Filter::Dynamic { column, source } => match resolve_filter_target(ctl, column)? {
+                Filter::Dynamic(cond) => match resolve_filter_target(ctl, &cond.column)? {
                     FilterTarget::Physical(resolved) => {
                         has_physical_stats_filters = true;
                         let descriptor = Arc::clone(&ctl.parquet_schema.columns()[resolved.leaf]);
                         compiled.push(FilterProg::Dynamic {
                             id,
                             target: resolved,
-                            source: Arc::clone(source),
+                            source: Arc::clone(&cond.source),
                             descriptor,
                             utf8_replace: ctl.utf8_replace,
                         });
@@ -926,7 +922,7 @@ impl FilterPlan {
                         compiled.push(FilterProg::VirtualDynamic {
                             id,
                             target: kind,
-                            source: Arc::clone(source),
+                            source: Arc::clone(&cond.source),
                         });
                     }
                 },

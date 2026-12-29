@@ -350,17 +350,13 @@ fn eval_filter(
     filter: &Filter,
 ) -> Result<Vec<bool>> {
     match filter {
-        Filter::Pred {
-            column: target,
-            pred: predicate,
-            null_allowed,
-        } => {
-            let (array, ancestor_nulls) = resolve_target_array(metadata, full_batch, target)?;
+        Filter::Pred(cond) => {
+            let (array, ancestor_nulls) = resolve_target_array(metadata, full_batch, &cond.column)?;
             eval_predicate_on_array(
                 array.as_ref(),
                 ancestor_nulls.as_ref(),
-                predicate,
-                *null_allowed,
+                &cond.pred,
+                cond.null_allowed,
             )
         }
         Filter::Column {
@@ -388,13 +384,11 @@ fn eval_filter(
             }
             Ok(out)
         }
-        Filter::Dynamic {
-            column: target,
-            source,
-        } => match source.current() {
+        Filter::Dynamic(cond) => match cond.source.current() {
             None => Ok(vec![true; full_batch.num_rows()]),
             Some(predicate) => {
-                let (array, ancestor_nulls) = resolve_target_array(metadata, full_batch, target)?;
+                let (array, ancestor_nulls) =
+                    resolve_target_array(metadata, full_batch, &cond.column)?;
                 eval_predicate_on_array(array.as_ref(), ancestor_nulls.as_ref(), &predicate, false)
             }
         },

@@ -198,10 +198,7 @@ fn adversarial_inf_wraparound_dynamic_filter_and_geography_soundness() {
         file.scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
-                .with_filter(Filter::Dynamic {
-                    column: col("geom"),
-                    source: dyn_source,
-                }),
+                .with_filter(Filter::dynamic(col("geom"), dyn_source)),
         )
         .unwrap(),
         &counting,

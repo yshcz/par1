@@ -2575,14 +2575,11 @@ mod tests {
             let dyn_rg = MutableDyn::new(Some(Predicate::Eq(ScalarValue::Int64(1))));
             let filters = vec![
                 Filter::from(col("rn_pos").ge(132_i64)),
-                Filter::Dynamic {
-                    column: row_number(),
-                    source: Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
-                },
-                Filter::Dynamic {
-                    column: row_group_index(),
-                    source: Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
-                },
+                Filter::dynamic(row_number(), Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>),
+                Filter::dynamic(
+                    row_group_index(),
+                    Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
+                ),
             ];
             let mut state = test_decode_state(1, 30, false);
             let mut rt = build_virtual_runtime(&footer, &resolved, &vcols, &filters, order, 1, 30);

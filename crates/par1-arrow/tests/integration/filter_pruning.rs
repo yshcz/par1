@@ -312,14 +312,13 @@ fn duplicate_reordered_plan_selections_offset_limit_and_mutations() {
         .row_group(1, ..)
         .row_group(0, 1..3)
         .build();
-    let filter = Filter::Pred {
-        column: ColumnSelector::Name("id".into()),
-        pred: Predicate::Range {
+    let filter = Filter::pred(
+        ColumnSelector::Name("id".into()),
+        Predicate::Range {
             lower: Some((ScalarValue::Int32(11), true)),
             upper: Some((ScalarValue::Int32(22), true)),
         },
-        null_allowed: false,
-    };
+    );
 
     // Full static/dynamic check against reference_eval with OFFSET 1 LIMIT 1 and broader limits.
     for (offset, limit) in [(1, Some(1)), (0, None), (2, Some(3)), (5, Some(10))] {
@@ -413,14 +412,13 @@ fn rg_fully_consumed_by_offset_advances_exact_remainder_to_fully_matched_next_rg
     // - RG 0 ([0, 1, 2, 3]): Partial -> 2 survivors [2, 3], 100% consumed by OFFSET 3!
     // - RG 1 ([10, 11, 12, 13]): AllMatched (fully_matched static RG!) -> must see remaining OFFSET 1
     //   (NOT 3, and NOT preempted before RG 0!), emitting [11, 12] under LIMIT 2!
-    let filter = Filter::Pred {
-        column: ColumnSelector::Name("id".into()),
-        pred: Predicate::Range {
+    let filter = Filter::pred(
+        ColumnSelector::Name("id".into()),
+        Predicate::Range {
             lower: Some((ScalarValue::Int32(2), true)),
             upper: None,
         },
-        null_allowed: false,
-    };
+    );
     let query = ReferenceQuery::new()
         .with_filter(filter.clone())
         .with_offset(3)
@@ -469,10 +467,10 @@ fn dynamic_filter_tightens_mid_rg_and_prunes_later_rg() {
     let mut decoder = meta
         .scan(
             ScanOptions::new()
-                .with_filter(Filter::Dynamic {
-                    column: ColumnSelector::Name("x".into()),
-                    source: dyn_filter.clone(),
-                })
+                .with_filter(Filter::dynamic(
+                    ColumnSelector::Name("x".into()),
+                    dyn_filter.clone(),
+                ))
                 .with_batch_size(4),
         )
         .unwrap();
@@ -639,25 +637,23 @@ fn uint8_out_of_domain_null_allowed_and_is_null_conjunction() {
     let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
 
     // UInt8 Eq(-1) + null_allowed = true -> keeps NULL rows only (RG 1 pruned!).
-    let q1 = ReferenceQuery::new().with_filter(Filter::Pred {
-        column: ColumnSelector::Name("u".into()),
-        pred: Predicate::Eq(ScalarValue::Int64(-1)),
-        null_allowed: true,
-    });
+    let q1 = ReferenceQuery::new().with_filter(
+        Filter::pred(
+            ColumnSelector::Name("u".into()),
+            Predicate::Eq(ScalarValue::Int64(-1)),
+        )
+        .or_null(),
+    );
     assert_matches_reference(&bytes, &meta, &q1, &[1, 3, 8], "uint8 eq(-1) null_allowed");
 
     // IsNull AND Eq(7, null_allowed = true) -> keeps NULL rows only.
     let q2 = ReferenceQuery::new().with_filters([
-        Filter::Pred {
-            column: ColumnSelector::Name("u".into()),
-            pred: Predicate::IsNull,
-            null_allowed: false,
-        },
-        Filter::Pred {
-            column: ColumnSelector::Name("u".into()),
-            pred: Predicate::Eq(ScalarValue::Int32(7)),
-            null_allowed: true,
-        },
+        Filter::pred(ColumnSelector::Name("u".into()), Predicate::IsNull),
+        Filter::pred(
+            ColumnSelector::Name("u".into()),
+            Predicate::Eq(ScalarValue::Int32(7)),
+        )
+        .or_null(),
     ]);
     assert_matches_reference(&bytes, &meta, &q2, &[1, 3, 8], "is_null AND eq(7, true)");
 }
@@ -709,11 +705,10 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
     assert_matches_reference(
         &td_bytes,
         &td_meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("f".into()),
-            pred: Predicate::NotEq(ScalarValue::Float32(5.0)),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("f".into()),
+            Predicate::NotEq(ScalarValue::Float32(5.0)),
+        )),
         &[1, 4],
         "float NotEq(5.0) with nan_count=None",
     );
@@ -722,11 +717,10 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
     assert_matches_reference(
         &td_bytes,
         &td_meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("f".into()),
-            pred: Predicate::IsNotNull,
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("f".into()),
+            Predicate::IsNotNull,
+        )),
         &[1, 4],
         "float [NaN, NULL] IsNotNull",
     );
@@ -747,11 +741,10 @@ fn float_zero_sign_bits_and_nan_pruning_counterexamples() {
     assert_matches_reference(
         &ieee_bytes,
         &ieee_meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("f".into()),
-            pred: Predicate::Eq(ScalarValue::Float32(0.0)),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("f".into()),
+            Predicate::Eq(ScalarValue::Float32(0.0)),
+        )),
         &[1, 4],
         "IEEE_754_TOTAL_ORDER -0.0 == +0.0 sign bits",
     );
@@ -779,17 +772,16 @@ fn utf8_replace_mode_does_not_prune_invalid_utf8_order_predicate() {
     let meta = ParquetFile::open(&bytes, open_cfg).unwrap();
 
     // `s < U+10000`: invalid byte [F1] replaces to U+FFFD (< U+10000), so it MUST match!
-    let q = ReferenceQuery::new().with_filter(Filter::Pred {
-        column: ColumnSelector::Name("s".into()),
-        pred: Predicate::Range {
+    let q = ReferenceQuery::new().with_filter(Filter::pred(
+        ColumnSelector::Name("s".into()),
+        Predicate::Range {
             lower: None,
             upper: Some((
                 ScalarValue::Bytes(Bytes::from("\u{10000}".as_bytes().to_vec())),
                 false,
             )),
         },
-        null_allowed: false,
-    });
+    ));
     assert_matches_reference(&bytes, &meta, &q, &[1, 4], "utf8 replace s < U+10000");
 }
 
@@ -844,11 +836,10 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     assert_matches_reference(
         &dec_bytes,
         &dec_meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("d".into()),
-            pred: Predicate::Eq(ScalarValue::Int128(127)),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("d".into()),
+            Predicate::Eq(ScalarValue::Int128(127)),
+        )),
         &[2],
         "PARQUET-686 legacy 2B FLBA decimal == 127",
     );
@@ -880,11 +871,10 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     assert_matches_reference(
         &mr150_bytes,
         &mr150_meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("s".into()),
-            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"target"))),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("s".into()),
+            Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"target"))),
+        )),
         &[4],
         "PARQUET-251 1.5.0 ignores corrupt min==max",
     );
@@ -906,11 +896,10 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     let cdh_meta = ParquetFile::open(&cdh_source, OpenOptions::default()).unwrap();
     cdh_source.reset_counts();
     let cdh_dec = cdh_meta
-        .scan(ScanOptions::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("s".into()),
-            pred: Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
-            null_allowed: false,
-        }))
+        .scan(ScanOptions::new().with_filter(Filter::pred(
+            ColumnSelector::Name("s".into()),
+            Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"other"))),
+        )))
         .unwrap();
     let (cdh_out, cdh_skips, _) = run_poll_batch(cdh_dec, &cdh_source);
     assert!(cdh_out.is_empty());
@@ -954,11 +943,10 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     assert_matches_reference(
         &empty_dec_bytes,
         &empty_dec_meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("dec".into()),
-            pred: Predicate::Eq(ScalarValue::Int128(0)),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("dec".into()),
+            Predicate::Eq(ScalarValue::Int128(0)),
+        )),
         &[2],
         "empty BYTE_ARRAY decimal == 0",
     );
@@ -980,11 +968,13 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
         assert_matches_reference(
             &f16_bytes,
             &f16_meta,
-            &ReferenceQuery::new().with_filter(Filter::Pred {
-                column: ColumnSelector::Name("h".into()),
-                pred: Predicate::Eq(ScalarValue::Float32(1.0001)),
-                null_allowed,
-            }),
+            &ReferenceQuery::new().with_filter(
+                Filter::pred(
+                    ColumnSelector::Name("h".into()),
+                    Predicate::Eq(ScalarValue::Float32(1.0001)),
+                )
+                .with_null_allowed(null_allowed),
+            ),
             &[2],
             &format!("FLOAT16 non-representable null_allowed={null_allowed}"),
         );
@@ -1026,11 +1016,10 @@ fn legacy_stats_parquet_686_251_empty_decimal_float16_and_uint8_wrapping() {
     assert_matches_reference(
         &u8_wrap_bytes,
         &u8_wrap_meta,
-        &ReferenceQuery::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Name("u".into()),
-            pred: Predicate::Eq(ScalarValue::Int32(0)),
-            null_allowed: false,
-        }),
+        &ReferenceQuery::new().with_filter(Filter::pred(
+            ColumnSelector::Name("u".into()),
+            Predicate::Eq(ScalarValue::Int32(0)),
+        )),
         &[2],
         "INT32 UINT_8 wrapping 256 -> 0",
     );
@@ -1070,11 +1059,10 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
             &meta,
             &ReferenceQuery::new()
                 .with_columns(proj.clone())
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
-                    pred: Predicate::Eq(ScalarValue::Int32(0)),
-                    null_allowed: false,
-                }),
+                .with_filter(Filter::pred(
+                    ColumnSelector::Path(vec!["s".into(), "x".into()]),
+                    Predicate::Eq(ScalarValue::Int32(0)),
+                )),
             &[1, 3],
             &format!("struct s.x == 0 proj={proj:?}"),
         );
@@ -1085,11 +1073,10 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
             &meta,
             &ReferenceQuery::new()
                 .with_columns(proj.clone())
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
-                    pred: Predicate::IsNull,
-                    null_allowed: false,
-                }),
+                .with_filter(Filter::pred(
+                    ColumnSelector::Path(vec!["s".into(), "x".into()]),
+                    Predicate::IsNull,
+                )),
             &[1, 3],
             &format!("struct s.x IS NULL proj={proj:?}"),
         );
@@ -1098,11 +1085,10 @@ fn optional_struct_null_ancestor_synthesis_preserves_buffers() {
     // Verify original parent & child validity buffers remain intact on Columns::All
     // when selecting row 1 via `s.x IS NULL`.
     let reader = meta
-        .scan(ScanOptions::new().with_filter(Filter::Pred {
-            column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
-            pred: Predicate::IsNull,
-            null_allowed: false,
-        }))
+        .scan(ScanOptions::new().with_filter(Filter::pred(
+            ColumnSelector::Path(vec!["s".into(), "x".into()]),
+            Predicate::IsNull,
+        )))
         .map(|r| r.into_reader(bytes))
         .unwrap();
     let out: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
@@ -1125,14 +1111,13 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
     let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
     let q_none = ReferenceQuery::new()
         .with_columns(Columns::None)
-        .with_filter(Filter::Pred {
-            column: ColumnSelector::Name("id".into()),
-            pred: Predicate::Range {
+        .with_filter(Filter::pred(
+            ColumnSelector::Name("id".into()),
+            Predicate::Range {
                 lower: Some((ScalarValue::Int32(2), true)),
                 upper: Some((ScalarValue::Int32(21), true)),
             },
-            null_allowed: false,
-        })
+        ))
         .with_offset(1)
         .with_limit(5);
     assert_matches_reference(
@@ -1164,14 +1149,13 @@ fn projection_none_batch_list_map_column_eval_stats_skip_and_fully_matched_bypas
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["tag"]))
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("id".into()),
-                    pred: Predicate::Range {
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("id".into()),
+                    Predicate::Range {
                         lower: Some((ScalarValue::Int32(10), true)),
                         upper: Some((ScalarValue::Int32(15), true)),
                     },
-                    null_allowed: false,
-                }),
+                )),
         )
         .unwrap();
     let (out, skips, metrics) = run_poll_batch(dec, &counting);
@@ -1313,9 +1297,9 @@ fn sparse_coalescing_view_dictionary_and_filtered_out_skip_reason() {
 
     // Sparse filter (matches ~1/5 of rows via In) forces multiple windows to coalesce
     // into batches of size 3 and 7 across Utf8View, BinaryView, and Dictionary.
-    let sparse_filter = Filter::Pred {
-        column: ColumnSelector::Name("id".into()),
-        pred: Predicate::In(Arc::from([
+    let sparse_filter = Filter::pred(
+        ColumnSelector::Name("id".into()),
+        Predicate::In(Arc::from([
             ScalarValue::Int32(1),
             ScalarValue::Int32(6),
             ScalarValue::Int32(11),
@@ -1325,8 +1309,7 @@ fn sparse_coalescing_view_dictionary_and_filtered_out_skip_reason() {
             ScalarValue::Int32(31),
             ScalarValue::Int32(36),
         ])),
-        null_allowed: false,
-    };
+    );
     let q_sparse = ReferenceQuery::new()
         .with_filter(sparse_filter)
         .with_offset(1)
@@ -1347,11 +1330,10 @@ fn sparse_coalescing_view_dictionary_and_filtered_out_skip_reason() {
         .scan(
             ScanOptions::new()
                 .with_pruning(no_stats)
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("id".into()),
-                    pred: Predicate::Eq(ScalarValue::Int32(999)),
-                    null_allowed: false,
-                }),
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("id".into()),
+                    Predicate::Eq(ScalarValue::Int32(999)),
+                )),
         )
         .unwrap();
     let (out, skips, metrics) = run_poll_batch(dec, &bytes);
@@ -1393,14 +1375,13 @@ fn tighten_limit_trims_dynamic_ready_batches_and_preserves_discontinuous_row_ran
     let bytes = write_parquet_rgs(&[rg0, rg1]);
     let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
 
-    let filter = Filter::Pred {
-        column: ColumnSelector::Name("x".into()),
-        pred: Predicate::Range {
+    let filter = Filter::pred(
+        ColumnSelector::Name("x".into()),
+        Predicate::Range {
             lower: Some((ScalarValue::Int32(1), true)),
             upper: None,
         },
-        null_allowed: false,
-    };
+    );
 
     for (tighten_to, expected_extra) in [
         (0usize, vec![]),
@@ -1547,24 +1528,19 @@ fn adaptive_filter_order_differential_matches_reference_eval() {
                 },
             }),
         },
-        Filter::Dynamic {
-            column: ColumnSelector::Name("score".into()),
-            source: Arc::clone(&dyn_source) as Arc<dyn DynamicFilter>,
-        },
-        Filter::Pred {
-            column: ColumnSelector::Name("opt_tag".into()),
-            pred: Predicate::IsNotNull,
-            null_allowed: false,
-        },
-        Filter::Pred {
-            column: ColumnSelector::Name("opt_tag".into()),
-            pred: Predicate::In(Arc::from([
+        Filter::dynamic(
+            ColumnSelector::Name("score".into()),
+            Arc::clone(&dyn_source) as Arc<dyn DynamicFilter>,
+        ),
+        Filter::pred(ColumnSelector::Name("opt_tag".into()), Predicate::IsNotNull),
+        Filter::pred(
+            ColumnSelector::Name("opt_tag".into()),
+            Predicate::In(Arc::from([
                 ScalarValue::Bytes(Bytes::from_static(b"t1")),
                 ScalarValue::Bytes(Bytes::from_static(b"t3")),
                 ScalarValue::Bytes(Bytes::from_static(b"t4")),
             ])),
-            null_allowed: false,
-        },
+        ),
     ];
 
     let entries = vec![
@@ -1663,16 +1639,11 @@ fn adaptive_cold_start_runs_is_null_and_column_before_batch_while_fixed_preserve
                     Ok(BooleanArray::from(vec![true; b.num_rows()]))
                 }),
             },
-            Filter::Pred {
-                column: ColumnSelector::Name("fixed_col".into()),
-                pred: Predicate::Eq(ScalarValue::Int32(999)),
-                null_allowed: false,
-            },
-            Filter::Pred {
-                column: ColumnSelector::Name("opt_col".into()),
-                pred: Predicate::IsNull,
-                null_allowed: false,
-            },
+            Filter::pred(
+                ColumnSelector::Name("fixed_col".into()),
+                Predicate::Eq(ScalarValue::Int32(999)),
+            ),
+            Filter::pred(ColumnSelector::Name("opt_col".into()), Predicate::IsNull),
         ]
     };
 
@@ -1881,10 +1852,10 @@ fn mid_load_dynamic_filter_generation_bump_invalidates_stale_adaptive_prior() {
             column: ColumnSelector::Name("b".into()),
             filter: Arc::new(CountingPassEval(Arc::clone(&eval_calls))),
         },
-        Filter::Dynamic {
-            column: ColumnSelector::Name("a".into()),
-            source: Arc::clone(&dyn_filter) as Arc<dyn DynamicFilter>,
-        },
+        Filter::dynamic(
+            ColumnSelector::Name("a".into()),
+            Arc::clone(&dyn_filter) as Arc<dyn DynamicFilter>,
+        ),
     ];
 
     let mut no_stats = PruningOptions::ALL;
@@ -2040,11 +2011,10 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
         "expected multiple RLE_DICTIONARY data pages, got {num_data_pages}"
     );
 
-    let filter = Filter::Pred {
-        column: ColumnSelector::Name("cat".into()),
-        pred: Predicate::Eq(sv_str("never-present")),
-        null_allowed: false,
-    };
+    let filter = Filter::pred(
+        ColumnSelector::Name("cat".into()),
+        Predicate::Eq(sv_str("never-present")),
+    );
 
     // Both FilterOnly (`payload` only) and FilterAndOutput (`All`) skip every
     // RLE_DICTIONARY data page with 0 matches, bypassing decompression & CRC!
@@ -2123,11 +2093,11 @@ fn dict_zero_match_skips_whole_pages_without_decompression_or_crc() {
     let v2_clean = write_par1_rgs_with_props(&[v2_batch], v2_props);
     let (v2_corrupt, v2_pages) = corrupt_column_data_pages(&v2_clean, 0, |_, _| true);
     assert!(v2_pages >= 4);
-    let absent_or_null = Filter::Pred {
-        column: ColumnSelector::Name("cat".into()),
-        pred: Predicate::Eq(sv_str("absent")),
-        null_allowed: true,
-    };
+    let absent_or_null = Filter::pred(
+        ColumnSelector::Name("cat".into()),
+        Predicate::Eq(sv_str("absent")),
+    )
+    .or_null();
 
     // Clean V2 file with checksums enabled: 0 rows, only dictionary page decompressed.
     let v2_clean_meta = ParquetFile::open(&v2_clean, OpenOptions::default()).unwrap();
@@ -2269,60 +2239,57 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         (
             "single_hit_rle_filter_only",
             Columns::names(["payload"]),
-            vec![Filter::Pred {
-                column: ColumnSelector::Name("k_rle".into()),
-                pred: Predicate::Eq(ScalarValue::Int32(3)),
-                null_allowed: false,
-            }],
+            vec![Filter::pred(
+                ColumnSelector::Name("k_rle".into()),
+                Predicate::Eq(ScalarValue::Int32(3)),
+            )],
         ),
         (
             "single_hit_bp_filter_and_output",
             Columns::All,
-            vec![Filter::Pred {
-                column: ColumnSelector::Name("k_bp".into()),
-                pred: Predicate::Eq(ScalarValue::Int32(5)),
-                null_allowed: false,
-            }],
+            vec![Filter::pred(
+                ColumnSelector::Name("k_bp".into()),
+                Predicate::Eq(ScalarValue::Int32(5)),
+            )],
         ),
         (
             "multi_hit_in_utf8_filter_only",
             Columns::names(["payload"]),
-            vec![Filter::Pred {
-                column: ColumnSelector::Name("s".into()),
-                pred: Predicate::In(Arc::from([
+            vec![Filter::pred(
+                ColumnSelector::Name("s".into()),
+                Predicate::In(Arc::from([
                     sv_str("tag-01"),
                     sv_str("tag-05"),
                     sv_str("tag-09"),
                 ])),
-                null_allowed: false,
-            }],
+            )],
         ),
         (
             "float_eq_zero_preserves_neg_zero_and_excludes_nan",
             Columns::names(["f", "payload"]),
-            vec![Filter::Pred {
-                column: ColumnSelector::Name("f".into()),
-                pred: Predicate::Eq(ScalarValue::Float64(0.0)),
-                null_allowed: false,
-            }],
+            vec![Filter::pred(
+                ColumnSelector::Name("f".into()),
+                Predicate::Eq(ScalarValue::Float64(0.0)),
+            )],
         ),
         (
             "float_not_eq_zero_keeps_nan_filter_only",
             Columns::names(["payload"]),
-            vec![Filter::Pred {
-                column: ColumnSelector::Name("f".into()),
-                pred: Predicate::NotEq(ScalarValue::Float64(0.0)),
-                null_allowed: false,
-            }],
+            vec![Filter::pred(
+                ColumnSelector::Name("f".into()),
+                Predicate::NotEq(ScalarValue::Float64(0.0)),
+            )],
         ),
         (
             "dict_zero_match_with_null_allowed_true",
             Columns::names(["payload"]),
-            vec![Filter::Pred {
-                column: ColumnSelector::Name("s".into()),
-                pred: Predicate::Eq(sv_str("not-in-dict")),
-                null_allowed: true,
-            }],
+            vec![
+                Filter::pred(
+                    ColumnSelector::Name("s".into()),
+                    Predicate::Eq(sv_str("not-in-dict")),
+                )
+                .or_null(),
+            ],
         ),
     ];
 
@@ -2342,11 +2309,10 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
                 .with_columns(Columns::names(["f"]))
                 .with_batch_size(97)
                 .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_filter(Filter::Pred {
-                    column: ColumnSelector::Name("f".into()),
-                    pred: Predicate::Eq(ScalarValue::Float64(0.0)),
-                    null_allowed: false,
-                }),
+                .with_filter(Filter::pred(
+                    ColumnSelector::Name("f".into()),
+                    Predicate::Eq(ScalarValue::Float64(0.0)),
+                )),
         )
         .map(|r| r.into_reader(bytes.clone()))
         .unwrap()
@@ -2486,11 +2452,10 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         &meta,
         &ReferenceQuery {
             columns: Columns::names(["payload"]),
-            filters: vec![Filter::Pred {
-                column: ColumnSelector::Name("s".into()),
-                pred: Predicate::Eq(sv_str("tag-03")),
-                null_allowed: false,
-            }],
+            filters: vec![Filter::pred(
+                ColumnSelector::Name("s".into()),
+                Predicate::Eq(sv_str("tag-03")),
+            )],
             ..Default::default()
         },
     )
@@ -2549,11 +2514,10 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
     let replace_cfg =
         OpenOptions::new().with_schema(SchemaOptions::new().with_utf8_mode(Utf8Mode::Replace));
     let replace_meta = ParquetFile::open(&utf8_bad_bytes, replace_cfg.clone()).unwrap();
-    let replace_filter = Filter::Pred {
-        column: ColumnSelector::Name("txt".into()),
-        pred: Predicate::Eq(sv_str("bad\u{FFFD}val")),
-        null_allowed: false,
-    };
+    let replace_filter = Filter::pred(
+        ColumnSelector::Name("txt".into()),
+        Predicate::Eq(sv_str("bad\u{FFFD}val")),
+    );
     for proj in [Columns::names(["id"]), Columns::All] {
         let query = ReferenceQuery {
             columns: proj,
@@ -2607,15 +2571,14 @@ fn dict_single_multi_float_sign_bits_utf8_replace_and_array_evaluator() {
         ] {
             let query = ReferenceQuery {
                 columns: Columns::All,
-                filters: vec![Filter::Pred {
-                    column: ColumnSelector::Name("txt".into()),
-                    pred: Predicate::Like {
+                filters: vec![Filter::pred(
+                    ColumnSelector::Name("txt".into()),
+                    Predicate::Like {
                         pattern: Bytes::copy_from_slice(pat),
                         escape: Some(b'\\'),
                         negated,
                     },
-                    null_allowed: false,
-                }],
+                )],
                 ..Default::default()
             };
             assert_matches_reference(
@@ -2712,19 +2675,17 @@ fn dict_mixed_rle_dictionary_and_plain_fallback_chunk() {
     // Test predicates hitting dict pages only, plain pages only, and both,
     // with window sizes straddling the dict -> plain page boundary.
     let filters = vec![
-        Filter::Pred {
-            column: ColumnSelector::Name("s".into()),
-            pred: Predicate::In(Arc::from([
+        Filter::pred(
+            ColumnSelector::Name("s".into()),
+            Predicate::In(Arc::from([
                 sv_str("small-2"),
                 sv_str(&format!("unique-value-000500-{}", "x".repeat(24))),
             ])),
-            null_allowed: false,
-        },
-        Filter::Pred {
-            column: ColumnSelector::Name("s".into()),
-            pred: Predicate::Eq(sv_str(&format!("unique-value-000777-{}", "x".repeat(24)))),
-            null_allowed: false,
-        },
+        ),
+        Filter::pred(
+            ColumnSelector::Name("s".into()),
+            Predicate::Eq(sv_str(&format!("unique-value-000777-{}", "x".repeat(24)))),
+        ),
         Filter::Column {
             column: ColumnSelector::Name("s".into()),
             filter: Arc::new(TracingArrayFilter {
@@ -2835,11 +2796,10 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
     // overflowing entry, and matches exact expected rows (and matches reading
     // with dictionary_pages disabled).
     let sel_rows = Rows::builder().row_group(0, 0..128).build();
-    let filter = Filter::Pred {
-        column: ColumnSelector::Name("dec".into()),
-        pred: Predicate::Eq(ScalarValue::Int128(100)),
-        null_allowed: false,
-    };
+    let filter = Filter::pred(
+        ColumnSelector::Name("dec".into()),
+        Predicate::Eq(ScalarValue::Int128(100)),
+    );
     let expected_ids: Vec<i32> = (0..128i32).filter(|&i| i % 13 != 0 && i % 2 == 0).collect();
     let expected_dec: Decimal32Array = expected_ids
         .iter()
@@ -2968,10 +2928,10 @@ fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
                     .with_fetch_policy(FetchPolicy::RowGroup)
                     .with_filter_order(FilterOrder::Fixed)
                     .with_pruning(pruning)
-                    .with_filter(Filter::Dynamic {
-                        column: ColumnSelector::Name("k".into()),
-                        source: Arc::clone(&source) as Arc<dyn DynamicFilter>,
-                    }),
+                    .with_filter(Filter::dynamic(
+                        ColumnSelector::Name("k".into()),
+                        Arc::clone(&source) as Arc<dyn DynamicFilter>,
+                    )),
             )
             .unwrap();
         let payloads = |batch: &RecordBatch| {
@@ -3037,10 +2997,10 @@ fn dynamic_filter_generation_bump_and_dictionary_budget_fail_open() {
                 .with_window_bytes(512)
                 .with_fetch_policy(FetchPolicy::RowGroup)
                 .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_filter(Filter::Dynamic {
-                    column: ColumnSelector::Name("k".into()),
-                    source: Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
-                }),
+                .with_filter(Filter::dynamic(
+                    ColumnSelector::Name("k".into()),
+                    Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
+                )),
         )
         .unwrap();
     let poll_one = |d: &mut ParquetScan| -> RecordBatch {
@@ -3155,11 +3115,7 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
     let req_clean_meta = ParquetFile::open(&req_clean, OpenOptions::default()).unwrap();
     let req_corrupt_meta = ParquetFile::open(&req_corrupt, OpenOptions::default()).unwrap();
     for (pred, expect_rows) in [(Predicate::IsNull, 0usize), (Predicate::IsNotNull, n)] {
-        let filter = Filter::Pred {
-            column: ColumnSelector::Name("req_col".into()),
-            pred: pred.clone(),
-            null_allowed: false,
-        };
+        let filter = Filter::pred(ColumnSelector::Name("req_col".into()), pred.clone());
         let expected = evaluate_file(
             &req_clean,
             &req_clean_meta,
@@ -3258,11 +3214,7 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
         ("v2_is_null", Predicate::IsNull),
         ("v2_is_not_null", Predicate::IsNotNull),
     ] {
-        let filter = Filter::Pred {
-            column: ColumnSelector::Name("opt_col".into()),
-            pred,
-            null_allowed: false,
-        };
+        let filter = Filter::pred(ColumnSelector::Name("opt_col".into()), pred);
         let expected = evaluate_file(
             &v2_clean,
             &v2_clean_meta,
@@ -3381,11 +3333,7 @@ fn reads_nulls_only_bypasses_required_and_v2_pages_and_matches_reference() {
     ] {
         let query = ReferenceQuery {
             columns: Columns::names(["payload"]),
-            filters: vec![Filter::Pred {
-                column: ColumnSelector::Name("opt_col".into()),
-                pred,
-                null_allowed: false,
-            }],
+            filters: vec![Filter::pred(ColumnSelector::Name("opt_col".into()), pred)],
             ..Default::default()
         };
         assert_matches_reference(&v1_bytes, &v1_meta, &query, &[47, 128, 300], label);
@@ -4717,11 +4665,7 @@ fn ieee_total_order_nan_pruning_f16_f32_f64() {
     ];
 
     for f in fixtures {
-        let pred_filter = |pred: Predicate| Filter::Pred {
-            column: ColumnSelector::Name("x".into()),
-            pred,
-            null_allowed: false,
-        };
+        let pred_filter = |pred: Predicate| Filter::pred(ColumnSelector::Name("x".into()), pred);
         let preds = [
             ("eq1", pred_filter(Predicate::Eq(f.s1.clone()))),
             ("ne1", pred_filter(Predicate::NotEq(f.s1.clone()))),
@@ -5003,10 +4947,8 @@ fn ieee_total_order_nullable_and_repeated_list_float_pages() {
     let nullable_explicit = write_with_pages(&nullable_batch, 2);
     let nullable_omitted = strip_col0_nan_counts(&nullable_explicit, PhysicalType::DOUBLE);
 
-    let pred = |p: Predicate, null_allowed: bool| Filter::Pred {
-        column: ColumnSelector::Name("x".into()),
-        pred: p,
-        null_allowed,
+    let pred = |p: Predicate, null_allowed: bool| {
+        Filter::pred(ColumnSelector::Name("x".into()), p).with_null_allowed(null_allowed)
     };
     let nullable_filters = [
         ("eq1", pred(Predicate::Eq(ScalarValue::Float64(1.0)), false)),
@@ -5170,25 +5112,23 @@ fn ieee_total_order_nullable_and_repeated_list_float_pages() {
         ("unfiltered", ReferenceQuery::new()),
         (
             "k>=3",
-            ReferenceQuery::new().with_filter(Filter::Pred {
-                column: ColumnSelector::Name("k".into()),
-                pred: Predicate::Range {
+            ReferenceQuery::new().with_filter(Filter::pred(
+                ColumnSelector::Name("k".into()),
+                Predicate::Range {
                     lower: Some((ScalarValue::Int32(3), true)),
                     upper: None,
                 },
-                null_allowed: false,
-            }),
+            )),
         ),
         (
             "k<=2",
-            ReferenceQuery::new().with_filter(Filter::Pred {
-                column: ColumnSelector::Name("k".into()),
-                pred: Predicate::Range {
+            ReferenceQuery::new().with_filter(Filter::pred(
+                ColumnSelector::Name("k".into()),
+                Predicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Int32(2), true)),
                 },
-                null_allowed: false,
-            }),
+            )),
         ),
         (
             "batch-non-empty-list",

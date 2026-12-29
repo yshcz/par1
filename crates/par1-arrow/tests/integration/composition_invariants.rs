@@ -1161,14 +1161,14 @@ fn plan_mutation_equivalence_arrow_and_native() {
                                 col("dict_tag").is_in(["alpha", "beta", "gamma"]).or_null(),
                             )
                             .with_filter(row_number().between(4i64, 68i64))
-                            .with_filter(Filter::Dynamic {
-                                column: row_number(),
-                                source: Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
-                            })
-                            .with_filter(Filter::Dynamic {
-                                column: row_group_index(),
-                                source: Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
-                            })
+                            .with_filter(Filter::dynamic(
+                                row_number(),
+                                Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                            ))
+                            .with_filter(Filter::dynamic(
+                                row_group_index(),
+                                Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
+                            ))
                             .with_filter(Filter::Column {
                                 column: col("score"),
                                 filter: Arc::new(ModArrayFilter {
@@ -1213,14 +1213,14 @@ fn plan_mutation_equivalence_arrow_and_native() {
                                 col("dict_tag").is_in(["alpha", "beta", "gamma"]).or_null(),
                             )
                             .with_filter(row_number().between(4i64, 68i64))
-                            .with_filter(par1_reader::Filter::Dynamic {
-                                column: row_number(),
-                                source: Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
-                            })
-                            .with_filter(par1_reader::Filter::Dynamic {
-                                column: row_group_index(),
-                                source: Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
-                            })
+                            .with_filter(par1_reader::Filter::dynamic(
+                                row_number(),
+                                Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                            ))
+                            .with_filter(par1_reader::Filter::dynamic(
+                                row_group_index(),
+                                Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
+                            ))
                             .with_filter(par1_reader::Filter::Column {
                                 column: col("score"),
                                 filter: Arc::new(NativeModColumnFilter {
@@ -2752,13 +2752,13 @@ impl RefFilter {
             Self::RowNumRange(lo, hi) => row_number().between(*lo, *hi).into(),
             Self::RgIn(rgs) => row_group_index().is_in(rgs.iter().copied()).into(),
             Self::NamedVirtualGe { name, bound, .. } => col(name.as_str()).ge(*bound).into(),
-            Self::DynamicRowNum(bounds) => Filter::Dynamic {
-                column: row_number(),
-                source: StaticDynamicFilter::new(bounds.map(|(lo, hi)| Predicate::Range {
+            Self::DynamicRowNum(bounds) => Filter::dynamic(
+                row_number(),
+                StaticDynamicFilter::new(bounds.map(|(lo, hi)| Predicate::Range {
                     lower: Some((ScalarValue::Int64(lo), true)),
                     upper: Some((ScalarValue::Int64(hi), true)),
                 })) as Arc<dyn DynamicFilter>,
-            },
+            ),
             Self::OpaqueScoreMod {
                 modulus,
                 remainder,
@@ -2819,13 +2819,13 @@ impl RefFilter {
             Self::RowNumRange(lo, hi) => row_number().between(*lo, *hi).into(),
             Self::RgIn(rgs) => row_group_index().is_in(rgs.iter().copied()).into(),
             Self::NamedVirtualGe { name, bound, .. } => col(name.as_str()).ge(*bound).into(),
-            Self::DynamicRowNum(bounds) => par1_reader::Filter::Dynamic {
-                column: row_number(),
-                source: StaticDynamicFilter::new(bounds.map(|(lo, hi)| Predicate::Range {
+            Self::DynamicRowNum(bounds) => par1_reader::Filter::dynamic(
+                row_number(),
+                StaticDynamicFilter::new(bounds.map(|(lo, hi)| Predicate::Range {
                     lower: Some((ScalarValue::Int64(lo), true)),
                     upper: Some((ScalarValue::Int64(hi), true)),
                 })) as Arc<dyn DynamicFilter>,
-            },
+            ),
             Self::OpaqueScoreMod {
                 modulus,
                 remainder,
@@ -4297,10 +4297,10 @@ fn seeded_randomized_differential_matrix() {
         ])
         .with_rows(Rows::exclude_mask(make_sliced_bool_buf(&del_bits, 9)))
         .with_filter(col("score").ge(-5i64).or_null())
-        .with_filter(Filter::Dynamic {
-            column: row_number(),
-            source: Arc::clone(&shared_dyn) as Arc<dyn DynamicFilter>,
-        })
+        .with_filter(Filter::dynamic(
+            row_number(),
+            Arc::clone(&shared_dyn) as Arc<dyn DynamicFilter>,
+        ))
         .with_filter(Filter::Column {
             column: row_number(),
             filter: Arc::new(ModArrayFilter {
@@ -4325,10 +4325,10 @@ fn seeded_randomized_differential_matrix() {
             &del_bits, 9,
         )))
         .with_filter(col("score").ge(-5i64).or_null())
-        .with_filter(par1_reader::Filter::Dynamic {
-            column: row_number(),
-            source: shared_dyn as Arc<dyn DynamicFilter>,
-        })
+        .with_filter(par1_reader::Filter::dynamic(
+            row_number(),
+            shared_dyn as Arc<dyn DynamicFilter>,
+        ))
         .with_filter(par1_reader::Filter::Column {
             column: row_number(),
             filter: Arc::new(NativeModColumnFilter {

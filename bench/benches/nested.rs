@@ -646,11 +646,7 @@ impl IntPred {
                 upper: Some((ScalarValue::Int32(v), true)),
             },
         };
-        Filter::Pred {
-            column: ColumnSelector::Leaf(leaf),
-            pred: predicate,
-            null_allowed: false,
-        }
+        Filter::pred(ColumnSelector::Leaf(leaf), predicate)
     }
 
     fn to_pq(self, mask: ProjectionMask) -> Box<dyn ArrowPredicate> {

@@ -184,11 +184,7 @@ impl Int64Pred {
                 upper: Some((ScalarValue::Int64(upper), false)),
             },
         };
-        Filter::Pred {
-            column: ColumnSelector::Name(column_name.to_owned()),
-            pred: predicate,
-            null_allowed: false,
-        }
+        Filter::pred(ColumnSelector::Name(column_name.to_owned()), predicate)
     }
 
     /// Evaluates the predicate on a decoded `Int64Array` for `parquet`'s

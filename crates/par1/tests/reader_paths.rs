@@ -43,7 +43,8 @@ macro_rules! check_module_paths {
         None::<metadata::MetadataLoader<file::ParquetFooter>>;
 
     same_types!(reader, filter;
-        ColumnCondition, ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue,
+        ColumnCondition, ColumnSelector, DynamicCondition, Filter, FilterOrder, Predicate,
+        ScalarValue,
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     let _: fn(&'static str) -> filter::ColumnSelector = filter::col;
@@ -100,13 +101,14 @@ fn native_reader_module_paths() {
 #[test]
 fn reader_root_paths() {
     same_types!(par1, reader;
-        BloomFilterLoader, ColumnCondition, ColumnSelector, Columns, FetchId, FetchPolicy,
-        FieldMatching, Filter, FilterOrder, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,
-        IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
-        MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy, ParquetError,
-        ParquetFile, ParquetFooter, ParquetScan, Predicate, PruningOptions, RangeKind, RequestId,
-        Rows, RowsBuilder, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions, SkipReason,
-        SparsePageIndex, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+        BloomFilterLoader, ColumnCondition, ColumnSelector, Columns, DynamicCondition, FetchId,
+        FetchPolicy, FieldMatching, Filter, FilterOrder, FooterMode, FooterOptions, GroupRows,
+        IndexErrorPolicy, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler,
+        LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader,
+        PageIndexPolicy, ParquetError, ParquetFile, ParquetFooter, ParquetScan, Predicate,
+        PruningOptions, RangeKind, RequestId, Rows, RowsBuilder, ScalarValue, ScanMetrics,
+        ScanOptions, SchemaOptions, SkipReason, SparsePageIndex, StatisticsTrustPolicy, Utf8Mode,
+        VirtualColumn,
     );
     let _: fn(&'static str) -> par1::ColumnSelector = par1::col;
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;

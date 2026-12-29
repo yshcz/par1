@@ -130,11 +130,7 @@ impl Test {
                 upper: None,
             },
         };
-        Filter::Pred {
-            column: ColumnSelector::Leaf(leaf),
-            pred: predicate,
-            null_allowed: false,
-        }
+        Filter::pred(ColumnSelector::Leaf(leaf), predicate)
     }
 }
 

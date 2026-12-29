@@ -649,14 +649,13 @@ fn virtual_columns_filters_offset_limit_and_filter_first() {
     let filter_cases: Vec<FilterCase> = vec![
         (
             "plain_int_pred",
-            vec![Filter::Pred {
-                column: col("id"),
-                pred: Predicate::Range {
+            vec![Filter::pred(
+                col("id"),
+                Predicate::Range {
                     lower: Some((ScalarValue::Int64(150), true)),
                     upper: Some((ScalarValue::Int64(680), false)),
                 },
-                null_allowed: false,
-            }],
+            )],
             Box::new(|r| r.id >= 150 && r.id < 680),
         ),
         (
@@ -1872,10 +1871,10 @@ fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metada
     }
 
     let mut dyn_scan = fresh_lazy
-        .scan(ScanOptions::new().with_filter(Filter::Dynamic {
-            column: row_group_index(),
-            source: Arc::new(AlwaysEmptyRg),
-        }))
+        .scan(
+            ScanOptions::new()
+                .with_filter(Filter::dynamic(row_group_index(), Arc::new(AlwaysEmptyRg))),
+        )
         .unwrap();
     assert_eq!(dyn_scan.planned_row_range().unwrap(), None);
     let mut dyn_skips = Vec::new();

@@ -308,10 +308,7 @@ fn virtual_filter_pruning_lazy_footer_offset_index_and_filter_toggle() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["x"]))
-                .with_filter(Filter::Dynamic {
-                    column: row_group_index(),
-                    source: Arc::new(FixedDynRg),
-                }),
+                .with_filter(Filter::dynamic(row_group_index(), Arc::new(FixedDynRg))),
         )
         .unwrap();
     assert_eq!(scan.planned_row_range().unwrap(), None);
@@ -776,10 +773,10 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
                     .with_columns(Columns::names(["id"]))
                     .with_batch_size(10)
                     .with_pruning(pruning)
-                    .with_filter(Filter::Dynamic {
-                        column: row_number(),
-                        source: Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
-                    }),
+                    .with_filter(Filter::dynamic(
+                        row_number(),
+                        Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                    )),
             )
             .unwrap();
         let mut skips = Vec::new();
@@ -820,10 +817,10 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_batch_size(10)
-                .with_filter(Filter::Dynamic {
-                    column: row_group_index(),
-                    source: Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
-                }),
+                .with_filter(Filter::dynamic(
+                    row_group_index(),
+                    Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
+                )),
         )
         .unwrap();
     let mut skips = Vec::new();
@@ -855,10 +852,10 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_batch_size(10)
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: Arc::clone(&dyn_null) as Arc<dyn DynamicFilter>,
-                }),
+                .with_filter(Filter::dynamic(
+                    row_number(),
+                    Arc::clone(&dyn_null) as Arc<dyn DynamicFilter>,
+                )),
         )
         .unwrap();
     let mut skips = Vec::new();
@@ -886,10 +883,7 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: dyn_bad,
-                }),
+                .with_filter(Filter::dynamic(row_number(), dyn_bad)),
         )
         .unwrap()
         .into_reader(file.clone());
@@ -933,10 +927,10 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
                 .with_batch_size(20)
                 .with_filter_order(FilterOrder::Adaptive)
                 .with_filter(col("k").eq(0_i64))
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: Arc::clone(&dyn_adapt) as Arc<dyn DynamicFilter>,
-                }),
+                .with_filter(Filter::dynamic(
+                    row_number(),
+                    Arc::clone(&dyn_adapt) as Arc<dyn DynamicFilter>,
+                )),
         )
         .unwrap();
     let mut got_adapt = Vec::new();
@@ -1560,10 +1554,10 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
                 .with_batch_size(PAGE_ROWS)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_prefetch_bytes(0)
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
-                }),
+                .with_filter(Filter::dynamic(
+                    row_number(),
+                    Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
+                )),
         )
         .unwrap();
     let mut reqs = Vec::new();
@@ -2026,13 +2020,13 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
         run_virtual_decoder(
             i64::MAX - 2,
             -20,
-            Filter::Dynamic {
-                column: col("rn"),
-                source: Arc::new(FixedDynPred(Predicate::Range {
+            Filter::dynamic(
+                col("rn"),
+                Arc::new(FixedDynPred(Predicate::Range {
                     lower: Some((crate::filter::ScalarValue::Int64(base + 6), true)),
                     upper: None,
-                })),
-            },
+                }))
+            ),
             FilterBinding::Virtual,
         )
         .unwrap(),
@@ -2244,10 +2238,10 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
         ScanOptions::new()
             .with_columns(Columns::names(["id"]))
             .with_filter(col("id").lt(64_i64))
-            .with_filter(Filter::Dynamic {
-                column: row_number(),
-                source: Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
-            }),
+            .with_filter(Filter::dynamic(
+                row_number(),
+                Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
+            )),
     );
     assert_eq!(skips, vec![(0, SkipReason::DynamicFilterPruned)]);
 
@@ -2260,10 +2254,10 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
             .with_columns(Columns::names(["id"]))
             .with_filter(col("id").lt(64_i64))
             .with_filter(row_number().ge(192_i64))
-            .with_filter(Filter::Dynamic {
-                column: row_number(),
-                source: Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
-            }),
+            .with_filter(Filter::dynamic(
+                row_number(),
+                Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
+            )),
     );
     assert_eq!(skips, vec![(0, SkipReason::PageIndexPruned)]);
 
@@ -2296,10 +2290,10 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
                     .row_group(0, GroupRows::mask(unverified_zeros))
                     .build(),
             )
-            .with_filter(Filter::Dynamic {
-                column: row_number(),
-                source: Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
-            }),
+            .with_filter(Filter::dynamic(
+                row_number(),
+                Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
+            )),
     );
     assert_eq!(skips, vec![(0, SkipReason::Empty)]);
 }
@@ -2676,10 +2670,10 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: dyn_rn as Arc<dyn DynamicFilter>,
-                }),
+                .with_filter(Filter::dynamic(
+                    row_number(),
+                    dyn_rn as Arc<dyn DynamicFilter>,
+                )),
         )
         .unwrap();
     assert_eq!(scan_dyn.planned_row_range().unwrap(), Some(22..27));
@@ -2875,10 +2869,7 @@ fn decode_only_with_bloom_filters_skips_virtually_excluded_future_rgs() {
                 .with_columns(Columns::names(["k"]))
                 .with_pruning(pruning)
                 .with_filter(col("k").eq(51_i64))
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: dyn_rn,
-                })
+                .with_filter(Filter::dynamic(row_number(), dyn_rn))
                 .with_io_hints(IoHints::REMOTE),
         )
         .unwrap();
