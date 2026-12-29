@@ -433,10 +433,9 @@ impl From<&ColumnSelector> for ColumnSelector {
 
 /// A typed literal in the domain of a column.
 ///
-/// Floats compare with SQL semantics: `-0.0 == +0.0`, and `NaN` satisfies
-/// neither [`Predicate::Eq`] nor [`Predicate::Range`]. Decimals carry their
-/// unscaled integer value (`Int32`, `Int64`, or `Int128`) or big-endian
-/// `Bytes`.
+/// [`FloatCompareMode`] determines how predicates compare NaNs. Every mode
+/// treats both signs of zero as equal. Decimals carry their unscaled integer
+/// value (`Int32`, `Int64`, or `Int128`) or big-endian `Bytes`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ScalarValue {
@@ -601,6 +600,39 @@ pub enum Predicate {
     BboxIntersects(BoundingBox),
 }
 
+/// Floating-point comparison and ordering policy for structured predicates
+/// ([`Predicate`]) on `Float16`, `Float32`, and `Float64` columns.
+///
+/// Governs predicate compilation, metadata pruning (row-group statistics,
+/// page indexes, and bloom filters), page-level offload, and row-level
+/// evaluation. Every mode treats `-0.0` and `+0.0` as equal (`-0.0 == +0.0`);
+/// modes differ in how `NaN` values compare and order:
+///
+/// - [`Self::Ieee`] (default): IEEE 754 partial order where `NaN` is
+///   unordered. `NaN` fails `=`, `<`, `<=`, `>`, `>=`, `IN`, and range
+///   predicates, and passes `!=` and `NOT IN`.
+/// - [`Self::TotalOrder`]: IEEE 754 `total_cmp` with `-0.0` normalized to
+///   `+0.0`: `-NaN < -inf < ... < -0.0 == +0.0 < ... < +inf < +NaN`. Distinct
+///   `NaN` sign bits and quiet/payload bit patterns remain distinct and
+///   ordered by bit pattern.
+/// - [`Self::NanGreatest`]: total order where all `NaN` values compare equal
+///   regardless of sign or payload bits and strictly greater than `+inf`
+///   (matching PostgreSQL, DuckDB, and Polars).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FloatCompareMode {
+    /// IEEE 754 partial order (`-0.0 == +0.0`; `NaN` unordered).
+    #[default]
+    Ieee,
+    /// IEEE 754 total order with `-0.0 == +0.0`
+    /// (`-NaN < -inf < ... < -0.0 == +0.0 < ... < +inf < +NaN`, preserving
+    /// distinct `NaN` sign and payload bits).
+    TotalOrder,
+    /// Total order with `-0.0 == +0.0` and all `NaN` values equal and strictly
+    /// greater than `+inf`.
+    NanGreatest,
+}
+
 /// Comparison rules for UTF-8 equality, membership, and ranges.
 ///
 /// Binary columns and explicit pattern operations such as [`Predicate::Like`]
@@ -619,9 +651,10 @@ pub enum StringCompareMode {
 /// Comparison rules for a scan or a single predicate.
 ///
 /// A predicate inherits each unspecified rule from the scan. Unspecified scan
-/// defaults use [`StringCompareMode::Binary`].
+/// defaults use [`FloatCompareMode::Ieee`] and [`StringCompareMode::Binary`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PredicateSemantics {
+    float: Option<FloatCompareMode>,
     string: Option<StringCompareMode>,
 }
 
@@ -629,7 +662,17 @@ impl PredicateSemantics {
     /// Inherit all comparison rules.
     #[must_use]
     pub const fn new() -> Self {
-        Self { string: None }
+        Self {
+            float: None,
+            string: None,
+        }
+    }
+
+    /// Override floating-point comparisons.
+    #[must_use]
+    pub const fn with_float_compare_mode(mut self, mode: FloatCompareMode) -> Self {
+        self.float = Some(mode);
+        self
     }
 
     /// Override UTF-8 comparisons.
@@ -643,10 +686,23 @@ impl PredicateSemantics {
     #[must_use]
     pub const fn with_defaults(self, defaults: Self) -> Self {
         Self {
+            float: match self.float {
+                Some(v) => Some(v),
+                None => defaults.float,
+            },
             string: match self.string {
                 Some(v) => Some(v),
                 None => defaults.string,
             },
+        }
+    }
+
+    /// Floating-point comparison mode, falling back to [`FloatCompareMode::Ieee`].
+    #[must_use]
+    pub const fn float_compare_mode(self) -> FloatCompareMode {
+        match self.float {
+            Some(v) => v,
+            None => FloatCompareMode::Ieee,
         }
     }
 
@@ -707,6 +763,13 @@ impl ColumnCondition {
     #[must_use]
     pub const fn with_semantics(mut self, semantics: PredicateSemantics) -> Self {
         self.semantics = semantics;
+        self
+    }
+
+    /// Overrides floating-point comparisons for this condition.
+    #[must_use]
+    pub const fn with_float_compare_mode(mut self, mode: FloatCompareMode) -> Self {
+        self.semantics = self.semantics.with_float_compare_mode(mode);
         self
     }
 

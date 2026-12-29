@@ -252,8 +252,8 @@ pub use par1_io as io;
 pub use par1_io::{AsyncReadAt, AsyncWriteSink, IoFuture, IoHints, ReadAt, WriteFuture};
 pub use par1_ir as ir;
 pub use par1_ir::pred::{
-    ColumnCondition, ColumnSelector, ColumnStep, Predicate, PredicateSemantics, ScalarValue,
-    StringCompareMode, col, row_group_index, row_number,
+    ColumnCondition, ColumnSelector, ColumnStep, FloatCompareMode, Predicate, PredicateSemantics,
+    ScalarValue, StringCompareMode, col, row_group_index, row_number,
 };
 pub use par1_ir::schema::FieldMatching;
 #[cfg(feature = "kernel")]
@@ -485,8 +485,10 @@ mod reader_tests {
         let _: fn(O, DynamicCondition) -> O = O::with_filter;
         let _: fn(O, FilterOrder) -> O = O::with_filter_order;
         let _: fn(O, PredicateSemantics) -> O = O::with_predicate_semantics;
+        let _: fn(O, FloatCompareMode) -> O = O::with_float_compare_mode;
         let _: fn(O, StringCompareMode) -> O = O::with_string_compare_mode;
         let _: fn(&O) -> PredicateSemantics = O::predicate_semantics;
+        let _: fn(&O) -> FloatCompareMode = O::float_compare_mode;
         let _: fn(&O) -> StringCompareMode = O::string_compare_mode;
         let _: fn(O, PruningOptions) -> O = O::with_pruning;
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;

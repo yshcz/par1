@@ -176,9 +176,21 @@ pub(super) fn bind_predicate(
         IrType::UInt64 => bind_int(predicate, null_allowed, 0, i128::from(u64::MAX), |p| {
             TypedPred::UInt64(p.map(|v| v.low as u64))
         }),
-        IrType::Float16 => bind_float16(predicate, null_allowed),
-        IrType::Float32 => bind_float32(predicate, null_allowed),
-        IrType::Float64 => bind_float64(predicate, null_allowed),
+        IrType::Float16 => bind_float16(
+            predicate,
+            null_allowed,
+            semantics.float_compare_mode().try_into()?,
+        ),
+        IrType::Float32 => bind_float32(
+            predicate,
+            null_allowed,
+            semantics.float_compare_mode().try_into()?,
+        ),
+        IrType::Float64 => bind_float64(
+            predicate,
+            null_allowed,
+            semantics.float_compare_mode().try_into()?,
+        ),
         IrType::Decimal32(_, _) => bind_dec(
             predicate,
             null_allowed,

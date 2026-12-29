@@ -33,7 +33,7 @@ pub(crate) use bind::{
     exact_scaled_tick, format_time_unit_nanos, scalar_as_time_scaled, scalar_as_timestamp_scaled,
     try_scalar_as_i128,
 };
-pub(crate) use bind_float::exact_f16;
+pub(crate) use bind_float::{FloatOrder, FloatValue, exact_f16};
 pub(crate) use par1_format::F16;
 pub(crate) use target::{
     FilterTarget, compile_pred_with_semantics, compile_virtual_pred, resolve_batch_columns,
@@ -280,6 +280,38 @@ impl<T: Copy> FloatPred<T> {
     }
 }
 
+impl<T: FloatValue> FloatPred<T> {
+    /// Returns `true` when this predicate produces the exact same match mask
+    /// as IEEE 754 partial-order comparison for every possible bit pattern
+    /// (including `-0.0`, `+0.0`, `±inf`, and all `NaN` payloads).
+    ///
+    /// True under [`FloatOrder::Ieee`], and under total-order modes for
+    /// non-`NaN` `Eq`/`NotEq`/`In`/`NotIn` and bounded two-sided non-`NaN`
+    /// ranges.
+    #[inline]
+    pub(crate) fn is_ieee_equivalent(&self, mode: FloatOrder) -> bool {
+        if mode == FloatOrder::Ieee {
+            return true;
+        }
+        match self {
+            Self::Eq(v) | Self::NotEq(v) => !v.is_nan(),
+            Self::In(set) | Self::NotIn(set) => set.iter().all(|v| !v.is_nan()),
+            Self::Range { lower, upper } => matches!(
+                (lower, upper),
+                (Some((l, _)), Some((h, _))) if !l.is_nan() && !h.is_nan()
+            ),
+        }
+    }
+
+    /// Returns `true` when this is an `Eq`/`In` predicate whose point set
+    /// contains a `NaN`.
+    #[inline]
+    pub(crate) fn has_nan_point(&self) -> bool {
+        self.points()
+            .is_some_and(|pts| pts.iter().any(|v| v.is_nan()))
+    }
+}
+
 impl<T> CmpPred<T, (T, bool)> {
     /// Returns whether `value` lies within `(lower, upper)` under `cmp(bound, value)`.
     #[inline]
@@ -432,11 +464,11 @@ pub(crate) enum TypedPred {
     /// Unsigned 64-bit integer.
     UInt64(OrdPred<u64>),
     /// IEEE 754 binary16 (exact `f16` bounds after adjacent rounding).
-    Float16(FloatPred<F16>),
+    Float16(FloatPred<F16>, FloatOrder),
     /// IEEE 754 binary32 (exact `f32` bounds).
-    Float32(FloatPred<f32>),
+    Float32(FloatPred<f32>, FloatOrder),
     /// IEEE 754 binary64.
-    Float64(FloatPred<f64>),
+    Float64(FloatPred<f64>, FloatOrder),
     /// Unscaled `Decimal128`.
     Decimal128(OrdPred<i128>),
     /// Unscaled `Decimal256`.
@@ -458,9 +490,9 @@ impl TypedPred {
                     $(Self::$variant(p) => len(p.points()),)*
                     Self::Bool(p) => len(p.points()),
                     Self::Date64FromDays(p) => len(p.points()),
-                    Self::Float16(p) => len(p.points()),
-                    Self::Float32(p) => len(p.points()),
-                    Self::Float64(p) => len(p.points()),
+                    Self::Float16(p, _) => len(p.points()),
+                    Self::Float32(p, _) => len(p.points()),
+                    Self::Float64(p, _) => len(p.points()),
                     Self::Decimal128(p) => len(p.points()),
                     Self::Decimal256(p) => len(p.points()),
                     Self::Bytes(p) => len(p.points()),
@@ -468,6 +500,18 @@ impl TypedPred {
             };
         }
         for_each_int_pred!(dispatch)
+    }
+
+    /// Returns `true` if this is a floating-point `Eq`/`In` predicate that
+    /// includes a `NaN` value (for which Bloom filter pruning must be disabled).
+    #[inline]
+    pub(crate) fn has_nan_point(&self) -> bool {
+        match self {
+            Self::Float16(p, _) => p.has_nan_point(),
+            Self::Float32(p, _) => p.has_nan_point(),
+            Self::Float64(p, _) => p.has_nan_point(),
+            _ => false,
+        }
     }
 }
 

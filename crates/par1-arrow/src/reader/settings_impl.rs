@@ -13,8 +13,8 @@ use par1_ir::schema::{IrField, IrType};
 
 use super::virtual_type::{ParsedVirtualColumn, is_virtual_column, parse_virtual_column_field};
 use super::{
-    ColumnCondition, ColumnSelector, Columns, DynamicCondition, DynamicFilter, ParquetError,
-    Predicate, PredicateSemantics, Result, StringCompareMode, filter_adapter,
+    ColumnCondition, ColumnSelector, Columns, DynamicCondition, DynamicFilter, FloatCompareMode,
+    ParquetError, Predicate, PredicateSemantics, Result, StringCompareMode, filter_adapter,
 };
 
 /// Opaque single-column filter hook evaluated over an Arrow array or its
@@ -174,6 +174,19 @@ impl Filter {
         match self {
             Self::Pred(cond) => Self::Pred(cond.with_semantics(semantics)),
             Self::Dynamic(cond) => Self::Dynamic(cond.with_semantics(semantics)),
+            other => other,
+        }
+    }
+
+    /// Overrides floating-point comparisons on a [`Filter::Pred`] or
+    /// [`Filter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_float_compare_mode(self, mode: FloatCompareMode) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_float_compare_mode(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_float_compare_mode(mode)),
             other => other,
         }
     }

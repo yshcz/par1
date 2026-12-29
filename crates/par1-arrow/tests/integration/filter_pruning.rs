@@ -5171,13 +5171,33 @@ fn predicate_semantics_survive_pruning_and_page_evaluation() {
             Arc::new(Int32Array::from_iter_values(0..7)) as ArrayRef,
         ),
         ("s", Arc::new(StringArray::from(values)) as ArrayRef),
+        (
+            "f",
+            Arc::new(Float64Array::from(vec![
+                f64::NAN,
+                -f64::NAN,
+                0.,
+                1.,
+                2.,
+                3.,
+                4.,
+            ])) as ArrayRef,
+        ),
     ])
     .unwrap();
     let target = ColumnSelector::Name("s".into());
     let text = |s: &'static str| ScalarValue::Bytes(Bytes::from_static(s.as_bytes()));
     let ascii = StringCompareMode::AsciiCaseInsensitive;
-    let defaults = PredicateSemantics::new().with_string_compare_mode(ascii);
+    let defaults = PredicateSemantics::new()
+        .with_string_compare_mode(ascii)
+        .with_float_compare_mode(FloatCompareMode::TotalOrder);
     let string = |pred| ColumnCondition::new(target.clone(), pred);
+    let nan = || {
+        ColumnCondition::new(
+            ColumnSelector::Name("f".into()),
+            Predicate::Eq(ScalarValue::Float64(f64::NAN)),
+        )
+    };
 
     for dictionary in [false, true] {
         // The first group contains no literal "ab" in its byte statistics or Bloom filter.
@@ -5257,14 +5277,366 @@ fn predicate_semantics_survive_pruning_and_page_evaluation() {
             });
             assert_eq!(ids(ScanOptions::new().with_filter(like)), [1]);
 
+            let all_nans = nan().with_float_compare_mode(FloatCompareMode::NanGreatest);
+            assert_eq!(
+                ids(ScanOptions::new().with_filters([all_nans.clone(), eq])),
+                [0, 1]
+            );
+            // Overriding only string comparisons still inherits TotalOrder for floats.
+            let inherited = nan().with_string_compare_mode(StringCompareMode::Binary);
+            assert_eq!(
+                ids(ScanOptions::new().with_filters([all_nans, inherited])),
+                [0]
+            );
             let dynamic = DynamicCondition::new(
-                target.clone(),
-                MutableDynamicFilter::new(Some(Predicate::Eq(text("AB")))),
+                ColumnSelector::Name("f".into()),
+                MutableDynamicFilter::new(Some(nan().pred)),
             )
             .with_semantics(
-                PredicateSemantics::new().with_string_compare_mode(StringCompareMode::Binary),
+                PredicateSemantics::new().with_float_compare_mode(FloatCompareMode::NanGreatest),
             );
-            assert_eq!(ids(ScanOptions::new().with_filter(dynamic)), [0]);
+            assert_eq!(ids(ScanOptions::new().with_filter(dynamic)), [0, 1]);
+        }
+    }
+}
+
+#[test]
+fn float_compare_mode_end_to_end_encodings_and_distinct_nans() {
+    use par1_arrow::writer::{
+        ColumnOptions, Encoding as WriteEncoding, ParquetWriter as ArrowPar1Writer,
+        StatisticsLevel, WriteOptions,
+    };
+
+    let f16_neg_nan = F16::from_bits(0xfe01);
+    let f16_qnan1 = F16::from_bits(0x7e01);
+    let f16_qnan2 = F16::from_bits(0x7e02);
+
+    let f32_neg_nan = f32::from_bits(0xffc0_0001);
+    let f32_qnan1 = f32::from_bits(0x7fc0_0001);
+    let f32_qnan2 = f32::from_bits(0x7fc0_0002);
+
+    let f64_neg_nan = f64::from_bits(0xfff8_0000_0000_0001);
+    let f64_qnan1 = f64::from_bits(0x7ff8_0000_0000_0001);
+    let f64_qnan2 = f64::from_bits(0x7ff8_0000_0000_0002);
+
+    let ids: Vec<i32> = (0..11).collect();
+    let f16_vals: Vec<Option<F16>> = vec![
+        None,
+        Some(f16_neg_nan),
+        Some(F16::NEG_INFINITY),
+        Some(F16::from_f32(-1.0)),
+        Some(F16::from_bits(0x8000)), // -0.0
+        Some(F16::from_bits(0x0000)), // +0.0
+        Some(F16::from_f32(42.0)),
+        Some(F16::INFINITY),
+        Some(f16_qnan1),
+        Some(f16_qnan2),
+        Some(F16::from_f32(42.0)),
+    ];
+    let f32_vals: Vec<Option<f32>> = vec![
+        None,
+        Some(f32_neg_nan),
+        Some(f32::NEG_INFINITY),
+        Some(-1.0),
+        Some(-0.0),
+        Some(0.0),
+        Some(42.0),
+        Some(f32::INFINITY),
+        Some(f32_qnan1),
+        Some(f32_qnan2),
+        Some(42.0),
+    ];
+    let f64_vals: Vec<Option<f64>> = vec![
+        None,
+        Some(f64_neg_nan),
+        Some(f64::NEG_INFINITY),
+        Some(-1.0),
+        Some(-0.0),
+        Some(0.0),
+        Some(42.0),
+        Some(f64::INFINITY),
+        Some(f64_qnan1),
+        Some(f64_qnan2),
+        Some(42.0),
+    ];
+
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("f16", DataType::Float16, true),
+        Field::new("f32", DataType::Float32, true),
+        Field::new("f64", DataType::Float64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(Float16Array::from(f16_vals.clone())),
+            Arc::new(Float32Array::from(f32_vals.clone())),
+            Arc::new(Float64Array::from(f64_vals.clone())),
+        ],
+    )
+    .unwrap();
+
+    // Build 3 files exercising PLAIN, RLE_DICTIONARY, and BYTE_STREAM_SPLIT (fallback).
+    let write_with = |dict: bool, enc: Option<WriteEncoding>| -> Bytes {
+        let mut col = ColumnOptions::new()
+            .with_dictionary(dict)
+            .with_statistics(StatisticsLevel::Page);
+        if let Some(e) = enc {
+            col = col.with_encoding(e);
+        }
+        let opts = WriteOptions::new()
+            .with_column("f16", col.clone())
+            .with_column("f32", col.clone())
+            .with_column("f64", col);
+        let mut buf = Vec::new();
+        let mut writer =
+            ArrowPar1Writer::try_new_with(&mut buf, Arc::clone(&schema), opts).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        Bytes::from(buf)
+    };
+    let files = [
+        ("PLAIN", write_with(false, Some(WriteEncoding::PLAIN))),
+        ("RLE_DICTIONARY", write_with(true, None)),
+        (
+            "BYTE_STREAM_SPLIT",
+            write_with(false, Some(WriteEncoding::BYTE_STREAM_SPLIT)),
+        ),
+    ];
+
+    let read_ids = |file: &Bytes,
+                    mode: FloatCompareMode,
+                    pruning: PruningOptions,
+                    target: &str,
+                    pred: Predicate,
+                    null_allowed: bool|
+     -> Vec<i32> {
+        let opts = ScanOptions::new()
+            .with_float_compare_mode(mode)
+            .with_pruning(pruning)
+            .with_filter(
+                ColumnCondition::new(ColumnSelector::Name(target.into()), pred)
+                    .with_null_allowed(null_allowed),
+            );
+        let reader = ParquetReader::open_with(file.clone(), opts).unwrap();
+        let mut out = Vec::new();
+        for b in reader {
+            let b = b.unwrap();
+            let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+            out.extend(col.values().iter().copied());
+        }
+        out
+    };
+
+    for (enc_name, file) in &files {
+        for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
+            let cols: &[(&str, ScalarValue, ScalarValue, ScalarValue, ScalarValue)] = &[
+                (
+                    "f16",
+                    ScalarValue::Bytes(Bytes::copy_from_slice(&F16::from_f32(0.0).to_le_bytes())),
+                    ScalarValue::Bytes(Bytes::copy_from_slice(&f16_qnan1.to_le_bytes())),
+                    ScalarValue::Bytes(Bytes::copy_from_slice(
+                        &F16::from_f32(65504.0).to_le_bytes(),
+                    )),
+                    ScalarValue::Bytes(Bytes::copy_from_slice(&F16::INFINITY.to_le_bytes())),
+                ),
+                (
+                    "f32",
+                    ScalarValue::Float32(0.0),
+                    ScalarValue::Float32(f32_qnan1),
+                    ScalarValue::Float32(1e38),
+                    ScalarValue::Float32(f32::INFINITY),
+                ),
+                (
+                    "f64",
+                    ScalarValue::Float64(0.0),
+                    ScalarValue::Float64(f64_qnan1),
+                    ScalarValue::Float64(1e308),
+                    ScalarValue::Float64(f64::INFINITY),
+                ),
+            ];
+            for (col, zero, qnan1, max_fin, pos_inf) in cols {
+                // Eq(0.0): matches -0.0 (4) and +0.0 (5) in ALL 3 modes.
+                for mode in [
+                    FloatCompareMode::Ieee,
+                    FloatCompareMode::TotalOrder,
+                    FloatCompareMode::NanGreatest,
+                ] {
+                    assert_eq!(
+                        read_ids(file, mode, pruning, col, Predicate::Eq(zero.clone()), false),
+                        vec![4, 5],
+                        "{enc_name} {col} Eq(0.0) in {mode:?}"
+                    );
+                }
+
+                // Eq(qnan1): Ieee -> []; TotalOrder -> [8]; NanGreatest -> [1, 8, 9].
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::Ieee,
+                        pruning,
+                        col,
+                        Predicate::Eq(qnan1.clone()),
+                        false
+                    ),
+                    Vec::<i32>::new(),
+                    "{enc_name} {col} Eq(qnan1) Ieee"
+                );
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::TotalOrder,
+                        pruning,
+                        col,
+                        Predicate::Eq(qnan1.clone()),
+                        false
+                    ),
+                    vec![8],
+                    "{enc_name} {col} Eq(qnan1) TotalOrder"
+                );
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::NanGreatest,
+                        pruning,
+                        col,
+                        Predicate::Eq(qnan1.clone()),
+                        false
+                    ),
+                    vec![1, 8, 9],
+                    "{enc_name} {col} Eq(qnan1) NanGreatest"
+                );
+
+                // Upper-only x <= max_fin:
+                // Ieee -> [2, 3, 4, 5, 6, 10]
+                // TotalOrder -> [1, 2, 3, 4, 5, 6, 10] (-NaN passes; +NaN fails!)
+                // NanGreatest -> [2, 3, 4, 5, 6, 10]
+                let le_max = Predicate::Range {
+                    lower: None,
+                    upper: Some((max_fin.clone(), true)),
+                };
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::Ieee,
+                        pruning,
+                        col,
+                        le_max.clone(),
+                        false
+                    ),
+                    vec![2, 3, 4, 5, 6, 10],
+                    "{enc_name} {col} <= max_fin Ieee"
+                );
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::TotalOrder,
+                        pruning,
+                        col,
+                        le_max.clone(),
+                        false
+                    ),
+                    vec![1, 2, 3, 4, 5, 6, 10],
+                    "{enc_name} {col} <= max_fin TotalOrder"
+                );
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::NanGreatest,
+                        pruning,
+                        col,
+                        le_max,
+                        false
+                    ),
+                    vec![2, 3, 4, 5, 6, 10],
+                    "{enc_name} {col} <= max_fin NanGreatest"
+                );
+
+                // Lower-only x > +inf:
+                // Ieee -> []
+                // TotalOrder -> [8, 9] (+NaNs only)
+                // NanGreatest -> [1, 8, 9] (all NaNs)
+                let gt_inf = Predicate::Range {
+                    lower: Some((pos_inf.clone(), false)),
+                    upper: None,
+                };
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::Ieee,
+                        pruning,
+                        col,
+                        gt_inf.clone(),
+                        false
+                    ),
+                    Vec::<i32>::new()
+                );
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::TotalOrder,
+                        pruning,
+                        col,
+                        gt_inf.clone(),
+                        false
+                    ),
+                    vec![8, 9]
+                );
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::NanGreatest,
+                        pruning,
+                        col,
+                        gt_inf,
+                        false
+                    ),
+                    vec![1, 8, 9]
+                );
+
+                // Lower-only x >= 0.0 with null_allowed = true:
+                // Ieee -> [0, 4, 5, 6, 7, 10]
+                // TotalOrder -> [0, 4, 5, 6, 7, 8, 9, 10] (+NaNs pass, -NaN fails)
+                // NanGreatest -> [0, 1, 4, 5, 6, 7, 8, 9, 10] (all NaNs pass)
+                let ge_zero = Predicate::Range {
+                    lower: Some((zero.clone(), true)),
+                    upper: None,
+                };
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::Ieee,
+                        pruning,
+                        col,
+                        ge_zero.clone(),
+                        true
+                    ),
+                    vec![0, 4, 5, 6, 7, 10]
+                );
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::TotalOrder,
+                        pruning,
+                        col,
+                        ge_zero.clone(),
+                        true
+                    ),
+                    vec![0, 4, 5, 6, 7, 8, 9, 10]
+                );
+                assert_eq!(
+                    read_ids(
+                        file,
+                        FloatCompareMode::NanGreatest,
+                        pruning,
+                        col,
+                        ge_zero,
+                        true
+                    ),
+                    vec![0, 1, 4, 5, 6, 7, 8, 9, 10]
+                );
+            }
         }
     }
 }

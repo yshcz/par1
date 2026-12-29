@@ -18,8 +18,9 @@ use par1_ir::values::Utf8Values;
 use par1_ir::{BitBuf, IrBatch, IrColumn, Validity};
 
 use super::compile::{
-    BytesPred, CmpPred, CompileCtl, CompiledPredKind, F16, FilterPlan, FilterProg, FloatPred,
-    MS_PER_DAY_I64, OrdPred, PruneCaps, TypedPred, compile_pred, find_struct_leaf, resolve_target,
+    BytesPred, CmpPred, CompileCtl, CompiledPredKind, F16, FilterPlan, FilterProg, FloatOrder,
+    FloatPred, MS_PER_DAY_I64, OrdPred, PruneCaps, TypedPred, compile_pred,
+    compile_pred_with_semantics, find_struct_leaf, resolve_target,
 };
 use super::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use super::*;
@@ -2122,10 +2123,13 @@ fn float_and_bytes_predicate_intersection() {
         assert_eq!(
             merged.kind,
             CompiledPredKind::Value {
-                pred: TypedPred::Float64(FloatPred::Range {
-                    lower: None,
-                    upper: None,
-                }),
+                pred: TypedPred::Float64(
+                    FloatPred::Range {
+                        lower: None,
+                        upper: None,
+                    },
+                    FloatOrder::Ieee,
+                ),
                 null_allowed,
             }
         );
@@ -2155,7 +2159,7 @@ fn float_and_bytes_predicate_intersection() {
     assert_eq!(
         ge_zero.intersect(&le_zero).unwrap().kind,
         CompiledPredKind::Value {
-            pred: TypedPred::Float64(FloatPred::Eq(0.0)),
+            pred: TypedPred::Float64(FloatPred::Eq(0.0), FloatOrder::Ieee),
             null_allowed: false,
         }
     );
@@ -2187,10 +2191,13 @@ fn float_and_bytes_predicate_intersection() {
     assert_eq!(
         ge_one.intersect(&gt_one).unwrap().kind,
         CompiledPredKind::Value {
-            pred: TypedPred::Float64(FloatPred::Range {
-                lower: Some((1.0, false)),
-                upper: None,
-            }),
+            pred: TypedPred::Float64(
+                FloatPred::Range {
+                    lower: Some((1.0, false)),
+                    upper: None,
+                },
+                FloatOrder::Ieee,
+            ),
             null_allowed: false,
         }
     );
@@ -2219,7 +2226,7 @@ fn float_and_bytes_predicate_intersection() {
     assert_eq!(
         in_f64.intersect(&range_f64).unwrap().kind,
         CompiledPredKind::Value {
-            pred: TypedPred::Float64(FloatPred::In(vec![1.0, 2.0])),
+            pred: TypedPred::Float64(FloatPred::In(vec![1.0, 2.0]), FloatOrder::Ieee),
             null_allowed: false,
         }
     );
@@ -2244,10 +2251,13 @@ fn float_and_bytes_predicate_intersection() {
     assert_eq!(
         f32_lo.intersect(&f32_hi).unwrap().kind,
         CompiledPredKind::Value {
-            pred: TypedPred::Float32(FloatPred::Range {
-                lower: Some((1.0, true)),
-                upper: Some((2.0, false)),
-            }),
+            pred: TypedPred::Float32(
+                FloatPred::Range {
+                    lower: Some((1.0, true)),
+                    upper: Some((2.0, false)),
+                },
+                FloatOrder::Ieee,
+            ),
             null_allowed: false,
         }
     );
@@ -2262,10 +2272,13 @@ fn float_and_bytes_predicate_intersection() {
     assert_eq!(
         f16_unbounded.intersect(&f16_unbounded).unwrap().kind,
         CompiledPredKind::Value {
-            pred: TypedPred::Float16(FloatPred::Range {
-                lower: None,
-                upper: None,
-            }),
+            pred: TypedPred::Float16(
+                FloatPred::Range {
+                    lower: None,
+                    upper: None,
+                },
+                FloatOrder::Ieee,
+            ),
             null_allowed: false,
         }
     );
@@ -4064,4 +4077,719 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         c_geom_or_null.intersect(&is_null).unwrap().kind,
         CompiledPredKind::IsNull
     );
+}
+
+#[test]
+fn float_compare_mode_binding_intersection_and_eval_all_widths() {
+    let f16_field = prim(
+        "f16",
+        Repetition::OPTIONAL,
+        PhysicalType::FIXED_LEN_BYTE_ARRAY,
+        Some(LogicalType::Float16),
+        None,
+        Some(2),
+        None,
+    );
+    let f32_field = prim(
+        "f32",
+        Repetition::OPTIONAL,
+        PhysicalType::FLOAT,
+        None,
+        None,
+        None,
+        None,
+    );
+    let f64_field = prim(
+        "f64",
+        Repetition::OPTIONAL,
+        PhysicalType::DOUBLE,
+        None,
+        None,
+        None,
+        None,
+    );
+    let (descr, mapping) = make_schema(vec![f16_field, f32_field, f64_field]);
+    let ctx = CompileCtl {
+        parquet_schema: &descr,
+        mapping: &mapping,
+        virtual_columns: &[],
+        utf8_replace: false,
+        semantics: Default::default(),
+    };
+    let t16 = resolve_target(&ctx, &ColumnSelector::Name("f16".into())).unwrap();
+    let t32 = resolve_target(&ctx, &ColumnSelector::Name("f32".into())).unwrap();
+    let t64 = resolve_target(&ctx, &ColumnSelector::Name("f64".into())).unwrap();
+
+    // 1. Native-width NaN preservation under TotalOrder: sNaN and distinct qNaN payloads
+    //    must retain their exact bits (never widened through f64).
+    let f16_snan = F16::from_bits(0x7c01);
+    let f16_qnan1 = F16::from_bits(0x7e01);
+    let f16_qnan2 = F16::from_bits(0x7e02);
+    let f16_neg_nan = F16::from_bits(0xfe01);
+    let c_f16_snan = compile_pred_with_semantics(
+        &t16,
+        descr.column(0),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
+            &f16_snan.to_le_bytes(),
+        ))),
+        false,
+    )
+    .unwrap();
+    assert!(!c_f16_snan.caps.bloom);
+    match &c_f16_snan.kind {
+        CompiledPredKind::Value {
+            pred: TypedPred::Float16(FloatPred::Eq(v), FloatOrder::TotalOrder),
+            ..
+        } => assert_eq!(v.to_bits(), f16_snan.to_bits()),
+        other => panic!("expected Float16 TotalOrder Eq(sNaN), got {other:?}"),
+    }
+
+    let f32_snan = f32::from_bits(0x7f80_0001);
+    let f32_qnan1 = f32::from_bits(0x7fc0_0001);
+    let f32_qnan2 = f32::from_bits(0x7fc0_0002);
+    let f32_neg_nan = f32::from_bits(0xffc0_0001);
+    let c_f32_snan = compile_pred_with_semantics(
+        &t32,
+        descr.column(1),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::Eq(ScalarValue::Float32(f32_snan)),
+        false,
+    )
+    .unwrap();
+    assert!(!c_f32_snan.caps.bloom);
+    match &c_f32_snan.kind {
+        CompiledPredKind::Value {
+            pred: TypedPred::Float32(FloatPred::Eq(v), FloatOrder::TotalOrder),
+            ..
+        } => assert_eq!(v.to_bits(), f32_snan.to_bits()),
+        other => panic!("expected Float32 TotalOrder Eq(sNaN), got {other:?}"),
+    }
+
+    let f64_snan = f64::from_bits(0x7ff0_0000_0000_0001);
+    let f64_qnan1 = f64::from_bits(0x7ff8_0000_0000_0001);
+    let f64_qnan2 = f64::from_bits(0x7ff8_0000_0000_0002);
+    let f64_neg_nan = f64::from_bits(0xfff8_0000_0000_0001);
+
+    // TotalOrder IN deduplicates identical NaN bits while keeping distinct payloads.
+    let c_f32_in = compile_pred_with_semantics(
+        &t32,
+        descr.column(1),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::In(Arc::from([
+            ScalarValue::Float32(f32_qnan2),
+            ScalarValue::Float32(-0.0),
+            ScalarValue::Float32(f32_qnan1),
+            ScalarValue::Float32(0.0),
+            ScalarValue::Float32(f32_qnan1),
+            ScalarValue::Float32(f32_neg_nan),
+        ])),
+        false,
+    )
+    .unwrap();
+    assert!(!c_f32_in.caps.bloom);
+    match &c_f32_in.kind {
+        CompiledPredKind::Value {
+            pred: TypedPred::Float32(FloatPred::In(vs), FloatOrder::TotalOrder),
+            ..
+        } => {
+            let bits: Vec<u32> = vs.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                bits,
+                vec![
+                    f32_neg_nan.to_bits(),
+                    0.0f32.to_bits(),
+                    f32_qnan1.to_bits(),
+                    f32_qnan2.to_bits(),
+                ]
+            );
+        }
+        other => panic!("expected Float32 TotalOrder In, got {other:?}"),
+    }
+
+    // Finite Eq / In keeps bloom enabled in all 3 modes.
+    for mode in [
+        FloatOrder::Ieee,
+        FloatOrder::TotalOrder,
+        FloatOrder::NanGreatest,
+    ] {
+        let eq_zero = compile_pred_with_semantics(
+            &t64,
+            descr.column(2),
+            false,
+            mode.semantics(),
+            &Predicate::Eq(ScalarValue::Float64(-0.0)),
+            false,
+        )
+        .unwrap();
+        assert!(
+            eq_zero.caps.bloom,
+            "finite Eq(-0.0) must keep bloom in {mode:?}"
+        );
+    }
+
+    // 2. NanGreatest range & set folding.
+    let ng_gt_nan = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::NanGreatest.semantics(),
+        &Predicate::Range {
+            lower: Some((ScalarValue::Float64(f64_qnan1), false)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(ng_gt_nan.kind, CompiledPredKind::AlwaysFalse);
+
+    let ng_le_nan = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::NanGreatest.semantics(),
+        &Predicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float64(f64_neg_nan), true)),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(ng_le_nan.kind, CompiledPredKind::IsNotNull);
+
+    let ng_ge_nan = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::NanGreatest.semantics(),
+        &Predicate::Range {
+            lower: Some((ScalarValue::Float64(f64_neg_nan), true)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(!ng_ge_nan.caps.bloom);
+    assert!(matches!(
+        ng_ge_nan.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(FloatPred::Eq(v), FloatOrder::NanGreatest),
+            null_allowed: false,
+        } if v.is_nan()
+    ));
+
+    let ng_gt_inf = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::NanGreatest.semantics(),
+        &Predicate::Range {
+            lower: Some((ScalarValue::Float64(f64::INFINITY), false)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        ng_gt_inf.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(FloatPred::Eq(v), FloatOrder::NanGreatest),
+            null_allowed: false,
+        } if v.is_nan()
+    ));
+
+    let ng_lt_nan = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::NanGreatest.semantics(),
+        &Predicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float64(f64_qnan1), false)),
+        },
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        ng_lt_nan.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(FloatPred::NotEq(v), FloatOrder::NanGreatest),
+            null_allowed: false,
+        } if v.is_nan()
+    ));
+
+    // NanGreatest: In([+qNaN, -qNaN, sNaN]) collapses to Eq(NaN);
+    // NotEq(NaN) AND x >= 0.0 merges into bounded Range [0.0, +inf].
+    let ng_in_nans = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::NanGreatest.semantics(),
+        &Predicate::In(Arc::from([
+            ScalarValue::Float64(f64_qnan1),
+            ScalarValue::Float64(f64_neg_nan),
+            ScalarValue::Float64(f64_snan),
+        ])),
+        false,
+    )
+    .unwrap();
+    assert!(!ng_in_nans.caps.bloom);
+    assert!(matches!(
+        ng_in_nans.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(FloatPred::Eq(v), FloatOrder::NanGreatest),
+            ..
+        } if v.is_nan()
+    ));
+
+    let ng_ge_zero = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::NanGreatest.semantics(),
+        &Predicate::Range {
+            lower: Some((ScalarValue::Float64(0.0), true)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    let ng_merged = ng_ge_zero.intersect(&ng_lt_nan).unwrap();
+    assert_eq!(
+        ng_merged.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(
+                FloatPred::Range {
+                    lower: Some((0.0, true)),
+                    upper: Some((f64::INFINITY, true)),
+                },
+                FloatOrder::NanGreatest,
+            ),
+            null_allowed: false,
+        }
+    );
+
+    // 3. TotalOrder: x > +inf and x < -inf stay non-empty; x >= -inf and x <= +inf
+    //    keep their bounds (excluding -NaN and +NaN respectively); unbounded Range folds.
+    let to_gt_inf = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::Range {
+            lower: Some((ScalarValue::Float64(f64::INFINITY), false)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        to_gt_inf.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(
+                FloatPred::Range {
+                    lower: Some((f64::INFINITY, false)),
+                    upper: None,
+                },
+                FloatOrder::TotalOrder,
+            ),
+            null_allowed: false,
+        }
+    );
+
+    let to_lt_neg_inf = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float64(f64::NEG_INFINITY), false)),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        to_lt_neg_inf.kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(
+                FloatPred::Range {
+                    lower: None,
+                    upper: Some((f64::NEG_INFINITY, false)),
+                },
+                FloatOrder::TotalOrder,
+            ),
+            null_allowed: false,
+        }
+    );
+
+    let to_ge_neg_inf = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::Range {
+            lower: Some((ScalarValue::Float64(f64::NEG_INFINITY), true)),
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    let to_le_pos_inf = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float64(f64::INFINITY), true)),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        to_ge_neg_inf.intersect(&to_le_pos_inf).unwrap().kind,
+        CompiledPredKind::Value {
+            pred: TypedPred::Float64(
+                FloatPred::Range {
+                    lower: Some((f64::NEG_INFINITY, true)),
+                    upper: Some((f64::INFINITY, true)),
+                },
+                FloatOrder::TotalOrder,
+            ),
+            null_allowed: false,
+        }
+    );
+
+    let to_unbounded = compile_pred_with_semantics(
+        &t64,
+        descr.column(2),
+        false,
+        FloatOrder::TotalOrder.semantics(),
+        &Predicate::Range {
+            lower: None,
+            upper: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(to_unbounded.kind, CompiledPredKind::IsNotNull);
+
+    // 4. Row-level evaluation across f32 and f64 with -NaN, -inf, -0.0, +0.0, +inf, +sNaN, +qNaN1/2.
+    let vals32 = vec![
+        f32_neg_nan,
+        f32::NEG_INFINITY,
+        -1.0,
+        -0.0,
+        0.0,
+        42.0,
+        f32::INFINITY,
+        f32_snan,
+        f32_qnan1,
+        f32_qnan2,
+    ];
+    let col32 = IrColumn::from_typed(
+        &IrType::Float32,
+        IrBuf::from_vec(vals32.clone()),
+        0,
+        vals32.len(),
+        None,
+    )
+    .unwrap();
+    let eval32 = |mode: FloatOrder, pred: Predicate| -> Vec<bool> {
+        let compiled = compile_pred_with_semantics(
+            &t32,
+            descr.column(1),
+            false,
+            mode.semantics(),
+            &pred,
+            false,
+        )
+        .unwrap();
+        let mask = filter_column(&col32, None, &compiled).unwrap();
+        (0..vals32.len()).map(|i| mask.mask().is_valid(i)).collect()
+    };
+
+    // f32 <= 1e38: Ieee excludes all NaNs; TotalOrder keeps -NaN and excludes +NaNs;
+    // NanGreatest excludes all NaNs.
+    let le_big32 = Predicate::Range {
+        lower: None,
+        upper: Some((ScalarValue::Float32(1e38), true)),
+    };
+    assert_eq!(
+        eval32(FloatOrder::Ieee, le_big32.clone()),
+        vec![
+            false, true, true, true, true, true, false, false, false, false
+        ]
+    );
+    assert_eq!(
+        eval32(FloatOrder::TotalOrder, le_big32.clone()),
+        vec![
+            true, true, true, true, true, true, false, false, false, false
+        ]
+    );
+    assert_eq!(
+        eval32(FloatOrder::NanGreatest, le_big32),
+        vec![
+            false, true, true, true, true, true, false, false, false, false
+        ]
+    );
+
+    // f32 == qnan1: Ieee false everywhere; TotalOrder matches ONLY qnan1; NanGreatest matches ALL NaNs.
+    assert_eq!(
+        eval32(
+            FloatOrder::Ieee,
+            Predicate::Eq(ScalarValue::Float32(f32_qnan1))
+        ),
+        vec![false; 10]
+    );
+    assert_eq!(
+        eval32(
+            FloatOrder::TotalOrder,
+            Predicate::Eq(ScalarValue::Float32(f32_qnan1))
+        ),
+        vec![
+            false, false, false, false, false, false, false, false, true, false
+        ]
+    );
+    assert_eq!(
+        eval32(
+            FloatOrder::NanGreatest,
+            Predicate::Eq(ScalarValue::Float32(f32_qnan1))
+        ),
+        vec![
+            true, false, false, false, false, false, false, true, true, true
+        ]
+    );
+
+    // f32 == 0.0: -0.0 and +0.0 both match in all 3 modes.
+    for mode in [
+        FloatOrder::Ieee,
+        FloatOrder::TotalOrder,
+        FloatOrder::NanGreatest,
+    ] {
+        assert_eq!(
+            eval32(mode, Predicate::Eq(ScalarValue::Float32(0.0))),
+            vec![
+                false, false, false, true, true, false, false, false, false, false
+            ],
+            "Eq(0.0) mismatch in {mode:?}"
+        );
+    }
+
+    // f64: WHERE f64 <= 1e308 on [42.0, +qNaN1, -NaN, +qNaN2].
+    let vals64 = vec![42.0, f64_qnan1, f64_neg_nan, f64_qnan2, -0.0, 0.0];
+    let col64 = IrColumn::from_typed(
+        &IrType::Float64,
+        IrBuf::from_vec(vals64.clone()),
+        0,
+        vals64.len(),
+        None,
+    )
+    .unwrap();
+    let eval64 = |mode: FloatOrder, pred: Predicate| -> Vec<bool> {
+        let compiled = compile_pred_with_semantics(
+            &t64,
+            descr.column(2),
+            false,
+            mode.semantics(),
+            &pred,
+            false,
+        )
+        .unwrap();
+        let mask = filter_column(&col64, None, &compiled).unwrap();
+        (0..vals64.len()).map(|i| mask.mask().is_valid(i)).collect()
+    };
+    let le_1e308 = Predicate::Range {
+        lower: None,
+        upper: Some((ScalarValue::Float64(1e308), true)),
+    };
+    assert_eq!(
+        eval64(FloatOrder::Ieee, le_1e308.clone()),
+        vec![true, false, false, false, true, true]
+    );
+    assert_eq!(
+        eval64(FloatOrder::TotalOrder, le_1e308.clone()),
+        vec![true, false, true, false, true, true]
+    );
+    assert_eq!(
+        eval64(FloatOrder::NanGreatest, le_1e308),
+        vec![true, false, false, false, true, true]
+    );
+    assert_eq!(
+        eval64(
+            FloatOrder::TotalOrder,
+            Predicate::Eq(ScalarValue::Float64(f64_qnan1))
+        ),
+        vec![false, true, false, false, false, false]
+    );
+    assert_eq!(
+        eval64(
+            FloatOrder::NanGreatest,
+            Predicate::Eq(ScalarValue::Float64(f64_qnan1))
+        ),
+        vec![false, true, true, true, false, false]
+    );
+
+    // 5. Exhaustive Float16 check over ALL 65,536 bit patterns under TotalOrder and NanGreatest.
+    let all_f16: Vec<F16> = (0u16..=u16::MAX).map(F16::from_bits).collect();
+    let all_f16_arr = IrColumn::from_typed(
+        &IrType::Float16,
+        IrBuf::from_vec((0u16..=u16::MAX).collect()),
+        0,
+        65536,
+        None,
+    )
+    .unwrap();
+    let f16_scalar = |v: F16| ScalarValue::Bytes(Bytes::copy_from_slice(&v.to_le_bytes()));
+    let f16_ref_cmp = |a: F16, b: F16, mode: FloatOrder| -> std::cmp::Ordering {
+        let norm = |v: F16| if v == F16::ZERO { F16::ZERO } else { v };
+        match mode {
+            FloatOrder::TotalOrder => norm(a).total_cmp(&norm(b)),
+            FloatOrder::NanGreatest => match (a.is_nan(), b.is_nan()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => norm(a).total_cmp(&norm(b)),
+            },
+            FloatOrder::Ieee => unreachable!(),
+        }
+    };
+    let f16_probes: Vec<Predicate> = vec![
+        Predicate::Eq(f16_scalar(F16::NEG_ZERO)),
+        Predicate::Eq(f16_scalar(f16_snan)),
+        Predicate::Eq(f16_scalar(f16_qnan1)),
+        Predicate::NotEq(f16_scalar(f16_qnan1)),
+        Predicate::In(Arc::from([
+            f16_scalar(F16::ZERO),
+            f16_scalar(f16_neg_nan),
+            f16_scalar(f16_qnan1),
+        ])),
+        Predicate::NotIn(Arc::from([
+            f16_scalar(F16::NEG_ZERO),
+            f16_scalar(f16_qnan2),
+        ])),
+        Predicate::Range {
+            lower: Some((f16_scalar(F16::INFINITY), false)),
+            upper: None,
+        },
+        Predicate::Range {
+            lower: None,
+            upper: Some((f16_scalar(F16::NEG_INFINITY), false)),
+        },
+        Predicate::Range {
+            lower: Some((f16_scalar(F16::NEG_INFINITY), true)),
+            upper: Some((f16_scalar(F16::INFINITY), true)),
+        },
+        Predicate::Range {
+            lower: None,
+            upper: Some((f16_scalar(F16::from_f64(10.0)), true)),
+        },
+        Predicate::Range {
+            lower: Some((f16_scalar(F16::from_f64(10.0)), false)),
+            upper: None,
+        },
+        Predicate::Range {
+            lower: Some((f16_scalar(f16_neg_nan), true)),
+            upper: Some((f16_scalar(f16_qnan1), false)),
+        },
+        Predicate::Range {
+            lower: Some((ScalarValue::Float64(1.0001), true)),
+            upper: Some((ScalarValue::Float64(2.001), false)),
+        },
+    ];
+    for mode in [FloatOrder::TotalOrder, FloatOrder::NanGreatest] {
+        for pred in &f16_probes {
+            let compiled = compile_pred_with_semantics(
+                &t16,
+                descr.column(0),
+                false,
+                mode.semantics(),
+                pred,
+                false,
+            )
+            .unwrap();
+            let actual = filter_column(&all_f16_arr, None, &compiled).unwrap();
+            for (i, &v) in all_f16.iter().enumerate() {
+                let expected = match pred {
+                    Predicate::Eq(ScalarValue::Bytes(b)) => {
+                        let rhs = F16::from_le_bytes([b[0], b[1]]);
+                        f16_ref_cmp(v, rhs, mode).is_eq()
+                    }
+                    Predicate::NotEq(ScalarValue::Bytes(b)) => {
+                        let rhs = F16::from_le_bytes([b[0], b[1]]);
+                        !f16_ref_cmp(v, rhs, mode).is_eq()
+                    }
+                    Predicate::In(vs) => vs.iter().any(|s| {
+                        let ScalarValue::Bytes(b) = s else {
+                            unreachable!()
+                        };
+                        f16_ref_cmp(v, F16::from_le_bytes([b[0], b[1]]), mode).is_eq()
+                    }),
+                    Predicate::NotIn(vs) => vs.iter().all(|s| {
+                        let ScalarValue::Bytes(b) = s else {
+                            unreachable!()
+                        };
+                        !f16_ref_cmp(v, F16::from_le_bytes([b[0], b[1]]), mode).is_eq()
+                    }),
+                    Predicate::Range { lower, upper } => {
+                        let lo_ok = match lower {
+                            None => true,
+                            Some((ScalarValue::Bytes(b), inc)) => {
+                                let ord = f16_ref_cmp(v, F16::from_le_bytes([b[0], b[1]]), mode);
+                                if *inc { ord.is_ge() } else { ord.is_gt() }
+                            }
+                            Some((ScalarValue::Float64(l), inc)) => {
+                                if v.is_nan() {
+                                    match mode {
+                                        FloatOrder::NanGreatest => true,
+                                        FloatOrder::TotalOrder => !v.is_sign_negative(),
+                                        FloatOrder::Ieee => false,
+                                    }
+                                } else if *inc {
+                                    v.to_f64() >= *l
+                                } else {
+                                    v.to_f64() > *l
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        let hi_ok = match upper {
+                            None => true,
+                            Some((ScalarValue::Bytes(b), inc)) => {
+                                let ord = f16_ref_cmp(v, F16::from_le_bytes([b[0], b[1]]), mode);
+                                if *inc { ord.is_le() } else { ord.is_lt() }
+                            }
+                            Some((ScalarValue::Float64(h), inc)) => {
+                                if v.is_nan() {
+                                    match mode {
+                                        FloatOrder::NanGreatest => false,
+                                        FloatOrder::TotalOrder => v.is_sign_negative(),
+                                        FloatOrder::Ieee => false,
+                                    }
+                                } else if *inc {
+                                    v.to_f64() <= *h
+                                } else {
+                                    v.to_f64() < *h
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        lo_ok && hi_ok
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    actual.mask().is_valid(i),
+                    expected,
+                    "f16 0x{:04x} mismatch in {mode:?} for {pred:?} (compiled={:?})",
+                    v.to_bits(),
+                    compiled.kind
+                );
+            }
+        }
+    }
 }

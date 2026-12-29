@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 pub use par1_ir::pred::{
-    ColumnCondition, ColumnSelector, ColumnStep, Predicate, PredicateSemantics, ScalarValue,
-    StringCompareMode, col, row_group_index, row_number,
+    ColumnCondition, ColumnSelector, ColumnStep, FloatCompareMode, Predicate, PredicateSemantics,
+    ScalarValue, StringCompareMode, col, row_group_index, row_number,
 };
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn};
@@ -198,6 +198,13 @@ impl DynamicCondition {
         self
     }
 
+    /// Overrides floating-point comparisons for every snapshot.
+    #[must_use]
+    pub const fn with_float_compare_mode(mut self, mode: FloatCompareMode) -> Self {
+        self.semantics = self.semantics.with_float_compare_mode(mode);
+        self
+    }
+
     /// Overrides UTF-8 comparisons for every snapshot.
     #[must_use]
     pub const fn with_string_compare_mode(mut self, mode: StringCompareMode) -> Self {
@@ -339,6 +346,19 @@ impl Filter {
         match self {
             Self::Pred(cond) => Self::Pred(cond.with_semantics(semantics)),
             Self::Dynamic(cond) => Self::Dynamic(cond.with_semantics(semantics)),
+            other => other,
+        }
+    }
+
+    /// Overrides floating-point comparisons on a [`Filter::Pred`] or
+    /// [`Filter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_float_compare_mode(self, mode: FloatCompareMode) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_float_compare_mode(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_float_compare_mode(mode)),
             other => other,
         }
     }
