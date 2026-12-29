@@ -416,7 +416,8 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
                         caps.stats_order,
                     )
                 }
-                BytesPred::EndsWith(_)
+                BytesPred::AsciiCaseInsensitive(_)
+                | BytesPred::EndsWith(_)
                 | BytesPred::Contains(_)
                 | BytesPred::NotContains(_)
                 | BytesPred::Like(_) => (true, true),

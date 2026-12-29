@@ -26,7 +26,7 @@ use par1_ir::schema::{IrSchema, IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
 use super::{BatchFilter, ColumnFilter, DynamicFilter, Filter, FilterOrder, Predicate};
-use crate::settings::{ResolvedColumns, VirtualColumn, VirtualColumnKind};
+use crate::settings::{PredicateSemantics, ResolvedColumns, VirtualColumn, VirtualColumnKind};
 
 // The filter code names `F16` through this module.
 pub(crate) use bind::{
@@ -36,10 +36,11 @@ pub(crate) use bind::{
 pub(crate) use bind_float::exact_f16;
 pub(crate) use par1_format::F16;
 pub(crate) use target::{
-    FilterTarget, compile_pred, compile_virtual_pred, resolve_batch_columns, resolve_filter_target,
+    FilterTarget, compile_pred_with_semantics, compile_virtual_pred, resolve_batch_columns,
+    resolve_filter_target,
 };
 #[cfg(test)]
-pub(crate) use target::{find_struct_leaf, resolve_target};
+pub(crate) use target::{compile_pred, find_struct_leaf, resolve_target};
 
 /// Milliseconds per day for `INT32 DATE -> Date64` scaling.
 pub(crate) const MS_PER_DAY: i128 = 86_400_000;
@@ -57,6 +58,8 @@ pub(crate) struct CompileCtl<'a> {
     pub(crate) virtual_columns: &'a [VirtualColumn],
     /// `true` when `SchemaOptions::utf8_mode == Utf8Mode::Replace`.
     pub(crate) utf8_replace: bool,
+    /// Default comparison rules for this scan.
+    pub(crate) semantics: PredicateSemantics,
 }
 
 /// Resolved target of a single-column filter (`max_rep_level == 0`).
@@ -321,6 +324,9 @@ impl<T> CmpPred<T, (T, bool)> {
 pub(crate) enum BytesPred {
     /// Equality, inequality, unsigned lexicographical range, or set membership.
     Cmp(CmpPred<Bytes, (Bytes, bool)>),
+    /// Equality, inequality, range, or set membership after ASCII lowercasing.
+    /// Literals are stored in ASCII lowercase.
+    AsciiCaseInsensitive(CmpPred<Bytes, (Bytes, bool)>),
     /// `x.starts_with(prefix)` (non-empty prefix).
     StartsWith(Bytes),
     /// `x.ends_with(suffix)` (non-empty suffix).
@@ -366,6 +372,12 @@ impl BytesPred {
     pub(crate) fn matches_slice(&self, slice: &[u8]) -> bool {
         match self {
             Self::Cmp(cmp) => cmp.matches_by(slice, |a, b| a.as_ref().cmp(b)),
+            Self::AsciiCaseInsensitive(cmp) => cmp.matches_by(slice, |literal, value| {
+                literal
+                    .iter()
+                    .copied()
+                    .cmp(value.iter().map(u8::to_ascii_lowercase))
+            }),
             Self::StartsWith(prefix) => slice.starts_with(prefix),
             Self::EndsWith(suffix) => slice.ends_with(suffix),
             Self::Contains(c) => c.matches(slice),
@@ -645,6 +657,8 @@ pub(crate) enum FilterProg {
         descriptor: Arc<ColumnDescriptor>,
         /// `Utf8Mode::Replace` flag retained for on-demand snapshot binding.
         utf8_replace: bool,
+        /// Comparison rules fixed for all snapshots of this filter.
+        semantics: PredicateSemantics,
     },
     /// Opaque single-column filter hook.
     Column {
@@ -719,6 +733,7 @@ impl FilterProg {
             target,
             descriptor,
             utf8_replace,
+            semantics,
             ..
         } = self
         else {
@@ -729,7 +744,8 @@ impl FilterProg {
         let Some(pred) = pred else {
             return Ok(None);
         };
-        compile_pred(target, descriptor, *utf8_replace, pred, false).map(Some)
+        compile_pred_with_semantics(target, descriptor, *utf8_replace, *semantics, pred, false)
+            .map(Some)
     }
 
     /// Compiles the current snapshot of a [`Self::Dynamic`] filter for
@@ -884,10 +900,11 @@ impl FilterPlan {
                     FilterTarget::Physical(resolved) => {
                         has_physical_stats_filters = true;
                         let descriptor = ctl.parquet_schema.column(resolved.leaf);
-                        let pred = compile_pred(
+                        let pred = compile_pred_with_semantics(
                             &resolved,
                             descriptor,
                             ctl.utf8_replace,
+                            cond.semantics.with_defaults(ctl.semantics),
                             &cond.pred,
                             cond.null_allowed,
                         )?;
@@ -915,6 +932,7 @@ impl FilterPlan {
                             source: Arc::clone(&cond.source),
                             descriptor,
                             utf8_replace: ctl.utf8_replace,
+                            semantics: cond.semantics.with_defaults(ctl.semantics),
                         });
                     }
                     FilterTarget::Virtual(kind) => {
@@ -1119,6 +1137,7 @@ pub(crate) fn compile_ir_predicate(
     data_type: &IrType,
     pred: &Predicate,
     null_allowed: bool,
+    semantics: PredicateSemantics,
 ) -> Result<CompiledPredKind> {
     bind::bind_predicate(
         unwrap_dictionary_value(data_type),
@@ -1126,6 +1145,7 @@ pub(crate) fn compile_ir_predicate(
         None,
         pred,
         null_allowed,
+        semantics,
     )
 }
 
@@ -1170,6 +1190,7 @@ mod tests {
             mapping: &mapping,
             virtual_columns: &vcols,
             utf8_replace: false,
+            semantics: crate::settings::PredicateSemantics::new(),
         };
 
         // Contradiction: file_row >= 10 AND file_row <= 5.
@@ -1243,6 +1264,7 @@ mod tests {
             mapping: &mapping,
             virtual_columns: &shifted_vcols,
             utf8_replace: false,
+            semantics: crate::settings::PredicateSemantics::new(),
         };
         let err = FilterPlan::compile(
             &shifted_ctl,
@@ -1267,6 +1289,7 @@ mod tests {
             mapping: &mapping,
             virtual_columns: &zero_vcols,
             utf8_replace: false,
+            semantics: crate::settings::PredicateSemantics::new(),
         };
         let err_zero =
             FilterPlan::compile(&zero_ctl, &[col("id").eq(0_i64).into()], FilterOrder::Fixed)

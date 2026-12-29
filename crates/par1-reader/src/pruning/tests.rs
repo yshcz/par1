@@ -253,6 +253,7 @@ fn compile_for_meta(meta: &ParquetFile, filters: &[Filter], utf8_replace: bool) 
         mapping: meta.leaf_mapping().mapping(),
         virtual_columns: &[],
         utf8_replace,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     FilterPlan::compile(&ctx, filters, FilterOrder::Fixed).unwrap()
 }
@@ -6071,6 +6072,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
             mapping: meta.leaf_mapping().mapping(),
             virtual_columns: &vcols,
             utf8_replace: false,
+            semantics: crate::settings::PredicateSemantics::new(),
         };
         FilterPlan::compile(&ctl, filters, FilterOrder::Fixed).unwrap()
     };

@@ -18,6 +18,7 @@ use super::bound::{bbox_pred_invalid, bind_bound, string_pred_invalid};
 use super::{
     BytesPred, CmpPred, CompiledPredKind, MS_PER_DAY, OrdPred, TypedPred, fixed_byte_width,
 };
+use crate::settings::{PredicateSemantics, StringCompareMode};
 
 /// Binds a [`Predicate`] to `val_ty` (with optional Parquet `physical` and
 /// `logical_type` metadata for `INT32 DATE -> Date64` narrowing and geospatial
@@ -29,6 +30,7 @@ pub(super) fn bind_predicate(
     logical_type: Option<&LogicalType>,
     predicate: &Predicate,
     null_allowed: bool,
+    semantics: PredicateSemantics,
 ) -> Result<CompiledPredKind> {
     match predicate {
         Predicate::IsNull => {
@@ -205,16 +207,19 @@ pub(super) fn bind_predicate(
             Int256::MAX,
             TypedPred::Decimal256,
         ),
-        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => {
-            bind_bytes(predicate, null_allowed, None, true)
-        }
+        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => bind_bytes(
+            predicate,
+            null_allowed,
+            None,
+            Some(semantics.string_compare_mode()),
+        ),
         IrType::Binary
         | IrType::LargeBinary
         | IrType::BinaryView
         | IrType::Geometry(..)
-        | IrType::Geography(..) => bind_bytes(predicate, null_allowed, None, false),
+        | IrType::Geography(..) => bind_bytes(predicate, null_allowed, None, None),
         IrType::FixedSizeBinary(_) | IrType::Uuid => {
-            bind_bytes(predicate, null_allowed, fixed_byte_width(val_ty), false)
+            bind_bytes(predicate, null_allowed, fixed_byte_width(val_ty), None)
         }
         other => Err(ParquetError::invalid_input_fmt(format_args!(
             "Predicate is not supported for column type {other:?}"
@@ -650,8 +655,36 @@ fn bind_bytes(
     predicate: &Predicate,
     null_allowed: bool,
     fixed_width: Option<usize>,
-    utf8: bool,
+    string_mode: Option<StringCompareMode>,
 ) -> Result<CompiledPredKind> {
+    // Apply the same ordering before folding bounds and sorting IN lists
+    // that the decoder uses to search them. LIKE keeps its pattern semantics.
+    let utf8 = string_mode.is_some();
+    let fold_ascii = match string_mode {
+        Some(StringCompareMode::AsciiCaseInsensitive) => true,
+        Some(StringCompareMode::Binary) | None => false,
+        Some(mode) => {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Unsupported string comparison mode {mode:?}"
+            )));
+        }
+    };
+    let literal = |s: &ScalarValue| -> Result<Bytes> {
+        let value = scalar_as_bytes(s)?;
+        Ok(if fold_ascii {
+            Bytes::from(value.to_ascii_lowercase())
+        } else {
+            value
+        })
+    };
+    let comparison = |cmp| {
+        if fold_ascii {
+            BytesPred::AsciiCaseInsensitive(cmp)
+        } else {
+            BytesPred::Cmp(cmp)
+        }
+    };
+
     let wrap = |bp: BytesPred| CompiledPredKind::Value {
         pred: TypedPred::Bytes(bp),
         null_allowed,
@@ -673,26 +706,26 @@ fn bind_bytes(
     }
     match predicate {
         Predicate::Eq(s) => {
-            let b = scalar_as_bytes(s)?;
+            let b = literal(s)?;
             Ok(check_width(
                 fixed_width.is_some_and(|w| b.len() != w),
                 false,
                 null_allowed,
-                || BytesPred::Cmp(CmpPred::Eq(b)),
+                || comparison(CmpPred::Eq(b)),
             ))
         }
         Predicate::NotEq(s) => {
-            let b = scalar_as_bytes(s)?;
+            let b = literal(s)?;
             Ok(check_width(
                 fixed_width.is_some_and(|w| b.len() != w),
                 true,
                 null_allowed,
-                || BytesPred::Cmp(CmpPred::NotEq(b)),
+                || comparison(CmpPred::NotEq(b)),
             ))
         }
         Predicate::Range { lower, upper } => {
-            let lo = bind_bound(lower.as_ref(), scalar_as_bytes)?;
-            let hi = bind_bound(upper.as_ref(), scalar_as_bytes)?;
+            let lo = bind_bound(lower.as_ref(), literal)?;
+            let hi = bind_bound(upper.as_ref(), literal)?;
             // `< b""` is always empty for unsigned byte slices.
             if let Some((ref h, false)) = hi
                 && h.is_empty()
@@ -709,7 +742,7 @@ fn bind_bytes(
                         if fixed_width.is_some_and(|w| l.len() != w) {
                             return Ok(CompiledPredKind::fold_empty(null_allowed));
                         }
-                        return Ok(wrap(BytesPred::Cmp(CmpPred::Eq(l.clone()))));
+                        return Ok(wrap(comparison(CmpPred::Eq(l.clone()))));
                     }
                     Ordering::Less => {}
                 }
@@ -718,7 +751,7 @@ fn bind_bytes(
             if lo.is_none() && hi.is_none() {
                 return Ok(CompiledPredKind::fold_non_null_tautology(null_allowed));
             }
-            Ok(wrap(BytesPred::Cmp(CmpPred::Range {
+            Ok(wrap(comparison(CmpPred::Range {
                 lower: lo,
                 upper: hi,
             })))
@@ -727,7 +760,7 @@ fn bind_bytes(
             let negated = matches!(predicate, Predicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
-                let b = scalar_as_bytes(s)?;
+                let b = literal(s)?;
                 if fixed_width.is_none_or(|w| b.len() == w) {
                     vals.push(b);
                 }
@@ -736,7 +769,7 @@ fn bind_bytes(
             vals.dedup();
             Ok(CmpPred::of_set(vals, negated).map_or_else(
                 || CompiledPredKind::fold_no_points(negated, null_allowed),
-                |cmp| wrap(BytesPred::Cmp(cmp)),
+                |cmp| wrap(comparison(cmp)),
             ))
         }
         Predicate::StartsWith(prefix) => {

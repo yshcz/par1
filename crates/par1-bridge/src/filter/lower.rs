@@ -116,7 +116,12 @@ fn lower_leaf_condition<'a>(
 ) -> Result<LoweredConjunct<'a>> {
     let column = schema.bind(&cond.column, ColumnUse::for_predicate(&cond.pred))?;
     let compile_type = schema.compile_type_for_column(&column);
-    let compiled = CompiledCondition::compile(&compile_type, &cond.pred, cond.null_allowed)?;
+    let compiled = CompiledCondition::compile_with_semantics(
+        &compile_type,
+        &cond.pred,
+        cond.null_allowed,
+        cond.semantics,
+    )?;
     if column.supports_pushdown() {
         Ok(LoweredConjunct::Pushdown(cond))
     } else {

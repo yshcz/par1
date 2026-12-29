@@ -1892,6 +1892,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
             mapping: pf.leaf_mapping().mapping(),
             virtual_columns: &vcols,
             utf8_replace: false,
+            semantics: crate::settings::PredicateSemantics::new(),
         };
         let filter_plan_arg = vec![filter];
         let plan = Arc::new(FilterPlan::compile(

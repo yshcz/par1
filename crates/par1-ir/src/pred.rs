@@ -601,6 +601,65 @@ pub enum Predicate {
     BboxIntersects(BoundingBox),
 }
 
+/// Comparison rules for UTF-8 equality, membership, and ranges.
+///
+/// Binary columns and explicit pattern operations such as [`Predicate::Like`]
+/// keep their byte or pattern semantics in every mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StringCompareMode {
+    /// Compare the original UTF-8 bytes in lexicographic order.
+    #[default]
+    Binary,
+    /// Compare bytes after mapping ASCII `A` through `Z` to lowercase.
+    /// All other bytes, including non-ASCII letters, remain unchanged.
+    AsciiCaseInsensitive,
+}
+
+/// Comparison rules for a scan or a single predicate.
+///
+/// A predicate inherits each unspecified rule from the scan. Unspecified scan
+/// defaults use [`StringCompareMode::Binary`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PredicateSemantics {
+    string: Option<StringCompareMode>,
+}
+
+impl PredicateSemantics {
+    /// Inherit all comparison rules.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { string: None }
+    }
+
+    /// Override UTF-8 comparisons.
+    #[must_use]
+    pub const fn with_string_compare_mode(mut self, mode: StringCompareMode) -> Self {
+        self.string = Some(mode);
+        self
+    }
+
+    /// Fill in rules that this predicate inherits from the scan.
+    #[must_use]
+    pub const fn with_defaults(self, defaults: Self) -> Self {
+        Self {
+            string: match self.string {
+                Some(v) => Some(v),
+                None => defaults.string,
+            },
+        }
+    }
+
+    /// UTF-8 comparison mode, falling back to [`StringCompareMode::Binary`].
+    #[must_use]
+    pub const fn string_compare_mode(self) -> StringCompareMode {
+        match self.string {
+            Some(v) => v,
+            None => StringCompareMode::Binary,
+        }
+    }
+}
+
 /// A single-column structured condition built from a [`ColumnSelector`] or a
 /// typed `par1-row` `Col` handle.
 ///
@@ -614,16 +673,20 @@ pub struct ColumnCondition {
     pub pred: Predicate,
     /// Whether logically NULL rows also pass.
     pub null_allowed: bool,
+    /// Comparison rules that override the scan defaults.
+    pub semantics: PredicateSemantics,
 }
 
 impl ColumnCondition {
-    /// Creates a new condition with `null_allowed = false`.
+    /// Creates a new condition with `null_allowed = false` and inherited scan
+    /// comparison defaults.
     #[must_use]
     pub const fn new(column: ColumnSelector, pred: Predicate) -> Self {
         Self {
             column,
             pred,
             null_allowed: false,
+            semantics: PredicateSemantics::new(),
         }
     }
 
@@ -637,6 +700,20 @@ impl ColumnCondition {
     #[must_use]
     pub const fn with_null_allowed(mut self, allowed: bool) -> Self {
         self.null_allowed = allowed;
+        self
+    }
+
+    /// Replaces the comparison overrides for this condition.
+    #[must_use]
+    pub const fn with_semantics(mut self, semantics: PredicateSemantics) -> Self {
+        self.semantics = semantics;
+        self
+    }
+
+    /// Overrides UTF-8 comparisons for this condition.
+    #[must_use]
+    pub const fn with_string_compare_mode(mut self, mode: StringCompareMode) -> Self {
+        self.semantics = self.semantics.with_string_compare_mode(mode);
         self
     }
 }

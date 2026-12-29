@@ -156,7 +156,8 @@ pub use par1_reader::file::{
 };
 pub use par1_reader::filter::{
     ColumnCondition, ColumnSelector, ColumnStep, DynamicCondition, DynamicFilter, FilterOrder,
-    Predicate, ScalarValue, col, row_group_index, row_number,
+    Predicate, PredicateSemantics, ScalarValue, StringCompareMode, col, row_group_index,
+    row_number,
 };
 pub use par1_reader::io;
 pub use par1_reader::io::{
@@ -198,8 +199,8 @@ pub mod file {
 pub mod filter {
     pub use super::{
         ArrayFilter, BatchFilter, BoundingBox, ColumnCondition, ColumnSelector, ColumnStep,
-        DynamicCondition, DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue, col,
-        row_group_index, row_number,
+        DynamicCondition, DynamicFilter, Filter, FilterOrder, Predicate, PredicateSemantics,
+        ScalarValue, StringCompareMode, col, row_group_index, row_number,
     };
 }
 
@@ -207,8 +208,9 @@ pub mod filter {
 pub mod settings {
     pub use super::{
         Columns, FetchPolicy, FieldMatching, FooterMode, FooterOptions, GroupRows,
-        IndexErrorPolicy, IntoGroupRows, OpenOptions, PageIndexPolicy, PruningOptions, Rows,
-        RowsBuilder, SchemaOptions, Utf8Mode, VirtualColumn,
+        IndexErrorPolicy, IntoGroupRows, OpenOptions, PageIndexPolicy, PredicateSemantics,
+        PruningOptions, Rows, RowsBuilder, SchemaOptions, StringCompareMode, Utf8Mode,
+        VirtualColumn,
     };
 }
 

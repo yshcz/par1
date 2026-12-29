@@ -1270,6 +1270,7 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         mapping: meta.leaf_mapping().mapping(),
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     let compiled = FilterPlan::compile(&ctl, &filters, FilterOrder::Adaptive).unwrap();
     let synthetic_footer = par1_format::metadata::DecodedFooter::new(
