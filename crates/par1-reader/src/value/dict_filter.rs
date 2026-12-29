@@ -24,14 +24,31 @@ use super::{Batch, reserve};
 /// Chunk size for unpacking bit-packed dictionary keys into reusable scratch.
 pub(crate) const DICT_KEY_CHUNK: usize = 256;
 
-/// Cache key for pre-matched dictionary entry bitsets:
-/// `(filter_id, target_type)` for static filters.
+/// Cache key for pre-matched dictionary entry bitsets.
+///
+/// A static predicate or column hook always uses generation `0`. A dynamic
+/// filter uses the generation of the snapshot whose predicate built the
+/// mask, so a mask is never reused once that filter moves to another
+/// generation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DictCacheKey {
     /// Registration index of the filter.
     pub(crate) filter_id: usize,
     /// Target type of the decoded column.
     pub(crate) target_type: IrType,
+    /// [`DynamicSnapshot::generation`](crate::filter::DynamicSnapshot::generation)
+    /// of a dynamic filter; `0` for every other filter.
+    pub(crate) generation: u64,
+}
+
+impl DictCacheKey {
+    /// Whether `other` names the same filter and target type as `self` at a
+    /// different generation.
+    fn is_superseded_by(&self, other: &Self) -> bool {
+        self.filter_id == other.filter_id
+            && self.target_type == other.target_type
+            && self.generation != other.generation
+    }
 }
 
 /// Pre-matched bitset over every entry of a column chunk's dictionary page.
@@ -178,11 +195,20 @@ pub(crate) struct DictFilterState {
     pub(crate) array_bytes: usize,
     /// Extra allocation held by `body` but not by `array`.
     pub(crate) body_bytes: usize,
-    /// Cached per-entry match bitsets for static filters.
+    /// Cached per-entry match bitsets, at most one generation per filter.
     pub(crate) cache: HashMap<DictCacheKey, Arc<DictMaskCache>>,
 }
 
 impl DictFilterState {
+    /// Drops the masks that `key`'s filter cached at other generations.
+    ///
+    /// Generations of a dynamic filter only move forward, so an older mask is
+    /// never looked up again; dropping it keeps a frequently tightening
+    /// filter from filling the dictionary filter budget with dead entries.
+    pub(crate) fn evict_superseded(&mut self, key: &DictCacheKey) {
+        self.cache.retain(|cached, _| !cached.is_superseded_by(key));
+    }
+
     pub(crate) fn take_body(&mut self) -> Option<(PageBuffer, usize)> {
         let body = self.body.take()?;
         self.body_bytes = 0;

@@ -129,12 +129,9 @@ impl ArrayFilter for Lowercase {
 struct Bound(u64);
 
 impl DynamicFilter for Bound {
-    fn generation(&self) -> u64 {
-        self.0
-    }
-
-    fn current(&self) -> Option<Predicate> {
-        Some(Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))))
+    fn snapshot(&self) -> DynamicSnapshot {
+        let pred = Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x")));
+        DynamicSnapshot::new(self.0, Some(pred))
     }
 }
 
@@ -305,7 +302,8 @@ fn reader_module_paths_and_signatures() {
         BloomFilterLoader, MetadataLoader, PageIndexLoader,
     );
     same_types!(reader, filter;
-        ColumnCondition, ColumnSelector, Filter, FilterOrder, Predicate, ScalarValue,
+        ColumnCondition, ColumnSelector, DynamicCondition, DynamicSnapshot, Filter, FilterOrder,
+        Predicate, ScalarValue,
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     let _: fn(&'static str) -> filter::ColumnSelector = filter::col;

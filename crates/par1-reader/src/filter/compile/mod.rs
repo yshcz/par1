@@ -25,7 +25,9 @@ use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrSchema, IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
-use super::{BatchFilter, ColumnFilter, DynamicFilter, Filter, FilterOrder, Predicate};
+use super::{
+    BatchFilter, ColumnFilter, DynamicFilter, DynamicSnapshot, Filter, FilterOrder, Predicate,
+};
 use crate::settings::{PredicateSemantics, ResolvedColumns, VirtualColumn, VirtualColumnKind};
 
 // The filter code names `F16` through this module.
@@ -766,14 +768,26 @@ impl FilterProg {
         }
     }
 
-    /// Compiles a snapshot `pred` from a [`Self::Dynamic`] filter with
-    /// `null_allowed = false`.
+    /// Current generation of a [`Self::Dynamic`] or [`Self::VirtualDynamic`]
+    /// filter, or `None` for any other filter.
+    #[inline]
+    pub(crate) fn dynamic_generation(&self) -> Option<u64> {
+        match self {
+            Self::Dynamic { source, .. } | Self::VirtualDynamic { source, .. } => {
+                Some(source.generation())
+            }
+            _ => None,
+        }
+    }
+
+    /// Compiles `snapshot` of a [`Self::Dynamic`] filter, keeping its
+    /// `null_allowed`.
     ///
-    /// Returns `Ok(None)` when `pred` is `None` (passes all rows for this
-    /// snapshot without folding permanently).
+    /// Returns `Ok(None)` when the snapshot has no predicate (every row passes
+    /// for this snapshot, without folding the filter away for good).
     pub(crate) fn compile_dynamic_snapshot(
         &self,
-        pred: Option<&Predicate>,
+        snapshot: &DynamicSnapshot,
     ) -> Result<Option<CompiledPred>> {
         let Self::Dynamic {
             target,
@@ -787,11 +801,18 @@ impl FilterProg {
                 "compile_dynamic_snapshot called on non-Dynamic filter",
             ));
         };
-        let Some(pred) = pred else {
+        let Some(pred) = &snapshot.pred else {
             return Ok(None);
         };
-        compile_pred_with_semantics(target, descriptor, *utf8_replace, *semantics, pred, false)
-            .map(Some)
+        compile_pred_with_semantics(
+            target,
+            descriptor,
+            *utf8_replace,
+            *semantics,
+            pred,
+            snapshot.null_allowed,
+        )
+        .map(Some)
     }
 
     /// Compiles the current snapshot of a [`Self::Dynamic`] filter for
@@ -802,25 +823,27 @@ impl FilterProg {
         let Self::Dynamic { source, .. } = self else {
             return None;
         };
-        self.compile_dynamic_snapshot(source.current().as_ref())
+        self.compile_dynamic_snapshot(&source.snapshot())
             .ok()
             .flatten()
     }
 
-    /// Compiles a snapshot `pred` from a [`Self::VirtualDynamic`] filter.
+    /// Compiles `snapshot` of a [`Self::VirtualDynamic`] filter. Virtual
+    /// columns are always non-null `Int64`, so `snapshot.null_allowed` has no
+    /// effect.
     ///
-    /// Returns `Ok(None)` when `pred` is `None` (passes all rows for this
-    /// snapshot without folding permanently).
+    /// Returns `Ok(None)` when the snapshot has no predicate (every row passes
+    /// for this snapshot, without folding the filter away for good).
     pub(crate) fn compile_virtual_dynamic_snapshot(
         &self,
-        pred: Option<&Predicate>,
+        snapshot: &DynamicSnapshot,
     ) -> Result<Option<CompiledVirtualPred>> {
         let Self::VirtualDynamic { target, .. } = self else {
             return Err(ParquetError::general(
                 "compile_virtual_dynamic_snapshot called on non-VirtualDynamic filter",
             ));
         };
-        let Some(pred) = pred else {
+        let Some(pred) = &snapshot.pred else {
             return Ok(None);
         };
         compile_virtual_pred(*target, pred).map(Some)
@@ -834,7 +857,7 @@ impl FilterProg {
         let Self::VirtualDynamic { source, .. } = self else {
             return None;
         };
-        self.compile_virtual_dynamic_snapshot(source.current().as_ref())
+        self.compile_virtual_dynamic_snapshot(&source.snapshot())
             .ok()
             .flatten()
     }

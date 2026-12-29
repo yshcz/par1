@@ -939,11 +939,15 @@ mod tests {
             generation: AtomicU64,
         }
         impl DynamicFilter for DynBbox {
+            fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+                let pred = self.pred.lock().unwrap();
+                crate::filter::DynamicSnapshot::new(
+                    self.generation.load(Ordering::Acquire),
+                    pred.clone(),
+                )
+            }
             fn generation(&self) -> u64 {
                 self.generation.load(Ordering::Acquire)
-            }
-            fn current(&self) -> Option<Predicate> {
-                self.pred.lock().unwrap().clone()
             }
         }
         let dyn_src = Arc::new(DynBbox {

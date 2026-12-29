@@ -155,9 +155,9 @@ pub use par1_reader::file::{
     ParquetFooter, RowGroup, RowGroupChunksIter, RowGroupsIter, SharedPageIndex, SparsePageIndex,
 };
 pub use par1_reader::filter::{
-    ColumnCondition, ColumnSelector, ColumnStep, DynamicCondition, DynamicFilter, FilterOrder,
-    FloatCompareMode, Predicate, PredicateSemantics, ScalarValue, StringCompareMode, col,
-    row_group_index, row_number,
+    ColumnCondition, ColumnSelector, ColumnStep, DynamicCondition, DynamicFilter, DynamicSnapshot,
+    FilterOrder, FloatCompareMode, Predicate, PredicateSemantics, ScalarValue, StringCompareMode,
+    col, row_group_index, row_number,
 };
 pub use par1_reader::io;
 pub use par1_reader::io::{
@@ -199,8 +199,9 @@ pub mod file {
 pub mod filter {
     pub use super::{
         ArrayFilter, BatchFilter, BoundingBox, ColumnCondition, ColumnSelector, ColumnStep,
-        DynamicCondition, DynamicFilter, Filter, FilterOrder, FloatCompareMode, Predicate,
-        PredicateSemantics, ScalarValue, StringCompareMode, col, row_group_index, row_number,
+        DynamicCondition, DynamicFilter, DynamicSnapshot, Filter, FilterOrder, FloatCompareMode,
+        Predicate, PredicateSemantics, ScalarValue, StringCompareMode, col, row_group_index,
+        row_number,
     };
 }
 
@@ -239,8 +240,10 @@ const _: () = {
     send_sync_static::<GroupRows>();
     send_sync_static::<Filter>();
     send_sync_static::<DynamicCondition>();
+    send_sync_static::<DynamicSnapshot>();
     send_sync_static::<dyn ArrayFilter>();
     send_sync_static::<dyn BatchFilter>();
+    clone::<DynamicSnapshot>();
     clone::<ParquetFile>();
     clone::<ParquetFooter>();
     clone::<OpenOptions>();

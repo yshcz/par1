@@ -959,11 +959,11 @@ fn composition_plan_mutation_equivalence_native_drivers() {
 
     struct StaticDyn(Predicate, AtomicU64);
     impl DynamicFilter for StaticDyn {
-        fn current(&self) -> Option<Predicate> {
-            Some(self.0.clone())
-        }
-        fn generation(&self) -> u64 {
-            self.1.load(Ordering::Acquire)
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            crate::filter::DynamicSnapshot::new(
+                self.1.load(Ordering::Acquire),
+                Some(self.0.clone()),
+            )
         }
     }
 
@@ -1337,14 +1337,14 @@ fn composition_plan_mutation_corrupt_and_overflow_emit_zero_wrong_rows() {
 
     struct PassAllRnDyn;
     impl DynamicFilter for PassAllRnDyn {
-        fn current(&self) -> Option<Predicate> {
-            Some(Predicate::Range {
-                lower: Some((ScalarValue::Int64(0), true)),
-                upper: None,
-            })
-        }
-        fn generation(&self) -> u64 {
-            1
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            crate::filter::DynamicSnapshot::new(
+                1,
+                Some(Predicate::Range {
+                    lower: Some((ScalarValue::Int64(0), true)),
+                    upper: None,
+                }),
+            )
         }
     }
 

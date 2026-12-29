@@ -360,17 +360,15 @@ impl AdaptiveFeedback {
             self.dynamic_generations.resize(filters.len(), None);
         }
         for prog in filters {
-            if let FilterProg::Dynamic { id, source, .. }
-            | FilterProg::VirtualDynamic { id, source, .. } = prog
-            {
-                let generation = source.generation();
-                if let Some(prev) = self.dynamic_generations[*id]
+            if let Some(generation) = prog.dynamic_generation() {
+                let id = prog.id();
+                if let Some(prev) = self.dynamic_generations[id]
                     && prev != generation
-                    && let Some(slot) = self.filters.get_mut(*id)
+                    && let Some(slot) = self.filters.get_mut(id)
                 {
                     *slot = FilterFeedback::default();
                 }
-                self.dynamic_generations[*id] = Some(generation);
+                self.dynamic_generations[id] = Some(generation);
             }
         }
     }
@@ -543,15 +541,11 @@ impl FilterRuntime {
         adaptive: &AdaptiveFeedback,
     ) -> Result<Self> {
         let n = plan.filters().len();
-        let dynamic_generations: Vec<Option<u64>> =
-            plan.filters()
-                .iter()
-                .map(|prog| match prog {
-                    FilterProg::Dynamic { source, .. }
-                    | FilterProg::VirtualDynamic { source, .. } => Some(source.generation()),
-                    _ => None,
-                })
-                .collect();
+        let dynamic_generations: Vec<Option<u64>> = plan
+            .filters()
+            .iter()
+            .map(FilterProg::dynamic_generation)
+            .collect();
         let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
             let cold_keys = cold_filter_keys(&plan, footer, row_group, rg_chunks)?;
             let run_order = adaptive.rank_filters(&cold_keys);
@@ -612,6 +606,9 @@ impl FilterRuntime {
 /// filter evaluation.
 struct SingleColFilter<'a> {
     filter_id: usize,
+    /// Generation keying this filter's cached dictionary masks (`0` unless
+    /// the filter is dynamic).
+    dict_generation: u64,
     col_idx: usize,
     struct_path: &'a [usize],
     try_offload: bool,
@@ -818,6 +815,7 @@ impl FilterStats {
             let dict_key = spec.allow_dict.then(|| DictCacheKey {
                 filter_id: spec.filter_id,
                 target_type: col_ty.clone(),
+                generation: spec.dict_generation,
             });
             let dict = dict_key.as_ref().map(|key| DictFilterCtl {
                 mode: self.choose_dict_filter_mode(
@@ -883,7 +881,8 @@ impl FilterStats {
     /// Runs a compiled single-column predicate (static or dynamic snapshot) on
     /// `win`, offloading onto the flat leaf's page stream when possible and
     /// falling back to selective or dense decode plus [`filter_column`]
-    /// otherwise.
+    /// otherwise. `dict_generation` keys cached dictionary masks: `0` for a
+    /// static predicate, the snapshot generation for a dynamic one.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper sharing Pred and Dynamic filter execution"
@@ -894,7 +893,7 @@ impl FilterStats {
         state: &mut DecodeState,
         win: &mut RowWindow,
         filter_id: usize,
-        allow_dictionary_cache: bool,
+        dict_generation: u64,
         col_idx: usize,
         struct_path: &[usize],
         compiled: &CompiledPred,
@@ -923,10 +922,11 @@ impl FilterStats {
             || state.columns[col_idx].ir_type.binary_layout().is_some();
         let spec = SingleColFilter {
             filter_id,
+            dict_generation,
             col_idx,
             struct_path,
             try_offload: true,
-            allow_dict: allow_dictionary_cache && state.dictionary_pruning && !is_null_only,
+            allow_dict: state.dictionary_pruning && !is_null_only,
             exclusive_skip_denom: 0,
             select_denom: if is_var_bytes { 2 } else { 8 },
         };
@@ -1220,16 +1220,17 @@ fn run_zero_io_virtual_prog(
         }
         FilterProg::VirtualDynamic { id, source, .. } => {
             let id = *id;
+            let snapshot = source.snapshot();
             *dynamic_gen_changed |= refresh_dynamic_generation(
                 dynamic_generations,
                 &mut stats.rg_adaptive,
                 prior_feedback,
                 id,
-                source.generation(),
+                snapshot.generation,
             );
 
-            // Snapshot at THIS window (never cache None across the RG).
-            let compiled = prog.compile_virtual_dynamic_snapshot(source.current().as_ref())?;
+            // Never cache an empty snapshot across the row group.
+            let compiled = prog.compile_virtual_dynamic_snapshot(&snapshot)?;
             if let Some(compiled) = compiled {
                 stats.run_virtual_pred_filter(state, win, id, file_row_offset, &compiled)?;
             } else {
@@ -1300,15 +1301,13 @@ impl FilterRuntime {
     fn refresh_all_dynamic_generations(&mut self) -> bool {
         let mut changed = false;
         for prog in self.chain.plan.filters() {
-            if let FilterProg::Dynamic { id, source, .. }
-            | FilterProg::VirtualDynamic { id, source, .. } = prog
-            {
+            if let Some(generation) = prog.dynamic_generation() {
                 changed |= refresh_dynamic_generation(
                     &mut self.dynamic_generations,
                     &mut self.stats.rg_adaptive,
                     &mut self.chain.prior_feedback,
-                    *id,
-                    source.generation(),
+                    prog.id(),
+                    generation,
                 );
             }
         }
@@ -1497,7 +1496,7 @@ impl FilterRuntime {
                         state,
                         win,
                         *id,
-                        true,
+                        0,
                         col_idx,
                         struct_path,
                         compiled,
@@ -1506,26 +1505,28 @@ impl FilterRuntime {
                 }
                 FilterProg::Dynamic { id, source, .. } => {
                     let id = *id;
+                    // One snapshot per window run: its generation keys the
+                    // cached dictionary masks, so it must come from the same
+                    // read as the predicate it stands for.
+                    let snapshot = source.snapshot();
                     dynamic_gen_changed |= refresh_dynamic_generation(
                         &mut self.dynamic_generations,
                         &mut self.stats.rg_adaptive,
                         &mut self.chain.prior_feedback,
                         id,
-                        source.generation(),
+                        snapshot.generation,
                     );
 
-                    // Snapshot at THIS window (never cache None across the RG).
-                    let compiled = prog.compile_dynamic_snapshot(source.current().as_ref())?;
+                    // Never cache an empty snapshot across the row group.
+                    let compiled = prog.compile_dynamic_snapshot(&snapshot)?;
                     if let Some(compiled) = compiled {
                         let (col_idx, struct_path) = self.chain.single_binding(id)?;
-                        // Generation and predicate reads are not an atomic
-                        // snapshot, so no dictionary mask can be reused.
                         self.stats.run_compiled_pred_filter(
                             &self.chain,
                             state,
                             win,
                             id,
-                            false,
+                            snapshot.generation,
                             col_idx,
                             struct_path,
                             &compiled,
@@ -1545,6 +1546,7 @@ impl FilterRuntime {
                         && !matches!(state.columns[col_idx].ir_type, IrType::Dict { .. });
                     let spec = SingleColFilter {
                         filter_id: *id,
+                        dict_generation: 0,
                         col_idx,
                         struct_path,
                         try_offload: allow_dict,
@@ -2106,14 +2108,19 @@ mod tests {
         }
 
         fn set(&self, pred: Option<Predicate>) {
-            *self.pred.lock().unwrap() = pred;
+            let mut slot = self.pred.lock().unwrap();
+            *slot = pred;
             self.generation.fetch_add(1, AtomicOrdering::Release);
         }
     }
 
     impl DynamicFilter for MutableDyn {
-        fn current(&self) -> Option<Predicate> {
-            self.pred.lock().unwrap().clone()
+        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+            let pred = self.pred.lock().unwrap();
+            crate::filter::DynamicSnapshot::new(
+                self.generation.load(AtomicOrdering::Acquire),
+                pred.clone(),
+            )
         }
 
         fn generation(&self) -> u64 {

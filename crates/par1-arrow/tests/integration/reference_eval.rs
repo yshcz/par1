@@ -767,15 +767,12 @@ struct ToggleDynamic {
 }
 
 impl DynamicFilter for ToggleDynamic {
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
-    }
-
-    fn current(&self) -> Option<Predicate> {
-        self.threshold.map(|t| Predicate::Range {
+    fn snapshot(&self) -> DynamicSnapshot {
+        let pred = self.threshold.map(|t| Predicate::Range {
             lower: Some((ScalarValue::Int32(t), true)),
             upper: None,
-        })
+        });
+        DynamicSnapshot::new(self.generation.load(Ordering::Relaxed), pred)
     }
 }
 

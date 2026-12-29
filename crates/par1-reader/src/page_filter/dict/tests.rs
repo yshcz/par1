@@ -1,4 +1,6 @@
 use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use par1_compress::{Compressor, Decompressor};
@@ -18,7 +20,7 @@ use super::{filter_dict_rows, retained_dictionary_bytes};
 use crate::leaf::FlatLeaf;
 use crate::page::{PageBuffer, Pages};
 use crate::selection::{MaskSlice, WindowSelection};
-use crate::value::dict_filter::{DictCacheKey, DictMaskCache};
+use crate::value::dict_filter::{DictCacheKey, DictFilterState, DictMaskCache};
 use crate::value::dict_scan::match_dict_keys_selected;
 use crate::value::fixed::{Fixed, Native};
 
@@ -154,10 +156,12 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     let key0 = DictCacheKey {
         filter_id: 0,
         target_type: IrType::Int32,
+        generation: 0,
     };
     let key1 = DictCacheKey {
         filter_id: 1,
         target_type: IrType::Int32,
+        generation: 0,
     };
     let entry_bytes = DictMaskCache::entry_bytes(3);
     let mut never_eval = |_: &IrColumn| -> Result<BitBuf> {
@@ -706,6 +710,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
     let key = DictCacheKey {
         filter_id: 0,
         target_type: IrType::Int32,
+        generation: 0,
     };
     let outcome = filter_dict_rows(
         leaf.core_mut(),
@@ -1060,14 +1065,17 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     let key1 = DictCacheKey {
         filter_id: 1,
         target_type: IrType::Utf8View,
+        generation: 0,
     };
     let key2 = DictCacheKey {
         filter_id: 2,
         target_type: IrType::Utf8View,
+        generation: 0,
     };
     let key3 = DictCacheKey {
         filter_id: 3,
         target_type: IrType::Utf8View,
+        generation: 0,
     };
     let mut never_eval = |_: &IrColumn| -> Result<BitBuf> {
         panic!("raw-bytes path must not invoke materialized eval closure");
@@ -1228,6 +1236,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
     let key = DictCacheKey {
         filter_id: 9,
         target_type: IrType::Utf8View,
+        generation: 0,
     };
     let out = filter_dict_rows(
         leaf.core_mut(),
@@ -1359,6 +1368,7 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
     let key = DictCacheKey {
         filter_id: 0,
         target_type: IrType::Int32,
+        generation: 0,
     };
     let mut no_entry_matches = |dict: &IrColumn| -> Result<BitBuf> {
         let mut b = BitBuilder::new(dict.len());
@@ -1529,4 +1539,254 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
             "mode={mode:?}: only dictionary page may be decompressed"
         );
     }
+}
+
+#[test]
+fn dict_filter_state_keeps_one_generation_per_filter() {
+    let key = |filter_id, target_type, generation| DictCacheKey {
+        filter_id,
+        target_type,
+        generation,
+    };
+    let mask = Arc::new(DictMaskCache::from_mask(
+        &BitBuilder::new(0).finish_bit_buf(),
+        false,
+    ));
+    let mut state = DictFilterState {
+        body: None,
+        len: 0,
+        array: None,
+        array_bytes: 0,
+        body_bytes: 0,
+        cache: HashMap::new(),
+    };
+    for k in [
+        key(0, IrType::Int32, 0),
+        key(1, IrType::Int32, 3),
+        key(1, IrType::Int64, 3),
+        key(2, IrType::Int32, 3),
+    ] {
+        state.cache.insert(k, Arc::clone(&mask));
+    }
+
+    // A lookup at the cached generation drops nothing.
+    state.evict_superseded(&key(1, IrType::Int32, 3));
+    assert_eq!(state.cache.len(), 4);
+
+    // Filter 1 moving to generation 4 drops only its own generation-3 mask
+    // for the same target type; other filters and target types stay.
+    state.evict_superseded(&key(1, IrType::Int32, 4));
+    assert_eq!(state.cache.len(), 3);
+    assert!(!state.cache.contains_key(&key(1, IrType::Int32, 3)));
+    for kept in [
+        key(0, IrType::Int32, 0),
+        key(1, IrType::Int64, 3),
+        key(2, IrType::Int32, 3),
+    ] {
+        assert!(state.cache.contains_key(&kept), "{kept:?}");
+    }
+}
+
+#[test]
+fn dict_dynamic_generation_evicts_prior_mask_within_tight_budget() {
+    // One dictionary page [10, 20, 30] and two RLE_DICTIONARY data pages
+    // (4 rows each: page 0 all key 1 (20), page 1 all key 2 (30)).
+    let mut chunk_bytes = Vec::new();
+    let mut dict_body = Vec::new();
+    for v in [10i32, 20, 30] {
+        dict_body.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut compressor = Compressor::try_new(Compression::SNAPPY).unwrap().unwrap();
+    let mut compressed_dict = Vec::new();
+    compressor
+        .compress(&dict_body, &mut compressed_dict)
+        .unwrap();
+    encode_dictionary_page_header(
+        &mut chunk_bytes,
+        &DictionaryPageHeader {
+            uncompressed_size: dict_body.len(),
+            compressed_size: compressed_dict.len(),
+            crc: None,
+            num_values: 3,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
+        },
+    )
+    .unwrap();
+    chunk_bytes.extend_from_slice(&compressed_dict);
+
+    for idx in [1u8, 2u8] {
+        let data_body = [2u8, 8u8, idx];
+        let mut compressed_data = Vec::new();
+        compressor
+            .compress(&data_body, &mut compressed_data)
+            .unwrap();
+        encode_data_page_v1_header(
+            &mut chunk_bytes,
+            &DataPageV1Header {
+                uncompressed_size: data_body.len(),
+                compressed_size: compressed_data.len(),
+                crc: None,
+                num_values: 4,
+                encoding: Encoding::RLE_DICTIONARY,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+        )
+        .unwrap();
+        chunk_bytes.extend_from_slice(&compressed_data);
+    }
+
+    let make_leaf = || {
+        let decompressor = Decompressor::try_new(CompressionCodec::SNAPPY).unwrap();
+        let pages = Pages::new(
+            Bytes::from(chunk_bytes.clone()),
+            4,
+            8,
+            decompressor,
+            1 << 20,
+            false,
+        );
+        let values = Fixed::new(Native::<i32>::new(), IrType::Int32, IrBuf::into_raw);
+        FlatLeaf::new(pages, 8, 0, values)
+    };
+
+    // Budget allows the dictionary array, retained body, and strictly ONE
+    // cache entry (not two).
+    let entry_bytes = DictMaskCache::entry_bytes(3);
+    let body = PageBuffer::from_vec(dict_body.clone());
+    let (decoded, _) = make_leaf()
+        .core_mut()
+        .values
+        .dictionary_column(&body, 3)
+        .unwrap()
+        .unwrap();
+    let budget = retained_dictionary_bytes(&decoded, &body).0 + dict_body.len() + entry_bytes;
+
+    let mut leaf = make_leaf();
+    let eval_calls = Cell::new(0);
+    let eval = |dict: &IrColumn, value| {
+        eval_calls.set(eval_calls.get() + 1);
+        let ints = dict
+            .as_scalar_slice::<i32>()
+            .expect("expected Int32 dictionary");
+        let mut b = BitBuilder::new(dict.len());
+        for &v in ints {
+            b.append(v == value);
+        }
+        Ok(b.finish_bit_buf())
+    };
+    let mut never_eval = |_: &IrColumn| -> Result<BitBuf> {
+        panic!("expected cache hit or budget rejection without re-evaluating");
+    };
+
+    let key = |filter_id, generation| DictCacheKey {
+        filter_id,
+        target_type: IrType::Int32,
+        generation,
+    };
+
+    // Generation 0: v == 20 matches the first 2 rows of page 0.
+    let out0 = filter_dict_rows(
+        leaf.core_mut(),
+        &WindowSelection::All(2),
+        DictFilterMode::Consume,
+        &key(0, 0),
+        false,
+        budget,
+        None,
+        &mut |dict| eval(dict, 20),
+    )
+    .unwrap();
+    assert!(matches!(out0, FilterStep::Consumed(ref m) if m.count_set() == 2));
+    assert_eq!(eval_calls.get(), 1);
+    assert_eq!(
+        leaf.core()
+            .stream
+            .dictionary
+            .filter_state()
+            .unwrap()
+            .cache
+            .len(),
+        1
+    );
+
+    // Generation 1 of the SAME filter evicts generation 0 before the budget
+    // check, so it still fits in the 1-entry budget and does not fall back.
+    let out1 = filter_dict_rows(
+        leaf.core_mut(),
+        &WindowSelection::All(2),
+        DictFilterMode::Consume,
+        &key(0, 1),
+        false,
+        budget,
+        None,
+        &mut |dict| eval(dict, 30),
+    )
+    .unwrap();
+    assert!(matches!(out1, FilterStep::Consumed(ref m) if m.count_set() == 0));
+    assert_eq!(eval_calls.get(), 2);
+    let state = leaf.core().stream.dictionary.filter_state().unwrap();
+    assert_eq!(state.cache.len(), 1);
+    assert!(!state.cache.contains_key(&key(0, 0)));
+    assert!(state.cache.contains_key(&key(0, 1)));
+
+    // Generation 2 replaces generation 1 again on page 1 (all 30s).
+    let out2 = filter_dict_rows(
+        leaf.core_mut(),
+        &WindowSelection::All(2),
+        DictFilterMode::Consume,
+        &key(0, 2),
+        false,
+        budget,
+        None,
+        &mut |dict| eval(dict, 30),
+    )
+    .unwrap();
+    assert!(matches!(out2, FilterStep::Consumed(ref m) if m.count_set() == 2));
+    assert_eq!(eval_calls.get(), 3);
+    assert_eq!(
+        leaf.core()
+            .stream
+            .dictionary
+            .filter_state()
+            .unwrap()
+            .cache
+            .len(),
+        1
+    );
+
+    // A distinct filter (filter_id = 1) does NOT evict filter 0 and must fail
+    // open to Fallback under the 1-entry budget.
+    assert!(matches!(
+        filter_dict_rows(
+            leaf.core_mut(),
+            &WindowSelection::All(2),
+            DictFilterMode::Consume,
+            &key(1, 0),
+            false,
+            budget,
+            None,
+            &mut never_eval,
+        )
+        .unwrap(),
+        FilterStep::Fallback
+    ));
+
+    // Re-running generation 2 of filter 0 hits the cached mask without
+    // re-evaluating the dictionary.
+    let out3 = filter_dict_rows(
+        leaf.core_mut(),
+        &WindowSelection::All(2),
+        DictFilterMode::Consume,
+        &key(0, 2),
+        false,
+        budget,
+        None,
+        &mut never_eval,
+    )
+    .unwrap();
+    assert!(matches!(out3, FilterStep::Consumed(ref m) if m.count_set() == 2));
+    assert_eq!(eval_calls.get(), 3);
 }

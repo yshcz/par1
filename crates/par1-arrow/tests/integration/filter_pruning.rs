@@ -189,30 +189,41 @@ fn assert_matches_reference(
 
 struct MutableDynamicFilter {
     generation: AtomicU64,
-    pred: Mutex<Option<Predicate>>,
+    state: Mutex<(Option<Predicate>, bool)>,
 }
 
 impl MutableDynamicFilter {
     fn new(initial: Option<Predicate>) -> Arc<Self> {
+        Self::with_null_allowed(initial, false)
+    }
+
+    fn with_null_allowed(initial: Option<Predicate>, null_allowed: bool) -> Arc<Self> {
         Arc::new(Self {
             generation: AtomicU64::new(0),
-            pred: Mutex::new(initial),
+            state: Mutex::new((initial, null_allowed)),
         })
     }
 
     fn set(&self, pred: Option<Predicate>) {
-        *self.pred.lock().unwrap() = pred;
+        self.set_with_null_allowed(pred, false);
+    }
+
+    fn set_with_null_allowed(&self, pred: Option<Predicate>, null_allowed: bool) {
+        let mut slot = self.state.lock().unwrap();
+        *slot = (pred, null_allowed);
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 }
 
 impl DynamicFilter for MutableDynamicFilter {
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+    fn snapshot(&self) -> DynamicSnapshot {
+        let state = self.state.lock().unwrap();
+        DynamicSnapshot::new(self.generation.load(Ordering::SeqCst), state.0.clone())
+            .with_null_allowed(state.1)
     }
 
-    fn current(&self) -> Option<Predicate> {
-        self.pred.lock().unwrap().clone()
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 }
 
@@ -2873,31 +2884,36 @@ fn dict_lossy_unused_entry_falls_back_without_error() {
 }
 
 #[test]
-fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
+fn dictionary_dynamic_filter_rebuilds_mask_after_generation_bump() {
     #[derive(Default)]
-    struct TightenDuringSnapshot {
-        reads_until_tightening: AtomicU64,
+    struct TightenOnSnapshot {
+        snapshots_until_tightening: AtomicU64,
         generation: AtomicU64,
     }
 
-    impl DynamicFilter for TightenDuringSnapshot {
-        fn generation(&self) -> u64 {
-            let previous = self.generation.load(Ordering::SeqCst);
-            let countdown = self.reads_until_tightening.load(Ordering::SeqCst);
-            if countdown != 0 && self.reads_until_tightening.fetch_sub(1, Ordering::SeqCst) == 1 {
-                // The generation sample is already taken. Publish the tighter
-                // predicate before the decoder can ask for current().
-                self.generation.store(previous + 1, Ordering::SeqCst);
+    impl DynamicFilter for TightenOnSnapshot {
+        fn snapshot(&self) -> DynamicSnapshot {
+            let countdown = self.snapshots_until_tightening.load(Ordering::SeqCst);
+            if countdown != 0
+                && self
+                    .snapshots_until_tightening
+                    .fetch_sub(1, Ordering::SeqCst)
+                    == 1
+            {
+                self.generation.fetch_add(1, Ordering::SeqCst);
             }
-            previous
-        }
-
-        fn current(&self) -> Option<Predicate> {
-            Some(if self.generation.load(Ordering::SeqCst) == 0 {
+            let generation = self.generation.load(Ordering::SeqCst);
+            let pred = if generation == 0 {
                 Predicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)]))
             } else {
                 Predicate::Eq(ScalarValue::Int32(2))
-            })
+            };
+            DynamicSnapshot::new(generation, Some(pred))
+        }
+
+        // A cheap read that does not count as a snapshot.
+        fn generation(&self) -> u64 {
+            self.generation.load(Ordering::SeqCst)
         }
     }
 
@@ -2917,7 +2933,7 @@ fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
     let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
 
     let run = |dictionary_pages| {
-        let source = Arc::new(TightenDuringSnapshot::default());
+        let source = Arc::new(TightenOnSnapshot::default());
         let mut pruning = PruningOptions::DECODE_ONLY;
         pruning.dictionary_pages = dictionary_pages;
         let mut dec = meta
@@ -2952,10 +2968,10 @@ fn dictionary_dynamic_filter_observes_tightening_during_snapshot() {
         };
         let first = payloads(&first_batch);
         assert_eq!(first, (0..128).collect::<Vec<_>>());
-        // With dictionary evaluation, this first window used to prime the old
-        // mask. Tighten on the next window's second generation read (after
-        // the pre-window adaptive check, just before reading the predicate).
-        source.reads_until_tightening.store(2, Ordering::SeqCst);
+        // The first window primed the generation-0 dictionary mask. Tighten on
+        // the very next snapshot so the cached mask must be invalidated and
+        // rebuilt for generation 1.
+        source.snapshots_until_tightening.store(1, Ordering::SeqCst);
         let (rem_batches, _, _) = run_poll_batch(dec, &bytes);
         let remaining: Vec<_> = rem_batches.iter().flat_map(payloads).collect();
         assert_eq!(source.generation.load(Ordering::SeqCst), 1);
@@ -5939,5 +5955,447 @@ fn float_compare_mode_pruning_nan_counts_bloom_and_dynamic() {
             got.extend(col.values().iter().copied());
         }
         assert_eq!(got, expected, "DynamicFilter mismatch in {mode:?}");
+    }
+}
+
+#[cfg(feature = "snap")]
+#[test]
+fn dynamic_filter_dict_page_offload_and_generation_invalidation() {
+    use par1_arrow::writer::{
+        Compression as WCompression, DataPageVersion, StatisticsLevel as WStats,
+        WriteOptions as WOpts,
+    };
+
+    // 1. Dictionary-page zero-match whole-page skip MUST be active for
+    //    Filter::Dynamic (corrupted SNAPPY data pages with CRC verification
+    //    would fail with ChecksumMismatch if dictionary offload were disabled).
+    let n = 1024usize;
+    let schema = schema_of(vec![
+        Field::new("cat", DataType::Utf8, true),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    let cats: StringArray = (0..n)
+        .map(|i| {
+            if i % 7 == 0 {
+                None
+            } else {
+                Some(format!("category-{:02}", i % 8))
+            }
+        })
+        .collect();
+    let payload: Int32Array = (0..n as i32).collect();
+    let batch =
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(cats), Arc::new(payload)]).unwrap();
+
+    let props = WOpts::new()
+        .with_compression(WCompression::SNAPPY)
+        .with_dictionary(true)
+        .with_page_checksums(true)
+        .with_data_page_rows(128)
+        .with_data_page_bytes(512)
+        .with_statistics(WStats::None)
+        .with_max_row_group_rows(Some(n));
+    let clean = write_par1_rgs_with_props(&[batch], props);
+    let (corrupt, num_data_pages) = corrupt_column_data_pages(&clean, 0, |_, _| true);
+    assert!(
+        num_data_pages >= 4,
+        "expected multiple RLE_DICTIONARY data pages, got {num_data_pages}"
+    );
+
+    let dyn_absent = MutableDynamicFilter::new(Some(Predicate::Eq(sv_str("never-present"))));
+    let dyn_filter = Filter::dynamic(
+        ColumnSelector::Name("cat".into()),
+        Arc::clone(&dyn_absent) as Arc<dyn DynamicFilter>,
+    );
+
+    for columns in [Columns::names(["payload"]), Columns::All] {
+        let meta = ParquetFile::open(&corrupt, OpenOptions::default()).unwrap();
+        let dec = meta
+            .scan(
+                ScanOptions::new()
+                    .with_columns(columns.clone())
+                    .with_batch_size(200)
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_verify_checksums(true)
+                    .with_filter(dyn_filter.clone()),
+            )
+            .unwrap();
+        let (batches, _, metrics) = run_poll_batch(dec, &corrupt);
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 0, "columns {columns:?}");
+        assert!(
+            metrics.pages_skipped >= num_data_pages as u64,
+            "columns {columns:?}: dynamic filter must skip dictionary data pages: {metrics:?}"
+        );
+        assert!(
+            metrics.pages_decompressed <= 1,
+            "columns {columns:?}: skipped data pages must not decompress: {metrics:?}"
+        );
+    }
+
+    // 2. Data Page V2 optional column with zero nulls still skips value
+    //    decompression under Filter::Dynamic with null_allowed = true while
+    //    reading V2 definition levels (and enforcing page CRC when enabled).
+    let v2_cats: StringArray = (0..n)
+        .map(|i| Some(format!("v2-cat-{:02}", i % 6)))
+        .collect();
+    let v2_payload: Int32Array = (0..n as i32).collect();
+    let v2_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(v2_cats), Arc::new(v2_payload)],
+    )
+    .unwrap();
+    let v2_props = WOpts::new()
+        .with_data_page_version(DataPageVersion::V2)
+        .with_compression(WCompression::SNAPPY)
+        .with_dictionary(true)
+        .with_page_checksums(true)
+        .with_data_page_rows(128)
+        .with_data_page_bytes(512)
+        .with_statistics(WStats::None)
+        .with_max_row_group_rows(Some(n));
+    let v2_clean = write_par1_rgs_with_props(&[v2_batch], v2_props);
+    let (v2_corrupt, v2_pages) = corrupt_column_data_pages(&v2_clean, 0, |_, _| true);
+    assert!(v2_pages >= 4);
+    let v2_dyn =
+        MutableDynamicFilter::with_null_allowed(Some(Predicate::Eq(sv_str("absent"))), true);
+    let v2_dyn_filter = Filter::dynamic(
+        ColumnSelector::Name("cat".into()),
+        Arc::clone(&v2_dyn) as Arc<dyn DynamicFilter>,
+    );
+
+    // Clean V2 file with checksums enabled: 0 rows, only dictionary page decompressed.
+    let v2_clean_meta = ParquetFile::open(&v2_clean, OpenOptions::default()).unwrap();
+    let v2_clean_dec = v2_clean_meta
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["payload"]))
+                .with_batch_size(200)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_verify_checksums(true)
+                .with_filter(v2_dyn_filter.clone()),
+        )
+        .unwrap();
+    let (v2_clean_batches, _, v2_clean_metrics) = run_poll_batch(v2_clean_dec, &v2_clean);
+    assert_eq!(
+        v2_clean_batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        0
+    );
+    assert!(v2_clean_metrics.pages_decompressed <= 1);
+
+    // Corrupt Snappy value payloads with verify_checksums=false still return 0
+    // rows without decompressing any data page's value payload.
+    let v2_corrupt_meta = ParquetFile::open(&v2_corrupt, OpenOptions::default()).unwrap();
+    let v2_corrupt_dec = v2_corrupt_meta
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["payload"]))
+                .with_batch_size(200)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_verify_checksums(false)
+                .with_filter(v2_dyn_filter.clone()),
+        )
+        .unwrap();
+    let (v2_batches, _, v2_metrics) = run_poll_batch(v2_corrupt_dec, &v2_corrupt);
+    assert_eq!(
+        v2_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        0
+    );
+    assert!(v2_metrics.pages_decompressed <= 1);
+
+    // With verify_checksums=true, reading V2 definition levels enforces page CRC.
+    let v2_crc_err = v2_corrupt_meta
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["payload"]))
+                .with_batch_size(200)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_verify_checksums(true)
+                .with_filter(v2_dyn_filter),
+        )
+        .map(|r| r.into_reader(v2_corrupt))
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap_err();
+    assert!(
+        matches!(
+            v2_crc_err.kind(),
+            par1_arrow::reader::ParquetErrorKind::ChecksumMismatch { .. }
+        ),
+        "expected ChecksumMismatch when verify_checksums=true on corrupt V2 page, got {v2_crc_err:?}"
+    );
+
+    // 3. Generation bump mid-RG invalidates cached dictionary mask across
+    //    predicate narrowing AND null_allowed tightening (true -> false).
+    //    Rows 0..64: 32 NULL + 32 "category-00" (exact 64-row batch under gen 0).
+    //    Rows 64..512: 4-way cycle (NULL, "category-00", "category-01", "category-02"),
+    //    so rows 64..192 yield an exact 64-row batch under gen 1 (32 NULL + 32 "category-01")
+    //    and rows 192..512 yield 80 non-null "category-01" rows under gen 2.
+    let mid_n = 512usize;
+    let mid_cats: StringArray = (0..mid_n)
+        .map(|i| {
+            if i < 64 {
+                if i % 2 == 0 {
+                    None
+                } else {
+                    Some("category-00")
+                }
+            } else {
+                match i % 4 {
+                    0 => None,
+                    1 => Some("category-00"),
+                    2 => Some("category-01"),
+                    _ => Some("category-02"),
+                }
+            }
+        })
+        .collect();
+    let mid_payload: Int32Array = (0..mid_n as i32).collect();
+    let mid_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(mid_cats), Arc::new(mid_payload)],
+    )
+    .unwrap();
+    let mid_props = WOpts::new()
+        .with_compression(WCompression::SNAPPY)
+        .with_dictionary(true)
+        .with_data_page_rows(64)
+        .with_statistics(WStats::None)
+        .with_max_row_group_rows(Some(mid_n));
+    let mid_bytes = write_par1_rgs_with_props(&[mid_batch], mid_props);
+    let mid_meta = ParquetFile::open(&mid_bytes, OpenOptions::default()).unwrap();
+
+    let dyn_mid = MutableDynamicFilter::with_null_allowed(
+        Some(Predicate::In(Arc::from([
+            sv_str("category-00"),
+            sv_str("category-01"),
+        ]))),
+        true,
+    );
+    let mut dec = mid_meta
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::All)
+                .with_batch_size(64)
+                .with_window_bytes(64 * 1024)
+                .with_fetch_policy(FetchPolicy::RowGroup)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(Filter::dynamic(
+                    ColumnSelector::Name("cat".into()),
+                    Arc::clone(&dyn_mid) as Arc<dyn DynamicFilter>,
+                )),
+        )
+        .unwrap();
+    let next_batch = |dec: &mut ParquetScan| loop {
+        match dec.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => return Some(b),
+            ScanPoll::NeedIo => answer_io(dec, &mid_bytes),
+            ScanPoll::Finished => return None,
+            other @ ScanPoll::RowGroupSkipped { .. } => panic!("unexpected {other:?}"),
+        }
+    };
+    let b0 = next_batch(&mut dec).unwrap();
+    let c0 = b0.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(c0.len(), 64);
+    assert_eq!(c0.null_count(), 32, "gen 0 must preserve NULLs");
+    assert!(
+        (0..c0.len())
+            .all(|i| { c0.is_null(i) || matches!(c0.value(i), "category-00" | "category-01") })
+    );
+
+    // Tighten predicate keeping null_allowed = true (gen 0 -> 1).
+    dyn_mid.set_with_null_allowed(Some(Predicate::Eq(sv_str("category-01"))), true);
+    let b1 = next_batch(&mut dec).unwrap();
+    let c1 = b1.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(c1.len(), 64);
+    assert_eq!(c1.null_count(), 32, "gen 1 must still preserve NULLs");
+    assert!((0..c1.len()).all(|i| c1.is_null(i) || c1.value(i) == "category-01"));
+
+    // Tighten null_allowed true -> false with the SAME predicate (gen 1 -> 2):
+    // cached dictionary mask MUST invalidate so NULLs stop passing.
+    dyn_mid.set_with_null_allowed(Some(Predicate::Eq(sv_str("category-01"))), false);
+    let mut rem_non_null = 0usize;
+    while let Some(batch) = next_batch(&mut dec) {
+        let c = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(c.null_count(), 0, "gen 2 must reject NULLs");
+        assert!((0..c.len()).all(|i| c.value(i) == "category-01"));
+        rem_non_null += c.len();
+    }
+    assert_eq!(rem_non_null, 80);
+}
+
+#[test]
+fn dynamic_filter_null_allowed_topk_nulls_first_end_to_end() {
+    use par1_arrow::writer::{
+        BloomFilterOptions, BloomFilterPosition, ColumnOptions, StatisticsLevel as WStats,
+        WriteOptions as WOpts,
+    };
+
+    // Build 4 row groups exercising all pruning tiers + dict & PLAIN decode:
+    //   RG 0: all-null `k` and `cat`
+    //   RG 1: mixed nulls + out-of-range values (`k` in 50..100, `cat` = "z-..")
+    //   RG 2: zero nulls + out-of-range values (`k` in 50..100, `cat` = "z-..")
+    //   RG 3: mixed nulls + in-range & out-of-range values (`k` in 0..20)
+    let schema = schema_of(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("cat", DataType::Utf8, true),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    let rg0 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![None; 64])),
+            Arc::new(StringArray::from(vec![None::<&str>; 64])),
+            Arc::new(Int32Array::from_iter_values(0..64)),
+        ],
+    )
+    .unwrap();
+    let rg1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter(
+                (0..64).map(|i| if i % 8 == 0 { None } else { Some(50 + i) }),
+            )),
+            Arc::new(StringArray::from_iter((0..64).map(|i| {
+                if i % 8 == 0 {
+                    None
+                } else {
+                    Some(format!("z-{:02}", i % 4))
+                }
+            }))),
+            Arc::new(Int32Array::from_iter_values(100..164)),
+        ],
+    )
+    .unwrap();
+    let rg2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(50..114)),
+            Arc::new(StringArray::from_iter_values(
+                (0..64).map(|i| format!("z-{:02}", i % 4)),
+            )),
+            Arc::new(Int32Array::from_iter_values(200..264)),
+        ],
+    )
+    .unwrap();
+    let rg3 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter(
+                (0..64).map(|i| if i % 9 == 0 { None } else { Some(i % 20) }),
+            )),
+            Arc::new(StringArray::from_iter((0..64).map(|i| {
+                if i % 9 == 0 {
+                    None
+                } else if i % 4 == 0 {
+                    Some("a-00".to_owned())
+                } else {
+                    Some(format!("m-{:02}", i % 4))
+                }
+            }))),
+            Arc::new(Int32Array::from_iter_values(300..364)),
+        ],
+    )
+    .unwrap();
+
+    let props = WOpts::new()
+        .with_statistics(WStats::Page)
+        .with_data_page_rows(16)
+        .with_max_row_group_rows(Some(64))
+        .with_bloom_filter_position(BloomFilterPosition::End)
+        .with_column(
+            "k",
+            ColumnOptions::new()
+                .with_dictionary(false)
+                .with_bloom_filter(Some(BloomFilterOptions::new().with_ndv(128))),
+        )
+        .with_column(
+            "cat",
+            ColumnOptions::new()
+                .with_dictionary(true)
+                .with_bloom_filter(Some(BloomFilterOptions::new().with_ndv(32))),
+        );
+    let bytes = write_par1_rgs_with_props(&[rg0, rg1, rg2, rg3], props);
+    let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    // Case A: TopK `k ASC NULLS FIRST` (`k < 5 OR k IS NULL`) vs `k < 5`.
+    for (null_allowed, expected_pruned_rgs) in [(true, vec![2usize]), (false, vec![0, 1, 2])] {
+        let dyn_k = MutableDynamicFilter::with_null_allowed(
+            Some(Predicate::Range {
+                lower: None,
+                upper: Some((ScalarValue::Int32(5), false)),
+            }),
+            null_allowed,
+        );
+        let filter = Filter::dynamic(
+            ColumnSelector::Name("k".into()),
+            Arc::clone(&dyn_k) as Arc<dyn DynamicFilter>,
+        );
+        for columns in [Columns::All, Columns::names(["payload"])] {
+            let query = ReferenceQuery {
+                columns: columns.clone(),
+                filters: vec![filter.clone()],
+                ..Default::default()
+            };
+            assert_matches_reference(
+                &bytes,
+                &meta,
+                &query,
+                &[16, 64],
+                &format!("topk_int_nulls_{null_allowed}_{columns:?}"),
+            );
+        }
+
+        // Verify exact row-group pruning behavior under PruningOptions::ALL.
+        let dec = meta
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::All)
+                    .with_pruning(PruningOptions::ALL)
+                    .with_filter(filter),
+            )
+            .unwrap();
+        let (_, skipped, _) = run_poll_batch(dec, &bytes);
+        let pruned_rgs: Vec<usize> = skipped
+            .into_iter()
+            .filter(|(_, r)| *r == SkipReason::DynamicFilterPruned)
+            .map(|(rg, _)| rg)
+            .collect();
+        assert_eq!(
+            pruned_rgs, expected_pruned_rgs,
+            "unexpected DynamicFilterPruned RGs for null_allowed={null_allowed}"
+        );
+    }
+
+    // Case B: Dictionary-encoded `cat` with `Eq("a-00")` + `null_allowed = true`
+    // vs `false` across full pruning and decode-only (with and without dict offload).
+    for null_allowed in [true, false] {
+        let dyn_cat = MutableDynamicFilter::with_null_allowed(
+            Some(Predicate::Eq(sv_str("a-00"))),
+            null_allowed,
+        );
+        let filter = Filter::dynamic(
+            ColumnSelector::Name("cat".into()),
+            Arc::clone(&dyn_cat) as Arc<dyn DynamicFilter>,
+        );
+        let query = ReferenceQuery {
+            columns: Columns::All,
+            filters: vec![filter.clone()],
+            ..Default::default()
+        };
+        assert_matches_reference(
+            &bytes,
+            &meta,
+            &query,
+            &[16, 64],
+            &format!("topk_dict_cat_nulls_{null_allowed}"),
+        );
     }
 }
