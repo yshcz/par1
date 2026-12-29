@@ -44,7 +44,7 @@ macro_rules! check_module_paths {
 
     same_types!(reader, filter;
         ColumnCondition, ColumnSelector, DynamicCondition, Filter, FilterOrder, Predicate,
-        ScalarValue,
+        PredicateSemantics, ScalarValue, StringCompareMode,
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     let _: fn(&'static str) -> filter::ColumnSelector = filter::col;
@@ -86,8 +86,8 @@ macro_rules! check_module_paths {
 
     same_types!(reader, settings;
         Columns, FetchPolicy, FieldMatching, FooterMode, FooterOptions, GroupRows,
-        IndexErrorPolicy, OpenOptions, PageIndexPolicy, PruningOptions, Rows, RowsBuilder,
-        SchemaOptions, Utf8Mode, VirtualColumn,
+        IndexErrorPolicy, OpenOptions, PageIndexPolicy, PredicateSemantics, PruningOptions, Rows,
+        RowsBuilder, SchemaOptions, StringCompareMode, Utf8Mode, VirtualColumn,
     );
     same_traits!(reader, settings; IntoGroupRows);
     }};
@@ -106,9 +106,9 @@ fn reader_root_paths() {
         IndexErrorPolicy, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler,
         LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader,
         PageIndexPolicy, ParquetError, ParquetFile, ParquetFooter, ParquetScan, Predicate,
-        PruningOptions, RangeKind, RequestId, Rows, RowsBuilder, ScalarValue, ScanMetrics,
-        ScanOptions, SchemaOptions, SkipReason, SparsePageIndex, StatisticsTrustPolicy, Utf8Mode,
-        VirtualColumn,
+        PredicateSemantics, PruningOptions, RangeKind, RequestId, Rows, RowsBuilder, ScalarValue,
+        ScanMetrics, ScanOptions, SchemaOptions, SkipReason, SparsePageIndex,
+        StatisticsTrustPolicy, StringCompareMode, Utf8Mode, VirtualColumn,
     );
     let _: fn(&'static str) -> par1::ColumnSelector = par1::col;
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;

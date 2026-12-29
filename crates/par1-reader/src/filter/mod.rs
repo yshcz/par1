@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 pub use par1_ir::pred::{
-    ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col, row_group_index,
-    row_number,
+    ColumnCondition, ColumnSelector, ColumnStep, Predicate, PredicateSemantics, ScalarValue,
+    StringCompareMode, col, row_group_index, row_number,
 };
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn};
@@ -164,7 +164,8 @@ pub trait DynamicFilter: Send + Sync {
     fn current(&self) -> Option<Predicate>;
 }
 
-/// A dynamically tightening single-column condition.
+/// A dynamically tightening single-column condition. Comparison rules stay
+/// fixed across snapshots so previously excluded rows never become eligible.
 ///
 /// Converts directly into [`Filter`] via `From` / `Into`.
 #[derive(Clone)]
@@ -174,16 +175,34 @@ pub struct DynamicCondition {
     pub column: ColumnSelector,
     /// Dynamic predicate source.
     pub source: Arc<dyn DynamicFilter>,
+    /// Comparison rules that override the scan defaults for every snapshot.
+    pub semantics: PredicateSemantics,
 }
 
 impl DynamicCondition {
-    /// Creates a new dynamic condition targeting `column`.
+    /// Creates a new dynamic condition targeting `column` using the scan's
+    /// default comparison rules for every snapshot.
     #[must_use]
     pub fn new(column: impl Into<ColumnSelector>, source: Arc<dyn DynamicFilter>) -> Self {
         Self {
             column: column.into(),
             source,
+            semantics: PredicateSemantics::new(),
         }
+    }
+
+    /// Replaces the comparison overrides for every snapshot.
+    #[must_use]
+    pub const fn with_semantics(mut self, semantics: PredicateSemantics) -> Self {
+        self.semantics = semantics;
+        self
+    }
+
+    /// Overrides UTF-8 comparisons for every snapshot.
+    #[must_use]
+    pub const fn with_string_compare_mode(mut self, mode: StringCompareMode) -> Self {
+        self.semantics = self.semantics.with_string_compare_mode(mode);
+        self
     }
 }
 
@@ -192,6 +211,7 @@ impl fmt::Debug for DynamicCondition {
         f.debug_struct("DynamicCondition")
             .field("column", &self.column)
             .field("generation", &self.source.generation())
+            .field("semantics", &self.semantics)
             .finish_non_exhaustive()
     }
 }
@@ -309,6 +329,32 @@ impl Filter {
             other => other,
         }
     }
+
+    /// Replaces the comparison overrides on a [`Filter::Pred`] or
+    /// [`Filter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_semantics(self, semantics: PredicateSemantics) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_semantics(semantics)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_semantics(semantics)),
+            other => other,
+        }
+    }
+
+    /// Overrides UTF-8 comparisons on a [`Filter::Pred`] or [`Filter::Dynamic`]
+    /// filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_string_compare_mode(self, mode: StringCompareMode) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_string_compare_mode(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_string_compare_mode(mode)),
+            other => other,
+        }
+    }
 }
 
 impl From<ColumnCondition> for Filter {
@@ -393,7 +439,23 @@ impl CompiledCondition {
     /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
     /// when `pred` or its scalar values are incompatible with `data_type`.
     pub fn compile(data_type: &IrType, pred: &Predicate, null_allowed: bool) -> Result<Self> {
-        let kind = compile::compile_ir_predicate(data_type, pred, null_allowed)?;
+        Self::compile_with_semantics(data_type, pred, null_allowed, PredicateSemantics::new())
+    }
+
+    /// Compiles `pred` for columns with logical type `data_type` under
+    /// explicit [`PredicateSemantics`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
+    /// when `pred` or its scalar values are incompatible with `data_type`.
+    pub fn compile_with_semantics(
+        data_type: &IrType,
+        pred: &Predicate,
+        null_allowed: bool,
+        semantics: PredicateSemantics,
+    ) -> Result<Self> {
+        let kind = compile::compile_ir_predicate(data_type, pred, null_allowed, semantics)?;
         Ok(Self { kind })
     }
 

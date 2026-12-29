@@ -10,8 +10,8 @@ use bytes::Bytes;
 
 use super::{
     AsyncReadAt, Columns, FetchPolicy, Filter, FilterOrder, IoHints, IoRequest, MemoryUsage,
-    OpenOptions, ParquetFile, PruningOptions, ReadAt, RequestId, Result, Rows, ScanMetrics,
-    ScanPoll, VirtualColumn,
+    OpenOptions, ParquetFile, PredicateSemantics, PruningOptions, ReadAt, RequestId, Result, Rows,
+    ScanMetrics, ScanPoll, StringCompareMode, VirtualColumn,
 };
 
 impl ParquetFile {
@@ -405,6 +405,16 @@ impl ScanOptions {
         self.native.io_hints()
     }
 
+    /// Default comparison rules for static predicates and dynamic snapshots.
+    pub fn predicate_semantics(&self) -> PredicateSemantics {
+        self.native.predicate_semantics()
+    }
+
+    /// Default UTF-8 comparison mode.
+    pub fn string_compare_mode(&self) -> StringCompareMode {
+        self.predicate_semantics().string_compare_mode()
+    }
+
     /// Selects the physical file columns included in output batches (default:
     /// [`Columns::All`]); columns referenced only by [`Filter`]s are fetched
     /// automatically when needed. Virtual output columns are registered
@@ -489,6 +499,19 @@ impl ScanOptions {
     pub fn with_filter_order(mut self, order: FilterOrder) -> Self {
         self.native = self.native.with_filter_order(order);
         self
+    }
+
+    /// Replaces the scan's comparison defaults. An explicit rule on a predicate
+    /// takes precedence, independent of registration order.
+    pub fn with_predicate_semantics(mut self, semantics: PredicateSemantics) -> Self {
+        self.native = self.native.with_predicate_semantics(semantics);
+        self
+    }
+
+    /// Sets the default mode for UTF-8 equality, membership, and ranges.
+    pub fn with_string_compare_mode(self, mode: StringCompareMode) -> Self {
+        let semantics = self.predicate_semantics().with_string_compare_mode(mode);
+        self.with_predicate_semantics(semantics)
     }
 
     /// The pruning steps the reader runs (default: [`PruningOptions::ALL`]).

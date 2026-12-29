@@ -33,8 +33,8 @@ use crate::nested::NestedField;
 use crate::nested::leaf::NestedLeafDecoder;
 use crate::selection::{RowSelection, complement_ranges, merge_ranges};
 use crate::settings::{
-    Columns, FetchPolicy, GroupRowsRepr, PruningOptions, ResolvedColumns, Rows, RowsRepr, Utf8Mode,
-    VirtualColumn, resolve_columns,
+    Columns, FetchPolicy, GroupRowsRepr, PredicateSemantics, PruningOptions, ResolvedColumns, Rows,
+    RowsRepr, StringCompareMode, Utf8Mode, VirtualColumn, resolve_columns,
 };
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
@@ -82,6 +82,16 @@ impl ScanOptions {
     /// Explicit [`IoHints`] override, if set.
     pub fn io_hints(&self) -> Option<IoHints> {
         self.settings.io_hints
+    }
+
+    /// Default comparison rules for static predicates and dynamic snapshots.
+    pub fn predicate_semantics(&self) -> PredicateSemantics {
+        self.settings.semantics
+    }
+
+    /// Default UTF-8 comparison mode.
+    pub fn string_compare_mode(&self) -> StringCompareMode {
+        self.predicate_semantics().string_compare_mode()
     }
 
     /// Selects the physical file columns included in output batches (default:
@@ -164,6 +174,19 @@ impl ScanOptions {
     pub fn with_filter_order(mut self, order: FilterOrder) -> Self {
         self.settings.filter_order = order;
         self
+    }
+
+    /// Replaces the scan's comparison defaults. An explicit rule on a predicate
+    /// takes precedence, independent of registration order.
+    pub fn with_predicate_semantics(mut self, semantics: PredicateSemantics) -> Self {
+        self.settings.semantics = semantics;
+        self
+    }
+
+    /// Sets the default mode for UTF-8 equality, membership, and ranges.
+    pub fn with_string_compare_mode(self, mode: StringCompareMode) -> Self {
+        let semantics = self.predicate_semantics().with_string_compare_mode(mode);
+        self.with_predicate_semantics(semantics)
     }
 
     /// The pruning steps the reader runs (default: [`PruningOptions::ALL`]).
@@ -306,6 +329,7 @@ impl ScanBuilder {
                 mapping: self.file.leaf_mapping().mapping(),
                 virtual_columns: &self.settings.virtual_columns,
                 utf8_replace: self.file.schema_options().utf8_mode() == Utf8Mode::Replace,
+                semantics: self.settings.semantics,
             };
             Some(Arc::new(FilterPlan::compile(
                 &ctl,
@@ -1277,6 +1301,7 @@ mod tests {
             mapping: builder.file.leaf_mapping().mapping(),
             virtual_columns: &builder.settings.virtual_columns,
             utf8_replace: builder.file.schema_options().utf8_mode() == Utf8Mode::Replace,
+            semantics: builder.settings.semantics,
         };
         let plan = FilterPlan::compile(
             &ctl,

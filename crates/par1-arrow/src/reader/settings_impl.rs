@@ -14,7 +14,7 @@ use par1_ir::schema::{IrField, IrType};
 use super::virtual_type::{ParsedVirtualColumn, is_virtual_column, parse_virtual_column_field};
 use super::{
     ColumnCondition, ColumnSelector, Columns, DynamicCondition, DynamicFilter, ParquetError,
-    Predicate, Result, filter_adapter,
+    Predicate, PredicateSemantics, Result, StringCompareMode, filter_adapter,
 };
 
 /// Opaque single-column filter hook evaluated over an Arrow array or its
@@ -161,6 +161,32 @@ impl Filter {
     pub fn with_null_allowed(self, allowed: bool) -> Self {
         match self {
             Self::Pred(cond) => Self::Pred(cond.with_null_allowed(allowed)),
+            other => other,
+        }
+    }
+
+    /// Replaces the comparison overrides on a [`Filter::Pred`] or
+    /// [`Filter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_semantics(self, semantics: PredicateSemantics) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_semantics(semantics)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_semantics(semantics)),
+            other => other,
+        }
+    }
+
+    /// Overrides UTF-8 comparisons on a [`Filter::Pred`] or [`Filter::Dynamic`]
+    /// filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_string_compare_mode(self, mode: StringCompareMode) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_string_compare_mode(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_string_compare_mode(mode)),
             other => other,
         }
     }

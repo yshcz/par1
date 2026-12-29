@@ -21,9 +21,9 @@ use super::{
     BytesPred, CmpPred, CompileCtl, CompiledPred, CompiledPredKind, CompiledVirtualPred, PruneCaps,
     ResolvedBatchColumns, ResolvedTarget, TypedPred, VirtualPredKind,
 };
-use crate::settings::match_steps;
 use crate::settings::{
-    Columns, ResolvedColumns, VirtualColumn, VirtualColumnKind, read_leaves, resolve_columns,
+    Columns, PredicateSemantics, ResolvedColumns, VirtualColumn, VirtualColumnKind, match_steps,
+    read_leaves, resolve_columns,
 };
 
 /// Resolved target of a single-column filter: either a physical Parquet leaf
@@ -280,7 +280,14 @@ pub(crate) fn compile_virtual_pred(
     target: VirtualColumnKind,
     pred: &Predicate,
 ) -> Result<CompiledVirtualPred> {
-    let kind = match bind_predicate(&IrType::Int64, None, None, pred, false)? {
+    let kind = match bind_predicate(
+        &IrType::Int64,
+        None,
+        None,
+        pred,
+        false,
+        PredicateSemantics::new(),
+    )? {
         CompiledPredKind::AlwaysTrue | CompiledPredKind::IsNotNull => VirtualPredKind::AlwaysTrue,
         CompiledPredKind::AlwaysFalse | CompiledPredKind::IsNull => VirtualPredKind::AlwaysFalse,
         CompiledPredKind::Value {
@@ -620,12 +627,33 @@ pub(crate) fn find_struct_leaf<'a>(
     }
 }
 
-/// Compiles `pred` against `target` and `descriptor`, performing domain
-/// binding, NULL-aware constant folding, and [`PruneCaps`] analysis.
+/// Compiles `pred` against `target` and `descriptor` with default comparison rules.
+#[cfg(test)]
 pub(crate) fn compile_pred(
     target: &ResolvedTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
+    pred: &Predicate,
+    null_allowed: bool,
+) -> Result<CompiledPred> {
+    compile_pred_with_semantics(
+        target,
+        descriptor,
+        utf8_replace,
+        PredicateSemantics::new(),
+        pred,
+        null_allowed,
+    )
+}
+
+/// Compiles `pred` against `target` and `descriptor`, performing domain
+/// binding, NULL-aware constant folding, and [`PruneCaps`] analysis under
+/// `semantics`.
+pub(crate) fn compile_pred_with_semantics(
+    target: &ResolvedTarget,
+    descriptor: &ColumnDescriptor,
+    utf8_replace: bool,
+    semantics: PredicateSemantics,
     pred: &Predicate,
     null_allowed: bool,
 ) -> Result<CompiledPred> {
@@ -635,6 +663,7 @@ pub(crate) fn compile_pred(
         descriptor.logical_type(),
         pred,
         null_allowed,
+        semantics,
     )?;
     let caps = match &kind {
         CompiledPredKind::Value { pred, .. } => {
@@ -726,6 +755,9 @@ fn compute_caps(
     // Predicate-specific restrictions on byte predicates.
     if let TypedPred::Bytes(bp) = typed {
         match bp {
+            // Byte statistics and Bloom filters describe the original bytes.
+            // ASCII folding can change both equality and order.
+            BytesPred::AsciiCaseInsensitive(_) => return PruneCaps::NONE,
             BytesPred::EndsWith(_)
             | BytesPred::Contains(_)
             | BytesPred::NotContains(_)

@@ -5153,3 +5153,118 @@ fn ieee_total_order_nullable_and_repeated_list_float_pages() {
         );
     }
 }
+
+#[test]
+fn predicate_semantics_survive_pruning_and_page_evaluation() {
+    let values = vec![
+        Some("AB"),
+        Some("ab"),
+        Some("Ab"),
+        Some("B"),
+        Some("Ä"),
+        Some("ä"),
+        None,
+    ];
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..7)) as ArrayRef,
+        ),
+        ("s", Arc::new(StringArray::from(values)) as ArrayRef),
+    ])
+    .unwrap();
+    let target = ColumnSelector::Name("s".into());
+    let text = |s: &'static str| ScalarValue::Bytes(Bytes::from_static(s.as_bytes()));
+    let ascii = StringCompareMode::AsciiCaseInsensitive;
+    let defaults = PredicateSemantics::new().with_string_compare_mode(ascii);
+    let string = |pred| ColumnCondition::new(target.clone(), pred);
+
+    for dictionary in [false, true] {
+        // The first group contains no literal "ab" in its byte statistics or Bloom filter.
+        let file = write_parquet_rgs_with_props(
+            &[batch.slice(0, 1), batch.slice(1, 6)],
+            WriterProperties::builder()
+                .set_dictionary_enabled(dictionary)
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_bloom_filter_enabled(true)
+                .build(),
+        );
+
+        let mut disabled = PruningOptions::DECODE_ONLY;
+        disabled.dictionary_pages = false;
+        for pruning in [PruningOptions::ALL, disabled] {
+            let ids = |opts: ScanOptions| -> Vec<i32> {
+                let reader = ParquetReader::open_with(
+                    file.clone(),
+                    opts.with_predicate_semantics(defaults)
+                        .with_columns(Columns::Roots(vec![0]))
+                        .with_pruning(pruning),
+                )
+                .unwrap();
+                let mut ids = Vec::new();
+                for batch in reader {
+                    let batch = batch.unwrap();
+                    let col = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap();
+                    ids.extend_from_slice(col.values());
+                }
+
+                ids
+            };
+            let eq = string(Predicate::Eq(text("ab")));
+            assert_eq!(
+                ids(ScanOptions::new().with_filter(eq.clone().or_null())),
+                [0, 1, 2, 6]
+            );
+            assert_eq!(
+                ids(ScanOptions::new().with_filters([
+                    eq.clone(),
+                    string(Predicate::Eq(text("AB")))
+                        .with_string_compare_mode(StringCompareMode::Binary),
+                ])),
+                [0]
+            );
+            assert_eq!(
+                ids(ScanOptions::new().with_filter(string(Predicate::NotEq(text("AB"))))),
+                [3, 4, 5]
+            );
+            assert_eq!(
+                ids(ScanOptions::new().with_filter(string(Predicate::Range {
+                    lower: Some((text("ab"), true)),
+                    upper: Some((text("B"), false)),
+                }))),
+                [0, 1, 2]
+            );
+
+            let set = Arc::from([text("B"), text("ä"), text("AB"), text("ab")]);
+            assert_eq!(
+                ids(ScanOptions::new().with_filter(string(Predicate::In(Arc::clone(&set))))),
+                [0, 1, 2, 3, 5]
+            );
+            assert_eq!(
+                ids(ScanOptions::new().with_filter(string(Predicate::NotIn(set)))),
+                [4]
+            );
+
+            // An exact LIKE may fold to equality internally but retains its own semantics.
+            let like = string(Predicate::Like {
+                pattern: Bytes::from_static(b"ab"),
+                escape: None,
+                negated: false,
+            });
+            assert_eq!(ids(ScanOptions::new().with_filter(like)), [1]);
+
+            let dynamic = DynamicCondition::new(
+                target.clone(),
+                MutableDynamicFilter::new(Some(Predicate::Eq(text("AB")))),
+            )
+            .with_semantics(
+                PredicateSemantics::new().with_string_compare_mode(StringCompareMode::Binary),
+            );
+            assert_eq!(ids(ScanOptions::new().with_filter(dynamic)), [0]);
+        }
+    }
+}

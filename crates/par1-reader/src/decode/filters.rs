@@ -2216,6 +2216,7 @@ mod tests {
             mapping: &resolved.mapping,
             virtual_columns: vcols,
             utf8_replace: false,
+            semantics: crate::settings::PredicateSemantics::new(),
         };
         let plan = Arc::new(FilterPlan::compile(&ctl, filters, order).unwrap());
         let skip_filter = vec![false; plan.filters().len()];

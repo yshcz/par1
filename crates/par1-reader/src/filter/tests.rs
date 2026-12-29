@@ -126,6 +126,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     // UInt8 Eq(-1), null_allowed = true -> folds to IsNull (NOT AlwaysFalse!).
@@ -263,6 +264,7 @@ fn float_sql_semantics_f16_f32_f64() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     // f64: [-0.0, +0.0, NaN, 5.0, NULL]
@@ -450,6 +452,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     let t_strict = resolve_target(&strict_ctx, &ColumnSelector::Name("s".into())).unwrap();
     let range_strict = compile_pred(
@@ -474,6 +477,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: true,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     let t_rep = resolve_target(&replace_ctx, &ColumnSelector::Name("s".into())).unwrap();
     let range_rep = compile_pred(
@@ -612,6 +616,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     // Variable-length BYTE_ARRAY DECIMAL disables Bloom pruning!
@@ -755,6 +760,7 @@ fn date64_from_int32_days_and_int64_ms() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     let t_days = resolve_target(&ctx, &ColumnSelector::Name("d_from_i32".into())).unwrap();
@@ -970,6 +976,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     // BOOLEAN: stats pruning allowed, Bloom pruning disabled.
@@ -1036,6 +1043,7 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     assert_eq!(descr.column(0).max_def_level(), 1);
@@ -1122,6 +1130,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     assert!(descr.column(0).max_rep_level() > 0);
@@ -1182,6 +1191,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         mapping: &i32_mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     for bad_pred in [
         Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"hi"))),
@@ -1287,6 +1297,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     // A null key, a null dictionary value, and a null ancestor.
@@ -1538,6 +1549,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     let cases: &[(&str, Predicate)] = &[
@@ -1694,6 +1706,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     let t_s = resolve_target(&ctx, &ColumnSelector::Name("s".into())).unwrap();
@@ -1964,6 +1977,7 @@ fn null_column_is_null_and_is_not_null_compile_canonically() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     let target = resolve_target(&ctx, &ColumnSelector::Name("n".into())).unwrap();
     assert_eq!(target.value_type(), &IrType::Null);
@@ -2068,6 +2082,7 @@ fn float_and_bytes_predicate_intersection() {
         mapping: &mapping,
         virtual_columns: &[],
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     let compile = |name: &str, pred: Predicate, null_allowed: bool| {
         let target = resolve_target(&ctx, &ColumnSelector::Name(name.into())).unwrap();
@@ -2429,6 +2444,7 @@ fn interval_filter_compilation_and_evaluation() {
         mapping: &mapping,
         utf8_replace: false,
         virtual_columns: &[],
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     let one_day_le = Bytes::copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
@@ -2639,6 +2655,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         mapping: &mapping,
         utf8_replace: false,
         virtual_columns: &[],
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     // 1. Mid-day leap second (12:34:60.xxx, after_sec = 45_299) on TIME_MILLIS.
@@ -2969,6 +2986,7 @@ fn resolve_target_steps_honors_per_level_field_ids_and_rejects_invalid_paths() {
         mapping: &mapping,
         utf8_replace: false,
         virtual_columns: &[],
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     // Parent field_id 10 selects old_meta.b (leaf 0) even though new_meta.b exists by name.
@@ -3019,6 +3037,7 @@ fn resolve_target_steps_honors_per_level_field_ids_and_rejects_invalid_paths() {
         mapping: &amb_mapping,
         utf8_replace: false,
         virtual_columns: &[],
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     let amb_err = resolve_target(
         &amb_ctx,
@@ -3095,6 +3114,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         mapping: &mapping,
         virtual_columns: &vcols,
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     // 1. Explicit selectors always use offset 0 regardless of registered virtual columns.
@@ -3246,6 +3266,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         mapping: &mapping,
         virtual_columns: &ambig_vcols,
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     for name in ["id", "meta", "dup"] {
         let err = FilterPlan::compile(
@@ -3341,6 +3362,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         mapping: &mapping,
         virtual_columns: &batch_vcols,
         utf8_replace: false,
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     // Columns::All remains physical-only even when virtual columns are registered.
@@ -3469,6 +3491,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         mapping: &steps_mapping,
         utf8_replace: false,
         virtual_columns: &[],
+        semantics: crate::settings::PredicateSemantics::new(),
     };
     let steps_plan = FilterPlan::compile(
         &steps_ctl,
@@ -3809,6 +3832,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         mapping: &mapping,
         utf8_replace: false,
         virtual_columns: &[],
+        semantics: crate::settings::PredicateSemantics::new(),
     };
 
     let q1 = BoundingBox::new(0.0, 10.0, 0.0, 10.0);

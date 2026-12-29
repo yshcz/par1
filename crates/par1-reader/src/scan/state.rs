@@ -12,7 +12,9 @@ use crate::decode::RowBudget;
 use crate::filter::{Filter, FilterOrder};
 use crate::io::IoHints;
 use crate::selection::RowSelection;
-use crate::settings::{Columns, FetchPolicy, PruningOptions, Rows, VirtualColumn};
+use crate::settings::{
+    Columns, FetchPolicy, PredicateSemantics, PruningOptions, Rows, VirtualColumn,
+};
 
 /// The declarative settings [`ScanOptions`](super::ScanOptions) gathers before
 /// binding to a [`ParquetFile`](crate::ParquetFile).
@@ -23,6 +25,7 @@ pub(super) struct ScanSettings {
     pub(super) rows: Rows,
     pub(super) filters: Vec<Filter>,
     pub(super) filter_order: FilterOrder,
+    pub(super) semantics: PredicateSemantics,
     pub(super) pruning: PruningOptions,
     pub(super) limit: Option<usize>,
     pub(super) offset: usize,
@@ -46,6 +49,7 @@ impl Default for ScanSettings {
             rows: Rows::all(),
             filters: Vec::new(),
             filter_order: FilterOrder::default(),
+            semantics: PredicateSemantics::default(),
             pruning: PruningOptions::default(),
             limit: None,
             offset: 0,

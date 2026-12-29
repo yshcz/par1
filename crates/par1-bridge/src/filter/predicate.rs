@@ -294,7 +294,12 @@ fn compile_condition(
 ) -> Result<BoundNode> {
     let usage = ColumnUse::for_predicate(&cond.pred);
     let (slot, data_type, is_virtual) = projection.bind_slot(&cond.column, usage)?;
-    let condition = CompiledCondition::compile(&data_type, &cond.pred, cond.null_allowed)?;
+    let condition = CompiledCondition::compile_with_semantics(
+        &data_type,
+        &cond.pred,
+        cond.null_allowed,
+        cond.semantics,
+    )?;
     let is_not_null = if is_virtual || usage == ColumnUse::NullCheck || cond.null_allowed {
         None
     } else {
