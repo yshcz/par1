@@ -148,9 +148,18 @@ pub(crate) trait FloatValue: Copy {
     const MAX_TOTAL: Self;
 
     fn is_nan(self) -> bool;
+    fn is_sign_negative(self) -> bool;
     fn canonical_zero(self) -> Self;
+    fn to_f64_lossless(self) -> f64;
     fn to_total_order_key(self) -> Self::Key;
     fn to_nan_greatest_key(self) -> Self::Key;
+
+    /// Returns the minimum and maximum [`Self::to_total_order_key`] values for
+    /// all negative `NaN`s (`-NaN < -inf`).
+    fn neg_nan_key_bounds() -> (Self::Key, Self::Key);
+    /// Returns the minimum and maximum [`Self::to_total_order_key`] values for
+    /// all positive `NaN`s (`+NaN > +inf`).
+    fn pos_nan_key_bounds() -> (Self::Key, Self::Key);
 
     #[inline]
     fn key_for_mode(self, mode: FloatOrder) -> Self::Key {
@@ -178,8 +187,18 @@ impl FloatValue for F16 {
     }
 
     #[inline]
+    fn is_sign_negative(self) -> bool {
+        Self::is_sign_negative(self)
+    }
+
+    #[inline]
     fn canonical_zero(self) -> Self {
         if self == Self::ZERO { Self::ZERO } else { self }
+    }
+
+    #[inline]
+    fn to_f64_lossless(self) -> f64 {
+        self.to_f64()
     }
 
     #[inline]
@@ -190,6 +209,22 @@ impl FloatValue for F16 {
     #[inline]
     fn to_nan_greatest_key(self) -> i16 {
         f16_nan_greatest_key(self)
+    }
+
+    #[inline]
+    fn neg_nan_key_bounds() -> (i16, i16) {
+        (
+            Self::MIN_TOTAL.to_total_order_key(),
+            Self::NEG_INFINITY.to_total_order_key() - 1,
+        )
+    }
+
+    #[inline]
+    fn pos_nan_key_bounds() -> (i16, i16) {
+        (
+            Self::INFINITY.to_total_order_key() + 1,
+            Self::MAX_TOTAL.to_total_order_key(),
+        )
     }
 }
 
@@ -208,8 +243,18 @@ impl FloatValue for f32 {
     }
 
     #[inline]
+    fn is_sign_negative(self) -> bool {
+        Self::is_sign_negative(self)
+    }
+
+    #[inline]
     fn canonical_zero(self) -> Self {
         if self == 0.0 { 0.0 } else { self }
+    }
+
+    #[inline]
+    fn to_f64_lossless(self) -> f64 {
+        f64::from(self)
     }
 
     #[inline]
@@ -220,6 +265,22 @@ impl FloatValue for f32 {
     #[inline]
     fn to_nan_greatest_key(self) -> i32 {
         f32_nan_greatest_key(self)
+    }
+
+    #[inline]
+    fn neg_nan_key_bounds() -> (i32, i32) {
+        (
+            Self::MIN_TOTAL.to_total_order_key(),
+            Self::NEG_INFINITY.to_total_order_key() - 1,
+        )
+    }
+
+    #[inline]
+    fn pos_nan_key_bounds() -> (i32, i32) {
+        (
+            Self::INFINITY.to_total_order_key() + 1,
+            Self::MAX_TOTAL.to_total_order_key(),
+        )
     }
 }
 
@@ -238,8 +299,18 @@ impl FloatValue for f64 {
     }
 
     #[inline]
+    fn is_sign_negative(self) -> bool {
+        Self::is_sign_negative(self)
+    }
+
+    #[inline]
     fn canonical_zero(self) -> Self {
         if self == 0.0 { 0.0 } else { self }
+    }
+
+    #[inline]
+    fn to_f64_lossless(self) -> f64 {
+        self
     }
 
     #[inline]
@@ -250,6 +321,22 @@ impl FloatValue for f64 {
     #[inline]
     fn to_nan_greatest_key(self) -> i64 {
         f64_nan_greatest_key(self)
+    }
+
+    #[inline]
+    fn neg_nan_key_bounds() -> (i64, i64) {
+        (
+            Self::MIN_TOTAL.to_total_order_key(),
+            Self::NEG_INFINITY.to_total_order_key() - 1,
+        )
+    }
+
+    #[inline]
+    fn pos_nan_key_bounds() -> (i64, i64) {
+        (
+            Self::INFINITY.to_total_order_key() + 1,
+            Self::MAX_TOTAL.to_total_order_key(),
+        )
     }
 }
 

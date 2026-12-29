@@ -5640,3 +5640,304 @@ fn float_compare_mode_end_to_end_encodings_and_distinct_nans() {
         }
     }
 }
+
+#[test]
+fn float_compare_mode_pruning_nan_counts_bloom_and_dynamic() {
+    use par1_arrow::writer::{
+        BloomFilterOptions, ColumnOptions, Encoding as WriteEncoding,
+        ParquetWriter as ArrowPar1Writer, StatisticsLevel, WriteOptions,
+    };
+
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("v", DataType::Float64, false),
+    ]));
+    let pos_qnan = f64::from_bits(0x7ff8_0000_0000_0001);
+    let neg_qnan = f64::from_bits(0xfff8_0000_0000_0001);
+
+    let make_batch = |ids: &[i32], vals: &[f64]| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(ids.to_vec())),
+                Arc::new(Float64Array::from(vals.to_vec())),
+            ],
+        )
+        .unwrap()
+    };
+
+    // 4 row groups:
+    // RG 0: [42.0, +qNaN]  (min=42, max=42, nan_count=1) -> critical f64 <= 1e308 test!
+    // RG 1: [42.0, -qNaN]  (min=42, max=42, nan_count=1)
+    // RG 2: [-0.0, 20.0]   (min=-0.0, max=20, nan_count=0)
+    // RG 3: [1000.0, 2000.0] (min=1000, max=2000, nan_count=0)
+    let rgs = [
+        make_batch(&[0, 1], &[42.0, pos_qnan]),
+        make_batch(&[2, 3], &[42.0, neg_qnan]),
+        make_batch(&[4, 5], &[-0.0, 20.0]),
+        make_batch(&[6, 7], &[1000.0, 2000.0]),
+    ];
+
+    // File A: written with par1-writer (populates RG nan_count, ColumnIndex nan_counts, Bloom).
+    let file_with_nan_counts = {
+        let col = ColumnOptions::new()
+            .with_dictionary(false)
+            .with_encoding(WriteEncoding::PLAIN)
+            .with_statistics(StatisticsLevel::Page)
+            .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.01)));
+        let opts = WriteOptions::new()
+            .with_column("v", col)
+            .with_max_row_group_rows(Some(2));
+        let mut buf = Vec::new();
+        let mut writer =
+            ArrowPar1Writer::try_new_with(&mut buf, Arc::clone(&schema), opts).unwrap();
+        for b in &rgs {
+            writer.write(b).unwrap();
+            writer.flush_row_group().unwrap();
+        }
+        writer.finish().unwrap();
+        Bytes::from(buf)
+    };
+
+    // File B: TYPE_DEFINED_ORDER file with RG `nan_count` and page-index offsets stripped.
+    let file_without_nan_counts =
+        rewrite_footer(&file_with_nan_counts, |file_meta, _, row_groups| {
+            file_meta.set_column_orders(Some(vec![
+                ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+                ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+            ]));
+            for rg in row_groups {
+                let stripped = rg
+                    .column(1)
+                    .statistics()
+                    .cloned()
+                    .map(|s| s.with_nan_count(None));
+                let mut chunk = rg.column_mut(1);
+                chunk.set_statistics(stripped);
+                chunk.set_column_index_offset(None);
+                chunk.set_column_index_length(None);
+                chunk.set_offset_index_offset(None);
+                chunk.set_offset_index_length(None);
+            }
+        });
+
+    // File C: IEEE_754_TOTAL_ORDER file with RG `nan_count` and page-index offsets stripped.
+    let file_ieee_without_nan_counts = rewrite_footer(&file_with_nan_counts, |_, _, row_groups| {
+        for rg in row_groups {
+            let stripped = rg
+                .column(1)
+                .statistics()
+                .cloned()
+                .map(|s| s.with_nan_count(None));
+            let mut chunk = rg.column_mut(1);
+            chunk.set_statistics(stripped);
+            chunk.set_column_index_offset(None);
+            chunk.set_column_index_length(None);
+            chunk.set_offset_index_offset(None);
+            chunk.set_offset_index_length(None);
+        }
+    });
+
+    let run = |file: &Bytes,
+               mode: FloatCompareMode,
+               pred: Predicate|
+     -> (Vec<i32>, ScanMetrics, Vec<(usize, SkipReason)>) {
+        let meta = ParquetFile::open(
+            file,
+            OpenOptions::new().with_page_index(PageIndexPolicy::Optional),
+        )
+        .unwrap();
+        let opts = ScanOptions::new()
+            .with_float_compare_mode(mode)
+            .with_pruning(PruningOptions::ALL)
+            .with_filter(Filter::pred(ColumnSelector::Name("v".into()), pred));
+        let mut scan = meta.scan(opts).unwrap();
+        let mut ids = Vec::new();
+        let mut skips = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                    ids.extend(col.values().iter().copied());
+                }
+                ScanPoll::RowGroupSkipped { row_group, reason } => {
+                    skips.push((row_group, reason));
+                }
+                ScanPoll::NeedIo => {
+                    let mut reqs = Vec::new();
+                    scan.drain_requests(&mut reqs);
+                    for req in reqs {
+                        let start = usize::try_from(req.range.start).unwrap();
+                        let end = usize::try_from(req.range.end).unwrap();
+                        scan.complete(req.id, file.slice(start..end)).unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        (ids, scan.metrics(), skips)
+    };
+    let count_skip = |skips: &[(usize, SkipReason)], target: SkipReason| {
+        skips.iter().filter(|&&(_, r)| r == target).count()
+    };
+
+    // 1. WHERE v <= 1e308 across [42.0, +qNaN], [42.0, -qNaN], [-0.0, 20.0], [1000.0, 2000.0]:
+    //    +qNaN (id=1) MUST NOT leak under ANY mode, with OR without nan_counts!
+    let le_1e308 = Predicate::Range {
+        lower: None,
+        upper: Some((ScalarValue::Float64(1e308), true)),
+    };
+    for file in [
+        &file_with_nan_counts,
+        &file_without_nan_counts,
+        &file_ieee_without_nan_counts,
+    ] {
+        assert_eq!(
+            run(file, FloatCompareMode::Ieee, le_1e308.clone()).0,
+            vec![0, 2, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            run(file, FloatCompareMode::TotalOrder, le_1e308.clone()).0,
+            vec![0, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            run(file, FloatCompareMode::NanGreatest, le_1e308.clone()).0,
+            vec![0, 2, 4, 5, 6, 7]
+        );
+    }
+
+    // 2. WHERE v <= 50.0: RG 3 ([1000.0, 2000.0]):
+    let le_50 = Predicate::Range {
+        lower: None,
+        upper: Some((ScalarValue::Float64(50.0), true)),
+    };
+    let (ids_a_to, _, skips_a_to) = run(
+        &file_with_nan_counts,
+        FloatCompareMode::TotalOrder,
+        le_50.clone(),
+    );
+    assert_eq!(ids_a_to, vec![0, 2, 3, 4, 5]);
+    assert_eq!(count_skip(&skips_a_to, SkipReason::StatsPruned), 1);
+
+    for file in [&file_without_nan_counts, &file_ieee_without_nan_counts] {
+        let (ids_to, _, skips_to) = run(file, FloatCompareMode::TotalOrder, le_50.clone());
+        assert_eq!(ids_to, vec![0, 2, 3, 4, 5]);
+        assert_eq!(count_skip(&skips_to, SkipReason::StatsPruned), 0);
+    }
+
+    let (ids_b_ng, _, skips_b_ng) = run(
+        &file_without_nan_counts,
+        FloatCompareMode::NanGreatest,
+        le_50,
+    );
+    assert_eq!(ids_b_ng, vec![0, 2, 4, 5]);
+    assert_eq!(count_skip(&skips_b_ng, SkipReason::StatsPruned), 1);
+
+    // 3. Bounded 2-sided Range [10.0, 50.0] stats-prunes RG 3 in ALL 3 modes WITHOUT nan_counts.
+    let between = Predicate::Range {
+        lower: Some((ScalarValue::Float64(10.0), true)),
+        upper: Some((ScalarValue::Float64(50.0), true)),
+    };
+    for mode in [
+        FloatCompareMode::Ieee,
+        FloatCompareMode::TotalOrder,
+        FloatCompareMode::NanGreatest,
+    ] {
+        let (ids, _, skips) = run(&file_without_nan_counts, mode, between.clone());
+        assert_eq!(ids, vec![0, 2, 5]);
+        assert_eq!(
+            count_skip(&skips, SkipReason::StatsPruned),
+            1,
+            "bounded range stats prune in {mode:?}"
+        );
+    }
+
+    // 4. Bloom filter pruning:
+    for mode in [
+        FloatCompareMode::Ieee,
+        FloatCompareMode::TotalOrder,
+        FloatCompareMode::NanGreatest,
+    ] {
+        let (ids, _, skips) = run(
+            &file_without_nan_counts,
+            mode,
+            Predicate::Eq(ScalarValue::Float64(1500.0)),
+        );
+        assert!(ids.is_empty());
+        assert_eq!(count_skip(&skips, SkipReason::StatsPruned), 3);
+        assert_eq!(
+            count_skip(&skips, SkipReason::BloomPruned),
+            1,
+            "Bloom prune in {mode:?}"
+        );
+    }
+
+    let (ids_ng_nan, _, skips_ng_nan) = run(
+        &file_with_nan_counts,
+        FloatCompareMode::NanGreatest,
+        Predicate::Eq(ScalarValue::Float64(f64::NAN)),
+    );
+    assert_eq!(ids_ng_nan, vec![1, 3]);
+    assert_eq!(count_skip(&skips_ng_nan, SkipReason::StatsPruned), 2);
+    assert_eq!(count_skip(&skips_ng_nan, SkipReason::BloomPruned), 0);
+
+    // 5. Multi-page ColumnIndex nan_counts pruning:
+    let mut mp_ids = Vec::with_capacity(400);
+    let mut mp_vals = Vec::with_capacity(400);
+    for i in 0..400i32 {
+        mp_ids.push(i);
+        mp_vals.push(if i == 399 { neg_qnan } else { 1000.0 });
+    }
+    let mp_batch = make_batch(&mp_ids, &mp_vals);
+    let mp_file = {
+        let col = ColumnOptions::new()
+            .with_dictionary(false)
+            .with_encoding(WriteEncoding::PLAIN)
+            .with_statistics(StatisticsLevel::Page)
+            .with_data_page_bytes(1024);
+        let opts = WriteOptions::new()
+            .with_column("v", col)
+            .with_max_row_group_rows(Some(1000));
+        let mut buf = Vec::new();
+        let mut writer =
+            ArrowPar1Writer::try_new_with(&mut buf, Arc::clone(&schema), opts).unwrap();
+        writer.write(&mp_batch).unwrap();
+        writer.finish().unwrap();
+        Bytes::from(buf)
+    };
+    let (mp_to_ids, mp_to_metrics, _) = run(
+        &mp_file,
+        FloatCompareMode::TotalOrder,
+        Predicate::Range {
+            lower: None,
+            upper: Some((ScalarValue::Float64(50.0), true)),
+        },
+    );
+    assert_eq!(mp_to_ids, vec![399]);
+    assert!(
+        mp_to_metrics.pages_skipped >= 1,
+        "NaN-free page must be pruned by ColumnIndex::nan_counts under TotalOrder"
+    );
+
+    // 6. DynamicFilter snapshot under TotalOrder and NanGreatest.
+    let dyn_src = MutableDynamicFilter::new(Some(Predicate::Eq(ScalarValue::Float64(pos_qnan))));
+    for (mode, expected) in [
+        (FloatCompareMode::TotalOrder, vec![1]),
+        (FloatCompareMode::NanGreatest, vec![1, 3]),
+    ] {
+        let opts = ScanOptions::new()
+            .with_float_compare_mode(mode)
+            .with_filter(Filter::dynamic(
+                ColumnSelector::Name("v".into()),
+                Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
+            ));
+        let reader = ParquetReader::open_with(file_with_nan_counts.clone(), opts).unwrap();
+        let mut got = Vec::new();
+        for b in reader {
+            let b = b.unwrap();
+            let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+            got.extend(col.values().iter().copied());
+        }
+        assert_eq!(got, expected, "DynamicFilter mismatch in {mode:?}");
+    }
+}
