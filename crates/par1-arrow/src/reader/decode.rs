@@ -9,9 +9,9 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use super::{
-    AsyncReadAt, Columns, FetchPolicy, Filter, FilterOrder, FloatCompareMode, IoHints, IoRequest,
-    MemoryUsage, OpenOptions, ParquetFile, PredicateSemantics, PruningOptions, ReadAt, RequestId,
-    Result, Rows, ScanMetrics, ScanPoll, StringCompareMode, VirtualColumn,
+    AdaptiveFeedback, AsyncReadAt, Columns, FetchPolicy, Filter, FilterOrder, FloatCompareMode,
+    IoHints, IoRequest, MemoryUsage, OpenOptions, ParquetFile, PredicateSemantics, PruningOptions,
+    ReadAt, RequestId, Result, Rows, ScanMetrics, ScanPoll, StringCompareMode, VirtualColumn,
 };
 
 impl ParquetFile {
@@ -187,6 +187,15 @@ impl ParquetScan {
     /// The opened Parquet file from which this scan was configured.
     pub fn file(&self) -> &ParquetFile {
         &self.file
+    }
+
+    /// Runtime adaptive feedback gathered so far across completed row groups.
+    ///
+    /// Pass a clone to [`ScanOptions::with_adaptive_feedback`] when opening
+    /// subsequent files of the same query, or combine snapshots from
+    /// concurrent file scans with [`AdaptiveFeedback::merge`].
+    pub fn adaptive_feedback(&self) -> &AdaptiveFeedback {
+        self.native.adaptive_feedback()
     }
 
     /// Advances the scan until another Arrow batch is available.
@@ -584,6 +593,18 @@ impl ScanOptions {
         self
     }
 
+    /// Seeds adaptive filter ordering and fetch scheduling with runtime
+    /// feedback captured from an earlier read of the same filter chain.
+    ///
+    /// Reusing feedback across files with different filter counts discards
+    /// only per-filter ordering stats and falls back to cold-start order;
+    /// advancing a [`DynamicFilter`](super::DynamicFilter)'s generation resets
+    /// only that filter's entry.
+    pub fn with_adaptive_feedback(mut self, feedback: AdaptiveFeedback) -> Self {
+        self.native = self.native.with_adaptive_feedback(feedback);
+        self
+    }
+
     fn try_into_native(
         self,
         key_value_metadata: Option<&[par1_format::metadata::KeyValue]>,
@@ -679,6 +700,11 @@ impl<R: ReadAt + ?Sized> ParquetReader<R> {
     /// Current scan metrics.
     pub fn metrics(&self) -> ScanMetrics {
         self.native.metrics()
+    }
+
+    /// Runtime adaptive feedback gathered so far across completed row groups.
+    pub fn adaptive_feedback(&self) -> &AdaptiveFeedback {
+        self.native.adaptive_feedback()
     }
 }
 
@@ -785,6 +811,11 @@ impl<R: AsyncReadAt + ?Sized> AsyncParquetReader<R> {
     /// Current scan metrics.
     pub fn metrics(&self) -> ScanMetrics {
         self.native.metrics()
+    }
+
+    /// Runtime adaptive feedback gathered so far across completed row groups.
+    pub fn adaptive_feedback(&self) -> &AdaptiveFeedback {
+        self.native.adaptive_feedback()
     }
 }
 

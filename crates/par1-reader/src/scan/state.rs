@@ -8,7 +8,7 @@ use super::metrics::SkipReason;
 use super::plan::PlannedRowGroup;
 use super::requests::{ReqKey, RequestTracker};
 use super::row_group::RowGroupExecution;
-use crate::decode::RowBudget;
+use crate::decode::{AdaptiveFeedback, RowBudget};
 use crate::filter::{Filter, FilterOrder};
 use crate::io::IoHints;
 use crate::selection::RowSelection;
@@ -36,6 +36,7 @@ pub(super) struct ScanSettings {
     pub(super) prefetch_bytes: u64,
     pub(super) io_hints: Option<IoHints>,
     pub(super) verify_checksums: bool,
+    pub(super) adaptive_feedback: AdaptiveFeedback,
     /// [`ChunkOptions::max_row_bytes`](crate::value::ChunkOptions::max_row_bytes);
     /// not on the builder yet.
     pub(super) max_row_bytes: usize,
@@ -60,6 +61,7 @@ impl Default for ScanSettings {
             prefetch_bytes: 192 * 1024 * 1024,
             io_hints: None,
             verify_checksums: false,
+            adaptive_feedback: AdaptiveFeedback::default(),
             max_row_bytes: crate::value::DEFAULT_MAX_ROW_BYTES,
         }
     }

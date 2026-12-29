@@ -50,7 +50,7 @@ use par1_ir::IrBatch;
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrSchema;
 
-use adaptive::AdaptiveFeedback;
+pub use adaptive::AdaptiveFeedback;
 pub use builder::ScanOptions;
 use builder::{BuiltScan, build_scan};
 pub use metrics::{MemoryUsage, ScanMetrics, SkipReason};
@@ -276,12 +276,15 @@ impl ParquetScan {
             file,
             output_plan,
             exec,
+            adaptive_feedback: mut adaptive,
             columns,
             filter_plan,
             filter_bindings,
             filter_row_offsets,
             plan,
         } = build_scan(file, options)?;
+
+        adaptive.prepare_for_plan(filter_plan.as_deref());
 
         let writer = file.footer().properties().writer_version();
         let active_leaves: usize = columns.iter().map(|c| c.leaves.len().max(1)).sum();
@@ -300,7 +303,7 @@ impl ParquetScan {
             output_plan,
             exec,
             default_io_hints: IoHints::LOCAL,
-            adaptive: AdaptiveFeedback::default(),
+            adaptive,
             columns,
             filter_plan,
             filter_bindings,
@@ -360,6 +363,16 @@ impl ParquetScan {
     /// The opened Parquet file being read.
     pub fn file(&self) -> &ParquetFile {
         &self.file
+    }
+
+    /// Runtime adaptive feedback gathered so far across completed row groups.
+    ///
+    /// Pass a clone to
+    /// [`ScanOptions::with_adaptive_feedback`](crate::ScanOptions::with_adaptive_feedback)
+    /// when opening subsequent files of the same query, or combine snapshots
+    /// from concurrent file scans with [`AdaptiveFeedback::merge`].
+    pub fn adaptive_feedback(&self) -> &AdaptiveFeedback {
+        &self.adaptive
     }
 
     /// Appends to `out` the requests made since the last call.

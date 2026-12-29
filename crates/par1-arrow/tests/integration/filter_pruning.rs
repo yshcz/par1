@@ -6399,3 +6399,278 @@ fn dynamic_filter_null_allowed_topk_nulls_first_end_to_end() {
         );
     }
 }
+
+#[test]
+fn adaptive_feedback_cross_file_handoff_preserves_order_and_resets_bumped_dynamic() {
+    use par1_arrow::writer::{StatisticsLevel as WStats, WriteOptions as WOpts};
+
+    // File with:
+    //   - `i` (Int32 PLAIN, smaller): filter drops 0% of rows
+    //   - `s` (Utf8 PLAIN, larger): filter drops 95% of rows
+    //   - `d` (Int32 PLAIN, dynamic): gen 0 drops 0%, gen 1 drops 100%
+    //   - `payload` (Int32)
+    let n = 256usize;
+    let schema = schema_of(vec![
+        Field::new("i", DataType::Int32, false),
+        Field::new("s", DataType::Utf8, false),
+        Field::new("d", DataType::Int32, false),
+        Field::new("payload", DataType::Int32, false),
+    ]);
+    let i_col: Int32Array = (0..n as i32).collect();
+    let s_col: StringArray = (0..n)
+        .map(|row| {
+            Some(if row % 20 == 0 {
+                "hit"
+            } else {
+                "miss-long-value"
+            })
+        })
+        .collect();
+    let d_col: Int32Array = (0..n as i32).collect();
+    let payload: Int32Array = (0..n as i32).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(i_col),
+            Arc::new(s_col),
+            Arc::new(d_col),
+            Arc::new(payload),
+        ],
+    )
+    .unwrap();
+    let bytes = write_par1_rgs_with_props(
+        &[batch],
+        WOpts::new()
+            .with_dictionary(false)
+            .with_statistics(WStats::None)
+            .with_max_row_group_rows(Some(n)),
+    );
+    let meta = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    let run_scan = |opts: ScanOptions| {
+        let mut scan = meta.scan(opts).unwrap();
+        let mut rows = 0usize;
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => rows += b.num_rows(),
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::NeedIo => answer_io(&mut scan, &bytes),
+                ScanPoll::Finished => break,
+            }
+        }
+        (rows, scan.adaptive_feedback().clone())
+    };
+
+    // 1. Cross-file handoff preserves learned filter order on File 2 RG 0 window 0.
+    //    Use two Column filters on `i` (smaller -> cold first) and `s` (larger ->
+    //    cold second) so execution order and input row counts are observable.
+    struct RecordingHook {
+        tag: &'static str,
+        trace: Arc<Mutex<Vec<&'static str>>>,
+        rows_seen: Arc<AtomicU64>,
+        predicate: fn(&dyn Array) -> BooleanArray,
+    }
+    impl ArrayFilter for RecordingHook {
+        fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
+            self.trace.lock().unwrap().push(self.tag);
+            self.rows_seen
+                .fetch_add(values.len() as u64, Ordering::SeqCst);
+            Ok((self.predicate)(values))
+        }
+    }
+    let make_hook_opts =
+        |trace: Arc<Mutex<Vec<&'static str>>>, i_seen: Arc<AtomicU64>, s_seen: Arc<AtomicU64>| {
+            ScanOptions::new()
+                .with_columns(Columns::names(["payload"]))
+                .with_batch_size(n)
+                .with_window_bytes(1024 * 1024)
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter_order(FilterOrder::Adaptive)
+                .with_filter(Filter::Column {
+                    column: ColumnSelector::Name("i".into()),
+                    filter: Arc::new(RecordingHook {
+                        tag: "i",
+                        trace: Arc::clone(&trace),
+                        rows_seen: i_seen,
+                        predicate: |arr| BooleanArray::from(vec![true; arr.len()]),
+                    }),
+                })
+                .with_filter(Filter::Column {
+                    column: ColumnSelector::Name("s".into()),
+                    filter: Arc::new(RecordingHook {
+                        tag: "s",
+                        trace,
+                        rows_seen: s_seen,
+                        predicate: |arr| {
+                            let s = arr.as_any().downcast_ref::<StringArray>().unwrap();
+                            (0..s.len())
+                                .map(|idx| Some(s.value(idx) == "hit"))
+                                .collect()
+                        },
+                    }),
+                })
+        };
+
+    // Cold File 1: smaller `i` runs BEFORE larger `s`.
+    let t1 = Arc::new(Mutex::new(Vec::new()));
+    let i_seen1 = Arc::new(AtomicU64::new(0));
+    let s_seen1 = Arc::new(AtomicU64::new(0));
+    let (rows1, fb1) = run_scan(make_hook_opts(
+        Arc::clone(&t1),
+        Arc::clone(&i_seen1),
+        Arc::clone(&s_seen1),
+    ));
+    assert_eq!(rows1, 13);
+    assert_eq!(*t1.lock().unwrap(), vec!["i", "s"]);
+    assert_eq!(i_seen1.load(Ordering::SeqCst), n as u64);
+    assert_eq!(s_seen1.load(Ordering::SeqCst), n as u64);
+    assert_eq!(fb1.filter_count(), 2);
+
+    // Warm File 2 via Arrow ScanOptions::with_adaptive_feedback: selective `s`
+    // runs FIRST on window 0, so `i` sees only the 13 surviving rows!
+    let t2 = Arc::new(Mutex::new(Vec::new()));
+    let i_seen2 = Arc::new(AtomicU64::new(0));
+    let s_seen2 = Arc::new(AtomicU64::new(0));
+    let (rows2, _) = run_scan(
+        make_hook_opts(Arc::clone(&t2), Arc::clone(&i_seen2), Arc::clone(&s_seen2))
+            .with_adaptive_feedback(fb1),
+    );
+    assert_eq!(rows2, 13);
+    assert_eq!(*t2.lock().unwrap(), vec!["s", "i"]);
+    assert_eq!(s_seen2.load(Ordering::SeqCst), n as u64);
+    assert_eq!(
+        i_seen2.load(Ordering::SeqCst),
+        13,
+        "learned order from file 1 must run selective filter first on file 2 window 0"
+    );
+
+    // Also verify ParquetReader::adaptive_feedback captures feedback cleanly
+    // for structured predicates.
+    let f0_int_noop = Filter::pred(
+        ColumnSelector::Name("i".into()),
+        Predicate::Range {
+            lower: Some((ScalarValue::Int32(0), true)),
+            upper: None,
+        },
+    );
+    let f1_str_selective = Filter::pred(
+        ColumnSelector::Name("s".into()),
+        Predicate::Eq(sv_str("hit")),
+    );
+    let mut reader = meta
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["payload"]))
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(f0_int_noop)
+                .with_filter(f1_str_selective),
+        )
+        .unwrap()
+        .into_reader(bytes.clone());
+    let reader_rows: usize = reader.by_ref().map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(reader_rows, 13);
+    let reader_fb = reader.adaptive_feedback().clone();
+    assert_eq!(reader_fb.filter_count(), 2);
+    assert_eq!(reader_fb.row_group_hit_rate(), Some(1.0));
+
+    // 2. Dynamic filter generation bump between File 1 and File 2 resets ONLY
+    //    the bumped dynamic filter while preserving sibling filter feedback and
+    //    file-level ratios.
+    let hook_calls = Arc::new(AtomicU64::new(0));
+    struct CountingHook(Arc<AtomicU64>);
+    impl ArrayFilter for CountingHook {
+        fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let ints = values.as_any().downcast_ref::<Int32Array>().unwrap();
+            Ok((0..ints.len())
+                .map(|idx| Some(ints.value(idx) >= 128))
+                .collect())
+        }
+    }
+
+    let dyn_src = MutableDynamicFilter::new(Some(Predicate::Range {
+        lower: Some((ScalarValue::Int32(0), true)),
+        upper: None,
+    }));
+    let dyn_opts = ScanOptions::new()
+        .with_columns(Columns::names(["payload"]))
+        .with_batch_size(n)
+        .with_window_bytes(1024 * 1024)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_filter_order(FilterOrder::Adaptive)
+        .with_filter(Filter::Column {
+            column: ColumnSelector::Name("i".into()),
+            filter: Arc::new(CountingHook(Arc::clone(&hook_calls))),
+        })
+        .with_filter(Filter::dynamic(
+            ColumnSelector::Name("d".into()),
+            Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
+        ));
+
+    // File 1: hook (filter 0) drops 50% -> Bucket 0; dynamic (filter 1) drops
+    // 0% -> pushed to Bucket 2 behind hook.
+    let (d_rows1, dyn_fb) = run_scan(dyn_opts.clone());
+    assert_eq!(d_rows1, 128);
+    assert_eq!(dyn_fb.row_group_hit_rate(), Some(1.0));
+    let expected_surv = dyn_fb.survival_ratio();
+    assert!(expected_surv.is_some());
+
+    // Bump dynamic filter generation 0 -> 1 (now drops 100% of rows) before
+    // constructing File 2. Verify survival_ratio and row_group_hit_rate
+    // survive construction intact, and hook's prior stats are NOT wiped by
+    // dynamic's bump!
+    dyn_src.set(Some(Predicate::Eq(ScalarValue::Int32(9999))));
+    let dec_after_bump = meta.scan(dyn_opts.with_adaptive_feedback(dyn_fb)).unwrap();
+    assert_eq!(
+        dec_after_bump.adaptive_feedback().row_group_hit_rate(),
+        Some(1.0)
+    );
+    assert_eq!(
+        dec_after_bump.adaptive_feedback().survival_ratio(),
+        expected_surv
+    );
+    // Sibling filter 0 (hook) still retains feedback, so filter_count remains 2.
+    assert_eq!(dec_after_bump.adaptive_feedback().filter_count(), 2);
+
+    // Repeat with hook dropping 0% on File 1 (Bucket 2) and dynamic dropping 0%
+    // on File 1 (Bucket 2), then bump dynamic -> dynamic resets to Bucket 1 and
+    // runs BEFORE hook on File 2 window 0, short-circuiting hook to 0 calls!
+    let hook0_calls = Arc::new(AtomicU64::new(0));
+    struct PassAllHook(Arc<AtomicU64>);
+    impl ArrayFilter for PassAllHook {
+        fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(BooleanArray::from(vec![true; values.len()]))
+        }
+    }
+    let dyn_src2 = MutableDynamicFilter::new(Some(Predicate::Range {
+        lower: Some((ScalarValue::Int32(0), true)),
+        upper: None,
+    }));
+    let dyn_opts2 = ScanOptions::new()
+        .with_columns(Columns::names(["payload"]))
+        .with_batch_size(n)
+        .with_window_bytes(1024 * 1024)
+        .with_pruning(PruningOptions::DECODE_ONLY)
+        .with_filter_order(FilterOrder::Adaptive)
+        .with_filter(Filter::Column {
+            column: ColumnSelector::Name("i".into()),
+            filter: Arc::new(PassAllHook(Arc::clone(&hook0_calls))),
+        })
+        .with_filter(Filter::dynamic(
+            ColumnSelector::Name("d".into()),
+            Arc::clone(&dyn_src2) as Arc<dyn DynamicFilter>,
+        ));
+    let (p_rows1, dyn_fb2) = run_scan(dyn_opts2.clone());
+    assert_eq!(p_rows1, n);
+    hook0_calls.store(0, Ordering::SeqCst);
+
+    dyn_src2.set(Some(Predicate::Eq(ScalarValue::Int32(9999))));
+    let (p_rows2, _) = run_scan(dyn_opts2.with_adaptive_feedback(dyn_fb2));
+    assert_eq!(p_rows2, 0);
+    assert_eq!(
+        hook0_calls.load(Ordering::SeqCst),
+        0,
+        "bumped dynamic filter must reset to Bucket 1 ahead of Bucket 2 hook on file 2"
+    );
+}

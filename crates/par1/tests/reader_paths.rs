@@ -32,7 +32,7 @@ macro_rules! check_module_paths {
         None::<driver::AsyncParquetReader<Box<dyn reader::AsyncReadAt>>>;
 
     same_types!(reader, scan;
-        MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, SkipReason,
+        AdaptiveFeedback, MemoryUsage, ParquetScan, ScanMetrics, ScanOptions, SkipReason,
     );
     let _: Option<reader::ScanPoll<()>> = None::<scan::ScanPoll<()>>;
 
@@ -102,14 +102,15 @@ fn native_reader_module_paths() {
 #[test]
 fn reader_root_paths() {
     same_types!(par1, reader;
-        BloomFilterLoader, ColumnCondition, ColumnSelector, Columns, DynamicCondition,
-        DynamicSnapshot, FetchId, FetchPolicy, FieldMatching, Filter, FilterOrder, FloatCompareMode,
-        FooterMode, FooterOptions, GroupRows, IndexErrorPolicy, IoBudget, IoFetch, IoHints,
-        IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
-        PageIndexKind, PageIndexLoader, PageIndexPolicy, ParquetError, ParquetFile, ParquetFooter,
-        ParquetScan, Predicate, PredicateSemantics, PruningOptions, RangeKind, RequestId, Rows,
-        RowsBuilder, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions, SkipReason,
-        SparsePageIndex, StatisticsTrustPolicy, StringCompareMode, Utf8Mode, VirtualColumn,
+        AdaptiveFeedback, BloomFilterLoader, ColumnCondition, ColumnSelector, Columns,
+        DynamicCondition, DynamicSnapshot, FetchId, FetchPolicy, FieldMatching, Filter,
+        FilterOrder, FloatCompareMode, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,
+        IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
+        MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy, ParquetError,
+        ParquetFile, ParquetFooter, ParquetScan, Predicate, PredicateSemantics, PruningOptions,
+        RangeKind, RequestId, Rows, RowsBuilder, ScalarValue, ScanMetrics, ScanOptions,
+        SchemaOptions, SkipReason, SparsePageIndex, StatisticsTrustPolicy, StringCompareMode,
+        Utf8Mode, VirtualColumn,
     );
     let _: fn(&'static str) -> par1::ColumnSelector = par1::col;
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;

@@ -12,7 +12,7 @@ use super::dispatch::SyncDispatcher;
 use crate::file::{ParquetFile, ParquetFooter};
 use crate::io::{IoBudget, IoHints, ReadAt};
 use crate::metadata::MetadataLoader;
-use crate::scan::{ParquetScan, ScanMetrics, ScanOptions, ScanPoll};
+use crate::scan::{AdaptiveFeedback, ParquetScan, ScanMetrics, ScanOptions, ScanPoll};
 use crate::settings::{FooterOptions, OpenOptions};
 
 fn open_metadata_sync<R: ReadAt + ?Sized, T>(
@@ -178,6 +178,11 @@ impl<R: ReadAt + ?Sized> ParquetReader<R> {
     /// The counters of the scan so far.
     pub fn metrics(&self) -> ScanMetrics {
         self.scan.metrics()
+    }
+
+    /// Runtime adaptive feedback gathered so far across completed row groups.
+    pub fn adaptive_feedback(&self) -> &AdaptiveFeedback {
+        self.scan.adaptive_feedback()
     }
 }
 
