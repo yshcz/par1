@@ -145,21 +145,18 @@ fn filters_take_evaluators_and_closures() {
             column: ColumnSelector::Path(vec!["a".into(), "b.c".into()]),
             filter: Arc::new(Lowercase),
         },
-        Filter::Dynamic {
-            column: ColumnSelector::FieldId(3),
-            source: Arc::new(Bound(7)),
-        },
+        Filter::dynamic(ColumnSelector::FieldId(3), Arc::new(Bound(7))),
         Filter::Batch {
             columns: Columns::leaves([0, 2]),
             filter: Arc::new(|batch: &RecordBatch| {
                 Ok(BooleanArray::from(vec![false; batch.num_rows()]))
             }),
         },
-        Filter::Pred {
-            column: ColumnSelector::Leaf(1),
-            pred: Predicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
-            null_allowed: true,
-        },
+        Filter::pred(
+            ColumnSelector::Leaf(1),
+            Predicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
+        )
+        .or_null(),
     ];
     // Shared with another thread.
     let moved = filters.clone();

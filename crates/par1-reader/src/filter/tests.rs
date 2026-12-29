@@ -168,16 +168,12 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs = FilterPlan::compile(
         &ctx,
         &[
-            Filter::Pred {
-                column: ColumnSelector::Name("u".into()),
-                pred: Predicate::IsNull,
-                null_allowed: false,
-            },
-            Filter::Pred {
-                column: ColumnSelector::Name("u".into()),
-                pred: Predicate::Eq(ScalarValue::Int32(7)),
-                null_allowed: true,
-            },
+            Filter::pred(ColumnSelector::Name("u".into()), Predicate::IsNull),
+            Filter::pred(
+                ColumnSelector::Name("u".into()),
+                Predicate::Eq(ScalarValue::Int32(7)),
+            )
+            .or_null(),
         ],
         FilterOrder::Adaptive,
     )
@@ -191,16 +187,11 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs_contra = FilterPlan::compile(
         &ctx,
         &[
-            Filter::Pred {
-                column: ColumnSelector::Name("u".into()),
-                pred: Predicate::IsNull,
-                null_allowed: false,
-            },
-            Filter::Pred {
-                column: ColumnSelector::Name("u".into()),
-                pred: Predicate::Eq(ScalarValue::Int32(7)),
-                null_allowed: false,
-            },
+            Filter::pred(ColumnSelector::Name("u".into()), Predicate::IsNull),
+            Filter::pred(
+                ColumnSelector::Name("u".into()),
+                Predicate::Eq(ScalarValue::Int32(7)),
+            ),
         ],
         FilterOrder::Adaptive,
     )
@@ -1153,11 +1144,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
 
     // All three single-column filter variants reject repeated leaves via FilterPlan::compile.
     for filter in [
-        Filter::Pred {
-            column: ColumnSelector::Leaf(0),
-            pred: Predicate::IsNull,
-            null_allowed: false,
-        },
+        Filter::pred(ColumnSelector::Leaf(0), Predicate::IsNull),
         Filter::Column {
             column: ColumnSelector::Leaf(0),
             filter: Arc::new(Mod2Eval {
@@ -1165,13 +1152,13 @@ fn repeated_leaf_and_invalid_targets_rejected() {
                 wrong_len: false,
             }),
         },
-        Filter::Dynamic {
-            column: ColumnSelector::Leaf(0),
-            source: Arc::new(StubDynamic {
+        Filter::dynamic(
+            ColumnSelector::Leaf(0),
+            Arc::new(StubDynamic {
                 gen_num: AtomicU64::new(0),
                 pred: None,
             }),
-        },
+        ),
     ] {
         let err = FilterPlan::compile(&ctx, &[filter], FilterOrder::Adaptive).unwrap_err();
         assert!(matches!(
@@ -1202,11 +1189,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     ] {
         let err = FilterPlan::compile(
             &i32_ctx,
-            &[Filter::Pred {
-                column: ColumnSelector::Name("n".into()),
-                pred: bad_pred,
-                null_allowed: false,
-            }],
+            &[Filter::pred(ColumnSelector::Name("n".into()), bad_pred)],
             FilterOrder::Adaptive,
         )
         .unwrap_err();
@@ -1394,15 +1377,11 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
                 columns: Columns::names(["x"]),
                 filter: Arc::new(batch_ok),
             },
-            Filter::Pred {
-                column: ColumnSelector::Name("x".into()),
-                pred: Predicate::IsNotNull,
-                null_allowed: false,
-            },
-            Filter::Dynamic {
-                column: ColumnSelector::Name("x".into()),
-                source: Arc::clone(&dyn_source) as Arc<dyn DynamicFilter>,
-            },
+            Filter::pred(ColumnSelector::Name("x".into()), Predicate::IsNotNull),
+            Filter::dynamic(
+                ColumnSelector::Name("x".into()),
+                Arc::clone(&dyn_source) as Arc<dyn DynamicFilter>,
+            ),
             Filter::Column {
                 column: ColumnSelector::Name("x".into()),
                 filter: Arc::new(Mod2Eval {
@@ -2360,27 +2339,23 @@ fn column_condition_converts_to_filter() {
     let cond = col("age").ge(18i32);
     let filter: Filter = cond.into();
     match filter {
-        Filter::Pred {
-            column,
-            pred,
-            null_allowed,
-        } => {
-            assert_eq!(column, ColumnSelector::Name("age".into()));
+        Filter::Pred(cond) => {
+            assert_eq!(cond.column, ColumnSelector::Name("age".into()));
             assert_eq!(
-                pred,
+                cond.pred,
                 Predicate::Range {
                     lower: Some((ScalarValue::Int32(18), true)),
                     upper: None,
                 }
             );
-            assert!(!null_allowed);
+            assert!(!cond.null_allowed);
         }
         other => panic!("expected Filter::Pred, got {other:?}"),
     }
 
     let nullable: Filter = col("age").ge(18i32).or_null().into();
     match nullable {
-        Filter::Pred { null_allowed, .. } => assert!(null_allowed),
+        Filter::Pred(cond) => assert!(cond.null_allowed),
         other => panic!("expected Filter::Pred, got {other:?}"),
     }
 }
@@ -3325,10 +3300,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     let dyn_and_col = FilterPlan::compile(
         &ctl,
         &[
-            Filter::Dynamic {
-                column: col("row_id"),
-                source: Arc::new(EmptyDyn),
-            },
+            Filter::dynamic(col("row_id"), Arc::new(EmptyDyn)),
             Filter::Column {
                 column: row_group_index(),
                 filter: Arc::new(|c: &IrColumn, _ty: &IrType| {

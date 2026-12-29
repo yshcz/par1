@@ -1122,10 +1122,10 @@ fn composition_plan_mutation_equivalence_native_drivers() {
                             .with_filter(col("grp").ge(4i64))
                             .with_filter(row_number().between(2i64, 48i64))
                             .with_filter(row_group_index().is_in([0i64, 1, 2]))
-                            .with_filter(Filter::Dynamic {
-                                column: row_number(),
-                                source: Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
-                            })
+                            .with_filter(Filter::dynamic(
+                                row_number(),
+                                Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                            ))
                             .with_filter(Filter::Column {
                                 column: row_number(),
                                 filter: Arc::new(ModColHook(3)),
@@ -1413,10 +1413,7 @@ fn composition_plan_mutation_corrupt_and_overflow_emit_zero_wrong_rows() {
             ("static_virtual_pred", row_number().ge(0_i64).into()),
             (
                 "dynamic_virtual",
-                Filter::Dynamic {
-                    column: row_number(),
-                    source: Arc::new(PassAllRnDyn),
-                },
+                Filter::dynamic(row_number(), Arc::new(PassAllRnDyn)),
             ),
             (
                 "opaque_virtual_col",

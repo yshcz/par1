@@ -136,57 +136,40 @@ impl Pred {
     fn to_par1_filter(self) -> Filter {
         let column = ColumnSelector::Name(self.column().to_owned());
         match self {
-            Self::EqI16(_, v) => Filter::Pred {
+            Self::EqI16(_, v) => {
+                Filter::pred(column, Predicate::Eq(ScalarValue::Int32(i32::from(v))))
+            }
+            Self::NeqI16(_, v) => {
+                Filter::pred(column, Predicate::NotEq(ScalarValue::Int32(i32::from(v))))
+            }
+            Self::InI16(_, a, b) => Filter::pred(
                 column,
-                pred: Predicate::Eq(ScalarValue::Int32(i32::from(v))),
-                null_allowed: false,
-            },
-            Self::NeqI16(_, v) => Filter::Pred {
-                column,
-                pred: Predicate::NotEq(ScalarValue::Int32(i32::from(v))),
-                null_allowed: false,
-            },
-            Self::InI16(_, a, b) => Filter::Pred {
-                column,
-                pred: Predicate::In(Arc::from([
+                Predicate::In(Arc::from([
                     ScalarValue::Int32(i32::from(a)),
                     ScalarValue::Int32(i32::from(b)),
                 ])),
-                null_allowed: false,
-            },
-            Self::EqI32(_, v) => Filter::Pred {
+            ),
+            Self::EqI32(_, v) => Filter::pred(column, Predicate::Eq(ScalarValue::Int32(v))),
+            Self::EqI64(_, v) => Filter::pred(column, Predicate::Eq(ScalarValue::Int64(v))),
+            Self::NotEmpty(_) => {
+                Filter::pred(column, Predicate::NotEq(ScalarValue::Bytes(Bytes::new())))
+            }
+            Self::Like(_, pat) => Filter::pred(
                 column,
-                pred: Predicate::Eq(ScalarValue::Int32(v)),
-                null_allowed: false,
-            },
-            Self::EqI64(_, v) => Filter::Pred {
-                column,
-                pred: Predicate::Eq(ScalarValue::Int64(v)),
-                null_allowed: false,
-            },
-            Self::NotEmpty(_) => Filter::Pred {
-                column,
-                pred: Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
-                null_allowed: false,
-            },
-            Self::Like(_, pat) => Filter::Pred {
-                column,
-                pred: Predicate::Like {
+                Predicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: false,
                 },
-                null_allowed: false,
-            },
-            Self::NotLike(_, pat) => Filter::Pred {
+            ),
+            Self::NotLike(_, pat) => Filter::pred(
                 column,
-                pred: Predicate::Like {
+                Predicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: true,
                 },
-                null_allowed: false,
-            },
+            ),
         }
     }
 }

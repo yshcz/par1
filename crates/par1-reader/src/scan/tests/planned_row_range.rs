@@ -522,10 +522,10 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
                 .with_io_hints(IoHints::REMOTE)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_filter(col("id").ge(0_i64))
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
-                }),
+                .with_filter(Filter::dynamic(
+                    row_number(),
+                    Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                )),
         )
         .unwrap();
 
@@ -712,10 +712,10 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_io_hints(IoHints::REMOTE)
                     .with_pruning(pruning)
-                    .with_filter(Filter::Dynamic {
-                        column: row_number(),
-                        source: Arc::clone(&dyn_idle) as Arc<dyn DynamicFilter>,
-                    }),
+                    .with_filter(Filter::dynamic(
+                        row_number(),
+                        Arc::clone(&dyn_idle) as Arc<dyn DynamicFilter>,
+                    )),
             )
             .unwrap();
         assert_eq!(scan_idle.planned_row_range().unwrap(), Some(0..512));
@@ -739,10 +739,10 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_io_hints(IoHints::REMOTE)
                     .with_pruning(pruning)
-                    .with_filter(Filter::Dynamic {
-                        column: row_number(),
-                        source: Arc::clone(&dyn_payload) as Arc<dyn DynamicFilter>,
-                    }),
+                    .with_filter(Filter::dynamic(
+                        row_number(),
+                        Arc::clone(&dyn_payload) as Arc<dyn DynamicFilter>,
+                    )),
             )
             .unwrap();
         assert!(matches!(
@@ -792,10 +792,10 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_io_hints(IoHints::REMOTE)
                     .with_pruning(pruning)
-                    .with_filter(Filter::Dynamic {
-                        column: row_number(),
-                        source: Arc::clone(&dyn_filter_wait) as Arc<dyn DynamicFilter>,
-                    })
+                    .with_filter(Filter::dynamic(
+                        row_number(),
+                        Arc::clone(&dyn_filter_wait) as Arc<dyn DynamicFilter>,
+                    ))
                     .with_filter(col("k").ge(0_i64)),
             )
             .unwrap();
@@ -843,10 +843,10 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_io_hints(IoHints::REMOTE)
                     .with_pruning(pruning)
-                    .with_filter(Filter::Dynamic {
-                        column: row_number(),
-                        source: Arc::clone(&dyn_after_b0) as Arc<dyn DynamicFilter>,
-                    }),
+                    .with_filter(Filter::dynamic(
+                        row_number(),
+                        Arc::clone(&dyn_after_b0) as Arc<dyn DynamicFilter>,
+                    )),
             )
             .unwrap();
         let mut reqs = Vec::new();

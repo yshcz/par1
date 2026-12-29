@@ -286,15 +286,15 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk, ColumnFilter, Columns,
-    CompiledCondition, DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder, FooterMode,
-    FooterOptions, GroupRows, IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch, IoIntent,
-    IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind,
-    PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader,
-    ParquetScan, PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder, ScanMetrics,
-    ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex,
-    StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
-    geography_bbox_may_intersect, geometry_bbox_may_intersect, prune_row_groups_by_bbox,
-    row_group_may_match_bbox,
+    CompiledCondition, DynamicCondition, DynamicFilter, FetchId, FetchPolicy, Filter, FilterOrder,
+    FooterMode, FooterOptions, GroupRows, IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch,
+    IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader, OpenOptions,
+    PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter,
+    ParquetReader, ParquetScan, PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder,
+    ScanMetrics, ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex, SkipReason,
+    SparsePageIndex, StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn,
+    check_bloom_filter, geography_bbox_may_intersect, geometry_bbox_may_intersect,
+    prune_row_groups_by_bbox, row_group_may_match_bbox,
 };
 
 #[cfg(all(test, feature = "writer"))]
@@ -482,6 +482,7 @@ mod reader_tests {
         let _: fn(O, Rows) -> O = O::with_rows;
         let _: fn(O, Filter) -> O = O::with_filter;
         let _: fn(O, ColumnCondition) -> O = O::with_filter;
+        let _: fn(O, DynamicCondition) -> O = O::with_filter;
         let _: fn(O, FilterOrder) -> O = O::with_filter_order;
         let _: fn(O, PruningOptions) -> O = O::with_pruning;
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
@@ -535,7 +536,7 @@ mod reader_tests {
         let _: fn() -> ColumnSelector = row_number;
         let _: fn() -> ColumnSelector = row_group_index;
         let _: Option<(&dyn ColumnFilter, &dyn BatchFilter)> = None;
-        let _: Option<(&dyn DynamicFilter, &dyn PageIndexProvider)> = None;
+        let _: Option<(&dyn DynamicFilter, DynamicCondition, &dyn PageIndexProvider)> = None;
         type IndexTargets<'a> = &'a [(usize, usize, PageIndexKind)];
         let _: fn(&ParquetFile, IndexTargets, IndexErrorPolicy) -> Result<PageIndexLoader> =
             ParquetFile::page_index_loader;

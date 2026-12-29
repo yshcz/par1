@@ -932,29 +932,19 @@ impl RefFilter {
                 col_name,
                 op,
                 null_allowed,
-            } => Filter::Pred {
-                column: col(*col_name),
-                pred: op.to_predicate(),
-                null_allowed: *null_allowed,
-            },
+            } => Filter::pred(col(*col_name), op.to_predicate()).with_null_allowed(*null_allowed),
             Self::PhysStr {
                 col_name,
                 op,
                 null_allowed,
-            } => Filter::Pred {
-                column: col(*col_name),
-                pred: op.to_predicate(),
-                null_allowed: *null_allowed,
-            },
+            } => Filter::pred(col(*col_name), op.to_predicate()).with_null_allowed(*null_allowed),
             Self::VirtPred {
                 target,
                 op,
                 null_allowed,
-            } => Filter::Pred {
-                column: target.selector(),
-                pred: op.to_predicate(),
-                null_allowed: *null_allowed,
-            },
+            } => {
+                Filter::pred(target.selector(), op.to_predicate()).with_null_allowed(*null_allowed)
+            }
             Self::PhysColumnMod {
                 col_name,
                 modulus,
@@ -3082,10 +3072,10 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
             ScanOptions::new()
                 .with_columns(Columns::names(["k", "blob_a", "blob_b"]))
                 .with_virtual_columns(vec![VirtualColumn::row_number("rn")])
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: Arc::clone(&dyn_pred) as Arc<dyn DynamicFilter>,
-                })
+                .with_filter(Filter::dynamic(
+                    row_number(),
+                    Arc::clone(&dyn_pred) as Arc<dyn DynamicFilter>,
+                ))
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_io_hints(hints)
                 .with_prefetch_bytes(0)
@@ -3255,10 +3245,10 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
         ScanOptions::new()
             .with_columns(Columns::names(["k"]))
             .with_virtual_columns(vec![VirtualColumn::row_number_with_offset("rn_s", 10_000)])
-            .with_filter(Filter::Dynamic {
-                column: col("rn_s"),
-                source: Arc::clone(&shifted_dyn) as Arc<dyn DynamicFilter>,
-            })
+            .with_filter(Filter::dynamic(
+                col("rn_s"),
+                Arc::clone(&shifted_dyn) as Arc<dyn DynamicFilter>,
+            ))
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_io_hints(hints)
     };
@@ -3313,10 +3303,10 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
             ScanOptions::new()
                 .with_columns(Columns::names(["blob_a"]))
                 .with_virtual_columns(vec![VirtualColumn::row_number("rn")])
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: Arc::clone(&none_to_empty) as Arc<dyn DynamicFilter>,
-                })
+                .with_filter(Filter::dynamic(
+                    row_number(),
+                    Arc::clone(&none_to_empty) as Arc<dyn DynamicFilter>,
+                ))
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_io_hints(hints)
                 .with_prefetch_bytes(0)
@@ -3877,10 +3867,10 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
                 ScanOptions::new()
                     .with_columns(Columns::names(["id"]))
                     .with_rows(Rows::exclude_ranges([10..20, 27..112]))
-                    .with_filter(Filter::Dynamic {
-                        column: row_number(),
-                        source: dyn_disjoint_pred as Arc<dyn DynamicFilter>,
-                    }),
+                    .with_filter(Filter::dynamic(
+                        row_number(),
+                        dyn_disjoint_pred as Arc<dyn DynamicFilter>,
+                    )),
             )
             .unwrap();
         assert_eq!(dyn_disjoint.planned_row_range().unwrap(), None);
@@ -3980,10 +3970,7 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
         ("pred_col_id", Filter::from(col("id").eq(0i64))),
         (
             "dynamic_col_id",
-            Filter::Dynamic {
-                column: col("id"),
-                source: Arc::clone(&dummy_dyn) as Arc<dyn DynamicFilter>,
-            },
+            Filter::dynamic(col("id"), Arc::clone(&dummy_dyn) as Arc<dyn DynamicFilter>),
         ),
         (
             "column_hook_col_id",
@@ -4059,10 +4046,7 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
         ("dup_pred", Filter::from(col("v").eq(0i64))),
         (
             "dup_dynamic",
-            Filter::Dynamic {
-                column: col("v"),
-                source: Arc::clone(&dummy_dyn) as Arc<dyn DynamicFilter>,
-            },
+            Filter::dynamic(col("v"), Arc::clone(&dummy_dyn) as Arc<dyn DynamicFilter>),
         ),
         (
             "dup_column",
@@ -4154,10 +4138,10 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
             ScanOptions::new()
                 .with_columns(Columns::None)
                 .with_virtual_columns(vec![VirtualColumn::row_number("rn")])
-                .with_filter(Filter::Dynamic {
-                    column: row_number(),
-                    source: bad_dyn as Arc<dyn DynamicFilter>,
-                }),
+                .with_filter(Filter::dynamic(
+                    row_number(),
+                    bad_dyn as Arc<dyn DynamicFilter>,
+                )),
         )
         .unwrap();
     let dyn_err = bad_dyn_scan.poll_batch().unwrap_err();

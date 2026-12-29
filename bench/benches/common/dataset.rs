@@ -182,11 +182,7 @@ impl Pred {
                 Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(s.as_bytes())))
             }
         };
-        Filter::Pred {
-            column: ColumnSelector::Name(self.column().to_owned()),
-            pred,
-            null_allowed: false,
-        }
+        Filter::pred(ColumnSelector::Name(self.column().to_owned()), pred)
     }
 }
 

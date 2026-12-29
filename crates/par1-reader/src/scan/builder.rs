@@ -1245,30 +1245,27 @@ mod tests {
         let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
         let options = ScanOptions::new()
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
-                pred: Predicate::Range {
+            .with_filter(Filter::pred(
+                ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
+                Predicate::Range {
                     lower: Some((ScalarValue::Float32(-10.0), true)),
                     upper: None,
                 },
-                null_allowed: false,
-            })
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
-                pred: Predicate::Range {
+            ))
+            .with_filter(Filter::pred(
+                ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
+                Predicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float32(30.0), true)),
                 },
-                null_allowed: false,
-            })
-            .with_filter(Filter::Pred {
-                column: ColumnSelector::Path(vec!["bbox".into(), "ymin".into()]),
-                pred: Predicate::Range {
+            ))
+            .with_filter(Filter::pred(
+                ColumnSelector::Path(vec!["bbox".into(), "ymin".into()]),
+                Predicate::Range {
                     lower: Some((ScalarValue::Float32(0.0), true)),
                     upper: None,
                 },
-                null_allowed: false,
-            });
+            ));
         let builder = ScanBuilder {
             file: meta,
             settings: options.settings,

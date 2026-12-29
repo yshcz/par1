@@ -419,8 +419,8 @@ mod integration {
         ]);
         let lowered = lower_filter_expr(&leaf_expr, &file, &[]).unwrap();
         assert_eq!(lowered.len(), 2);
-        assert!(matches!(lowered[0], Filter::Pred { .. }));
-        assert!(matches!(lowered[1], Filter::Pred { .. }));
+        assert!(matches!(lowered[0], Filter::Pred(_)));
+        assert!(matches!(lowered[1], Filter::Pred(_)));
         assert_eq!(run_query(&bytes, &file, &leaf_expr), vec![1, 4]);
 
         // Double negation / singleton Or still unwrap for native Filter::Pred pushdown.
@@ -433,7 +433,7 @@ mod integration {
         assert!(
             lowered_unwrapped
                 .iter()
-                .all(|f| matches!(f, Filter::Pred { .. }))
+                .all(|f| matches!(f, Filter::Pred(_)))
         );
         assert_eq!(run_query(&bytes, &file, &unwrapped), vec![1]);
 
@@ -457,7 +457,7 @@ mod integration {
         ] {
             let lowered_false = lower_filter_expr(&always_false, &file, &[]).unwrap();
             assert_eq!(lowered_false.len(), 1);
-            assert!(matches!(lowered_false[0], Filter::Pred { .. }));
+            assert!(matches!(lowered_false[0], Filter::Pred(_)));
             assert_eq!(run_query(&bytes, &file, &always_false), Vec::<i64>::new());
         }
 
@@ -893,7 +893,7 @@ mod integration {
 
         // Pushdown IsNull on Geometry and residual NOT(Eq(WKB)) on Geography.
         let is_null_filters = fs.lower(&col("geom").is_null().into()).unwrap();
-        assert!(matches!(is_null_filters.as_slice(), [Filter::Pred { .. }]));
+        assert!(matches!(is_null_filters.as_slice(), [Filter::Pred(_)]));
         let mut null_ids = Vec::new();
         let mut opts = ScanOptions::new().with_columns(Columns::names(["id"]));
         for f in is_null_filters {
@@ -924,7 +924,7 @@ mod integration {
         let bbox_filters = fs
             .lower(&col("geom").bbox_intersects(box_a).into())
             .unwrap();
-        assert!(matches!(bbox_filters.as_slice(), [Filter::Pred { .. }]));
+        assert!(matches!(bbox_filters.as_slice(), [Filter::Pred(_)]));
         let mut opts_bbox = ScanOptions::new().with_columns(Columns::names(["id"]));
         for f in bbox_filters {
             opts_bbox = opts_bbox.with_filter(f);
@@ -1072,7 +1072,7 @@ mod integration {
             let geom_filters = fs
                 .lower(&col("geom").bbox_intersects(box_a).into())
                 .unwrap();
-            assert!(matches!(geom_filters.as_slice(), [Filter::Pred { .. }]));
+            assert!(matches!(geom_filters.as_slice(), [Filter::Pred(_)]));
             let opts = ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_filters(geom_filters);

@@ -13,8 +13,8 @@ use par1_ir::schema::{IrField, IrType};
 
 use super::virtual_type::{ParsedVirtualColumn, is_virtual_column, parse_virtual_column_field};
 use super::{
-    ColumnCondition, ColumnSelector, Columns, DynamicFilter, ParquetError, Predicate, Result,
-    filter_adapter,
+    ColumnCondition, ColumnSelector, Columns, DynamicCondition, DynamicFilter, ParquetError,
+    Predicate, Result, filter_adapter,
 };
 
 /// Opaque single-column filter hook evaluated over an Arrow array or its
@@ -97,21 +97,9 @@ where
 #[non_exhaustive]
 pub enum Filter {
     /// A structured predicate on one column.
-    Pred {
-        /// The column.
-        column: ColumnSelector,
-        /// The predicate.
-        pred: Predicate,
-        /// Whether NULL values also pass.
-        null_allowed: bool,
-    },
+    Pred(ColumnCondition),
     /// A predicate on one column that can tighten during the read.
-    Dynamic {
-        /// The column.
-        column: ColumnSelector,
-        /// The predicate source.
-        source: Arc<dyn DynamicFilter>,
-    },
+    Dynamic(DynamicCondition),
     /// A custom test on one column.
     Column {
         /// The column.
@@ -134,15 +122,49 @@ pub enum Filter {
 
 impl From<ColumnCondition> for Filter {
     fn from(cond: ColumnCondition) -> Self {
-        Self::Pred {
-            column: cond.column,
-            pred: cond.pred,
-            null_allowed: cond.null_allowed,
-        }
+        Self::Pred(cond)
+    }
+}
+
+impl From<DynamicCondition> for Filter {
+    fn from(cond: DynamicCondition) -> Self {
+        Self::Dynamic(cond)
     }
 }
 
 impl Filter {
+    /// Builds a structured single-column predicate filter with
+    /// `null_allowed = false`.
+    #[must_use]
+    pub fn pred(column: impl Into<ColumnSelector>, pred: Predicate) -> Self {
+        Self::Pred(ColumnCondition::new(column.into(), pred))
+    }
+
+    /// Builds a dynamically tightening single-column predicate filter.
+    #[must_use]
+    pub fn dynamic(column: impl Into<ColumnSelector>, source: Arc<dyn DynamicFilter>) -> Self {
+        Self::Dynamic(DynamicCondition::new(column, source))
+    }
+
+    /// Allows logically NULL rows to pass a [`Filter::Pred`] predicate.
+    ///
+    /// Leaves non-predicate filter variants unchanged.
+    #[must_use]
+    pub fn or_null(self) -> Self {
+        self.with_null_allowed(true)
+    }
+
+    /// Sets whether logically NULL rows pass a [`Filter::Pred`] predicate.
+    ///
+    /// Leaves non-predicate filter variants unchanged.
+    #[must_use]
+    pub fn with_null_allowed(self, allowed: bool) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_null_allowed(allowed)),
+            other => other,
+        }
+    }
+
     // Keep native hooks private: their input must come from the decoder.
     pub(super) fn into_native(
         self,
@@ -150,16 +172,8 @@ impl Filter {
     ) -> par1_reader::filter::Filter {
         use par1_reader::filter::Filter as Native;
         match self {
-            Filter::Pred {
-                column,
-                pred,
-                null_allowed,
-            } => Native::Pred {
-                column,
-                pred,
-                null_allowed,
-            },
-            Filter::Dynamic { column, source } => Native::Dynamic { column, source },
+            Filter::Pred(cond) => Native::Pred(cond),
+            Filter::Dynamic(cond) => Native::Dynamic(cond),
             Filter::Column { column, filter } => Native::Column {
                 column,
                 filter: filter_adapter::column_filter(filter),
@@ -175,21 +189,8 @@ impl Filter {
 impl fmt::Debug for Filter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Pred {
-                column,
-                pred,
-                null_allowed,
-            } => f
-                .debug_struct("Pred")
-                .field("column", column)
-                .field("pred", pred)
-                .field("null_allowed", null_allowed)
-                .finish(),
-            Self::Dynamic { column, source } => f
-                .debug_struct("Dynamic")
-                .field("column", column)
-                .field("generation", &source.generation())
-                .finish_non_exhaustive(),
+            Self::Pred(cond) => f.debug_tuple("Pred").field(cond).finish(),
+            Self::Dynamic(cond) => f.debug_tuple("Dynamic").field(cond).finish(),
             Self::Column { column, .. } => f
                 .debug_struct("Column")
                 .field("column", column)

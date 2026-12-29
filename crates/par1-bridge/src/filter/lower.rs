@@ -146,11 +146,13 @@ fn lower_conjunct<'a>(
                 column,
                 pred: Predicate::IsNotNull,
                 null_allowed: false,
+                ..
             }) => lower_leaf_condition(column.clone().is_null(), schema),
             FilterExpr::Condition(ColumnCondition {
                 column,
                 pred: Predicate::IsNotNull,
                 null_allowed: true,
+                ..
             }) => {
                 // Validate the referenced column before folding `NOT(TRUE)`.
                 let _ = schema.bind(column, ColumnUse::NullCheck)?;

@@ -955,10 +955,7 @@ mod tests {
             &bytes,
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
-                .with_filter(Filter::Dynamic {
-                    column: col("geom"),
-                    source: dyn_src,
-                }),
+                .with_filter(Filter::dynamic(col("geom"), dyn_src)),
         );
         assert_eq!(dyn_ids, vec![1, 2]);
         assert_eq!(dyn_skipped, vec![(1, SkipReason::DynamicFilterPruned)]);
