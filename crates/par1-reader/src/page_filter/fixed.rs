@@ -28,6 +28,8 @@ use par1_kernel::plain::decode::{
 
 use super::{FilterMode, FilterStep, filter_plain_rows};
 use crate::filter::compile::TypedPred;
+#[cfg(test)]
+use crate::filter::compile::{FloatOrder, f64_nan_greatest_key, f64_total_order_key};
 use crate::filter::run::{float_pred_to_prim, ord_pred_to_prim};
 use crate::leaf::LeafCore;
 use crate::leaf::slot::{ActiveDemand, ActiveMask, DataPage, LevelScratch, PageStage};
@@ -192,6 +194,59 @@ impl<T> FixedSink<T> {
     }
 }
 
+impl<T: CompactPrimitive + Default> FixedSink<T> {
+    fn emit_dense(&mut self, slice: &[T], words: &[u64], hits: usize) {
+        compact_by_mask(slice, words, &mut self.values);
+        self.batch.valid(hits);
+    }
+
+    fn emit_mixed(
+        &mut self,
+        dense_slice: &[T],
+        dense_pos: usize,
+        w_len: usize,
+        ones: usize,
+        v_w: u64,
+        hit_w: u64,
+    ) {
+        let hits = hit_w.count_ones() as usize;
+        if ones == w_len {
+            compact_by_mask(
+                &dense_slice[dense_pos..dense_pos + w_len],
+                &[hit_w],
+                &mut self.values,
+            );
+            self.batch.valid(hits);
+        } else if (hit_w & v_w) == 0 {
+            self.values.resize(self.values.len() + hits, T::default());
+            self.batch.null(hits);
+        } else {
+            self.values.reserve(hits);
+            let mut m = hit_w;
+            let mut packed_valid = 0u64;
+            let mut out_idx = 0usize;
+            while m != 0 {
+                let b = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if (v_w >> b) & 1 != 0 {
+                    let d_off = (v_w & low_bits(b as u32)).count_ones() as usize;
+                    self.values.push(dense_slice[dense_pos + d_off]);
+                    packed_valid |= 1u64 << out_idx;
+                } else {
+                    self.values.push(T::default());
+                }
+                out_idx += 1;
+            }
+            self.batch.append_word(packed_valid, hits);
+        }
+    }
+
+    fn push_nulls(&mut self, count: usize) {
+        self.values.resize(self.values.len() + count, T::default());
+        self.batch.null(count);
+    }
+}
+
 /// Object-safe per-chunk primitive evaluator so the page, extent, and
 /// validity-deposit drivers compile once instead of once per [`PlainFixedType`].
 trait FixedFilter {
@@ -319,8 +374,7 @@ impl<S: PlainFixedType> FixedFilter for TypedFixedFilter<'_, S> {
         } else {
             &self.tmp[..count]
         };
-        compact_by_mask(slice, words, &mut s.values);
-        s.batch.valid(hits);
+        s.emit_dense(slice, words, hits);
     }
 
     fn probe_sparse_word(&mut self, raw: &[u8], sel_w: u64) -> (u64, usize) {
@@ -373,42 +427,161 @@ impl<S: PlainFixedType> FixedFilter for TypedFixedFilter<'_, S> {
         } else {
             &self.tmp[..valid_count]
         };
-        let hits = hit_w.count_ones() as usize;
-        if ones == w_len {
-            compact_by_mask(
-                &dense_slice[dense_pos..dense_pos + w_len],
-                &[hit_w],
-                &mut s.values,
-            );
-            s.batch.valid(hits);
-        } else if (hit_w & v_w) == 0 {
-            s.values.resize(s.values.len() + hits, S::Out::default());
-            s.batch.null(hits);
-        } else {
-            s.values.reserve(hits);
-            let mut m = hit_w;
-            let mut packed_valid = 0u64;
-            let mut out_idx = 0usize;
-            while m != 0 {
-                let b = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if (v_w >> b) & 1 != 0 {
-                    let d_off = (v_w & low_bits(b as u32)).count_ones() as usize;
-                    s.values.push(dense_slice[dense_pos + d_off]);
-                    packed_valid |= 1u64 << out_idx;
-                } else {
-                    s.values.push(S::Out::default());
-                }
-                out_idx += 1;
-            }
-            s.batch.append_word(packed_valid, hits);
-        }
+        s.emit_mixed(dense_slice, dense_pos, w_len, ones, v_w, hit_w);
     }
 
     fn push_nulls(&mut self, count: usize) {
         if let Some(s) = self.sink.as_mut() {
-            s.values.resize(s.values.len() + count, S::Out::default());
-            s.batch.null(count);
+            s.push_nulls(count);
+        }
+    }
+
+    fn finish_selected(&mut self, expected_len: usize) -> Result<IrColumn> {
+        let s = self.sink.as_mut().expect("select mode has sink");
+        let (len, nulls) = s.batch.take_ir();
+        debug_assert_eq!(len, expected_len);
+        let values = std::mem::take(&mut s.values);
+        debug_assert_eq!(values.len(), len);
+        S::wrap_column(values, nulls)
+    }
+
+    fn finish_empty(&mut self) -> Result<IrColumn> {
+        S::wrap_column(Vec::new(), None)
+    }
+}
+
+/// Mode-aware `PLAIN` float filter mapping each chunk's floats into
+/// order-preserving signed keys (`i32` / `i64`) for [`MatchPrimitive`] while
+/// compacting original raw float bit patterns when selecting.
+struct KeyedFloatFixedFilter<'p, S: PlainFixedType, K: Copy> {
+    pred: PrimPred<'p, K>,
+    to_key: fn(S::Out) -> K,
+    sink: Option<FixedSink<S::Out>>,
+    tmp: [S::Out; CHUNK_ROWS],
+    keys: [K; CHUNK_ROWS],
+}
+
+impl<'p, S: PlainFixedType, K: Copy + Default> KeyedFloatFixedFilter<'p, S, K> {
+    fn new(pred: PrimPred<'p, K>, to_key: fn(S::Out) -> K, select: bool) -> Self {
+        Self {
+            pred,
+            to_key,
+            sink: select.then(FixedSink::<S::Out>::new),
+            tmp: [S::Out::default(); CHUNK_ROWS],
+            keys: [K::default(); CHUNK_ROWS],
+        }
+    }
+}
+
+impl<S: PlainFixedType, K: MatchPrimitive + Ord + Copy + Default> FixedFilter
+    for KeyedFloatFixedFilter<'_, S, K>
+{
+    fn phys_width(&self) -> usize {
+        S::PHYS_WIDTH
+    }
+
+    fn is_selecting(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    fn filter_dense_chunk(&mut self, raw: &[u8], count: usize, words: &mut [u64; 4]) -> bool {
+        let n_words = count.div_ceil(64);
+        let aligned = S::NATIVE_LE
+            .then(|| as_aligned_le_slice::<S::Out>(raw, count))
+            .flatten();
+        let to_key = self.to_key;
+        let used_zero_copy = if let Some(slice) = aligned {
+            for (dst, &v) in self.keys[..count].iter_mut().zip(slice.iter()) {
+                *dst = to_key(v);
+            }
+            true
+        } else {
+            S::decode_chunk(raw, &mut self.tmp[..count]);
+            for (dst, &v) in self.keys[..count].iter_mut().zip(self.tmp[..count].iter()) {
+                *dst = to_key(v);
+            }
+            false
+        };
+        if n_words == 1 {
+            words[0] = K::match_word(&self.keys[..count], self.pred);
+        } else {
+            K::match_words_into(&self.keys[..count], self.pred, &mut words[..n_words]);
+        }
+        used_zero_copy
+    }
+
+    fn emit_dense_chunk(
+        &mut self,
+        raw: &[u8],
+        count: usize,
+        used_zero_copy: bool,
+        words: &[u64],
+        hits: usize,
+    ) {
+        let Some(s) = self.sink.as_mut() else {
+            return;
+        };
+        let slice = if used_zero_copy {
+            as_aligned_le_slice::<S::Out>(raw, count).expect("verified native LE alignment")
+        } else {
+            &self.tmp[..count]
+        };
+        s.emit_dense(slice, words, hits);
+    }
+
+    fn probe_sparse_word(&mut self, raw: &[u8], sel_w: u64) -> (u64, usize) {
+        let mut m = sel_w;
+        let mut hit_w = 0u64;
+        let mut hits = 0usize;
+        let pred = self.pred;
+        let to_key = self.to_key;
+        while m != 0 {
+            let b = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let off = b * S::PHYS_WIDTH;
+            let v = S::read_one(&raw[off..off + S::PHYS_WIDTH]);
+            if match_int_scalar(to_key(v), pred) {
+                hit_w |= 1u64 << b;
+                hits += 1;
+                if let Some(s) = self.sink.as_mut() {
+                    s.values.push(v);
+                }
+            }
+        }
+        if let Some(s) = self.sink.as_mut()
+            && hits > 0
+        {
+            s.batch.valid(hits);
+        }
+        (hit_w, hits)
+    }
+
+    fn emit_mixed_word(
+        &mut self,
+        raw: &[u8],
+        valid_count: usize,
+        used_zero_copy: bool,
+        dense_pos: usize,
+        w_len: usize,
+        ones: usize,
+        v_w: u64,
+        hit_w: u64,
+    ) {
+        let Some(s) = self.sink.as_mut() else {
+            return;
+        };
+        let dense_slice: &[S::Out] = if used_zero_copy {
+            crate::value::fixed::as_aligned_le_slice(raw, valid_count)
+                .expect("filter_dense_chunk verified native LE alignment and length")
+        } else {
+            &self.tmp[..valid_count]
+        };
+        s.emit_mixed(dense_slice, dense_pos, w_len, ones, v_w, hit_w);
+    }
+
+    fn push_nulls(&mut self, count: usize) {
+        if let Some(s) = self.sink.as_mut() {
+            s.push_nulls(count);
         }
     }
 
@@ -770,11 +943,33 @@ pub(crate) fn filter_fixed_rows(
         (PlainFixedKind::U32, TypedPred::UInt32(p)) => dispatch!(PlainU32, ord_pred_to_prim(p)),
         (PlainFixedKind::I64, TypedPred::Int64(p)) => dispatch!(PlainI64, ord_pred_to_prim(p)),
         (PlainFixedKind::U64, TypedPred::UInt64(p)) => dispatch!(PlainU64, ord_pred_to_prim(p)),
-        (PlainFixedKind::F32, TypedPred::Float32(p, fmode)) if p.is_ieee_equivalent(*fmode) => {
-            dispatch!(PlainF32, Some(float_pred_to_prim(p)))
+        (PlainFixedKind::F32, TypedPred::Float32(p, fmode)) => {
+            if p.is_ieee_equivalent(*fmode) {
+                dispatch!(PlainF32, Some(float_pred_to_prim(p)))
+            } else {
+                let to_key = fmode.key_fn();
+                let keyed = p.map(to_key);
+                let mut ev = KeyedFloatFixedFilter::<PlainF32, i32>::new(
+                    float_pred_to_prim(&keyed),
+                    to_key,
+                    select,
+                );
+                filter_fixed_erased(core, sel, null_allowed, &mut ev)
+            }
         }
-        (PlainFixedKind::F64, TypedPred::Float64(p, fmode)) if p.is_ieee_equivalent(*fmode) => {
-            dispatch!(PlainF64, Some(float_pred_to_prim(p)))
+        (PlainFixedKind::F64, TypedPred::Float64(p, fmode)) => {
+            if p.is_ieee_equivalent(*fmode) {
+                dispatch!(PlainF64, Some(float_pred_to_prim(p)))
+            } else {
+                let to_key = fmode.key_fn();
+                let keyed = p.map(to_key);
+                let mut ev = KeyedFloatFixedFilter::<PlainF64, i64>::new(
+                    float_pred_to_prim(&keyed),
+                    to_key,
+                    select,
+                );
+                filter_fixed_erased(core, sel, null_allowed, &mut ev)
+            }
         }
         (PlainFixedKind::I32ToI16, TypedPred::Int16(p)) => {
             dispatch!(PlainI32ToI16, ord_pred_to_prim(p))
@@ -1116,8 +1311,7 @@ mod tests {
             raw_f64.extend_from_slice(&v.to_le_bytes());
         }
         let chunk = build_v1_page(&raw_f64, None, f64_vals.len(), None);
-        let pred_f64 =
-            TypedPred::Float64(FloatPred::Eq(0.0), crate::filter::compile::FloatOrder::Ieee);
+        let pred_f64 = TypedPred::Float64(FloatPred::Eq(0.0), FloatOrder::Ieee);
         let pages = Pages::new(chunk, 0, f64_vals.len() as u64, None, 4 << 20, false);
         let mut leaf = FlatLeaf::new(
             pages,
@@ -1221,6 +1415,184 @@ mod tests {
                 let vals = col.as_scalar_slice::<i32>().expect("expected Int32");
                 let exp: Vec<i32> = (10..=40).step_by(2).map(|i| i * 10).collect();
                 assert_eq!(vals, exp.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn plain_fixed_eval_float_compare_modes_preserve_bits_and_semantics() {
+        let neg_nan1 = f64::from_bits(0xfff8_0000_0000_0001);
+        let neg_nan2 = f64::from_bits(0xfff8_0000_0000_0002);
+        let pos_snan = f64::from_bits(0x7ff0_0000_0000_0001);
+        let pos_qnan1 = f64::from_bits(0x7ff8_0000_0000_0001);
+        let pos_qnan2 = f64::from_bits(0x7ff8_0000_0000_0002);
+        let pattern = [
+            neg_nan2,
+            neg_nan1,
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            42.0,
+            f64::INFINITY,
+            pos_snan,
+            pos_qnan1,
+            pos_qnan2,
+        ];
+        let rows = 300usize;
+        let vals: Vec<f64> = (0..rows).map(|i| pattern[i % pattern.len()]).collect();
+        let valid: Vec<bool> = (0..rows).map(|i| i % 7 != 0).collect();
+        let mut raw_valid = Vec::new();
+        for (i, &v) in vals.iter().enumerate() {
+            if valid[i] {
+                raw_valid.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let chunk = build_v2_page(&raw_valid, Some(&valid), rows, None);
+        let sel_sparse = WindowSelection::from_boolean_buffer(
+            &(0..rows).map(|i| i % 31 == 2).collect::<BooleanBuffer>(),
+        );
+        let sels = [WindowSelection::All(rows), sel_sparse];
+
+        type FloatCase = (TypedPred, fn(f64) -> bool);
+        let cases: &[FloatCase] = &[
+            (
+                TypedPred::Float64(
+                    FloatPred::Range {
+                        lower: None,
+                        upper: Some((1e308, true)),
+                    },
+                    FloatOrder::Ieee,
+                ),
+                |v| v <= 1e308,
+            ),
+            (
+                TypedPred::Float64(
+                    FloatPred::Range {
+                        lower: None,
+                        upper: Some((1e308, true)),
+                    },
+                    FloatOrder::TotalOrder,
+                ),
+                |v| f64_total_order_key(v) <= f64_total_order_key(1e308),
+            ),
+            (
+                TypedPred::Float64(
+                    FloatPred::Range {
+                        lower: None,
+                        upper: Some((1e308, true)),
+                    },
+                    FloatOrder::NanGreatest,
+                ),
+                |v| f64_nan_greatest_key(v) <= f64_nan_greatest_key(1e308),
+            ),
+            (
+                TypedPred::Float64(FloatPred::Eq(pos_qnan1), FloatOrder::TotalOrder),
+                |v| v.to_bits() == 0x7ff8_0000_0000_0001,
+            ),
+            (
+                TypedPred::Float64(FloatPred::Eq(pos_qnan1), FloatOrder::NanGreatest),
+                |v| v.is_nan(),
+            ),
+            (
+                TypedPred::Float64(
+                    FloatPred::In(vec![neg_nan1, 0.0, pos_qnan1]),
+                    FloatOrder::TotalOrder,
+                ),
+                |v| {
+                    let k = f64_total_order_key(v);
+                    k == f64_total_order_key(f64::from_bits(0xfff8_0000_0000_0001))
+                        || k == 0
+                        || k == f64_total_order_key(f64::from_bits(0x7ff8_0000_0000_0001))
+                },
+            ),
+            (
+                TypedPred::Float64(
+                    FloatPred::Range {
+                        lower: Some((0.0, true)),
+                        upper: None,
+                    },
+                    FloatOrder::NanGreatest,
+                ),
+                |v| f64_nan_greatest_key(v) >= 0,
+            ),
+            (
+                TypedPred::Float64(
+                    FloatPred::Range {
+                        lower: Some((f64::NEG_INFINITY, true)),
+                        upper: Some((f64::INFINITY, true)),
+                    },
+                    FloatOrder::TotalOrder,
+                ),
+                |v| !v.is_nan(),
+            ),
+        ];
+
+        for (pred, ref_fn) in cases {
+            for sel in &sels {
+                for null_allowed in [false, true] {
+                    for mode in [FilterMode::Consume, FilterMode::Select] {
+                        let pages = Pages::new(chunk.clone(), 0, rows as u64, None, 4 << 20, false);
+                        let mut leaf = FlatLeaf::new(
+                            pages,
+                            rows as u64,
+                            1,
+                            Fixed::new(Native::<i64>::bss_only(), IrType::Float64, |s| {
+                                crate::value::fixed::reinterpret_values::<i64, f64>(s).into_raw()
+                            }),
+                        );
+                        let (mask, col) = unwrap_fixed_step(
+                            filter_fixed_rows(
+                                leaf.core_mut(),
+                                sel,
+                                PlainFixedKind::F64,
+                                pred,
+                                null_allowed,
+                                mode,
+                            )
+                            .unwrap(),
+                        );
+                        let mut exp_bits = Vec::with_capacity(rows);
+                        let mut exp_vals: Vec<Option<u64>> = Vec::new();
+                        for i in 0..rows {
+                            let is_sel = match sel {
+                                WindowSelection::All(_) => true,
+                                WindowSelection::None(_) => false,
+                                WindowSelection::Mask { words, .. } => {
+                                    (words[i / 64] >> (i % 64)) & 1 != 0
+                                }
+                            };
+                            let ok = is_sel
+                                && if !valid[i] {
+                                    null_allowed
+                                } else {
+                                    ref_fn(vals[i])
+                                };
+                            exp_bits.push(ok);
+                            if ok {
+                                exp_vals.push(valid[i].then_some(vals[i].to_bits()));
+                            }
+                        }
+                        let got_bits: Vec<bool> =
+                            (0..rows).map(|i| mask.mask().is_valid(i)).collect();
+                        assert_eq!(got_bits, exp_bits, "mask mismatch for {pred:?}");
+                        if mode == FilterMode::Select {
+                            let col = col.unwrap();
+                            let slice = col.as_scalar_slice::<f64>().expect("Float64");
+                            let got_vals: Vec<Option<u64>> = (0..col.len())
+                                .map(|i| {
+                                    col.mask()
+                                        .is_none_or(|m| m.is_valid(i))
+                                        .then_some(slice[i].to_bits())
+                                })
+                                .collect();
+                            assert_eq!(
+                                got_vals, exp_vals,
+                                "selected raw float bits mismatch for {pred:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
