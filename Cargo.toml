@@ -5,6 +5,7 @@ members = [
     "crates/par1-arrow",
     "crates/par1-bridge",
     "crates/par1-compress",
+    "crates/par1-datafusion",
     "crates/par1-derive",
     "crates/par1-format",
     "crates/par1-io",

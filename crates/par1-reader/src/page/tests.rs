@@ -1074,7 +1074,7 @@ fn aligned_buf_alignment_zero_cap_and_init_hwm() {
     let empty = InitBuf::empty_aligned(PAGE_ALIGN);
     assert_eq!(empty.capacity(), 0);
     assert_eq!(empty.init_len(), 0);
-    assert_eq!(empty.as_init_slice(0), &[]);
+    assert_eq!(empty.as_init_slice(0), b"");
     let empty2 = InitBuf::try_with_capacity_aligned(0, PAGE_ALIGN).unwrap();
     assert_eq!(empty2.capacity(), 0);
     drop(empty);

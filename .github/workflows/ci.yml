@@ -65,7 +65,7 @@ jobs:
         with:
           toolchain: "1.88.0"
       - name: Check workspace
-        run: cargo +1.88.0 check --workspace --exclude par1-bench --all-targets --all-features --locked
+        run: cargo +1.88.0 check --workspace --exclude par1-bench --exclude par1-datafusion --all-targets --all-features --locked
 
   # x86_64 and aarch64 Linux: the kernels have SSE2, AVX2 and NEON paths
   # that only compile, and so are only tested, on their own architecture.
