@@ -6,7 +6,8 @@
 //! untyped [`col`] selectors produce conditions that pass straight into
 //! `ScanOptions`.
 
-use std::ops::{Bound, RangeBounds};
+use std::fmt;
+use std::ops::{Bound, Not, RangeBounds};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -661,7 +662,7 @@ pub enum Collation {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PredicateSemantics {
     float: Option<FloatComparison>,
-    string: Option<Collation>,
+    collation: Option<Collation>,
 }
 
 impl PredicateSemantics {
@@ -670,7 +671,7 @@ impl PredicateSemantics {
     pub const fn new() -> Self {
         Self {
             float: None,
-            string: None,
+            collation: None,
         }
     }
 
@@ -683,8 +684,8 @@ impl PredicateSemantics {
 
     /// Override UTF-8 comparisons.
     #[must_use]
-    pub const fn with_collation(mut self, mode: Collation) -> Self {
-        self.string = Some(mode);
+    pub const fn with_collation(mut self, collation: Collation) -> Self {
+        self.collation = Some(collation);
         self
     }
 
@@ -696,9 +697,9 @@ impl PredicateSemantics {
                 Some(v) => Some(v),
                 None => defaults.float,
             },
-            string: match self.string {
+            collation: match self.collation {
                 Some(v) => Some(v),
-                None => defaults.string,
+                None => defaults.collation,
             },
         }
     }
@@ -712,17 +713,17 @@ impl PredicateSemantics {
         }
     }
 
-    /// UTF-8 comparison mode, falling back to [`Collation::Binary`].
+    /// UTF-8 collation, falling back to [`Collation::Binary`].
     #[must_use]
     pub const fn collation(self) -> Collation {
-        match self.string {
+        match self.collation {
             Some(v) => v,
             None => Collation::Binary,
         }
     }
 }
 
-/// A single-column structured condition built from a [`ColumnSelector`] or a
+/// A single-column structured predicate built from a [`ColumnSelector`] or a
 /// typed `par1-row` `Col` handle.
 ///
 /// Converts directly into `par1_reader::ScanFilter` via `From` / `Into`.
@@ -731,7 +732,7 @@ impl PredicateSemantics {
 pub struct ColumnPredicate {
     /// Selected leaf column.
     pub column: ColumnSelector,
-    /// Structured predicate.
+    /// Structured value predicate.
     pub predicate: ValuePredicate,
     /// Whether logically NULL rows also pass.
     pub null_allowed: bool,
@@ -740,7 +741,7 @@ pub struct ColumnPredicate {
 }
 
 impl ColumnPredicate {
-    /// Creates a new condition with `null_allowed = false` and inherited scan
+    /// Creates a new predicate with `null_allowed = false` and inherited scan
     /// comparison defaults.
     #[must_use]
     pub const fn new(column: ColumnSelector, predicate: ValuePredicate) -> Self {
@@ -806,6 +807,439 @@ impl ColumnPredicate {
     #[must_use]
     pub const fn with_default_collation(self, mode: Collation) -> Self {
         self.with_default_semantics(PredicateSemantics::new().with_collation(mode))
+    }
+
+    /// Combines this condition with `rhs` using logical `AND`.
+    #[must_use]
+    pub fn and(self, rhs: impl Into<FilterExpr>) -> FilterExpr {
+        FilterExpr::from(self).and(rhs)
+    }
+
+    /// Combines this condition with `rhs` using logical `OR`.
+    #[must_use]
+    pub fn or(self, rhs: impl Into<FilterExpr>) -> FilterExpr {
+        FilterExpr::from(self).or(rhs)
+    }
+}
+
+impl Not for ColumnPredicate {
+    type Output = FilterExpr;
+
+    fn not(self) -> Self::Output {
+        FilterExpr::negate(self)
+    }
+}
+
+/// Internal AST representation of [`FilterExpr`] inspected by `par1-reader`.
+#[doc(hidden)]
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FilterExprNode {
+    /// Three-valued constant: `Some(true)` (`TRUE`), `Some(false)` (`FALSE`),
+    /// or `None` (`UNKNOWN`).
+    Literal(Option<bool>),
+    /// Conjunction (`AND`). Empty evaluates to `TRUE`.
+    And(Vec<FilterExpr>),
+    /// Disjunction (`OR`). Empty evaluates to `FALSE`.
+    Or(Vec<FilterExpr>),
+    /// Three-valued negation (`NOT`), preserving `UNKNOWN`.
+    Not(Box<FilterExpr>),
+    /// Single-column structured leaf predicate.
+    Predicate(ColumnPredicate),
+}
+
+/// A boolean filter expression combining [`ColumnPredicate`] leaves with
+/// `AND`, `OR`, and `NOT` under SQL three-valued logic.
+///
+/// Start with a single-column condition (such as `col("amount").ge(100_i64)`),
+/// then combine conditions with [`Self::and`], [`Self::or`], [`Self::all`],
+/// [`Self::any`], or `!`. A row passes a scan filter only when the full
+/// expression evaluates to `TRUE`; both `FALSE` and `UNKNOWN` are excluded.
+///
+/// Cloning, comparing, formatting, updating comparison semantics, and dropping
+/// deeply nested trees all use bounded stack space.
+pub struct FilterExpr {
+    node: FilterExprNode,
+}
+
+impl FilterExpr {
+    /// Creates a three-valued boolean literal (`Some(true)` for `TRUE`,
+    /// `Some(false)` for `FALSE`, `None` for `UNKNOWN`).
+    #[must_use]
+    pub const fn literal(value: Option<bool>) -> Self {
+        Self {
+            node: FilterExprNode::Literal(value),
+        }
+    }
+
+    /// Creates an `UNKNOWN` three-valued literal.
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self::literal(None)
+    }
+
+    /// Wraps a leaf [`ColumnPredicate`].
+    #[must_use]
+    pub const fn predicate(predicate: ColumnPredicate) -> Self {
+        Self {
+            node: FilterExprNode::Predicate(predicate),
+        }
+    }
+
+    /// Creates a conjunction (`AND`) over `children`. An empty iterator yields
+    /// an expression that evaluates to `TRUE`.
+    #[must_use]
+    pub fn all<I, T>(children: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<Self>,
+    {
+        Self {
+            node: FilterExprNode::And(children.into_iter().map(Into::into).collect()),
+        }
+    }
+
+    /// Creates a disjunction (`OR`) over `children`. An empty iterator yields
+    /// an expression that evaluates to `FALSE`.
+    #[must_use]
+    pub fn any<I, T>(children: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<Self>,
+    {
+        Self {
+            node: FilterExprNode::Or(children.into_iter().map(Into::into).collect()),
+        }
+    }
+
+    /// Creates a three-valued negation (`NOT`) of `expr`.
+    #[must_use]
+    pub fn negate(expr: impl Into<Self>) -> Self {
+        Self {
+            node: FilterExprNode::Not(Box::new(expr.into())),
+        }
+    }
+
+    /// Combines `self` and `rhs` with logical `AND`, extending an existing
+    /// left-hand conjunction in place.
+    #[must_use]
+    pub fn and(mut self, rhs: impl Into<Self>) -> Self {
+        let rhs = rhs.into();
+        if let FilterExprNode::And(children) = &mut self.node {
+            children.push(rhs);
+            return self;
+        }
+        Self {
+            node: FilterExprNode::And(vec![self, rhs]),
+        }
+    }
+
+    /// Combines `self` and `rhs` with logical `OR`, extending an existing
+    /// left-hand disjunction in place.
+    #[must_use]
+    pub fn or(mut self, rhs: impl Into<Self>) -> Self {
+        let rhs = rhs.into();
+        if let FilterExprNode::Or(children) = &mut self.node {
+            children.push(rhs);
+            return self;
+        }
+        Self {
+            node: FilterExprNode::Or(vec![self, rhs]),
+        }
+    }
+
+    fn map_leaf_semantics(mut self, mut f: impl FnMut(&mut PredicateSemantics)) -> Self {
+        match &mut self.node {
+            FilterExprNode::Literal(_) => return self,
+            FilterExprNode::Predicate(cond) => {
+                f(&mut cond.semantics);
+                return self;
+            }
+            _ => {}
+        }
+        let mut stack = vec![&mut self];
+        while let Some(expr) = stack.pop() {
+            match &mut expr.node {
+                FilterExprNode::Predicate(cond) => f(&mut cond.semantics),
+                FilterExprNode::And(children) | FilterExprNode::Or(children) => {
+                    stack.extend(children.iter_mut());
+                }
+                FilterExprNode::Not(inner) => stack.push(inner.as_mut()),
+                FilterExprNode::Literal(_) => {}
+            }
+        }
+        self
+    }
+
+    /// Replaces the comparison overrides on every leaf condition under this
+    /// expression, matching [`ColumnPredicate::with_semantics`].
+    ///
+    /// Use [`Self::with_default_semantics`] to preserve existing per-leaf
+    /// overrides and fill only unspecified rules.
+    #[must_use]
+    pub fn with_semantics(self, semantics: PredicateSemantics) -> Self {
+        self.map_leaf_semantics(|cur| *cur = semantics)
+    }
+
+    /// Overrides floating-point comparisons on every leaf condition under this
+    /// expression while preserving each leaf's UTF-8 comparison override.
+    ///
+    /// Use [`Self::with_default_float_comparison`] to preserve existing
+    /// per-leaf floating-point overrides.
+    #[must_use]
+    pub fn with_float_comparison(self, mode: FloatComparison) -> Self {
+        self.map_leaf_semantics(|cur| *cur = cur.with_float_comparison(mode))
+    }
+
+    /// Overrides UTF-8 comparisons on every leaf condition under this
+    /// expression while preserving each leaf's floating-point override.
+    ///
+    /// Use [`Self::with_default_collation`] to preserve existing
+    /// per-leaf UTF-8 overrides.
+    #[must_use]
+    pub fn with_collation(self, mode: Collation) -> Self {
+        self.map_leaf_semantics(|cur| *cur = cur.with_collation(mode))
+    }
+
+    /// Applies `defaults` to every leaf condition under this expression that
+    /// has not already overridden the corresponding rule.
+    #[must_use]
+    pub fn with_default_semantics(self, defaults: PredicateSemantics) -> Self {
+        self.map_leaf_semantics(|cur| *cur = cur.with_defaults(defaults))
+    }
+
+    /// Applies a floating-point comparison mode default to leaves under this
+    /// expression that have not already overridden it.
+    #[must_use]
+    pub fn with_default_float_comparison(self, mode: FloatComparison) -> Self {
+        self.with_default_semantics(PredicateSemantics::new().with_float_comparison(mode))
+    }
+
+    /// Applies a UTF-8 comparison mode default to leaves under this expression
+    /// that have not already overridden it.
+    #[must_use]
+    pub fn with_default_collation(self, mode: Collation) -> Self {
+        self.with_default_semantics(PredicateSemantics::new().with_collation(mode))
+    }
+
+    /// Returns the inner [`ColumnPredicate`] when this expression is a single
+    /// leaf predicate rather than a literal or compound `AND`/`OR`/`NOT` tree.
+    #[inline]
+    #[must_use]
+    pub const fn as_predicate(&self) -> Option<&ColumnPredicate> {
+        match &self.node {
+            FilterExprNode::Predicate(pred) => Some(pred),
+            _ => None,
+        }
+    }
+
+    /// Inspects the internal AST node (workspace-internal helper for
+    /// `par1-reader`).
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn as_node(&self) -> &FilterExprNode {
+        &self.node
+    }
+}
+
+impl From<ColumnPredicate> for FilterExpr {
+    fn from(predicate: ColumnPredicate) -> Self {
+        Self::predicate(predicate)
+    }
+}
+
+impl From<bool> for FilterExpr {
+    fn from(value: bool) -> Self {
+        Self::literal(Some(value))
+    }
+}
+
+impl Not for FilterExpr {
+    type Output = Self;
+
+    fn not(self) -> Self::Output {
+        Self::negate(self)
+    }
+}
+
+impl Clone for FilterExpr {
+    fn clone(&self) -> Self {
+        match &self.node {
+            FilterExprNode::Literal(v) => return Self::literal(*v),
+            FilterExprNode::Predicate(c) => return Self::predicate(c.clone()),
+            _ => {}
+        }
+
+        enum Frame<'a> {
+            Enter(&'a FilterExpr),
+            BuildNot,
+            BuildAnd(usize),
+            BuildOr(usize),
+        }
+
+        let mut work = vec![Frame::Enter(self)];
+        let mut out: Vec<Self> = Vec::new();
+        while let Some(frame) = work.pop() {
+            match frame {
+                Frame::Enter(expr) => match &expr.node {
+                    FilterExprNode::Literal(v) => out.push(Self::literal(*v)),
+                    FilterExprNode::Predicate(c) => out.push(Self::predicate(c.clone())),
+                    FilterExprNode::Not(inner) => {
+                        work.push(Frame::BuildNot);
+                        work.push(Frame::Enter(inner));
+                    }
+                    FilterExprNode::And(children) => {
+                        work.push(Frame::BuildAnd(children.len()));
+                        for child in children.iter().rev() {
+                            work.push(Frame::Enter(child));
+                        }
+                    }
+                    FilterExprNode::Or(children) => {
+                        work.push(Frame::BuildOr(children.len()));
+                        for child in children.iter().rev() {
+                            work.push(Frame::Enter(child));
+                        }
+                    }
+                },
+                Frame::BuildNot => {
+                    let inner = out.pop().expect("BuildNot expects child");
+                    out.push(Self::negate(inner));
+                }
+                Frame::BuildAnd(n) => {
+                    let start = out.len() - n;
+                    let children = out.split_off(start);
+                    out.push(Self {
+                        node: FilterExprNode::And(children),
+                    });
+                }
+                Frame::BuildOr(n) => {
+                    let start = out.len() - n;
+                    let children = out.split_off(start);
+                    out.push(Self {
+                        node: FilterExprNode::Or(children),
+                    });
+                }
+            }
+        }
+        out.pop().expect("Clone produces root FilterExpr")
+    }
+}
+
+impl PartialEq for FilterExpr {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.node, &other.node) {
+            (FilterExprNode::Literal(a), FilterExprNode::Literal(b)) => return a == b,
+            (FilterExprNode::Predicate(a), FilterExprNode::Predicate(b)) => return a == b,
+            (FilterExprNode::Literal(_) | FilterExprNode::Predicate(_), _)
+            | (_, FilterExprNode::Literal(_) | FilterExprNode::Predicate(_)) => return false,
+            _ => {}
+        }
+
+        let mut stack = vec![(self, other)];
+        while let Some((lhs, rhs)) = stack.pop() {
+            match (&lhs.node, &rhs.node) {
+                (FilterExprNode::Literal(a), FilterExprNode::Literal(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (FilterExprNode::Predicate(a), FilterExprNode::Predicate(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (FilterExprNode::Not(a), FilterExprNode::Not(b)) => {
+                    stack.push((a.as_ref(), b.as_ref()));
+                }
+                (FilterExprNode::And(a), FilterExprNode::And(b))
+                | (FilterExprNode::Or(a), FilterExprNode::Or(b)) => {
+                    if a.len() != b.len() {
+                        return false;
+                    }
+                    for (x, y) in a.iter().zip(b.iter()) {
+                        stack.push((x, y));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl fmt::Debug for FilterExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MAX_DEBUG_DEPTH: usize = 64;
+
+        fn fmt_depth(expr: &FilterExpr, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+            if depth >= MAX_DEBUG_DEPTH {
+                return f.write_str("...");
+            }
+            match &expr.node {
+                FilterExprNode::Literal(Some(true)) => f.write_str("Literal(true)"),
+                FilterExprNode::Literal(Some(false)) => f.write_str("Literal(false)"),
+                FilterExprNode::Literal(None) => f.write_str("Literal(unknown)"),
+                FilterExprNode::Predicate(pred) => f.debug_tuple("Predicate").field(pred).finish(),
+                FilterExprNode::Not(inner) => {
+                    struct DebugDepth<'a>(&'a FilterExpr, usize);
+                    impl fmt::Debug for DebugDepth<'_> {
+                        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                            fmt_depth(self.0, f, self.1)
+                        }
+                    }
+                    f.debug_tuple("Not")
+                        .field(&DebugDepth(inner, depth + 1))
+                        .finish()
+                }
+                FilterExprNode::And(children) | FilterExprNode::Or(children) => {
+                    struct DebugDepth<'a>(&'a FilterExpr, usize);
+                    impl fmt::Debug for DebugDepth<'_> {
+                        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                            fmt_depth(self.0, f, self.1)
+                        }
+                    }
+                    let name = if matches!(expr.node, FilterExprNode::And(_)) {
+                        "And"
+                    } else {
+                        "Or"
+                    };
+                    let mut tuple = f.debug_tuple(name);
+                    for child in children {
+                        tuple.field(&DebugDepth(child, depth + 1));
+                    }
+                    tuple.finish()
+                }
+            }
+        }
+
+        fmt_depth(self, f, 0)
+    }
+}
+
+impl Drop for FilterExpr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match &mut self.node {
+            FilterExprNode::And(children) | FilterExprNode::Or(children) => {
+                stack.append(children);
+            }
+            FilterExprNode::Not(inner) => {
+                stack.push(std::mem::replace(inner.as_mut(), Self::literal(None)));
+            }
+            FilterExprNode::Literal(_) | FilterExprNode::Predicate(_) => return,
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node.node {
+                FilterExprNode::And(children) | FilterExprNode::Or(children) => {
+                    stack.append(children);
+                }
+                FilterExprNode::Not(inner) => {
+                    stack.push(std::mem::replace(inner.as_mut(), Self::literal(None)));
+                }
+                FilterExprNode::Literal(_) | FilterExprNode::Predicate(_) => {}
+            }
+        }
     }
 }
 
@@ -1225,5 +1659,119 @@ mod tests {
         let nullable = cond.or_null();
         assert!(nullable.null_allowed);
         assert_eq!(nullable.predicate, ValuePredicate::BboxIntersects(bbox));
+    }
+
+    #[test]
+    fn filter_expr_combinators_literals_and_semantics() {
+        let kr = col("country").eq("KR").and(col("amount").ge(100_i64));
+        let jp = col("country").eq("JP").and(col("amount").ge(200_i64));
+        let combined = kr.or(jp).and(!col("cancelled").eq(true));
+
+        let expected = FilterExpr::all([
+            FilterExpr::any([
+                FilterExpr::all([col("country").eq("KR"), col("amount").ge(100_i64)]),
+                FilterExpr::all([col("country").eq("JP"), col("amount").ge(200_i64)]),
+            ]),
+            FilterExpr::negate(col("cancelled").eq(true)),
+        ]);
+        assert_eq!(combined, expected);
+        assert_eq!(combined.clone(), expected);
+
+        // Chained `.and()` / `.or()` flattens left-associative calls.
+        let chained = col("a")
+            .eq(1_i32)
+            .and(col("b").eq(2_i32))
+            .and(col("c").eq(3_i32));
+        assert_eq!(
+            chained,
+            FilterExpr::all([col("a").eq(1_i32), col("b").eq(2_i32), col("c").eq(3_i32)])
+        );
+        let chained_or = col("a")
+            .eq(1_i32)
+            .or(col("b").eq(2_i32))
+            .or(col("c").eq(3_i32));
+        assert_eq!(
+            chained_or,
+            FilterExpr::any([col("a").eq(1_i32), col("b").eq(2_i32), col("c").eq(3_i32)])
+        );
+
+        // Three-valued literals.
+        assert_eq!(FilterExpr::from(true), FilterExpr::literal(Some(true)));
+        assert_eq!(FilterExpr::from(false), FilterExpr::literal(Some(false)));
+        assert_eq!(FilterExpr::unknown(), FilterExpr::literal(None));
+        assert_ne!(FilterExpr::from(false), FilterExpr::unknown());
+
+        // `with_default_*` preserves explicit leaf overrides.
+        let inner = col("name")
+            .eq("seoul")
+            .with_collation(Collation::AsciiCaseInsensitive);
+        let scoped = inner
+            .clone()
+            .and(col("city").eq("Busan"))
+            .and(col("score").gt(0.0_f64))
+            .with_default_collation(Collation::Binary)
+            .with_default_float_comparison(FloatComparison::NanGreatest);
+
+        let FilterExprNode::And(children) = scoped.as_node() else {
+            panic!("expected And");
+        };
+        assert_eq!(children.len(), 3);
+        let FilterExprNode::Predicate(c0) = children[0].as_node() else {
+            panic!("expected leaf 0");
+        };
+        assert_eq!(c0.semantics.collation(), Collation::AsciiCaseInsensitive);
+        assert_eq!(
+            c0.semantics.float_comparison(),
+            FloatComparison::NanGreatest
+        );
+        let FilterExprNode::Predicate(c1) = children[1].as_node() else {
+            panic!("expected leaf 1");
+        };
+        assert_eq!(c1.semantics.collation(), Collation::Binary);
+        assert_eq!(
+            c1.semantics.float_comparison(),
+            FloatComparison::NanGreatest
+        );
+
+        // `with_*` overrides leaf rules symmetrically with `ColumnPredicate`.
+        let overridden = inner
+            .and(
+                col("score")
+                    .gt(0.0_f64)
+                    .with_float_comparison(FloatComparison::Ieee),
+            )
+            .with_float_comparison(FloatComparison::TotalOrder);
+        let FilterExprNode::And(ov_children) = overridden.as_node() else {
+            panic!("expected And");
+        };
+        let FilterExprNode::Predicate(ov0) = ov_children[0].as_node() else {
+            panic!("expected leaf 0");
+        };
+        assert_eq!(ov0.semantics.collation(), Collation::AsciiCaseInsensitive);
+        assert_eq!(
+            ov0.semantics.float_comparison(),
+            FloatComparison::TotalOrder
+        );
+        let FilterExprNode::Predicate(ov1) = ov_children[1].as_node() else {
+            panic!("expected leaf 1");
+        };
+        assert_eq!(
+            ov1.semantics.float_comparison(),
+            FloatComparison::TotalOrder
+        );
+    }
+
+    #[test]
+    fn filter_expr_deep_tree_clone_eq_debug_and_drop_are_stack_safe() {
+        let mut expr = FilterExpr::from(col("id").eq(1_i64));
+        for _ in 0..10_000 {
+            expr = !expr;
+        }
+        let cloned = expr.clone();
+        assert_eq!(expr, cloned);
+        let dbg = format!("{expr:?}");
+        assert!(dbg.contains("..."));
+        drop(cloned);
+        drop(expr);
     }
 }

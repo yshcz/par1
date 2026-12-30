@@ -110,8 +110,8 @@ pub use geospatial::{GeospatialKind, GeospatialRef, GeospatialType};
 pub use mask::BitSlice;
 pub use offset::{ListViewRanges, Offset, OffsetSlice, Offsets};
 pub use pred::{
-    ColumnPredicate, ColumnSelector, ColumnStep, ScalarValue, ValuePredicate, col, row_group_index,
-    row_number,
+    ColumnPredicate, ColumnSelector, ColumnStep, FilterExpr, ScalarValue, ValuePredicate, col,
+    row_group_index, row_number,
 };
 pub use scalar::{Pod, Scalar};
 pub use schema::{BinaryLayout, DictKey, FieldMatching, IrField, IrMap, IrSchema, IrType};

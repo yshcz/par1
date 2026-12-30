@@ -67,7 +67,7 @@ impl FieldKey {
 
 /// A compile-time typed handle to a Parquet leaf column (`max_rep == 0`).
 ///
-/// Generated on `<Struct>Cols` by `T::cols()`. ValuePredicate methods build
+/// Generated on `<Struct>Cols` by `T::cols()`. Predicate methods build
 /// [`ColumnPredicate`] values whose literal types are checked against `T` at
 /// compile time via [`IntoColScalar`], and convert directly into
 /// `par1_reader::ScanFilter`.
