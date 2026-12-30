@@ -5,7 +5,7 @@ license = { workspace = true }
 description = "Benchmarks and cross-implementation performance suites for par1"
 keywords = { workspace = true }
 edition = { workspace = true }
-rust-version = { workspace = true }
+rust-version = "1.95.0"
 publish = false
 
 [lib]
@@ -17,22 +17,31 @@ arrow = { workspace = true, features = ["test_utils"] }
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
+async-trait = "0.1"
 brotli = { version = "9.0", default-features = false, features = ["std"] }
 # The `Bytes` the readers read from.
 bytes = { workspace = true }
 criterion = { workspace = true, default-features = false }
+datafusion = { version = "56.0.0", features = ["parquet", "sql"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+futures = "0.3"
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
+object_store = { version = "0.14.2", default-features = false }
 par1 = { path = "../crates/par1", features = ["full"] }
 par1-arrow = { workspace = true, features = ["full"] }
 par1-compress = { workspace = true, features = ["codecs"] }
+par1-datafusion = { path = "../crates/par1-datafusion", features = ["full"] }
 par1-format = { workspace = true }
 par1-kernel = { workspace = true }
 par1-writer = { workspace = true, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 parquet = { workspace = true, features = ["arrow", "snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 rand = { version = "0.10", default-features = false, features = ["std", "std_rng", "thread_rng"] }
 snap = { version = "1.0", default-features = false }
+sqllogictest = "0.29.1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+url = "2"
 zstd = { version = "0.14", default-features = false }
 
 [[bench]]
