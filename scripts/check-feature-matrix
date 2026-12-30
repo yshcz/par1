@@ -23,9 +23,9 @@ check_native_graph() {
     # Test/dev dependencies may use Arrow. Check normal edges only, including
     # dependencies selected on targets other than the host.
     packages=$(normal_packages normal "$@")
-    unexpected=$(awk '$1 ~ /^(arrow$|arrow-|par1-arrow$)/' <<< "$packages")
+    unexpected=$(awk '$1 ~ /^(arrow$|arrow-|par1-arrow$|datafusion$|datafusion-)/' <<< "$packages")
     if [[ -n "$unexpected" ]]; then
-        printf 'Unexpected Arrow dependencies for %s:\n%s\n' "$*" "$unexpected" >&2
+        printf 'Unexpected Arrow or DataFusion dependencies for %s:\n%s\n' "$*" "$unexpected" >&2
         return 1
     fi
     without_macros=$(normal_packages normal,no-proc-macro "$@")
@@ -39,9 +39,9 @@ check_native_graph() {
 check_no_arrow_or_tokio() {
     local packages unexpected host_packages
     packages=$(normal_packages normal "$@")
-    unexpected=$(awk '$1 ~ /^(arrow$|arrow-|par1-arrow$)/' <<< "$packages")
+    unexpected=$(awk '$1 ~ /^(arrow$|arrow-|par1-arrow$|datafusion$|datafusion-)/' <<< "$packages")
     if [[ -n "$unexpected" ]]; then
-        printf 'Unexpected Arrow dependencies for %s:\n%s\n' "$*" "$unexpected" >&2
+        printf 'Unexpected Arrow or DataFusion dependencies for %s:\n%s\n' "$*" "$unexpected" >&2
         return 1
     fi
     # Check host target so `--target all` does not combine wasm32-only edges
@@ -51,6 +51,16 @@ check_no_arrow_or_tokio() {
     unexpected=$(awk '$1 ~ /^(tokio$|tokio-)/' <<< "$host_packages")
     if [[ -n "$unexpected" ]]; then
         printf 'Unexpected tokio dependencies for %s:\n%s\n' "$*" "$unexpected" >&2
+        return 1
+    fi
+}
+
+check_datafusion_boundary() {
+    local packages unexpected
+    packages=$(normal_packages normal "$@")
+    unexpected=$(awk '$1 ~ /^(parquet$|datafusion-datasource-parquet$)/' <<< "$packages")
+    if [[ -n "$unexpected" ]]; then
+        printf 'Unexpected parquet / datafusion-datasource-parquet dependencies for %s:\n%s\n' "$*" "$unexpected" >&2
         return 1
     fi
 }
@@ -67,6 +77,9 @@ check_no_arrow_or_tokio -p par1 --features full
 check_no_arrow_or_tokio -p par1 --all-features
 check_no_arrow_or_tokio -p par1-derive --all-features
 check_no_arrow_or_tokio -p par1-object-store --all-features
+check_datafusion_boundary -p par1-datafusion --no-default-features
+check_datafusion_boundary -p par1-datafusion
+check_datafusion_boundary -p par1-datafusion --all-features
 
 check_variants() {
     local package=$1 features
@@ -86,8 +99,15 @@ check_variants par1-bridge reader writer reader,writer reader,writer,codecs full
 for package in par1-reader par1-writer par1-compress; do
     check_variants "$package" codecs
 done
+for features in reader writer codecs session sql reader,codecs writer,codecs reader,session full; do
+    cargo check --locked --lib -p par1-datafusion --no-default-features --features "$features"
+done
+cargo check --locked --lib -p par1-datafusion
+cargo check --locked --lib -p par1-datafusion --all-features
+# Exercise the feature set advertised to applications, including its SQL entry point.
+cargo check --locked -p par1-datafusion --no-default-features --features full --example sql_quickstart
 
 # Check package tests in isolation, without workspace-wide feature unification.
-for package in par1 par1-row par1-arrow par1-reader par1-writer par1-compress par1-object-store par1-bridge; do
+for package in par1 par1-row par1-arrow par1-reader par1-writer par1-compress par1-object-store par1-bridge par1-datafusion; do
     cargo check --locked --all-targets -p "$package" --no-default-features
 done
