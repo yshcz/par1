@@ -81,6 +81,10 @@ name = "clickbench"
 harness = false
 
 [[bench]]
+name = "datafusion_clickbench"
+harness = false
+
+[[bench]]
 name = "airquality"
 harness = false
 
