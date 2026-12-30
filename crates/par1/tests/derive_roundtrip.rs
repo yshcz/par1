@@ -1294,7 +1294,7 @@ fn float16_cols_filters_and_pruning_match_ieee754_semantics() -> Result<()> {
     assert_eq!(meta.row_groups().len(), 3);
     let bytes = Bytes::from(buf);
 
-    let read_ids = |filter: par1::Filter| -> Result<Vec<i32>> {
+    let read_ids = |filter: par1::ScanFilter| -> Result<Vec<i32>> {
         let reader = RowReader::<Float16Row, _>::open_with(
             bytes.clone(),
             ScanOptions::new().with_filter(filter),

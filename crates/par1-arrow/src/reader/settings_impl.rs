@@ -13,7 +13,7 @@ use par1_ir::schema::{IrField, IrType};
 
 use super::virtual_type::{ParsedVirtualColumn, is_virtual_column, parse_virtual_column_field};
 use super::{
-    Collation, ColumnPredicate, ColumnSelector, Columns, DynamicCondition, DynamicFilter,
+    Collation, ColumnPredicate, ColumnSelector, Columns, DynamicPredicate, DynamicPredicateSource,
     FloatComparison, ParquetError, PredicateSemantics, Result, ValuePredicate, filter_adapter,
 };
 
@@ -30,7 +30,11 @@ use super::{
 /// [`row_group_index`](super::row_group_index), or a registered
 /// [`VirtualColumn`]), `values` is a non-null
 /// [`Int64Array`](arrow_array::Int64Array).
-pub trait ArrayFilter: Send + Sync {
+/// Any `Fn(&dyn Array) -> Result<BooleanArray> + Send + Sync` closure
+/// implements `ColumnFilter` with the default [`Self::passes_null`] (`false`).
+/// Implement this trait on a named type when you need [`Self::passes_null`] to
+/// return `true`.
+pub trait ColumnFilter: Send + Sync {
     /// Returns one bit per input element; a NULL entry in the returned mask
     /// does not pass.
     fn filter(&self, values: &dyn Array) -> Result<BooleanArray>;
@@ -38,6 +42,15 @@ pub trait ArrayFilter: Send + Sync {
     /// Whether a logically NULL input value passes (defaults to `false`).
     fn passes_null(&self) -> bool {
         false
+    }
+}
+
+impl<F> ColumnFilter for F
+where
+    F: Fn(&dyn Array) -> Result<BooleanArray> + Send + Sync,
+{
+    fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
+        self(values)
     }
 }
 
@@ -95,17 +108,17 @@ where
 /// ```
 #[derive(Clone)]
 #[non_exhaustive]
-pub enum Filter {
+pub enum ScanFilter {
     /// A structured predicate on one column.
     Pred(ColumnPredicate),
     /// A predicate on one column that can tighten during the read.
-    Dynamic(DynamicCondition),
+    Dynamic(DynamicPredicate),
     /// A custom test on one column.
     Column {
         /// The column.
         column: ColumnSelector,
         /// The filter hook.
-        filter: Arc<dyn ArrayFilter>,
+        filter: Arc<dyn ColumnFilter>,
     },
     /// A custom test on a batch of selected columns.
     ///
@@ -120,19 +133,19 @@ pub enum Filter {
     },
 }
 
-impl From<ColumnPredicate> for Filter {
+impl From<ColumnPredicate> for ScanFilter {
     fn from(cond: ColumnPredicate) -> Self {
         Self::Pred(cond)
     }
 }
 
-impl From<DynamicCondition> for Filter {
-    fn from(cond: DynamicCondition) -> Self {
+impl From<DynamicPredicate> for ScanFilter {
+    fn from(cond: DynamicPredicate) -> Self {
         Self::Dynamic(cond)
     }
 }
 
-impl Filter {
+impl ScanFilter {
     /// Builds a structured single-column predicate filter with
     /// `null_allowed = false`.
     #[must_use]
@@ -142,31 +155,30 @@ impl Filter {
 
     /// Builds a dynamically tightening single-column predicate filter.
     #[must_use]
-    pub fn dynamic(column: impl Into<ColumnSelector>, source: Arc<dyn DynamicFilter>) -> Self {
-        Self::Dynamic(DynamicCondition::new(column, source))
+    pub fn dynamic(
+        column: impl Into<ColumnSelector>,
+        source: Arc<dyn DynamicPredicateSource>,
+    ) -> Self {
+        Self::Dynamic(DynamicPredicate::new(column, source))
     }
 
-    /// Allows logically NULL rows to pass a [`Filter::Pred`] predicate.
-    ///
-    /// Leaves non-predicate filter variants unchanged.
+    /// Builds an opaque single-column callback filter.
     #[must_use]
-    pub fn or_null(self) -> Self {
-        self.with_null_allowed(true)
-    }
-
-    /// Sets whether logically NULL rows pass a [`Filter::Pred`] predicate.
-    ///
-    /// Leaves non-predicate filter variants unchanged.
-    #[must_use]
-    pub fn with_null_allowed(self, allowed: bool) -> Self {
-        match self {
-            Self::Pred(cond) => Self::Pred(cond.with_null_allowed(allowed)),
-            other => other,
+    pub fn column(column: impl Into<ColumnSelector>, filter: Arc<dyn ColumnFilter>) -> Self {
+        Self::Column {
+            column: column.into(),
+            filter,
         }
     }
 
-    /// Replaces the comparison overrides on a [`Filter::Pred`] or
-    /// [`Filter::Dynamic`] filter.
+    /// Builds an opaque multi-column batch callback filter.
+    #[must_use]
+    pub fn batch(columns: Columns, filter: Arc<dyn BatchFilter>) -> Self {
+        Self::Batch { columns, filter }
+    }
+
+    /// Replaces the comparison overrides on a [`ScanFilter::Pred`] or
+    /// [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
@@ -178,8 +190,8 @@ impl Filter {
         }
     }
 
-    /// Overrides floating-point comparisons on a [`Filter::Pred`] or
-    /// [`Filter::Dynamic`] filter.
+    /// Overrides floating-point comparisons on a [`ScanFilter::Pred`] or
+    /// [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
@@ -191,15 +203,54 @@ impl Filter {
         }
     }
 
-    /// Overrides UTF-8 comparisons on a [`Filter::Pred`] or [`Filter::Dynamic`]
-    /// filter.
+    /// Overrides UTF-8 collation on a [`ScanFilter::Pred`] or
+    /// [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
-    pub fn with_collation(self, mode: Collation) -> Self {
+    pub fn with_collation(self, collation: Collation) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_collation(mode)),
-            Self::Dynamic(cond) => Self::Dynamic(cond.with_collation(mode)),
+            Self::Pred(cond) => Self::Pred(cond.with_collation(collation)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_collation(collation)),
+            other => other,
+        }
+    }
+
+    /// Applies comparison defaults to rules not already overridden on a
+    /// [`ScanFilter::Pred`] or [`ScanFilter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_default_semantics(self, defaults: PredicateSemantics) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_default_semantics(defaults)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_default_semantics(defaults)),
+            other => other,
+        }
+    }
+
+    /// Applies a floating-point comparison default to rules not already
+    /// overridden on a [`ScanFilter::Pred`] or [`ScanFilter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_default_float_comparison(self, mode: FloatComparison) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_default_float_comparison(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_default_float_comparison(mode)),
+            other => other,
+        }
+    }
+
+    /// Applies a UTF-8 collation default to rules not already overridden on a
+    /// [`ScanFilter::Pred`] or [`ScanFilter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_default_collation(self, collation: Collation) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_default_collation(collation)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_default_collation(collation)),
             other => other,
         }
     }
@@ -208,16 +259,16 @@ impl Filter {
     pub(super) fn into_native(
         self,
         key_value_metadata: Option<Arc<[par1_format::metadata::KeyValue]>>,
-    ) -> par1_reader::filter::Filter {
-        use par1_reader::filter::Filter as Native;
+    ) -> par1_reader::filter::ScanFilter {
+        use par1_reader::filter::ScanFilter as Native;
         match self {
-            Filter::Pred(cond) => Native::Pred(cond),
-            Filter::Dynamic(cond) => Native::Dynamic(cond),
-            Filter::Column { column, filter } => Native::Column {
+            ScanFilter::Pred(cond) => Native::Pred(cond),
+            ScanFilter::Dynamic(cond) => Native::Dynamic(cond),
+            ScanFilter::Column { column, filter } => Native::Column {
                 column,
                 filter: filter_adapter::column_filter(filter),
             },
-            Filter::Batch { columns, filter } => Native::Batch {
+            ScanFilter::Batch { columns, filter } => Native::Batch {
                 columns,
                 filter: filter_adapter::batch_filter(filter, key_value_metadata),
             },
@@ -225,7 +276,7 @@ impl Filter {
     }
 }
 
-impl fmt::Debug for Filter {
+impl fmt::Debug for ScanFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pred(cond) => f.debug_tuple("Pred").field(cond).finish(),

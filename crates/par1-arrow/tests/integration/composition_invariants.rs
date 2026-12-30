@@ -38,11 +38,11 @@ use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
 use bytes::Bytes;
 use par1_arrow::convert::{batch_to_arrow, schema_to_arrow};
 use par1_arrow::reader::{
-    ArrayFilter, AsyncReadAt, ColumnSelector, Columns, DynamicFilter, FetchPolicy, Filter,
+    AsyncReadAt, ColumnFilter, ColumnSelector, Columns, DynamicPredicateSource, FetchPolicy,
     FilterOrder, FooterMode, GroupRows, IoFuture, IoHints, OpenOptions, PageIndexPolicy,
     ParquetFile, ParquetScan, PruningOptions, RangeKind, ReadAt, RowGroupIndex, RowNumber, Rows,
-    ScalarValue, ScanOptions, ScanPoll, SchemaOptions, ValuePredicate, VirtualColumn, col,
-    is_virtual_column, row_group_index, row_number,
+    ScalarValue, ScanFilter, ScanOptions, ScanPoll, SchemaOptions, ValuePredicate, VirtualColumn,
+    col, is_virtual_column, row_group_index, row_number,
 };
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::schema::{IrSchema, IrType};
@@ -1022,9 +1022,9 @@ impl StaticDynamicFilter {
     }
 }
 
-impl DynamicFilter for StaticDynamicFilter {
-    fn snapshot(&self) -> par1_arrow::reader::DynamicSnapshot {
-        par1_arrow::reader::DynamicSnapshot::new(
+impl DynamicPredicateSource for StaticDynamicFilter {
+    fn snapshot(&self) -> par1_arrow::reader::PredicateSnapshot {
+        par1_arrow::reader::PredicateSnapshot::new(
             self.generation.load(Ordering::Acquire),
             self.pred.clone(),
         )
@@ -1041,7 +1041,7 @@ struct ModArrayFilter {
     passes_null: bool,
 }
 
-impl ArrayFilter for ModArrayFilter {
+impl ColumnFilter for ModArrayFilter {
     fn filter(&self, values: &dyn Array) -> par1_arrow::reader::Result<BooleanArray> {
         let arr = values.as_primitive::<Int64Type>();
         Ok(BooleanArray::from_iter((0..arr.len()).map(|i| {
@@ -1145,7 +1145,7 @@ fn plan_mutation_equivalence_arrow_and_native() {
         let pf_native = par1_reader::ParquetFile::open(&fixture.bytes, open_native).unwrap();
 
         for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
-            for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+            for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
                 for with_vcols in [false, true] {
                     // Build matching Arrow & Native ScanOptions with physical
                     // predicates, virtual predicates, dynamic virtual filters,
@@ -1164,15 +1164,15 @@ fn plan_mutation_equivalence_arrow_and_native() {
                                 col("dict_tag").is_in(["alpha", "beta", "gamma"]).or_null(),
                             )
                             .with_filter(row_number().between(4i64, 68i64))
-                            .with_filter(Filter::dynamic(
+                            .with_filter(ScanFilter::dynamic(
                                 row_number(),
-                                Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                                Arc::clone(&dyn_rn) as Arc<dyn DynamicPredicateSource>,
                             ))
-                            .with_filter(Filter::dynamic(
+                            .with_filter(ScanFilter::dynamic(
                                 row_group_index(),
-                                Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
+                                Arc::clone(&dyn_rg) as Arc<dyn DynamicPredicateSource>,
                             ))
-                            .with_filter(Filter::Column {
+                            .with_filter(ScanFilter::Column {
                                 column: col("score"),
                                 filter: Arc::new(ModArrayFilter {
                                     modulus: 2,
@@ -1180,7 +1180,7 @@ fn plan_mutation_equivalence_arrow_and_native() {
                                     passes_null: true,
                                 }),
                             })
-                            .with_filter(Filter::Column {
+                            .with_filter(ScanFilter::Column {
                                 column: row_number(),
                                 filter: Arc::new(ModArrayFilter {
                                     modulus: 3,
@@ -1188,7 +1188,7 @@ fn plan_mutation_equivalence_arrow_and_native() {
                                     passes_null: false,
                                 }),
                             })
-                            .with_filter(Filter::Batch {
+                            .with_filter(ScanFilter::Batch {
                                 columns: Columns::selectors([col("id"), row_number()]),
                                 filter: Arc::new(ArrowIdPlusRnBatchFilter { modulus: 5 }),
                             });
@@ -1216,15 +1216,15 @@ fn plan_mutation_equivalence_arrow_and_native() {
                                 col("dict_tag").is_in(["alpha", "beta", "gamma"]).or_null(),
                             )
                             .with_filter(row_number().between(4i64, 68i64))
-                            .with_filter(par1_reader::Filter::dynamic(
+                            .with_filter(par1_reader::ScanFilter::dynamic(
                                 row_number(),
-                                Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                                Arc::clone(&dyn_rn) as Arc<dyn DynamicPredicateSource>,
                             ))
-                            .with_filter(par1_reader::Filter::dynamic(
+                            .with_filter(par1_reader::ScanFilter::dynamic(
                                 row_group_index(),
-                                Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
+                                Arc::clone(&dyn_rg) as Arc<dyn DynamicPredicateSource>,
                             ))
-                            .with_filter(par1_reader::Filter::Column {
+                            .with_filter(par1_reader::ScanFilter::Column {
                                 column: col("score"),
                                 filter: Arc::new(NativeModColumnFilter {
                                     modulus: 2,
@@ -1232,7 +1232,7 @@ fn plan_mutation_equivalence_arrow_and_native() {
                                     passes_null: true,
                                 }),
                             })
-                            .with_filter(par1_reader::Filter::Column {
+                            .with_filter(par1_reader::ScanFilter::Column {
                                 column: row_number(),
                                 filter: Arc::new(NativeModColumnFilter {
                                     modulus: 3,
@@ -1240,7 +1240,7 @@ fn plan_mutation_equivalence_arrow_and_native() {
                                     passes_null: false,
                                 }),
                             })
-                            .with_filter(par1_reader::Filter::Batch {
+                            .with_filter(par1_reader::ScanFilter::Batch {
                                 columns: Columns::selectors([col("id"), row_number()]),
                                 filter: Arc::new(NativeIdPlusRnBatchFilter { modulus: 5 }),
                             });
@@ -2189,18 +2189,18 @@ fn coordinate_selection_equivalence() {
 
         let run_equiv = |label: &str,
                          lhs_rows: Rows,
-                         lhs_extra_filter: Option<Filter>,
+                         lhs_extra_filter: Option<ScanFilter>,
                          rhs_rows: Rows,
-                         rhs_extra_filter: Option<Filter>,
+                         rhs_extra_filter: Option<ScanFilter>,
                          nat_lhs_rows: par1_reader::Rows,
-                         nat_lhs_filter: Option<par1_reader::Filter>,
+                         nat_lhs_filter: Option<par1_reader::ScanFilter>,
                          nat_rhs_rows: par1_reader::Rows,
-                         nat_rhs_filter: Option<par1_reader::Filter>| {
+                         nat_rhs_filter: Option<par1_reader::ScanFilter>| {
             for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
                 for (with_phys_filter, offset, limit) in
                     [(false, 0usize, None), (true, 0, None), (true, 2, Some(7))]
                 {
-                    let build_arrow = |rows: Rows, extra: Option<Filter>| {
+                    let build_arrow = |rows: Rows, extra: Option<ScanFilter>| {
                         let mut opts = ScanOptions::new()
                             .with_columns(Columns::names(["id", "score", "dict_tag"]))
                             .with_virtual_columns(vec![
@@ -2250,7 +2250,7 @@ fn coordinate_selection_equivalence() {
                     // Cross-check Native pull equivalence on the same case.
                     if pruning == PruningOptions::ALL && !with_phys_filter {
                         let build_nat =
-                            |rows: par1_reader::Rows, extra: Option<par1_reader::Filter>| {
+                            |rows: par1_reader::Rows, extra: Option<par1_reader::ScanFilter>| {
                                 let mut opts = par1_reader::ScanOptions::new()
                                     .with_columns(Columns::names(["id", "score", "dict_tag"]))
                                     .with_virtual_columns(vec![
@@ -2722,7 +2722,7 @@ impl RefFilter {
         }
     }
 
-    fn to_arrow(&self) -> Filter {
+    fn to_arrow(&self) -> ScanFilter {
         match self {
             Self::GrpGe(v) => col("grp").ge(*v).into(),
             Self::GrpLe(v) => col("grp").le(*v).into(),
@@ -2755,18 +2755,18 @@ impl RefFilter {
             Self::RowNumRange(lo, hi) => row_number().between(*lo, *hi).into(),
             Self::RgIn(rgs) => row_group_index().is_in(rgs.iter().copied()).into(),
             Self::NamedVirtualGe { name, bound, .. } => col(name.as_str()).ge(*bound).into(),
-            Self::DynamicRowNum(bounds) => Filter::dynamic(
+            Self::DynamicRowNum(bounds) => ScanFilter::dynamic(
                 row_number(),
                 StaticDynamicFilter::new(bounds.map(|(lo, hi)| ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(lo), true)),
                     upper: Some((ScalarValue::Int64(hi), true)),
-                })) as Arc<dyn DynamicFilter>,
+                })) as Arc<dyn DynamicPredicateSource>,
             ),
             Self::OpaqueScoreMod {
                 modulus,
                 remainder,
                 passes_null,
-            } => Filter::Column {
+            } => ScanFilter::Column {
                 column: col("score"),
                 filter: Arc::new(ModArrayFilter {
                     modulus: *modulus,
@@ -2774,7 +2774,7 @@ impl RefFilter {
                     passes_null: *passes_null,
                 }),
             },
-            Self::OpaqueRnMod { modulus, remainder } => Filter::Column {
+            Self::OpaqueRnMod { modulus, remainder } => ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(ModArrayFilter {
                     modulus: *modulus,
@@ -2782,14 +2782,14 @@ impl RefFilter {
                     passes_null: false,
                 }),
             },
-            Self::OpaqueBatchIdPlusRn { modulus } => Filter::Batch {
+            Self::OpaqueBatchIdPlusRn { modulus } => ScanFilter::Batch {
                 columns: Columns::selectors([col("id"), row_number()]),
                 filter: Arc::new(ArrowIdPlusRnBatchFilter { modulus: *modulus }),
             },
         }
     }
 
-    fn to_native(&self) -> par1_reader::Filter {
+    fn to_native(&self) -> par1_reader::ScanFilter {
         match self {
             Self::GrpGe(v) => col("grp").ge(*v).into(),
             Self::GrpLe(v) => col("grp").le(*v).into(),
@@ -2822,18 +2822,18 @@ impl RefFilter {
             Self::RowNumRange(lo, hi) => row_number().between(*lo, *hi).into(),
             Self::RgIn(rgs) => row_group_index().is_in(rgs.iter().copied()).into(),
             Self::NamedVirtualGe { name, bound, .. } => col(name.as_str()).ge(*bound).into(),
-            Self::DynamicRowNum(bounds) => par1_reader::Filter::dynamic(
+            Self::DynamicRowNum(bounds) => par1_reader::ScanFilter::dynamic(
                 row_number(),
                 StaticDynamicFilter::new(bounds.map(|(lo, hi)| ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(lo), true)),
                     upper: Some((ScalarValue::Int64(hi), true)),
-                })) as Arc<dyn DynamicFilter>,
+                })) as Arc<dyn DynamicPredicateSource>,
             ),
             Self::OpaqueScoreMod {
                 modulus,
                 remainder,
                 passes_null,
-            } => par1_reader::Filter::Column {
+            } => par1_reader::ScanFilter::Column {
                 column: col("score"),
                 filter: Arc::new(NativeModColumnFilter {
                     modulus: *modulus,
@@ -2841,7 +2841,7 @@ impl RefFilter {
                     passes_null: *passes_null,
                 }),
             },
-            Self::OpaqueRnMod { modulus, remainder } => par1_reader::Filter::Column {
+            Self::OpaqueRnMod { modulus, remainder } => par1_reader::ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(NativeModColumnFilter {
                     modulus: *modulus,
@@ -2849,7 +2849,7 @@ impl RefFilter {
                     passes_null: false,
                 }),
             },
-            Self::OpaqueBatchIdPlusRn { modulus } => par1_reader::Filter::Batch {
+            Self::OpaqueBatchIdPlusRn { modulus } => par1_reader::ScanFilter::Batch {
                 columns: Columns::selectors([col("id"), row_number()]),
                 filter: Arc::new(NativeIdPlusRnBatchFilter { modulus: *modulus }),
             },
@@ -3609,7 +3609,7 @@ fn seeded_randomized_differential_matrix() {
         SelKind::Exclusion,
     ];
     let all_fetches = [
-        FetchPolicy::RowGroup,
+        FetchPolicy::Eager,
         FetchPolicy::FilterFirst,
         FetchPolicy::Adaptive,
     ];
@@ -4300,11 +4300,11 @@ fn seeded_randomized_differential_matrix() {
         ])
         .with_rows(Rows::exclude_mask(make_sliced_bool_buf(&del_bits, 9)))
         .with_filter(col("score").ge(-5i64).or_null())
-        .with_filter(Filter::dynamic(
+        .with_filter(ScanFilter::dynamic(
             row_number(),
-            Arc::clone(&shared_dyn) as Arc<dyn DynamicFilter>,
+            Arc::clone(&shared_dyn) as Arc<dyn DynamicPredicateSource>,
         ))
-        .with_filter(Filter::Column {
+        .with_filter(ScanFilter::Column {
             column: row_number(),
             filter: Arc::new(ModArrayFilter {
                 modulus: 2,
@@ -4328,11 +4328,11 @@ fn seeded_randomized_differential_matrix() {
             &del_bits, 9,
         )))
         .with_filter(col("score").ge(-5i64).or_null())
-        .with_filter(par1_reader::Filter::dynamic(
+        .with_filter(par1_reader::ScanFilter::dynamic(
             row_number(),
-            shared_dyn as Arc<dyn DynamicFilter>,
+            shared_dyn as Arc<dyn DynamicPredicateSource>,
         ))
-        .with_filter(par1_reader::Filter::Column {
+        .with_filter(par1_reader::ScanFilter::Column {
             column: row_number(),
             filter: Arc::new(NativeModColumnFilter {
                 modulus: 2,
@@ -4725,7 +4725,7 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
     assert_eq!(hd_batches[0].schema(), hd_expected);
 
     // Property 3, 4 & 5: Nested partial projection + unchanged child extension preservation +
-    // scan.schema() == RecordBatch::schema() + virtual column isolation + Filter::Batch split.
+    // scan.schema() == RecordBatch::schema() + virtual column isolation + ScanFilter::Batch split.
     let seen_batch_filter_schemas: Arc<Mutex<Vec<Arc<Schema>>>> = Arc::new(Mutex::new(Vec::new()));
     struct CaptureBatchSchema(Arc<Mutex<Vec<Arc<Schema>>>>);
     impl BatchFilter for CaptureBatchSchema {
@@ -4745,7 +4745,7 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
         ]))
         .with_virtual_column(VirtualColumn::row_number("_pos"))
         .with_filter(row_number().ge(0_i64))
-        .with_filter(Filter::Batch {
+        .with_filter(ScanFilter::Batch {
             columns: Columns::from([ColumnSelector::path(["pt", "x"]), row_number()]),
             filter: Arc::new(CaptureBatchSchema(Arc::clone(&seen_batch_filter_schemas))),
         });
@@ -4800,20 +4800,20 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
     assert_eq!(m_val_kids[0].extension_type_name(), Some("ext.m_v1"));
     assert_eq!(ps.field(4).name(), "_pos");
 
-    // Filter::Batch saw narrowed `pt` without stale `ext.pt` while keeping `ext.pt_x` and `row_number`.
+    // ScanFilter::Batch saw narrowed `pt` without stale `ext.pt` while keeping `ext.pt_x` and `row_number`.
     {
         let captured = seen_batch_filter_schemas.lock().unwrap();
         assert!(!captured.is_empty());
         assert_eq!(captured[0].field(0).extension_type_name(), None);
         let DataType::Struct(bf_pt_kids) = captured[0].field(0).data_type() else {
-            panic!("expected pt Struct in Filter::Batch");
+            panic!("expected pt Struct in ScanFilter::Batch");
         };
         assert_eq!(bf_pt_kids[0].extension_type_name(), Some("ext.pt_x"));
         assert_eq!(captured[0].field(1).data_type(), &DataType::Int64);
     }
 
-    // Output selects FULL `pt` (keeps `ext.pt`) while `Filter::Batch` projects partial `pt.x`
-    // + `row_number()` (must drop `ext.pt` in Filter::Batch only without affecting output).
+    // Output selects FULL `pt` (keeps `ext.pt`) while `ScanFilter::Batch` projects partial `pt.x`
+    // + `row_number()` (must drop `ext.pt` in ScanFilter::Batch only without affecting output).
     let split_bf_schemas: Arc<Mutex<Vec<Arc<Schema>>>> = Arc::new(Mutex::new(Vec::new()));
     let full_pt_and_key_opts = ScanOptions::new()
         .with_columns(Columns::from([
@@ -4821,7 +4821,7 @@ fn schema_resolution_and_extension_preservation_end_to_end_invariants() {
             ColumnSelector::path(["m", "entries", "key"]),
         ]))
         .with_virtual_column(VirtualColumn::row_group_index("_rg"))
-        .with_filter(Filter::Batch {
+        .with_filter(ScanFilter::Batch {
             columns: Columns::from([ColumnSelector::path(["pt", "x"]), row_number()]),
             filter: Arc::new(CaptureBatchSchema(Arc::clone(&split_bf_schemas))),
         });

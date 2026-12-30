@@ -456,7 +456,7 @@ fn exclude_rows_interact_with_virtual_columns_filter_offset_limit_and_unfiltered
 
     use super::ScanOptions;
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
+    use crate::filter::{ColumnSelector, ScalarValue, ScanFilter, ValuePredicate};
     use crate::settings::{Columns, FooterMode, GroupRows, OpenOptions, Rows, VirtualColumn};
 
     let rg_sizes = [20usize, 25, 15];
@@ -528,7 +528,7 @@ fn exclude_rows_interact_with_virtual_columns_filter_offset_limit_and_unfiltered
             VirtualColumn::row_group_index("rg"),
         ]
     };
-    let even_filter = Filter::pred(
+    let even_filter = ScanFilter::pred(
         ColumnSelector::Name("parity".into()),
         ValuePredicate::Eq(ScalarValue::Int64(0)),
     );

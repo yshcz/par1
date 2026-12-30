@@ -66,7 +66,7 @@ mod tests;
 use std::ops::Not;
 
 use par1_format::errors::Result;
-use par1_reader::{ColumnPredicate, Filter, ParquetFile, VirtualColumn};
+use par1_reader::{ColumnPredicate, ParquetFile, ScanFilter, VirtualColumn};
 
 pub use binding::{BoundColumn, ColumnUse, FilterSchema};
 
@@ -161,7 +161,7 @@ impl Drop for FilterExpr {
     }
 }
 
-/// Lowers `expr` into zero or more [`Filter`]s ready to pass to
+/// Lowers `expr` into zero or more [`ScanFilter`]s ready to pass to
 /// [`ScanOptions::with_filters`](par1_reader::ScanOptions::with_filters).
 ///
 /// Convenience wrapper over [`FilterSchema::new`] and [`FilterSchema::lower`].
@@ -175,6 +175,6 @@ pub fn lower_filter_expr(
     expr: &FilterExpr,
     file: &ParquetFile,
     virtual_columns: &[VirtualColumn],
-) -> Result<Vec<Filter>> {
+) -> Result<Vec<ScanFilter>> {
     FilterSchema::new(file, virtual_columns).lower(expr)
 }

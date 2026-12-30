@@ -44,7 +44,7 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue,
+    ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue, ScanFilter,
     ScanOptions, SchemaOptions, ValuePredicate,
 };
 use parquet::DecodeResult;
@@ -133,30 +133,34 @@ impl Pred {
         }
     }
 
-    fn to_par1_filter(self) -> Filter {
+    fn to_par1_filter(self) -> ScanFilter {
         let column = ColumnSelector::Name(self.column().to_owned());
         match self {
             Self::EqI16(_, v) => {
-                Filter::pred(column, ValuePredicate::Eq(ScalarValue::Int32(i32::from(v))))
+                ScanFilter::pred(column, ValuePredicate::Eq(ScalarValue::Int32(i32::from(v))))
             }
-            Self::NeqI16(_, v) => Filter::pred(
+            Self::NeqI16(_, v) => ScanFilter::pred(
                 column,
                 ValuePredicate::NotEq(ScalarValue::Int32(i32::from(v))),
             ),
-            Self::InI16(_, a, b) => Filter::pred(
+            Self::InI16(_, a, b) => ScanFilter::pred(
                 column,
                 ValuePredicate::In(Arc::from([
                     ScalarValue::Int32(i32::from(a)),
                     ScalarValue::Int32(i32::from(b)),
                 ])),
             ),
-            Self::EqI32(_, v) => Filter::pred(column, ValuePredicate::Eq(ScalarValue::Int32(v))),
-            Self::EqI64(_, v) => Filter::pred(column, ValuePredicate::Eq(ScalarValue::Int64(v))),
-            Self::NotEmpty(_) => Filter::pred(
+            Self::EqI32(_, v) => {
+                ScanFilter::pred(column, ValuePredicate::Eq(ScalarValue::Int32(v)))
+            }
+            Self::EqI64(_, v) => {
+                ScanFilter::pred(column, ValuePredicate::Eq(ScalarValue::Int64(v)))
+            }
+            Self::NotEmpty(_) => ScanFilter::pred(
                 column,
                 ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
             ),
-            Self::Like(_, pat) => Filter::pred(
+            Self::Like(_, pat) => ScanFilter::pred(
                 column,
                 ValuePredicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
@@ -164,7 +168,7 @@ impl Pred {
                     negated: false,
                 },
             ),
-            Self::NotLike(_, pat) => Filter::pred(
+            Self::NotLike(_, pat) => ScanFilter::pred(
                 column,
                 ValuePredicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
@@ -526,7 +530,7 @@ struct PreparedQuery<'a> {
     pq_projection: ProjectionMask,
     pq_pred_masks: Vec<(Pred, ProjectionMask)>,
     par1_columns: Columns,
-    par1_filters: Vec<Filter>,
+    par1_filters: Vec<ScanFilter>,
 }
 
 impl<'a> PreparedQuery<'a> {

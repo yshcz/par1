@@ -220,7 +220,7 @@ pub(crate) enum FilterBinding {
     /// Single-column virtual filter (`VirtualPred`, `VirtualDynamic`,
     /// `VirtualColumn`): references no physical [`BoundColumn`].
     Virtual,
-    /// Multi-column `Filter::Batch`: assembles a native batch with physical
+    /// Multi-column `ScanFilter::Batch`: assembles a native batch with physical
     /// `col_indices` followed by any virtual columns stored on `FilterProg::Batch`.
     Batch {
         schema: Arc<IrSchema>,

@@ -1,4 +1,4 @@
-//! Structured single-column predicate compilation (`Filter::Pred`), leaf
+//! Structured single-column predicate compilation (`ScanFilter::Pred`), leaf
 //! target resolution, and lossless cast inversion.
 
 use std::ops::ControlFlow;
@@ -19,7 +19,9 @@ use datafusion_physical_expr::expressions::{
 };
 use datafusion_physical_expr::utils::{split_conjunction, split_disjunction};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use par1_arrow::reader::{ColumnPredicate, ColumnSelector, Filter, ParquetFile, ValuePredicate};
+use par1_arrow::reader::{
+    ColumnPredicate, ColumnSelector, ParquetFile, ScanFilter, ValuePredicate,
+};
 
 use crate::reader::cast::classify_cast;
 use crate::reader::schema::unwrap_dictionary_type;
@@ -37,7 +39,7 @@ pub(super) enum StaticFilterOutcome {
     AlwaysTrue,
     AlwaysFalse,
     ValuePredicate(ColumnPredicate),
-    Conjunction(Vec<Filter>),
+    Conjunction(Vec<ScanFilter>),
 }
 
 impl StaticFilterOutcome {
@@ -46,7 +48,7 @@ impl StaticFilterOutcome {
     }
 
     /// Append conditions to an AND, stopping if no row can satisfy it.
-    pub(super) fn append_to(self, filters: &mut Vec<Filter>) -> ControlFlow<()> {
+    pub(super) fn append_to(self, filters: &mut Vec<ScanFilter>) -> ControlFlow<()> {
         match self {
             Self::AlwaysTrue => {}
             Self::AlwaysFalse => return ControlFlow::Break(()),
@@ -378,7 +380,7 @@ impl<'a> PredicateCompiler<'a> {
     /// For `(x = a AND ...) OR (x = b AND ...)`, every matching row
     /// satisfies `x IN (a, b)`. Each branch must constrain the same leaf.
     /// Keep the full disjunction to check the remaining conditions.
-    pub(super) fn disjunction_bound(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Filter> {
+    pub(super) fn disjunction_bound(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<ScanFilter> {
         let branches = split_disjunction(expr);
         if branches.len() < 2 {
             return None;
@@ -413,7 +415,7 @@ impl<'a> PredicateCompiler<'a> {
             values.push(value);
         }
 
-        Some(Filter::pred(
+        Some(ScanFilter::pred(
             ColumnSelector::Leaf(common?),
             ValuePredicate::In(values.into()),
         ))

@@ -12,8 +12,8 @@ use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use par1_arrow::reader::{
-    BoundingBox, ColumnSelector, Columns, Filter, GeospatialStatistics, OpenOptions, ParquetFile,
-    PruningOptions, Rows, ScanOptions, SkipReason, StatisticsConverter, col,
+    BoundingBox, ColumnSelector, Columns, GeospatialStatistics, OpenOptions, ParquetFile,
+    PruningOptions, Rows, ScanFilter, ScanOptions, SkipReason, StatisticsConverter, col,
     prune_row_groups_by_bbox, row_group_may_match_bbox,
 };
 use par1_arrow::writer::{
@@ -491,8 +491,8 @@ fn differential_bbox_pruning_across_encodings_page_versions_storage_and_io_reduc
             .collect();
 
         let compound_filters = vec![
-            Filter::from(col("tag").eq(2i64)),
-            Filter::from(col("g_view").bbox_intersects(wide_q)),
+            ScanFilter::from(col("tag").eq(2i64)),
+            ScanFilter::from(col("g_view").bbox_intersects(wide_q)),
         ];
         let got_compound = read_ids_reader(
             &arrow_file,
@@ -596,14 +596,14 @@ fn differential_bbox_pruning_across_encodings_page_versions_storage_and_io_reduc
 }
 
 // =========================================================================
-// Test 2: Adversarial geometries (Inf, wraparound chunk + query, DynamicFilter,
+// Test 2: Adversarial geometries (Inf, wraparound chunk + query, DynamicPredicateSource,
 //         Geography point-only vs lines/GC/unknown + custom factory)
 // =========================================================================
 
 #[test]
 fn projected_geospatial_filter_first_codecs_large_wkb_and_array_filters() {
     use arrow_array::{ArrayRef, BooleanArray};
-    use par1_arrow::reader::{ArrayFilter, FetchPolicy, SchemaOptions};
+    use par1_arrow::reader::{ColumnFilter, FetchPolicy, SchemaOptions};
     use par1_arrow::writer::Compression;
     use par1_ir::geospatial::{GeospatialKind, wkb_matches_bbox};
 
@@ -611,7 +611,7 @@ fn projected_geospatial_filter_first_codecs_large_wkb_and_array_filters() {
         boxes: Vec<BoundingBox>,
     }
 
-    impl ArrayFilter for OrBboxFilter {
+    impl ColumnFilter for OrBboxFilter {
         fn filter(&self, values: &dyn Array) -> par1_arrow::reader::Result<BooleanArray> {
             let bin = values
                 .as_any()
@@ -636,7 +636,7 @@ fn projected_geospatial_filter_first_codecs_large_wkb_and_array_filters() {
         query: BoundingBox,
     }
 
-    impl ArrayFilter for NotBboxFilter {
+    impl ColumnFilter for NotBboxFilter {
         fn filter(&self, values: &dyn Array) -> par1_arrow::reader::Result<BooleanArray> {
             let bin = values
                 .as_any()
@@ -881,8 +881,8 @@ fn projected_geospatial_filter_first_codecs_large_wkb_and_array_filters() {
             assert_eq!(huge_pruned, vec![1, 4, 5, 10, 40]);
             assert_eq!(huge_pruned, huge_unpruned);
 
-            // Filter::Column (ArrayFilter) OR and NOT connectives on plain & dict GEOMETRY.
-            let or_filter = Filter::Column {
+            // ScanFilter::Column (ColumnFilter) OR and NOT connectives on plain & dict GEOMETRY.
+            let or_filter = ScanFilter::Column {
                 column: col("g"),
                 filter: Arc::new(OrBboxFilter {
                     boxes: vec![
@@ -911,7 +911,7 @@ fn projected_geospatial_filter_first_codecs_large_wkb_and_array_filters() {
             assert_eq!(or_pruned, or_unpruned);
 
             // NOT excludes NULLs (2, 20, 21) and keeps POINT EMPTY (3, 11, 30) plus outside points (10, 40).
-            let not_filter = Filter::Column {
+            let not_filter = ScanFilter::Column {
                 column: col("g"),
                 filter: Arc::new(NotBboxFilter { query: q_small }),
             };

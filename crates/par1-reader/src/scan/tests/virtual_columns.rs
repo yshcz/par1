@@ -626,7 +626,7 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
+    use crate::filter::{ColumnSelector, ScalarValue, ScanFilter, ValuePredicate};
     use crate::io::{AsyncReadAt, IoFuture, ReadAt};
     use crate::settings::{Columns, OpenOptions, VirtualColumn};
 
@@ -764,7 +764,7 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
     let async_opts = ScanOptions::new()
         .with_columns(Columns::None)
         .with_virtual_columns(vcols())
-        .with_filter(Filter::pred(
+        .with_filter(ScanFilter::pred(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(20), true)),
@@ -1091,13 +1091,13 @@ fn virtual_columns_rows_decoded_metrics_with_zero_column_filters() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, DynamicFilter, Filter};
+    use crate::filter::{ColumnSelector, DynamicPredicateSource, ScanFilter};
     use crate::settings::{Columns, OpenOptions, Rows, VirtualColumn};
 
     struct EmptyDynamicFilter;
-    impl DynamicFilter for EmptyDynamicFilter {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
-            crate::filter::DynamicSnapshot::new(1, None)
+    impl DynamicPredicateSource for EmptyDynamicFilter {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
+            crate::filter::PredicateSnapshot::new(1, None)
         }
     }
 
@@ -1122,14 +1122,14 @@ fn virtual_columns_rows_decoded_metrics_with_zero_column_filters() {
         ]
     };
 
-    // 1. Filter::Batch(Columns::None) passing all 12 rows with OFFSET 4:
+    // 1. ScanFilter::Batch(Columns::None) passing all 12 rows with OFFSET 4:
     //    rows_emitted == 8, rows_decoded == 12 (before filters/offset).
     let mut r = pf
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::None)
                 .with_virtual_columns(vcols())
-                .with_filter(Filter::Batch {
+                .with_filter(ScanFilter::Batch {
                     columns: Columns::None,
                     filter: Arc::new(|b: &par1_ir::IrBatch| {
                         let mut bb = BitBuilder::new(b.num_rows());
@@ -1146,14 +1146,14 @@ fn virtual_columns_rows_decoded_metrics_with_zero_column_filters() {
     assert_eq!(r.metrics().rows_emitted, 8);
     assert_eq!(r.metrics().rows_decoded, 12);
 
-    // 2. Filter::Batch(Columns::None) passing half (6 of 12) with OFFSET 4 and
+    // 2. ScanFilter::Batch(Columns::None) passing half (6 of 12) with OFFSET 4 and
     //    LIMIT 1: rows_emitted == 1, rows_decoded == 12, adaptive survival ratio == 0.5.
     let mut scan = pf
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::None)
                 .with_virtual_columns(vcols())
-                .with_filter(Filter::Batch {
+                .with_filter(ScanFilter::Batch {
                     columns: Columns::None,
                     filter: Arc::new(|b: &par1_ir::IrBatch| {
                         let mut bb = BitBuilder::new(b.num_rows());
@@ -1181,14 +1181,14 @@ fn virtual_columns_rows_decoded_metrics_with_zero_column_filters() {
     assert_eq!(scan.metrics().rows_decoded, 12);
     assert_eq!(scan.adaptive.survival_ratio(), Some(0.5));
 
-    // 3. Filter::Batch(Columns::None) dropping all rows still accounts 12
+    // 3. ScanFilter::Batch(Columns::None) dropping all rows still accounts 12
     //    pre-filter rows decoded.
     let mut r_drop = pf
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::None)
                 .with_virtual_columns(vcols())
-                .with_filter(Filter::Batch {
+                .with_filter(ScanFilter::Batch {
                     columns: Columns::None,
                     filter: Arc::new(|b: &par1_ir::IrBatch| {
                         let mut bb = BitBuilder::new(b.num_rows());
@@ -1203,7 +1203,7 @@ fn virtual_columns_rows_decoded_metrics_with_zero_column_filters() {
     assert_eq!(r_drop.metrics().rows_emitted, 0);
     assert_eq!(r_drop.metrics().rows_decoded, 12);
 
-    // 4. Empty DynamicFilter snapshot (physical column slot exists, zero
+    // 4. Empty DynamicPredicateSource snapshot (physical column slot exists, zero
     //    physical decode happens) with OFFSET 4: rows_emitted == 8,
     //    rows_decoded == 12.
     let mut r_dyn = pf
@@ -1211,7 +1211,7 @@ fn virtual_columns_rows_decoded_metrics_with_zero_column_filters() {
             ScanOptions::new()
                 .with_columns(Columns::None)
                 .with_virtual_columns(vcols())
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     ColumnSelector::Name("id".into()),
                     Arc::new(EmptyDynamicFilter),
                 ))
@@ -1251,7 +1251,7 @@ fn virtual_columns_row_number_offsets_multiple_and_lazy_footer() {
 
     use super::ScanOptions;
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
+    use crate::filter::{ColumnSelector, ScalarValue, ScanFilter, ValuePredicate};
     use crate::settings::{Columns, FooterMode, OpenOptions, PageIndexPolicy, Rows, VirtualColumn};
 
     let rg_sizes = [10usize, 14, 12];
@@ -1430,7 +1430,7 @@ fn virtual_columns_row_number_offsets_multiple_and_lazy_footer() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_virtual_columns(vcols())
-                .with_filter(Filter::pred(
+                .with_filter(ScanFilter::pred(
                     ColumnSelector::Name("id".into()),
                     ValuePredicate::Range {
                         lower: Some((ScalarValue::Int64(15), true)),
@@ -1472,7 +1472,7 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
 
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
+    use crate::filter::{ColumnSelector, ScalarValue, ScanFilter, ValuePredicate};
     use crate::settings::{Columns, FooterMode, OpenOptions, PageIndexPolicy, Rows, VirtualColumn};
 
     let rg_sizes = [10usize, 14, 12];
@@ -1623,7 +1623,7 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_virtual_columns(vcols())
-                .with_filter(Filter::pred(
+                .with_filter(ScanFilter::pred(
                     ColumnSelector::Name("val".into()),
                     ValuePredicate::Eq(ScalarValue::Int64(1)),
                 ))

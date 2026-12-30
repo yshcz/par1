@@ -11,14 +11,14 @@
 //! they depend on the assembled column's validity.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_reader::{ColumnPredicate, ColumnSelector, CompiledCondition, Filter, ValuePredicate};
+use par1_reader::{ColumnPredicate, ColumnSelector, CompiledCondition, ScanFilter, ValuePredicate};
 
 use super::binding::{ColumnUse, FilterSchema};
 use super::predicate::{ResidualExpr, compile_residual};
 use super::{FilterExpr, MAX_FILTER_DEPTH};
 
 impl FilterSchema<'_> {
-    /// Lowers `expr` into zero or more [`Filter`]s ready to pass to
+    /// Lowers `expr` into zero or more [`ScanFilter`]s ready to pass to
     /// [`ScanOptions::with_filters`](par1_reader::ScanOptions::with_filters).
     ///
     /// Every column target and predicate scalar is validated upfront under SQL
@@ -26,16 +26,16 @@ impl FilterSchema<'_> {
     /// while leaf conditions marked `.or_null()` evaluate as two-valued before
     /// any enclosing `Not`). Standalone conjuncts—including unwrapped
     /// singleton `Or`, double negations `Not(Not(_))`, and negated nullability
-    /// checks—lower to native [`Filter::Pred`] pushdown filters whenever
+    /// checks—lower to native [`ScanFilter::Pred`] pushdown filters whenever
     /// eligible; remaining `Or` / `Not` subtrees and group-column nullability
-    /// checks compile into residual [`Filter::Batch`] predicates.
+    /// checks compile into residual [`ScanFilter::Batch`] predicates.
     ///
     /// # Errors
     ///
     /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
     /// if `expr` exceeds [`MAX_FILTER_DEPTH`], references an unknown/ambiguous
     /// column, or binds an incompatible predicate scalar.
-    pub fn lower(&self, expr: &FilterExpr) -> Result<Vec<Filter>> {
+    pub fn lower(&self, expr: &FilterExpr) -> Result<Vec<ScanFilter>> {
         validate_depth(expr)?;
 
         let mut conjuncts = Vec::new();
@@ -48,9 +48,9 @@ impl FilterSchema<'_> {
                 LoweredConjunct::AlwaysFalse => {
                     // `RowNumber IS NULL` folds to `VirtualPredKind::AlwaysFalse`
                     // and prunes every row group at plan time with zero batch calls.
-                    filters.push(Filter::from(ColumnSelector::RowNumber.is_null()));
+                    filters.push(ScanFilter::from(ColumnSelector::RowNumber.is_null()));
                 }
-                LoweredConjunct::Pushdown(cond) => filters.push(Filter::from(cond)),
+                LoweredConjunct::Pushdown(cond) => filters.push(ScanFilter::from(cond)),
                 LoweredConjunct::Residual(residual) => {
                     filters.push(compile_residual(residual, *self)?);
                 }

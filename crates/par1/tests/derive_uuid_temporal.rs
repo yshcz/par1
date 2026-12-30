@@ -692,7 +692,7 @@ fn non_utc_iana_tz_roundtrips_filters_and_enforces_utc_vs_naive() {
 
     // 2. Typed cols() filters work on every non-UTC IANA timezone field.
     let c = IanaTzRow::cols();
-    let read_ids = |filter: par1::Filter| -> Vec<i32> {
+    let read_ids = |filter: par1::ScanFilter| -> Vec<i32> {
         RowReader::<IanaTzRow, _>::open_with(
             bytes.clone(),
             ScanOptions::default().with_filter(filter),

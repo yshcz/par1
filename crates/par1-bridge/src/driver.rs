@@ -984,7 +984,7 @@ mod tests {
             let mut prefetch_scan = ScanDriver::from_file(
                 &file,
                 ScanOptions::new()
-                    .with_fetch_policy(FetchPolicy::RowGroup)
+                    .with_fetch_policy(FetchPolicy::Eager)
                     .with_columns(Columns::names(["id", "val"])),
                 IoHints::REMOTE.with_coalesce_gap(0),
             )

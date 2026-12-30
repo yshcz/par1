@@ -20,7 +20,7 @@ use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use par1_arrow::reader::{Filter, ParquetFile};
+use par1_arrow::reader::{ParquetFile, ScanFilter};
 
 use crate::reader::schema::contains_dynamic_filter;
 
@@ -70,7 +70,7 @@ pub(crate) fn can_pushdown_filter(expr: &Arc<dyn PhysicalExpr>, table_schema: &S
 #[derive(Debug, Default)]
 pub(crate) struct LoweredFilters {
     /// Compiled `par1` filters; a row must satisfy every entry.
-    pub(crate) filters: Vec<Filter>,
+    pub(crate) filters: Vec<ScanFilter>,
     /// `true` when at least one conjunct folded statically to `false` or
     /// `NULL`, proving zero rows can match this file.
     pub(crate) statically_false: bool,
@@ -89,7 +89,7 @@ impl LoweredFilters {
 /// An inexact filter must retain every row for which the expression is true.
 enum Pushdown {
     Exact(StaticFilterOutcome),
-    Inexact { candidate: Option<Filter> },
+    Inexact { candidate: Option<ScanFilter> },
 }
 
 /// The parent may remove its filter once the source accepts a predicate.

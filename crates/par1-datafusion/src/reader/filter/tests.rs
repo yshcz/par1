@@ -21,7 +21,7 @@ use datafusion_physical_expr::expressions::{
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use par1_arrow::reader::{
-    ColumnPredicate, DynamicCondition, Filter, FloatComparison, OpenOptions, ParquetFile,
+    ColumnPredicate, DynamicPredicate, FloatComparison, OpenOptions, ParquetFile, ScanFilter,
     ScanOptions, SchemaOptions, ValuePredicate,
 };
 use par1_arrow::writer::{ParquetWriter, WriteOptions};
@@ -102,7 +102,7 @@ fn equalities_form_one_in_predicate_or_a_negated_conjunction() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &either);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::In(_),
             ..
         })]
@@ -114,7 +114,7 @@ fn equalities_form_one_in_predicate_or_a_negated_conjunction() {
     assert_eq!(lowered.filters.len(), 2);
     assert!(lowered.filters.iter().all(|filter| matches!(
         filter,
-        Filter::Pred(ColumnPredicate {
+        ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::NotEq(_),
             ..
         })
@@ -153,18 +153,21 @@ fn disjunction_bound_keeps_the_residual_and_requires_every_branch() {
     assert!(matches!(
         lowered.filters.as_slice(),
         [
-            Filter::Pred(ColumnPredicate {
+            ScanFilter::Pred(ColumnPredicate {
                 predicate: ValuePredicate::In(_),
                 ..
             }),
-            Filter::Batch { .. }
+            ScanFilter::Batch { .. }
         ]
     ));
     assert_eq!(collect_i32(&out, 0), [Some(1), Some(2)]);
 
     let bypass = binary(first, Operator::Or, tag(6));
     let (lowered, out) = scan_with_expr(&bytes, &meta, &bypass);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Batch { .. }]));
+    assert!(matches!(
+        lowered.filters.as_slice(),
+        [ScanFilter::Batch { .. }]
+    ));
     assert_eq!(collect_i32(&out, 0), [Some(1), Some(2), Some(3)]);
 }
 
@@ -215,10 +218,10 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     );
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &in_with_null);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Pred(_)]));
+    assert!(matches!(lowered.filters.as_slice(), [ScanFilter::Pred(_)]));
     assert_eq!(collect_i32(&out, 0), vec![Some(2), Some(5)]);
 
-    // `id BETWEEN 2 AND 4` (`id >= 2 AND id <= 4`) -> `Filter::Pred`.
+    // `id BETWEEN 2 AND 4` (`id >= 2 AND id <= 4`) -> `ScanFilter::Pred`.
     let between: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         Arc::new(BinaryExpr::new(
             Arc::new(Column::new("id", 0)),
@@ -234,7 +237,12 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &between);
-    assert!(lowered.filters.iter().all(|f| matches!(f, Filter::Pred(_))));
+    assert!(
+        lowered
+            .filters
+            .iter()
+            .all(|f| matches!(f, ScanFilter::Pred(_)))
+    );
     assert_eq!(collect_i32(&out, 0), vec![Some(2), Some(3)]);
 
     // `id IS NULL OR id = 2` accepts NULLs.
@@ -251,7 +259,7 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &null_or_eq);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             null_allowed: true,
             predicate: ValuePredicate::Eq(PredicateLiteral::Int32(2)),
             ..
@@ -287,7 +295,7 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &distinct);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             null_allowed: true,
             ..
         })]
@@ -308,7 +316,7 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &or_null);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             null_allowed: true,
             ..
         })]
@@ -325,7 +333,7 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &not_eq);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             null_allowed: false,
             ..
         })]
@@ -340,7 +348,7 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &u64_gt);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Pred(_)]));
+    assert!(matches!(lowered.filters.as_slice(), [ScanFilter::Pred(_)]));
     assert_eq!(collect_i32(&out, 0), vec![Some(2), Some(3)]);
 }
 
@@ -381,7 +389,7 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &like_escaped);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::Like {
                 escape: Some(b'\\'),
                 negated: false,
@@ -392,7 +400,7 @@ fn like_escape_ilike_and_string_udfs() {
     ));
     assert_eq!(collect_i32(&out, 0), vec![Some(1)]);
 
-    // `s ILIKE 'hello%'` -> `Filter::Column`.
+    // `s ILIKE 'hello%'` -> `ScanFilter::Column`.
     let ilike: Arc<dyn PhysicalExpr> = Arc::new(LikeExpr::new(
         false,
         true,
@@ -405,7 +413,7 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &ilike);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Column { .. }]
+        [ScanFilter::Column { .. }]
     ));
     assert_eq!(collect_i32(&out, 0), vec![Some(3)]);
 
@@ -424,7 +432,7 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &starts);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::StartsWith(_),
             ..
         })]
@@ -444,7 +452,7 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &not_like);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::Like {
                 escape: Some(b'\\'),
                 negated: true,
@@ -470,7 +478,7 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &ends);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::EndsWith(_),
             ..
         })]
@@ -491,7 +499,7 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &contains_expr);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::Contains(_),
             ..
         })]
@@ -513,7 +521,7 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &not_contains);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::NotContains(_),
             ..
         })]
@@ -561,7 +569,7 @@ fn float_nan_neg_zero_and_float16_use_native_total_order() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &gt_expr);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Pred(_)]));
+    assert!(matches!(lowered.filters.as_slice(), [ScanFilter::Pred(_)]));
     assert_eq!(collect_i32(&out, 0), vec![Some(2), Some(3)]);
 
     // `f64_col <= 1e308`: `-0.0`, `1.0`, and `-NaN` pass; `+NaN` must NOT leak.
@@ -572,7 +580,7 @@ fn float_nan_neg_zero_and_float16_use_native_total_order() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &le_max);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Pred(_)]));
+    assert!(matches!(lowered.filters.as_slice(), [ScanFilter::Pred(_)]));
     assert_eq!(collect_i32(&out, 0), vec![Some(1), Some(2), Some(4)]);
 
     // `f64_col = 0.0`: `-0.0` MUST match `+0.0`!
@@ -583,7 +591,7 @@ fn float_nan_neg_zero_and_float16_use_native_total_order() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &eq_zero);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Pred(_)]));
+    assert!(matches!(lowered.filters.as_slice(), [ScanFilter::Pred(_)]));
     assert_eq!(collect_i32(&out, 0), vec![Some(1)]);
 
     // `f64_col = +NaN`: matches ONLY `+NaN`, NOT `-NaN`!
@@ -594,7 +602,7 @@ fn float_nan_neg_zero_and_float16_use_native_total_order() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &eq_nan);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Pred(_)]));
+    assert!(matches!(lowered.filters.as_slice(), [ScanFilter::Pred(_)]));
     assert_eq!(collect_i32(&out, 0), vec![Some(3)]);
 
     // `f16_col = 0.0` (Float16): `-0.0` matches `+0.0` in the native predicate.
@@ -605,7 +613,7 @@ fn float_nan_neg_zero_and_float16_use_native_total_order() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &f16_zero);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Pred(_)]));
+    assert!(matches!(lowered.filters.as_slice(), [ScanFilter::Pred(_)]));
     assert_eq!(collect_i32(&out, 0), vec![Some(1)]);
 
     // `f64_col IS NULL` uses a native predicate.
@@ -615,7 +623,7 @@ fn float_nan_neg_zero_and_float16_use_native_total_order() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &is_null);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::IsNull,
             ..
         })]
@@ -663,7 +671,7 @@ fn cast_inversion_boundaries_and_schema_evolution_never_drop_filter() {
 
     let (bytes, meta) = write_and_open(&batch);
 
-    // Lossless widening `CAST(id AS Int64) = 2` -> `Filter::Pred`.
+    // Lossless widening `CAST(id AS Int64) = 2` -> `ScanFilter::Pred`.
     let widening: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         Arc::new(CastExpr::new(
             Arc::new(Column::new("id", 0)),
@@ -675,10 +683,10 @@ fn cast_inversion_boundaries_and_schema_evolution_never_drop_filter() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &widening);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Pred(_)]));
+    assert!(matches!(lowered.filters.as_slice(), [ScanFilter::Pred(_)]));
     assert_eq!(collect_i32(&out, 0), vec![Some(2)]);
 
-    // Lossy/unsafe `TRY_CAST(id AS Int8) = 2` -> `Filter::Column`.
+    // Lossy/unsafe `TRY_CAST(id AS Int8) = 2` -> `ScanFilter::Column`.
     let try_cast: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         Arc::new(TryCastExpr::new(
             Arc::new(Column::new("id", 0)),
@@ -691,7 +699,7 @@ fn cast_inversion_boundaries_and_schema_evolution_never_drop_filter() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &try_cast);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Column { .. }]
+        [ScanFilter::Column { .. }]
     ));
     assert_eq!(collect_i32(&out, 0), vec![Some(2)]);
 
@@ -788,21 +796,21 @@ fn cast_inversion_boundaries_and_schema_evolution_never_drop_filter() {
 
     let (lowered_lossy, out_lossy) = scan_with_expr(&bytes, &meta, &adapted_lossy);
     assert!(
-        matches!(lowered_lossy.filters.as_slice(), [Filter::Batch { .. }]),
+        matches!(lowered_lossy.filters.as_slice(), [ScanFilter::Batch { .. }]),
         "adapted={adapted_lossy:?}, lowered_filters_len={}, statically_false={}",
         lowered_lossy.filters.len(),
         lowered_lossy.statically_false
     );
     assert_eq!(collect_i32(&out_lossy, 0), vec![Some(2)]);
 
-    // Repeated `List` column filter MUST lower to `Filter::Batch`.
+    // Repeated `List` column filter MUST lower to `ScanFilter::Batch`.
     let list_not_null: Arc<dyn PhysicalExpr> =
         Arc::new(IsNotNullExpr::new(Arc::new(Column::new("items", 2))));
 
     let (lowered_list, out_list) = scan_with_expr(&bytes, &meta, &list_not_null);
     assert!(matches!(
         lowered_list.filters.as_slice(),
-        [Filter::Batch { .. }]
+        [ScanFilter::Batch { .. }]
     ));
     assert_eq!(collect_i32(&out_list, 0), vec![Some(1), Some(2), None]);
 
@@ -836,7 +844,7 @@ fn cast_inversion_boundaries_and_schema_evolution_never_drop_filter() {
     let (lowered_lt, out_lt) = scan_with_expr(&bytes, &meta, &overflow_lt);
     assert!(matches!(
         lowered_lt.filters.as_slice(),
-        [Filter::Pred(ColumnPredicate {
+        [ScanFilter::Pred(ColumnPredicate {
             predicate: ValuePredicate::IsNotNull,
             ..
         })]
@@ -891,7 +899,7 @@ fn date32_to_date64_cast_inversion_handles_non_midnight_boundaries() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &gt_non_midnight);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Pred(_)]));
+    assert!(matches!(lowered.filters.as_slice(), [ScanFilter::Pred(_)]));
     assert_eq!(collect_i32(&out, 0), vec![Some(3)]);
 }
 
@@ -927,7 +935,7 @@ fn column_nulls_batch_expressions_and_dynamic_bridge_monotonicity() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &opaque_no_null);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Column { filter, .. }] if !filter.passes_null()
+        [ScanFilter::Column { filter, .. }] if !filter.passes_null()
     ));
     assert_eq!(collect_i32(&out, 0), vec![Some(2), Some(3)]);
 
@@ -949,7 +957,7 @@ fn column_nulls_batch_expressions_and_dynamic_bridge_monotonicity() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &opaque_with_null);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Column { filter, .. }] if filter.passes_null()
+        [ScanFilter::Column { filter, .. }] if filter.passes_null()
     ));
     assert_eq!(collect_i32(&out, 0), vec![Some(2), None]);
 
@@ -965,7 +973,10 @@ fn column_nulls_batch_expressions_and_dynamic_bridge_monotonicity() {
     ));
 
     let (lowered, out) = scan_with_expr(&bytes, &meta, &multi_col);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Batch { .. }]));
+    assert!(matches!(
+        lowered.filters.as_slice(),
+        [ScanFilter::Batch { .. }]
+    ));
     assert_eq!(collect_i32(&out, 0), vec![Some(1), Some(2)]);
 
     // `DynamicFilterPhysicalExpr` end-to-end + monotonicity check:
@@ -980,18 +991,18 @@ fn column_nulls_batch_expressions_and_dynamic_bridge_monotonicity() {
     let lowered_dyn = lower_filters(&dyn_expr, &meta).unwrap();
     assert!(matches!(
         lowered_dyn.filters.as_slice(),
-        [Filter::Dynamic(_), Filter::Batch { .. }]
+        [ScanFilter::Dynamic(_), ScanFilter::Batch { .. }]
     ));
 
-    let Filter::Dynamic(DynamicCondition { source, .. }) = &lowered_dyn.filters[0] else {
-        panic!("expected Filter::Dynamic");
+    let ScanFilter::Dynamic(DynamicPredicate { source, .. }) = &lowered_dyn.filters[0] else {
+        panic!("expected ScanFilter::Dynamic");
     };
 
-    assert_eq!(source.snapshot().pred, None);
+    assert_eq!(source.snapshot().predicate, None);
 
     // Mutate the dynamic filter AFTER `lower_filters` from `lit(true)` (NULLs
     // pass) to `id <= 2` (NULLs must fail) and execute the ALREADY-LOWERED
-    // filters to verify `Filter::Batch` never froze `passes_null()`.
+    // filters to verify `ScanFilter::Batch` never froze `passes_null()`.
     dyn_inner
         .update(Arc::new(BinaryExpr::new(
             Arc::new(Column::new("id", 0)),
@@ -999,7 +1010,7 @@ fn column_nulls_batch_expressions_and_dynamic_bridge_monotonicity() {
             Arc::new(Literal::new(DfScalarValue::Int32(Some(2)))),
         )))
         .unwrap();
-    let tightened = source.snapshot().pred;
+    let tightened = source.snapshot().predicate;
     assert!(tightened.is_some());
 
     let reader = meta
@@ -1033,15 +1044,15 @@ fn column_nulls_batch_expressions_and_dynamic_bridge_monotonicity() {
     let (lowered_conj, conj_out) = scan_with_expr(&bytes, &meta, &conj_dyn_expr);
     assert!(matches!(
         lowered_conj.filters.as_slice(),
-        [Filter::Dynamic(_), Filter::Batch { .. }]
+        [ScanFilter::Dynamic(_), ScanFilter::Batch { .. }]
     ));
     assert_eq!(collect_i32(&conj_out, 0), vec![Some(1), Some(3)]);
 
     // Updating to an unlowerable expression MUST NOT widen the dynamic bound back to `None`.
     dyn_inner.update(Arc::clone(&multi_col)).unwrap();
-    assert_eq!(source.snapshot().pred, tightened);
+    assert_eq!(source.snapshot().predicate, tightened);
     // Repeated poll on the same unlowerable generation hits O(1) cache cleanly.
-    assert_eq!(source.snapshot().pred, tightened);
+    assert_eq!(source.snapshot().predicate, tightened);
 
     // `wrap_as_identity_dict` accepts max-size Int8 (128) and UInt8 (256) arrays.
     let int8_vals: ArrayRef = Arc::new(Int32Array::from_iter_values(0..128));
@@ -1074,6 +1085,9 @@ fn dynamic_bound_under_or_cannot_exclude_rows_from_the_other_branch() {
     ));
 
     let (lowered, batches) = scan_with_expr(&bytes, &meta, &expr);
-    assert!(matches!(lowered.filters.as_slice(), [Filter::Batch { .. }]));
+    assert!(matches!(
+        lowered.filters.as_slice(),
+        [ScanFilter::Batch { .. }]
+    ));
     assert_eq!(collect_i32(&batches, 0), vec![Some(1), Some(3)]);
 }

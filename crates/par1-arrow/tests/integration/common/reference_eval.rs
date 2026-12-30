@@ -95,7 +95,7 @@ pub struct ReferenceQuery {
     /// reads every row group `0..num_row_groups` in file order with filters enabled.
     pub row_groups: Option<Vec<RefGroupEntry>>,
     /// Conjunctive row filters applied when `entry.apply_filters` is `true`.
-    pub filters: Vec<Filter>,
+    pub filters: Vec<ScanFilter>,
     /// Global number of surviving rows to skip.
     pub offset: usize,
     /// Global maximum number of surviving rows to return.
@@ -142,12 +142,12 @@ impl ReferenceQuery {
         }
     }
 
-    pub fn with_filter(mut self, filter: Filter) -> Self {
+    pub fn with_filter(mut self, filter: ScanFilter) -> Self {
         self.filters.push(filter);
         self
     }
 
-    pub fn with_filters(mut self, filters: impl IntoIterator<Item = Filter>) -> Self {
+    pub fn with_filters(mut self, filters: impl IntoIterator<Item = ScanFilter>) -> Self {
         self.filters.extend(filters);
         self
     }
@@ -347,10 +347,10 @@ fn evaluate_rg_map(
 fn eval_filter(
     metadata: &ParquetFile,
     full_batch: &RecordBatch,
-    filter: &Filter,
+    filter: &ScanFilter,
 ) -> Result<Vec<bool>> {
     match filter {
-        Filter::Pred(cond) => {
+        ScanFilter::Pred(cond) => {
             let (array, ancestor_nulls) = resolve_target_array(metadata, full_batch, &cond.column)?;
             eval_predicate_on_array(
                 array.as_ref(),
@@ -359,7 +359,7 @@ fn eval_filter(
                 cond.null_allowed,
             )
         }
-        Filter::Column {
+        ScanFilter::Column {
             column: target,
             filter: evaluator,
         } => {
@@ -368,7 +368,7 @@ fn eval_filter(
             let mask = evaluator.filter(effective.as_ref())?;
             if mask.len() != array.len() {
                 return Err(ParquetError::invalid_input_fmt(format_args!(
-                    "ArrayFilter returned {} rows, expected {}",
+                    "ColumnFilter returned {} rows, expected {}",
                     mask.len(),
                     array.len()
                 )));
@@ -384,9 +384,9 @@ fn eval_filter(
             }
             Ok(out)
         }
-        Filter::Dynamic(cond) => {
+        ScanFilter::Dynamic(cond) => {
             let snapshot = cond.source.snapshot();
-            match &snapshot.pred {
+            match &snapshot.predicate {
                 None => Ok(vec![true; full_batch.num_rows()]),
                 Some(predicate) => {
                     let (array, ancestor_nulls) =
@@ -400,7 +400,7 @@ fn eval_filter(
                 }
             }
         }
-        Filter::Batch {
+        ScanFilter::Batch {
             columns,
             filter: evaluator,
         } => {

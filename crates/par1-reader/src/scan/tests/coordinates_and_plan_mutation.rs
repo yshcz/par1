@@ -897,7 +897,7 @@ fn composition_plan_mutation_equivalence_native_drivers() {
     use super::{ScanOptions, ScanPoll};
     use crate::file::ParquetFile;
     use crate::filter::{
-        BatchFilter, ColumnFilter, DynamicFilter, Filter, ScalarValue, ValuePredicate,
+        BatchFilter, ColumnFilter, DynamicPredicateSource, ScalarValue, ScanFilter, ValuePredicate,
     };
     use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
     use crate::settings::{
@@ -960,9 +960,9 @@ fn composition_plan_mutation_equivalence_native_drivers() {
     }
 
     struct StaticDyn(ValuePredicate, AtomicU64);
-    impl DynamicFilter for StaticDyn {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
-            crate::filter::DynamicSnapshot::new(
+    impl DynamicPredicateSource for StaticDyn {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
+            crate::filter::PredicateSnapshot::new(
                 self.1.load(Ordering::Acquire),
                 Some(self.0.clone()),
             )
@@ -1100,7 +1100,7 @@ fn composition_plan_mutation_equivalence_native_drivers() {
         .unwrap();
 
         for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
-            for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+            for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
                 for with_vcols in [false, true] {
                     let make_rows = |toggle_filtered: bool| {
                         let mut b = Rows::builder();
@@ -1124,15 +1124,15 @@ fn composition_plan_mutation_equivalence_native_drivers() {
                             .with_filter(col("grp").ge(4i64))
                             .with_filter(row_number().between(2i64, 48i64))
                             .with_filter(row_group_index().is_in([0i64, 1, 2]))
-                            .with_filter(Filter::dynamic(
+                            .with_filter(ScanFilter::dynamic(
                                 row_number(),
-                                Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                                Arc::clone(&dyn_rn) as Arc<dyn DynamicPredicateSource>,
                             ))
-                            .with_filter(Filter::Column {
+                            .with_filter(ScanFilter::Column {
                                 column: row_number(),
                                 filter: Arc::new(ModColHook(3)),
                             })
-                            .with_filter(Filter::Batch {
+                            .with_filter(ScanFilter::Batch {
                                 columns: Columns::selectors([col("id"), row_number()]),
                                 filter: Arc::new(SumBatchHook),
                             });
@@ -1312,7 +1312,9 @@ fn composition_plan_mutation_corrupt_and_overflow_emit_zero_wrong_rows() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::{ParquetFile, ParquetFooter};
-    use crate::filter::{ColumnFilter, DynamicFilter, Filter, ScalarValue, ValuePredicate};
+    use crate::filter::{
+        ColumnFilter, DynamicPredicateSource, ScalarValue, ScanFilter, ValuePredicate,
+    };
     use crate::io::{AsyncReadAt, IoFuture, ReadAt};
     use crate::settings::{
         Columns, OpenOptions, PageIndexPolicy, PruningOptions, Rows, VirtualColumn,
@@ -1338,9 +1340,9 @@ fn composition_plan_mutation_corrupt_and_overflow_emit_zero_wrong_rows() {
     }
 
     struct PassAllRnDyn;
-    impl DynamicFilter for PassAllRnDyn {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
-            crate::filter::DynamicSnapshot::new(
+    impl DynamicPredicateSource for PassAllRnDyn {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
+            crate::filter::PredicateSnapshot::new(
                 1,
                 Some(ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(0), true)),
@@ -1411,15 +1413,15 @@ fn composition_plan_mutation_corrupt_and_overflow_emit_zero_wrong_rows() {
         );
         let pf = ParquetFile::from_footer(footer, Default::default()).unwrap();
 
-        let filter_variants: Vec<(&str, Filter)> = vec![
+        let filter_variants: Vec<(&str, ScanFilter)> = vec![
             ("static_virtual_pred", row_number().ge(0_i64).into()),
             (
                 "dynamic_virtual",
-                Filter::dynamic(row_number(), Arc::new(PassAllRnDyn)),
+                ScanFilter::dynamic(row_number(), Arc::new(PassAllRnDyn)),
             ),
             (
                 "opaque_virtual_col",
-                Filter::Column {
+                ScanFilter::Column {
                     column: row_number(),
                     filter: Arc::new(PassAllRnHook),
                 },
@@ -1886,11 +1888,11 @@ fn composition_native_virtual_non_interference_and_coordinate_equivalence() {
     //    masks with non-zero bit offsets and `planned_row_range()`).
     let check_equiv = |label: &str,
                        lhs_rows: Rows,
-                       lhs_filter: Option<crate::Filter>,
+                       lhs_filter: Option<crate::ScanFilter>,
                        rhs_rows: Rows,
-                       rhs_filter: Option<crate::Filter>| {
+                       rhs_filter: Option<crate::ScanFilter>| {
         for pruning in [PruningOptions::ALL, PruningOptions::DECODE_ONLY] {
-            let make = |rows: Rows, extra: Option<crate::Filter>| {
+            let make = |rows: Rows, extra: Option<crate::ScanFilter>| {
                 let mut opts = ScanOptions::new()
                     .with_columns(Columns::names(["id"]))
                     .with_virtual_columns(vec![

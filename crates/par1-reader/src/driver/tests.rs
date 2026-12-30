@@ -14,7 +14,7 @@ use par1_arrow::writer::{ParquetWriter as ArrowWriter, StatisticsLevel, WriteOpt
 
 use super::{AsyncParquetReader, ParquetReader};
 use crate::file::{ParquetFile, ParquetFooter};
-use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
+use crate::filter::{ColumnSelector, ScalarValue, ScanFilter, ValuePredicate};
 use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
 use crate::scan::ScanOptions;
 use crate::settings::{
@@ -378,7 +378,7 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
     let custom_hints = IoHints::REMOTE.with_footer_prefetch(32);
     let opts = ScanOptions::new()
         .with_columns(Columns::names(["id"]))
-        .with_filter(Filter::pred(
+        .with_filter(ScanFilter::pred(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(103), true)),
@@ -522,7 +522,7 @@ fn pull_driven_blocking_and_async_readers_match_batches_and_metrics() {
     let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
     let opts = ScanOptions::new()
         .with_columns(Columns::names(["id", "name"]))
-        .with_filter(Filter::pred(
+        .with_filter(ScanFilter::pred(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(4), true)),
@@ -845,7 +845,7 @@ fn sync_dispatcher_recovers_when_budget_declines_all_prefetches() {
         .with_window_bytes(10 * 1024)
         .with_prefetch_bytes(1024 * 1024)
         .with_columns(Columns::names(["id", "a", "b"]))
-        .with_filter(Filter::pred(
+        .with_filter(ScanFilter::pred(
             ColumnSelector::Name("id".into()),
             ValuePredicate::NotEq(ScalarValue::Int64(-1)),
         ));

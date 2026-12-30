@@ -19,9 +19,9 @@ use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, UnionFields, UnionMode};
 use bytes::Bytes;
 use par1_arrow::reader::{
-    ArrayFilter, AsyncReadAt, ColumnSelector, Columns, DynamicFilter, FetchPolicy, Filter,
+    AsyncReadAt, ColumnFilter, ColumnSelector, Columns, DynamicPredicateSource, FetchPolicy,
     FooterMode, IoFuture, IoHints, OpenOptions, PageIndexPolicy, ParquetErrorKind, ParquetFile,
-    ParquetReader, PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue,
+    ParquetReader, PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue, ScanFilter,
     ScanOptions, ScanPoll, SkipReason, ValuePredicate, VirtualColumn, col, is_virtual_column,
     row_group_index, row_number,
 };
@@ -617,7 +617,7 @@ fn virtual_columns_multi_rg_pruning_reordering_and_selections() {
 
 struct ModFilter;
 
-impl ArrayFilter for ModFilter {
+impl ColumnFilter for ModFilter {
     fn filter(&self, values: &dyn Array) -> par1_arrow::reader::Result<BooleanArray> {
         let arr = values.as_any().downcast_ref::<Int64Array>().unwrap();
         Ok(BooleanArray::from(
@@ -645,11 +645,11 @@ fn virtual_columns_filters_offset_limit_and_filter_first() {
 
     // Test matrix: PLAIN pred, Dictionary pred, Column hook, Batch hook, and
     // conjunctive combination; across RowGroup & FilterFirst; with offset/limit.
-    type FilterCase = (&'static str, Vec<Filter>, Box<dyn Fn(&TestRow) -> bool>);
+    type FilterCase = (&'static str, Vec<ScanFilter>, Box<dyn Fn(&TestRow) -> bool>);
     let filter_cases: Vec<FilterCase> = vec![
         (
             "plain_int_pred",
-            vec![Filter::pred(
+            vec![ScanFilter::pred(
                 col("id"),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(150), true)),
@@ -670,7 +670,7 @@ fn virtual_columns_filters_offset_limit_and_filter_first() {
         ),
         (
             "opaque_column_filter",
-            vec![Filter::Column {
+            vec![ScanFilter::Column {
                 column: col("group_val"),
                 filter: Arc::new(ModFilter),
             }],
@@ -678,7 +678,7 @@ fn virtual_columns_filters_offset_limit_and_filter_first() {
         ),
         (
             "opaque_batch_filter",
-            vec![Filter::Batch {
+            vec![ScanFilter::Batch {
                 columns: Columns::names(["id", "group_val"]),
                 filter: Arc::new(|batch: &RecordBatch| {
                     let ids = batch
@@ -706,7 +706,7 @@ fn virtual_columns_filters_offset_limit_and_filter_first() {
             "conjunctive_dict_plain_batch",
             vec![
                 col("tag").eq("beta").or_null().into(),
-                Filter::Batch {
+                ScanFilter::Batch {
                     columns: Columns::names(["group_val"]),
                     filter: Arc::new(|batch: &RecordBatch| {
                         let gvs = batch
@@ -732,7 +732,7 @@ fn virtual_columns_filters_offset_limit_and_filter_first() {
             .collect();
         assert!(!all_expected.is_empty(), "case {name} must match some rows");
 
-        for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+        for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
             for (offset, limit) in [
                 (0, None),
                 (0, Some(0)),
@@ -895,7 +895,7 @@ fn virtual_columns_columns_none_zero_physical_io_and_batch_sizing() {
     // 4. Filtered Columns::None + virtual columns: ONLY filter leaf (`group_val`,
     //    leaf 1) is requested, 0 physical output I/O, honors batch_size & offset/limit.
     let filter_leaf = pf.leaf_mapping().leaf_for_name("group_val").unwrap();
-    for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+    for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
         let mut scan = pf
             .scan(
                 ScanOptions::new()
@@ -964,7 +964,7 @@ fn virtual_columns_coalescing_window_joining_and_short_read_splits() {
                     VirtualColumn::row_number("rn"),
                     VirtualColumn::row_group_index("rg"),
                 ])
-                .with_filter(Filter::Batch {
+                .with_filter(ScanFilter::Batch {
                     columns: Columns::names(["group_val"]),
                     filter: Arc::new(|batch: &RecordBatch| {
                         let gvs = batch
@@ -980,7 +980,7 @@ fn virtual_columns_coalescing_window_joining_and_short_read_splits() {
                         ))
                     }),
                 })
-                .with_fetch_policy(FetchPolicy::RowGroup)
+                .with_fetch_policy(FetchPolicy::Eager)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_window_bytes(256)
                 .with_batch_size(64),
@@ -1251,7 +1251,7 @@ fn virtual_columns_empty_files_empty_rgs_and_all_filtered_rgs() {
                     VirtualColumn::row_number("rn"),
                     VirtualColumn::row_group_index("rg"),
                 ])
-                .with_filter(Filter::Batch {
+                .with_filter(ScanFilter::Batch {
                     columns: Columns::names(["group_val"]),
                     filter: Arc::new(|batch: &RecordBatch| {
                         let gvs = batch
@@ -1364,8 +1364,8 @@ fn virtual_columns_pull_scan_and_async_reader() {
     assert_eq!(collect_id_rn_rg(&async1), want1);
 
     // 2. Filtered physical + virtual across RowGroup & FilterFirst with offset & limit.
-    let filter: Filter = col("tag").ne("beta").into();
-    for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+    let filter: ScanFilter = col("tag").ne("beta").into();
+    for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
         let opts2 = ScanOptions::new()
             .with_columns(Columns::names(["id"]))
             .with_virtual_columns(vcols())
@@ -1861,9 +1861,9 @@ fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metada
     // 6. Dynamic virtual filter pruning all RGs (`DynamicFilterPruned` + `planned_row_range == None`),
     //    ambiguity rejection, and compile-time wiring of virtual Column/Batch filters.
     struct AlwaysEmptyRg;
-    impl DynamicFilter for AlwaysEmptyRg {
-        fn snapshot(&self) -> par1_arrow::reader::DynamicSnapshot {
-            par1_arrow::reader::DynamicSnapshot::new(
+    impl DynamicPredicateSource for AlwaysEmptyRg {
+        fn snapshot(&self) -> par1_arrow::reader::PredicateSnapshot {
+            par1_arrow::reader::PredicateSnapshot::new(
                 1,
                 Some(ValuePredicate::Eq(ScalarValue::Int64(99))),
             )
@@ -1871,10 +1871,10 @@ fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metada
     }
 
     let mut dyn_scan = fresh_lazy
-        .scan(
-            ScanOptions::new()
-                .with_filter(Filter::dynamic(row_group_index(), Arc::new(AlwaysEmptyRg))),
-        )
+        .scan(ScanOptions::new().with_filter(ScanFilter::dynamic(
+            row_group_index(),
+            Arc::new(AlwaysEmptyRg),
+        )))
         .unwrap();
     assert_eq!(dyn_scan.planned_row_range().unwrap(), None);
     let mut dyn_skips = Vec::new();
@@ -1907,22 +1907,22 @@ fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metada
         "expected InvalidInput for ambiguous physical/virtual filter target, got {ambig:?}"
     );
 
-    // Virtual Filter::Column and pure-virtual / mixed Filter::Batch compile cleanly through scan().
+    // Virtual ScanFilter::Column and pure-virtual / mixed ScanFilter::Batch compile cleanly through scan().
     assert!(
         fresh_lazy
             .scan(
                 ScanOptions::new()
-                    .with_filter(Filter::Column {
+                    .with_filter(ScanFilter::Column {
                         column: row_number(),
                         filter: Arc::new(ModFilter),
                     })
-                    .with_filter(Filter::Batch {
+                    .with_filter(ScanFilter::Batch {
                         columns: Columns::from([col("id"), row_number()]),
                         filter: Arc::new(|batch: &RecordBatch| {
                             Ok(BooleanArray::from(vec![true; batch.num_rows()]))
                         }),
                     })
-                    .with_filter(Filter::Batch {
+                    .with_filter(ScanFilter::Batch {
                         columns: Columns::from([row_number(), row_group_index()]),
                         filter: Arc::new(|batch: &RecordBatch| {
                             Ok(BooleanArray::from(vec![true; batch.num_rows()]))

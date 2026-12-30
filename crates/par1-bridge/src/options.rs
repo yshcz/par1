@@ -197,7 +197,7 @@ pub fn parse_page_index_policy(name: &str) -> Result<PageIndexPolicy> {
     }
 }
 
-/// Parses a [`FetchPolicy`] (`"adaptive"`, `"row-group"`, `"filter-first"`).
+/// Parses a [`FetchPolicy`] (`"adaptive"`, `"eager"`, `"filter-first"`).
 ///
 /// # Errors
 ///
@@ -208,7 +208,7 @@ pub fn parse_fetch_policy(name: &str) -> Result<FetchPolicy> {
     let mut buf = [0u8; 32];
     match normalize_ascii_token(name, &mut buf) {
         Some("adaptive") => Ok(FetchPolicy::Adaptive),
-        Some("row-group") => Ok(FetchPolicy::RowGroup),
+        Some("eager") => Ok(FetchPolicy::Eager),
         Some("filter-first") => Ok(FetchPolicy::FilterFirst),
         _ => Err(ParquetError::invalid_input_fmt(format_args!(
             "Unknown fetch policy {name:?}"
@@ -360,10 +360,12 @@ mod tests {
             parse_page_index_policy("optional").unwrap(),
             PageIndexPolicy::Optional
         );
+        assert_eq!(parse_fetch_policy("eager").unwrap(), FetchPolicy::Eager);
         assert_eq!(
             parse_fetch_policy("filter_first").unwrap(),
             FetchPolicy::FilterFirst
         );
+        assert!(parse_fetch_policy("row-group").is_err());
         assert_eq!(parse_utf8_mode("replace").unwrap(), Utf8Mode::Replace);
     }
 

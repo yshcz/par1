@@ -18,7 +18,7 @@
 //!
 //! 1. [`Rows`] selects original file rows or schedules row groups in the
 //!    order you specify.
-//! 2. The reader keeps rows that pass every enabled [`Filter`].
+//! 2. The reader keeps rows that pass every enabled [`ScanFilter`].
 //! 3. [`ScanOptions::with_offset`] skips matching rows and
 //!    [`ScanOptions::with_limit`] caps the result.
 //!
@@ -40,7 +40,7 @@
 //!
 //! [`FetchPolicy`] determines when the reader requests column data.
 //!
-//! - [`FetchPolicy::RowGroup`] requests the needed columns together.
+//! - [`FetchPolicy::Eager`] requests the needed columns together.
 //! - [`FetchPolicy::FilterFirst`] reads filter columns first and can use
 //!   the offset index to fetch only pages containing surviving rows.
 //! - [`FetchPolicy::Adaptive`], the default, decides per group using
@@ -146,9 +146,9 @@ pub use file::{
 };
 pub use filter::{
     BatchFilter, Collation, ColumnFilter, ColumnPredicate, ColumnSelector, ColumnStep,
-    CompiledCondition, DynamicCondition, DynamicFilter, DynamicSnapshot, Filter, FilterOrder,
-    FloatComparison, PredicateSemantics, ScalarValue, ValuePredicate, col, row_group_index,
-    row_number,
+    CompiledCondition, DynamicPredicate, DynamicPredicateSource, FilterOrder, FloatComparison,
+    PredicateSemantics, PredicateSnapshot, ScalarValue, ScanFilter, ValuePredicate, col,
+    row_group_index, row_number,
 };
 pub use io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
@@ -224,18 +224,18 @@ const _: () = {
     send_sync_static::<RowsBuilder>();
     clone::<GroupRows>();
     send_sync_static::<GroupRows>();
-    send_sync_static::<Filter>();
+    send_sync_static::<ScanFilter>();
     clone::<CompiledCondition>();
     send_sync_static::<CompiledCondition>();
-    send_sync_static::<DynamicCondition>();
-    send_sync_static::<DynamicSnapshot>();
-    clone::<DynamicSnapshot>();
+    send_sync_static::<DynamicPredicate>();
+    send_sync_static::<PredicateSnapshot>();
+    clone::<PredicateSnapshot>();
     send_sync_static::<PredicateSemantics>();
     send_sync_static::<FloatComparison>();
     send_sync_static::<Collation>();
     send_sync_static::<dyn ColumnFilter>();
     send_sync_static::<dyn BatchFilter>();
-    send_sync_static::<dyn DynamicFilter>();
+    send_sync_static::<dyn DynamicPredicateSource>();
     send_sync_static::<dyn PageIndexProvider>();
     send_sync_static::<dyn ReadAt>();
     send_sync_static::<dyn AsyncReadAt>();

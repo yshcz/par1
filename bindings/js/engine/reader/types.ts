@@ -50,11 +50,12 @@ export type FooterMode = "eager" | "lazy";
 export type PageIndexPolicy = "skip" | "optional" | "required";
 
 /**
- * `"row-group"` fetches columns together. `"filter-first"` reads filter columns
- * ahead of the remaining data. `"adaptive"` chooses per group using storage hints
- * and the fraction of rows passing the filter.
+ * `"eager"` fetches all needed columns of a row group together upfront.
+ * `"filter-first"` reads filter columns ahead of the remaining data.
+ * `"adaptive"` chooses per group using storage hints and the fraction of rows
+ * passing the filter.
  */
-export type FetchPolicy = "adaptive" | "row-group" | "filter-first";
+export type FetchPolicy = "adaptive" | "eager" | "filter-first";
 
 /**
  * Invalid UTF-8 raises an error in strict mode. Replacement mode substitutes U+FFFD

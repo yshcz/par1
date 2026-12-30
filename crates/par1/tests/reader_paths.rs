@@ -43,7 +43,7 @@ macro_rules! check_module_paths {
         None::<metadata::MetadataLoader<file::ParquetFooter>>;
 
     same_types!(reader, filter;
-        ColumnPredicate, ColumnSelector, DynamicCondition, DynamicSnapshot, Filter, FilterOrder,
+        ColumnPredicate, ColumnSelector, DynamicPredicate, PredicateSnapshot, ScanFilter, FilterOrder,
         FloatComparison, ValuePredicate, PredicateSemantics, ScalarValue, Collation,
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
@@ -52,7 +52,7 @@ macro_rules! check_module_paths {
     let _: fn() -> filter::ColumnSelector = filter::row_number;
     let _: fn() -> reader::ColumnSelector = reader::row_group_index;
     let _: fn() -> filter::ColumnSelector = filter::row_group_index;
-    same_traits!(reader, filter; $column_filter, $batch_filter, DynamicFilter);
+    same_traits!(reader, filter; $column_filter, $batch_filter, DynamicPredicateSource);
 
     same_types!(reader, io;
         FetchId, IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, RangeKind,
@@ -103,7 +103,7 @@ fn native_reader_module_paths() {
 fn reader_root_paths() {
     same_types!(par1, reader;
         AdaptiveFeedback, BloomFilterLoader, ColumnPredicate, ColumnSelector, Columns,
-        DynamicCondition, DynamicSnapshot, FetchId, FetchPolicy, FieldMatching, Filter,
+        DynamicPredicate, PredicateSnapshot, FetchId, FetchPolicy, FieldMatching, ScanFilter,
         FilterOrder, FloatComparison, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,
         IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
         MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy, ParquetError,
@@ -119,7 +119,7 @@ fn reader_root_paths() {
     let _: fn() -> par1::ColumnSelector = par1::row_group_index;
     let _: fn() -> reader::ColumnSelector = reader::row_group_index;
     same_traits!(par1, reader;
-        AsyncReadAt, BatchFilter, ColumnFilter, DynamicFilter, IntoGroupRows, PageIndexProvider,
+        AsyncReadAt, BatchFilter, ColumnFilter, DynamicPredicateSource, IntoGroupRows, PageIndexProvider,
         ReadAt,
     );
     let _: par1::Result<()> = reader::Result::Ok(());

@@ -36,7 +36,7 @@ pub(crate) struct DictCacheKey {
     pub(crate) filter_id: usize,
     /// Target type of the decoded column.
     pub(crate) target_type: IrType,
-    /// [`DynamicSnapshot::generation`](crate::filter::DynamicSnapshot::generation)
+    /// [`PredicateSnapshot::generation`](crate::filter::PredicateSnapshot::generation)
     /// of a dynamic filter; `0` for every other filter.
     pub(crate) generation: u64,
 }

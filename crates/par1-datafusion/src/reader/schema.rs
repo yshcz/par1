@@ -742,7 +742,7 @@ mod tests {
         let factory: Arc<dyn PhysicalExprAdapterFactory> =
             Arc::new(DefaultPhysicalExprAdapterFactory);
 
-        // DynamicFilter referencing a partition column + static partition predicate.
+        // DynamicPredicateSource referencing a partition column + static partition predicate.
         let part_dyn_inner = Arc::new(DynamicFilterPhysicalExpr::new(
             vec![Arc::new(Column::new("region", 2))],
             Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
@@ -799,7 +799,7 @@ mod tests {
             vec![Some(false), Some(false)]
         );
 
-        // DynamicFilter referencing a missing column also survives adaptation intact.
+        // DynamicPredicateSource referencing a missing column also survives adaptation intact.
         let missing_dyn: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
             vec![Arc::new(Column::new("missing_col", 1))],
             Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
