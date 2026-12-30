@@ -1127,7 +1127,8 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
 
     use crate::decode::{AdaptiveFeedback, FilterMetrics, cold_filter_keys, rank_adaptive_filters};
     use crate::file::ParquetFile;
-    use crate::filter::compile::{CompileCtl, FilterPlan};
+    use crate::filter::compile::ScanFilterPlan;
+    use crate::filter::predicate::CompileContext;
     use crate::filter::{
         ColumnFilter, ColumnSelector, DynamicPredicateSource, FilterOrder, PredicateSnapshot,
         ScalarValue, ScanFilter, ValuePredicate,
@@ -1266,14 +1267,14 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
         ),
     ];
 
-    let ctl = CompileCtl {
+    let ctl = CompileContext {
         parquet_schema: meta.parquet_schema(),
         mapping: meta.leaf_mapping().mapping(),
         virtual_columns: &[],
         utf8_replace: false,
         semantics: crate::settings::PredicateSemantics::new(),
     };
-    let compiled = FilterPlan::compile(&ctl, &filters, FilterOrder::Adaptive).unwrap();
+    let compiled = ScanFilterPlan::compile(&ctl, &filters, FilterOrder::Adaptive).unwrap();
     let synthetic_footer = par1_format::metadata::DecodedFooter::new(
         meta.footer().properties().clone(),
         Arc::clone(meta.footer().schema_ptr()),

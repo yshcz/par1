@@ -18,8 +18,11 @@
 //! [`CompiledCondition`] inside custom or batch filters to evaluate a
 //! [`ValuePredicate`] directly against a materialized [`IrColumn`].
 
+pub(crate) mod bind;
 pub(crate) mod compile;
+pub(crate) mod optimize;
 pub(crate) mod pattern;
+pub(crate) mod predicate;
 pub(crate) mod run;
 
 #[cfg(test)]
@@ -570,7 +573,7 @@ impl fmt::Debug for ScanFilter {
 /// ```
 #[derive(Debug, Clone)]
 pub struct CompiledCondition {
-    kind: compile::CompiledPredKind,
+    kind: predicate::PhysicalPredicateKind,
 }
 
 impl CompiledCondition {
@@ -600,7 +603,12 @@ impl CompiledCondition {
         null_allowed: bool,
         semantics: PredicateSemantics,
     ) -> Result<Self> {
-        let kind = compile::compile_ir_predicate(data_type, pred, null_allowed, semantics)?;
+        let kind = predicate::PhysicalPredicateKind::compile_ir_with_semantics(
+            data_type,
+            pred,
+            null_allowed,
+            semantics,
+        )?;
         Ok(Self { kind })
     }
 

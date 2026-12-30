@@ -38,7 +38,7 @@ use par1_ir::{IrColumn, Validity};
 
 use crate::file::ParquetFile;
 use crate::filter::ScalarValue;
-use crate::filter::compile::unwrap_dictionary_value;
+use crate::filter::predicate::unwrap_dictionary_value;
 
 use self::stat_columns::stat_column;
 use self::trust::{

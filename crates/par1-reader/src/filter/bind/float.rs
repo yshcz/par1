@@ -12,333 +12,11 @@ use std::cmp::Ordering;
 
 use par1_format::errors::{ParquetError, Result};
 
-use super::super::{ScalarValue, ValuePredicate};
 use super::bound::{bind_bound, string_pred_invalid};
-use super::{CompiledPredKind, F16, FloatPred, TypedPred};
-use crate::settings::FloatComparison;
-
-/// The order used by binding, pruning, and evaluation. Resolve the public
-/// mode once so all execution paths must handle every supported order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FloatOrder {
-    Ieee,
-    TotalOrder,
-    NanGreatest,
-}
-
-impl FloatOrder {
-    /// Select the same order-preserving key for literals and column values.
-    /// IEEE predicates handle unordered NaNs separately.
-    #[inline]
-    pub(crate) fn key_fn<T: FloatValue>(self) -> fn(T) -> T::Key {
-        match self {
-            Self::NanGreatest => T::to_nan_greatest_key,
-            Self::Ieee | Self::TotalOrder => T::to_total_order_key,
-        }
-    }
-}
-
-impl TryFrom<FloatComparison> for FloatOrder {
-    type Error = ParquetError;
-
-    fn try_from(mode: FloatComparison) -> Result<Self> {
-        match mode {
-            FloatComparison::Ieee => Ok(Self::Ieee),
-            FloatComparison::TotalOrder => Ok(Self::TotalOrder),
-            FloatComparison::NanGreatest => Ok(Self::NanGreatest),
-            _ => Err(ParquetError::invalid_input_fmt(format_args!(
-                "Unsupported floating-point comparison mode {mode:?}"
-            ))),
-        }
-    }
-}
-
-#[cfg(test)]
-impl FloatOrder {
-    pub(crate) fn semantics(self) -> crate::PredicateSemantics {
-        crate::PredicateSemantics::new().with_float_comparison(match self {
-            Self::Ieee => FloatComparison::Ieee,
-            Self::TotalOrder => FloatComparison::TotalOrder,
-            Self::NanGreatest => FloatComparison::NanGreatest,
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Order-preserving integer keys for TotalOrder and NanGreatest
-
-/// Order-preserving signed key for IEEE 754 `F16` under
-/// [`FloatOrder::TotalOrder`] (`-0.0` normalized to `+0.0`).
-#[inline]
-pub(crate) const fn f16_total_order_key(v: F16) -> i16 {
-    let b = v.to_bits();
-    let b = if b == 0x8000 { 0 } else { b };
-    let s = b as i16;
-    s ^ (((s >> 15) as u16) >> 1) as i16
-}
-
-/// Order-preserving signed key for `F16` under
-/// [`FloatOrder::NanGreatest`] (`-0.0 == +0.0`; all `NaN`s equal `i16::MAX`).
-#[inline]
-pub(crate) const fn f16_nan_greatest_key(v: F16) -> i16 {
-    if v.is_nan() {
-        i16::MAX
-    } else {
-        f16_total_order_key(v)
-    }
-}
-
-/// Order-preserving signed key for `f32` under
-/// [`FloatOrder::TotalOrder`] (`-0.0` normalized to `+0.0`).
-#[inline]
-pub(crate) const fn f32_total_order_key(v: f32) -> i32 {
-    let b = v.to_bits();
-    let b = if b == 0x8000_0000 { 0 } else { b };
-    let s = b as i32;
-    s ^ (((s >> 31) as u32) >> 1) as i32
-}
-
-/// Order-preserving signed key for `f32` under
-/// [`FloatOrder::NanGreatest`] (`-0.0 == +0.0`; all `NaN`s equal `i32::MAX`).
-#[inline]
-pub(crate) const fn f32_nan_greatest_key(v: f32) -> i32 {
-    if v.is_nan() {
-        i32::MAX
-    } else {
-        f32_total_order_key(v)
-    }
-}
-
-/// Order-preserving signed key for `f64` under
-/// [`FloatOrder::TotalOrder`] (`-0.0` normalized to `+0.0`).
-#[inline]
-pub(crate) const fn f64_total_order_key(v: f64) -> i64 {
-    let b = v.to_bits();
-    let b = if b == 0x8000_0000_0000_0000 { 0 } else { b };
-    let s = b as i64;
-    s ^ (((s >> 63) as u64) >> 1) as i64
-}
-
-/// Order-preserving signed key for `f64` under
-/// [`FloatOrder::NanGreatest`] (`-0.0 == +0.0`; all `NaN`s equal `i64::MAX`).
-#[inline]
-pub(crate) const fn f64_nan_greatest_key(v: f64) -> i64 {
-    if v.is_nan() {
-        i64::MAX
-    } else {
-        f64_total_order_key(v)
-    }
-}
-
-/// Shared floating-point operations across `F16`, `f32`, and `f64` used by
-/// compilation, conjunction intersection, pruning, and evaluation.
-pub(crate) trait FloatValue: Copy {
-    /// Signed integer order key type (`i16`, `i32`, or `i64`).
-    type Key: Copy + Eq + Ord;
-
-    /// Positive infinity (`+inf`).
-    const INFINITY: Self;
-    /// Negative infinity (`-inf`).
-    const NEG_INFINITY: Self;
-    /// Canonical positive quiet `NaN` used under [`FloatOrder::NanGreatest`].
-    const CANONICAL_NAN: Self;
-    /// Minimum value under [`FloatOrder::TotalOrder`] (`-NaN`, all bits set).
-    const MIN_TOTAL: Self;
-    /// Maximum value under [`FloatOrder::TotalOrder`] (`+NaN`, all non-sign bits set).
-    const MAX_TOTAL: Self;
-
-    fn is_nan(self) -> bool;
-    fn is_sign_negative(self) -> bool;
-    fn canonical_zero(self) -> Self;
-    fn to_f64_lossless(self) -> f64;
-    fn to_total_order_key(self) -> Self::Key;
-    fn to_nan_greatest_key(self) -> Self::Key;
-
-    /// Returns the minimum and maximum [`Self::to_total_order_key`] values for
-    /// all negative `NaN`s (`-NaN < -inf`).
-    fn neg_nan_key_bounds() -> (Self::Key, Self::Key);
-    /// Returns the minimum and maximum [`Self::to_total_order_key`] values for
-    /// all positive `NaN`s (`+NaN > +inf`).
-    fn pos_nan_key_bounds() -> (Self::Key, Self::Key);
-
-    #[inline]
-    fn key_for_mode(self, mode: FloatOrder) -> Self::Key {
-        mode.key_fn()(self)
-    }
-
-    #[inline]
-    fn cmp_mode(self, other: Self, mode: FloatOrder) -> Ordering {
-        self.key_for_mode(mode).cmp(&other.key_for_mode(mode))
-    }
-}
-
-impl FloatValue for F16 {
-    type Key = i16;
-
-    const INFINITY: Self = Self::INFINITY;
-    const NEG_INFINITY: Self = Self::NEG_INFINITY;
-    const CANONICAL_NAN: Self = Self::from_bits(0x7e00);
-    const MIN_TOTAL: Self = Self::from_bits(0xffff);
-    const MAX_TOTAL: Self = Self::from_bits(0x7fff);
-
-    #[inline]
-    fn is_nan(self) -> bool {
-        Self::is_nan(self)
-    }
-
-    #[inline]
-    fn is_sign_negative(self) -> bool {
-        Self::is_sign_negative(self)
-    }
-
-    #[inline]
-    fn canonical_zero(self) -> Self {
-        if self == Self::ZERO { Self::ZERO } else { self }
-    }
-
-    #[inline]
-    fn to_f64_lossless(self) -> f64 {
-        self.to_f64()
-    }
-
-    #[inline]
-    fn to_total_order_key(self) -> i16 {
-        f16_total_order_key(self)
-    }
-
-    #[inline]
-    fn to_nan_greatest_key(self) -> i16 {
-        f16_nan_greatest_key(self)
-    }
-
-    #[inline]
-    fn neg_nan_key_bounds() -> (i16, i16) {
-        (
-            Self::MIN_TOTAL.to_total_order_key(),
-            Self::NEG_INFINITY.to_total_order_key() - 1,
-        )
-    }
-
-    #[inline]
-    fn pos_nan_key_bounds() -> (i16, i16) {
-        (
-            Self::INFINITY.to_total_order_key() + 1,
-            Self::MAX_TOTAL.to_total_order_key(),
-        )
-    }
-}
-
-impl FloatValue for f32 {
-    type Key = i32;
-
-    const INFINITY: Self = Self::INFINITY;
-    const NEG_INFINITY: Self = Self::NEG_INFINITY;
-    const CANONICAL_NAN: Self = Self::from_bits(0x7fc0_0000);
-    const MIN_TOTAL: Self = Self::from_bits(0xffff_ffff);
-    const MAX_TOTAL: Self = Self::from_bits(0x7fff_ffff);
-
-    #[inline]
-    fn is_nan(self) -> bool {
-        Self::is_nan(self)
-    }
-
-    #[inline]
-    fn is_sign_negative(self) -> bool {
-        Self::is_sign_negative(self)
-    }
-
-    #[inline]
-    fn canonical_zero(self) -> Self {
-        if self == 0.0 { 0.0 } else { self }
-    }
-
-    #[inline]
-    fn to_f64_lossless(self) -> f64 {
-        f64::from(self)
-    }
-
-    #[inline]
-    fn to_total_order_key(self) -> i32 {
-        f32_total_order_key(self)
-    }
-
-    #[inline]
-    fn to_nan_greatest_key(self) -> i32 {
-        f32_nan_greatest_key(self)
-    }
-
-    #[inline]
-    fn neg_nan_key_bounds() -> (i32, i32) {
-        (
-            Self::MIN_TOTAL.to_total_order_key(),
-            Self::NEG_INFINITY.to_total_order_key() - 1,
-        )
-    }
-
-    #[inline]
-    fn pos_nan_key_bounds() -> (i32, i32) {
-        (
-            Self::INFINITY.to_total_order_key() + 1,
-            Self::MAX_TOTAL.to_total_order_key(),
-        )
-    }
-}
-
-impl FloatValue for f64 {
-    type Key = i64;
-
-    const INFINITY: Self = Self::INFINITY;
-    const NEG_INFINITY: Self = Self::NEG_INFINITY;
-    const CANONICAL_NAN: Self = Self::from_bits(0x7ff8_0000_0000_0000);
-    const MIN_TOTAL: Self = Self::from_bits(0xffff_ffff_ffff_ffff);
-    const MAX_TOTAL: Self = Self::from_bits(0x7fff_ffff_ffff_ffff);
-
-    #[inline]
-    fn is_nan(self) -> bool {
-        Self::is_nan(self)
-    }
-
-    #[inline]
-    fn is_sign_negative(self) -> bool {
-        Self::is_sign_negative(self)
-    }
-
-    #[inline]
-    fn canonical_zero(self) -> Self {
-        if self == 0.0 { 0.0 } else { self }
-    }
-
-    #[inline]
-    fn to_f64_lossless(self) -> f64 {
-        self
-    }
-
-    #[inline]
-    fn to_total_order_key(self) -> i64 {
-        f64_total_order_key(self)
-    }
-
-    #[inline]
-    fn to_nan_greatest_key(self) -> i64 {
-        f64_nan_greatest_key(self)
-    }
-
-    #[inline]
-    fn neg_nan_key_bounds() -> (i64, i64) {
-        (
-            Self::MIN_TOTAL.to_total_order_key(),
-            Self::NEG_INFINITY.to_total_order_key() - 1,
-        )
-    }
-
-    #[inline]
-    fn pos_nan_key_bounds() -> (i64, i64) {
-        (
-            Self::INFINITY.to_total_order_key() + 1,
-            Self::MAX_TOTAL.to_total_order_key(),
-        )
-    }
-}
+use crate::filter::predicate::{
+    F16, FloatOrder, FloatPredicate, FloatValue, PhysicalPredicateKind, TypedPredicate,
+};
+use crate::filter::{ScalarValue, ValuePredicate};
 
 // ---------------------------------------------------------------------------
 // Exact binary16 / binary32 rounding helpers
@@ -512,7 +190,7 @@ trait FloatBindSpec: FloatValue {
     /// Upper bound over finite/infinite values for non-NaN `x`; returns `None`
     /// iff `x == -Inf && !inc`.
     fn upper_from_f64(x: f64, inc: bool) -> Option<(Self, bool)>;
-    fn wrap(pred: FloatPred<Self>, mode: FloatOrder) -> TypedPred;
+    fn wrap(pred: FloatPredicate<Self>, mode: FloatOrder) -> TypedPredicate;
 }
 
 impl FloatBindSpec for F16 {
@@ -573,8 +251,8 @@ impl FloatBindSpec for F16 {
         floor_f16_bound(x, inc).map(|v| (v, true))
     }
 
-    fn wrap(pred: FloatPred<Self>, mode: FloatOrder) -> TypedPred {
-        TypedPred::Float16(pred, mode)
+    fn wrap(pred: FloatPredicate<Self>, mode: FloatOrder) -> TypedPredicate {
+        TypedPredicate::Float16(pred, mode)
     }
 }
 
@@ -613,8 +291,8 @@ impl FloatBindSpec for f32 {
         upper_f32_bound(x, inc)
     }
 
-    fn wrap(pred: FloatPred<Self>, mode: FloatOrder) -> TypedPred {
-        TypedPred::Float32(pred, mode)
+    fn wrap(pred: FloatPredicate<Self>, mode: FloatOrder) -> TypedPredicate {
+        TypedPredicate::Float32(pred, mode)
     }
 }
 
@@ -653,8 +331,8 @@ impl FloatBindSpec for f64 {
         (inc || x != Self::NEG_INFINITY).then(|| (x.canonical_zero(), inc))
     }
 
-    fn wrap(pred: FloatPred<Self>, mode: FloatOrder) -> TypedPred {
-        TypedPred::Float64(pred, mode)
+    fn wrap(pred: FloatPredicate<Self>, mode: FloatOrder) -> TypedPredicate {
+        TypedPredicate::Float64(pred, mode)
     }
 }
 
@@ -802,17 +480,17 @@ fn bind_upper_bound<F: FloatBindSpec>(
 
 /// Result of simplifying a normalized floating-point range under a
 /// [`FloatOrder`].
-pub(super) enum FloatRangeFold<F> {
+pub(crate) enum FloatRangeFold<F> {
     /// No non-null value satisfies the range.
     Empty,
     /// Every non-null value satisfies the range.
     Full,
     /// Non-trivial floating-point predicate.
-    Pred(FloatPred<F>),
+    Pred(FloatPredicate<F>),
 }
 
 /// Simplifies a normalized floating-point range `(lower, upper)` under `mode`.
-pub(super) fn finalize_float_range<F: FloatValue>(
+pub(crate) fn finalize_float_range<F: FloatValue>(
     lower: Option<(F, bool)>,
     upper: Option<(F, bool)>,
     mode: FloatOrder,
@@ -821,7 +499,7 @@ pub(super) fn finalize_float_range<F: FloatValue>(
         match l.cmp_mode(h, mode) {
             Ordering::Greater => return FloatRangeFold::Empty,
             Ordering::Equal if !l_inc || !h_inc => return FloatRangeFold::Empty,
-            Ordering::Equal => return FloatRangeFold::Pred(FloatPred::Eq(l)),
+            Ordering::Equal => return FloatRangeFold::Pred(FloatPredicate::Eq(l)),
             Ordering::Less => {}
         }
     }
@@ -829,33 +507,33 @@ pub(super) fn finalize_float_range<F: FloatValue>(
         FloatOrder::Ieee => {
             // Even `[-inf, +inf]` MUST remain a `Range` under `Ieee`, because
             // `NaN` fails every `Range` in IEEE 754 partial order.
-            FloatRangeFold::Pred(FloatPred::Range { lower, upper })
+            FloatRangeFold::Pred(FloatPredicate::Range { lower, upper })
         }
         FloatOrder::NanGreatest => match (lower, upper) {
             (None, None) => FloatRangeFold::Full,
             (Some((l, true)), None) if l.is_nan() => {
-                FloatRangeFold::Pred(FloatPred::Eq(F::CANONICAL_NAN))
+                FloatRangeFold::Pred(FloatPredicate::Eq(F::CANONICAL_NAN))
             }
             (None, Some((h, true)))
                 if !h.is_nan() && h.to_total_order_key() == F::INFINITY.to_total_order_key() =>
             {
-                FloatRangeFold::Pred(FloatPred::NotEq(F::CANONICAL_NAN))
+                FloatRangeFold::Pred(FloatPredicate::NotEq(F::CANONICAL_NAN))
             }
-            _ => FloatRangeFold::Pred(FloatPred::Range { lower, upper }),
+            _ => FloatRangeFold::Pred(FloatPredicate::Range { lower, upper }),
         },
         FloatOrder::TotalOrder => match (lower, upper) {
             (None, None) => FloatRangeFold::Full,
             (Some((l, true)), None)
                 if l.to_total_order_key() == F::MAX_TOTAL.to_total_order_key() =>
             {
-                FloatRangeFold::Pred(FloatPred::Eq(F::MAX_TOTAL))
+                FloatRangeFold::Pred(FloatPredicate::Eq(F::MAX_TOTAL))
             }
             (None, Some((h, true)))
                 if h.to_total_order_key() == F::MIN_TOTAL.to_total_order_key() =>
             {
-                FloatRangeFold::Pred(FloatPred::Eq(F::MIN_TOTAL))
+                FloatRangeFold::Pred(FloatPredicate::Eq(F::MIN_TOTAL))
             }
-            _ => FloatRangeFold::Pred(FloatPred::Range { lower, upper }),
+            _ => FloatRangeFold::Pred(FloatPredicate::Range { lower, upper }),
         },
     }
 }
@@ -865,20 +543,20 @@ fn bind_float_typed<F: FloatBindSpec>(
     predicate: &ValuePredicate,
     null_allowed: bool,
     mode: FloatOrder,
-) -> Result<CompiledPredKind> {
-    let wrap_pred = |pred: FloatPred<F>| CompiledPredKind::Value {
+) -> Result<PhysicalPredicateKind> {
+    let wrap_pred = |pred: FloatPredicate<F>| PhysicalPredicateKind::Value {
         pred: F::wrap(pred, mode),
         null_allowed,
     };
 
     match predicate {
         ValuePredicate::Eq(s) => Ok(match bind_exact_scalar::<F>(s, mode)? {
-            Some(v) => wrap_pred(FloatPred::Eq(v)),
-            None => CompiledPredKind::fold_empty(null_allowed),
+            Some(v) => wrap_pred(FloatPredicate::Eq(v)),
+            None => PhysicalPredicateKind::fold_empty(null_allowed),
         }),
         ValuePredicate::NotEq(s) => Ok(match bind_exact_scalar::<F>(s, mode)? {
-            Some(v) => wrap_pred(FloatPred::NotEq(v)),
-            None => CompiledPredKind::fold_non_null_tautology(null_allowed),
+            Some(v) => wrap_pred(FloatPredicate::NotEq(v)),
+            None => PhysicalPredicateKind::fold_non_null_tautology(null_allowed),
         }),
         ValuePredicate::Range { lower, upper } => {
             let lower_bound = bind_bound(lower.as_ref(), F::extract_scalar)?;
@@ -887,7 +565,7 @@ fn bind_float_typed<F: FloatBindSpec>(
                 None => None,
                 Some((s, inc)) => match bind_lower_bound(s, inc, mode) {
                     BoundResult::Impossible => {
-                        return Ok(CompiledPredKind::fold_empty(null_allowed));
+                        return Ok(PhysicalPredicateKind::fold_empty(null_allowed));
                     }
                     BoundResult::Unbounded => None,
                     BoundResult::Bound(v, b_inc) => Some((v, b_inc)),
@@ -897,15 +575,17 @@ fn bind_float_typed<F: FloatBindSpec>(
                 None => None,
                 Some((s, inc)) => match bind_upper_bound(s, inc, mode) {
                     BoundResult::Impossible => {
-                        return Ok(CompiledPredKind::fold_empty(null_allowed));
+                        return Ok(PhysicalPredicateKind::fold_empty(null_allowed));
                     }
                     BoundResult::Unbounded => None,
                     BoundResult::Bound(v, b_inc) => Some((v, b_inc)),
                 },
             };
             Ok(match finalize_float_range(lo, hi, mode) {
-                FloatRangeFold::Empty => CompiledPredKind::fold_empty(null_allowed),
-                FloatRangeFold::Full => CompiledPredKind::fold_non_null_tautology(null_allowed),
+                FloatRangeFold::Empty => PhysicalPredicateKind::fold_empty(null_allowed),
+                FloatRangeFold::Full => {
+                    PhysicalPredicateKind::fold_non_null_tautology(null_allowed)
+                }
                 FloatRangeFold::Pred(p) => wrap_pred(p),
             })
         }
@@ -919,8 +599,8 @@ fn bind_float_typed<F: FloatBindSpec>(
             }
             par1_ir::sort::sort_by(&mut vals, |a, b| a.cmp_mode(*b, mode).is_lt());
             vals.dedup_by_key(|v| v.key_for_mode(mode));
-            Ok(FloatPred::of_set(vals, negated).map_or_else(
-                || CompiledPredKind::fold_no_points(negated, null_allowed),
+            Ok(FloatPredicate::of_set(vals, negated).map_or_else(
+                || PhysicalPredicateKind::fold_no_points(negated, null_allowed),
                 wrap_pred,
             ))
         }
@@ -930,7 +610,7 @@ fn bind_float_typed<F: FloatBindSpec>(
         | ValuePredicate::NotContains(_)
         | ValuePredicate::Like { .. } => Err(string_pred_invalid()),
         ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("ValuePredicate variant {predicate:?}")),
+        _ => crate::nyi(format_args!("Predicate variant {predicate:?}")),
     }
 }
 
@@ -938,7 +618,7 @@ pub(super) fn bind_float16(
     predicate: &ValuePredicate,
     null_allowed: bool,
     mode: FloatOrder,
-) -> Result<CompiledPredKind> {
+) -> Result<PhysicalPredicateKind> {
     bind_float_typed::<F16>(predicate, null_allowed, mode)
 }
 
@@ -946,7 +626,7 @@ pub(super) fn bind_float32(
     predicate: &ValuePredicate,
     null_allowed: bool,
     mode: FloatOrder,
-) -> Result<CompiledPredKind> {
+) -> Result<PhysicalPredicateKind> {
     bind_float_typed::<f32>(predicate, null_allowed, mode)
 }
 
@@ -954,7 +634,7 @@ pub(super) fn bind_float64(
     predicate: &ValuePredicate,
     null_allowed: bool,
     mode: FloatOrder,
-) -> Result<CompiledPredKind> {
+) -> Result<PhysicalPredicateKind> {
     bind_float_typed::<f64>(predicate, null_allowed, mode)
 }
 

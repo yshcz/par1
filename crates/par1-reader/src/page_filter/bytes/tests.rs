@@ -9,8 +9,8 @@ use super::super::{FilterMode, FilterStep, filter_nulls_rows};
 use super::filter_bytes_rows;
 use super::scan::{filter_plain_chunked, walk_plain_empty};
 use super::sink::ChunkViewSink;
-use crate::filter::compile::{BytesPred, CmpPred};
 use crate::filter::pattern::{CompiledContains, LoweredLike, compile_like};
+use crate::filter::predicate::{BytesPredicate, Comparison};
 use crate::leaf::FlatLeaf;
 use crate::page::{PageBuffer, Pages};
 use crate::selection::WindowSelection;
@@ -35,7 +35,7 @@ impl FlatLeaf {
     fn test_filter_bytes(
         &mut self,
         sel: &WindowSelection,
-        pred: &BytesPred,
+        pred: &BytesPredicate,
         null_allowed: bool,
         utf8: bool,
         mode: FilterMode,
@@ -271,12 +271,12 @@ fn chunked_inverted_engine_prevents_boundary_false_positives_and_checks_utf8() {
         panic!("expected General");
     };
     let preds = [
-        BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"google"))),
-        BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"google"))),
-        BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"g\0\0\0a"))),
-        BytesPred::StartsWith(Bytes::from_static(b"https://")),
-        BytesPred::EndsWith(Bytes::from_static(b"bar")),
-        BytesPred::Like(std::sync::Arc::new(like_pat)),
+        BytesPredicate::Contains(CompiledContains::new(Bytes::from_static(b"google"))),
+        BytesPredicate::NotContains(CompiledContains::new(Bytes::from_static(b"google"))),
+        BytesPredicate::Contains(CompiledContains::new(Bytes::from_static(b"g\0\0\0a"))),
+        BytesPredicate::StartsWith(Bytes::from_static(b"https://")),
+        BytesPredicate::EndsWith(Bytes::from_static(b"bar")),
+        BytesPredicate::Like(std::sync::Arc::new(like_pat)),
     ];
 
     for nullable in [false, true] {
@@ -321,7 +321,7 @@ fn chunked_inverted_engine_prevents_boundary_false_positives_and_checks_utf8() {
     // and succeed when utf8 == false.
     let bad_vals: [Option<&[u8]>; 2] = [Some(b"https://google.com"), Some(&[0xff, 0xfe])];
     let (bad_data, _) = page(&bad_vals);
-    let pred = BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"google")));
+    let pred = BytesPredicate::Contains(CompiledContains::new(Bytes::from_static(b"google")));
     let mut out = BitBuilder::new(2);
     let mut batch = Batch::default();
     let mut hits = Vec::new();
@@ -457,8 +457,9 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         phrases.push(s);
     }
 
-    let contains_google = BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"google")));
-    let not_empty = BytesPred::Cmp(CmpPred::NotEq(Bytes::new()));
+    let contains_google =
+        BytesPredicate::Contains(CompiledContains::new(Bytes::from_static(b"google")));
+    let not_empty = BytesPredicate::Cmp(Comparison::NotEq(Bytes::new()));
 
     for (codec, codec_id) in [
         (Compression::SNAPPY, CompressionCodec::SNAPPY),
@@ -557,7 +558,7 @@ fn tiled_plain_stream_eval_multi_window_dead_tail_and_empty_comparisons() {
         // 2b. Dense-survival `NotContains` (`URL NOT LIKE '%google%'`) under a
         //     sparse narrowed mask also streams via PageStage::Decompressing and skips the dead tail.
         let not_contains_google =
-            BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"google")));
+            BytesPredicate::NotContains(CompiledContains::new(Bytes::from_static(b"google")));
         let bad_tail_not_chunk = build_chunk(&url_raw, rows, codec, true);
         let pages = Pages::new(
             bad_tail_not_chunk,
@@ -889,7 +890,8 @@ fn plain_stream_nullable_v1_rle_bitpacked_v2_materialize_and_corrupt_precedence(
         Bytes::from(chunk)
     };
 
-    let contains_google = BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"google")));
+    let contains_google =
+        BytesPredicate::Contains(CompiledContains::new(Bytes::from_static(b"google")));
 
     for (codec, codec_id) in [
         (Compression::SNAPPY, CompressionCodec::SNAPPY),
@@ -1194,10 +1196,11 @@ fn plain_eval_select_keeps_dense_zero_copy_and_compacts_sparse() {
         (buffers[0].as_bytes().as_ptr(), buffers[0].len())
     }
 
-    let not_empty = BytesPred::Cmp(CmpPred::NotEq(Bytes::new()));
-    let contains_google = BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"google")));
+    let not_empty = BytesPredicate::Cmp(Comparison::NotEq(Bytes::new()));
+    let contains_google =
+        BytesPredicate::Contains(CompiledContains::new(Bytes::from_static(b"google")));
     let not_contains_google =
-        BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"google")));
+        BytesPredicate::NotContains(CompiledContains::new(Bytes::from_static(b"google")));
 
     // 1. Dense `<> ''` (~93% non-empty Referer/URL page) across 3 batches
     //    starting with `k * 4 >= rows && k * 3 < rows` (loaded `walk_plain`,
@@ -1577,8 +1580,8 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
     }
 
     let contains_pred =
-        BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"tile-test")));
-    let not_empty = BytesPred::Cmp(CmpPred::NotEq(Bytes::new()));
+        BytesPredicate::Contains(CompiledContains::new(Bytes::from_static(b"tile-test")));
+    let not_empty = BytesPredicate::Cmp(Comparison::NotEq(Bytes::new()));
 
     let sel_bools: BooleanBuffer = (0..rows)
         .map(|r| matches!(r, 0 | 10 | 2_900 | 3_100))

@@ -25,7 +25,7 @@ use par1_ir::{BitBuf, IrColumn, IrData, RawBuf};
 use par1_kernel::bitpack::low_bits;
 
 use super::{DictFilterMode, FilterStep};
-use crate::filter::compile::BytesPred;
+use crate::filter::predicate::BytesPredicate;
 use crate::leaf::LeafCore;
 use crate::leaf::header::validate_sparse_location;
 use crate::leaf::slot::{PageSlot, PageStage};
@@ -167,7 +167,7 @@ fn get_or_build_dict_mask(
     null_matches: bool,
     active_rows: usize,
     dict_budget_bytes: usize,
-    raw_bytes: Option<(&BytesPred, Utf8Policy)>,
+    raw_bytes: Option<(&BytesPredicate, Utf8Policy)>,
     match_dict: &mut dyn FnMut(&IrColumn) -> Result<BitBuf>,
 ) -> Result<Option<Arc<DictMaskCache>>> {
     let dictionary = &mut core.stream.dictionary;
@@ -368,7 +368,7 @@ pub(crate) fn filter_dict_rows(
     key: &DictCacheKey,
     null_matches: bool,
     dict_budget_bytes: usize,
-    raw_bytes: Option<(&BytesPred, Utf8Policy)>,
+    raw_bytes: Option<(&BytesPredicate, Utf8Policy)>,
     match_dict: &mut dyn FnMut(&IrColumn) -> Result<BitBuf>,
 ) -> Result<FilterStep> {
     if core.is_null_only {

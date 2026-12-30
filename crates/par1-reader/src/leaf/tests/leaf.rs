@@ -1135,7 +1135,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
     use par1_kernel::levels::level_bit_width;
     use par1_kernel::rle::encode_levels;
 
-    use crate::filter::compile::{BytesPred, OrdPred, TypedPred};
+    use crate::filter::predicate::{BytesPredicate, OrdPredicate, TypedPredicate};
     use crate::page_filter::{
         DictCacheKey, DictFilterMode, FilterMode, FilterStep, PlainFixedKind, filter_bytes_rows,
         filter_dict_rows, filter_fixed_rows, filter_nulls_rows,
@@ -1316,7 +1316,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                 }
 
                 // 1c. filter_fixed (Consume + Select)
-                let pred = TypedPred::Int32(OrdPred::Range {
+                let pred = TypedPredicate::Int32(OrdPredicate::Range {
                     lower: Some(-50),
                     upper: Some(250),
                 });
@@ -1418,7 +1418,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
             codec,
             false,
         );
-        let str_pred = BytesPred::StartsWith(Bytes::from_static(b"needle-long"));
+        let str_pred = BytesPredicate::StartsWith(Bytes::from_static(b"needle-long"));
         for (fmt, chunk) in [("v1_rle", sv1_rle), ("v1_bp", sv1_bp), ("v2", sv2)] {
             let pages = Pages::new(
                 chunk,

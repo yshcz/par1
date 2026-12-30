@@ -5,8 +5,8 @@ use par1_format::errors::ParquetError;
 use par1_ir::BitBuilder;
 use par1_ir::bit::{count_set_bits, read_bits64_at};
 
-use crate::filter::compile::{BytesPred, CmpPred};
 use crate::filter::pattern::{CompiledLike, RarePair};
+use crate::filter::predicate::{BytesPredicate, Comparison};
 
 #[cold]
 pub(in super::super) fn truncated(len: usize) -> ParquetError {
@@ -16,12 +16,13 @@ pub(in super::super) fn truncated(len: usize) -> ParquetError {
 }
 
 #[inline]
-pub(super) fn is_dense_survival_pred(pred: &BytesPred, want_empty_opt: Option<bool>) -> bool {
+pub(super) fn is_dense_survival_pred(pred: &BytesPredicate, want_empty_opt: Option<bool>) -> bool {
     want_empty_opt.is_some()
         || matches!(
             pred,
-            BytesPred::Cmp(CmpPred::NotEq(_) | CmpPred::NotIn(_) | CmpPred::Range { .. })
-                | BytesPred::NotContains(_)
+            BytesPredicate::Cmp(
+                Comparison::NotEq(_) | Comparison::NotIn(_) | Comparison::Range { .. }
+            ) | BytesPredicate::NotContains(_)
         )
 }
 
@@ -42,11 +43,11 @@ pub(in super::super) struct ByteAnchor<'a> {
 
 #[inline]
 pub(in super::super) fn byte_anchor(
-    pred: &BytesPred,
+    pred: &BytesPredicate,
     include_affixes: bool,
 ) -> Option<ByteAnchor<'_>> {
     match pred {
-        BytesPred::StartsWith(prefix) if include_affixes && !prefix.is_empty() => {
+        BytesPredicate::StartsWith(prefix) if include_affixes && !prefix.is_empty() => {
             Some(ByteAnchor {
                 needle: prefix.as_ref(),
                 pair: RarePair::from_needle(prefix.as_ref()),
@@ -54,25 +55,31 @@ pub(in super::super) fn byte_anchor(
                 kind: AnchorKind::StartsWith,
             })
         }
-        BytesPred::EndsWith(suffix) if include_affixes && !suffix.is_empty() => Some(ByteAnchor {
-            needle: suffix.as_ref(),
-            pair: RarePair::from_needle(suffix.as_ref()),
-            negated: false,
-            kind: AnchorKind::EndsWith,
-        }),
-        BytesPred::Contains(c) if !include_affixes || !c.needle.is_empty() => Some(ByteAnchor {
-            needle: &c.needle,
-            pair: c.pair,
-            negated: false,
-            kind: AnchorKind::Contains,
-        }),
-        BytesPred::NotContains(c) if !include_affixes || !c.needle.is_empty() => Some(ByteAnchor {
-            needle: &c.needle,
-            pair: c.pair,
-            negated: true,
-            kind: AnchorKind::Contains,
-        }),
-        BytesPred::Like(like) => like
+        BytesPredicate::EndsWith(suffix) if include_affixes && !suffix.is_empty() => {
+            Some(ByteAnchor {
+                needle: suffix.as_ref(),
+                pair: RarePair::from_needle(suffix.as_ref()),
+                negated: false,
+                kind: AnchorKind::EndsWith,
+            })
+        }
+        BytesPredicate::Contains(c) if !include_affixes || !c.needle.is_empty() => {
+            Some(ByteAnchor {
+                needle: &c.needle,
+                pair: c.pair,
+                negated: false,
+                kind: AnchorKind::Contains,
+            })
+        }
+        BytesPredicate::NotContains(c) if !include_affixes || !c.needle.is_empty() => {
+            Some(ByteAnchor {
+                needle: &c.needle,
+                pair: c.pair,
+                negated: true,
+                kind: AnchorKind::Contains,
+            })
+        }
+        BytesPredicate::Like(like) => like
             .anchor()
             .filter(|a| !include_affixes || !a.needle.is_empty())
             .map(|a| ByteAnchor {

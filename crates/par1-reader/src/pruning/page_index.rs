@@ -13,7 +13,8 @@ use crate::file::validate::{
     ValidatedOffsetIndex, chunk_range, pad_range, validate_column_index, validate_offset_index,
 };
 use crate::file::{PageIndexProvider, ParquetFile};
-use crate::filter::compile::{CompiledPred, FilterPlan, FilterProg};
+use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::predicate::PhysicalPredicate;
 use crate::pruning::stats::{PruningResult, prune_stats_pred};
 use crate::pruning::trust::resolve_page_stats;
 use crate::selection::RowSelection;
@@ -84,7 +85,7 @@ impl PageIndexPruneResult {
 pub(crate) fn prune_pages_attached(
     file: &ParquetFile,
     row_group: usize,
-    plan: &FilterPlan,
+    plan: &ScanFilterPlan,
     skip_filter: &[bool],
     initial_selection: Option<&RowSelection>,
     pad_parquet_816: bool,
@@ -119,7 +120,7 @@ pub(crate) fn prune_pages(
     provider: &dyn PageIndexProvider,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
-    compiled_filters: &FilterPlan,
+    compiled_filters: &ScanFilterPlan,
     skip_filter: &[bool],
     initial_selection: Option<&RowSelection>,
     pad_parquet_816: bool,
@@ -158,16 +159,16 @@ pub(crate) fn prune_pages_with_static_selection(
     provider: &dyn PageIndexProvider,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
-    compiled_filters: &FilterPlan,
+    compiled_filters: &ScanFilterPlan,
     skip_filter: &[bool],
     initial_selection: Option<&RowSelection>,
     static_initial_selection: Option<&RowSelection>,
     pad_parquet_816: bool,
 ) -> Result<PageIndexPruneResult> {
-    fn leaf_lt(a: &CompiledPred, b: &CompiledPred) -> bool {
+    fn leaf_lt(a: &PhysicalPredicate, b: &PhysicalPredicate) -> bool {
         a.target.leaf < b.target.leaf
     }
-    fn leaf_slice(preds: &[CompiledPred], leaf: usize) -> &[CompiledPred] {
+    fn leaf_slice(preds: &[PhysicalPredicate], leaf: usize) -> &[PhysicalPredicate] {
         let start = preds.partition_point(|p| p.target.leaf < leaf);
         let end = start + preds[start..].partition_point(|p| p.target.leaf == leaf);
         &preds[start..end]
@@ -187,9 +188,9 @@ pub(crate) fn prune_pages_with_static_selection(
     // Group active predicates by Parquet leaf index via sorted Vec slices,
     // distinguishing static predicates from dynamic snapshots so `by_dynamic`
     // is exact.
-    let mut all_static: Vec<CompiledPred> = compiled_filters.merged_static(skip_filter);
+    let mut all_static: Vec<PhysicalPredicate> = compiled_filters.merged_static(skip_filter);
     par1_ir::sort::sort_by(&mut all_static, leaf_lt);
-    let mut all_dynamic: Vec<CompiledPred> =
+    let mut all_dynamic: Vec<PhysicalPredicate> =
         compiled_filters.dynamic_snapshots(skip_filter).collect();
     par1_ir::sort::sort_by(&mut all_dynamic, leaf_lt);
 
@@ -217,7 +218,7 @@ pub(crate) fn prune_pages_with_static_selection(
     let mut all_partial = compiled_filters
         .filters()
         .iter()
-        .any(|cf| !cf.is_skipped(skip_filter) && !matches!(cf, FilterProg::Pred { .. }));
+        .any(|cf| !cf.is_skipped(skip_filter) && !matches!(cf, CompiledFilter::Predicate { .. }));
     let track_static_separately = !all_dynamic.is_empty() || static_initial_selection.is_some();
     let mut pages_evaluated: u64 = 0;
     let mut pages_skipped: u64 = 0;
@@ -369,8 +370,8 @@ pub(super) fn prune_leaf_pages(
     descr: &ColumnDescriptor,
     validated_oi: &ValidatedOffsetIndex,
     ci: &ColumnIndex,
-    static_preds: &[CompiledPred],
-    dynamic_preds: &[CompiledPred],
+    static_preds: &[PhysicalPredicate],
+    dynamic_preds: &[PhysicalPredicate],
 ) -> (Vec<bool>, Vec<bool>) {
     let (keep_static, keep_all, _) = classify_leaf_pages(
         file_meta,
@@ -395,8 +396,8 @@ fn classify_leaf_pages(
     descr: &ColumnDescriptor,
     validated_oi: &ValidatedOffsetIndex,
     ci: &ColumnIndex,
-    static_preds: &[CompiledPred],
-    dynamic_preds: &[CompiledPred],
+    static_preds: &[PhysicalPredicate],
+    dynamic_preds: &[PhysicalPredicate],
 ) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let num_pages = validated_oi.pages.len();
     let mut keep_static = vec![true; num_pages];

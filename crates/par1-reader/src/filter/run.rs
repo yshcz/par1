@@ -14,9 +14,9 @@ use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, IrData};
 use par1_kernel::bitops::pack_flags64;
 use par1_kernel::compare::{MatchPrimitive, PrimPred};
 
-use super::compile::{
-    BytesPred, CompiledPred, CompiledPredKind, FloatOrder, FloatPred, FloatValue, MS_PER_DAY_I64,
-    OrdPred, TypedPred, for_each_int_pred,
+use super::predicate::{
+    BytesPredicate, FloatOrder, FloatPredicate, FloatValue, MS_PER_DAY_I64, OrdPredicate,
+    PhysicalPredicate, PhysicalPredicateKind, TypedPredicate, for_each_int_pred,
 };
 use super::{BatchFilter, ColumnFilter};
 use par1_format::F16;
@@ -90,7 +90,7 @@ pub(crate) fn struct_leaf<'a>(column: &'a IrColumn, path: &[usize]) -> Result<Le
 pub(crate) fn filter_column(
     column: &IrColumn,
     ancestor: Option<BitSlice<'_>>,
-    compiled: &CompiledPred,
+    compiled: &PhysicalPredicate,
 ) -> Result<BitBuf> {
     match_predicate(column, ancestor, &compiled.kind)
 }
@@ -107,7 +107,7 @@ impl LeafWindow<'_> {
         self.ancestors.as_ref().map(Ancestors::mask)
     }
 
-    pub(crate) fn filter(&self, compiled: &CompiledPred) -> Result<BitBuf> {
+    pub(crate) fn filter(&self, compiled: &PhysicalPredicate) -> Result<BitBuf> {
         match_predicate(self.column(), self.ancestor_mask(), &compiled.kind)
     }
 }
@@ -137,7 +137,7 @@ pub(crate) fn run_column_filter(
     check_mask_len(&pass, len)?;
     let fill = if filter.passes_null() { u64::MAX } else { 0 };
     if matches!(column.data(), IrData::Dict(_)) {
-        let is_null = match_predicate(column, ancestor, &CompiledPredKind::IsNull)?;
+        let is_null = match_predicate(column, ancestor, &PhysicalPredicateKind::IsNull)?;
         if is_null.count_set() == 0 {
             return Ok(pass);
         }
@@ -284,7 +284,7 @@ impl Validity<'_> {
     }
 }
 
-fn scale_ord_pred_days_to_ms(pred: &OrdPred<i32>) -> OrdPred<i64> {
+fn scale_ord_pred_days_to_ms(pred: &OrdPredicate<i32>) -> OrdPredicate<i64> {
     pred.map(|d| i64::from(d) * MS_PER_DAY_I64)
 }
 
@@ -307,23 +307,23 @@ fn comparison_word<T: Copy>(values: &[T], matches: &impl Fn(T) -> bool) -> u64 {
 }
 
 #[inline]
-fn match_ord<T: Ord>(v: T, pred: &OrdPred<T>) -> bool {
+fn match_ord<T: Ord>(v: T, pred: &OrdPredicate<T>) -> bool {
     match pred {
-        OrdPred::Eq(rhs) => v == *rhs,
-        OrdPred::NotEq(rhs) => v != *rhs,
-        OrdPred::Range { lower, upper } => {
+        OrdPredicate::Eq(rhs) => v == *rhs,
+        OrdPredicate::NotEq(rhs) => v != *rhs,
+        OrdPredicate::Range { lower, upper } => {
             lower.as_ref().is_none_or(|lo| v >= *lo) && upper.as_ref().is_none_or(|hi| v <= *hi)
         }
-        OrdPred::In(set) => set.binary_search(&v).is_ok(),
-        OrdPred::NotIn(set) => set.binary_search(&v).is_err(),
+        OrdPredicate::In(set) => set.binary_search(&v).is_ok(),
+        OrdPredicate::NotIn(set) => set.binary_search(&v).is_err(),
     }
 }
 
-pub(crate) fn ord_pred_to_prim<T: Copy>(predicate: &OrdPred<T>) -> Option<PrimPred<'_, T>> {
+pub(crate) fn ord_pred_to_prim<T: Copy>(predicate: &OrdPredicate<T>) -> Option<PrimPred<'_, T>> {
     Some(match predicate {
-        OrdPred::Eq(v) => PrimPred::Eq(*v),
-        OrdPred::NotEq(v) => PrimPred::NotEq(*v),
-        OrdPred::Range {
+        OrdPredicate::Eq(v) => PrimPred::Eq(*v),
+        OrdPredicate::NotEq(v) => PrimPred::NotEq(*v),
+        OrdPredicate::Range {
             lower: Some(lo),
             upper: Some(hi),
         } => PrimPred::Between {
@@ -332,28 +332,28 @@ pub(crate) fn ord_pred_to_prim<T: Copy>(predicate: &OrdPred<T>) -> Option<PrimPr
             hi: *hi,
             hi_inc: true,
         },
-        OrdPred::Range {
+        OrdPredicate::Range {
             lower: Some(lo),
             upper: None,
         } => PrimPred::GtEq(*lo),
-        OrdPred::Range {
+        OrdPredicate::Range {
             lower: None,
             upper: Some(hi),
         } => PrimPred::LtEq(*hi),
-        OrdPred::Range {
+        OrdPredicate::Range {
             lower: None,
             upper: None,
         } => return None,
-        OrdPred::In(set) => PrimPred::In(set.as_slice()),
-        OrdPred::NotIn(set) => PrimPred::NotIn(set.as_slice()),
+        OrdPredicate::In(set) => PrimPred::In(set.as_slice()),
+        OrdPredicate::NotIn(set) => PrimPred::NotIn(set.as_slice()),
     })
 }
 
-pub(crate) fn float_pred_to_prim<T: Copy>(p: &FloatPred<T>) -> PrimPred<'_, T> {
+pub(crate) fn float_pred_to_prim<T: Copy>(p: &FloatPredicate<T>) -> PrimPred<'_, T> {
     match p {
-        FloatPred::Eq(v) => PrimPred::Eq(*v),
-        FloatPred::NotEq(v) => PrimPred::NotEq(*v),
-        FloatPred::Range { lower, upper } => match (lower, upper) {
+        FloatPredicate::Eq(v) => PrimPred::Eq(*v),
+        FloatPredicate::NotEq(v) => PrimPred::NotEq(*v),
+        FloatPredicate::Range { lower, upper } => match (lower, upper) {
             (Some((lo, lo_inc)), Some((hi, hi_inc))) => PrimPred::Between {
                 lo: *lo,
                 lo_inc: *lo_inc,
@@ -366,8 +366,8 @@ pub(crate) fn float_pred_to_prim<T: Copy>(p: &FloatPred<T>) -> PrimPred<'_, T> {
             (None, Some((hi, false))) => PrimPred::Lt(*hi),
             (None, None) => PrimPred::NotNan,
         },
-        FloatPred::In(set) => PrimPred::In(set.as_slice()),
-        FloatPred::NotIn(set) => PrimPred::NotIn(set.as_slice()),
+        FloatPredicate::In(set) => PrimPred::In(set.as_slice()),
+        FloatPredicate::NotIn(set) => PrimPred::NotIn(set.as_slice()),
     }
 }
 
@@ -393,7 +393,7 @@ fn match_prim_words<T: MatchPrimitive>(
 fn match_prim_ord<T: MatchPrimitive + Ord>(
     values: &[T],
     valid: Validity<'_>,
-    predicate: &OrdPred<T>,
+    predicate: &OrdPredicate<T>,
 ) -> BitBuf {
     match ord_pred_to_prim(predicate) {
         Some(pred) => match_prim_words(values, valid, pred),
@@ -404,7 +404,7 @@ fn match_prim_ord<T: MatchPrimitive + Ord>(
 fn match_prim_float<T: MatchPrimitive + PartialOrd>(
     values: &[T],
     valid: Validity<'_>,
-    predicate: &FloatPred<T>,
+    predicate: &FloatPredicate<T>,
 ) -> BitBuf {
     match_prim_words(values, valid, float_pred_to_prim(predicate))
 }
@@ -413,7 +413,7 @@ fn match_prim_float<T: MatchPrimitive + PartialOrd>(
 fn match_prim_float_keyed<T, K>(
     values: &[T],
     valid: Validity<'_>,
-    predicate: &FloatPred<T>,
+    predicate: &FloatPredicate<T>,
     to_key: fn(T) -> K,
 ) -> BitBuf
 where
@@ -447,7 +447,7 @@ where
 fn match_float<T: FloatValue + MatchPrimitive + PartialOrd>(
     values: &[T],
     valid: Validity<'_>,
-    predicate: &FloatPred<T>,
+    predicate: &FloatPredicate<T>,
     mode: FloatOrder,
 ) -> BitBuf
 where
@@ -493,22 +493,22 @@ fn compare_words_inv<T: Copy>(
 fn match_ord_words<T: Ord + Copy>(
     values: &[T],
     valid: Validity<'_>,
-    predicate: &OrdPred<T>,
+    predicate: &OrdPredicate<T>,
 ) -> BitBuf {
     match predicate {
-        OrdPred::Eq(v) => compare_words_inv(values, valid, false, |x| x == *v),
-        OrdPred::NotEq(v) => compare_words_inv(values, valid, true, |x| x == *v),
-        OrdPred::Range {
+        OrdPredicate::Eq(v) => compare_words_inv(values, valid, false, |x| x == *v),
+        OrdPredicate::NotEq(v) => compare_words_inv(values, valid, true, |x| x == *v),
+        OrdPredicate::Range {
             lower: None,
             upper: None,
         } => valid.apply_const(values.len(), u64::MAX),
-        OrdPred::Range { lower, upper } => compare_words_inv(values, valid, false, |x| {
+        OrdPredicate::Range { lower, upper } => compare_words_inv(values, valid, false, |x| {
             lower.is_none_or(|lo| x >= lo) && upper.is_none_or(|hi| x <= hi)
         }),
-        OrdPred::In(set) => {
+        OrdPredicate::In(set) => {
             compare_words_inv(values, valid, false, |x| set.binary_search(&x).is_ok())
         }
-        OrdPred::NotIn(set) => {
+        OrdPredicate::NotIn(set) => {
             compare_words_inv(values, valid, true, |x| set.binary_search(&x).is_ok())
         }
     }
@@ -519,7 +519,12 @@ fn match_ord_words<T: Ord + Copy>(
 /// map raw `F16` bits directly to `i16` keys without widening through `f64` so
 /// `NaN` sign and payload bits are preserved verbatim.
 #[inline(never)]
-fn match_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>, mode: FloatOrder) -> BitBuf {
+fn match_f16(
+    values: &[u16],
+    valid: Validity<'_>,
+    p: &FloatPredicate<F16>,
+    mode: FloatOrder,
+) -> BitBuf {
     if p.is_ieee_equivalent(mode) {
         let widened = p.map(F16::to_f64);
         let prim = float_pred_to_prim(&widened);
@@ -561,7 +566,7 @@ fn match_f16(values: &[u16], valid: Validity<'_>, p: &FloatPred<F16>, mode: Floa
 }
 
 #[inline(never)]
-fn match_bytes_chunk(slices: &[&[u8]; 64], mut active: u64, pred: &BytesPred) -> u64 {
+fn match_bytes_chunk(slices: &[&[u8]; 64], mut active: u64, pred: &BytesPredicate) -> u64 {
     let mut word = 0u64;
     while active != 0 {
         let i = active.trailing_zeros() as usize;
@@ -574,7 +579,7 @@ fn match_bytes_chunk(slices: &[&[u8]; 64], mut active: u64, pred: &BytesPred) ->
 fn match_bytes_borrowed<'a>(
     len: usize,
     valid: Validity<'_>,
-    pred: &BytesPred,
+    pred: &BytesPredicate,
     mut fill: impl FnMut(usize, u64, &mut [&'a [u8]; 64]) -> Result<()>,
 ) -> Result<BitBuf> {
     let mut builder = BitBuilder::new(len);
@@ -599,7 +604,7 @@ fn match_offsets<O: Copy + PartialEq + TryInto<usize>>(
     offsets: &[O],
     values: &[u8],
     valid: Validity<'_>,
-    pred: &BytesPred,
+    pred: &BytesPredicate,
 ) -> Result<BitBuf> {
     let len = offsets.len() - 1;
     let (starts, ends) = (&offsets[..len], &offsets[1..]);
@@ -637,7 +642,7 @@ fn match_views(
     views: &[u128],
     buffers: &[RawBuf],
     valid: Validity<'_>,
-    pred: &BytesPred,
+    pred: &BytesPredicate,
 ) -> Result<BitBuf> {
     if let Some(want_empty) = pred.empty_comparison() {
         return Ok(compare_words_inv(views, valid, !want_empty, |v| {
@@ -716,10 +721,10 @@ fn match_views(
 pub(crate) fn match_predicate(
     column: &IrColumn,
     ancestor: Option<BitSlice<'_>>,
-    kind: &CompiledPredKind,
+    kind: &PhysicalPredicateKind,
 ) -> Result<BitBuf> {
-    use CompiledPredKind as K;
-    use TypedPred as P;
+    use PhysicalPredicateKind as K;
+    use TypedPredicate as P;
     let len = column.len();
     if ancestor.is_some_and(|v| v.len() != len) {
         return Err(layout_error());
@@ -932,11 +937,11 @@ fn map_dictionary(
 
 #[cfg(test)]
 mod tests {
-    use super::super::compile::CmpPred;
     use super::*;
+    use crate::filter::predicate::Comparison;
 
-    fn val_kind(pred: TypedPred, null_allowed: bool) -> CompiledPredKind {
-        CompiledPredKind::Value { pred, null_allowed }
+    fn val_kind(pred: TypedPredicate, null_allowed: bool) -> PhysicalPredicateKind {
+        PhysicalPredicateKind::Value { pred, null_allowed }
     }
     use par1_ir::buffer::IrBuf;
     use par1_ir::schema::{IrSchema, IrType};
@@ -976,7 +981,7 @@ mod tests {
             par1_ir::Validity::from_bit_buf(own),
         )
         .unwrap();
-        let pred = TypedPred::Int32(OrdPred::Range {
+        let pred = TypedPredicate::Int32(OrdPredicate::Range {
             lower: Some(22),
             upper: Some(110),
         });
@@ -1061,26 +1066,35 @@ mod tests {
         for col in make_cols() {
             let ancestor = bits((0..154).map(|i| i % 7 != 0));
             let b = Bytes::from_static;
-            type Case = (BytesPred, fn(&[u8]) -> bool);
+            type Case = (BytesPredicate, fn(&[u8]) -> bool);
             let cases: [Case; 9] = [
-                (BytesPred::Cmp(CmpPred::Eq(Bytes::new())), <[u8]>::is_empty),
-                (BytesPred::Cmp(CmpPred::NotEq(Bytes::new())), |v| {
+                (
+                    BytesPredicate::Cmp(Comparison::Eq(Bytes::new())),
+                    <[u8]>::is_empty,
+                ),
+                (BytesPredicate::Cmp(Comparison::NotEq(Bytes::new())), |v| {
                     !v.is_empty()
                 }),
-                (BytesPred::Cmp(CmpPred::Eq(b(b"xyz"))), |v| v == b"xyz"),
-                (BytesPred::Cmp(CmpPred::NotEq(b(b"xyz"))), |v| v != b"xyz"),
-                (BytesPred::StartsWith(b(b"x")), |v| v.starts_with(b"x")),
-                (BytesPred::EndsWith(b(b"value")), |v| v.ends_with(b"value")),
+                (BytesPredicate::Cmp(Comparison::Eq(b(b"xyz"))), |v| {
+                    v == b"xyz"
+                }),
+                (BytesPredicate::Cmp(Comparison::NotEq(b(b"xyz"))), |v| {
+                    v != b"xyz"
+                }),
+                (BytesPredicate::StartsWith(b(b"x")), |v| v.starts_with(b"x")),
+                (BytesPredicate::EndsWith(b(b"value")), |v| {
+                    v.ends_with(b"value")
+                }),
                 (
-                    BytesPred::Cmp(CmpPred::In(vec![Bytes::new(), b(b"xyz")])),
+                    BytesPredicate::Cmp(Comparison::In(vec![Bytes::new(), b(b"xyz")])),
                     |v| v.is_empty() || v == b"xyz",
                 ),
                 (
-                    BytesPred::Cmp(CmpPred::NotIn(vec![Bytes::new(), b(b"xyz")])),
+                    BytesPredicate::Cmp(Comparison::NotIn(vec![Bytes::new(), b(b"xyz")])),
                     |v| !v.is_empty() && v != b"xyz",
                 ),
                 (
-                    BytesPred::Cmp(CmpPred::Range {
+                    BytesPredicate::Cmp(Comparison::Range {
                         lower: Some((b(b"x"), false)),
                         upper: Some((b(b"xyz"), true)),
                     }),
@@ -1095,7 +1109,7 @@ mod tests {
                         let pass = match_predicate(
                             &sliced,
                             Some(mask),
-                            &val_kind(TypedPred::Bytes(pred.clone()), null_passes),
+                            &val_kind(TypedPredicate::Bytes(pred.clone()), null_passes),
                         )
                         .unwrap();
                         let expected = (0..len)
@@ -1166,22 +1180,22 @@ mod tests {
             panic!("short pattern")
         };
         for pred in [
-            OrdPred::Eq(min),
-            OrdPred::NotEq(max),
-            OrdPred::Range {
+            OrdPredicate::Eq(min),
+            OrdPredicate::NotEq(max),
+            OrdPredicate::Range {
                 lower: Some(lo),
                 upper: Some(hi),
             },
-            OrdPred::Range {
+            OrdPredicate::Range {
                 lower: Some(max),
                 upper: None,
             },
-            OrdPred::Range {
+            OrdPredicate::Range {
                 lower: None,
                 upper: Some(min),
             },
-            OrdPred::In(vec![lo, hi]),
-            OrdPred::NotIn(vec![min, max]),
+            OrdPredicate::In(vec![lo, hi]),
+            OrdPredicate::NotIn(vec![min, max]),
         ] {
             check_windows(
                 pattern,
@@ -1202,31 +1216,31 @@ mod tests {
     fn check_float<T: Copy + PartialOrd>(
         pattern: &[T],
         is_nan: impl Fn(T) -> bool,
-        eval: impl Fn(&[T], Validity<'_>, &FloatPred<T>) -> BitBuf,
+        eval: impl Fn(&[T], Validity<'_>, &FloatPredicate<T>) -> BitBuf,
     ) {
         let [neg_zero, pos_zero, one, ..] = *pattern else {
             panic!("short pattern")
         };
         let points = [
-            FloatPred::Eq(pos_zero),
-            FloatPred::NotEq(neg_zero),
-            FloatPred::In(vec![pos_zero, one]),
-            FloatPred::NotIn(vec![pos_zero, one]),
+            FloatPredicate::Eq(pos_zero),
+            FloatPredicate::NotEq(neg_zero),
+            FloatPredicate::In(vec![pos_zero, one]),
+            FloatPredicate::NotIn(vec![pos_zero, one]),
         ];
         let lower = [None, Some((neg_zero, true)), Some((pos_zero, false))];
         let upper = [None, Some((one, true)), Some((one, false))];
         let ranges = lower
             .into_iter()
-            .flat_map(|lower| upper.map(|upper| FloatPred::Range { lower, upper }));
+            .flat_map(|lower| upper.map(|upper| FloatPredicate::Range { lower, upper }));
         for pred in points.into_iter().chain(ranges) {
             check_windows(
                 pattern,
                 |v| match &pred {
-                    FloatPred::Eq(rhs) => v == *rhs,
-                    FloatPred::NotEq(rhs) => v != *rhs,
-                    FloatPred::In(set) => set.contains(&v),
-                    FloatPred::NotIn(set) => !set.contains(&v),
-                    FloatPred::Range { lower, upper } => {
+                    FloatPredicate::Eq(rhs) => v == *rhs,
+                    FloatPredicate::NotEq(rhs) => v != *rhs,
+                    FloatPredicate::In(set) => set.contains(&v),
+                    FloatPredicate::NotIn(set) => !set.contains(&v),
+                    FloatPredicate::Range { lower, upper } => {
                         !is_nan(v)
                             && lower.is_none_or(|(lo, inc)| if inc { v >= lo } else { v > lo })
                             && upper.is_none_or(|(hi, inc)| if inc { v <= hi } else { v < hi })
@@ -1299,7 +1313,7 @@ mod tests {
         .unwrap();
         let slice = col.slice(1, 3).unwrap();
         let eq = val_kind(
-            TypedPred::Bytes(BytesPred::Cmp(CmpPred::Eq(Bytes::new()))),
+            TypedPredicate::Bytes(BytesPredicate::Cmp(Comparison::Eq(Bytes::new()))),
             true,
         );
         assert_eq!(
@@ -1307,7 +1321,7 @@ mod tests {
             [true, false, false]
         );
         let prefix = val_kind(
-            TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"b"))),
+            TypedPredicate::Bytes(BytesPredicate::StartsWith(Bytes::from_static(b"b"))),
             false,
         );
         assert_eq!(
@@ -1335,13 +1349,13 @@ mod tests {
         .unwrap();
         let outer = IrColumn::from_struct(vec![inner], 2, 3, valid([true, false, true])).unwrap();
         let view = struct_leaf(&outer, &[0, 0]).unwrap();
-        let pred = val_kind(TypedPred::Int32(OrdPred::Eq(16)), false);
+        let pred = val_kind(TypedPredicate::Int32(OrdPredicate::Eq(16)), false);
         let pass = match_predicate(view.column(), view.ancestor_mask(), &pred).unwrap();
         assert_eq!(actual(&pass), [false, false, true]);
         let nulls = match_predicate(
             view.column(),
             view.ancestor_mask(),
-            &CompiledPredKind::IsNull,
+            &PhysicalPredicateKind::IsNull,
         )
         .unwrap();
         assert_eq!(actual(&nulls), [true, true, false]);
@@ -1400,9 +1414,9 @@ mod tests {
         };
         let ancestor = bits([false, true, true, true]);
         let nulls =
-            match_predicate(&col, Some(ancestor.mask()), &CompiledPredKind::IsNull).unwrap();
+            match_predicate(&col, Some(ancestor.mask()), &PhysicalPredicateKind::IsNull).unwrap();
         assert_eq!(actual(&nulls), [true, true, true, false]);
-        let eq = val_kind(TypedPred::Int32(OrdPred::Eq(7)), false);
+        let eq = val_kind(TypedPredicate::Int32(OrdPredicate::Eq(7)), false);
         let pass = match_predicate(&col, Some(ancestor.mask()), &eq).unwrap();
         assert_eq!(actual(&pass), [false, false, false, true]);
         let callback = |input: &IrColumn, data_type: &IrType| {
@@ -1436,28 +1450,40 @@ mod tests {
         )
         .unwrap();
         // Windowed rows (offset 1, len 5): [dict null, b"", key null, b"", dict null].
-        let eq = BytesPred::Cmp(CmpPred::Eq(Bytes::new()));
-        let ne = BytesPred::Cmp(CmpPred::NotEq(Bytes::new()));
+        let eq = BytesPredicate::Cmp(Comparison::Eq(Bytes::new()));
+        let ne = BytesPredicate::Cmp(Comparison::NotEq(Bytes::new()));
         assert_eq!(
             actual(
-                &match_predicate(&col, None, &val_kind(TypedPred::Bytes(eq.clone()), false))
-                    .unwrap()
+                &match_predicate(
+                    &col,
+                    None,
+                    &val_kind(TypedPredicate::Bytes(eq.clone()), false)
+                )
+                .unwrap()
             ),
             [false, true, false, true, false]
         );
         assert_eq!(
-            actual(&match_predicate(&col, None, &val_kind(TypedPred::Bytes(eq), true)).unwrap()),
+            actual(
+                &match_predicate(&col, None, &val_kind(TypedPredicate::Bytes(eq), true)).unwrap()
+            ),
             [true, true, true, true, true]
         );
         assert_eq!(
             actual(
-                &match_predicate(&col, None, &val_kind(TypedPred::Bytes(ne.clone()), false))
-                    .unwrap()
+                &match_predicate(
+                    &col,
+                    None,
+                    &val_kind(TypedPredicate::Bytes(ne.clone()), false)
+                )
+                .unwrap()
             ),
             [false, false, false, false, false]
         );
         assert_eq!(
-            actual(&match_predicate(&col, None, &val_kind(TypedPred::Bytes(ne), true)).unwrap()),
+            actual(
+                &match_predicate(&col, None, &val_kind(TypedPredicate::Bytes(ne), true)).unwrap()
+            ),
             [true, false, true, false, true]
         );
     }
@@ -1473,7 +1499,7 @@ mod tests {
         )
         .unwrap();
         let eq = val_kind(
-            TypedPred::Float16(FloatPred::Eq(F16::ZERO), FloatOrder::Ieee),
+            TypedPredicate::Float16(FloatPredicate::Eq(F16::ZERO), FloatOrder::Ieee),
             false,
         );
         assert_eq!(
@@ -1481,8 +1507,8 @@ mod tests {
             [true, true, false, false, false]
         );
         let range = val_kind(
-            TypedPred::Float16(
-                FloatPred::Range {
+            TypedPredicate::Float16(
+                FloatPredicate::Range {
                     lower: None,
                     upper: None,
                 },

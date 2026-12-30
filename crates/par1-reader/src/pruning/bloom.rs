@@ -23,15 +23,17 @@ use super::stats::stats_in_domain;
 use super::trust::resolve_row_group_stats;
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::ScalarValue;
-use crate::filter::compile::{
-    CompiledPred, CompiledPredKind, FilterPlan, TypedPred, exact_f16, exact_scaled_tick,
-    format_time_unit_nanos, scalar_as_time_scaled, scalar_as_timestamp_scaled, try_scalar_as_i128,
+use crate::filter::bind::float::exact_f16;
+use crate::filter::bind::scalar::{
+    exact_scaled_tick, format_time_unit_nanos, scalar_as_time_scaled, scalar_as_timestamp_scaled,
+    try_scalar_as_i128,
+};
+use crate::filter::compile::ScanFilterPlan;
+use crate::filter::predicate::{
+    MAX_BLOOM_IN_VALUES, PhysicalPredicate, PhysicalPredicateKind, TypedPredicate,
 };
 use crate::stat_bounds::is_decimal_column;
 use par1_format::F16;
-
-/// Maximum `IN (...)` set cardinality probed against a bloom filter.
-pub(crate) const MAX_BLOOM_IN_VALUES: usize = 100;
 
 /// Outcome of evaluating bloom filters for one row group.
 ///
@@ -265,7 +267,7 @@ pub(crate) fn bloom_probe_targets(
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
-    compiled_filters: &FilterPlan,
+    compiled_filters: &ScanFilterPlan,
     skip_filter: &[bool],
     policy: StatisticsTrustPolicy,
 ) -> Result<Vec<usize>> {
@@ -273,7 +275,7 @@ pub(crate) fn bloom_probe_targets(
     let schema = footer.schema();
     let num_cols = footer.row_group(row_group).num_columns();
     let mut leaves = Vec::new();
-    let mut consider = |pred: &CompiledPred| -> Result<()> {
+    let mut consider = |pred: &PhysicalPredicate| -> Result<()> {
         let leaf = pred.target.leaf;
         if leaf >= num_cols {
             return Ok(());
@@ -315,7 +317,7 @@ pub(crate) fn probe_bloom(
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
-    compiled_filters: &FilterPlan,
+    compiled_filters: &ScanFilterPlan,
     skip_filter: &[bool],
     filters_by_leaf: &HashMap<usize, Sbbf>,
     policy: StatisticsTrustPolicy,
@@ -343,7 +345,7 @@ fn probe_compiled_excluded(
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
     filters_by_leaf: &HashMap<usize, Sbbf>,
-    pred: &CompiledPred,
+    pred: &PhysicalPredicate,
     policy: StatisticsTrustPolicy,
 ) -> Result<bool> {
     let leaf = pred.target.leaf;
@@ -360,7 +362,7 @@ fn probe_compiled_excluded(
     if !is_bloom_eligible(pred, footer.properties(), leaf, descr, &chunk, policy) {
         return Ok(false);
     }
-    let CompiledPredKind::Value { pred: typed, .. } = &pred.kind else {
+    let PhysicalPredicateKind::Value { pred: typed, .. } = &pred.kind else {
         return Ok(false);
     };
     Ok(!probe_bloom_any_hit(sbbf, descr, typed))
@@ -369,7 +371,7 @@ fn probe_compiled_excluded(
 /// Whether `pred` is eligible for bloom filter pruning given the chunk's
 /// metadata and trusted row-group statistics.
 fn is_bloom_eligible(
-    pred: &CompiledPred,
+    pred: &PhysicalPredicate,
     file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
@@ -398,10 +400,10 @@ fn is_bloom_eligible(
             return false;
         }
     }
-    let CompiledPredKind::Value { pred: typed, .. } = &pred.kind else {
+    let PhysicalPredicateKind::Value { pred: typed, .. } = &pred.kind else {
         return false;
     };
-    !matches!(typed, TypedPred::Bool(_))
+    !matches!(typed, TypedPredicate::Bool(_))
         && typed
             .point_count()
             .is_some_and(|n| (1..=MAX_BLOOM_IN_VALUES).contains(&n))
@@ -409,7 +411,7 @@ fn is_bloom_eligible(
 
 /// Returns `true` if ANY candidate value of `pred` hits `sbbf` (or cannot be
 /// canonically encoded), and `false` only when ALL candidates miss.
-fn probe_bloom_any_hit(sbbf: &Sbbf, descr: &ColumnDescriptor, pred: &TypedPred) -> bool {
+fn probe_bloom_any_hit(sbbf: &Sbbf, descr: &ColumnDescriptor, pred: &TypedPredicate) -> bool {
     /// Whether `hit` holds for any of `points`, the values of an `Eq` or
     /// `In`; `true` for a predicate of another kind, which has none.
     fn any<T>(points: Option<&[T]>, hit: impl Fn(&T) -> bool) -> bool {
@@ -431,27 +433,29 @@ fn probe_bloom_any_hit(sbbf: &Sbbf, descr: &ColumnDescriptor, pred: &TypedPred) 
         };
     }
     match pred {
-        TypedPred::Bool(_) => true,
-        TypedPred::Int8(p) => probe_int!(p, PhysicalType::INT32, i32),
-        TypedPred::Int16(p) => probe_int!(p, PhysicalType::INT32, i32),
-        TypedPred::Int32(p) if is_dec => {
+        TypedPredicate::Bool(_) => true,
+        TypedPredicate::Int8(p) => probe_int!(p, PhysicalType::INT32, i32),
+        TypedPredicate::Int16(p) => probe_int!(p, PhysicalType::INT32, i32),
+        TypedPredicate::Int32(p) if is_dec => {
             any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v))))
         }
-        TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => probe_int!(p, PhysicalType::INT32),
-        TypedPred::Int64(p) if is_dec => {
+        TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => {
+            probe_int!(p, PhysicalType::INT32)
+        }
+        TypedPredicate::Int64(p) if is_dec => {
             any(p.points(), |&v| decimal(Int256::from_i128(i128::from(v))))
         }
-        TypedPred::Int64(p) => any(p.points(), |&v| probe_int64_physical(sbbf, phys, v)),
-        TypedPred::UInt8(p) => probe_int!(p, PhysicalType::INT32, u32),
-        TypedPred::UInt16(p) => probe_int!(p, PhysicalType::INT32, u32),
-        TypedPred::UInt32(p) => probe_int!(p, PhysicalType::INT32),
-        TypedPred::UInt64(p) => probe_int!(p, PhysicalType::INT64),
-        TypedPred::Float16(p, _) => any(p.points(), |&v| probe_f16(sbbf, v)),
-        TypedPred::Float32(p, _) => any(p.points(), |&v| probe_f32(sbbf, v)),
-        TypedPred::Float64(p, _) => any(p.points(), |&v| probe_f64(sbbf, v)),
-        TypedPred::Decimal128(p) => any(p.points(), |&v| decimal(Int256::from_i128(v))),
-        TypedPred::Decimal256(p) => any(p.points(), |&v| decimal(v)),
-        TypedPred::Bytes(p) => any(p.points(), |b| probe_bytes(sbbf, b.as_ref())),
+        TypedPredicate::Int64(p) => any(p.points(), |&v| probe_int64_physical(sbbf, phys, v)),
+        TypedPredicate::UInt8(p) => probe_int!(p, PhysicalType::INT32, u32),
+        TypedPredicate::UInt16(p) => probe_int!(p, PhysicalType::INT32, u32),
+        TypedPredicate::UInt32(p) => probe_int!(p, PhysicalType::INT32),
+        TypedPredicate::UInt64(p) => probe_int!(p, PhysicalType::INT64),
+        TypedPredicate::Float16(p, _) => any(p.points(), |&v| probe_f16(sbbf, v)),
+        TypedPredicate::Float32(p, _) => any(p.points(), |&v| probe_f32(sbbf, v)),
+        TypedPredicate::Float64(p, _) => any(p.points(), |&v| probe_f64(sbbf, v)),
+        TypedPredicate::Decimal128(p) => any(p.points(), |&v| decimal(Int256::from_i128(v))),
+        TypedPredicate::Decimal256(p) => any(p.points(), |&v| decimal(v)),
+        TypedPredicate::Bytes(p) => any(p.points(), |b| probe_bytes(sbbf, b.as_ref())),
     }
 }
 

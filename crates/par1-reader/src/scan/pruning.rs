@@ -24,7 +24,7 @@ use crate::file::footer::RowGroupChunkCache;
 use crate::file::page_index::MergedPageIndex;
 use crate::file::validate::ValidatedOffsetIndex;
 use crate::file::{PageIndexKind, PageIndexProvider};
-use crate::filter::compile::FilterPlan;
+use crate::filter::compile::ScanFilterPlan;
 use crate::metadata::{BloomFilterLoader, PageIndexLoader};
 use crate::pruning::StatisticsTrustPolicy;
 use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, probe_bloom};
@@ -366,7 +366,7 @@ impl ParquetScan {
     /// speculative lookahead (`append_future_bloom_targets`) can skip on `Err`.
     fn evaluate_virtual_rg_selection(
         &self,
-        plan: &FilterPlan,
+        plan: &ScanFilterPlan,
         rg: usize,
         rg_rows: usize,
         base_selection: &RowSelection,
@@ -553,7 +553,7 @@ impl ParquetScan {
     fn append_future_bloom_targets(
         &self,
         front_rg: usize,
-        plan: &FilterPlan,
+        plan: &ScanFilterPlan,
         targets: &mut Vec<(usize, usize)>,
     ) -> usize {
         let hints = self.effective_io_hints();

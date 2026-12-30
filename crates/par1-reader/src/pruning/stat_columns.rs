@@ -11,7 +11,7 @@ use par1_ir::{
 use par1_kernel::plain::decode_bytes::view_of;
 
 use super::trust::StatValueRef;
-use crate::filter::compile::MS_PER_DAY_I64;
+use crate::filter::predicate::MS_PER_DAY_I64;
 
 /// Builds a native column of the leaf's value type (not its dictionary keys).
 /// Each unavailable or unrepresentable bound occupies a null slot.
