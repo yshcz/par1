@@ -1,0 +1,90 @@
+[package]
+name = "par1-datafusion"
+# Versioned and MSRV-pinned independently of core `par1` crates (`rust-version = "1.88"`)
+# to track Apache DataFusion 56.0.0 (`rust-version = "1.95.0"`).
+version = "0.1.0"
+license = { workspace = true }
+description = "Apache DataFusion Parquet file format, reader, and writer backed by par1"
+repository = { workspace = true }
+documentation = "https://docs.rs/par1-datafusion"
+categories = { workspace = true }
+keywords = ["parquet", "arrow", "datafusion"]
+edition = { workspace = true }
+rust-version = "1.95.0"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["reader", "writer", "codecs"]
+full = ["reader", "writer", "codecs", "sql"]
+# Enable Parquet metadata loading, pruning statistics, filter lowering, schema adaptation, and scanning.
+reader = [
+    "dep:datafusion-pruning",
+    "dep:par1-reader",
+    "par1-arrow/reader",
+    "par1-object-store/reader",
+]
+# Enable Parquet writing via `par1-arrow` and `par1-object-store`.
+writer = ["par1-arrow/writer", "par1-object-store/writer"]
+# Enable Parquet compression codecs (Snappy, Gzip, Brotli, LZ4, Zstd).
+codecs = ["par1-arrow/codecs"]
+# Enable `SessionState` / `SessionContext` / `DataFrame` helpers via `datafusion`
+# (`default-features = false`, pulling zero `parquet` crates).
+session = ["dep:datafusion"]
+# Enable SessionContext::sql without DataFusion's built-in Parquet implementation.
+sql = ["session", "datafusion/sql"]
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-buffer = { workspace = true }
+arrow-ord = "60.2.0"
+arrow-schema = { workspace = true }
+async-trait = "0.1"
+bytes = { workspace = true }
+datafusion = { version = "56.0.0", default-features = false, optional = true }
+datafusion-common = { version = "56.0.0", default-features = false, features = ["object_store"] }
+datafusion-common-runtime = "56.0.0"
+datafusion-datasource = { version = "56.0.0", default-features = false }
+datafusion-execution = { version = "56.0.0", default-features = false }
+datafusion-expr = { version = "56.0.0", default-features = false }
+datafusion-functions = { version = "56.0.0", default-features = false, features = ["string_expressions"] }
+datafusion-physical-expr = { version = "56.0.0", default-features = false }
+datafusion-physical-expr-adapter = "56.0.0"
+datafusion-physical-expr-common = { version = "56.0.0", default-features = false }
+datafusion-physical-plan = { version = "56.0.0", default-features = false }
+datafusion-pruning = { version = "56.0.0", optional = true }
+datafusion-session = "56.0.0"
+futures = "0.3"
+log = "0.4"
+object_store = { version = "0.14", default-features = false }
+par1-arrow = { workspace = true, features = ["ipc"] }
+par1-format = { workspace = true }
+par1-io = { workspace = true }
+par1-object-store = { version = "0.2.0", path = "../par1-object-store", default-features = false }
+par1-reader = { workspace = true, optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+
+[dev-dependencies]
+datafusion = { version = "56.0.0", default-features = false, features = ["nested_expressions"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lib]
+name = "par1_datafusion"
+bench = false
+
+[[test]]
+name = "write_roundtrip"
+required-features = ["reader", "writer", "codecs"]
+
+[[test]]
+name = "sql_end_to_end"
+required-features = ["reader", "writer", "codecs", "sql"]
+
+[[example]]
+name = "sql_quickstart"
+required-features = ["reader", "writer", "codecs", "sql"]
+
+[lints]
+workspace = true

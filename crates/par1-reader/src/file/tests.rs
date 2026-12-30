@@ -1353,10 +1353,12 @@ fn footer_row_index_offset_caching_zero_row_groups_empty_and_errors() {
     for mode in [FooterMode::Eager, FooterMode::Lazy] {
         let footer =
             ParquetFooter::open(&empty_bytes, FooterOptions::new().with_footer_mode(mode)).unwrap();
-        assert_eq!(footer.row_index_offsets().unwrap(), &[]);
-        assert_eq!(
-            footer.row_groups_in_byte_range(0..u64::MAX).unwrap(),
-            vec![]
+        assert!(footer.row_index_offsets().unwrap().is_empty());
+        assert!(
+            footer
+                .row_groups_in_byte_range(0..u64::MAX)
+                .unwrap()
+                .is_empty()
         );
         if mode == FooterMode::Lazy {
             assert_eq!(footer.decoded_chunk_count(), Some(0));
@@ -1649,13 +1651,23 @@ fn footer_row_groups_in_byte_range_fast_lazy_and_fallbacks() {
             vec![0, 1, 2, 3]
         );
         // Empty and inverted ranges.
-        assert_eq!(footer.row_groups_in_byte_range(0..0).unwrap(), vec![]);
-        assert_eq!(footer.row_groups_in_byte_range(500..500).unwrap(), vec![]);
+        assert!(footer.row_groups_in_byte_range(0..0).unwrap().is_empty());
+        assert!(
+            footer
+                .row_groups_in_byte_range(500..500)
+                .unwrap()
+                .is_empty()
+        );
         let inverted = std::ops::Range {
             start: 900,
             end: 400,
         };
-        assert_eq!(footer.row_groups_in_byte_range(inverted).unwrap(), vec![]);
+        assert!(
+            footer
+                .row_groups_in_byte_range(inverted)
+                .unwrap()
+                .is_empty()
+        );
 
         // Contiguous disjoint splits partition all row groups without gaps or duplicates.
         let split_bounds = [0u64, 200, 500, 800, 1400, 2000];
@@ -1700,7 +1712,12 @@ fn footer_row_groups_in_byte_range_fast_lazy_and_fallbacks() {
         if mode == FooterMode::Lazy {
             assert_eq!(footer.decoded_chunk_count(), Some(0));
             // Empty range short-circuits before decoding any chunk.
-            assert_eq!(footer.row_groups_in_byte_range(500..500).unwrap(), vec![]);
+            assert!(
+                footer
+                    .row_groups_in_byte_range(500..500)
+                    .unwrap()
+                    .is_empty()
+            );
             assert_eq!(footer.decoded_chunk_count(), Some(0));
             // One scan decodes only column 0 of each row group (4 chunks, not 4 * 3 = 12).
             assert_eq!(
@@ -2071,7 +2088,12 @@ fn footer_row_groups_in_byte_range_hardening_and_lazy_short_circuit() {
             assert_eq!(footer.decoded_chunk_count(), Some(4 * 3));
         }
         // If `Some(0)` had been trusted, midpoints would be 100/400/800/1400.
-        assert_eq!(footer.row_groups_in_byte_range(100..101).unwrap(), vec![]);
+        assert!(
+            footer
+                .row_groups_in_byte_range(100..101)
+                .unwrap()
+                .is_empty()
+        );
         assert_exact_midpoints(&footer);
     }
 
@@ -2115,9 +2137,11 @@ fn footer_row_groups_in_byte_range_hardening_and_lazy_short_circuit() {
         FooterOptions::new().with_footer_mode(FooterMode::Eager),
     )
     .unwrap();
-    assert_eq!(
-        eager_wrong_rg0.row_groups_in_byte_range(240..241).unwrap(),
-        vec![]
+    assert!(
+        eager_wrong_rg0
+            .row_groups_in_byte_range(240..241)
+            .unwrap()
+            .is_empty()
     );
     assert_exact_midpoints(&eager_wrong_rg0);
 
@@ -2148,9 +2172,11 @@ fn footer_row_groups_in_byte_range_hardening_and_lazy_short_circuit() {
         FooterOptions::new().with_footer_mode(FooterMode::Lazy),
     )
     .unwrap();
-    assert_eq!(
-        lazy_before_all.row_groups_in_byte_range(0..50).unwrap(),
-        vec![]
+    assert!(
+        lazy_before_all
+            .row_groups_in_byte_range(0..50)
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(lazy_before_all.decoded_chunk_count(), Some(0));
 
