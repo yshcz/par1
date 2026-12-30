@@ -93,9 +93,12 @@ jobs:
         with:
           tool: nextest
       # Benchmarks are type-checked and linted by Clippy in the lint job;
-      # skip compiling par1-bench here since it contains no unit or doc tests.
+      # run workspace tests excluding par1-bench, then run the offline
+      # DataFusion differential integration suite housed in par1-bench.
       - name: Tests
         run: cargo nextest run --workspace --exclude par1-bench --all-features --locked --no-fail-fast
+      - name: DataFusion differential tests
+        run: cargo nextest run --locked -p par1-bench --test datafusion_differential
       - name: Native facade test
         run: cargo test --locked -p par1 --features reader,writer --test native_read
       # nextest does not run doc tests.
