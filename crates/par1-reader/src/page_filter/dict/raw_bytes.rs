@@ -1,4 +1,4 @@
-//! Framing-safe raw-buffer `PLAIN` dictionary evaluation for [`BytesPred`].
+//! Framing-safe raw-buffer `PLAIN` dictionary evaluation for [`BytesPredicate`].
 //!
 //! Evaluates byte-array predicates directly over a decompressed `PLAIN`
 //! dictionary page in L1-hot 256-entry chunks without building a
@@ -11,7 +11,7 @@ use par1_kernel::utf8::validate_masked_u32;
 
 use super::super::bytes::pred::{byte_anchor, truncated};
 use super::super::bytes::scan::match_anchored_chunk;
-use crate::filter::compile::{BytesPred, CmpPred};
+use crate::filter::predicate::{BytesPredicate, Comparison};
 use crate::value::bytes::Utf8Policy;
 use crate::value::bytes::invalid_utf8;
 use crate::value::bytes::plain_source::{PlainFrame, try_read_frame};
@@ -93,7 +93,7 @@ fn write_chunk_words(
 pub(super) fn match_raw_plain_dict_bytes(
     body: &[u8],
     dict_len: usize,
-    pred: &BytesPred,
+    pred: &BytesPredicate,
     utf8_mode: Utf8Policy,
     null_matches: bool,
 ) -> Result<Option<DictMaskCache>> {
@@ -108,8 +108,8 @@ pub(super) fn match_raw_plain_dict_bytes(
     }
 
     let direct_eq: Option<(&[u8], bool)> = match pred {
-        BytesPred::Cmp(CmpPred::Eq(rhs)) => Some((rhs.as_ref(), false)),
-        BytesPred::Cmp(CmpPred::NotEq(rhs)) => Some((rhs.as_ref(), true)),
+        BytesPredicate::Cmp(Comparison::Eq(rhs)) => Some((rhs.as_ref(), false)),
+        BytesPredicate::Cmp(Comparison::NotEq(rhs)) => Some((rhs.as_ref(), true)),
         _ => None,
     };
     let anchor = if direct_eq.is_some() {

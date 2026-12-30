@@ -1849,7 +1849,8 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
     };
     use crate::file::footer::RowGroupChunkCache;
     use crate::file::{ParquetFile, ParquetFooter};
-    use crate::filter::compile::{CompileCtl, FilterPlan};
+    use crate::filter::compile::ScanFilterPlan;
+    use crate::filter::predicate::CompileContext;
     use crate::filter::{
         ColumnFilter, DynamicPredicateSource, FilterOrder, ScanFilter, ValuePredicate, col,
     };
@@ -1888,7 +1889,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
                                binding: FilterBinding|
      -> Result<Vec<i64>> {
         let vcols = vec![VirtualColumn::row_number_with_offset("rn", col_offset)];
-        let ctl = CompileCtl {
+        let ctl = CompileContext {
             parquet_schema: pf.parquet_schema(),
             mapping: pf.leaf_mapping().mapping(),
             virtual_columns: &vcols,
@@ -1896,7 +1897,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
             semantics: crate::settings::PredicateSemantics::new(),
         };
         let filter_plan_arg = vec![filter];
-        let plan = Arc::new(FilterPlan::compile(
+        let plan = Arc::new(ScanFilterPlan::compile(
             &ctl,
             &filter_plan_arg,
             FilterOrder::Fixed,

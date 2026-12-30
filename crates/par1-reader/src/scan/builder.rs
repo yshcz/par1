@@ -25,7 +25,8 @@ use crate::file::ParquetFile;
 use crate::file::footer::{
     checked_row_number_max_bound, prefix_row_offsets_i64, validate_virtual_row_extent,
 };
-use crate::filter::compile::{CompileCtl, FilterPlan, FilterProg};
+use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::predicate::CompileContext;
 use crate::filter::{FilterOrder, ScanFilter};
 use crate::io::IoHints;
 use crate::leaf::FlatLeafDecoder;
@@ -296,7 +297,7 @@ pub(super) struct BuiltScan {
     pub(super) exec: ExecSettings,
     pub(super) adaptive_feedback: crate::decode::AdaptiveFeedback,
     pub(super) columns: Arc<[BoundColumn]>,
-    pub(super) filter_plan: Option<Arc<FilterPlan>>,
+    pub(super) filter_plan: Option<Arc<ScanFilterPlan>>,
     pub(super) filter_bindings: Arc<[FilterBinding]>,
     pub(super) filter_row_offsets: Box<[i64]>,
     pub(super) plan: ScanPlan,
@@ -349,14 +350,14 @@ impl ScanBuilder {
         let filter_plan = if self.settings.filters.is_empty() {
             None
         } else {
-            let ctl = CompileCtl {
+            let ctl = CompileContext {
                 parquet_schema: self.file.parquet_schema(),
                 mapping: self.file.leaf_mapping().mapping(),
                 virtual_columns: &self.settings.virtual_columns,
                 utf8_replace: self.file.schema_options().utf8_mode() == Utf8Mode::Replace,
                 semantics: self.settings.semantics,
             };
-            Some(Arc::new(FilterPlan::compile(
+            Some(Arc::new(ScanFilterPlan::compile(
                 &ctl,
                 &self.settings.filters,
                 self.settings.filter_order,
@@ -399,11 +400,11 @@ impl ScanBuilder {
 
     /// Builds the unified column list (`0..output_columns` output,
     /// `output_columns..` filter-only), assigns [`ColumnUsage`] flags, and
-    /// creates one [`FilterBinding`] per compiled [`FilterProg`].
+    /// creates one [`FilterBinding`] per compiled [`CompiledFilter`].
     fn build_columns_and_bindings(
         &self,
         projection: &SchemaMapping,
-        filter_plan: Option<&FilterPlan>,
+        filter_plan: Option<&ScanFilterPlan>,
     ) -> Result<(Vec<BoundColumn>, usize, Vec<FilterBinding>)> {
         let mut columns = Vec::with_capacity(projection.fields().len());
         let mut col_fields: Vec<ParquetField> = Vec::with_capacity(projection.fields().len());
@@ -422,7 +423,7 @@ impl ScanBuilder {
 
         for prog in plan.filters() {
             match prog {
-                FilterProg::Pred { pred, .. } => {
+                CompiledFilter::Predicate { pred, .. } => {
                     let binding = self.bind_single_leaf(
                         pred.target.leaf,
                         mapping,
@@ -431,17 +432,17 @@ impl ScanBuilder {
                     )?;
                     bindings.push(binding);
                 }
-                FilterProg::Column { target, .. } | FilterProg::Dynamic { target, .. } => {
+                CompiledFilter::Column { target, .. } | CompiledFilter::Dynamic { target, .. } => {
                     let binding =
                         self.bind_single_leaf(target.leaf, mapping, &mut columns, &mut col_fields)?;
                     bindings.push(binding);
                 }
-                FilterProg::VirtualPred { .. }
-                | FilterProg::VirtualDynamic { .. }
-                | FilterProg::VirtualColumn { .. } => {
+                CompiledFilter::VirtualPredicate { .. }
+                | CompiledFilter::VirtualDynamic { .. }
+                | CompiledFilter::VirtualColumn { .. } => {
                     bindings.push(FilterBinding::Virtual);
                 }
-                FilterProg::Batch {
+                CompiledFilter::Batch {
                     columns: batch_cols,
                     ..
                 } => {
@@ -779,7 +780,7 @@ fn rg_row_count(row_group: usize, raw: i64) -> Result<usize> {
 /// only when an unplanned trailing row group causes whole-file caching to fail.
 fn validate_and_build_filter_row_offsets(
     file: &ParquetFile,
-    filter_plan: Option<&FilterPlan>,
+    filter_plan: Option<&ScanFilterPlan>,
     planned: &[PlannedRowGroup],
 ) -> Result<Box<[i64]>> {
     let Some(plan) = filter_plan else {
@@ -1322,14 +1323,14 @@ mod tests {
         };
 
         let proj = builder.resolve_columns().unwrap();
-        let ctl = CompileCtl {
+        let ctl = CompileContext {
             parquet_schema: builder.file.parquet_schema(),
             mapping: builder.file.leaf_mapping().mapping(),
             virtual_columns: &builder.settings.virtual_columns,
             utf8_replace: builder.file.schema_options().utf8_mode() == Utf8Mode::Replace,
             semantics: builder.settings.semantics,
         };
-        let plan = FilterPlan::compile(
+        let plan = ScanFilterPlan::compile(
             &ctl,
             &builder.settings.filters,
             builder.settings.filter_order,

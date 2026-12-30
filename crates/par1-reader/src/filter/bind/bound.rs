@@ -2,7 +2,7 @@
 
 use par1_format::errors::{ParquetError, Result};
 
-use super::super::ScalarValue;
+use crate::filter::ScalarValue;
 
 #[cold]
 #[inline(never)]

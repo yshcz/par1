@@ -15,12 +15,13 @@ use par1_format::types::{ConvertedType, LogicalType, PhysicalType, SortOrder};
 use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrField, IrSchema, IrType, ParquetField, ParquetFieldKind};
 
-use super::super::{ColumnSelector, ValuePredicate};
-use super::bind::bind_predicate;
-use super::{
-    BytesPred, CmpPred, CompileCtl, CompiledPred, CompiledPredKind, CompiledVirtualPred, PruneCaps,
-    ResolvedBatchColumns, ResolvedTarget, TypedPred, VirtualPredKind,
+use super::scalar::bind_predicate;
+use crate::filter::predicate::{
+    BytesPredicate, Comparison, CompileContext, PhysicalPredicate, PhysicalPredicateKind,
+    PhysicalTarget, PruningCapabilities, ResolvedBatchColumns, TypedPredicate, VirtualPredicate,
+    VirtualPredicateKind,
 };
+use crate::filter::{ColumnSelector, ValuePredicate};
 use crate::settings::{
     Columns, PredicateSemantics, ResolvedColumns, VirtualColumn, VirtualColumnKind, match_steps,
     read_leaves, resolve_columns,
@@ -31,13 +32,13 @@ use crate::settings::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FilterTarget {
     /// Physical non-repeated leaf column (`max_rep_level == 0`).
-    Physical(ResolvedTarget),
+    Physical(PhysicalTarget),
     /// Synthesized virtual column (`Int64`, always non-null).
     Virtual(VirtualColumnKind),
 }
 
 /// Deduplication key for virtual columns selected in a
-/// [`ScanFilter::Batch`](super::super::ScanFilter::Batch).
+/// [`ScanFilter::Batch`](crate::filter::ScanFilter::Batch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BatchVirtualKey {
     /// Registered `ScanOptions::with_virtual_columns` entry by registration index.
@@ -53,7 +54,7 @@ enum BatchVirtualKey {
 /// (`max_rep_level > 0`) with
 /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
 pub(crate) fn resolve_filter_target(
-    ctl: &CompileCtl<'_>,
+    ctl: &CompileContext<'_>,
     target: &ColumnSelector,
 ) -> Result<FilterTarget> {
     match target {
@@ -249,7 +250,7 @@ pub(crate) fn resolve_filter_target(
         ))
     })?;
 
-    Ok(FilterTarget::Physical(ResolvedTarget {
+    Ok(FilterTarget::Physical(PhysicalTarget {
         leaf,
         data_type: leaf_field.data_type().clone(),
         lossy: leaf_field.lossy(),
@@ -259,9 +260,9 @@ pub(crate) fn resolve_filter_target(
 /// Test-only helper resolving a physical single-column target directly.
 #[cfg(test)]
 pub(crate) fn resolve_target(
-    ctl: &CompileCtl<'_>,
+    ctl: &CompileContext<'_>,
     target: &ColumnSelector,
-) -> Result<ResolvedTarget> {
+) -> Result<PhysicalTarget> {
     match resolve_filter_target(ctl, target)? {
         FilterTarget::Physical(resolved) => Ok(resolved),
         FilterTarget::Virtual(kind) => Err(ParquetError::invalid_input_fmt(format_args!(
@@ -273,13 +274,13 @@ pub(crate) fn resolve_target(
 /// Compiles `pred` against a non-null `Int64` virtual column `target`.
 ///
 /// Virtual columns never produce NULL values, so `IsNull` folds to
-/// [`VirtualPredKind::AlwaysFalse`], `IsNotNull` folds to
-/// [`VirtualPredKind::AlwaysTrue`], and `null_allowed` has no effect on
+/// [`VirtualPredicateKind::AlwaysFalse`], `IsNotNull` folds to
+/// [`VirtualPredicateKind::AlwaysTrue`], and `null_allowed` has no effect on
 /// surviving rows.
 pub(crate) fn compile_virtual_pred(
     target: VirtualColumnKind,
     pred: &ValuePredicate,
-) -> Result<CompiledVirtualPred> {
+) -> Result<VirtualPredicate> {
     let kind = match bind_predicate(
         &IrType::Int64,
         None,
@@ -288,25 +289,31 @@ pub(crate) fn compile_virtual_pred(
         false,
         PredicateSemantics::new(),
     )? {
-        CompiledPredKind::AlwaysTrue | CompiledPredKind::IsNotNull => VirtualPredKind::AlwaysTrue,
-        CompiledPredKind::AlwaysFalse | CompiledPredKind::IsNull => VirtualPredKind::AlwaysFalse,
-        CompiledPredKind::Value {
-            pred: TypedPred::Int64(ord),
+        PhysicalPredicateKind::AlwaysTrue | PhysicalPredicateKind::IsNotNull => {
+            VirtualPredicateKind::AlwaysTrue
+        }
+        PhysicalPredicateKind::AlwaysFalse | PhysicalPredicateKind::IsNull => {
+            VirtualPredicateKind::AlwaysFalse
+        }
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Int64(ord),
             ..
-        } => VirtualPredKind::Ord(ord),
-        CompiledPredKind::Value { .. } => {
-            unreachable!("bind_predicate(&IrType::Int64, ...) always produces TypedPred::Int64")
+        } => VirtualPredicateKind::Ord(ord),
+        PhysicalPredicateKind::Value { .. } => {
+            unreachable!(
+                "bind_predicate(&IrType::Int64, ...) always produces TypedPredicate::Int64"
+            )
         }
     };
-    Ok(CompiledVirtualPred { target, kind })
+    Ok(VirtualPredicate { target, kind })
 }
 
-/// Resolves `columns` for a [`ScanFilter::Batch`](super::super::ScanFilter::Batch)
+/// Resolves `columns` for a [`ScanFilter::Batch`](crate::filter::ScanFilter::Batch)
 /// hook with virtual-column awareness: physical columns appear first in
 /// file/output schema order, followed by deduplicated virtual columns in
 /// first-appearance selection order.
 pub(crate) fn resolve_batch_columns(
-    ctl: &CompileCtl<'_>,
+    ctl: &CompileContext<'_>,
     columns: &Columns,
 ) -> Result<ResolvedBatchColumns> {
     let mapping = ctl.mapping;
@@ -630,12 +637,12 @@ pub(crate) fn find_struct_leaf<'a>(
 /// Compiles `pred` against `target` and `descriptor` with default comparison rules.
 #[cfg(test)]
 pub(crate) fn compile_pred(
-    target: &ResolvedTarget,
+    target: &PhysicalTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
     pred: &ValuePredicate,
     null_allowed: bool,
-) -> Result<CompiledPred> {
+) -> Result<PhysicalPredicate> {
     compile_pred_with_semantics(
         target,
         descriptor,
@@ -647,16 +654,16 @@ pub(crate) fn compile_pred(
 }
 
 /// Compiles `pred` against `target` and `descriptor`, performing domain
-/// binding, NULL-aware constant folding, and [`PruneCaps`] analysis under
+/// binding, NULL-aware constant folding, and [`PruningCapabilities`] analysis under
 /// `semantics`.
 pub(crate) fn compile_pred_with_semantics(
-    target: &ResolvedTarget,
+    target: &PhysicalTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
     semantics: PredicateSemantics,
     pred: &ValuePredicate,
     null_allowed: bool,
-) -> Result<CompiledPred> {
+) -> Result<PhysicalPredicate> {
     let kind = bind_predicate(
         target.value_type(),
         Some(descriptor.physical_type()),
@@ -666,13 +673,13 @@ pub(crate) fn compile_pred_with_semantics(
         semantics,
     )?;
     let caps = match &kind {
-        CompiledPredKind::Value { pred, .. } => {
+        PhysicalPredicateKind::Value { pred, .. } => {
             compute_caps(target, descriptor, utf8_replace, pred)
         }
-        _ => PruneCaps::NONE,
+        _ => PruningCapabilities::NONE,
     };
 
-    Ok(CompiledPred {
+    Ok(PhysicalPredicate {
         target: target.clone(),
         kind,
         caps,
@@ -681,27 +688,30 @@ pub(crate) fn compile_pred_with_semantics(
 
 /// Computes explicit metadata-pruning eligibility flags for a non-terminal value predicate.
 fn compute_caps(
-    target: &ResolvedTarget,
+    target: &PhysicalTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
-    typed: &TypedPred,
-) -> PruneCaps {
+    typed: &TypedPredicate,
+) -> PruningCapabilities {
     let val_ty = target.value_type();
     let physical = descriptor.physical_type();
 
     // Geospatial bounding-box predicates use column-chunk `GeospatialStatistics`
     // rather than ordered min/max or Bloom filters, so they remain eligible for
     // `geo_bbox` pruning even though `GEOMETRY`/`GEOGRAPHY` have `SortOrder::UNDEFINED`.
-    if matches!(typed, TypedPred::Bytes(BytesPred::BboxIntersects { .. })) {
+    if matches!(
+        typed,
+        TypedPredicate::Bytes(BytesPredicate::BboxIntersects { .. })
+    ) {
         let geo_bbox = target.lossy.is_none()
             && physical == PhysicalType::BYTE_ARRAY
             && matches!(
                 descriptor.logical_type(),
                 Some(LogicalType::Geometry(_) | LogicalType::Geography(_))
             );
-        return PruneCaps {
+        return PruningCapabilities {
             geo_bbox,
-            ..PruneCaps::NONE
+            ..PruningCapabilities::NONE
         };
     }
 
@@ -713,7 +723,7 @@ fn compute_caps(
         || descriptor.sort_order() == SortOrder::UNDEFINED
         || descriptor.converted_type() == Some(ConvertedType::INTERVAL);
     if is_lossy_or_undefined {
-        return PruneCaps::NONE;
+        return PruningCapabilities::NONE;
     }
 
     // Narrow integers backed by INT32 wrap out-of-range stored values to their
@@ -757,35 +767,35 @@ fn compute_caps(
         && !typed.has_nan_point();
 
     // ValuePredicate-specific restrictions on byte predicates.
-    if let TypedPred::Bytes(bp) = typed {
+    if let TypedPredicate::Bytes(bp) = typed {
         match bp {
             // Byte statistics and Bloom filters describe the original bytes.
             // ASCII folding can change both equality and order.
-            BytesPred::AsciiCaseInsensitive(_) => return PruneCaps::NONE,
-            BytesPred::EndsWith(_)
-            | BytesPred::Contains(_)
-            | BytesPred::NotContains(_)
-            | BytesPred::Like(_)
-            | BytesPred::BboxIntersects { .. } => {
-                return PruneCaps::NONE;
+            BytesPredicate::AsciiCaseInsensitive(_) => return PruningCapabilities::NONE,
+            BytesPredicate::EndsWith(_)
+            | BytesPredicate::Contains(_)
+            | BytesPredicate::NotContains(_)
+            | BytesPredicate::Like(_)
+            | BytesPredicate::BboxIntersects { .. } => {
+                return PruningCapabilities::NONE;
             }
-            BytesPred::StartsWith(_) => {
+            BytesPredicate::StartsWith(_) => {
                 stats_eq = false;
                 bloom = false;
             }
-            BytesPred::Cmp(CmpPred::Eq(b) | CmpPred::NotEq(b)) => {
+            BytesPredicate::Cmp(Comparison::Eq(b) | Comparison::NotEq(b)) => {
                 if is_utf8_replace && has_ambiguous_utf8_replace_preimage(b) {
                     stats_eq = false;
                     bloom = false;
                 }
             }
-            BytesPred::Cmp(CmpPred::In(vs) | CmpPred::NotIn(vs)) => {
+            BytesPredicate::Cmp(Comparison::In(vs) | Comparison::NotIn(vs)) => {
                 if is_utf8_replace && vs.iter().any(|b| has_ambiguous_utf8_replace_preimage(b)) {
                     stats_eq = false;
                     bloom = false;
                 }
             }
-            BytesPred::Cmp(CmpPred::Range { .. }) => {
+            BytesPredicate::Cmp(Comparison::Range { .. }) => {
                 stats_eq = false;
                 bloom = false;
             }
@@ -799,7 +809,7 @@ fn compute_caps(
         stats_order = false;
     }
 
-    PruneCaps {
+    PruningCapabilities {
         stats_order,
         stats_eq,
         bloom,

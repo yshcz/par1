@@ -17,10 +17,11 @@ use par1_ir::schema::{DictKey, FieldMatching, IrField, IrSchema, IrType, TimeUni
 use par1_ir::values::Utf8Values;
 use par1_ir::{BitBuf, IrBatch, IrColumn, Validity};
 
-use super::compile::{
-    BytesPred, CmpPred, CompileCtl, CompiledPredKind, F16, FilterPlan, FilterProg, FloatOrder,
-    FloatPred, MS_PER_DAY_I64, OrdPred, PruneCaps, TypedPred, compile_pred,
-    compile_pred_with_semantics, find_struct_leaf, resolve_target,
+use super::bind::{compile_pred, compile_pred_with_semantics, find_struct_leaf, resolve_target};
+use super::compile::{CompiledFilter, ScanFilterPlan};
+use super::predicate::{
+    BytesPredicate, Comparison, CompileContext, F16, FloatOrder, FloatPredicate, MS_PER_DAY_I64,
+    OrdPredicate, PhysicalPredicateKind, PruningCapabilities, TypedPredicate,
 };
 use super::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use super::*;
@@ -99,7 +100,7 @@ fn strings(values: &[Option<&str>]) -> IrColumn {
 
 fn eval_dynamic_snapshot(
     column: &IrColumn,
-    filter: &FilterProg,
+    filter: &CompiledFilter,
     snapshot: &PredicateSnapshot,
 ) -> Result<BitBuf> {
     let Some(snapshot) = filter.compile_dynamic_snapshot(snapshot)? else {
@@ -122,7 +123,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         None,
         None,
     )]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -140,7 +141,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         true,
     )
     .unwrap();
-    assert_eq!(compiled_true.kind, CompiledPredKind::IsNull);
+    assert_eq!(compiled_true.kind, PhysicalPredicateKind::IsNull);
     assert!(compiled_true.passes_null());
 
     // UInt8 Eq(-1), null_allowed = false -> AlwaysFalse.
@@ -152,7 +153,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         false,
     )
     .unwrap();
-    assert_eq!(compiled_false.kind, CompiledPredKind::AlwaysFalse);
+    assert_eq!(compiled_false.kind, PhysicalPredicateKind::AlwaysFalse);
     assert!(!compiled_false.passes_null());
 
     // Evaluate both against [0, NULL, 255, NULL].
@@ -167,7 +168,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     );
 
     // IsNull AND Eq(7, null_allowed = true) -> intersects to IsNull (NOT statically_false!).
-    let cfs = FilterPlan::compile(
+    let cfs = ScanFilterPlan::compile(
         &ctx,
         &[
             ScanFilter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
@@ -185,10 +186,10 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     assert!(!cfs.is_statically_false());
     let merged = cfs.pruning_preds();
     assert_eq!(merged.len(), 1);
-    assert_eq!(merged[0].kind, CompiledPredKind::IsNull);
+    assert_eq!(merged[0].kind, PhysicalPredicateKind::IsNull);
 
     // IsNull AND Eq(7, null_allowed = false) -> statically_false!
-    let cfs_contra = FilterPlan::compile(
+    let cfs_contra = ScanFilterPlan::compile(
         &ctx,
         &[
             ScanFilter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
@@ -216,7 +217,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     .unwrap();
     assert_eq!(
         eq_7.caps,
-        PruneCaps {
+        PruningCapabilities {
             stats_order: true,
             stats_eq: true,
             bloom: true,
@@ -262,7 +263,7 @@ fn float_sql_semantics_f16_f32_f64() {
             None,
         ),
     ]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -352,7 +353,7 @@ fn float_sql_semantics_f16_f32_f64() {
         true,
     )
     .unwrap();
-    assert_eq!(f32_non_rep.kind, CompiledPredKind::IsNull);
+    assert_eq!(f32_non_rep.kind, PhysicalPredicateKind::IsNull);
 
     // f16: non-representable f32 Eq folds to AlwaysFalse / IsNull.
     let t16 = resolve_target(&ctx, &ColumnSelector::Name("f16".into())).unwrap();
@@ -364,7 +365,7 @@ fn float_sql_semantics_f16_f32_f64() {
         false,
     )
     .unwrap();
-    assert_eq!(f16_non_rep.kind, CompiledPredKind::AlwaysFalse);
+    assert_eq!(f16_non_rep.kind, PhysicalPredicateKind::AlwaysFalse);
 
     let f16_non_rep_null = compile_pred(
         &t16,
@@ -374,7 +375,7 @@ fn float_sql_semantics_f16_f32_f64() {
         true,
     )
     .unwrap();
-    assert_eq!(f16_non_rep_null.kind, CompiledPredKind::IsNull);
+    assert_eq!(f16_non_rep_null.kind, PhysicalPredicateKind::IsNull);
 
     // Exhaustive Float16 Range check against ALL 65,536 f16 bit patterns!
     let all_f16: Vec<F16> = (0u16..=u16::MAX).map(F16::from_bits).collect();
@@ -450,7 +451,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
     )]);
 
     // Under Utf8Mode::Strict: Range and Eq have full capabilities.
-    let strict_ctx = CompileCtl {
+    let strict_ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -475,7 +476,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
     assert!(range_strict.caps.stats_order);
 
     // Under Utf8Mode::Replace: order pruning is DISABLED!
-    let replace_ctx = CompileCtl {
+    let replace_ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -614,7 +615,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         IrField::new("d_i64", IrType::Decimal64(15, 3), true),
     ]);
     let mapping = requested_mapping(&descr, &req);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -634,8 +635,8 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
     .unwrap();
     assert_eq!(
         eq_empty_zero.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Decimal128(OrdPred::Eq(0)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Decimal128(OrdPredicate::Eq(0)),
             null_allowed: false,
         }
     );
@@ -758,7 +759,7 @@ fn date64_from_int32_days_and_int64_ms() {
         IrField::new("d_from_i64", IrType::Date64, true),
     ]);
     let mapping = requested_mapping(&descr, &req);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -789,7 +790,7 @@ fn date64_from_int32_days_and_int64_ms() {
         true,
     )
     .unwrap();
-    assert_eq!(eq_neg1.kind, CompiledPredKind::IsNull);
+    assert_eq!(eq_neg1.kind, PhysicalPredicateKind::IsNull);
     assert_eq!(
         bools(&filter_column(&arr, None, &eq_neg1).unwrap()),
         vec![false, false, false, false, false, true]
@@ -806,8 +807,8 @@ fn date64_from_int32_days_and_int64_ms() {
     .unwrap();
     assert_eq!(
         eq_day_neg1.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Date64FromDays(OrdPred::Eq(-1)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Date64FromDays(OrdPredicate::Eq(-1)),
             null_allowed: false,
         }
     );
@@ -831,8 +832,8 @@ fn date64_from_int32_days_and_int64_ms() {
     .unwrap();
     assert_eq!(
         r1.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Date64FromDays(OrdPred::Eq(-1)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Date64FromDays(OrdPredicate::Eq(-1)),
             null_allowed: false,
         }
     );
@@ -855,8 +856,8 @@ fn date64_from_int32_days_and_int64_ms() {
     .unwrap();
     assert_eq!(
         r2.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Date64FromDays(OrdPred::Eq(0)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Date64FromDays(OrdPredicate::Eq(0)),
             null_allowed: false,
         }
     );
@@ -877,7 +878,7 @@ fn date64_from_int32_days_and_int64_ms() {
         false,
     )
     .unwrap();
-    assert_eq!(r3.kind, CompiledPredKind::AlwaysFalse);
+    assert_eq!(r3.kind, PhysicalPredicateKind::AlwaysFalse);
 
     // Range [-MS_PER_DAY - 1, 1) => days [-1, 0]!
     let r4 = compile_pred(
@@ -893,8 +894,8 @@ fn date64_from_int32_days_and_int64_ms() {
     .unwrap();
     assert_eq!(
         r4.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Date64FromDays(OrdPred::Range {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Date64FromDays(OrdPredicate::Range {
                 lower: Some(-1),
                 upper: Some(0),
             }),
@@ -918,8 +919,8 @@ fn date64_from_int32_days_and_int64_ms() {
     .unwrap();
     assert_eq!(
         eq_i64.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Int64(OrdPred::Eq(-1)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Int64(OrdPredicate::Eq(-1)),
             null_allowed: false,
         }
     );
@@ -974,7 +975,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         ..ReadSchemaOptions::default()
     };
     let mapping = parquet_to_schema(&descr, None, &opts, None).unwrap();
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -1007,7 +1008,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         false,
     )
     .unwrap();
-    assert_eq!(c_96.caps, PruneCaps::NONE);
+    assert_eq!(c_96.caps, PruningCapabilities::NONE);
 
     // GEOMETRY (SortOrder::UNDEFINED): all value pruning disabled.
     let t_geo = resolve_target(&ctx, &ColumnSelector::Name("geo".into())).unwrap();
@@ -1019,7 +1020,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         false,
     )
     .unwrap();
-    assert_eq!(c_geo.caps, PruneCaps::NONE);
+    assert_eq!(c_geo.caps, PruningCapabilities::NONE);
 }
 
 #[test]
@@ -1041,7 +1042,7 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
             .unwrap(),
     );
     let (descr, mapping) = make_schema(vec![s_group]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -1128,7 +1129,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
             .unwrap(),
     );
     let (descr, mapping) = make_schema(vec![list_col]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -1154,7 +1155,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         par1_format::errors::ParquetErrorKind::InvalidInput(_)
     ));
 
-    // All three single-column filter variants reject repeated leaves via FilterPlan::compile.
+    // All three single-column filter variants reject repeated leaves via ScanFilterPlan::compile.
     for filter in [
         ScanFilter::pred(ColumnSelector::Leaf(0), ValuePredicate::IsNull),
         ScanFilter::Column {
@@ -1172,7 +1173,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
             }),
         ),
     ] {
-        let err = FilterPlan::compile(&ctx, &[filter], FilterOrder::Adaptive).unwrap_err();
+        let err = ScanFilterPlan::compile(&ctx, &[filter], FilterOrder::Adaptive).unwrap_err();
         assert!(matches!(
             err.kind(),
             par1_format::errors::ParquetErrorKind::InvalidInput(_)
@@ -1189,7 +1190,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         None,
         None,
     )]);
-    let i32_ctx = CompileCtl {
+    let i32_ctx = CompileContext {
         parquet_schema: &i32_descr,
         mapping: &i32_mapping,
         virtual_columns: &[],
@@ -1200,7 +1201,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"hi"))),
         ValuePredicate::StartsWith(Bytes::from_static(b"hi")),
     ] {
-        let err = FilterPlan::compile(
+        let err = ScanFilterPlan::compile(
             &i32_ctx,
             &[ScanFilter::pred(ColumnSelector::Name("n".into()), bad_pred)],
             FilterOrder::Adaptive,
@@ -1291,7 +1292,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         ),
     ]);
     let mapping = requested_mapping(&descr, &req);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -1380,7 +1381,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         gen_num: AtomicU64::new(1),
         pred: Some(ValuePredicate::Eq(ScalarValue::Int32(2))),
     });
-    let compiled = FilterPlan::compile(
+    let compiled = ScanFilterPlan::compile(
         &ctx,
         &[
             ScanFilter::Batch {
@@ -1411,17 +1412,17 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     assert_eq!(compiled.filters()[3].id(), 3);
     assert!(matches!(
         compiled.filters()[0],
-        FilterProg::Batch { id: 0, .. }
+        CompiledFilter::Batch { id: 0, .. }
     ));
     assert!(matches!(
         compiled.filters()[1],
-        FilterProg::Pred { id: 1, .. }
+        CompiledFilter::Predicate { id: 1, .. }
     ));
     assert!(matches!(
         compiled.filters()[2],
-        FilterProg::Dynamic { id: 2, .. }
+        CompiledFilter::Dynamic { id: 2, .. }
     ));
-    if let FilterProg::Batch {
+    if let CompiledFilter::Batch {
         filter: evaluator,
         columns,
         ..
@@ -1436,7 +1437,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     } else {
         panic!("expected Batch filter at index 0");
     }
-    if let FilterProg::Column {
+    if let CompiledFilter::Column {
         filter: evaluator, ..
     } = &compiled.filters()[3]
     {
@@ -1549,7 +1550,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         ),
         dec,
     ]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -1658,8 +1659,8 @@ fn range_validates_upper_even_when_lower_folds_empty() {
     let merged = eq_10.intersect(&range_0_20).unwrap();
     assert_eq!(
         merged.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Int32(OrdPred::Eq(10)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Int32(OrdPredicate::Eq(10)),
             null_allowed: false,
         }
     );
@@ -1706,7 +1707,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             None,
         ),
     ]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -1728,7 +1729,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         false,
     )
     .unwrap();
-    assert_eq!(c_empty.kind, CompiledPredKind::IsNotNull);
+    assert_eq!(c_empty.kind, PhysicalPredicateKind::IsNotNull);
 
     let nc_empty = compile_pred(
         &t_s,
@@ -1738,7 +1739,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         true,
     )
     .unwrap();
-    assert_eq!(nc_empty.kind, CompiledPredKind::IsNull);
+    assert_eq!(nc_empty.kind, PhysicalPredicateKind::IsNull);
 
     // LIKE '%google%' -> Contains("google") with value pruning disabled.
     let like_contains = compile_pred(
@@ -1755,12 +1756,12 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     .unwrap();
     assert!(matches!(
         like_contains.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::Contains(ref c)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::Contains(ref c)),
             null_allowed: false,
         } if c.needle.as_ref() == b"google"
     ));
-    assert_eq!(like_contains.caps, PruneCaps::NONE);
+    assert_eq!(like_contains.caps, PruningCapabilities::NONE);
 
     // NOT LIKE '%google%' -> NotContains("google") with value pruning disabled.
     let nlike_contains = compile_pred(
@@ -1777,12 +1778,12 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     .unwrap();
     assert!(matches!(
         nlike_contains.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::NotContains(ref c)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::NotContains(ref c)),
             null_allowed: false,
         } if c.needle.as_ref() == b"google"
     ));
-    assert_eq!(nlike_contains.caps, PruneCaps::NONE);
+    assert_eq!(nlike_contains.caps, PruningCapabilities::NONE);
 
     // LIKE 'abc%' lowers to StartsWith with order pruning preserved.
     let like_prefix = compile_pred(
@@ -1799,8 +1800,8 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     .unwrap();
     assert_eq!(
         like_prefix.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::StartsWith(Bytes::from_static(b"abc"))),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::StartsWith(Bytes::from_static(b"abc"))),
             null_allowed: false,
         }
     );
@@ -1821,8 +1822,10 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
     .unwrap();
     assert_eq!(
         like_exact.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"exact")))),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(
+                b"exact"
+            )))),
             null_allowed: false,
         }
     );
@@ -1838,7 +1841,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         false,
     )
     .unwrap();
-    assert_eq!(fx_too_long.kind, CompiledPredKind::AlwaysFalse);
+    assert_eq!(fx_too_long.kind, PhysicalPredicateKind::AlwaysFalse);
 
     let fx_not_too_long = compile_pred(
         &t_fx,
@@ -1848,7 +1851,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         false,
     )
     .unwrap();
-    assert_eq!(fx_not_too_long.kind, CompiledPredKind::IsNotNull);
+    assert_eq!(fx_not_too_long.kind, PhysicalPredicateKind::IsNotNull);
 
     // Binary allows arbitrary raw bytes in LIKE; UTF-8 rejects invalid UTF-8 pattern.
     assert!(
@@ -1916,51 +1919,59 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         .unwrap()
         .kind
     };
-    let val = |bp: BytesPred| CompiledPredKind::Value {
-        pred: TypedPred::Bytes(bp),
+    let val = |bp: BytesPredicate| PhysicalPredicateKind::Value {
+        pred: TypedPredicate::Bytes(bp),
         null_allowed: false,
     };
     assert_eq!(
         fx_like(b"abcd", Some(b'\\'), false),
-        val(BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"abcd"))))
+        val(BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(
+            b"abcd"
+        ))))
     );
     assert_eq!(
         fx_like(b"abc", Some(b'\\'), false),
-        CompiledPredKind::AlwaysFalse
+        PhysicalPredicateKind::AlwaysFalse
     );
     assert_eq!(
         fx_like(b"abc", Some(b'\\'), true),
-        CompiledPredKind::IsNotNull
+        PhysicalPredicateKind::IsNotNull
     );
     assert_eq!(
         fx_like(b"ab%", Some(b'\\'), false),
-        val(BytesPred::StartsWith(Bytes::from_static(b"ab")))
+        val(BytesPredicate::StartsWith(Bytes::from_static(b"ab")))
     );
     assert_eq!(
         fx_like(b"abcde%", Some(b'\\'), false),
-        CompiledPredKind::AlwaysFalse
+        PhysicalPredicateKind::AlwaysFalse
     );
     assert_eq!(
         fx_like(b"%cd", Some(b'\\'), false),
-        val(BytesPred::EndsWith(Bytes::from_static(b"cd")))
+        val(BytesPredicate::EndsWith(Bytes::from_static(b"cd")))
     );
     assert_eq!(
         fx_like(b"%abcde", Some(b'\\'), false),
-        CompiledPredKind::AlwaysFalse
+        PhysicalPredicateKind::AlwaysFalse
     );
-    assert_eq!(fx_like(b"a_b", None, false), CompiledPredKind::AlwaysFalse);
-    assert_eq!(fx_like(b"a_b", None, true), CompiledPredKind::IsNotNull);
+    assert_eq!(
+        fx_like(b"a_b", None, false),
+        PhysicalPredicateKind::AlwaysFalse
+    );
+    assert_eq!(
+        fx_like(b"a_b", None, true),
+        PhysicalPredicateKind::IsNotNull
+    );
     assert!(matches!(
         fx_like(b"a_cd", None, false),
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::Like(_)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::Like(_)),
             null_allowed: false,
         }
     ));
     assert!(matches!(
         fx_like(b"%_%", None, false),
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::Like(_)),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::Like(_)),
             null_allowed: false,
         }
     ));
@@ -1977,7 +1988,7 @@ fn null_column_is_null_and_is_not_null_compile_canonically() {
         None,
         None,
     )]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -1997,7 +2008,7 @@ fn null_column_is_null_and_is_not_null_compile_canonically() {
             null_allowed,
         )
         .unwrap();
-        assert_eq!(is_null.kind, CompiledPredKind::AlwaysTrue);
+        assert_eq!(is_null.kind, PhysicalPredicateKind::AlwaysTrue);
         assert!(is_null.is_terminal());
         assert!(is_null.passes_null());
         assert_eq!(
@@ -2014,7 +2025,7 @@ fn null_column_is_null_and_is_not_null_compile_canonically() {
         false,
     )
     .unwrap();
-    assert_eq!(is_not_null_false.kind, CompiledPredKind::AlwaysFalse);
+    assert_eq!(is_not_null_false.kind, PhysicalPredicateKind::AlwaysFalse);
     assert!(is_not_null_false.is_terminal());
     assert!(!is_not_null_false.passes_null());
     assert_eq!(
@@ -2030,7 +2041,7 @@ fn null_column_is_null_and_is_not_null_compile_canonically() {
         true,
     )
     .unwrap();
-    assert_eq!(is_not_null_true.kind, CompiledPredKind::AlwaysTrue);
+    assert_eq!(is_not_null_true.kind, PhysicalPredicateKind::AlwaysTrue);
     assert!(is_not_null_true.is_terminal());
     assert!(is_not_null_true.passes_null());
     assert_eq!(
@@ -2088,7 +2099,7 @@ fn float_and_bytes_predicate_intersection() {
             None,
         ),
     ]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -2132,9 +2143,9 @@ fn float_and_bytes_predicate_intersection() {
         let merged = ge_neg_inf.intersect(&le_pos_inf).unwrap();
         assert_eq!(
             merged.kind,
-            CompiledPredKind::Value {
-                pred: TypedPred::Float64(
-                    FloatPred::Range {
+            PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Float64(
+                    FloatPredicate::Range {
                         lower: None,
                         upper: None,
                     },
@@ -2168,8 +2179,8 @@ fn float_and_bytes_predicate_intersection() {
     );
     assert_eq!(
         ge_zero.intersect(&le_zero).unwrap().kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(FloatPred::Eq(0.0), FloatOrder::Ieee),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(FloatPredicate::Eq(0.0), FloatOrder::Ieee),
             null_allowed: false,
         }
     );
@@ -2200,9 +2211,9 @@ fn float_and_bytes_predicate_intersection() {
     );
     assert_eq!(
         ge_one.intersect(&gt_one).unwrap().kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(
-                FloatPred::Range {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(
+                FloatPredicate::Range {
                     lower: Some((1.0, false)),
                     upper: None,
                 },
@@ -2213,7 +2224,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     assert_eq!(
         gt_one.intersect(&le_one).unwrap().kind,
-        CompiledPredKind::AlwaysFalse
+        PhysicalPredicateKind::AlwaysFalse
     );
 
     let in_f64 = compile(
@@ -2235,8 +2246,8 @@ fn float_and_bytes_predicate_intersection() {
     );
     assert_eq!(
         in_f64.intersect(&range_f64).unwrap().kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(FloatPred::In(vec![1.0, 2.0]), FloatOrder::Ieee),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(FloatPredicate::In(vec![1.0, 2.0]), FloatOrder::Ieee),
             null_allowed: false,
         }
     );
@@ -2260,9 +2271,9 @@ fn float_and_bytes_predicate_intersection() {
     );
     assert_eq!(
         f32_lo.intersect(&f32_hi).unwrap().kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float32(
-                FloatPred::Range {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float32(
+                FloatPredicate::Range {
                     lower: Some((1.0, true)),
                     upper: Some((2.0, false)),
                 },
@@ -2281,9 +2292,9 @@ fn float_and_bytes_predicate_intersection() {
     );
     assert_eq!(
         f16_unbounded.intersect(&f16_unbounded).unwrap().kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float16(
-                FloatPred::Range {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float16(
+                FloatPredicate::Range {
                     lower: None,
                     upper: None,
                 },
@@ -2313,8 +2324,8 @@ fn float_and_bytes_predicate_intersection() {
     );
     assert_eq!(
         s_ge_b.intersect(&s_lt_d).unwrap().kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::Cmp(CmpPred::Range {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::Cmp(Comparison::Range {
                 lower: Some((bs(b"b"), true)),
                 upper: Some((bs(b"d"), false)),
             })),
@@ -2341,16 +2352,19 @@ fn float_and_bytes_predicate_intersection() {
     );
     assert_eq!(
         s_in_a.intersect(&s_in_b).unwrap().kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::Cmp(CmpPred::In(vec![bs(b"b"), bs(b"c")]))),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::Cmp(Comparison::In(vec![
+                bs(b"b"),
+                bs(b"c")
+            ]))),
             null_allowed: false,
         }
     );
 
     // FixedSizeBinary(4) range collapsing to a mismatched-width Eq folds to empty.
     for (null_allowed, expected) in [
-        (false, CompiledPredKind::AlwaysFalse),
-        (true, CompiledPredKind::IsNull),
+        (false, PhysicalPredicateKind::AlwaysFalse),
+        (true, PhysicalPredicateKind::IsNull),
     ] {
         let fx_lo = compile(
             "fx",
@@ -2462,7 +2476,7 @@ fn interval_filter_compilation_and_evaluation() {
         IrField::new("iv_ym", IrType::Interval(IntervalUnit::YearMonth), true),
     ]);
     let mapping = requested_mapping(&descr, &req);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -2522,7 +2536,7 @@ fn interval_filter_compilation_and_evaluation() {
             false,
         )
         .unwrap();
-        assert_eq!(is_null.kind, CompiledPredKind::IsNull);
+        assert_eq!(is_null.kind, PhysicalPredicateKind::IsNull);
         let is_not_null = compile_pred(
             &target,
             descr.column(leaf_idx),
@@ -2531,7 +2545,7 @@ fn interval_filter_compilation_and_evaluation() {
             false,
         )
         .unwrap();
-        assert_eq!(is_not_null.kind, CompiledPredKind::IsNotNull);
+        assert_eq!(is_not_null.kind, PhysicalPredicateKind::IsNotNull);
     }
 
     // Nullability predicates and opaque ColumnFilter hooks work on DayTime.
@@ -2614,7 +2628,7 @@ fn interval_filter_compilation_and_evaluation() {
         false,
     )
     .unwrap();
-    assert_eq!(ym_gt1.caps, PruneCaps::NONE);
+    assert_eq!(ym_gt1.caps, PruningCapabilities::NONE);
     let ym_col = lanes(
         &[Some(-12i32), Some(0), Some(1), Some(256), None],
         IrType::Interval(IntervalUnit::YearMonth),
@@ -2686,7 +2700,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
             None,
         ),
     ]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -2707,7 +2721,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         )
         .unwrap()
         .kind,
-        CompiledPredKind::AlwaysFalse
+        PhysicalPredicateKind::AlwaysFalse
     );
     assert_eq!(
         compile_pred(
@@ -2719,7 +2733,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         )
         .unwrap()
         .kind,
-        CompiledPredKind::IsNull
+        PhysicalPredicateKind::IsNull
     );
     assert_eq!(
         compile_pred(
@@ -2731,7 +2745,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         )
         .unwrap()
         .kind,
-        CompiledPredKind::IsNotNull
+        PhysicalPredicateKind::IsNotNull
     );
     let lt_mid = compile_pred(
         &t_ms,
@@ -2815,7 +2829,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         false,
     )
     .unwrap();
-    assert_eq!(empty_between.kind, CompiledPredKind::AlwaysFalse);
+    assert_eq!(empty_between.kind, PhysicalPredicateKind::AlwaysFalse);
 
     // 2. Extreme i64::MIN / i64::MAX after_sec must not overflow i128 arithmetic.
     for (col_name, leaf_idx, leap_min, leap_max) in [
@@ -2885,7 +2899,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
             )
             .unwrap()
             .kind,
-            CompiledPredKind::AlwaysFalse
+            PhysicalPredicateKind::AlwaysFalse
         );
         assert_eq!(
             compile_pred(
@@ -2900,7 +2914,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
             )
             .unwrap()
             .kind,
-            CompiledPredKind::AlwaysFalse
+            PhysicalPredicateKind::AlwaysFalse
         );
         assert_eq!(
             compile_pred(
@@ -2915,7 +2929,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
             )
             .unwrap()
             .kind,
-            CompiledPredKind::AlwaysFalse
+            PhysicalPredicateKind::AlwaysFalse
         );
         assert_eq!(
             compile_pred(
@@ -2930,7 +2944,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
             )
             .unwrap()
             .kind,
-            CompiledPredKind::IsNotNull
+            PhysicalPredicateKind::IsNotNull
         );
     }
 
@@ -3017,7 +3031,7 @@ fn resolve_target_steps_honors_per_level_field_ids_and_rejects_invalid_paths() {
         make_struct("old_meta", Some(10), "b", Some(1)),
         make_struct("new_meta", Some(20), "b", Some(1)),
     ]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -3068,7 +3082,7 @@ fn resolve_target_steps_honors_per_level_field_ids_and_rejects_invalid_paths() {
         make_struct("a", Some(7), "b", None),
         make_struct("c", Some(7), "b", None),
     ]);
-    let amb_ctx = CompileCtl {
+    let amb_ctx = CompileContext {
         parquet_schema: &amb_descr,
         mapping: &amb_mapping,
         utf8_replace: false,
@@ -3095,7 +3109,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
 
     use par1_format::errors::ParquetErrorKind;
 
-    use super::compile::{CompiledVirtualPred, VirtualPredKind};
+    use super::predicate::{VirtualPredicate, VirtualPredicateKind};
     use crate::settings::{VirtualColumn, VirtualColumnKind};
 
     let nested_group = SchemaType::group_builder("meta")
@@ -3145,7 +3159,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
             offset: 0,
         },
     ];
-    let ctl = CompileCtl {
+    let ctl = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &vcols,
@@ -3154,7 +3168,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     };
 
     // 1. Explicit selectors always use offset 0 regardless of registered virtual columns.
-    let plan = FilterPlan::compile(
+    let plan = ScanFilterPlan::compile(
         &ctl,
         &[
             row_number().between(10_i64, 20_i64).into(),
@@ -3177,12 +3191,12 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
 
     assert_eq!(
         match &plan.filters()[0] {
-            FilterProg::VirtualPred { pred, .. } => pred,
+            CompiledFilter::VirtualPredicate { pred, .. } => pred,
             other => panic!("expected VirtualPred, got {other:?}"),
         },
-        &CompiledVirtualPred {
+        &VirtualPredicate {
             target: VirtualColumnKind::RowNumber { offset: 0 },
-            kind: VirtualPredKind::Ord(OrdPred::Range {
+            kind: VirtualPredicateKind::Ord(OrdPredicate::Range {
                 lower: Some(10),
                 upper: Some(20),
             }),
@@ -3190,12 +3204,12 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     );
     assert_eq!(
         match &plan.filters()[2] {
-            FilterProg::VirtualPred { pred, .. } => pred,
+            CompiledFilter::VirtualPredicate { pred, .. } => pred,
             other => panic!("expected VirtualPred, got {other:?}"),
         },
-        &CompiledVirtualPred {
+        &VirtualPredicate {
             target: VirtualColumnKind::RowNumber { offset: 10_000 },
-            kind: VirtualPredKind::Ord(OrdPred::Range {
+            kind: VirtualPredicateKind::Ord(OrdPredicate::Range {
                 lower: Some(10_010),
                 upper: None,
             }),
@@ -3203,12 +3217,12 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     );
     assert_eq!(
         match &plan.filters()[3] {
-            FilterProg::VirtualPred { pred, .. } => pred,
+            CompiledFilter::VirtualPredicate { pred, .. } => pred,
             other => panic!("expected VirtualPred, got {other:?}"),
         },
-        &CompiledVirtualPred {
+        &VirtualPredicate {
             target: VirtualColumnKind::RowNumber { offset: -100 },
-            kind: VirtualPredKind::Ord(OrdPred::Range {
+            kind: VirtualPredicateKind::Ord(OrdPredicate::Range {
                 lower: Some(-95),
                 upper: Some(-90),
             }),
@@ -3224,13 +3238,13 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         row_number().gt(i64::MAX).or_null(),
         row_group_index().is_in(Vec::<i64>::new()),
     ] {
-        let p = FilterPlan::compile(&ctl, &[cond.into()], FilterOrder::Fixed).unwrap();
+        let p = ScanFilterPlan::compile(&ctl, &[cond.into()], FilterOrder::Fixed).unwrap();
         assert!(p.is_statically_false());
         assert!(matches!(
             p.filters()[0],
-            FilterProg::VirtualPred {
-                pred: CompiledVirtualPred {
-                    kind: VirtualPredKind::AlwaysFalse,
+            CompiledFilter::VirtualPredicate {
+                pred: VirtualPredicate {
+                    kind: VirtualPredicateKind::AlwaysFalse,
                     ..
                 },
                 ..
@@ -3242,13 +3256,13 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         row_number().ge(i64::MIN),
         row_number().not_in(Vec::<i64>::new()),
     ] {
-        let p = FilterPlan::compile(&ctl, &[cond.into()], FilterOrder::Fixed).unwrap();
+        let p = ScanFilterPlan::compile(&ctl, &[cond.into()], FilterOrder::Fixed).unwrap();
         assert!(!p.is_statically_false());
         assert!(matches!(
             p.filters()[0],
-            FilterProg::VirtualPred {
-                pred: CompiledVirtualPred {
-                    kind: VirtualPredKind::AlwaysTrue,
+            CompiledFilter::VirtualPredicate {
+                pred: VirtualPredicate {
+                    kind: VirtualPredicateKind::AlwaysTrue,
                     ..
                 },
                 ..
@@ -3257,7 +3271,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     }
 
     // Same-target contradiction folds into `statically_false`.
-    let contra = FilterPlan::compile(
+    let contra = ScanFilterPlan::compile(
         &ctl,
         &[
             row_number().ge(20_i64).into(),
@@ -3274,7 +3288,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         row_number().starts_with("1"),
         row_group_index().like("0%"),
     ] {
-        let err = FilterPlan::compile(&ctl, &[bad.into()], FilterOrder::Fixed).unwrap_err();
+        let err = ScanFilterPlan::compile(&ctl, &[bad.into()], FilterOrder::Fixed).unwrap_err();
         assert!(
             matches!(err.kind(), ParquetErrorKind::InvalidInput(_)),
             "expected InvalidInput, got {err:?}"
@@ -3282,7 +3296,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     }
 
     // FieldId targets physical columns only, never virtual column metadata.
-    let err = FilterPlan::compile(
+    let err = ScanFilterPlan::compile(
         &ctl,
         &[ColumnSelector::field_id(42).eq(0_i64).into()],
         FilterOrder::Fixed,
@@ -3297,7 +3311,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         VirtualColumn::row_number("dup"),
         VirtualColumn::row_number_with_offset("dup", 10),
     ];
-    let ambig_ctl = CompileCtl {
+    let ambig_ctl = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &ambig_vcols,
@@ -3305,7 +3319,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         semantics: crate::settings::PredicateSemantics::new(),
     };
     for name in ["id", "meta", "dup"] {
-        let err = FilterPlan::compile(
+        let err = ScanFilterPlan::compile(
             &ambig_ctl,
             &[col(name).eq(1_i64).into()],
             FilterOrder::Fixed,
@@ -3317,7 +3331,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         );
         // Batch filter with Columns::Names and Columns::Selectors rejects the same ambiguity.
         for cols in [Columns::names([name]), Columns::from([col(name)])] {
-            let err = FilterPlan::compile(
+            let err = ScanFilterPlan::compile(
                 &ambig_ctl,
                 &[ScanFilter::Batch {
                     columns: cols,
@@ -3332,7 +3346,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         }
     }
     // Explicit selectors still disambiguate cleanly in the same schema.
-    let disambig = FilterPlan::compile(
+    let disambig = ScanFilterPlan::compile(
         &ambig_ctl,
         &[
             row_number().eq(1_i64).into(),
@@ -3351,7 +3365,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
             PredicateSnapshot::new(0, None)
         }
     }
-    let dyn_and_col = FilterPlan::compile(
+    let dyn_and_col = ScanFilterPlan::compile(
         &ctl,
         &[
             ScanFilter::dynamic(col("row_id"), Arc::new(EmptyDyn)),
@@ -3367,14 +3381,14 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     .unwrap();
     assert!(matches!(
         dyn_and_col.filters()[0],
-        FilterProg::VirtualDynamic {
+        CompiledFilter::VirtualDynamic {
             target: VirtualColumnKind::RowNumber { offset: 10_000 },
             ..
         }
     ));
     assert!(matches!(
         dyn_and_col.filters()[1],
-        FilterProg::VirtualColumn {
+        CompiledFilter::VirtualColumn {
             target: VirtualColumnKind::RowGroupIndex,
             ..
         }
@@ -3390,7 +3404,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         VirtualColumn::row_number("my_rn"),
         VirtualColumn::row_number_with_offset("shifted_rn", 500),
     ];
-    let batch_ctl = CompileCtl {
+    let batch_ctl = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &batch_vcols,
@@ -3399,7 +3413,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     };
 
     // Columns::All remains physical-only even when virtual columns are registered.
-    let all_batch = FilterPlan::compile(
+    let all_batch = ScanFilterPlan::compile(
         &batch_ctl,
         &[ScanFilter::Batch {
             columns: Columns::All,
@@ -3409,7 +3423,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     )
     .unwrap();
     assert!(!all_batch.has_virtual_filters());
-    if let FilterProg::Batch { columns, .. } = &all_batch.filters()[0] {
+    if let CompiledFilter::Batch { columns, .. } = &all_batch.filters()[0] {
         assert!(columns.virtual_cols.is_empty());
         assert_eq!(columns.schema().fields().len(), 3);
     } else {
@@ -3418,7 +3432,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
 
     // Columns::from([col("my_rn"), row_number()]) preserves BOTH (distinct BatchVirtualKey),
     // while repeating each selector deduplicates cleanly.
-    let dedup_batch = FilterPlan::compile(
+    let dedup_batch = ScanFilterPlan::compile(
         &batch_ctl,
         &[ScanFilter::Batch {
             columns: Columns::from([
@@ -3439,7 +3453,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     assert!(dedup_batch.has_virtual_filters());
     assert!(dedup_batch.has_row_number_filters());
     assert!(dedup_batch.has_row_group_index_filters());
-    if let FilterProg::Batch { columns, .. } = &dedup_batch.filters()[0] {
+    if let CompiledFilter::Batch { columns, .. } = &dedup_batch.filters()[0] {
         // Physical columns appear first in file schema order (`id`, `val`),
         // followed by deduplicated virtual columns in first-appearance order.
         let names: Vec<&str> = columns.schema().fields().iter().map(|f| f.name()).collect();
@@ -3461,7 +3475,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     }
 
     // Pure-virtual ScanFilter::Batch has 0 physical leaves.
-    let pure_virt = FilterPlan::compile(
+    let pure_virt = ScanFilterPlan::compile(
         &batch_ctl,
         &[ScanFilter::Batch {
             columns: Columns::names(["shifted_rn", "shifted_rn"]),
@@ -3471,7 +3485,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     )
     .unwrap();
     assert_eq!(pure_virt.max_virtual_row_number_offset(), Some(500));
-    if let FilterProg::Batch { columns, .. } = &pure_virt.filters()[0] {
+    if let CompiledFilter::Batch { columns, .. } = &pure_virt.filters()[0] {
         assert!(columns.leaves().is_empty());
         assert_eq!(columns.schema().fields().len(), 1);
         assert_eq!(columns.schema().fields()[0].name(), "shifted_rn");
@@ -3519,14 +3533,14 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     );
     let steps_mapping =
         parquet_to_schema(&steps_descr, None, &ReadSchemaOptions::default(), None).unwrap();
-    let steps_ctl = CompileCtl {
+    let steps_ctl = CompileContext {
         parquet_schema: &steps_descr,
         mapping: &steps_mapping,
         utf8_replace: false,
         virtual_columns: &[],
         semantics: crate::settings::PredicateSemantics::new(),
     };
-    let steps_plan = FilterPlan::compile(
+    let steps_plan = ScanFilterPlan::compile(
         &steps_ctl,
         &[ScanFilter::Batch {
             columns: Columns::from([
@@ -3541,7 +3555,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         FilterOrder::Fixed,
     )
     .unwrap();
-    if let FilterProg::Batch { columns, .. } = &steps_plan.filters()[0] {
+    if let CompiledFilter::Batch { columns, .. } = &steps_plan.filters()[0] {
         assert_eq!(columns.leaves(), &[1]);
         assert_eq!(
             columns.virtual_cols,
@@ -3555,7 +3569,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         ColumnSelector::Steps(Vec::new()),
         ColumnSelector::steps([ColumnStep::field_id("missing", 99), ColumnStep::name("x")]),
     ] {
-        let err = FilterPlan::compile(
+        let err = ScanFilterPlan::compile(
             &steps_ctl,
             &[ScanFilter::Batch {
                 columns: Columns::from([bad_steps]),
@@ -3875,7 +3889,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
             None,
         ),
     ]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         utf8_replace: false,
@@ -3898,15 +3912,15 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
     .unwrap();
     assert_eq!(
         c_geom.caps,
-        PruneCaps {
+        PruningCapabilities {
             geo_bbox: true,
-            ..PruneCaps::NONE
+            ..PruningCapabilities::NONE
         }
     );
     assert!(matches!(
         c_geom.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::BboxIntersects {
                 bbox,
                 kind: par1_ir::geospatial::GeospatialKind::Geometry,
             }),
@@ -3926,15 +3940,15 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
     .unwrap();
     assert_eq!(
         c_geog.caps,
-        PruneCaps {
+        PruningCapabilities {
             geo_bbox: true,
-            ..PruneCaps::NONE
+            ..PruningCapabilities::NONE
         }
     );
     assert!(matches!(
         c_geog.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::BboxIntersects {
                 kind: par1_ir::geospatial::GeospatialKind::Geography,
                 ..
             }),
@@ -3973,11 +3987,11 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         false,
     )
     .unwrap();
-    assert_eq!(c_bin_geom.caps, PruneCaps::NONE);
+    assert_eq!(c_bin_geom.caps, PruningCapabilities::NONE);
     assert!(matches!(
         c_bin_geom.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::BboxIntersects {
                 kind: par1_ir::geospatial::GeospatialKind::Geometry,
                 ..
             }),
@@ -3995,11 +4009,11 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         false,
     )
     .unwrap();
-    assert_eq!(c_bin_geog.caps, PruneCaps::NONE);
+    assert_eq!(c_bin_geog.caps, PruningCapabilities::NONE);
     assert!(matches!(
         c_bin_geog.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::BboxIntersects {
                 kind: par1_ir::geospatial::GeospatialKind::Geography,
                 ..
             }),
@@ -4022,8 +4036,8 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
     assert!(c_geog_plain.caps.geo_bbox);
     assert!(matches!(
         c_geog_plain.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Bytes(BytesPred::BboxIntersects {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Bytes(BytesPredicate::BboxIntersects {
                 kind: par1_ir::geospatial::GeospatialKind::Geography,
                 ..
             }),
@@ -4113,11 +4127,11 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
     .unwrap();
     assert_eq!(
         c_geom.intersect(&is_null).unwrap().kind,
-        CompiledPredKind::AlwaysFalse
+        PhysicalPredicateKind::AlwaysFalse
     );
     assert_eq!(
         c_geom_or_null.intersect(&is_null).unwrap().kind,
-        CompiledPredKind::IsNull
+        PhysicalPredicateKind::IsNull
     );
 }
 
@@ -4151,7 +4165,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         None,
     );
     let (descr, mapping) = make_schema(vec![f16_field, f32_field, f64_field]);
-    let ctx = CompileCtl {
+    let ctx = CompileContext {
         parquet_schema: &descr,
         mapping: &mapping,
         virtual_columns: &[],
@@ -4181,8 +4195,8 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     .unwrap();
     assert!(!c_f16_snan.caps.bloom);
     match &c_f16_snan.kind {
-        CompiledPredKind::Value {
-            pred: TypedPred::Float16(FloatPred::Eq(v), FloatOrder::TotalOrder),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float16(FloatPredicate::Eq(v), FloatOrder::TotalOrder),
             ..
         } => assert_eq!(v.to_bits(), f16_snan.to_bits()),
         other => panic!("expected Float16 TotalOrder Eq(sNaN), got {other:?}"),
@@ -4203,8 +4217,8 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     .unwrap();
     assert!(!c_f32_snan.caps.bloom);
     match &c_f32_snan.kind {
-        CompiledPredKind::Value {
-            pred: TypedPred::Float32(FloatPred::Eq(v), FloatOrder::TotalOrder),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float32(FloatPredicate::Eq(v), FloatOrder::TotalOrder),
             ..
         } => assert_eq!(v.to_bits(), f32_snan.to_bits()),
         other => panic!("expected Float32 TotalOrder Eq(sNaN), got {other:?}"),
@@ -4234,8 +4248,8 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     .unwrap();
     assert!(!c_f32_in.caps.bloom);
     match &c_f32_in.kind {
-        CompiledPredKind::Value {
-            pred: TypedPred::Float32(FloatPred::In(vs), FloatOrder::TotalOrder),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float32(FloatPredicate::In(vs), FloatOrder::TotalOrder),
             ..
         } => {
             let bits: Vec<u32> = vs.iter().map(|v| v.to_bits()).collect();
@@ -4286,7 +4300,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         false,
     )
     .unwrap();
-    assert_eq!(ng_gt_nan.kind, CompiledPredKind::AlwaysFalse);
+    assert_eq!(ng_gt_nan.kind, PhysicalPredicateKind::AlwaysFalse);
 
     let ng_le_nan = compile_pred_with_semantics(
         &t64,
@@ -4300,7 +4314,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         false,
     )
     .unwrap();
-    assert_eq!(ng_le_nan.kind, CompiledPredKind::IsNotNull);
+    assert_eq!(ng_le_nan.kind, PhysicalPredicateKind::IsNotNull);
 
     let ng_ge_nan = compile_pred_with_semantics(
         &t64,
@@ -4317,8 +4331,8 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     assert!(!ng_ge_nan.caps.bloom);
     assert!(matches!(
         ng_ge_nan.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(FloatPred::Eq(v), FloatOrder::NanGreatest),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(FloatPredicate::Eq(v), FloatOrder::NanGreatest),
             null_allowed: false,
         } if v.is_nan()
     ));
@@ -4337,8 +4351,8 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     .unwrap();
     assert!(matches!(
         ng_gt_inf.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(FloatPred::Eq(v), FloatOrder::NanGreatest),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(FloatPredicate::Eq(v), FloatOrder::NanGreatest),
             null_allowed: false,
         } if v.is_nan()
     ));
@@ -4357,8 +4371,8 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     .unwrap();
     assert!(matches!(
         ng_lt_nan.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(FloatPred::NotEq(v), FloatOrder::NanGreatest),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(FloatPredicate::NotEq(v), FloatOrder::NanGreatest),
             null_allowed: false,
         } if v.is_nan()
     ));
@@ -4381,8 +4395,8 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     assert!(!ng_in_nans.caps.bloom);
     assert!(matches!(
         ng_in_nans.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(FloatPred::Eq(v), FloatOrder::NanGreatest),
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(FloatPredicate::Eq(v), FloatOrder::NanGreatest),
             ..
         } if v.is_nan()
     ));
@@ -4402,9 +4416,9 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     let ng_merged = ng_ge_zero.intersect(&ng_lt_nan).unwrap();
     assert_eq!(
         ng_merged.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(
-                FloatPred::Range {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(
+                FloatPredicate::Range {
                     lower: Some((0.0, true)),
                     upper: Some((f64::INFINITY, true)),
                 },
@@ -4430,9 +4444,9 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     .unwrap();
     assert_eq!(
         to_gt_inf.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(
-                FloatPred::Range {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(
+                FloatPredicate::Range {
                     lower: Some((f64::INFINITY, false)),
                     upper: None,
                 },
@@ -4456,9 +4470,9 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     .unwrap();
     assert_eq!(
         to_lt_neg_inf.kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(
-                FloatPred::Range {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(
+                FloatPredicate::Range {
                     lower: None,
                     upper: Some((f64::NEG_INFINITY, false)),
                 },
@@ -4494,9 +4508,9 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     .unwrap();
     assert_eq!(
         to_ge_neg_inf.intersect(&to_le_pos_inf).unwrap().kind,
-        CompiledPredKind::Value {
-            pred: TypedPred::Float64(
-                FloatPred::Range {
+        PhysicalPredicateKind::Value {
+            pred: TypedPredicate::Float64(
+                FloatPredicate::Range {
                     lower: Some((f64::NEG_INFINITY, true)),
                     upper: Some((f64::INFINITY, true)),
                 },
@@ -4518,7 +4532,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         false,
     )
     .unwrap();
-    assert_eq!(to_unbounded.kind, CompiledPredKind::IsNotNull);
+    assert_eq!(to_unbounded.kind, PhysicalPredicateKind::IsNotNull);
 
     // 4. Row-level evaluation across f32 and f64 with -NaN, -inf, -0.0, +0.0, +inf, +sNaN, +qNaN1/2.
     let vals32 = vec![

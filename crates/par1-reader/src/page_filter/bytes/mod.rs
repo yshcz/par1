@@ -1,6 +1,6 @@
 //! Page-wide raw-buffer byte-array predicate offload on `PLAIN` pages.
 //!
-//! Matches [`BytesPred`] directly over materialized or streamed `PLAIN` page
+//! Matches [`BytesPredicate`] directly over materialized or streamed `PLAIN` page
 //! bytes via [`PlainSource`](crate::value::bytes::plain_source::PlainSource)
 //! without constructing views or offset arrays for rejected rows:
 //! - `= ''` / `<> ''` on dense windows uses a 16-byte all-zero fast path and
@@ -28,7 +28,7 @@ use par1_format::errors::Result;
 use par1_ir::bitmap::BitBuilder;
 
 use super::{FilterMode, FilterStep, filter_plain_rows};
-use crate::filter::compile::BytesPred;
+use crate::filter::predicate::BytesPredicate;
 use crate::leaf::LeafCore;
 use crate::leaf::slot::{
     ActiveDemand, ActiveMask, DataPage, LevelScratch, PageByteWindow, PageSlot, PageStage,
@@ -49,7 +49,7 @@ use sink::{AdaptiveSink, ChunkViewSink};
 /// Immutable per-call predicate control block passed across page matchers.
 #[derive(Clone, Copy)]
 pub(super) struct PlainFilterCtl<'a> {
-    pub(super) pred: &'a BytesPred,
+    pub(super) pred: &'a BytesPredicate,
     pub(super) null_allowed: bool,
     pub(super) utf8: bool,
     pub(super) mode: FilterMode,
@@ -59,7 +59,7 @@ pub(super) struct PlainFilterCtl<'a> {
 
 impl<'a> PlainFilterCtl<'a> {
     #[inline]
-    fn new(pred: &'a BytesPred, null_allowed: bool, utf8: bool, mode: FilterMode) -> Self {
+    fn new(pred: &'a BytesPredicate, null_allowed: bool, utf8: bool, mode: FilterMode) -> Self {
         let want_empty = pred.empty_comparison();
         let dense_survival = is_dense_survival_pred(pred, want_empty);
         Self {
@@ -384,7 +384,7 @@ fn filter_loaded_page(
 pub(crate) fn filter_bytes_rows(
     core: &mut LeafCore,
     sel: &WindowSelection,
-    pred: &BytesPred,
+    pred: &BytesPredicate,
     null_allowed: bool,
     utf8: bool,
     mode: FilterMode,

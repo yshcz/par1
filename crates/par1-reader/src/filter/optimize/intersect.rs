@@ -8,14 +8,15 @@ use std::cmp::Ordering;
 
 use par1_ir::column::Int256;
 
-use super::bind_float::{FloatOrder, FloatRangeFold, FloatValue, finalize_float_range};
-use super::{
-    BytesPred, CmpPred, CompiledPred, CompiledPredKind, CompiledVirtualPred, FloatPred, OrdPred,
-    PruneCaps, TypedPred, VirtualPredKind, fixed_byte_width, for_each_int_pred,
+use crate::filter::bind::float::{FloatRangeFold, finalize_float_range};
+use crate::filter::predicate::{
+    BytesPredicate, Comparison, FloatOrder, FloatPredicate, FloatValue, OrdPredicate,
+    PhysicalPredicate, PhysicalPredicateKind, PruningCapabilities, TypedPredicate,
+    VirtualPredicate, VirtualPredicateKind, fixed_byte_width, for_each_int_pred,
 };
 use crate::settings::VirtualColumnKind;
 
-impl CompiledPred {
+impl PhysicalPredicate {
     /// Conjunction (`self AND other`) of two predicates on the **same leaf**,
     /// preserving NULL acceptability accurately (e.g. `IsNull AND Eq(7, true)`
     /// folds to `IsNull`, not `AlwaysFalse`) and floating-point `NaN` semantics
@@ -31,61 +32,62 @@ impl CompiledPred {
         }
         let null_ok = self.passes_null() && other.passes_null();
         let (a, b) = match (&self.kind, &other.kind) {
-            (CompiledPredKind::AlwaysFalse, _) | (_, CompiledPredKind::AlwaysFalse) => {
+            (PhysicalPredicateKind::AlwaysFalse, _) | (_, PhysicalPredicateKind::AlwaysFalse) => {
                 return Some(Self::terminal(
                     self.target.clone(),
-                    CompiledPredKind::AlwaysFalse,
+                    PhysicalPredicateKind::AlwaysFalse,
                 ));
             }
-            (CompiledPredKind::AlwaysTrue, _) => return Some(other.clone()),
-            (_, CompiledPredKind::AlwaysTrue) => return Some(self.clone()),
-            (CompiledPredKind::IsNull, _) | (_, CompiledPredKind::IsNull) => {
+            (PhysicalPredicateKind::AlwaysTrue, _) => return Some(other.clone()),
+            (_, PhysicalPredicateKind::AlwaysTrue) => return Some(self.clone()),
+            (PhysicalPredicateKind::IsNull, _) | (_, PhysicalPredicateKind::IsNull) => {
                 return Some(Self::terminal(
                     self.target.clone(),
-                    CompiledPredKind::fold_empty(null_ok),
+                    PhysicalPredicateKind::fold_empty(null_ok),
                 ));
             }
-            (CompiledPredKind::IsNotNull, CompiledPredKind::IsNotNull) => {
+            (PhysicalPredicateKind::IsNotNull, PhysicalPredicateKind::IsNotNull) => {
                 return Some(self.clone());
             }
-            (CompiledPredKind::IsNotNull, CompiledPredKind::Value { pred, .. }) => {
+            (PhysicalPredicateKind::IsNotNull, PhysicalPredicateKind::Value { pred, .. }) => {
                 return Some(Self {
                     target: other.target.clone(),
-                    kind: CompiledPredKind::Value {
+                    kind: PhysicalPredicateKind::Value {
                         pred: pred.clone(),
                         null_allowed: false,
                     },
                     caps: other.caps,
                 });
             }
-            (CompiledPredKind::Value { pred, .. }, CompiledPredKind::IsNotNull) => {
+            (PhysicalPredicateKind::Value { pred, .. }, PhysicalPredicateKind::IsNotNull) => {
                 return Some(Self {
                     target: self.target.clone(),
-                    kind: CompiledPredKind::Value {
+                    kind: PhysicalPredicateKind::Value {
                         pred: pred.clone(),
                         null_allowed: false,
                     },
                     caps: self.caps,
                 });
             }
-            (CompiledPredKind::Value { pred: a, .. }, CompiledPredKind::Value { pred: b, .. }) => {
-                (a, b)
-            }
+            (
+                PhysicalPredicateKind::Value { pred: a, .. },
+                PhysicalPredicateKind::Value { pred: b, .. },
+            ) => (a, b),
         };
 
         let caps = self.caps.intersect(other.caps);
-        let wrap_merge = |merged: Option<CmpMerge<TypedPred>>| -> Option<Self> {
+        let wrap_merge = |merged: Option<CmpMerge<TypedPredicate>>| -> Option<Self> {
             let pred = match merged? {
                 CmpMerge::Empty => {
                     return Some(Self::terminal(
                         self.target.clone(),
-                        CompiledPredKind::fold_empty(null_ok),
+                        PhysicalPredicateKind::fold_empty(null_ok),
                     ));
                 }
                 CmpMerge::Full => {
                     return Some(Self::terminal(
                         self.target.clone(),
-                        CompiledPredKind::fold_non_null_tautology(null_ok),
+                        PhysicalPredicateKind::fold_non_null_tautology(null_ok),
                     ));
                 }
                 CmpMerge::Pred(p) => p,
@@ -95,28 +97,28 @@ impl CompiledPred {
                 && !pred.has_nan_point();
             Some(Self {
                 target: self.target.clone(),
-                kind: CompiledPredKind::Value {
+                kind: PhysicalPredicateKind::Value {
                     pred,
                     null_allowed: null_ok,
                 },
-                caps: PruneCaps { bloom, ..caps },
+                caps: PruningCapabilities { bloom, ..caps },
             })
         };
 
         macro_rules! intersect_i256_arms {
             ($(($variant:ident, $ty:ty)),* $(,)?) => {
                 match (a, b) {
-                    (TypedPred::Bool(a), TypedPred::Bool(b)) => wrap_merge(intersect_ord_via_i256(
+                    (TypedPredicate::Bool(a), TypedPredicate::Bool(b)) => wrap_merge(intersect_ord_via_i256(
                         a,
                         b,
                         Int256::from_i128(0),
                         Int256::from_i128(1),
                         |v| Int256::from_i128(i128::from(v)),
                         |v| v.low != 0,
-                        TypedPred::Bool,
+                        TypedPredicate::Bool,
                     )),
                     $(
-                        (TypedPred::$variant(a), TypedPred::$variant(b)) => {
+                        (TypedPredicate::$variant(a), TypedPredicate::$variant(b)) => {
                             wrap_merge(intersect_ord_via_i256(
                                 a,
                                 b,
@@ -124,11 +126,11 @@ impl CompiledPred {
                                 Int256::from_i128(i128::from(<$ty>::MAX)),
                                 |v| Int256::from_i128(i128::from(v)),
                                 |v| v.low as $ty,
-                                TypedPred::$variant,
+                                TypedPredicate::$variant,
                             ))
                         }
                     )*
-                    (TypedPred::Date64FromDays(a), TypedPred::Date64FromDays(b)) => {
+                    (TypedPredicate::Date64FromDays(a), TypedPredicate::Date64FromDays(b)) => {
                         wrap_merge(intersect_ord_via_i256(
                             a,
                             b,
@@ -136,10 +138,10 @@ impl CompiledPred {
                             Int256::from_i128(i128::from(i32::MAX)),
                             |v| Int256::from_i128(i128::from(v)),
                             |v| v.low as i32,
-                            TypedPred::Date64FromDays,
+                            TypedPredicate::Date64FromDays,
                         ))
                     }
-                    (TypedPred::Decimal128(a), TypedPred::Decimal128(b)) => {
+                    (TypedPredicate::Decimal128(a), TypedPredicate::Decimal128(b)) => {
                         wrap_merge(intersect_ord_via_i256(
                             a,
                             b,
@@ -147,37 +149,37 @@ impl CompiledPred {
                             Int256::from_i128(i128::MAX),
                             Int256::from_i128,
                             |v| v.low.cast_signed(),
-                            TypedPred::Decimal128,
+                            TypedPredicate::Decimal128,
                         ))
                     }
-                    (TypedPred::Decimal256(a), TypedPred::Decimal256(b)) => wrap_merge(
+                    (TypedPredicate::Decimal256(a), TypedPredicate::Decimal256(b)) => wrap_merge(
                         intersect_ord_i256(a, b, Int256::MIN, Int256::MAX)
-                            .map(|m| map_merge(m, TypedPred::Decimal256)),
+                            .map(|m| map_merge(m, TypedPredicate::Decimal256)),
                     ),
-                    (TypedPred::Float16(a, ma), TypedPred::Float16(b, mb)) if ma == mb => {
+                    (TypedPredicate::Float16(a, ma), TypedPredicate::Float16(b, mb)) if ma == mb => {
                         let mode = *ma;
                         wrap_merge(
                             intersect_float(a, b, mode)
-                                .map(|m| map_merge(m, |p| TypedPred::Float16(p, mode))),
+                                .map(|m| map_merge(m, |p| TypedPredicate::Float16(p, mode))),
                         )
                     }
-                    (TypedPred::Float32(a, ma), TypedPred::Float32(b, mb)) if ma == mb => {
+                    (TypedPredicate::Float32(a, ma), TypedPredicate::Float32(b, mb)) if ma == mb => {
                         let mode = *ma;
                         wrap_merge(
                             intersect_float(a, b, mode)
-                                .map(|m| map_merge(m, |p| TypedPred::Float32(p, mode))),
+                                .map(|m| map_merge(m, |p| TypedPredicate::Float32(p, mode))),
                         )
                     }
-                    (TypedPred::Float64(a, ma), TypedPred::Float64(b, mb)) if ma == mb => {
+                    (TypedPredicate::Float64(a, ma), TypedPredicate::Float64(b, mb)) if ma == mb => {
                         let mode = *ma;
                         wrap_merge(
                             intersect_float(a, b, mode)
-                                .map(|m| map_merge(m, |p| TypedPred::Float64(p, mode))),
+                                .map(|m| map_merge(m, |p| TypedPredicate::Float64(p, mode))),
                         )
                     }
                     (
-                        TypedPred::Bytes(BytesPred::Cmp(a)),
-                        TypedPred::Bytes(BytesPred::Cmp(b)),
+                        TypedPredicate::Bytes(BytesPredicate::Cmp(a)),
+                        TypedPredicate::Bytes(BytesPredicate::Cmp(b)),
                     ) => {
                         let width = fixed_byte_width(self.target.value_type());
                         wrap_merge(
@@ -188,7 +190,7 @@ impl CompiledPred {
                                 true,
                                 |x| width.is_none_or(|w| x.len() == w),
                             )
-                            .map(|m| map_merge(m, |p| TypedPred::Bytes(BytesPred::Cmp(p)))),
+                            .map(|m| map_merge(m, |p| TypedPredicate::Bytes(BytesPredicate::Cmp(p)))),
                         )
                     }
                     _ => None,
@@ -200,22 +202,22 @@ impl CompiledPred {
     }
 }
 
-impl CompiledVirtualPred {
+impl VirtualPredicate {
     /// Conjunction (`self AND other`) when `self.target == other.target`.
     pub(crate) fn intersect(&self, other: &Self) -> Option<Self> {
         if self.target != other.target {
             return None;
         }
         let (a, b) = match (&self.kind, &other.kind) {
-            (VirtualPredKind::AlwaysFalse, _) | (_, VirtualPredKind::AlwaysFalse) => {
+            (VirtualPredicateKind::AlwaysFalse, _) | (_, VirtualPredicateKind::AlwaysFalse) => {
                 return Some(Self {
                     target: self.target,
-                    kind: VirtualPredKind::AlwaysFalse,
+                    kind: VirtualPredicateKind::AlwaysFalse,
                 });
             }
-            (VirtualPredKind::AlwaysTrue, _) => return Some(other.clone()),
-            (_, VirtualPredKind::AlwaysTrue) => return Some(self.clone()),
-            (VirtualPredKind::Ord(a), VirtualPredKind::Ord(b)) => (a, b),
+            (VirtualPredicateKind::AlwaysTrue, _) => return Some(other.clone()),
+            (_, VirtualPredicateKind::AlwaysTrue) => return Some(self.clone()),
+            (VirtualPredicateKind::Ord(a), VirtualPredicateKind::Ord(b)) => (a, b),
         };
         let wa = a.map(|v| Int256::from_i128(i128::from(v)));
         let wb = b.map(|v| Int256::from_i128(i128::from(v)));
@@ -226,9 +228,9 @@ impl CompiledVirtualPred {
             Int256::from_i128(i128::from(i64::MAX)),
         )?;
         let kind = match merged {
-            CmpMerge::Empty => VirtualPredKind::AlwaysFalse,
-            CmpMerge::Full => VirtualPredKind::AlwaysTrue,
-            CmpMerge::Pred(p) => VirtualPredKind::Ord(p.map(|v| v.low as i64)),
+            CmpMerge::Empty => VirtualPredicateKind::AlwaysFalse,
+            CmpMerge::Full => VirtualPredicateKind::AlwaysTrue,
+            CmpMerge::Pred(p) => VirtualPredicateKind::Ord(p.map(|v| v.low as i64)),
         };
         Some(Self {
             target: self.target,
@@ -242,7 +244,7 @@ impl CompiledVirtualPred {
 ///
 /// Because every `v` and `offset` is an `i64`, `i128::from(v) - i128::from(offset)`
 /// is strictly order-preserving and bounded within `[-2^64 + 1, 2^64 - 1]`.
-fn shift_row_number_ord(ord: &OrdPred<i64>, offset: i64) -> OrdPred<Int256> {
+fn shift_row_number_ord(ord: &OrdPredicate<i64>, offset: i64) -> OrdPredicate<Int256> {
     let shift = |v: &i64| Int256::from_i128(i128::from(*v) - i128::from(offset));
     ord.map_with(shift, shift)
 }
@@ -251,8 +253,8 @@ fn shift_row_number_ord(ord: &OrdPred<i64>, offset: i64) -> OrdPred<Int256> {
 /// unsatisfiable across `RowNumber` predicates (including distinct offsets) by
 /// normalizing each `RowNumber` predicate into 0-based file-row coordinates
 /// and intersecting to a fixpoint.
-pub(super) fn has_cross_offset_row_number_contradiction(preds: &[CompiledVirtualPred]) -> bool {
-    let mut shifted: Vec<OrdPred<Int256>> = Vec::new();
+pub(crate) fn has_cross_offset_row_number_contradiction(preds: &[VirtualPredicate]) -> bool {
+    let mut shifted: Vec<OrdPredicate<Int256>> = Vec::new();
     let dom_min = Int256::from_i128(i128::MIN);
     let dom_max = Int256::from_i128(i128::MAX);
 
@@ -261,9 +263,9 @@ pub(super) fn has_cross_offset_row_number_contradiction(preds: &[CompiledVirtual
             continue;
         };
         let ord = match &pred.kind {
-            VirtualPredKind::AlwaysFalse => return true,
-            VirtualPredKind::AlwaysTrue => continue,
-            VirtualPredKind::Ord(ord) => ord,
+            VirtualPredicateKind::AlwaysFalse => return true,
+            VirtualPredicateKind::AlwaysTrue => continue,
+            VirtualPredicateKind::Ord(ord) => ord,
         };
         let norm = shift_row_number_ord(ord, offset);
         let mut merged_into_existing = false;
@@ -331,14 +333,14 @@ fn map_merge<A, B>(m: CmpMerge<A>, f: impl FnOnce(A) -> B) -> CmpMerge<B> {
 
 #[inline(never)]
 fn intersect_ord_via_i256<T: Copy>(
-    a: &OrdPred<T>,
-    b: &OrdPred<T>,
+    a: &OrdPredicate<T>,
+    b: &OrdPredicate<T>,
     dom_min: Int256,
     dom_max: Int256,
     to: fn(T) -> Int256,
     from: fn(Int256) -> T,
-    wrap: fn(OrdPred<T>) -> TypedPred,
-) -> Option<CmpMerge<TypedPred>> {
+    wrap: fn(OrdPredicate<T>) -> TypedPredicate,
+) -> Option<CmpMerge<TypedPredicate>> {
     let wa = a.map(to);
     let wb = b.map(to);
     intersect_ord_i256(&wa, &wb, dom_min, dom_max).map(|m| map_merge(m, |p| wrap(p.map(from))))
@@ -346,13 +348,13 @@ fn intersect_ord_via_i256<T: Copy>(
 
 #[inline(never)]
 fn intersect_ord_i256(
-    a: &OrdPred<Int256>,
-    b: &OrdPred<Int256>,
+    a: &OrdPredicate<Int256>,
+    b: &OrdPredicate<Int256>,
     dom_min: Int256,
     dom_max: Int256,
-) -> Option<CmpMerge<OrdPred<Int256>>> {
-    let lift = |p: &OrdPred<Int256>| match p {
-        CmpPred::Range { lower, upper } => CmpPred::Range {
+) -> Option<CmpMerge<OrdPredicate<Int256>>> {
+    let lift = |p: &OrdPredicate<Int256>| match p {
+        Comparison::Range { lower, upper } => Comparison::Range {
             lower: lower.filter(|&v| v > dom_min).map(|v| (v, true)),
             upper: upper.filter(|&v| v < dom_max).map(|v| (v, true)),
         },
@@ -366,19 +368,19 @@ fn intersect_ord_i256(
 
 #[inline(never)]
 fn intersect_float<F: FloatValue>(
-    a: &FloatPred<F>,
-    b: &FloatPred<F>,
+    a: &FloatPredicate<F>,
+    b: &FloatPredicate<F>,
     mode: FloatOrder,
-) -> Option<CmpMerge<FloatPred<F>>> {
+) -> Option<CmpMerge<FloatPredicate<F>>> {
     // Under `NanGreatest`, `NotEq(NaN)` is equivalent to `x <= +inf`, so
     // lifting it to a range lets conjunctions like `x != NaN AND x >= 0.0`
     // merge cleanly into `Range [0.0, +inf]`.
-    let lift_nan_greatest = |p: &FloatPred<F>| -> Option<FloatPred<F>> {
+    let lift_nan_greatest = |p: &FloatPredicate<F>| -> Option<FloatPredicate<F>> {
         if mode == FloatOrder::NanGreatest
-            && let FloatPred::NotEq(v) = p
+            && let FloatPredicate::NotEq(v) = p
             && v.is_nan()
         {
-            return Some(FloatPred::Range {
+            return Some(FloatPredicate::Range {
                 lower: None,
                 upper: Some((F::INFINITY, true)),
             });
@@ -399,7 +401,7 @@ fn intersect_float<F: FloatValue>(
         |_| true,
     )?;
     Some(match merged {
-        CmpMerge::Pred(FloatPred::Range { lower, upper }) => {
+        CmpMerge::Pred(FloatPredicate::Range { lower, upper }) => {
             match finalize_float_range(lower, upper, mode) {
                 FloatRangeFold::Empty => CmpMerge::Empty,
                 FloatRangeFold::Full => CmpMerge::Full,
@@ -433,53 +435,54 @@ fn tighter_bound<T: Clone>(
 }
 
 fn intersect_cmp_pred<T: Clone>(
-    a: &CmpPred<T, (T, bool)>,
-    b: &CmpPred<T, (T, bool)>,
+    a: &Comparison<T, (T, bool)>,
+    b: &Comparison<T, (T, bool)>,
     cmp: impl Fn(&T, &T) -> Ordering,
     fold_unbounded_to_full: bool,
     eq_allowed: impl Fn(&T) -> bool,
-) -> Option<CmpMerge<CmpPred<T, (T, bool)>>> {
+) -> Option<CmpMerge<Comparison<T, (T, bool)>>> {
     match (a, b) {
-        (CmpPred::Eq(x), CmpPred::Eq(y)) => Some(if cmp(x, y).is_eq() {
-            CmpMerge::Pred(CmpPred::Eq(x.clone()))
+        (Comparison::Eq(x), Comparison::Eq(y)) => Some(if cmp(x, y).is_eq() {
+            CmpMerge::Pred(Comparison::Eq(x.clone()))
         } else {
             CmpMerge::Empty
         }),
-        (CmpPred::Eq(x), CmpPred::NotEq(y)) | (CmpPred::NotEq(y), CmpPred::Eq(x)) => {
+        (Comparison::Eq(x), Comparison::NotEq(y)) | (Comparison::NotEq(y), Comparison::Eq(x)) => {
             Some(if cmp(x, y).is_eq() {
                 CmpMerge::Empty
             } else {
-                CmpMerge::Pred(CmpPred::Eq(x.clone()))
+                CmpMerge::Pred(Comparison::Eq(x.clone()))
             })
         }
-        (CmpPred::Eq(x), CmpPred::Range { lower, upper })
-        | (CmpPred::Range { lower, upper }, CmpPred::Eq(x)) => Some(
-            if CmpPred::matches_range_by(lower.as_ref(), upper.as_ref(), x, &cmp) {
-                CmpMerge::Pred(CmpPred::Eq(x.clone()))
+        (Comparison::Eq(x), Comparison::Range { lower, upper })
+        | (Comparison::Range { lower, upper }, Comparison::Eq(x)) => Some(
+            if Comparison::matches_range_by(lower.as_ref(), upper.as_ref(), x, &cmp) {
+                CmpMerge::Pred(Comparison::Eq(x.clone()))
             } else {
                 CmpMerge::Empty
             },
         ),
-        (CmpPred::Eq(x), CmpPred::In(set)) | (CmpPred::In(set), CmpPred::Eq(x)) => {
+        (Comparison::Eq(x), Comparison::In(set)) | (Comparison::In(set), Comparison::Eq(x)) => {
             Some(if set.binary_search_by(|y| cmp(y, x)).is_ok() {
-                CmpMerge::Pred(CmpPred::Eq(x.clone()))
+                CmpMerge::Pred(Comparison::Eq(x.clone()))
             } else {
                 CmpMerge::Empty
             })
         }
-        (CmpPred::Eq(x), CmpPred::NotIn(set)) | (CmpPred::NotIn(set), CmpPred::Eq(x)) => {
+        (Comparison::Eq(x), Comparison::NotIn(set))
+        | (Comparison::NotIn(set), Comparison::Eq(x)) => {
             Some(if set.binary_search_by(|y| cmp(y, x)).is_ok() {
                 CmpMerge::Empty
             } else {
-                CmpMerge::Pred(CmpPred::Eq(x.clone()))
+                CmpMerge::Pred(Comparison::Eq(x.clone()))
             })
         }
         (
-            CmpPred::Range {
+            Comparison::Range {
                 lower: la,
                 upper: ua,
             },
-            CmpPred::Range {
+            Comparison::Range {
                 lower: lb,
                 upper: ub,
             },
@@ -492,7 +495,7 @@ fn intersect_cmp_pred<T: Clone>(
                     Ordering::Equal if !l_inc || !h_inc => return Some(CmpMerge::Empty),
                     Ordering::Equal => {
                         return Some(if eq_allowed(l) {
-                            CmpMerge::Pred(CmpPred::Eq(l.clone()))
+                            CmpMerge::Pred(Comparison::Eq(l.clone()))
                         } else {
                             CmpMerge::Empty
                         });
@@ -503,25 +506,25 @@ fn intersect_cmp_pred<T: Clone>(
             if lower.is_none() && upper.is_none() && fold_unbounded_to_full {
                 Some(CmpMerge::Full)
             } else {
-                Some(CmpMerge::Pred(CmpPred::Range { lower, upper }))
+                Some(CmpMerge::Pred(Comparison::Range { lower, upper }))
             }
         }
-        (CmpPred::In(sa), CmpPred::In(sb)) => {
+        (Comparison::In(sa), Comparison::In(sb)) => {
             let vals: Vec<T> = sa
                 .iter()
                 .filter(|x| sb.binary_search_by(|y| cmp(y, x)).is_ok())
                 .cloned()
                 .collect();
-            Some(CmpPred::of_set(vals, false).map_or(CmpMerge::Empty, CmpMerge::Pred))
+            Some(Comparison::of_set(vals, false).map_or(CmpMerge::Empty, CmpMerge::Pred))
         }
-        (CmpPred::In(set), CmpPred::Range { lower, upper })
-        | (CmpPred::Range { lower, upper }, CmpPred::In(set)) => {
+        (Comparison::In(set), Comparison::Range { lower, upper })
+        | (Comparison::Range { lower, upper }, Comparison::In(set)) => {
             let vals: Vec<T> = set
                 .iter()
-                .filter(|&x| CmpPred::matches_range_by(lower.as_ref(), upper.as_ref(), x, &cmp))
+                .filter(|&x| Comparison::matches_range_by(lower.as_ref(), upper.as_ref(), x, &cmp))
                 .cloned()
                 .collect();
-            Some(CmpPred::of_set(vals, false).map_or(CmpMerge::Empty, CmpMerge::Pred))
+            Some(Comparison::of_set(vals, false).map_or(CmpMerge::Empty, CmpMerge::Pred))
         }
         _ => None,
     }

@@ -65,7 +65,7 @@ use crate::file::footer::{
     RowGroupChunkCache, checked_row_group_index_i64, checked_row_number_max_bound,
 };
 use crate::file::{PageIndexProvider, ParquetFile};
-use crate::filter::compile::FilterPlan;
+use crate::filter::compile::ScanFilterPlan;
 use crate::io::{IoHints, IoIntent, IoRequest, RequestId, Requester};
 use crate::page::PagePool;
 use crate::selection::RowSelection;
@@ -218,7 +218,7 @@ pub struct ParquetScan {
     /// Unified column table: `0..output_plan.physical_columns()` are output
     /// columns; the remainder are filter-only columns.
     columns: Arc<[BoundColumn]>,
-    filter_plan: Option<Arc<FilterPlan>>,
+    filter_plan: Option<Arc<ScanFilterPlan>>,
     filter_bindings: Arc<[FilterBinding]>,
     /// Fallback 0-based file row offsets `0..=max_planned_rg` populated ONLY
     /// when virtual row-number filters are active AND whole-file caching on

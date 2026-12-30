@@ -7,9 +7,10 @@ use super::StatisticsTrustPolicy;
 use super::geospatial::geospatial_stats_may_match_bbox;
 use super::trust::{ResolvedStats, StatValueRef, resolve_row_group_stats};
 use crate::file::footer::RowGroupChunkCache;
-use crate::filter::compile::{
-    BytesPred, CmpPred, CompiledPred, CompiledPredKind, FilterPlan, FilterProg, FloatOrder,
-    FloatPred, FloatValue, OrdPred, PruneCaps, TypedPred,
+use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::predicate::{
+    BytesPredicate, Comparison, FloatOrder, FloatPredicate, FloatValue, OrdPredicate,
+    PhysicalPredicate, PhysicalPredicateKind, PruningCapabilities, TypedPredicate,
 };
 use par1_format::errors::Result;
 use par1_format::metadata::FooterView;
@@ -48,7 +49,7 @@ pub(crate) enum RowGroupStatsOutcome {
 pub(crate) struct RowGroupStatsPrune {
     /// Overall row-group outcome.
     pub(crate) outcome: RowGroupStatsOutcome,
-    /// Indexed by [`FilterProg::id`]: `true` iff that static filter was
+    /// Indexed by [`CompiledFilter::id`]: `true` iff that static filter was
     /// proven `AllMatched` on this row group.
     pub(crate) matched_filters: Vec<bool>,
 }
@@ -59,12 +60,12 @@ pub(crate) struct RowGroupStatsPrune {
 /// - 0 failable values -> [`PruningResult::AllMatched`]
 /// - otherwise -> [`PruningResult::Partial`]
 pub(crate) fn prune_stats_pred(
-    compiled: &CompiledPred,
+    compiled: &PhysicalPredicate,
     stats: &ResolvedStats<'_>,
 ) -> PruningResult {
     match &compiled.kind {
-        CompiledPredKind::AlwaysTrue => return PruningResult::AllMatched,
-        CompiledPredKind::AlwaysFalse => return PruningResult::AllExcluded,
+        PhysicalPredicateKind::AlwaysTrue => return PruningResult::AllMatched,
+        PhysicalPredicateKind::AlwaysFalse => return PruningResult::AllExcluded,
         _ => {}
     }
 
@@ -97,7 +98,7 @@ pub(crate) fn prune_row_group(
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
-    plan: &FilterPlan,
+    plan: &ScanFilterPlan,
     policy: StatisticsTrustPolicy,
 ) -> Result<RowGroupStatsPrune> {
     prune_row_group_with_matched(footer, row_group, rg_chunks, plan, policy, &[])
@@ -109,7 +110,7 @@ pub(crate) fn prune_row_group_with_matched(
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
-    plan: &FilterPlan,
+    plan: &ScanFilterPlan,
     policy: StatisticsTrustPolicy,
     pre_matched: &[bool],
 ) -> Result<RowGroupStatsPrune> {
@@ -148,7 +149,7 @@ pub(crate) fn prune_row_group_with_matched(
     let mut all_matched = true;
     for filter in plan.filters() {
         match filter {
-            FilterProg::Pred { id, pred } => {
+            CompiledFilter::Predicate { id, pred } => {
                 let leaf = pred.target.leaf;
                 if leaf >= num_cols {
                     all_matched = false;
@@ -172,7 +173,7 @@ pub(crate) fn prune_row_group_with_matched(
                     }
                 }
             }
-            FilterProg::Dynamic { target, .. } => {
+            CompiledFilter::Dynamic { target, .. } => {
                 // Dynamic filters may tighten later, so they never allow
                 // proving RG-wide `AllMatched`; a snapshot that proves
                 // `AllExcluded` is sound because dynamic bounds only tighten.
@@ -192,17 +193,17 @@ pub(crate) fn prune_row_group_with_matched(
                     }
                 }
             }
-            FilterProg::VirtualPred { id, .. } => {
+            CompiledFilter::VirtualPredicate { id, .. } => {
                 if pre_matched.get(*id).copied().unwrap_or(false) {
                     matched_filters[*id] = true;
                 } else {
                     all_matched = false;
                 }
             }
-            FilterProg::VirtualDynamic { .. }
-            | FilterProg::VirtualColumn { .. }
-            | FilterProg::Column { .. }
-            | FilterProg::Batch { .. } => {
+            CompiledFilter::VirtualDynamic { .. }
+            | CompiledFilter::VirtualColumn { .. }
+            | CompiledFilter::Column { .. }
+            | CompiledFilter::Batch { .. } => {
                 all_matched = false;
             }
         }
@@ -241,11 +242,13 @@ pub(super) fn stats_in_domain(stats: &ResolvedStats<'_>, (lo, hi): (i32, i32)) -
 }
 
 /// Evaluates `(non_null_can_pass, non_null_can_fail)` assuming `!stats.all_null`.
-fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (bool, bool) {
+fn classify_non_null(compiled: &PhysicalPredicate, stats: &ResolvedStats<'_>) -> (bool, bool) {
     let pred = match &compiled.kind {
-        CompiledPredKind::AlwaysTrue | CompiledPredKind::IsNotNull => return (true, false),
-        CompiledPredKind::AlwaysFalse | CompiledPredKind::IsNull => return (false, true),
-        CompiledPredKind::Value { pred, .. } => pred,
+        PhysicalPredicateKind::AlwaysTrue | PhysicalPredicateKind::IsNotNull => {
+            return (true, false);
+        }
+        PhysicalPredicateKind::AlwaysFalse | PhysicalPredicateKind::IsNull => return (false, true),
+        PhysicalPredicateKind::Value { pred, .. } => pred,
     };
     let caps = compiled.caps;
     if let Some(guard) = caps.domain_guard
@@ -254,33 +257,33 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
         return (true, true);
     }
     fn classify_cmp_pred<'a, T, B>(
-        pred: &'a CmpPred<T, B>,
+        pred: &'a Comparison<T, B>,
         min: Option<BoundVal<'a>>,
         max: Option<BoundVal<'a>>,
-        caps: PruneCaps,
+        caps: PruningCapabilities,
         point: impl Fn(&'a T) -> BoundVal<'a>,
         bound: impl Fn(&'a B) -> (BoundVal<'a>, bool),
     ) -> (bool, bool) {
         match pred {
-            CmpPred::Eq(v) | CmpPred::NotEq(v) => {
+            Comparison::Eq(v) | Comparison::NotEq(v) => {
                 classify_bounds_eq(point(v), min, max, caps.stats_eq)
             }
-            CmpPred::Range { lower, upper } => classify_bounds_range(
+            Comparison::Range { lower, upper } => classify_bounds_range(
                 lower.as_ref().map(&bound),
                 upper.as_ref().map(&bound),
                 min,
                 max,
                 caps.stats_order,
             ),
-            CmpPred::In(set) | CmpPred::NotIn(set) => {
+            Comparison::In(set) | Comparison::NotIn(set) => {
                 classify_bounds_in(min, max, caps.stats_eq, set.len(), &|i| point(&set[i]))
             }
         }
     }
     fn ord_int<'a, T: Copy>(
-        pred: &OrdPred<T>,
+        pred: &OrdPredicate<T>,
         stats: &ResolvedStats<'a>,
-        caps: PruneCaps,
+        caps: PruningCapabilities,
         get: impl Fn(StatValueRef<'a>) -> Option<Int256>,
         widen: impl Fn(T) -> Int256,
     ) -> (bool, bool) {
@@ -297,10 +300,10 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
         if pred.is_negated() { negated(res) } else { res }
     }
     fn classify_float<'a, F: FloatValue>(
-        pred: &FloatPred<F>,
+        pred: &FloatPredicate<F>,
         mode: FloatOrder,
         stats: &ResolvedStats<'a>,
-        caps: PruneCaps,
+        caps: PruningCapabilities,
         get: impl Fn(StatValueRef<'a>) -> Option<F>,
     ) -> (bool, bool) {
         let min = stats
@@ -322,7 +325,7 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
         };
 
         match pred {
-            FloatPred::Eq(v) | FloatPred::NotEq(v) => {
+            FloatPredicate::Eq(v) | FloatPredicate::NotEq(v) => {
                 if !caps.stats_eq {
                     return (true, true);
                 }
@@ -341,7 +344,7 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
                 let res = combine(reg, nan);
                 if pred.is_negated() { negated(res) } else { res }
             }
-            FloatPred::In(set) | FloatPred::NotIn(set) => {
+            FloatPredicate::In(set) | FloatPredicate::NotIn(set) => {
                 if !caps.stats_eq {
                     return (true, true);
                 }
@@ -376,7 +379,7 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
                 let res = combine(reg, nan);
                 if pred.is_negated() { negated(res) } else { res }
             }
-            FloatPred::Range { lower, upper } => {
+            FloatPredicate::Range { lower, upper } => {
                 if !caps.stats_order {
                     return (true, true);
                 }
@@ -397,39 +400,45 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
         };
     }
     match pred {
-        TypedPred::Bool(p) => int_pred!(p, |v| v.as_bool()),
-        TypedPred::Int8(p) => int_pred!(p, |v| i8::try_from(v.as_i32()?).ok()),
-        TypedPred::Int16(p) => int_pred!(p, |v| i16::try_from(v.as_i32()?).ok()),
-        TypedPred::Int32(p) | TypedPred::Date64FromDays(p) => int_pred!(p, |v| {
+        TypedPredicate::Bool(p) => int_pred!(p, |v| v.as_bool()),
+        TypedPredicate::Int8(p) => int_pred!(p, |v| i8::try_from(v.as_i32()?).ok()),
+        TypedPredicate::Int16(p) => int_pred!(p, |v| i16::try_from(v.as_i32()?).ok()),
+        TypedPredicate::Int32(p) | TypedPredicate::Date64FromDays(p) => int_pred!(p, |v| {
             v.as_i32()
                 .or_else(|| i32::try_from(v.as_decimal()?.to_i128()?).ok())
         }),
-        TypedPred::Int64(p) => int_pred!(p, |v| {
+        TypedPredicate::Int64(p) => int_pred!(p, |v| {
             v.as_i64()
                 .or_else(|| i64::try_from(v.as_decimal()?.to_i128()?).ok())
         }),
-        TypedPred::UInt8(p) => int_pred!(p, |v| u8::try_from(v.as_u32()?).ok()),
-        TypedPred::UInt16(p) => int_pred!(p, |v| u16::try_from(v.as_u32()?).ok()),
-        TypedPred::UInt32(p) => int_pred!(p, |v| v.as_u32()),
-        TypedPred::UInt64(p) => int_pred!(p, |v| v.as_u64()),
-        TypedPred::Decimal128(p) => ord_int(
+        TypedPredicate::UInt8(p) => int_pred!(p, |v| u8::try_from(v.as_u32()?).ok()),
+        TypedPredicate::UInt16(p) => int_pred!(p, |v| u16::try_from(v.as_u32()?).ok()),
+        TypedPredicate::UInt32(p) => int_pred!(p, |v| v.as_u32()),
+        TypedPredicate::UInt64(p) => int_pred!(p, |v| v.as_u64()),
+        TypedPredicate::Decimal128(p) => ord_int(
             p,
             stats,
             caps,
             |v| v.as_decimal()?.to_i128().map(Int256::from_i128),
             Int256::from_i128,
         ),
-        TypedPred::Decimal256(p) => ord_int(
+        TypedPredicate::Decimal256(p) => ord_int(
             p,
             stats,
             caps,
             StatValueRef::as_decimal,
             std::convert::identity,
         ),
-        TypedPred::Float16(p, mode) => classify_float(p, *mode, stats, caps, StatValueRef::as_f16),
-        TypedPred::Float32(p, mode) => classify_float(p, *mode, stats, caps, StatValueRef::as_f32),
-        TypedPred::Float64(p, mode) => classify_float(p, *mode, stats, caps, StatValueRef::as_f64),
-        TypedPred::Bytes(p) => {
+        TypedPredicate::Float16(p, mode) => {
+            classify_float(p, *mode, stats, caps, StatValueRef::as_f16)
+        }
+        TypedPredicate::Float32(p, mode) => {
+            classify_float(p, *mode, stats, caps, StatValueRef::as_f32)
+        }
+        TypedPredicate::Float64(p, mode) => {
+            classify_float(p, *mode, stats, caps, StatValueRef::as_f64)
+        }
+        TypedPredicate::Bytes(p) => {
             let min = stats
                 .min
                 .and_then(StatValueRef::as_bytes)
@@ -439,7 +448,7 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
                 .and_then(StatValueRef::as_bytes)
                 .map(BoundVal::Bytes);
             match p {
-                BytesPred::Cmp(cmp) => {
+                BytesPredicate::Cmp(cmp) => {
                     let res = classify_cmp_pred(
                         cmp,
                         min,
@@ -450,7 +459,7 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
                     );
                     if cmp.is_negated() { negated(res) } else { res }
                 }
-                BytesPred::StartsWith(prefix) => {
+                BytesPredicate::StartsWith(prefix) => {
                     let p = prefix.as_ref();
                     let upper = next_prefix(p);
                     classify_bounds_range(
@@ -461,12 +470,12 @@ fn classify_non_null(compiled: &CompiledPred, stats: &ResolvedStats<'_>) -> (boo
                         caps.stats_order,
                     )
                 }
-                BytesPred::AsciiCaseInsensitive(_)
-                | BytesPred::EndsWith(_)
-                | BytesPred::Contains(_)
-                | BytesPred::NotContains(_)
-                | BytesPred::Like(_) => (true, true),
-                BytesPred::BboxIntersects { bbox, kind } => {
+                BytesPredicate::AsciiCaseInsensitive(_)
+                | BytesPredicate::EndsWith(_)
+                | BytesPredicate::Contains(_)
+                | BytesPredicate::NotContains(_)
+                | BytesPredicate::Like(_) => (true, true),
+                BytesPredicate::BboxIntersects { bbox, kind } => {
                     if !caps.geo_bbox {
                         return (true, true);
                     }
@@ -569,7 +578,7 @@ fn classify_float_range<F: FloatValue>(
             (reg, (false, true))
         }
         FloatOrder::NanGreatest => {
-            let nan_passes = FloatPred::matches_range_by(
+            let nan_passes = FloatPredicate::matches_range_by(
                 lower.as_ref(),
                 upper.as_ref(),
                 &F::CANONICAL_NAN,

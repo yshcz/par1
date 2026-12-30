@@ -11,42 +11,64 @@ use par1_ir::column::Int256;
 use par1_ir::geospatial::{GeospatialRef, validate_query_bbox};
 use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 
-use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
-use super::super::{ScalarValue, ValuePredicate};
-use super::bind_float::{bind_float16, bind_float32, bind_float64};
 use super::bound::{bbox_pred_invalid, bind_bound, string_pred_invalid};
-use super::{
-    BytesPred, CmpPred, CompiledPredKind, MS_PER_DAY, OrdPred, TypedPred, fixed_byte_width,
+use super::float::{bind_float16, bind_float32, bind_float64};
+use crate::filter::pattern::{CompiledContains, LoweredLike, compile_like};
+use crate::filter::predicate::{
+    BytesPredicate, Comparison, MS_PER_DAY, OrdPredicate, PhysicalPredicateKind, TypedPredicate,
+    fixed_byte_width, unwrap_dictionary_value,
 };
+use crate::filter::{ScalarValue, ValuePredicate};
 use crate::settings::{Collation, PredicateSemantics};
+
+impl PhysicalPredicateKind {
+    /// Compiles `pred` directly against a materialized column's [`IrType`],
+    /// unwrapping dictionary wrappers and binding values against native IR
+    /// storage layouts.
+    pub(crate) fn compile_ir_with_semantics(
+        data_type: &IrType,
+        pred: &ValuePredicate,
+        null_allowed: bool,
+        semantics: PredicateSemantics,
+    ) -> Result<Self> {
+        bind_predicate(
+            unwrap_dictionary_value(data_type),
+            None,
+            None,
+            pred,
+            null_allowed,
+            semantics,
+        )
+    }
+}
 
 /// Binds a [`ValuePredicate`] to `val_ty` (with optional Parquet `physical` and
 /// `logical_type` metadata for `INT32 DATE -> Date64` narrowing and geospatial
 /// columns), performing `IsNull` / `IsNotNull` folding and NULL-aware constant
 /// folding.
-pub(super) fn bind_predicate(
+pub(crate) fn bind_predicate(
     val_ty: &IrType,
     physical: Option<PhysicalType>,
     logical_type: Option<&LogicalType>,
     predicate: &ValuePredicate,
     null_allowed: bool,
     semantics: PredicateSemantics,
-) -> Result<CompiledPredKind> {
+) -> Result<PhysicalPredicateKind> {
     match predicate {
         ValuePredicate::IsNull => {
             return Ok(if matches!(val_ty, IrType::Null) {
-                CompiledPredKind::AlwaysTrue
+                PhysicalPredicateKind::AlwaysTrue
             } else {
-                CompiledPredKind::IsNull
+                PhysicalPredicateKind::IsNull
             });
         }
         ValuePredicate::IsNotNull => {
             return Ok(if null_allowed {
-                CompiledPredKind::AlwaysTrue
+                PhysicalPredicateKind::AlwaysTrue
             } else if matches!(val_ty, IrType::Null) {
-                CompiledPredKind::AlwaysFalse
+                PhysicalPredicateKind::AlwaysFalse
             } else {
-                CompiledPredKind::IsNotNull
+                PhysicalPredicateKind::IsNotNull
             });
         }
         ValuePredicate::BboxIntersects(bbox) => {
@@ -63,8 +85,8 @@ pub(super) fn bind_predicate(
                 return Err(bbox_pred_invalid());
             };
             validate_query_bbox(bbox)?;
-            return Ok(CompiledPredKind::Value {
-                pred: TypedPred::Bytes(BytesPred::BboxIntersects { bbox: *bbox, kind }),
+            return Ok(PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Bytes(BytesPredicate::BboxIntersects { bbox: *bbox, kind }),
                 null_allowed,
             });
         }
@@ -72,9 +94,9 @@ pub(super) fn bind_predicate(
     }
     match val_ty {
         IrType::Null => Ok(if null_allowed {
-            CompiledPredKind::AlwaysTrue
+            PhysicalPredicateKind::AlwaysTrue
         } else {
-            CompiledPredKind::AlwaysFalse
+            PhysicalPredicateKind::AlwaysFalse
         }),
         IrType::Boolean => bind_unscaled_domain(
             predicate,
@@ -86,28 +108,28 @@ pub(super) fn bind_predicate(
                     scalar_as_bool(s)?,
                 ))))
             },
-            |p| TypedPred::Bool(p.map(|v| v.low != 0)),
+            |p| TypedPredicate::Bool(p.map(|v| v.low != 0)),
         ),
         IrType::Int8 => bind_int(
             predicate,
             null_allowed,
             i128::from(i8::MIN),
             i128::from(i8::MAX),
-            |p| TypedPred::Int8(p.map(|v| v.low as i8)),
+            |p| TypedPredicate::Int8(p.map(|v| v.low as i8)),
         ),
         IrType::Int16 => bind_int(
             predicate,
             null_allowed,
             i128::from(i16::MIN),
             i128::from(i16::MAX),
-            |p| TypedPred::Int16(p.map(|v| v.low as i16)),
+            |p| TypedPredicate::Int16(p.map(|v| v.low as i16)),
         ),
         IrType::Int32 | IrType::Date32 | IrType::Interval(IntervalUnit::YearMonth) => bind_int(
             predicate,
             null_allowed,
             i128::from(i32::MIN),
             i128::from(i32::MAX),
-            |p| TypedPred::Int32(p.map(|v| v.low as i32)),
+            |p| TypedPredicate::Int32(p.map(|v| v.low as i32)),
         ),
         IrType::Time32(unit) => {
             let scale = time_unit_nanos(*unit);
@@ -117,7 +139,7 @@ pub(super) fn bind_predicate(
                 i128::from(i32::MIN),
                 i128::from(i32::MAX),
                 &|s| scalar_as_time_scaled(s, scale),
-                |p| TypedPred::Int32(p.map(|v| v.low as i32)),
+                |p| TypedPredicate::Int32(p.map(|v| v.low as i32)),
             )
         }
         IrType::Int64 | IrType::Duration(_) => bind_int(
@@ -125,7 +147,7 @@ pub(super) fn bind_predicate(
             null_allowed,
             i128::from(i64::MIN),
             i128::from(i64::MAX),
-            |p| TypedPred::Int64(p.map(|v| v.low as i64)),
+            |p| TypedPredicate::Int64(p.map(|v| v.low as i64)),
         ),
         IrType::Time64(unit) => {
             let scale = time_unit_nanos(*unit);
@@ -135,7 +157,7 @@ pub(super) fn bind_predicate(
                 i128::from(i64::MIN),
                 i128::from(i64::MAX),
                 &|s| scalar_as_time_scaled(s, scale),
-                |p| TypedPred::Int64(p.map(|v| v.low as i64)),
+                |p| TypedPredicate::Int64(p.map(|v| v.low as i64)),
             )
         }
         IrType::Timestamp(unit, tz) => {
@@ -147,7 +169,7 @@ pub(super) fn bind_predicate(
                 i128::from(i64::MIN),
                 i128::from(i64::MAX),
                 &|s| scalar_as_timestamp_scaled(s, scale, col_utc),
-                |p| TypedPred::Int64(p.map(|v| v.low as i64)),
+                |p| TypedPredicate::Int64(p.map(|v| v.low as i64)),
             )
         }
         IrType::Date64 => {
@@ -160,21 +182,21 @@ pub(super) fn bind_predicate(
                     null_allowed,
                     i128::from(i64::MIN),
                     i128::from(i64::MAX),
-                    |p| TypedPred::Int64(p.map(|v| v.low as i64)),
+                    |p| TypedPredicate::Int64(p.map(|v| v.low as i64)),
                 )
             }
         }
         IrType::UInt8 => bind_int(predicate, null_allowed, 0, i128::from(u8::MAX), |p| {
-            TypedPred::UInt8(p.map(|v| v.low as u8))
+            TypedPredicate::UInt8(p.map(|v| v.low as u8))
         }),
         IrType::UInt16 => bind_int(predicate, null_allowed, 0, i128::from(u16::MAX), |p| {
-            TypedPred::UInt16(p.map(|v| v.low as u16))
+            TypedPredicate::UInt16(p.map(|v| v.low as u16))
         }),
         IrType::UInt32 => bind_int(predicate, null_allowed, 0, i128::from(u32::MAX), |p| {
-            TypedPred::UInt32(p.map(|v| v.low as u32))
+            TypedPredicate::UInt32(p.map(|v| v.low as u32))
         }),
         IrType::UInt64 => bind_int(predicate, null_allowed, 0, i128::from(u64::MAX), |p| {
-            TypedPred::UInt64(p.map(|v| v.low as u64))
+            TypedPredicate::UInt64(p.map(|v| v.low as u64))
         }),
         IrType::Float16 => bind_float16(
             predicate,
@@ -196,28 +218,28 @@ pub(super) fn bind_predicate(
             null_allowed,
             Int256::from_i128(i128::from(i32::MIN)),
             Int256::from_i128(i128::from(i32::MAX)),
-            |p| TypedPred::Int32(p.map(|v| v.low as i32)),
+            |p| TypedPredicate::Int32(p.map(|v| v.low as i32)),
         ),
         IrType::Decimal64(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::from_i128(i128::from(i64::MIN)),
             Int256::from_i128(i128::from(i64::MAX)),
-            |p| TypedPred::Int64(p.map(|v| v.low as i64)),
+            |p| TypedPredicate::Int64(p.map(|v| v.low as i64)),
         ),
         IrType::Decimal128(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::from_i128(i128::MIN),
             Int256::from_i128(i128::MAX),
-            |p| TypedPred::Decimal128(p.map(|v| v.low.cast_signed())),
+            |p| TypedPredicate::Decimal128(p.map(|v| v.low.cast_signed())),
         ),
         IrType::Decimal256(_, _) => bind_dec(
             predicate,
             null_allowed,
             Int256::MIN,
             Int256::MAX,
-            TypedPred::Decimal256,
+            TypedPredicate::Decimal256,
         ),
         IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => {
             bind_bytes(predicate, null_allowed, None, Some(semantics.collation()))
@@ -231,7 +253,7 @@ pub(super) fn bind_predicate(
             bind_bytes(predicate, null_allowed, fixed_byte_width(val_ty), None)
         }
         other => Err(ParquetError::invalid_input_fmt(format_args!(
-            "ValuePredicate is not supported for column type {other:?}"
+            "Predicate is not supported for column type {other:?}"
         ))),
     }
 }
@@ -266,8 +288,8 @@ fn scalar_as_i128(s: &ScalarValue) -> Result<i128> {
 }
 
 enum BoundOrd {
-    Folded(CompiledPredKind),
-    Pred(OrdPred<Int256>),
+    Folded(PhysicalPredicateKind),
+    Pred(OrdPredicate<Int256>),
 }
 
 fn time_unit_nanos(unit: TimeUnit) -> i128 {
@@ -345,11 +367,11 @@ pub(crate) fn scalar_as_timestamp_scaled(
 fn finish_bound(
     bound: Result<BoundOrd>,
     null_allowed: bool,
-    wrap: fn(OrdPred<Int256>) -> TypedPred,
-) -> Result<CompiledPredKind> {
+    wrap: fn(OrdPredicate<Int256>) -> TypedPredicate,
+) -> Result<PhysicalPredicateKind> {
     match bound? {
         BoundOrd::Folded(kind) => Ok(kind),
-        BoundOrd::Pred(p) => Ok(CompiledPredKind::Value {
+        BoundOrd::Pred(p) => Ok(PhysicalPredicateKind::Value {
             pred: wrap(p),
             null_allowed,
         }),
@@ -371,12 +393,12 @@ fn bind_discrete_domain(
 ) -> Result<BoundOrd> {
     match predicate {
         ValuePredicate::Eq(s) => Ok(match exact(s)? {
-            Some(v) => BoundOrd::Pred(OrdPred::Eq(v)),
-            None => BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)),
+            Some(v) => BoundOrd::Pred(OrdPredicate::Eq(v)),
+            None => BoundOrd::Folded(PhysicalPredicateKind::fold_empty(null_allowed)),
         }),
         ValuePredicate::NotEq(s) => Ok(match exact(s)? {
-            Some(v) => BoundOrd::Pred(OrdPred::NotEq(v)),
-            None => BoundOrd::Folded(CompiledPredKind::fold_non_null_tautology(null_allowed)),
+            Some(v) => BoundOrd::Pred(OrdPredicate::NotEq(v)),
+            None => BoundOrd::Folded(PhysicalPredicateKind::fold_non_null_tautology(null_allowed)),
         }),
         ValuePredicate::Range { lower, upper } => {
             let lower_bound = lower
@@ -391,26 +413,32 @@ fn bind_discrete_domain(
                 None => dom_min,
                 Some(Some(v)) => v,
                 Some(None) => {
-                    return Ok(BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)));
+                    return Ok(BoundOrd::Folded(PhysicalPredicateKind::fold_empty(
+                        null_allowed,
+                    )));
                 }
             };
             let hi = match upper_bound {
                 None => dom_max,
                 Some(Some(v)) => v,
                 Some(None) => {
-                    return Ok(BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)));
+                    return Ok(BoundOrd::Folded(PhysicalPredicateKind::fold_empty(
+                        null_allowed,
+                    )));
                 }
             };
             if lo > hi {
-                Ok(BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)))
-            } else if lo == dom_min && hi == dom_max {
-                Ok(BoundOrd::Folded(CompiledPredKind::fold_non_null_tautology(
+                Ok(BoundOrd::Folded(PhysicalPredicateKind::fold_empty(
                     null_allowed,
                 )))
+            } else if lo == dom_min && hi == dom_max {
+                Ok(BoundOrd::Folded(
+                    PhysicalPredicateKind::fold_non_null_tautology(null_allowed),
+                ))
             } else if lo == hi {
-                Ok(BoundOrd::Pred(OrdPred::Eq(lo)))
+                Ok(BoundOrd::Pred(OrdPredicate::Eq(lo)))
             } else {
-                Ok(BoundOrd::Pred(OrdPred::Range {
+                Ok(BoundOrd::Pred(OrdPredicate::Range {
                     lower: (lo > dom_min).then_some(lo),
                     upper: (hi < dom_max).then_some(hi),
                 }))
@@ -428,13 +456,13 @@ fn bind_discrete_domain(
             vals.dedup();
             // Fold full two-element discrete domains such as Boolean `[0, 1]`.
             if dom_min.checked_next() == Some(dom_max) && vals.len() == 2 {
-                return Ok(BoundOrd::Folded(CompiledPredKind::fold_no_points(
+                return Ok(BoundOrd::Folded(PhysicalPredicateKind::fold_no_points(
                     !negated,
                     null_allowed,
                 )));
             }
-            Ok(OrdPred::of_set(vals, negated).map_or_else(
-                || BoundOrd::Folded(CompiledPredKind::fold_no_points(negated, null_allowed)),
+            Ok(OrdPredicate::of_set(vals, negated).map_or_else(
+                || BoundOrd::Folded(PhysicalPredicateKind::fold_no_points(negated, null_allowed)),
                 BoundOrd::Pred,
             ))
         }
@@ -444,7 +472,7 @@ fn bind_discrete_domain(
         | ValuePredicate::NotContains(_)
         | ValuePredicate::Like { .. } => Err(string_pred_invalid()),
         ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("ValuePredicate variant {predicate:?}")),
+        _ => crate::nyi(format_args!("Predicate variant {predicate:?}")),
     }
 }
 
@@ -454,8 +482,8 @@ fn bind_unscaled_domain(
     dom_min: Int256,
     dom_max: Int256,
     read: &dyn Fn(&ScalarValue) -> Result<DecimalScalar>,
-    wrap: fn(OrdPred<Int256>) -> TypedPred,
-) -> Result<CompiledPredKind> {
+    wrap: fn(OrdPredicate<Int256>) -> TypedPredicate,
+) -> Result<PhysicalPredicateKind> {
     finish_bound(
         bind_discrete_domain(
             predicate,
@@ -499,8 +527,8 @@ fn bind_int(
     null_allowed: bool,
     dom_min: i128,
     dom_max: i128,
-    wrap: fn(OrdPred<Int256>) -> TypedPred,
-) -> Result<CompiledPredKind> {
+    wrap: fn(OrdPredicate<Int256>) -> TypedPredicate,
+) -> Result<PhysicalPredicateKind> {
     bind_unscaled_domain(
         predicate,
         null_allowed,
@@ -520,8 +548,8 @@ fn bind_dec(
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
-    wrap: fn(OrdPred<Int256>) -> TypedPred,
-) -> Result<CompiledPredKind> {
+    wrap: fn(OrdPredicate<Int256>) -> TypedPredicate,
+) -> Result<PhysicalPredicateKind> {
     bind_unscaled_domain(
         predicate,
         null_allowed,
@@ -557,8 +585,8 @@ fn bind_scaled_int_domain(
     dom_min: i128,
     dom_max: i128,
     extract: &dyn Fn(&ScalarValue) -> Result<(i128, i128)>,
-    wrap: fn(OrdPred<Int256>) -> TypedPred,
-) -> Result<CompiledPredKind> {
+    wrap: fn(OrdPredicate<Int256>) -> TypedPredicate,
+) -> Result<PhysicalPredicateKind> {
     finish_bound(
         bind_discrete_domain(
             predicate,
@@ -614,14 +642,14 @@ fn bind_scaled_int_domain(
 fn bind_date64_from_days(
     predicate: &ValuePredicate,
     null_allowed: bool,
-) -> Result<CompiledPredKind> {
+) -> Result<PhysicalPredicateKind> {
     bind_scaled_int_domain(
         predicate,
         null_allowed,
         i128::from(i32::MIN),
         i128::from(i32::MAX),
         &|s| Ok((scalar_as_i128(s)?, MS_PER_DAY)),
-        |p| TypedPred::Date64FromDays(p.map(|v| v.low as i32)),
+        |p| TypedPredicate::Date64FromDays(p.map(|v| v.low as i32)),
     )
 }
 
@@ -668,7 +696,7 @@ fn bind_bytes(
     null_allowed: bool,
     fixed_width: Option<usize>,
     string_mode: Option<Collation>,
-) -> Result<CompiledPredKind> {
+) -> Result<PhysicalPredicateKind> {
     // Apply the same ordering before folding bounds and sorting IN lists
     // that the decoder uses to search them. LIKE keeps its pattern semantics.
     let utf8 = string_mode.is_some();
@@ -691,27 +719,27 @@ fn bind_bytes(
     };
     let comparison = |cmp| {
         if fold_ascii {
-            BytesPred::AsciiCaseInsensitive(cmp)
+            BytesPredicate::AsciiCaseInsensitive(cmp)
         } else {
-            BytesPred::Cmp(cmp)
+            BytesPredicate::Cmp(cmp)
         }
     };
 
-    let wrap = |bp: BytesPred| CompiledPredKind::Value {
-        pred: TypedPred::Bytes(bp),
+    let wrap = |bp: BytesPredicate| PhysicalPredicateKind::Value {
+        pred: TypedPredicate::Bytes(bp),
         null_allowed,
     };
     fn check_width(
         impossible: bool,
         negated: bool,
         null_allowed: bool,
-        build: impl FnOnce() -> BytesPred,
-    ) -> CompiledPredKind {
+        build: impl FnOnce() -> BytesPredicate,
+    ) -> PhysicalPredicateKind {
         if impossible {
-            CompiledPredKind::fold_no_points(negated, null_allowed)
+            PhysicalPredicateKind::fold_no_points(negated, null_allowed)
         } else {
-            CompiledPredKind::Value {
-                pred: TypedPred::Bytes(build()),
+            PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Bytes(build()),
                 null_allowed,
             }
         }
@@ -723,7 +751,7 @@ fn bind_bytes(
                 fixed_width.is_some_and(|w| b.len() != w),
                 false,
                 null_allowed,
-                || comparison(CmpPred::Eq(b)),
+                || comparison(Comparison::Eq(b)),
             ))
         }
         ValuePredicate::NotEq(s) => {
@@ -732,7 +760,7 @@ fn bind_bytes(
                 fixed_width.is_some_and(|w| b.len() != w),
                 true,
                 null_allowed,
-                || comparison(CmpPred::NotEq(b)),
+                || comparison(Comparison::NotEq(b)),
             ))
         }
         ValuePredicate::Range { lower, upper } => {
@@ -742,28 +770,30 @@ fn bind_bytes(
             if let Some((ref h, false)) = hi
                 && h.is_empty()
             {
-                return Ok(CompiledPredKind::fold_empty(null_allowed));
+                return Ok(PhysicalPredicateKind::fold_empty(null_allowed));
             }
             if let (Some((l, l_inc)), Some((h, h_inc))) = (&lo, &hi) {
                 match l.as_ref().cmp(h.as_ref()) {
-                    Ordering::Greater => return Ok(CompiledPredKind::fold_empty(null_allowed)),
+                    Ordering::Greater => {
+                        return Ok(PhysicalPredicateKind::fold_empty(null_allowed));
+                    }
                     Ordering::Equal if !l_inc || !h_inc => {
-                        return Ok(CompiledPredKind::fold_empty(null_allowed));
+                        return Ok(PhysicalPredicateKind::fold_empty(null_allowed));
                     }
                     Ordering::Equal => {
                         if fixed_width.is_some_and(|w| l.len() != w) {
-                            return Ok(CompiledPredKind::fold_empty(null_allowed));
+                            return Ok(PhysicalPredicateKind::fold_empty(null_allowed));
                         }
-                        return Ok(wrap(comparison(CmpPred::Eq(l.clone()))));
+                        return Ok(wrap(comparison(Comparison::Eq(l.clone()))));
                     }
                     Ordering::Less => {}
                 }
             }
             let lo = lo.filter(|(b, inc)| !(b.is_empty() && *inc));
             if lo.is_none() && hi.is_none() {
-                return Ok(CompiledPredKind::fold_non_null_tautology(null_allowed));
+                return Ok(PhysicalPredicateKind::fold_non_null_tautology(null_allowed));
             }
-            Ok(wrap(comparison(CmpPred::Range {
+            Ok(wrap(comparison(Comparison::Range {
                 lower: lo,
                 upper: hi,
             })))
@@ -779,39 +809,42 @@ fn bind_bytes(
             }
             par1_ir::sort::sort(&mut vals);
             vals.dedup();
-            Ok(CmpPred::of_set(vals, negated).map_or_else(
-                || CompiledPredKind::fold_no_points(negated, null_allowed),
+            Ok(Comparison::of_set(vals, negated).map_or_else(
+                || PhysicalPredicateKind::fold_no_points(negated, null_allowed),
                 |cmp| wrap(comparison(cmp)),
             ))
         }
         ValuePredicate::StartsWith(prefix) => {
             if prefix.is_empty() {
-                Ok(CompiledPredKind::fold_non_null_tautology(null_allowed))
+                Ok(PhysicalPredicateKind::fold_non_null_tautology(null_allowed))
             } else {
                 Ok(check_width(
                     fixed_width.is_some_and(|w| prefix.len() > w),
                     false,
                     null_allowed,
-                    || BytesPred::StartsWith(prefix.clone()),
+                    || BytesPredicate::StartsWith(prefix.clone()),
                 ))
             }
         }
         ValuePredicate::EndsWith(suffix) => {
             if suffix.is_empty() {
-                Ok(CompiledPredKind::fold_non_null_tautology(null_allowed))
+                Ok(PhysicalPredicateKind::fold_non_null_tautology(null_allowed))
             } else {
                 Ok(check_width(
                     fixed_width.is_some_and(|w| suffix.len() > w),
                     false,
                     null_allowed,
-                    || BytesPred::EndsWith(suffix.clone()),
+                    || BytesPredicate::EndsWith(suffix.clone()),
                 ))
             }
         }
         ValuePredicate::Contains(needle) | ValuePredicate::NotContains(needle) => {
             let negated = matches!(predicate, ValuePredicate::NotContains(_));
             if needle.is_empty() {
-                Ok(CompiledPredKind::fold_no_points(!negated, null_allowed))
+                Ok(PhysicalPredicateKind::fold_no_points(
+                    !negated,
+                    null_allowed,
+                ))
             } else {
                 Ok(check_width(
                     fixed_width.is_some_and(|w| needle.len() > w),
@@ -820,9 +853,9 @@ fn bind_bytes(
                     || {
                         let compiled = CompiledContains::new(needle.clone());
                         if negated {
-                            BytesPred::NotContains(compiled)
+                            BytesPredicate::NotContains(compiled)
                         } else {
-                            BytesPred::Contains(compiled)
+                            BytesPredicate::Contains(compiled)
                         }
                     },
                 ))
@@ -835,16 +868,18 @@ fn bind_bytes(
         } => {
             let negated = *negated;
             Ok(match compile_like(pattern, *escape, negated, utf8)? {
-                LoweredLike::MatchAll => CompiledPredKind::fold_no_points(!negated, null_allowed),
+                LoweredLike::MatchAll => {
+                    PhysicalPredicateKind::fold_no_points(!negated, null_allowed)
+                }
                 LoweredLike::Exact(b) => check_width(
                     fixed_width.is_some_and(|w| b.len() != w),
                     negated,
                     null_allowed,
                     || {
-                        BytesPred::Cmp(if negated {
-                            CmpPred::NotEq(b)
+                        BytesPredicate::Cmp(if negated {
+                            Comparison::NotEq(b)
                         } else {
-                            CmpPred::Eq(b)
+                            Comparison::Eq(b)
                         })
                     },
                 ),
@@ -854,7 +889,7 @@ fn bind_bytes(
                         fixed_width.is_some_and(|w| prefix.len() > w),
                         false,
                         null_allowed,
-                        || BytesPred::StartsWith(prefix),
+                        || BytesPredicate::StartsWith(prefix),
                     )
                 }
                 LoweredLike::Suffix(suffix) => {
@@ -863,7 +898,7 @@ fn bind_bytes(
                         fixed_width.is_some_and(|w| suffix.len() > w),
                         false,
                         null_allowed,
-                        || BytesPred::EndsWith(suffix),
+                        || BytesPredicate::EndsWith(suffix),
                     )
                 }
                 LoweredLike::Substring(compiled) => check_width(
@@ -872,9 +907,9 @@ fn bind_bytes(
                     null_allowed,
                     || {
                         if negated {
-                            BytesPred::NotContains(compiled)
+                            BytesPredicate::NotContains(compiled)
                         } else {
-                            BytesPred::Contains(compiled)
+                            BytesPredicate::Contains(compiled)
                         }
                     },
                 ),
@@ -882,11 +917,11 @@ fn bind_bytes(
                     fixed_width.is_some_and(|w| !compiled.can_match_fixed_width(w)),
                     negated,
                     null_allowed,
-                    || BytesPred::Like(Arc::new(compiled)),
+                    || BytesPredicate::Like(Arc::new(compiled)),
                 ),
             })
         }
         ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("ValuePredicate variant {predicate:?}")),
+        _ => crate::nyi(format_args!("Predicate variant {predicate:?}")),
     }
 }

@@ -28,7 +28,7 @@ use par1_ir::bitmap::BitBuilder;
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, IrColumn};
 
-use crate::filter::compile::{CompiledPredKind, TypedPred};
+use crate::filter::predicate::{PhysicalPredicateKind, TypedPredicate};
 use crate::leaf::header::is_plain;
 use crate::leaf::slot::{ActiveDemand, PageSlot};
 use crate::leaf::{FlatLeafDecoder, LeafCore};
@@ -97,7 +97,7 @@ pub(crate) struct PredFilterCtl<'a> {
     /// Active window selection.
     pub(crate) sel: &'a WindowSelection,
     /// Normalized compiled predicate to match.
-    pub(crate) pred: &'a CompiledPredKind,
+    pub(crate) pred: &'a PhysicalPredicateKind,
     /// Whether this column is an exclusive filter-only leaf (no output or later
     /// filter needs its values).
     pub(crate) exclusive_filter_only: bool,
@@ -124,23 +124,23 @@ pub(crate) fn filter_pred(
     decoder.run_guarded(|leaf| {
         let core = leaf.core_mut();
         let (pred, null_allowed) = match ctl.pred {
-            CompiledPredKind::AlwaysTrue | CompiledPredKind::AlwaysFalse => {
+            PhysicalPredicateKind::AlwaysTrue | PhysicalPredicateKind::AlwaysFalse => {
                 return Ok(FilterStep::Fallback);
             }
-            CompiledPredKind::IsNull | CompiledPredKind::IsNotNull => {
+            PhysicalPredicateKind::IsNull | PhysicalPredicateKind::IsNotNull => {
                 if ctl.exclusive_filter_only {
-                    let keep_nulls = matches!(ctl.pred, CompiledPredKind::IsNull);
+                    let keep_nulls = matches!(ctl.pred, PhysicalPredicateKind::IsNull);
                     let mask = filter_nulls_rows(core, ctl.sel.len(), keep_nulls)?;
                     return Ok(FilterStep::Consumed(mask));
                 }
                 return Ok(FilterStep::Fallback);
             }
-            CompiledPredKind::Value { pred, null_allowed } => (pred, *null_allowed),
+            PhysicalPredicateKind::Value { pred, null_allowed } => (pred, *null_allowed),
         };
 
         if let Some(dict) = &ctl.dict {
             let raw_bytes = match pred {
-                TypedPred::Bytes(bytes_pred) => raw_dict_bytes.map(|m| (bytes_pred, m)),
+                TypedPredicate::Bytes(bytes_pred) => raw_dict_bytes.map(|m| (bytes_pred, m)),
                 _ => None,
             };
             let step = filter_dict_rows(
@@ -163,7 +163,7 @@ pub(crate) fn filter_pred(
         } else {
             FilterMode::Select
         };
-        if let TypedPred::Bytes(bytes_pred) = pred {
+        if let TypedPredicate::Bytes(bytes_pred) = pred {
             if let Some(utf8) = plain_bytes {
                 return filter_bytes_rows(core, ctl.sel, bytes_pred, null_allowed, utf8, mode);
             }

@@ -27,9 +27,9 @@ use super::virtual_columns::{
 use super::window::{MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::FilterOrder;
-use crate::filter::compile::{
-    CompiledPred, CompiledPredKind, CompiledVirtualPred, FilterPlan, FilterProg, OrdPred,
-    VirtualPredKind,
+use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::predicate::{
+    OrdPredicate, PhysicalPredicate, PhysicalPredicateKind, VirtualPredicate, VirtualPredicateKind,
 };
 use crate::filter::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use crate::leaf::FlatLeafDecoder;
@@ -116,7 +116,7 @@ fn is_chunk_dictionary_encoded(chunk: &ColumnChunk<'_>) -> bool {
 /// Computes cold-start static sort keys for every filter in `plan` against
 /// `footer`'s `row_group`, indexed by registration order (`0..n`).
 pub(crate) fn cold_filter_keys(
-    plan: &FilterPlan,
+    plan: &ScanFilterPlan,
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
@@ -155,19 +155,18 @@ pub(crate) fn cold_filter_keys(
     let mut keys = Vec::with_capacity(plan.filters().len());
     for prog in plan.filters() {
         let key = match prog {
-            FilterProg::VirtualPred { id, .. } | FilterProg::VirtualDynamic { id, .. } => {
-                ColdFilterKey {
-                    tier: 0,
-                    compressed_bytes: 0,
-                    id: *id,
-                }
-            }
-            FilterProg::VirtualColumn { id, .. } => ColdFilterKey {
+            CompiledFilter::VirtualPredicate { id, .. }
+            | CompiledFilter::VirtualDynamic { id, .. } => ColdFilterKey {
+                tier: 0,
+                compressed_bytes: 0,
+                id: *id,
+            },
+            CompiledFilter::VirtualColumn { id, .. } => ColdFilterKey {
                 tier: 1,
                 compressed_bytes: 0,
                 id: *id,
             },
-            FilterProg::Pred { id, pred: compiled } => {
+            CompiledFilter::Predicate { id, pred: compiled } => {
                 let (compressed_bytes, single_tier) = leaf_info(compiled.target.leaf)?;
                 let tier = if compiled.is_terminal() {
                     2
@@ -180,7 +179,7 @@ pub(crate) fn cold_filter_keys(
                     id: *id,
                 }
             }
-            FilterProg::Dynamic { id, target, .. } => {
+            CompiledFilter::Dynamic { id, target, .. } => {
                 let (compressed_bytes, tier) = leaf_info(target.leaf)?;
                 ColdFilterKey {
                     tier,
@@ -188,7 +187,7 @@ pub(crate) fn cold_filter_keys(
                     id: *id,
                 }
             }
-            FilterProg::Column { id, target, .. } => {
+            CompiledFilter::Column { id, target, .. } => {
                 let (compressed_bytes, _) = leaf_info(target.leaf)?;
                 ColdFilterKey {
                     tier: 6,
@@ -196,7 +195,7 @@ pub(crate) fn cold_filter_keys(
                     id: *id,
                 }
             }
-            FilterProg::Batch { id, columns, .. } => {
+            CompiledFilter::Batch { id, columns, .. } => {
                 let leaves = columns.leaves();
                 if leaves.is_empty() && !columns.virtual_cols.is_empty() {
                     ColdFilterKey {
@@ -447,8 +446,8 @@ pub struct AdaptiveFeedback {
     row_group_hit_rate: Option<f64>,
     /// Per-filter decayed runtime feedback indexed by registration order.
     filters: Vec<FilterFeedback>,
-    /// Last observed generation per filter for [`FilterProg::Dynamic`] and
-    /// [`FilterProg::VirtualDynamic`], so tightening a dynamic filter
+    /// Last observed generation per filter for [`CompiledFilter::Dynamic`] and
+    /// [`CompiledFilter::VirtualDynamic`], so tightening a dynamic filter
     /// invalidates stale cross-RG/cross-file feedback.
     dynamic_generations: Vec<Option<u64>>,
 }
@@ -642,7 +641,7 @@ impl AdaptiveFeedback {
     /// [`ParquetScan`](crate::ParquetScan): sanitizes all values, discards
     /// per-filter stats when filter counts differ, and resets any filter slot
     /// whose kind changed or whose dynamic generation moved.
-    pub(crate) fn prepare_for_plan(&mut self, plan: Option<&FilterPlan>) {
+    pub(crate) fn prepare_for_plan(&mut self, plan: Option<&ScanFilterPlan>) {
         self.sanitize();
         let Some(plan) = plan else {
             self.clear_filters();
@@ -660,10 +659,10 @@ impl AdaptiveFeedback {
         self.align_generations(plan.filters());
     }
 
-    /// Clears stale cross-RG feedback for any [`FilterProg::Dynamic`] or
-    /// [`FilterProg::VirtualDynamic`] whose generation changed since the
+    /// Clears stale cross-RG feedback for any [`CompiledFilter::Dynamic`] or
+    /// [`CompiledFilter::VirtualDynamic`] whose generation changed since the
     /// previous row group.
-    pub(crate) fn sync_dynamic_generations(&mut self, plan: &FilterPlan) {
+    pub(crate) fn sync_dynamic_generations(&mut self, plan: &ScanFilterPlan) {
         if self.dynamic_generations.len() != plan.filters().len() {
             self.prepare_for_plan(Some(plan));
             return;
@@ -673,7 +672,7 @@ impl AdaptiveFeedback {
 
     /// Aligns `dynamic_generations` with `filters` (same length), clearing
     /// per-filter stats for any slot whose dynamic generation or kind changed.
-    fn align_generations(&mut self, filters: &[FilterProg]) {
+    fn align_generations(&mut self, filters: &[CompiledFilter]) {
         for prog in filters {
             let id = prog.id();
             let current = prog.dynamic_generation();
@@ -779,11 +778,11 @@ impl AdaptiveFeedback {
 /// Ordered chain of filters active on one [`RowGroupDecoder`](super::RowGroupDecoder).
 #[derive(Debug, Clone)]
 pub(crate) struct FilterChain {
-    pub(crate) plan: Arc<FilterPlan>,
-    /// Indexed by [`FilterProg::id`]: `true` when row-group statistics already
+    pub(crate) plan: Arc<ScanFilterPlan>,
+    /// Indexed by [`CompiledFilter::id`]: `true` when row-group statistics already
     /// proved this static filter `AllMatched` on this row group.
     pub(crate) skip_filter: Vec<bool>,
-    /// Indexed by [`FilterProg::id`]: `BoundColumn` binding for each filter.
+    /// Indexed by [`CompiledFilter::id`]: `BoundColumn` binding for each filter.
     pub(crate) bindings: Arc<[FilterBinding]>,
     /// Cold-start static ordering keys indexed by registration order (`0..n`);
     /// populated only under [`FilterOrder::Adaptive`].
@@ -855,12 +854,12 @@ pub(crate) struct FilterRuntime {
 /// Returns whether `prog` evaluates solely over synthesized virtual columns
 /// without reading any physical Parquet leaf.
 #[inline]
-fn is_zero_io_virtual_prog(prog: &FilterProg, binding: &FilterBinding) -> bool {
+fn is_zero_io_virtual_prog(prog: &CompiledFilter, binding: &FilterBinding) -> bool {
     match prog {
-        FilterProg::VirtualPred { .. }
-        | FilterProg::VirtualDynamic { .. }
-        | FilterProg::VirtualColumn { .. } => true,
-        FilterProg::Batch { columns, .. } => {
+        CompiledFilter::VirtualPredicate { .. }
+        | CompiledFilter::VirtualDynamic { .. }
+        | CompiledFilter::VirtualColumn { .. } => true,
+        CompiledFilter::Batch { columns, .. } => {
             columns.leaves().is_empty()
                 && !columns.virtual_cols.is_empty()
                 && matches!(
@@ -868,7 +867,9 @@ fn is_zero_io_virtual_prog(prog: &FilterProg, binding: &FilterBinding) -> bool {
                     FilterBinding::Batch { col_indices, .. } if col_indices.is_empty()
                 )
         }
-        FilterProg::Pred { .. } | FilterProg::Dynamic { .. } | FilterProg::Column { .. } => false,
+        CompiledFilter::Predicate { .. }
+        | CompiledFilter::Dynamic { .. }
+        | CompiledFilter::Column { .. } => false,
     }
 }
 
@@ -878,7 +879,7 @@ impl FilterRuntime {
         reason = "internal constructor taking per-RG scan context and chunk cache"
     )]
     pub(crate) fn new(
-        plan: Arc<FilterPlan>,
+        plan: Arc<ScanFilterPlan>,
         skip_filter: Vec<bool>,
         bindings: Arc<[FilterBinding]>,
         footer: FooterView<'_>,
@@ -891,7 +892,7 @@ impl FilterRuntime {
         let dynamic_generations: Vec<Option<u64>> = plan
             .filters()
             .iter()
-            .map(FilterProg::dynamic_generation)
+            .map(CompiledFilter::dynamic_generation)
             .collect();
         let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
             let cold_keys = cold_filter_keys(&plan, footer, row_group, rg_chunks)?;
@@ -1246,11 +1247,11 @@ impl FilterStats {
         dict_generation: u64,
         col_idx: usize,
         struct_path: &[usize],
-        compiled: &CompiledPred,
+        compiled: &PhysicalPredicate,
         pool: Option<&mut BufPool>,
     ) -> Result<()> {
-        let keeps_all = matches!(compiled.kind, CompiledPredKind::AlwaysTrue);
-        if keeps_all || matches!(compiled.kind, CompiledPredKind::AlwaysFalse) {
+        let keeps_all = matches!(compiled.kind, PhysicalPredicateKind::AlwaysTrue);
+        if keeps_all || matches!(compiled.kind, PhysicalPredicateKind::AlwaysFalse) {
             let rows_in = win.sel.selected_count() as u64;
             let rows_scanned = win.sel.len() as u64;
             let rows_out = if keeps_all {
@@ -1266,7 +1267,7 @@ impl FilterStats {
 
         let is_null_only = matches!(
             compiled.kind,
-            CompiledPredKind::IsNull | CompiledPredKind::IsNotNull
+            PhysicalPredicateKind::IsNull | PhysicalPredicateKind::IsNotNull
         );
         let is_var_bytes = state.columns[col_idx].ir_type.is_utf8()
             || state.columns[col_idx].ir_type.binary_layout().is_some();
@@ -1394,25 +1395,25 @@ impl FilterStats {
         win: &mut RowWindow,
         filter_id: usize,
         file_row_offset: i64,
-        pred: &CompiledVirtualPred,
+        pred: &VirtualPredicate,
     ) -> Result<()> {
         let rows_in = win.sel.selected_count() as u64;
         match &pred.kind {
-            VirtualPredKind::AlwaysTrue => {
+            VirtualPredicateKind::AlwaysTrue => {
                 self.record_sample(filter_id, rows_in, rows_in, rows_in, 0);
                 return Ok(());
             }
-            VirtualPredKind::AlwaysFalse => {
+            VirtualPredicateKind::AlwaysFalse => {
                 win.sel = WindowSelection::None(win.sel.len());
                 drop_selected_columns(win);
                 self.record_sample(filter_id, rows_in, 0, rows_in, 0);
                 return Ok(());
             }
-            VirtualPredKind::Ord(_) => {}
+            VirtualPredicateKind::Ord(_) => {}
         }
 
         let start = Instant::now();
-        let VirtualPredKind::Ord(ord) = &pred.kind else {
+        let VirtualPredicateKind::Ord(ord) = &pred.kind else {
             unreachable!("AlwaysTrue/AlwaysFalse returned above");
         };
         match pred.target {
@@ -1432,14 +1433,14 @@ impl FilterStats {
     }
 }
 
-/// Evaluates an `OrdPred<i64>` targeting `VirtualColumnKind::RowNumber { offset }`
+/// Evaluates an `OrdPredicate<i64>` targeting `VirtualColumnKind::RowNumber { offset }`
 /// directly against `win.sel` using checked window coordinates.
 fn eval_row_number_ord_on_window(
     state: &DecodeState,
     win: &mut RowWindow,
     file_row_offset: i64,
     offset: i64,
-    ord: &OrdPred<i64>,
+    ord: &OrdPredicate<i64>,
 ) -> Result<()> {
     let view = win.sel.as_view();
     let Some(bounds) = view.selected_bounds() else {
@@ -1460,7 +1461,7 @@ fn eval_row_number_ord_on_window(
 
     let keep_match = !ord.is_negated();
     match ord {
-        OrdPred::Eq(target) | OrdPred::NotEq(target) => {
+        OrdPredicate::Eq(target) | OrdPredicate::NotEq(target) => {
             if *target < min_val || *target > max_val {
                 if keep_match {
                     drop_all(win);
@@ -1484,7 +1485,7 @@ fn eval_row_number_ord_on_window(
                 build_row_number_hits_mask(len, base, std::slice::from_ref(target), keep_match);
             state.apply_window_mask(win, mask.mask())?;
         }
-        OrdPred::Range { lower, upper } => {
+        OrdPredicate::Range { lower, upper } => {
             let lo_val = lower.map_or(min_val, |l| l.max(min_val));
             let hi_val = upper.map_or(max_val, |u| u.min(max_val));
             if lo_val > hi_val {
@@ -1506,7 +1507,7 @@ fn eval_row_number_ord_on_window(
             bb.append_n(len - (hi + 1), false);
             state.apply_window_mask(win, bb.finish_bit_buf().mask())?;
         }
-        OrdPred::In(sorted) | OrdPred::NotIn(sorted) => {
+        OrdPredicate::In(sorted) | OrdPredicate::NotIn(sorted) => {
             let lo_pos = sorted.partition_point(|&v| v < min_val);
             let hi_pos = lo_pos + sorted[lo_pos..].partition_point(|&v| v <= max_val);
             let hits = &sorted[lo_pos..hi_pos];
@@ -1561,14 +1562,14 @@ fn run_zero_io_virtual_prog(
     file_row_offset: i64,
     state: &DecodeState,
     win: &mut RowWindow,
-    prog: &FilterProg,
+    prog: &CompiledFilter,
     dynamic_gen_changed: &mut bool,
 ) -> Result<()> {
     match prog {
-        FilterProg::VirtualPred { id, pred } => {
+        CompiledFilter::VirtualPredicate { id, pred } => {
             stats.run_virtual_pred_filter(state, win, *id, file_row_offset, pred)?;
         }
-        FilterProg::VirtualDynamic { id, source, .. } => {
+        CompiledFilter::VirtualDynamic { id, source, .. } => {
             let id = *id;
             let snapshot = source.snapshot();
             *dynamic_gen_changed |= refresh_dynamic_generation(
@@ -1588,7 +1589,7 @@ fn run_zero_io_virtual_prog(
                 stats.record_sample(id, rows_in, rows_in, rows_in, 0);
             }
         }
-        FilterProg::VirtualColumn { id, target, filter } => {
+        CompiledFilter::VirtualColumn { id, target, filter } => {
             let rows_in = win.sel.selected_count() as u64;
             let start = Instant::now();
             let col = materialize_virtual_column(
@@ -1602,7 +1603,7 @@ fn run_zero_io_virtual_prog(
             state.apply_selected_mask(win, mask.mask())?;
             stats.record_window_sample(win, *id, rows_in, rows_in, start);
         }
-        FilterProg::Batch {
+        CompiledFilter::Batch {
             id,
             columns,
             filter,
@@ -1638,7 +1639,9 @@ fn run_zero_io_virtual_prog(
             state.apply_selected_mask(win, mask.mask())?;
             stats.record_window_sample(win, *id, rows_in, rows_in, start);
         }
-        FilterProg::Pred { .. } | FilterProg::Dynamic { .. } | FilterProg::Column { .. } => {
+        CompiledFilter::Predicate { .. }
+        | CompiledFilter::Dynamic { .. }
+        | CompiledFilter::Column { .. } => {
             unreachable!("non-virtual filter passed to run_zero_io_virtual_prog");
         }
     }
@@ -1839,7 +1842,7 @@ impl FilterRuntime {
                 continue;
             }
             match prog {
-                FilterProg::Pred { id, pred: compiled } => {
+                CompiledFilter::Predicate { id, pred: compiled } => {
                     let (col_idx, struct_path) = self.chain.single_binding(*id)?;
                     self.stats.run_compiled_pred_filter(
                         &self.chain,
@@ -1853,7 +1856,7 @@ impl FilterRuntime {
                         pool.as_deref_mut(),
                     )?;
                 }
-                FilterProg::Dynamic { id, source, .. } => {
+                CompiledFilter::Dynamic { id, source, .. } => {
                     let id = *id;
                     // One snapshot per window run: its generation keys the
                     // cached dictionary masks, so it must come from the same
@@ -1887,7 +1890,7 @@ impl FilterRuntime {
                         self.stats.record_sample(id, rows_in, rows_in, rows_in, 0);
                     }
                 }
-                FilterProg::Column { id, filter, target } => {
+                CompiledFilter::Column { id, filter, target } => {
                     let (col_idx, struct_path) = self.chain.single_binding(*id)?;
                     // Run once on the dictionary page rather than per window.
                     // A hook on Dictionary(K, V) expects the full dictionary
@@ -1957,9 +1960,9 @@ impl FilterRuntime {
                         },
                     )?;
                 }
-                FilterProg::VirtualPred { .. }
-                | FilterProg::VirtualDynamic { .. }
-                | FilterProg::VirtualColumn { .. } => {
+                CompiledFilter::VirtualPredicate { .. }
+                | CompiledFilter::VirtualDynamic { .. }
+                | CompiledFilter::VirtualColumn { .. } => {
                     run_zero_io_virtual_prog(
                         &mut self.stats,
                         &mut self.dynamic_generations,
@@ -1972,7 +1975,7 @@ impl FilterRuntime {
                         &mut dynamic_gen_changed,
                     )?;
                 }
-                FilterProg::Batch {
+                CompiledFilter::Batch {
                     id,
                     columns,
                     filter,
@@ -2429,7 +2432,8 @@ mod tests {
     use crate::decode::window::{FilterProgress, RowWindow, WindowColumn};
     use crate::file::ParquetFooter;
     use crate::file::footer::RowGroupChunkCache;
-    use crate::filter::compile::{CompileCtl, FilterPlan};
+    use crate::filter::compile::ScanFilterPlan;
+    use crate::filter::predicate::CompileContext;
     use crate::filter::{
         DynamicPredicateSource, FilterOrder, ScalarValue, ScanFilter, ValuePredicate, col,
         row_group_index, row_number,
@@ -2568,14 +2572,14 @@ mod tests {
         file_row_offset: i64,
     ) -> FilterRuntime {
         let view = footer.view();
-        let ctl = CompileCtl {
+        let ctl = CompileContext {
             parquet_schema: view.schema(),
             mapping: &resolved.mapping,
             virtual_columns: vcols,
             utf8_replace: false,
             semantics: crate::settings::PredicateSemantics::new(),
         };
-        let plan = Arc::new(FilterPlan::compile(&ctl, filters, order).unwrap());
+        let plan = Arc::new(ScanFilterPlan::compile(&ctl, filters, order).unwrap());
         let skip_filter = vec![false; plan.filters().len()];
         let bindings: Arc<[FilterBinding]> =
             Arc::from(vec![FilterBinding::Virtual; plan.filters().len()]);

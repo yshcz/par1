@@ -804,15 +804,15 @@ fn build_rle_dict_byte_chunk(dict_entries: &[&[u8]], key_pages: &[&[u32]]) -> By
 #[test]
 fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
     use super::raw_bytes::match_raw_plain_dict_bytes;
-    use crate::filter::compile::{BytesPred, CmpPred};
     use crate::filter::pattern::{CompiledContains, LoweredLike, compile_like};
+    use crate::filter::predicate::{BytesPredicate, Comparison};
     use crate::value::bytes::Utf8Policy;
 
     // Empty dictionary returns an empty cache cleanly.
     let empty_cache = match_raw_plain_dict_bytes(
         &[],
         0,
-        &BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"Paris"))),
+        &BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"Paris"))),
         Utf8Policy::Strict,
         true,
     )
@@ -862,35 +862,35 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
 
     let like_pred =
         |pat: &[u8], negated: bool| match compile_like(pat, None, negated, true).unwrap() {
-            LoweredLike::General(like) => BytesPred::Like(std::sync::Arc::new(like)),
+            LoweredLike::General(like) => BytesPredicate::Like(std::sync::Arc::new(like)),
             other => panic!("expected LoweredLike::General for {pat:?}, got {other:?}"),
         };
 
     let preds = vec![
-        BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"Paris"))),
-        BytesPred::Cmp(CmpPred::NotEq(Bytes::from_static(b"Paris"))),
-        BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b""))),
-        BytesPred::Cmp(CmpPred::NotEq(Bytes::from_static(b""))),
-        BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"a"))),
-        BytesPred::Cmp(CmpPred::NotEq(Bytes::from_static(b"a"))),
-        BytesPred::StartsWith(Bytes::from_static(b"Paris")),
-        BytesPred::StartsWith(Bytes::from_static(b"P")),
-        BytesPred::EndsWith(Bytes::from_static(b"Paris")),
-        BytesPred::EndsWith(Bytes::from_static(b"s")),
-        BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"Paris"))),
-        BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"Paris"))),
-        BytesPred::Contains(CompiledContains::new(Bytes::from_static(b"P"))),
-        BytesPred::NotContains(CompiledContains::new(Bytes::from_static(b"P"))),
-        BytesPred::Cmp(CmpPred::In(vec![
+        BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"Paris"))),
+        BytesPredicate::Cmp(Comparison::NotEq(Bytes::from_static(b"Paris"))),
+        BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b""))),
+        BytesPredicate::Cmp(Comparison::NotEq(Bytes::from_static(b""))),
+        BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"a"))),
+        BytesPredicate::Cmp(Comparison::NotEq(Bytes::from_static(b"a"))),
+        BytesPredicate::StartsWith(Bytes::from_static(b"Paris")),
+        BytesPredicate::StartsWith(Bytes::from_static(b"P")),
+        BytesPredicate::EndsWith(Bytes::from_static(b"Paris")),
+        BytesPredicate::EndsWith(Bytes::from_static(b"s")),
+        BytesPredicate::Contains(CompiledContains::new(Bytes::from_static(b"Paris"))),
+        BytesPredicate::NotContains(CompiledContains::new(Bytes::from_static(b"Paris"))),
+        BytesPredicate::Contains(CompiledContains::new(Bytes::from_static(b"P"))),
+        BytesPredicate::NotContains(CompiledContains::new(Bytes::from_static(b"P"))),
+        BytesPredicate::Cmp(Comparison::In(vec![
             Bytes::from_static(b""),
             Bytes::from_static(b"New Paris"),
             Bytes::from_static(b"Paris"),
         ])),
-        BytesPred::Cmp(CmpPred::NotIn(vec![
+        BytesPredicate::Cmp(Comparison::NotIn(vec![
             Bytes::from_static(b""),
             Bytes::from_static(b"Paris"),
         ])),
-        BytesPred::Cmp(CmpPred::Range {
+        BytesPredicate::Cmp(Comparison::Range {
             lower: Some((Bytes::from_static(b"New Paris"), true)),
             upper: Some((Bytes::from_static(b"Parisian"), false)),
         }),
@@ -942,13 +942,13 @@ fn raw_plain_dict_bytes_matches_reference_across_all_predicates() {
 #[test]
 fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
     use super::raw_bytes::match_raw_plain_dict_bytes;
-    use crate::filter::compile::{BytesPred, CmpPred};
+    use crate::filter::predicate::{BytesPredicate, Comparison};
     use crate::value::bytes::Utf8Policy;
 
     let bad_entries: &[&[u8]] = &[b"ok", b"bad\xffutf8", b"Paris"];
     let bad_body = encode_plain_byte_array_dict(bad_entries);
-    let anchored = BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"Paris")));
-    let unanchored = BytesPred::Cmp(CmpPred::In(vec![
+    let anchored = BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"Paris")));
+    let unanchored = BytesPredicate::Cmp(Comparison::In(vec![
         Bytes::from_static(b"ok"),
         Bytes::from_static(b"Paris"),
     ]));
@@ -1042,7 +1042,7 @@ fn raw_plain_dict_bytes_utf8_strict_replace_and_truncation() {
 
 #[test]
 fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_materializes() {
-    use crate::filter::compile::{BytesPred, CmpPred};
+    use crate::filter::predicate::{BytesPredicate, Comparison};
     use crate::value::bytes::{Utf8Policy, Views};
 
     // 20_005 distinct strings (>= 20_000 threshold) with only 16 active rows
@@ -1060,8 +1060,8 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
         FlatLeaf::new(pages, 32, 0, Views::new(Utf8Policy::Strict))
     };
 
-    let pred1 = BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"place_12345")));
-    let pred2 = BytesPred::StartsWith(Bytes::from_static(b"place_1234"));
+    let pred1 = BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"place_12345")));
+    let pred2 = BytesPredicate::StartsWith(Bytes::from_static(b"place_1234"));
     let key1 = DictCacheKey {
         filter_id: 1,
         target_type: IrType::Utf8View,
@@ -1156,7 +1156,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
         0,
         Views::new(Utf8Policy::Strict),
     );
-    let pred_small = BytesPred::Cmp(CmpPred::Eq(Bytes::from_static(b"place_00003")));
+    let pred_small = BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"place_00003")));
     let _ = filter_dict_rows(
         small_leaf.core_mut(),
         &WindowSelection::All(8),
@@ -1218,7 +1218,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
 
 #[test]
 fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
-    use crate::filter::compile::{BytesPred, CmpPred};
+    use crate::filter::predicate::{BytesPredicate, Comparison};
     use crate::value::bytes::{Utf8Policy, Views};
 
     let dict_entries: &[&[u8]] = &[b"good", b"bad\xffval", b"other"];
@@ -1232,7 +1232,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
     );
 
     let target = "bad\u{FFFD}val";
-    let pred = BytesPred::Cmp(CmpPred::Eq(Bytes::copy_from_slice(target.as_bytes())));
+    let pred = BytesPredicate::Cmp(Comparison::Eq(Bytes::copy_from_slice(target.as_bytes())));
     let key = DictCacheKey {
         filter_id: 9,
         target_type: IrType::Utf8View,

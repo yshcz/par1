@@ -7,9 +7,8 @@
 //! Static predicates give a final selection. A dynamic filter can tighten
 //! later, so the decoder must still check it as the scan advances.
 
-use crate::filter::compile::{
-    CompiledVirtualPred, FilterPlan, FilterProg, OrdPred, VirtualPredKind,
-};
+use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::predicate::{OrdPredicate, VirtualPredicate, VirtualPredicateKind};
 use crate::selection::RowSelection;
 use crate::settings::VirtualColumnKind;
 
@@ -46,7 +45,7 @@ enum VirtualPredEval {
 /// dynamic filters. Only the static predicates are marked as matched,
 /// so the decoder can check for tighter dynamic bounds in later windows.
 pub(crate) fn prune_virtual_row_group(
-    plan: &FilterPlan,
+    plan: &ScanFilterPlan,
     row_group: usize,
     file_row_offset: i64,
     rg_rows: usize,
@@ -85,7 +84,7 @@ pub(crate) fn prune_virtual_row_group(
     // Every static `VirtualPred` has been folded exactly into
     // `static_selection`, so row-level filter execution can skip them.
     for prog in plan.filters() {
-        if let FilterProg::VirtualPred { id, .. } = prog
+        if let CompiledFilter::VirtualPredicate { id, .. } = prog
             && let Some(slot) = matched_filters.get_mut(*id)
         {
             *slot = true;
@@ -132,7 +131,7 @@ pub(crate) fn prune_virtual_row_group(
 
 /// Evaluates one compiled virtual predicate against a single row group.
 fn eval_virtual_pred_on_rg(
-    pred: &CompiledVirtualPred,
+    pred: &VirtualPredicate,
     row_group: usize,
     file_row_offset: i64,
     rg_rows: usize,
@@ -141,9 +140,9 @@ fn eval_virtual_pred_on_rg(
         return VirtualPredEval::AllExcluded;
     }
     match &pred.kind {
-        VirtualPredKind::AlwaysTrue => return VirtualPredEval::AllMatched,
-        VirtualPredKind::AlwaysFalse => return VirtualPredEval::AllExcluded,
-        VirtualPredKind::Ord(_) => {}
+        VirtualPredicateKind::AlwaysTrue => return VirtualPredEval::AllMatched,
+        VirtualPredicateKind::AlwaysFalse => return VirtualPredEval::AllExcluded,
+        VirtualPredicateKind::Ord(_) => {}
     }
 
     match pred.target {
@@ -158,13 +157,13 @@ fn eval_virtual_pred_on_rg(
             }
         }
         VirtualColumnKind::RowNumber { offset } => {
-            let VirtualPredKind::Ord(ord) = &pred.kind else {
+            let VirtualPredicateKind::Ord(ord) = &pred.kind else {
                 unreachable!("AlwaysTrue/AlwaysFalse returned above");
             };
             let rg_min = i128::from(offset) + i128::from(file_row_offset);
             let rg_max = rg_min + i128::from(rg_rows as u64) - 1;
             match ord {
-                OrdPred::Eq(v) | OrdPred::NotEq(v) => {
+                OrdPredicate::Eq(v) | OrdPredicate::NotEq(v) => {
                     let negated = ord.is_negated();
                     let (on_miss, on_only_row) = if negated {
                         (VirtualPredEval::AllMatched, VirtualPredEval::AllExcluded)
@@ -188,7 +187,7 @@ fn eval_virtual_pred_on_rg(
                         })
                     }
                 }
-                OrdPred::Range { lower, upper } => {
+                OrdPredicate::Range { lower, upper } => {
                     let lo = lower.map_or(rg_min, |l| i128::from(l).max(rg_min));
                     let hi = upper.map_or(rg_max, |u| i128::from(u).min(rg_max));
                     if lo > hi {
@@ -204,7 +203,7 @@ fn eval_virtual_pred_on_rg(
                         ))
                     }
                 }
-                OrdPred::In(sorted) | OrdPred::NotIn(sorted) => {
+                OrdPredicate::In(sorted) | OrdPredicate::NotIn(sorted) => {
                     let negated = ord.is_negated();
                     let (on_empty, on_full) = if negated {
                         (VirtualPredEval::AllMatched, VirtualPredEval::AllExcluded)

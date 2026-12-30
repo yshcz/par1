@@ -18,7 +18,7 @@ use crate::decode::{
 use crate::file::footer::RowGroupChunkCache;
 use crate::file::validate::{ValidatedOffsetIndex, validate_offset_index};
 use crate::file::{PageIndexProvider, ParquetFile};
-use crate::filter::compile::FilterProg;
+use crate::filter::compile::CompiledFilter;
 use crate::selection::RowSelection;
 use crate::value::ChunkDecodeInfo;
 
@@ -308,13 +308,13 @@ pub(super) fn active_column_index_leaves(filters: &FilterRuntime) -> Vec<usize> 
             continue;
         }
         match prog {
-            FilterProg::Pred { pred, .. } => leaves.push(pred.target.leaf),
-            FilterProg::Dynamic { target, .. } => leaves.push(target.leaf),
-            FilterProg::Column { .. }
-            | FilterProg::Batch { .. }
-            | FilterProg::VirtualPred { .. }
-            | FilterProg::VirtualDynamic { .. }
-            | FilterProg::VirtualColumn { .. } => {}
+            CompiledFilter::Predicate { pred, .. } => leaves.push(pred.target.leaf),
+            CompiledFilter::Dynamic { target, .. } => leaves.push(target.leaf),
+            CompiledFilter::Column { .. }
+            | CompiledFilter::Batch { .. }
+            | CompiledFilter::VirtualPredicate { .. }
+            | CompiledFilter::VirtualDynamic { .. }
+            | CompiledFilter::VirtualColumn { .. } => {}
         }
     }
     par1_ir::sort::sort_usize(&mut leaves);

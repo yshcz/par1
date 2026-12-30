@@ -110,7 +110,8 @@ fn stat_strings(column: &IrColumn) -> Vec<Option<&str>> {
 }
 
 use crate::file::{PageIndexProvider, ParquetFile, SharedPageIndex};
-use crate::filter::compile::{CompileCtl, F16, FilterPlan, FilterProg, FloatOrder};
+use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::predicate::{CompileContext, F16, FloatOrder};
 use crate::filter::{
     ColumnSelector, DynamicPredicateSource, FilterOrder, PredicateSnapshot, ScalarValue,
     ScanFilter, ValuePredicate,
@@ -262,15 +263,19 @@ fn single_col_rg(num_rows: i64, stats: Option<Statistics>) -> RowGroupMetadata {
     rg
 }
 
-fn compile_for_meta(meta: &ParquetFile, filters: &[ScanFilter], utf8_replace: bool) -> FilterPlan {
-    let ctx = CompileCtl {
+fn compile_for_meta(
+    meta: &ParquetFile,
+    filters: &[ScanFilter],
+    utf8_replace: bool,
+) -> ScanFilterPlan {
+    let ctx = CompileContext {
         parquet_schema: meta.parquet_schema(),
         mapping: meta.leaf_mapping().mapping(),
         virtual_columns: &[],
         utf8_replace,
         semantics: crate::settings::PredicateSemantics::new(),
     };
-    FilterPlan::compile(&ctx, filters, FilterOrder::Fixed).unwrap()
+    ScanFilterPlan::compile(&ctx, filters, FilterOrder::Fixed).unwrap()
 }
 
 fn eval_single_predicate(
@@ -290,7 +295,7 @@ fn eval_single_predicate(
     let descr = meta.parquet_schema().column(0);
     let chunk = parquet.try_column(rg_idx, 0).unwrap();
     let resolved = resolve_row_group_stats(parquet.properties(), 0, descr, &chunk, policy);
-    let FilterProg::Pred { pred: compiled, .. } = &compiled.filters()[0] else {
+    let CompiledFilter::Predicate { pred: compiled, .. } = &compiled.filters()[0] else {
         panic!("expected compiled column filter");
     };
     prune_stats_pred(compiled, &resolved)
@@ -832,7 +837,7 @@ fn truncated_plain_flba_bounds_prune_soundly_and_expose_exactness() {
     let eval_rg0 = |pred: ValuePredicate| {
         let filter = ScanFilter::pred(ColumnSelector::Name("f".into()), pred);
         let compiled = compile_for_meta(&meta, &[filter], false);
-        let FilterProg::Pred { pred: compiled, .. } = &compiled.filters()[0] else {
+        let CompiledFilter::Predicate { pred: compiled, .. } = &compiled.filters()[0] else {
             panic!("expected compiled column filter");
         };
         prune_stats_pred(compiled, &r0)
@@ -3867,7 +3872,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
 
     // 7) PhysicalType::INT32 retargeted to DataType::Timestamp(Second, None) compiles to
-    //    TypedPred::Int64, and MUST hash 4-byte INT32 PLAIN bytes (not 8-byte INT64).
+    //    TypedPredicate::Int64, and MUST hash 4-byte INT32 PLAIN bytes (not 8-byte INT64).
     let ts_schema = schema_with_fields(vec![prim_field(
         "ts",
         PhysicalType::INT32,
@@ -4190,7 +4195,7 @@ fn page_index_overlapping_dynamic_all_excluded_and_f64_neg_zero() {
     );
     let fm = meta.footer().properties();
     let descr = meta.parquet_schema().column(0);
-    let FilterProg::Pred { pred: cp, .. } = &compiled.filters()[0] else {
+    let CompiledFilter::Predicate { pred: cp, .. } = &compiled.filters()[0] else {
         unreachable!();
     };
     let (keep, _) =
@@ -5679,7 +5684,7 @@ fn required_float_corrupt_null_count_discards_nan_count_and_bounds() {
                 &[ScanFilter::pred(ColumnSelector::Leaf(0), pred)],
                 false,
             );
-            let FilterProg::Pred { pred: compiled, .. } = &plan.filters()[0] else {
+            let CompiledFilter::Predicate { pred: compiled, .. } = &plan.filters()[0] else {
                 panic!("expected compiled predicate");
             };
             compiled.clone()
@@ -6114,14 +6119,14 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
         VirtualColumn::row_number_with_offset("off_neg", -100),
     ];
     let compile = |filters: &[ScanFilter]| {
-        let ctl = CompileCtl {
+        let ctl = CompileContext {
             parquet_schema: meta.parquet_schema(),
             mapping: meta.leaf_mapping().mapping(),
             virtual_columns: &vcols,
             utf8_replace: false,
             semantics: crate::settings::PredicateSemantics::new(),
         };
-        FilterPlan::compile(&ctl, filters, FilterOrder::Fixed).unwrap()
+        ScanFilterPlan::compile(&ctl, filters, FilterOrder::Fixed).unwrap()
     };
 
     // 1. RowGroupIndex pruning across Eq/NotEq/Range/In/NotIn + rg_rows == 0 + usize::MAX.
@@ -6490,7 +6495,7 @@ fn nullable_corrupt_null_and_nan_counts_fail_closed() {
 fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
     use super::trust::{ResolvedStats, StatValueRef};
     use crate::file::footer::RowGroupChunkCache;
-    use crate::filter::compile::{compile_pred_with_semantics, resolve_target};
+    use crate::filter::bind::{compile_pred_with_semantics, resolve_target};
     use par1_format::bloom_filter::Sbbf;
     use par1_kernel::bloom::hash_bytes;
 
@@ -6525,7 +6530,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
         None,
     )
     .unwrap();
-    let ctl = CompileCtl {
+    let ctl = CompileContext {
         parquet_schema: &schema,
         mapping: &mapping,
         virtual_columns: &[],
@@ -7083,12 +7088,12 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
         FloatOrder::TotalOrder,
         FloatOrder::NanGreatest,
     ] {
-        let mctl = CompileCtl {
+        let mctl = CompileContext {
             semantics: mode.semantics(),
             ..ctl
         };
         // +0.0 hits because -0.0 was inserted (dual probe).
-        let plan_zero = FilterPlan::compile(
+        let plan_zero = ScanFilterPlan::compile(
             &mctl,
             &[ScanFilter::pred(
                 ColumnSelector::Name("x".into()),
@@ -7111,7 +7116,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             super::bloom::BloomPruningResult::Keep
         );
         // 999.0 misses -> Excluded in all 3 modes.
-        let plan_miss = FilterPlan::compile(
+        let plan_miss = ScanFilterPlan::compile(
             &mctl,
             &[ScanFilter::pred(
                 ColumnSelector::Name("x".into()),
@@ -7142,7 +7147,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
                     ScalarValue::Float64(f64::NAN),
                 ])),
             ] {
-                let plan_nan = FilterPlan::compile(
+                let plan_nan = ScanFilterPlan::compile(
                     &mctl,
                     &[ScanFilter::pred(ColumnSelector::Name("x".into()), pred)],
                     FilterOrder::Fixed,
@@ -7252,7 +7257,7 @@ fn ieee_total_order_omitted_nan_count_never_infers_nan_free_under_total_order() 
     )
     .with_page_index(Arc::new(pi));
 
-    let ctl = CompileCtl {
+    let ctl = CompileContext {
         parquet_schema: meta.parquet_schema(),
         mapping: meta.leaf_mapping().mapping(),
         virtual_columns: &[],
@@ -7265,7 +7270,7 @@ fn ieee_total_order_omitted_nan_count_never_infers_nan_free_under_total_order() 
 
     // 1. RG-level: f <= 1e308 on RG 0 ([42.0, 42.0], nan_count = None) MUST stay Partial
     //    (never AllMatched, because +NaN may be present and fails <= 1e308).
-    let plan_le_1e308 = FilterPlan::compile(
+    let plan_le_1e308 = ScanFilterPlan::compile(
         &ctl,
         &[ScanFilter::pred(
             ColumnSelector::Name("f".into()),
@@ -7291,7 +7296,7 @@ fn ieee_total_order_omitted_nan_count_never_infers_nan_free_under_total_order() 
     // 2. RG-level: f <= 50.0 on RG 1 ([1000, 2000], nan_count = None) MUST stay Partial
     //    (because -NaN may be present and passes <= 50.0), whereas RG 2 (nan_count = 0)
     //    IS Excluded.
-    let plan_le_50 = FilterPlan::compile(
+    let plan_le_50 = ScanFilterPlan::compile(
         &ctl,
         &[ScanFilter::pred(
             ColumnSelector::Name("f".into()),
