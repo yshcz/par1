@@ -2431,7 +2431,7 @@ mod tests {
     use crate::file::footer::RowGroupChunkCache;
     use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
-        DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue, col, row_group_index,
+        DynamicFilter, Filter, FilterOrder, ScalarValue, ValuePredicate, col, row_group_index,
         row_number,
     };
     use crate::selection::{RowSelection, WindowSelection};
@@ -2446,18 +2446,18 @@ mod tests {
 
     struct MutableDyn {
         generation: AtomicU64,
-        pred: Mutex<Option<Predicate>>,
+        pred: Mutex<Option<ValuePredicate>>,
     }
 
     impl MutableDyn {
-        fn new(pred: Option<Predicate>) -> Arc<Self> {
+        fn new(pred: Option<ValuePredicate>) -> Arc<Self> {
             Arc::new(Self {
                 generation: AtomicU64::new(0),
                 pred: Mutex::new(pred),
             })
         }
 
-        fn set(&self, pred: Option<Predicate>) {
+        fn set(&self, pred: Option<ValuePredicate>) {
             let mut slot = self.pred.lock().unwrap();
             *slot = pred;
             self.generation.fetch_add(1, AtomicOrdering::Release);
@@ -2930,7 +2930,7 @@ mod tests {
 
         for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
             let dyn_rn = MutableDyn::new(None);
-            let dyn_rg = MutableDyn::new(Some(Predicate::Eq(ScalarValue::Int64(1))));
+            let dyn_rg = MutableDyn::new(Some(ValuePredicate::Eq(ScalarValue::Int64(1))));
             let filters = vec![
                 Filter::from(col("rn_pos").ge(132_i64)),
                 Filter::dynamic(row_number(), Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>),
@@ -2953,7 +2953,7 @@ mod tests {
             assert_eq!(rt.dynamic_generations[1], Some(0));
 
             // Tighten `dyn_rn` to `row_number() <= 45` before Window 1 (file rows 40..50).
-            dyn_rn.set(Some(Predicate::Range {
+            dyn_rn.set(Some(ValuePredicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int64(45), true)),
             }));
@@ -2968,7 +2968,7 @@ mod tests {
 
             // Tighten `dyn_rg` to `row_group_index() != 1` before Window 2 (file rows 50..60):
             // eliminates entire window cleanly.
-            dyn_rg.set(Some(Predicate::NotEq(ScalarValue::Int64(1))));
+            dyn_rg.set(Some(ValuePredicate::NotEq(ScalarValue::Int64(1))));
             let mut w2 = make_window(20, WindowSelection::All(10), Vec::new());
             run_active_filters_on_window(&mut state, Some(&mut rt), &mut w2, None).unwrap();
             assert!(w2.sel.is_empty());

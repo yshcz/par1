@@ -15,7 +15,7 @@ use par1_format::F16;
 use par1_format::geospatial::BoundingBox;
 
 use crate::ParquetListElement;
-use crate::pred::{ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue};
+use crate::pred::{ColumnPredicate, ColumnSelector, ColumnStep, ScalarValue, ValuePredicate};
 
 /// Internal column key backing [`Col`] and [`OpaqueCol`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,8 +67,8 @@ impl FieldKey {
 
 /// A compile-time typed handle to a Parquet leaf column (`max_rep == 0`).
 ///
-/// Generated on `<Struct>Cols` by `T::cols()`. Predicate methods build
-/// [`ColumnCondition`] values whose literal types are checked against `T` at
+/// Generated on `<Struct>Cols` by `T::cols()`. ValuePredicate methods build
+/// [`ColumnPredicate`] values whose literal types are checked against `T` at
 /// compile time via [`IntoColScalar`], and convert directly into
 /// `par1_reader::Filter`.
 ///
@@ -79,7 +79,7 @@ impl FieldKey {
 /// `contains`, `not_contains`, `like`, `not_like`, `like_escape`,
 /// `not_like_escape`) follows SQL three-valued
 /// logic and excludes NULL rows (`null_allowed = false`). Chain
-/// [`ColumnCondition::or_null`] to allow NULL rows to match as well, or use
+/// [`ColumnPredicate::or_null`] to allow NULL rows to match as well, or use
 /// [`Self::is_null`] and [`Self::is_not_null`].
 ///
 /// # String, byte, and typed literals
@@ -196,38 +196,38 @@ impl<T> Col<T> {
         self.key.selector()
     }
 
-    fn pred(&self, pred: Predicate) -> ColumnCondition {
-        ColumnCondition::new(self.selector(), pred)
+    fn pred(&self, pred: ValuePredicate) -> ColumnPredicate {
+        ColumnPredicate::new(self.selector(), pred)
     }
 
     /// Matches rows where this column is NULL.
     #[must_use]
-    pub fn is_null(&self) -> ColumnCondition {
-        self.pred(Predicate::IsNull)
+    pub fn is_null(&self) -> ColumnPredicate {
+        self.pred(ValuePredicate::IsNull)
     }
 
     /// Matches rows where this column is not NULL.
     #[must_use]
-    pub fn is_not_null(&self) -> ColumnCondition {
-        self.pred(Predicate::IsNotNull)
+    pub fn is_not_null(&self) -> ColumnPredicate {
+        self.pred(ValuePredicate::IsNotNull)
     }
 
     /// Matches rows equal to `value`.
     #[must_use]
-    pub fn eq(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
-        self.pred(Predicate::Eq(value.into_scalar()))
+    pub fn eq(&self, value: impl IntoColScalar<T>) -> ColumnPredicate {
+        self.pred(ValuePredicate::Eq(value.into_scalar()))
     }
 
     /// Matches rows not equal to `value`.
     #[must_use]
-    pub fn ne(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
-        self.pred(Predicate::NotEq(value.into_scalar()))
+    pub fn ne(&self, value: impl IntoColScalar<T>) -> ColumnPredicate {
+        self.pred(ValuePredicate::NotEq(value.into_scalar()))
     }
 
     /// Matches rows strictly less than `value`.
     #[must_use]
-    pub fn lt(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
-        self.pred(Predicate::Range {
+    pub fn lt(&self, value: impl IntoColScalar<T>) -> ColumnPredicate {
+        self.pred(ValuePredicate::Range {
             lower: None,
             upper: Some((value.into_scalar(), false)),
         })
@@ -235,8 +235,8 @@ impl<T> Col<T> {
 
     /// Matches rows less than or equal to `value`.
     #[must_use]
-    pub fn le(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
-        self.pred(Predicate::Range {
+    pub fn le(&self, value: impl IntoColScalar<T>) -> ColumnPredicate {
+        self.pred(ValuePredicate::Range {
             lower: None,
             upper: Some((value.into_scalar(), true)),
         })
@@ -244,8 +244,8 @@ impl<T> Col<T> {
 
     /// Matches rows strictly greater than `value`.
     #[must_use]
-    pub fn gt(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
-        self.pred(Predicate::Range {
+    pub fn gt(&self, value: impl IntoColScalar<T>) -> ColumnPredicate {
+        self.pred(ValuePredicate::Range {
             lower: Some((value.into_scalar(), false)),
             upper: None,
         })
@@ -253,8 +253,8 @@ impl<T> Col<T> {
 
     /// Matches rows greater than or equal to `value`.
     #[must_use]
-    pub fn ge(&self, value: impl IntoColScalar<T>) -> ColumnCondition {
-        self.pred(Predicate::Range {
+    pub fn ge(&self, value: impl IntoColScalar<T>) -> ColumnPredicate {
+        self.pred(ValuePredicate::Range {
             lower: Some((value.into_scalar(), true)),
             upper: None,
         })
@@ -266,8 +266,8 @@ impl<T> Col<T> {
         &self,
         low: impl IntoColScalar<T>,
         high: impl IntoColScalar<T>,
-    ) -> ColumnCondition {
-        self.pred(Predicate::Range {
+    ) -> ColumnPredicate {
+        self.pred(ValuePredicate::Range {
             lower: Some((low.into_scalar(), true)),
             upper: Some((high.into_scalar(), true)),
         })
@@ -276,7 +276,7 @@ impl<T> Col<T> {
     /// Matches rows falling within a standard Rust range (`a..b`, `a..=b`,
     /// `a..`, `..b`, `..=b`, `..`).
     #[must_use]
-    pub fn in_range<V>(&self, range: impl RangeBounds<V>) -> ColumnCondition
+    pub fn in_range<V>(&self, range: impl RangeBounds<V>) -> ColumnPredicate
     where
         V: IntoColScalar<T> + Clone,
     {
@@ -290,27 +290,27 @@ impl<T> Col<T> {
             Bound::Excluded(v) => Some((v.clone().into_scalar(), false)),
             Bound::Unbounded => None,
         };
-        self.pred(Predicate::Range { lower, upper })
+        self.pred(ValuePredicate::Range { lower, upper })
     }
 
     /// Matches rows belonging to `values`.
     #[must_use]
-    pub fn is_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnCondition
+    pub fn is_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnPredicate
     where
         V: IntoColScalar<T>,
     {
         let vals: Arc<[ScalarValue]> = values.into_iter().map(IntoColScalar::into_scalar).collect();
-        self.pred(Predicate::In(vals))
+        self.pred(ValuePredicate::In(vals))
     }
 
     /// Matches rows not belonging to `values`.
     #[must_use]
-    pub fn not_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnCondition
+    pub fn not_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnPredicate
     where
         V: IntoColScalar<T>,
     {
         let vals: Arc<[ScalarValue]> = values.into_iter().map(IntoColScalar::into_scalar).collect();
-        self.pred(Predicate::NotIn(vals))
+        self.pred(ValuePredicate::NotIn(vals))
     }
 }
 
@@ -329,28 +329,32 @@ impl<T> From<Col<T>> for ColumnSelector {
 impl<T: BytesColType> Col<T> {
     /// Matches rows whose bytes start with `prefix`.
     #[must_use]
-    pub fn starts_with(&self, prefix: impl AsRef<[u8]>) -> ColumnCondition {
-        self.pred(Predicate::StartsWith(Bytes::copy_from_slice(
+    pub fn starts_with(&self, prefix: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.pred(ValuePredicate::StartsWith(Bytes::copy_from_slice(
             prefix.as_ref(),
         )))
     }
 
     /// Matches rows whose bytes end with `suffix`.
     #[must_use]
-    pub fn ends_with(&self, suffix: impl AsRef<[u8]>) -> ColumnCondition {
-        self.pred(Predicate::EndsWith(Bytes::copy_from_slice(suffix.as_ref())))
+    pub fn ends_with(&self, suffix: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.pred(ValuePredicate::EndsWith(Bytes::copy_from_slice(
+            suffix.as_ref(),
+        )))
     }
 
     /// Matches rows whose bytes contain `needle`.
     #[must_use]
-    pub fn contains(&self, needle: impl AsRef<[u8]>) -> ColumnCondition {
-        self.pred(Predicate::Contains(Bytes::copy_from_slice(needle.as_ref())))
+    pub fn contains(&self, needle: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.pred(ValuePredicate::Contains(Bytes::copy_from_slice(
+            needle.as_ref(),
+        )))
     }
 
     /// Matches rows whose bytes do not contain `needle`.
     #[must_use]
-    pub fn not_contains(&self, needle: impl AsRef<[u8]>) -> ColumnCondition {
-        self.pred(Predicate::NotContains(Bytes::copy_from_slice(
+    pub fn not_contains(&self, needle: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.pred(ValuePredicate::NotContains(Bytes::copy_from_slice(
             needle.as_ref(),
         )))
     }
@@ -359,8 +363,8 @@ impl<T: BytesColType> Col<T> {
     /// elements, `_` for one Unicode scalar value on UTF-8 or one byte on
     /// binary, with no escape character).
     #[must_use]
-    pub fn like(&self, pattern: impl AsRef<[u8]>) -> ColumnCondition {
-        self.pred(Predicate::Like {
+    pub fn like(&self, pattern: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.pred(ValuePredicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: None,
             negated: false,
@@ -371,8 +375,8 @@ impl<T: BytesColType> Col<T> {
     /// elements, `_` for one Unicode scalar value on UTF-8 or one byte on
     /// binary, with no escape character).
     #[must_use]
-    pub fn not_like(&self, pattern: impl AsRef<[u8]>) -> ColumnCondition {
-        self.pred(Predicate::Like {
+    pub fn not_like(&self, pattern: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.pred(ValuePredicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: None,
             negated: true,
@@ -382,8 +386,8 @@ impl<T: BytesColType> Col<T> {
     /// Matches rows matching SQL `LIKE` `pattern` using `escape` to quote the
     /// following pattern element.
     #[must_use]
-    pub fn like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnCondition {
-        self.pred(Predicate::Like {
+    pub fn like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnPredicate {
+        self.pred(ValuePredicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: Some(escape),
             negated: false,
@@ -393,8 +397,8 @@ impl<T: BytesColType> Col<T> {
     /// Matches rows not matching SQL `LIKE` `pattern` using `escape` to quote
     /// the following pattern element.
     #[must_use]
-    pub fn not_like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnCondition {
-        self.pred(Predicate::Like {
+    pub fn not_like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnPredicate {
+        self.pred(ValuePredicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: Some(escape),
             negated: true,
@@ -556,21 +560,21 @@ impl GeospatialCol {
 
     /// Matches rows where this column is NULL.
     #[must_use]
-    pub fn is_null(&self) -> ColumnCondition {
-        ColumnCondition::new(self.selector(), Predicate::IsNull)
+    pub fn is_null(&self) -> ColumnPredicate {
+        ColumnPredicate::new(self.selector(), ValuePredicate::IsNull)
     }
 
     /// Matches rows where this column is not NULL.
     #[must_use]
-    pub fn is_not_null(&self) -> ColumnCondition {
-        ColumnCondition::new(self.selector(), Predicate::IsNotNull)
+    pub fn is_not_null(&self) -> ColumnPredicate {
+        ColumnPredicate::new(self.selector(), ValuePredicate::IsNotNull)
     }
 
     /// Matches rows whose WKB geometry or geography bounding box may intersect
     /// `bbox` (evaluated in the column's CRS, using planar or geodesic
     /// semantics according to the column's geospatial type).
     #[must_use]
-    pub fn bbox_intersects(&self, bbox: BoundingBox) -> ColumnCondition {
+    pub fn bbox_intersects(&self, bbox: BoundingBox) -> ColumnPredicate {
         self.selector().bbox_intersects(bbox)
     }
 }
@@ -791,26 +795,38 @@ mod tests {
         let one_ref: &F16 = &one_f16;
         let expected_le = ScalarValue::Bytes(Bytes::copy_from_slice(&one_bits.to_le_bytes()));
 
-        assert_eq!(c.eq(one_f16).pred, Predicate::Eq(expected_le.clone()));
-        assert_eq!(c.eq(one_ref).pred, Predicate::Eq(expected_le.clone()));
-        assert_eq!(c.eq(one_bits).pred, Predicate::Eq(expected_le.clone()));
-        // Unsuffixed integer infers to u16 (the sole integer impl for F16).
-        assert_eq!(c.eq(0x3c00).pred, Predicate::Eq(expected_le));
         assert_eq!(
-            c.gt(1.5_f32).pred,
-            Predicate::Range {
+            c.eq(one_f16).predicate,
+            ValuePredicate::Eq(expected_le.clone())
+        );
+        assert_eq!(
+            c.eq(one_ref).predicate,
+            ValuePredicate::Eq(expected_le.clone())
+        );
+        assert_eq!(
+            c.eq(one_bits).predicate,
+            ValuePredicate::Eq(expected_le.clone())
+        );
+        // Unsuffixed integer infers to u16 (the sole integer impl for F16).
+        assert_eq!(c.eq(0x3c00).predicate, ValuePredicate::Eq(expected_le));
+        assert_eq!(
+            c.gt(1.5_f32).predicate,
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Float32(1.5), false)),
                 upper: None,
             }
         );
         assert_eq!(
-            c.le(-2.0_f64).pred,
-            Predicate::Range {
+            c.le(-2.0_f64).predicate,
+            ValuePredicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Float64(-2.0), true)),
             }
         );
         // Unsuffixed float falls back to f64.
-        assert_eq!(c.eq(1.0).pred, Predicate::Eq(ScalarValue::Float64(1.0)));
+        assert_eq!(
+            c.eq(1.0).predicate,
+            ValuePredicate::Eq(ScalarValue::Float64(1.0))
+        );
     }
 }

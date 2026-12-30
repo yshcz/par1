@@ -626,7 +626,7 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
     use crate::io::{AsyncReadAt, IoFuture, ReadAt};
     use crate::settings::{Columns, OpenOptions, VirtualColumn};
 
@@ -766,7 +766,7 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
         .with_virtual_columns(vcols())
         .with_filter(Filter::pred(
             ColumnSelector::Name("id".into()),
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(20), true)),
                 upper: Some((ScalarValue::Int64(100), false)),
             },
@@ -1251,7 +1251,7 @@ fn virtual_columns_row_number_offsets_multiple_and_lazy_footer() {
 
     use super::ScanOptions;
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
     use crate::settings::{Columns, FooterMode, OpenOptions, PageIndexPolicy, Rows, VirtualColumn};
 
     let rg_sizes = [10usize, 14, 12];
@@ -1432,7 +1432,7 @@ fn virtual_columns_row_number_offsets_multiple_and_lazy_footer() {
                 .with_virtual_columns(vcols())
                 .with_filter(Filter::pred(
                     ColumnSelector::Name("id".into()),
-                    Predicate::Range {
+                    ValuePredicate::Range {
                         lower: Some((ScalarValue::Int64(15), true)),
                         upper: Some((ScalarValue::Int64(90), false)),
                     },
@@ -1472,7 +1472,7 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
 
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
     use crate::settings::{Columns, FooterMode, OpenOptions, PageIndexPolicy, Rows, VirtualColumn};
 
     let rg_sizes = [10usize, 14, 12];
@@ -1625,7 +1625,7 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
                 .with_virtual_columns(vcols())
                 .with_filter(Filter::pred(
                     ColumnSelector::Name("val".into()),
-                    Predicate::Eq(ScalarValue::Int64(1)),
+                    ValuePredicate::Eq(ScalarValue::Int64(1)),
                 ))
                 .with_batch_size(50),
         )

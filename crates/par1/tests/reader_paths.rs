@@ -43,8 +43,8 @@ macro_rules! check_module_paths {
         None::<metadata::MetadataLoader<file::ParquetFooter>>;
 
     same_types!(reader, filter;
-        ColumnCondition, ColumnSelector, DynamicCondition, DynamicSnapshot, Filter, FilterOrder,
-        FloatCompareMode, Predicate, PredicateSemantics, ScalarValue, StringCompareMode,
+        ColumnPredicate, ColumnSelector, DynamicCondition, DynamicSnapshot, Filter, FilterOrder,
+        FloatComparison, ValuePredicate, PredicateSemantics, ScalarValue, Collation,
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     let _: fn(&'static str) -> filter::ColumnSelector = filter::col;
@@ -85,9 +85,9 @@ macro_rules! check_module_paths {
     let _: BloomProbe = pruning::check_bloom_filter;
 
     same_types!(reader, settings;
-        Columns, FetchPolicy, FieldMatching, FloatCompareMode, FooterMode, FooterOptions,
+        Columns, FetchPolicy, FieldMatching, FloatComparison, FooterMode, FooterOptions,
         GroupRows, IndexErrorPolicy, OpenOptions, PageIndexPolicy, PredicateSemantics,
-        PruningOptions, Rows, RowsBuilder, SchemaOptions, StringCompareMode, Utf8Mode,
+        PruningOptions, Rows, RowsBuilder, SchemaOptions, Collation, Utf8Mode,
         VirtualColumn,
     );
     same_traits!(reader, settings; IntoGroupRows);
@@ -102,14 +102,14 @@ fn native_reader_module_paths() {
 #[test]
 fn reader_root_paths() {
     same_types!(par1, reader;
-        AdaptiveFeedback, BloomFilterLoader, ColumnCondition, ColumnSelector, Columns,
+        AdaptiveFeedback, BloomFilterLoader, ColumnPredicate, ColumnSelector, Columns,
         DynamicCondition, DynamicSnapshot, FetchId, FetchPolicy, FieldMatching, Filter,
-        FilterOrder, FloatCompareMode, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,
+        FilterOrder, FloatComparison, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,
         IoBudget, IoFetch, IoHints, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
         MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy, ParquetError,
-        ParquetFile, ParquetFooter, ParquetScan, Predicate, PredicateSemantics, PruningOptions,
+        ParquetFile, ParquetFooter, ParquetScan, ValuePredicate, PredicateSemantics, PruningOptions,
         RangeKind, RequestId, Rows, RowsBuilder, ScalarValue, ScanMetrics, ScanOptions,
-        SchemaOptions, SkipReason, SparsePageIndex, StatisticsTrustPolicy, StringCompareMode,
+        SchemaOptions, SkipReason, SparsePageIndex, StatisticsTrustPolicy, Collation,
         Utf8Mode, VirtualColumn,
     );
     let _: fn(&'static str) -> par1::ColumnSelector = par1::col;

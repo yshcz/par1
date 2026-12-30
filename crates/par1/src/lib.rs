@@ -252,8 +252,8 @@ pub use par1_io as io;
 pub use par1_io::{AsyncReadAt, AsyncWriteSink, IoFuture, IoHints, ReadAt, WriteFuture};
 pub use par1_ir as ir;
 pub use par1_ir::pred::{
-    ColumnCondition, ColumnSelector, ColumnStep, FloatCompareMode, Predicate, PredicateSemantics,
-    ScalarValue, StringCompareMode, col, row_group_index, row_number,
+    Collation, ColumnPredicate, ColumnSelector, ColumnStep, FloatComparison, PredicateSemantics,
+    ScalarValue, ValuePredicate, col, row_group_index, row_number,
 };
 pub use par1_ir::schema::FieldMatching;
 #[cfg(feature = "kernel")]
@@ -482,15 +482,15 @@ mod reader_tests {
         let _: fn(&VirtualColumn) -> Option<i64> = VirtualColumn::row_number_offset;
         let _: fn(O, Rows) -> O = O::with_rows;
         let _: fn(O, Filter) -> O = O::with_filter;
-        let _: fn(O, ColumnCondition) -> O = O::with_filter;
+        let _: fn(O, ColumnPredicate) -> O = O::with_filter;
         let _: fn(O, DynamicCondition) -> O = O::with_filter;
         let _: fn(O, FilterOrder) -> O = O::with_filter_order;
         let _: fn(O, PredicateSemantics) -> O = O::with_predicate_semantics;
-        let _: fn(O, FloatCompareMode) -> O = O::with_float_compare_mode;
-        let _: fn(O, StringCompareMode) -> O = O::with_string_compare_mode;
+        let _: fn(O, FloatComparison) -> O = O::with_float_comparison;
+        let _: fn(O, Collation) -> O = O::with_collation;
         let _: fn(&O) -> PredicateSemantics = O::predicate_semantics;
-        let _: fn(&O) -> FloatCompareMode = O::float_compare_mode;
-        let _: fn(&O) -> StringCompareMode = O::string_compare_mode;
+        let _: fn(&O) -> FloatComparison = O::float_comparison;
+        let _: fn(&O) -> Collation = O::collation;
         let _: fn(O, PruningOptions) -> O = O::with_pruning;
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
         let _: fn(O, IoHints) -> O = O::with_io_hints;
@@ -537,14 +537,14 @@ mod reader_tests {
         // Filters and pruning.
         let _: Option<(
             ColumnSelector,
-            Predicate,
-            ColumnCondition,
+            ValuePredicate,
+            ColumnPredicate,
             ScalarValue,
             DynamicSnapshot,
         )> = None;
-        let _: fn(u64, Option<Predicate>) -> DynamicSnapshot = DynamicSnapshot::new;
+        let _: fn(u64, Option<ValuePredicate>) -> DynamicSnapshot = DynamicSnapshot::new;
         let _: fn(DynamicSnapshot, bool) -> DynamicSnapshot = DynamicSnapshot::with_null_allowed;
-        let _: fn(&ir::IrType, &Predicate, bool) -> Result<CompiledCondition> =
+        let _: fn(&ir::IrType, &ValuePredicate, bool) -> Result<CompiledCondition> =
             CompiledCondition::compile;
         let _: fn(&CompiledCondition) -> bool = CompiledCondition::passes_null;
         let _: fn(

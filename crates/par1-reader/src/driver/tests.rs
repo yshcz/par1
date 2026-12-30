@@ -14,7 +14,7 @@ use par1_arrow::writer::{ParquetWriter as ArrowWriter, StatisticsLevel, WriteOpt
 
 use super::{AsyncParquetReader, ParquetReader};
 use crate::file::{ParquetFile, ParquetFooter};
-use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
 use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
 use crate::scan::ScanOptions;
 use crate::settings::{
@@ -380,7 +380,7 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
         .with_columns(Columns::names(["id"]))
         .with_filter(Filter::pred(
             ColumnSelector::Name("id".into()),
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(103), true)),
                 upper: Some((ScalarValue::Int64(107), false)),
             },
@@ -524,7 +524,7 @@ fn pull_driven_blocking_and_async_readers_match_batches_and_metrics() {
         .with_columns(Columns::names(["id", "name"]))
         .with_filter(Filter::pred(
             ColumnSelector::Name("id".into()),
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(4), true)),
                 upper: Some((ScalarValue::Int64(106), false)),
             },
@@ -847,7 +847,7 @@ fn sync_dispatcher_recovers_when_budget_declines_all_prefetches() {
         .with_columns(Columns::names(["id", "a", "b"]))
         .with_filter(Filter::pred(
             ColumnSelector::Name("id".into()),
-            Predicate::NotEq(ScalarValue::Int64(-1)),
+            ValuePredicate::NotEq(ScalarValue::Int64(-1)),
         ));
 
     let mut decoder = meta.scan(read_options).unwrap();

@@ -699,7 +699,7 @@ fn geospatial_col_filters_match_native_bbox_intersects_for_planar_and_spherical(
     let seoul_bbox = BoundingBox::new(126.0, 128.0, 37.0, 38.0);
     let apex_bbox = BoundingBox::new(-10.0, 10.0, 55.0, 65.0);
 
-    let run_native_ids = |cond: par1::ColumnCondition, pruning: PruningOptions| -> Vec<i64> {
+    let run_native_ids = |cond: par1::ColumnPredicate, pruning: PruningOptions| -> Vec<i64> {
         let reader = par1::reader::ParquetReader::open_with(
             bytes.clone(),
             ScanOptions::new()

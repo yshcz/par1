@@ -21,9 +21,9 @@ use bytes::Bytes;
 use par1_arrow::reader::{
     ArrayFilter, AsyncReadAt, ColumnSelector, Columns, DynamicFilter, FetchPolicy, Filter,
     FooterMode, IoFuture, IoHints, OpenOptions, PageIndexPolicy, ParquetErrorKind, ParquetFile,
-    ParquetReader, Predicate, PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue,
-    ScanOptions, ScanPoll, SkipReason, VirtualColumn, col, is_virtual_column, row_group_index,
-    row_number,
+    ParquetReader, PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue,
+    ScanOptions, ScanPoll, SkipReason, ValuePredicate, VirtualColumn, col, is_virtual_column,
+    row_group_index, row_number,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -651,7 +651,7 @@ fn virtual_columns_filters_offset_limit_and_filter_first() {
             "plain_int_pred",
             vec![Filter::pred(
                 col("id"),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(150), true)),
                     upper: Some((ScalarValue::Int64(680), false)),
                 },
@@ -1863,7 +1863,10 @@ fn virtual_columns_try_from_field_offset_filters_planned_range_and_footer_metada
     struct AlwaysEmptyRg;
     impl DynamicFilter for AlwaysEmptyRg {
         fn snapshot(&self) -> par1_arrow::reader::DynamicSnapshot {
-            par1_arrow::reader::DynamicSnapshot::new(1, Some(Predicate::Eq(ScalarValue::Int64(99))))
+            par1_arrow::reader::DynamicSnapshot::new(
+                1,
+                Some(ValuePredicate::Eq(ScalarValue::Int64(99))),
+            )
         }
     }
 

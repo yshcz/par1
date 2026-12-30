@@ -21,8 +21,8 @@ use datafusion_physical_expr::expressions::{
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use par1_arrow::reader::{
-    ColumnCondition, DynamicCondition, Filter, FloatCompareMode, OpenOptions, ParquetFile,
-    Predicate, ScanOptions, SchemaOptions,
+    ColumnPredicate, DynamicCondition, Filter, FloatComparison, OpenOptions, ParquetFile,
+    ScanOptions, SchemaOptions, ValuePredicate,
 };
 use par1_arrow::writer::{ParquetWriter, WriteOptions};
 
@@ -60,7 +60,7 @@ fn scan_with_expr(
     }
 
     let read_opts = ScanOptions::new()
-        .with_float_compare_mode(FloatCompareMode::TotalOrder)
+        .with_float_comparison(FloatComparison::TotalOrder)
         .with_filters(lowered.filters.clone());
 
     let reader = meta.scan(read_opts).unwrap().into_reader(bytes.clone());
@@ -102,8 +102,8 @@ fn equalities_form_one_in_predicate_or_a_negated_conjunction() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &either);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
-            pred: Predicate::In(_),
+        [Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::In(_),
             ..
         })]
     ));
@@ -114,8 +114,8 @@ fn equalities_form_one_in_predicate_or_a_negated_conjunction() {
     assert_eq!(lowered.filters.len(), 2);
     assert!(lowered.filters.iter().all(|filter| matches!(
         filter,
-        Filter::Pred(ColumnCondition {
-            pred: Predicate::NotEq(_),
+        Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::NotEq(_),
             ..
         })
     )));
@@ -153,8 +153,8 @@ fn disjunction_bound_keeps_the_residual_and_requires_every_branch() {
     assert!(matches!(
         lowered.filters.as_slice(),
         [
-            Filter::Pred(ColumnCondition {
-                pred: Predicate::In(_),
+            Filter::Pred(ColumnPredicate {
+                predicate: ValuePredicate::In(_),
                 ..
             }),
             Filter::Batch { .. }
@@ -251,9 +251,9 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &null_or_eq);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
+        [Filter::Pred(ColumnPredicate {
             null_allowed: true,
-            pred: Predicate::Eq(PredicateLiteral::Int32(2)),
+            predicate: ValuePredicate::Eq(PredicateLiteral::Int32(2)),
             ..
         })]
     ));
@@ -287,7 +287,7 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &distinct);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
+        [Filter::Pred(ColumnPredicate {
             null_allowed: true,
             ..
         })]
@@ -308,7 +308,7 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &or_null);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
+        [Filter::Pred(ColumnPredicate {
             null_allowed: true,
             ..
         })]
@@ -325,7 +325,7 @@ fn native_comparisons_in_not_in_distinct_null_3vl_and_de_morgan() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &not_eq);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
+        [Filter::Pred(ColumnPredicate {
             null_allowed: false,
             ..
         })]
@@ -381,8 +381,8 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &like_escaped);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
-            pred: Predicate::Like {
+        [Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::Like {
                 escape: Some(b'\\'),
                 negated: false,
                 ..
@@ -424,8 +424,8 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &starts);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
-            pred: Predicate::StartsWith(_),
+        [Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::StartsWith(_),
             ..
         })]
     ));
@@ -444,8 +444,8 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &not_like);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
-            pred: Predicate::Like {
+        [Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::Like {
                 escape: Some(b'\\'),
                 negated: true,
                 ..
@@ -470,8 +470,8 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &ends);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
-            pred: Predicate::EndsWith(_),
+        [Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::EndsWith(_),
             ..
         })]
     ));
@@ -491,8 +491,8 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &contains_expr);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
-            pred: Predicate::Contains(_),
+        [Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::Contains(_),
             ..
         })]
     ));
@@ -513,8 +513,8 @@ fn like_escape_ilike_and_string_udfs() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &not_contains);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
-            pred: Predicate::NotContains(_),
+        [Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::NotContains(_),
             ..
         })]
     ));
@@ -615,8 +615,8 @@ fn float_nan_neg_zero_and_float16_use_native_total_order() {
     let (lowered, out) = scan_with_expr(&bytes, &meta, &is_null);
     assert!(matches!(
         lowered.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
-            pred: Predicate::IsNull,
+        [Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::IsNull,
             ..
         })]
     ));
@@ -836,8 +836,8 @@ fn cast_inversion_boundaries_and_schema_evolution_never_drop_filter() {
     let (lowered_lt, out_lt) = scan_with_expr(&bytes, &meta, &overflow_lt);
     assert!(matches!(
         lowered_lt.filters.as_slice(),
-        [Filter::Pred(ColumnCondition {
-            pred: Predicate::IsNotNull,
+        [Filter::Pred(ColumnPredicate {
+            predicate: ValuePredicate::IsNotNull,
             ..
         })]
     ));

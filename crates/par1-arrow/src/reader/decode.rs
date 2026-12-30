@@ -9,9 +9,9 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use super::{
-    AdaptiveFeedback, AsyncReadAt, Columns, FetchPolicy, Filter, FilterOrder, FloatCompareMode,
-    IoHints, IoRequest, MemoryUsage, OpenOptions, ParquetFile, PredicateSemantics, PruningOptions,
-    ReadAt, RequestId, Result, Rows, ScanMetrics, ScanPoll, StringCompareMode, VirtualColumn,
+    AdaptiveFeedback, AsyncReadAt, Collation, Columns, FetchPolicy, Filter, FilterOrder,
+    FloatComparison, IoHints, IoRequest, MemoryUsage, OpenOptions, ParquetFile, PredicateSemantics,
+    PruningOptions, ReadAt, RequestId, Result, Rows, ScanMetrics, ScanPoll, VirtualColumn,
 };
 
 impl ParquetFile {
@@ -420,13 +420,13 @@ impl ScanOptions {
     }
 
     /// Default floating-point comparison mode.
-    pub fn float_compare_mode(&self) -> FloatCompareMode {
-        self.predicate_semantics().float_compare_mode()
+    pub fn float_comparison(&self) -> FloatComparison {
+        self.predicate_semantics().float_comparison()
     }
 
     /// Default UTF-8 comparison mode.
-    pub fn string_compare_mode(&self) -> StringCompareMode {
-        self.predicate_semantics().string_compare_mode()
+    pub fn collation(&self) -> Collation {
+        self.predicate_semantics().collation()
     }
 
     /// Selects the physical file columns included in output batches (default:
@@ -524,14 +524,14 @@ impl ScanOptions {
 
     /// Sets the default floating-point comparison mode for structured
     /// predicates.
-    pub fn with_float_compare_mode(self, mode: FloatCompareMode) -> Self {
-        let semantics = self.predicate_semantics().with_float_compare_mode(mode);
+    pub fn with_float_comparison(self, mode: FloatComparison) -> Self {
+        let semantics = self.predicate_semantics().with_float_comparison(mode);
         self.with_predicate_semantics(semantics)
     }
 
     /// Sets the default mode for UTF-8 equality, membership, and ranges.
-    pub fn with_string_compare_mode(self, mode: StringCompareMode) -> Self {
-        let semantics = self.predicate_semantics().with_string_compare_mode(mode);
+    pub fn with_collation(self, mode: Collation) -> Self {
+        let semantics = self.predicate_semantics().with_collation(mode);
         self.with_predicate_semantics(semantics)
     }
 

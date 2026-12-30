@@ -896,7 +896,9 @@ fn composition_plan_mutation_equivalence_native_drivers() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::ParquetFile;
-    use crate::filter::{BatchFilter, ColumnFilter, DynamicFilter, Filter, Predicate, ScalarValue};
+    use crate::filter::{
+        BatchFilter, ColumnFilter, DynamicFilter, Filter, ScalarValue, ValuePredicate,
+    };
     use crate::io::{AsyncReadAt, IoFuture, IoHints, ReadAt};
     use crate::settings::{
         Columns, FetchPolicy, FooterMode, OpenOptions, PageIndexPolicy, PruningOptions, Rows,
@@ -957,7 +959,7 @@ fn composition_plan_mutation_equivalence_native_drivers() {
         panic!("async future did not complete")
     }
 
-    struct StaticDyn(Predicate, AtomicU64);
+    struct StaticDyn(ValuePredicate, AtomicU64);
     impl DynamicFilter for StaticDyn {
         fn snapshot(&self) -> crate::filter::DynamicSnapshot {
             crate::filter::DynamicSnapshot::new(
@@ -1078,7 +1080,7 @@ fn composition_plan_mutation_equivalence_native_drivers() {
     };
 
     let dyn_rn = Arc::new(StaticDyn(
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(6), true)),
             upper: Some((ScalarValue::Int64(45), true)),
         },
@@ -1310,7 +1312,7 @@ fn composition_plan_mutation_corrupt_and_overflow_emit_zero_wrong_rows() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::{ParquetFile, ParquetFooter};
-    use crate::filter::{ColumnFilter, DynamicFilter, Filter, Predicate, ScalarValue};
+    use crate::filter::{ColumnFilter, DynamicFilter, Filter, ScalarValue, ValuePredicate};
     use crate::io::{AsyncReadAt, IoFuture, ReadAt};
     use crate::settings::{
         Columns, OpenOptions, PageIndexPolicy, PruningOptions, Rows, VirtualColumn,
@@ -1340,7 +1342,7 @@ fn composition_plan_mutation_corrupt_and_overflow_emit_zero_wrong_rows() {
         fn snapshot(&self) -> crate::filter::DynamicSnapshot {
             crate::filter::DynamicSnapshot::new(
                 1,
-                Some(Predicate::Range {
+                Some(ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(0), true)),
                     upper: None,
                 }),

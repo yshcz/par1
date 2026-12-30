@@ -12,15 +12,15 @@ use par1_ir::geospatial::{GeospatialRef, validate_query_bbox};
 use par1_ir::schema::{IntervalUnit, IrType, TimeUnit};
 
 use super::super::pattern::{CompiledContains, LoweredLike, compile_like};
-use super::super::{Predicate, ScalarValue};
+use super::super::{ScalarValue, ValuePredicate};
 use super::bind_float::{bind_float16, bind_float32, bind_float64};
 use super::bound::{bbox_pred_invalid, bind_bound, string_pred_invalid};
 use super::{
     BytesPred, CmpPred, CompiledPredKind, MS_PER_DAY, OrdPred, TypedPred, fixed_byte_width,
 };
-use crate::settings::{PredicateSemantics, StringCompareMode};
+use crate::settings::{Collation, PredicateSemantics};
 
-/// Binds a [`Predicate`] to `val_ty` (with optional Parquet `physical` and
+/// Binds a [`ValuePredicate`] to `val_ty` (with optional Parquet `physical` and
 /// `logical_type` metadata for `INT32 DATE -> Date64` narrowing and geospatial
 /// columns), performing `IsNull` / `IsNotNull` folding and NULL-aware constant
 /// folding.
@@ -28,19 +28,19 @@ pub(super) fn bind_predicate(
     val_ty: &IrType,
     physical: Option<PhysicalType>,
     logical_type: Option<&LogicalType>,
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     semantics: PredicateSemantics,
 ) -> Result<CompiledPredKind> {
     match predicate {
-        Predicate::IsNull => {
+        ValuePredicate::IsNull => {
             return Ok(if matches!(val_ty, IrType::Null) {
                 CompiledPredKind::AlwaysTrue
             } else {
                 CompiledPredKind::IsNull
             });
         }
-        Predicate::IsNotNull => {
+        ValuePredicate::IsNotNull => {
             return Ok(if null_allowed {
                 CompiledPredKind::AlwaysTrue
             } else if matches!(val_ty, IrType::Null) {
@@ -49,7 +49,7 @@ pub(super) fn bind_predicate(
                 CompiledPredKind::IsNotNull
             });
         }
-        Predicate::BboxIntersects(bbox) => {
+        ValuePredicate::BboxIntersects(bbox) => {
             if physical.is_some_and(|p| p != PhysicalType::BYTE_ARRAY)
                 || val_ty.binary_layout().is_none()
             {
@@ -179,17 +179,17 @@ pub(super) fn bind_predicate(
         IrType::Float16 => bind_float16(
             predicate,
             null_allowed,
-            semantics.float_compare_mode().try_into()?,
+            semantics.float_comparison().try_into()?,
         ),
         IrType::Float32 => bind_float32(
             predicate,
             null_allowed,
-            semantics.float_compare_mode().try_into()?,
+            semantics.float_comparison().try_into()?,
         ),
         IrType::Float64 => bind_float64(
             predicate,
             null_allowed,
-            semantics.float_compare_mode().try_into()?,
+            semantics.float_comparison().try_into()?,
         ),
         IrType::Decimal32(_, _) => bind_dec(
             predicate,
@@ -219,12 +219,9 @@ pub(super) fn bind_predicate(
             Int256::MAX,
             TypedPred::Decimal256,
         ),
-        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => bind_bytes(
-            predicate,
-            null_allowed,
-            None,
-            Some(semantics.string_compare_mode()),
-        ),
+        IrType::Utf8 | IrType::LargeUtf8 | IrType::Utf8View => {
+            bind_bytes(predicate, null_allowed, None, Some(semantics.collation()))
+        }
         IrType::Binary
         | IrType::LargeBinary
         | IrType::BinaryView
@@ -234,7 +231,7 @@ pub(super) fn bind_predicate(
             bind_bytes(predicate, null_allowed, fixed_byte_width(val_ty), None)
         }
         other => Err(ParquetError::invalid_input_fmt(format_args!(
-            "Predicate is not supported for column type {other:?}"
+            "ValuePredicate is not supported for column type {other:?}"
         ))),
     }
 }
@@ -364,7 +361,7 @@ fn finish_bound(
 /// folding empty or full-domain predicates with NULL awareness.
 #[inline(never)]
 fn bind_discrete_domain(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
@@ -373,15 +370,15 @@ fn bind_discrete_domain(
     upper_inc: &dyn Fn(&ScalarValue, bool) -> Result<Option<Int256>>,
 ) -> Result<BoundOrd> {
     match predicate {
-        Predicate::Eq(s) => Ok(match exact(s)? {
+        ValuePredicate::Eq(s) => Ok(match exact(s)? {
             Some(v) => BoundOrd::Pred(OrdPred::Eq(v)),
             None => BoundOrd::Folded(CompiledPredKind::fold_empty(null_allowed)),
         }),
-        Predicate::NotEq(s) => Ok(match exact(s)? {
+        ValuePredicate::NotEq(s) => Ok(match exact(s)? {
             Some(v) => BoundOrd::Pred(OrdPred::NotEq(v)),
             None => BoundOrd::Folded(CompiledPredKind::fold_non_null_tautology(null_allowed)),
         }),
-        Predicate::Range { lower, upper } => {
+        ValuePredicate::Range { lower, upper } => {
             let lower_bound = lower
                 .as_ref()
                 .map(|(s, inc)| lower_inc(s, *inc))
@@ -419,8 +416,8 @@ fn bind_discrete_domain(
                 }))
             }
         }
-        Predicate::In(vs) | Predicate::NotIn(vs) => {
-            let negated = matches!(predicate, Predicate::NotIn(_));
+        ValuePredicate::In(vs) | ValuePredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ValuePredicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 if let Some(v) = exact(s)? {
@@ -441,18 +438,18 @@ fn bind_discrete_domain(
                 BoundOrd::Pred,
             ))
         }
-        Predicate::StartsWith(_)
-        | Predicate::EndsWith(_)
-        | Predicate::Contains(_)
-        | Predicate::NotContains(_)
-        | Predicate::Like { .. } => Err(string_pred_invalid()),
-        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("Predicate variant {predicate:?}")),
+        ValuePredicate::StartsWith(_)
+        | ValuePredicate::EndsWith(_)
+        | ValuePredicate::Contains(_)
+        | ValuePredicate::NotContains(_)
+        | ValuePredicate::Like { .. } => Err(string_pred_invalid()),
+        ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("ValuePredicate variant {predicate:?}")),
     }
 }
 
 fn bind_unscaled_domain(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
@@ -498,7 +495,7 @@ fn bind_unscaled_domain(
 }
 
 fn bind_int(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     dom_min: i128,
     dom_max: i128,
@@ -519,7 +516,7 @@ fn bind_int(
 }
 
 fn bind_dec(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     dom_min: Int256,
     dom_max: Int256,
@@ -555,7 +552,7 @@ pub(crate) fn exact_scaled_tick(
 /// using Euclidean floor/ceiling tightening for exact semantics on sub-unit
 /// literals and negative values.
 fn bind_scaled_int_domain(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     dom_min: i128,
     dom_max: i128,
@@ -614,7 +611,10 @@ fn bind_scaled_int_domain(
     )
 }
 
-fn bind_date64_from_days(predicate: &Predicate, null_allowed: bool) -> Result<CompiledPredKind> {
+fn bind_date64_from_days(
+    predicate: &ValuePredicate,
+    null_allowed: bool,
+) -> Result<CompiledPredKind> {
     bind_scaled_int_domain(
         predicate,
         null_allowed,
@@ -664,17 +664,17 @@ fn scalar_as_bytes(s: &ScalarValue) -> Result<Bytes> {
 }
 
 fn bind_bytes(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     fixed_width: Option<usize>,
-    string_mode: Option<StringCompareMode>,
+    string_mode: Option<Collation>,
 ) -> Result<CompiledPredKind> {
     // Apply the same ordering before folding bounds and sorting IN lists
     // that the decoder uses to search them. LIKE keeps its pattern semantics.
     let utf8 = string_mode.is_some();
     let fold_ascii = match string_mode {
-        Some(StringCompareMode::AsciiCaseInsensitive) => true,
-        Some(StringCompareMode::Binary) | None => false,
+        Some(Collation::AsciiCaseInsensitive) => true,
+        Some(Collation::Binary) | None => false,
         Some(mode) => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "Unsupported string comparison mode {mode:?}"
@@ -717,7 +717,7 @@ fn bind_bytes(
         }
     }
     match predicate {
-        Predicate::Eq(s) => {
+        ValuePredicate::Eq(s) => {
             let b = literal(s)?;
             Ok(check_width(
                 fixed_width.is_some_and(|w| b.len() != w),
@@ -726,7 +726,7 @@ fn bind_bytes(
                 || comparison(CmpPred::Eq(b)),
             ))
         }
-        Predicate::NotEq(s) => {
+        ValuePredicate::NotEq(s) => {
             let b = literal(s)?;
             Ok(check_width(
                 fixed_width.is_some_and(|w| b.len() != w),
@@ -735,7 +735,7 @@ fn bind_bytes(
                 || comparison(CmpPred::NotEq(b)),
             ))
         }
-        Predicate::Range { lower, upper } => {
+        ValuePredicate::Range { lower, upper } => {
             let lo = bind_bound(lower.as_ref(), literal)?;
             let hi = bind_bound(upper.as_ref(), literal)?;
             // `< b""` is always empty for unsigned byte slices.
@@ -768,8 +768,8 @@ fn bind_bytes(
                 upper: hi,
             })))
         }
-        Predicate::In(vs) | Predicate::NotIn(vs) => {
-            let negated = matches!(predicate, Predicate::NotIn(_));
+        ValuePredicate::In(vs) | ValuePredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ValuePredicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 let b = literal(s)?;
@@ -784,7 +784,7 @@ fn bind_bytes(
                 |cmp| wrap(comparison(cmp)),
             ))
         }
-        Predicate::StartsWith(prefix) => {
+        ValuePredicate::StartsWith(prefix) => {
             if prefix.is_empty() {
                 Ok(CompiledPredKind::fold_non_null_tautology(null_allowed))
             } else {
@@ -796,7 +796,7 @@ fn bind_bytes(
                 ))
             }
         }
-        Predicate::EndsWith(suffix) => {
+        ValuePredicate::EndsWith(suffix) => {
             if suffix.is_empty() {
                 Ok(CompiledPredKind::fold_non_null_tautology(null_allowed))
             } else {
@@ -808,8 +808,8 @@ fn bind_bytes(
                 ))
             }
         }
-        Predicate::Contains(needle) | Predicate::NotContains(needle) => {
-            let negated = matches!(predicate, Predicate::NotContains(_));
+        ValuePredicate::Contains(needle) | ValuePredicate::NotContains(needle) => {
+            let negated = matches!(predicate, ValuePredicate::NotContains(_));
             if needle.is_empty() {
                 Ok(CompiledPredKind::fold_no_points(!negated, null_allowed))
             } else {
@@ -828,7 +828,7 @@ fn bind_bytes(
                 ))
             }
         }
-        Predicate::Like {
+        ValuePredicate::Like {
             pattern,
             escape,
             negated,
@@ -886,7 +886,7 @@ fn bind_bytes(
                 ),
             })
         }
-        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("Predicate variant {predicate:?}")),
+        ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("ValuePredicate variant {predicate:?}")),
     }
 }

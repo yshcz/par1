@@ -19,7 +19,7 @@ use datafusion_physical_expr::expressions::{
 };
 use datafusion_physical_expr::utils::{split_conjunction, split_disjunction};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use par1_arrow::reader::{ColumnCondition, ColumnSelector, Filter, ParquetFile, Predicate};
+use par1_arrow::reader::{ColumnPredicate, ColumnSelector, Filter, ParquetFile, ValuePredicate};
 
 use crate::reader::cast::classify_cast;
 use crate::reader::schema::unwrap_dictionary_type;
@@ -36,13 +36,13 @@ const MS_PER_DAY: i64 = 86_400_000;
 pub(super) enum StaticFilterOutcome {
     AlwaysTrue,
     AlwaysFalse,
-    Predicate(ColumnCondition),
+    ValuePredicate(ColumnPredicate),
     Conjunction(Vec<Filter>),
 }
 
 impl StaticFilterOutcome {
-    fn predicate(column: ColumnSelector, predicate: Predicate) -> Self {
-        Self::Predicate(ColumnCondition::new(column, predicate))
+    fn predicate(column: ColumnSelector, predicate: ValuePredicate) -> Self {
+        Self::ValuePredicate(ColumnPredicate::new(column, predicate))
     }
 
     /// Append conditions to an AND, stopping if no row can satisfy it.
@@ -50,7 +50,7 @@ impl StaticFilterOutcome {
         match self {
             Self::AlwaysTrue => {}
             Self::AlwaysFalse => return ControlFlow::Break(()),
-            Self::Predicate(predicate) => filters.push(predicate.into()),
+            Self::ValuePredicate(predicate) => filters.push(predicate.into()),
             Self::Conjunction(parts) => filters.extend(parts),
         }
 
@@ -66,13 +66,13 @@ pub(super) enum ColumnOutcome {
     AlwaysTrue,
     AlwaysFalse,
     Pred {
-        predicate: Predicate,
+        predicate: ValuePredicate,
         null_allowed: bool,
     },
 }
 
 impl ColumnOutcome {
-    pub(super) fn pred(predicate: Predicate) -> Self {
+    pub(super) fn pred(predicate: ValuePredicate) -> Self {
         Self::Pred {
             predicate,
             null_allowed: false,
@@ -82,8 +82,8 @@ impl ColumnOutcome {
     /// `x op NULL`: only `IS [NOT] DISTINCT FROM` can pass.
     pub(super) fn compare_null(op: Operator) -> Option<Self> {
         Some(match op {
-            Operator::IsDistinctFrom => Self::pred(Predicate::IsNotNull),
-            Operator::IsNotDistinctFrom => Self::pred(Predicate::IsNull),
+            Operator::IsDistinctFrom => Self::pred(ValuePredicate::IsNotNull),
+            Operator::IsNotDistinctFrom => Self::pred(ValuePredicate::IsNull),
             Operator::Eq
             | Operator::NotEq
             | Operator::Lt
@@ -96,12 +96,12 @@ impl ColumnOutcome {
 
     /// `x op val` for a non-NULL `val`.
     pub(super) fn compare(op: Operator, val: PredicateLiteral) -> Option<Self> {
-        let range = |lower, upper| Predicate::Range { lower, upper };
+        let range = |lower, upper| ValuePredicate::Range { lower, upper };
         Some(match op {
-            Operator::Eq | Operator::IsNotDistinctFrom => Self::pred(Predicate::Eq(val)),
-            Operator::NotEq => Self::pred(Predicate::NotEq(val)),
+            Operator::Eq | Operator::IsNotDistinctFrom => Self::pred(ValuePredicate::Eq(val)),
+            Operator::NotEq => Self::pred(ValuePredicate::NotEq(val)),
             Operator::IsDistinctFrom => Self::Pred {
-                predicate: Predicate::NotEq(val),
+                predicate: ValuePredicate::NotEq(val),
                 null_allowed: true,
             },
             Operator::Lt => Self::pred(range(None, Some((val, false)))),
@@ -121,7 +121,7 @@ impl ColumnOutcome {
             | (Operator::Gt | Operator::GtEq, false) => Self::AlwaysFalse,
             (Operator::NotEq, _)
             | (Operator::Gt | Operator::GtEq, true)
-            | (Operator::Lt | Operator::LtEq, false) => Self::pred(Predicate::IsNotNull),
+            | (Operator::Lt | Operator::LtEq, false) => Self::pred(ValuePredicate::IsNotNull),
             (Operator::IsDistinctFrom, _) => Self::AlwaysTrue,
             _ => return None,
         })
@@ -134,10 +134,10 @@ impl ColumnOutcome {
             (true, _) if has_null => Self::AlwaysFalse,
             // `x NOT IN ()` is always true (even for NULL).
             (true, 0) => Self::AlwaysTrue,
-            (true, _) => Self::pred(Predicate::NotIn(Arc::from(vals))),
+            (true, _) => Self::pred(ValuePredicate::NotIn(Arc::from(vals))),
             (false, 0) => Self::AlwaysFalse,
-            (false, 1) => Self::pred(Predicate::Eq(vals.pop().expect("len == 1"))),
-            (false, _) => Self::pred(Predicate::In(Arc::from(vals))),
+            (false, 1) => Self::pred(ValuePredicate::Eq(vals.pop().expect("len == 1"))),
+            (false, _) => Self::pred(ValuePredicate::In(Arc::from(vals))),
         }
     }
 
@@ -148,8 +148,8 @@ impl ColumnOutcome {
             Self::Pred {
                 predicate,
                 null_allowed,
-            } => StaticFilterOutcome::Predicate(
-                ColumnCondition::new(column, predicate).with_null_allowed(null_allowed),
+            } => StaticFilterOutcome::ValuePredicate(
+                ColumnPredicate::new(column, predicate).with_null_allowed(null_allowed),
             ),
         }
     }
@@ -225,9 +225,9 @@ impl<'a> PredicateCompiler<'a> {
         if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
             let target = self.resolve_leaf(is_null.arg())?;
             let pred = if negated {
-                Predicate::IsNotNull
+                ValuePredicate::IsNotNull
             } else {
-                Predicate::IsNull
+                ValuePredicate::IsNull
             };
 
             return Some(StaticFilterOutcome::predicate(target.column, pred));
@@ -236,9 +236,9 @@ impl<'a> PredicateCompiler<'a> {
         if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
             let target = self.resolve_leaf(is_not_null.arg())?;
             let pred = if negated {
-                Predicate::IsNull
+                ValuePredicate::IsNull
             } else {
-                Predicate::IsNotNull
+                ValuePredicate::IsNotNull
             };
 
             return Some(StaticFilterOutcome::predicate(target.column, pred));
@@ -250,7 +250,7 @@ impl<'a> PredicateCompiler<'a> {
         {
             return Some(StaticFilterOutcome::predicate(
                 target.column,
-                Predicate::Eq(PredicateLiteral::Bool(!negated)),
+                ValuePredicate::Eq(PredicateLiteral::Bool(!negated)),
             ));
         }
 
@@ -291,7 +291,7 @@ impl<'a> PredicateCompiler<'a> {
             let pat = extract_utf8_scalar(pat_lit.value())?;
             return Some(StaticFilterOutcome::predicate(
                 target.column,
-                Predicate::Like {
+                ValuePredicate::Like {
                     pattern: Bytes::copy_from_slice(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: like.negated() ^ negated,
@@ -393,9 +393,9 @@ impl<'a> PredicateCompiler<'a> {
                     return None;
                 }
 
-                let StaticFilterOutcome::Predicate(ColumnCondition {
+                let StaticFilterOutcome::ValuePredicate(ColumnPredicate {
                     column,
-                    pred: Predicate::Eq(value),
+                    predicate: ValuePredicate::Eq(value),
                     null_allowed: false,
                     ..
                 }) = self.compile_comparison(bin, false)?
@@ -415,7 +415,7 @@ impl<'a> PredicateCompiler<'a> {
 
         Some(Filter::pred(
             ColumnSelector::Leaf(common?),
-            Predicate::In(values.into()),
+            ValuePredicate::In(values.into()),
         ))
     }
 
@@ -446,7 +446,10 @@ impl<'a> PredicateCompiler<'a> {
 
         if rest.is_empty() {
             let (_, target) = null_leaf?;
-            return Some(StaticFilterOutcome::predicate(target, Predicate::IsNull));
+            return Some(StaticFilterOutcome::predicate(
+                target,
+                ValuePredicate::IsNull,
+            ));
         }
 
         // A single predicate on the same leaf can accept NULLs directly.
@@ -457,10 +460,12 @@ impl<'a> PredicateCompiler<'a> {
                 StaticFilterOutcome::AlwaysTrue => Some(StaticFilterOutcome::AlwaysTrue),
                 StaticFilterOutcome::AlwaysFalse => Some(StaticFilterOutcome::predicate(
                     null_target,
-                    Predicate::IsNull,
+                    ValuePredicate::IsNull,
                 )),
-                StaticFilterOutcome::Predicate(p) if self.leaf_index(&p.column) == Some(nl) => {
-                    Some(StaticFilterOutcome::Predicate(p.or_null()))
+                StaticFilterOutcome::ValuePredicate(p)
+                    if self.leaf_index(&p.column) == Some(nl) =>
+                {
+                    Some(StaticFilterOutcome::ValuePredicate(p.or_null()))
                 }
                 _ => None,
             };
@@ -473,9 +478,9 @@ impl<'a> PredicateCompiler<'a> {
             match self.compile(d)? {
                 StaticFilterOutcome::AlwaysTrue => return Some(StaticFilterOutcome::AlwaysTrue),
                 StaticFilterOutcome::AlwaysFalse => {}
-                StaticFilterOutcome::Predicate(ColumnCondition {
+                StaticFilterOutcome::ValuePredicate(ColumnPredicate {
                     column,
-                    pred: Predicate::Eq(v),
+                    predicate: ValuePredicate::Eq(v),
                     null_allowed: false,
                     ..
                 }) => {
@@ -497,20 +502,20 @@ impl<'a> PredicateCompiler<'a> {
         let (_, target) = common_leaf?;
         if eq_vals.is_empty() {
             return Some(if null_leaf.is_some() {
-                StaticFilterOutcome::predicate(target, Predicate::IsNull)
+                StaticFilterOutcome::predicate(target, ValuePredicate::IsNull)
             } else {
                 StaticFilterOutcome::AlwaysFalse
             });
         }
 
         let predicate = if eq_vals.len() == 1 {
-            Predicate::Eq(eq_vals.pop().expect("len == 1"))
+            ValuePredicate::Eq(eq_vals.pop().expect("len == 1"))
         } else {
-            Predicate::In(Arc::from(eq_vals))
+            ValuePredicate::In(Arc::from(eq_vals))
         };
 
-        Some(StaticFilterOutcome::Predicate(
-            ColumnCondition::new(target, predicate).with_null_allowed(null_leaf.is_some()),
+        Some(StaticFilterOutcome::ValuePredicate(
+            ColumnPredicate::new(target, predicate).with_null_allowed(null_leaf.is_some()),
         ))
     }
 
@@ -532,7 +537,7 @@ impl<'a> PredicateCompiler<'a> {
         }
 
         if negated && !is_contains {
-            // `Predicate` has `NotContains`, not `NotStartsWith`/`NotEndsWith`.
+            // `ValuePredicate` has `NotContains`, not `NotStartsWith`/`NotEndsWith`.
             return None;
         }
 
@@ -549,13 +554,13 @@ impl<'a> PredicateCompiler<'a> {
         let needle = extract_utf8_scalar(lit.value())?;
         let bytes = Bytes::copy_from_slice(needle.as_bytes());
         let pred = if is_starts {
-            Predicate::StartsWith(bytes)
+            ValuePredicate::StartsWith(bytes)
         } else if is_ends {
-            Predicate::EndsWith(bytes)
+            ValuePredicate::EndsWith(bytes)
         } else if negated {
-            Predicate::NotContains(bytes)
+            ValuePredicate::NotContains(bytes)
         } else {
-            Predicate::Contains(bytes)
+            ValuePredicate::Contains(bytes)
         };
 
         Some(StaticFilterOutcome::predicate(target.column, pred))
@@ -772,7 +777,7 @@ fn path_is_pure_struct_chain(schema: &Schema, parts: &[&str]) -> bool {
 /// injective, and order-preserving over the full domain of `from_type`, so
 /// comparisons `CAST(col AS to_type) op lit` can be inverted onto `col`.
 ///
-/// Predicate literal inversion requires both an unconditionally strictly
+/// ValuePredicate literal inversion requires both an unconditionally strictly
 /// monotonic cast (`classify_cast(from_type, to_type).is_strictly_monotonic()`)
 /// and explicit literal-inversion support in `compile.rs` and `literal.rs`.
 /// Float widening (`Float16 -> Float32/Float64`, `Float32 -> Float64`) is

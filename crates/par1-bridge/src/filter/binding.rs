@@ -19,7 +19,7 @@ use par1_format::schema::SchemaType;
 use par1_format::types::{LogicalType, PhysicalType, Repetition};
 use par1_ir::geospatial::GeospatialType;
 use par1_ir::schema::{IrType, ParquetField, ParquetFieldKind};
-use par1_reader::{ColumnSelector, ColumnStep, ParquetFile, Predicate, VirtualColumn};
+use par1_reader::{ColumnSelector, ColumnStep, ParquetFile, ValuePredicate, VirtualColumn};
 
 /// The operation that determines which columns can match a selector.
 ///
@@ -40,9 +40,9 @@ pub enum ColumnUse {
 impl ColumnUse {
     /// Returns the [`ColumnUse`] required by `pred`.
     #[must_use]
-    pub const fn for_predicate(pred: &Predicate) -> Self {
+    pub const fn for_predicate(pred: &ValuePredicate) -> Self {
         match pred {
-            Predicate::IsNull | Predicate::IsNotNull => Self::NullCheck,
+            ValuePredicate::IsNull | ValuePredicate::IsNotNull => Self::NullCheck,
             _ => Self::Value,
         }
     }

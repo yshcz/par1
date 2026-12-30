@@ -52,7 +52,7 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1_arrow::reader::{
     ColumnSelector, Columns, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile,
-    Predicate, PruningOptions, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions,
+    PruningOptions, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions, ValuePredicate,
 };
 use par1_arrow::writer::{
     BloomFilterOptions, ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel,
@@ -165,7 +165,7 @@ struct RunTelemetry {
     decode: ScanMetrics,
 }
 
-/// Predicate specification evaluated identically by `par1` and `parquet`.
+/// ValuePredicate specification evaluated identically by `par1` and `parquet`.
 #[derive(Debug, Clone, Copy)]
 enum Int64Pred {
     /// Exact match (`col == value`).
@@ -178,8 +178,8 @@ impl Int64Pred {
     /// Builds the corresponding `par1` column filter on `column_name`.
     fn to_par1_filter(self, column_name: &str) -> Filter {
         let predicate = match self {
-            Self::Eq(v) => Predicate::Eq(ScalarValue::Int64(v)),
-            Self::Range { lower, upper } => Predicate::Range {
+            Self::Eq(v) => ValuePredicate::Eq(ScalarValue::Int64(v)),
+            Self::Range { lower, upper } => ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(lower), true)),
                 upper: Some((ScalarValue::Int64(upper), false)),
             },

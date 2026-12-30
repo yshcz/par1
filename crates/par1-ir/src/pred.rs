@@ -2,7 +2,7 @@
 //! callers building untyped column filters with [`col`] / [`ColumnSelector`].
 //!
 //! `par1_reader::filter` re-exports these types directly and implements
-//! `From<ColumnCondition> for Filter`, so both typed `par1-row` handles and
+//! `From<ColumnPredicate> for Filter`, so both typed `par1-row` handles and
 //! untyped [`col`] selectors produce conditions that pass straight into
 //! `ScanOptions`.
 
@@ -61,8 +61,8 @@ impl ColumnStep {
 /// Fluent comparison and pattern methods (`eq`, `ne`, `lt`, `le`, `gt`, `ge`,
 /// `between`, `in_range`, `is_in`, `not_in`, `starts_with`, `ends_with`,
 /// `contains`, `not_contains`, `like`, `not_like`, `like_escape`,
-/// `not_like_escape`, `bbox_intersects`) build [`ColumnCondition`] values with SQL three-valued
-/// NULL semantics (`null_allowed = false`). Chain [`ColumnCondition::or_null`]
+/// `not_like_escape`, `bbox_intersects`) build [`ColumnPredicate`] values with SQL three-valued
+/// NULL semantics (`null_allowed = false`). Chain [`ColumnPredicate::or_null`]
 /// to allow NULL rows to match as well, or use [`Self::is_null`] and
 /// [`Self::is_not_null`].
 ///
@@ -77,7 +77,7 @@ impl ColumnStep {
 /// `col("line").eq(3i64)` and `row_number().eq(2i64)` select the same row.
 /// `ScanOptions::with_offset` skips rows after filtering.
 ///
-/// Predicate, dynamic, column, and batch filters accept virtual selectors.
+/// ValuePredicate, dynamic, column, and batch filters accept virtual selectors.
 /// For a batch filter, request virtual columns explicitly. `Columns::All`
 /// includes only file columns. `ScanOptions::with_columns` and the column
 /// lookups on `ParquetFooter`, `ParquetFile`, and `RowGroup` also operate
@@ -182,38 +182,38 @@ impl ColumnSelector {
         Self::RowGroupIndex
     }
 
-    fn cond(&self, pred: Predicate) -> ColumnCondition {
-        ColumnCondition::new(self.clone(), pred)
+    fn cond(&self, pred: ValuePredicate) -> ColumnPredicate {
+        ColumnPredicate::new(self.clone(), pred)
     }
 
     /// Matches rows where this column is NULL.
     #[must_use]
-    pub fn is_null(&self) -> ColumnCondition {
-        self.cond(Predicate::IsNull)
+    pub fn is_null(&self) -> ColumnPredicate {
+        self.cond(ValuePredicate::IsNull)
     }
 
     /// Matches rows where this column is not NULL.
     #[must_use]
-    pub fn is_not_null(&self) -> ColumnCondition {
-        self.cond(Predicate::IsNotNull)
+    pub fn is_not_null(&self) -> ColumnPredicate {
+        self.cond(ValuePredicate::IsNotNull)
     }
 
     /// Matches rows equal to `value`.
     #[must_use]
-    pub fn eq(&self, value: impl Into<ScalarValue>) -> ColumnCondition {
-        self.cond(Predicate::Eq(value.into()))
+    pub fn eq(&self, value: impl Into<ScalarValue>) -> ColumnPredicate {
+        self.cond(ValuePredicate::Eq(value.into()))
     }
 
     /// Matches rows not equal to `value`.
     #[must_use]
-    pub fn ne(&self, value: impl Into<ScalarValue>) -> ColumnCondition {
-        self.cond(Predicate::NotEq(value.into()))
+    pub fn ne(&self, value: impl Into<ScalarValue>) -> ColumnPredicate {
+        self.cond(ValuePredicate::NotEq(value.into()))
     }
 
     /// Matches rows strictly less than `value`.
     #[must_use]
-    pub fn lt(&self, value: impl Into<ScalarValue>) -> ColumnCondition {
-        self.cond(Predicate::Range {
+    pub fn lt(&self, value: impl Into<ScalarValue>) -> ColumnPredicate {
+        self.cond(ValuePredicate::Range {
             lower: None,
             upper: Some((value.into(), false)),
         })
@@ -221,8 +221,8 @@ impl ColumnSelector {
 
     /// Matches rows less than or equal to `value`.
     #[must_use]
-    pub fn le(&self, value: impl Into<ScalarValue>) -> ColumnCondition {
-        self.cond(Predicate::Range {
+    pub fn le(&self, value: impl Into<ScalarValue>) -> ColumnPredicate {
+        self.cond(ValuePredicate::Range {
             lower: None,
             upper: Some((value.into(), true)),
         })
@@ -230,8 +230,8 @@ impl ColumnSelector {
 
     /// Matches rows strictly greater than `value`.
     #[must_use]
-    pub fn gt(&self, value: impl Into<ScalarValue>) -> ColumnCondition {
-        self.cond(Predicate::Range {
+    pub fn gt(&self, value: impl Into<ScalarValue>) -> ColumnPredicate {
+        self.cond(ValuePredicate::Range {
             lower: Some((value.into(), false)),
             upper: None,
         })
@@ -239,8 +239,8 @@ impl ColumnSelector {
 
     /// Matches rows greater than or equal to `value`.
     #[must_use]
-    pub fn ge(&self, value: impl Into<ScalarValue>) -> ColumnCondition {
-        self.cond(Predicate::Range {
+    pub fn ge(&self, value: impl Into<ScalarValue>) -> ColumnPredicate {
+        self.cond(ValuePredicate::Range {
             lower: Some((value.into(), true)),
             upper: None,
         })
@@ -252,8 +252,8 @@ impl ColumnSelector {
         &self,
         low: impl Into<ScalarValue>,
         high: impl Into<ScalarValue>,
-    ) -> ColumnCondition {
-        self.cond(Predicate::Range {
+    ) -> ColumnPredicate {
+        self.cond(ValuePredicate::Range {
             lower: Some((low.into(), true)),
             upper: Some((high.into(), true)),
         })
@@ -262,7 +262,7 @@ impl ColumnSelector {
     /// Matches rows falling within a standard Rust range (`a..b`, `a..=b`,
     /// `a..`, `..b`, `..=b`, `..`).
     #[must_use]
-    pub fn in_range<V>(&self, range: impl RangeBounds<V>) -> ColumnCondition
+    pub fn in_range<V>(&self, range: impl RangeBounds<V>) -> ColumnPredicate
     where
         V: Into<ScalarValue> + Clone,
     {
@@ -276,53 +276,59 @@ impl ColumnSelector {
             Bound::Excluded(v) => Some((v.clone().into(), false)),
             Bound::Unbounded => None,
         };
-        self.cond(Predicate::Range { lower, upper })
+        self.cond(ValuePredicate::Range { lower, upper })
     }
 
     /// Matches rows belonging to `values`.
     #[must_use]
-    pub fn is_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnCondition
+    pub fn is_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnPredicate
     where
         V: Into<ScalarValue>,
     {
-        self.cond(Predicate::In(values.into_iter().map(Into::into).collect()))
+        self.cond(ValuePredicate::In(
+            values.into_iter().map(Into::into).collect(),
+        ))
     }
 
     /// Matches rows not belonging to `values`.
     #[must_use]
-    pub fn not_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnCondition
+    pub fn not_in<V>(&self, values: impl IntoIterator<Item = V>) -> ColumnPredicate
     where
         V: Into<ScalarValue>,
     {
-        self.cond(Predicate::NotIn(
+        self.cond(ValuePredicate::NotIn(
             values.into_iter().map(Into::into).collect(),
         ))
     }
 
     /// Matches rows whose bytes start with `prefix`.
     #[must_use]
-    pub fn starts_with(&self, prefix: impl AsRef<[u8]>) -> ColumnCondition {
-        self.cond(Predicate::StartsWith(Bytes::copy_from_slice(
+    pub fn starts_with(&self, prefix: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.cond(ValuePredicate::StartsWith(Bytes::copy_from_slice(
             prefix.as_ref(),
         )))
     }
 
     /// Matches rows whose bytes end with `suffix`.
     #[must_use]
-    pub fn ends_with(&self, suffix: impl AsRef<[u8]>) -> ColumnCondition {
-        self.cond(Predicate::EndsWith(Bytes::copy_from_slice(suffix.as_ref())))
+    pub fn ends_with(&self, suffix: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.cond(ValuePredicate::EndsWith(Bytes::copy_from_slice(
+            suffix.as_ref(),
+        )))
     }
 
     /// Matches rows whose bytes contain `needle`.
     #[must_use]
-    pub fn contains(&self, needle: impl AsRef<[u8]>) -> ColumnCondition {
-        self.cond(Predicate::Contains(Bytes::copy_from_slice(needle.as_ref())))
+    pub fn contains(&self, needle: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.cond(ValuePredicate::Contains(Bytes::copy_from_slice(
+            needle.as_ref(),
+        )))
     }
 
     /// Matches rows whose bytes do not contain `needle`.
     #[must_use]
-    pub fn not_contains(&self, needle: impl AsRef<[u8]>) -> ColumnCondition {
-        self.cond(Predicate::NotContains(Bytes::copy_from_slice(
+    pub fn not_contains(&self, needle: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.cond(ValuePredicate::NotContains(Bytes::copy_from_slice(
             needle.as_ref(),
         )))
     }
@@ -331,8 +337,8 @@ impl ColumnSelector {
     /// elements, `_` for one Unicode scalar value on UTF-8 or one byte on
     /// binary, with no escape character).
     #[must_use]
-    pub fn like(&self, pattern: impl AsRef<[u8]>) -> ColumnCondition {
-        self.cond(Predicate::Like {
+    pub fn like(&self, pattern: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.cond(ValuePredicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: None,
             negated: false,
@@ -343,8 +349,8 @@ impl ColumnSelector {
     /// elements, `_` for one Unicode scalar value on UTF-8 or one byte on
     /// binary, with no escape character).
     #[must_use]
-    pub fn not_like(&self, pattern: impl AsRef<[u8]>) -> ColumnCondition {
-        self.cond(Predicate::Like {
+    pub fn not_like(&self, pattern: impl AsRef<[u8]>) -> ColumnPredicate {
+        self.cond(ValuePredicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: None,
             negated: true,
@@ -354,8 +360,8 @@ impl ColumnSelector {
     /// Matches rows matching SQL `LIKE` `pattern` using `escape` to quote the
     /// following pattern element.
     #[must_use]
-    pub fn like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnCondition {
-        self.cond(Predicate::Like {
+    pub fn like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnPredicate {
+        self.cond(ValuePredicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: Some(escape),
             negated: false,
@@ -365,8 +371,8 @@ impl ColumnSelector {
     /// Matches rows not matching SQL `LIKE` `pattern` using `escape` to quote
     /// the following pattern element.
     #[must_use]
-    pub fn not_like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnCondition {
-        self.cond(Predicate::Like {
+    pub fn not_like_escape(&self, pattern: impl AsRef<[u8]>, escape: u8) -> ColumnPredicate {
+        self.cond(ValuePredicate::Like {
             pattern: Bytes::copy_from_slice(pattern.as_ref()),
             escape: Some(escape),
             negated: true,
@@ -400,10 +406,10 @@ impl ColumnSelector {
     ///   columns fail with `InvalidInput` unless mapped via a requested
     ///   geospatial schema.
     ///
-    /// NULL rows do not match unless [`ColumnCondition::or_null`] is chained.
+    /// NULL rows do not match unless [`ColumnPredicate::or_null`] is chained.
     #[must_use]
-    pub fn bbox_intersects(&self, bbox: BoundingBox) -> ColumnCondition {
-        self.cond(Predicate::BboxIntersects(bbox))
+    pub fn bbox_intersects(&self, bbox: BoundingBox) -> ColumnPredicate {
+        self.cond(ValuePredicate::BboxIntersects(bbox))
     }
 }
 
@@ -433,7 +439,7 @@ impl From<&ColumnSelector> for ColumnSelector {
 
 /// A typed literal in the domain of a column.
 ///
-/// [`FloatCompareMode`] determines how predicates compare NaNs. Every mode
+/// [`FloatComparison`] determines how predicates compare NaNs. Every mode
 /// treats both signs of zero as equal. Decimals carry their unscaled integer
 /// value (`Int32`, `Int64`, or `Int128`) or big-endian `Bytes`.
 #[derive(Debug, Clone, PartialEq)]
@@ -547,7 +553,7 @@ impl<const N: usize> From<&[u8; N]> for ScalarValue {
 /// A NULL value satisfies only [`Self::IsNull`] unless `null_allowed` is set.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub enum Predicate {
+pub enum ValuePredicate {
     /// The value is NULL.
     IsNull,
     /// The value is not NULL.
@@ -601,7 +607,7 @@ pub enum Predicate {
 }
 
 /// Floating-point comparison and ordering policy for structured predicates
-/// ([`Predicate`]) on `Float16`, `Float32`, and `Float64` columns.
+/// ([`ValuePredicate`]) on `Float16`, `Float32`, and `Float64` columns.
 ///
 /// Governs predicate compilation, metadata pruning (row-group statistics,
 /// page indexes, and bloom filters), page-level offload, and row-level
@@ -620,7 +626,7 @@ pub enum Predicate {
 ///   (matching PostgreSQL, DuckDB, and Polars).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum FloatCompareMode {
+pub enum FloatComparison {
     /// IEEE 754 partial order (`-0.0 == +0.0`; `NaN` unordered).
     #[default]
     Ieee,
@@ -635,11 +641,11 @@ pub enum FloatCompareMode {
 
 /// Comparison rules for UTF-8 equality, membership, and ranges.
 ///
-/// Binary columns and explicit pattern operations such as [`Predicate::Like`]
+/// Binary columns and explicit pattern operations such as [`ValuePredicate::Like`]
 /// keep their byte or pattern semantics in every mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum StringCompareMode {
+pub enum Collation {
     /// Compare the original UTF-8 bytes in lexicographic order.
     #[default]
     Binary,
@@ -651,11 +657,11 @@ pub enum StringCompareMode {
 /// Comparison rules for a scan or a single predicate.
 ///
 /// A predicate inherits each unspecified rule from the scan. Unspecified scan
-/// defaults use [`FloatCompareMode::Ieee`] and [`StringCompareMode::Binary`].
+/// defaults use [`FloatComparison::Ieee`] and [`Collation::Binary`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PredicateSemantics {
-    float: Option<FloatCompareMode>,
-    string: Option<StringCompareMode>,
+    float: Option<FloatComparison>,
+    string: Option<Collation>,
 }
 
 impl PredicateSemantics {
@@ -670,14 +676,14 @@ impl PredicateSemantics {
 
     /// Override floating-point comparisons.
     #[must_use]
-    pub const fn with_float_compare_mode(mut self, mode: FloatCompareMode) -> Self {
+    pub const fn with_float_comparison(mut self, mode: FloatComparison) -> Self {
         self.float = Some(mode);
         self
     }
 
     /// Override UTF-8 comparisons.
     #[must_use]
-    pub const fn with_string_compare_mode(mut self, mode: StringCompareMode) -> Self {
+    pub const fn with_collation(mut self, mode: Collation) -> Self {
         self.string = Some(mode);
         self
     }
@@ -697,21 +703,21 @@ impl PredicateSemantics {
         }
     }
 
-    /// Floating-point comparison mode, falling back to [`FloatCompareMode::Ieee`].
+    /// Floating-point comparison mode, falling back to [`FloatComparison::Ieee`].
     #[must_use]
-    pub const fn float_compare_mode(self) -> FloatCompareMode {
+    pub const fn float_comparison(self) -> FloatComparison {
         match self.float {
             Some(v) => v,
-            None => FloatCompareMode::Ieee,
+            None => FloatComparison::Ieee,
         }
     }
 
-    /// UTF-8 comparison mode, falling back to [`StringCompareMode::Binary`].
+    /// UTF-8 comparison mode, falling back to [`Collation::Binary`].
     #[must_use]
-    pub const fn string_compare_mode(self) -> StringCompareMode {
+    pub const fn collation(self) -> Collation {
         match self.string {
             Some(v) => v,
-            None => StringCompareMode::Binary,
+            None => Collation::Binary,
         }
     }
 }
@@ -722,25 +728,25 @@ impl PredicateSemantics {
 /// Converts directly into `par1_reader::Filter` via `From` / `Into`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub struct ColumnCondition {
+pub struct ColumnPredicate {
     /// Selected leaf column.
     pub column: ColumnSelector,
     /// Structured predicate.
-    pub pred: Predicate,
+    pub predicate: ValuePredicate,
     /// Whether logically NULL rows also pass.
     pub null_allowed: bool,
     /// Comparison rules that override the scan defaults.
     pub semantics: PredicateSemantics,
 }
 
-impl ColumnCondition {
+impl ColumnPredicate {
     /// Creates a new condition with `null_allowed = false` and inherited scan
     /// comparison defaults.
     #[must_use]
-    pub const fn new(column: ColumnSelector, pred: Predicate) -> Self {
+    pub const fn new(column: ColumnSelector, predicate: ValuePredicate) -> Self {
         Self {
             column,
-            pred,
+            predicate,
             null_allowed: false,
             semantics: PredicateSemantics::new(),
         }
@@ -768,16 +774,38 @@ impl ColumnCondition {
 
     /// Overrides floating-point comparisons for this condition.
     #[must_use]
-    pub const fn with_float_compare_mode(mut self, mode: FloatCompareMode) -> Self {
-        self.semantics = self.semantics.with_float_compare_mode(mode);
+    pub const fn with_float_comparison(mut self, mode: FloatComparison) -> Self {
+        self.semantics = self.semantics.with_float_comparison(mode);
         self
     }
 
     /// Overrides UTF-8 comparisons for this condition.
     #[must_use]
-    pub const fn with_string_compare_mode(mut self, mode: StringCompareMode) -> Self {
-        self.semantics = self.semantics.with_string_compare_mode(mode);
+    pub const fn with_collation(mut self, mode: Collation) -> Self {
+        self.semantics = self.semantics.with_collation(mode);
         self
+    }
+
+    /// Supplies comparison defaults for rules that this condition has not
+    /// already overridden.
+    #[must_use]
+    pub const fn with_default_semantics(mut self, defaults: PredicateSemantics) -> Self {
+        self.semantics = self.semantics.with_defaults(defaults);
+        self
+    }
+
+    /// Supplies a floating-point comparison mode default if this condition has
+    /// not already overridden it.
+    #[must_use]
+    pub const fn with_default_float_comparison(self, mode: FloatComparison) -> Self {
+        self.with_default_semantics(PredicateSemantics::new().with_float_comparison(mode))
+    }
+
+    /// Supplies a UTF-8 comparison mode default if this condition has not
+    /// already overridden it.
+    #[must_use]
+    pub const fn with_default_collation(self, mode: Collation) -> Self {
+        self.with_default_semantics(PredicateSemantics::new().with_collation(mode))
     }
 }
 
@@ -879,25 +907,25 @@ mod tests {
         let c = col("age");
         assert_eq!(
             c.is_null(),
-            ColumnCondition::new(c.clone(), Predicate::IsNull)
+            ColumnPredicate::new(c.clone(), ValuePredicate::IsNull)
         );
         assert_eq!(
             c.is_not_null(),
-            ColumnCondition::new(c.clone(), Predicate::IsNotNull)
+            ColumnPredicate::new(c.clone(), ValuePredicate::IsNotNull)
         );
         assert_eq!(
             c.eq(21_i32),
-            ColumnCondition::new(c.clone(), Predicate::Eq(ScalarValue::Int32(21)))
+            ColumnPredicate::new(c.clone(), ValuePredicate::Eq(ScalarValue::Int32(21)))
         );
         assert_eq!(
             c.ne(21_i32),
-            ColumnCondition::new(c.clone(), Predicate::NotEq(ScalarValue::Int32(21)))
+            ColumnPredicate::new(c.clone(), ValuePredicate::NotEq(ScalarValue::Int32(21)))
         );
         assert_eq!(
             c.lt(10_i64),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Int64(10), false)),
                 }
@@ -905,9 +933,9 @@ mod tests {
         );
         assert_eq!(
             c.le(10_i64),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Int64(10), true)),
                 }
@@ -915,9 +943,9 @@ mod tests {
         );
         assert_eq!(
             c.gt(10_i64),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(10), false)),
                     upper: None,
                 }
@@ -925,9 +953,9 @@ mod tests {
         );
         assert_eq!(
             c.ge(10_i64),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(10), true)),
                     upper: None,
                 }
@@ -935,9 +963,9 @@ mod tests {
         );
         assert_eq!(
             c.between(10_i32, 20_i32),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(10), true)),
                     upper: Some((ScalarValue::Int32(20), true)),
                 }
@@ -945,9 +973,9 @@ mod tests {
         );
         assert_eq!(
             c.is_in([1_i32, 2, 3]),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::In(Arc::from([
+                ValuePredicate::In(Arc::from([
                     ScalarValue::Int32(1),
                     ScalarValue::Int32(2),
                     ScalarValue::Int32(3),
@@ -956,9 +984,9 @@ mod tests {
         );
         assert_eq!(
             col("tag").not_in(["a", "b"]),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 col("tag"),
-                Predicate::NotIn(Arc::from([
+                ValuePredicate::NotIn(Arc::from([
                     ScalarValue::Bytes(Bytes::from_static(b"a")),
                     ScalarValue::Bytes(Bytes::from_static(b"b")),
                 ]))
@@ -970,13 +998,16 @@ mod tests {
         let nullable = strict.or_null();
         assert!(nullable.null_allowed);
         assert_eq!(nullable.column, c);
-        assert_eq!(nullable.pred, Predicate::Eq(ScalarValue::Int32(21)));
+        assert_eq!(
+            nullable.predicate,
+            ValuePredicate::Eq(ScalarValue::Int32(21))
+        );
 
         assert_eq!(
             ColumnSelector::leaf(2).gt(0_i64),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 ColumnSelector::Leaf(2),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(0), false)),
                     upper: None,
                 }
@@ -989,9 +1020,9 @@ mod tests {
         let c = col("x");
         assert_eq!(
             c.in_range(10_i32..20),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(10), true)),
                     upper: Some((ScalarValue::Int32(20), false)),
                 }
@@ -999,9 +1030,9 @@ mod tests {
         );
         assert_eq!(
             c.in_range(10_i32..=20),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(10), true)),
                     upper: Some((ScalarValue::Int32(20), true)),
                 }
@@ -1009,9 +1040,9 @@ mod tests {
         );
         assert_eq!(
             c.in_range(10_i32..),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(10), true)),
                     upper: None,
                 }
@@ -1019,9 +1050,9 @@ mod tests {
         );
         assert_eq!(
             c.in_range(..20_i32),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Int32(20), false)),
                 }
@@ -1029,9 +1060,9 @@ mod tests {
         );
         assert_eq!(
             c.in_range(..=20_i32),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Int32(20), true)),
                 }
@@ -1039,9 +1070,9 @@ mod tests {
         );
         assert_eq!(
             c.in_range::<i32>(..),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c.clone(),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: None,
                     upper: None,
                 }
@@ -1049,9 +1080,9 @@ mod tests {
         );
         assert_eq!(
             c.in_range((Bound::Excluded(10_i32), Bound::Excluded(20_i32))),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 c,
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(10), false)),
                     upper: Some((ScalarValue::Int32(20), false)),
                 }
@@ -1064,28 +1095,37 @@ mod tests {
         let s = col("name");
         assert_eq!(
             s.starts_with("pre"),
-            ColumnCondition::new(s.clone(), Predicate::StartsWith(Bytes::from_static(b"pre")))
+            ColumnPredicate::new(
+                s.clone(),
+                ValuePredicate::StartsWith(Bytes::from_static(b"pre"))
+            )
         );
         assert_eq!(
             s.ends_with(b"suf"),
-            ColumnCondition::new(s.clone(), Predicate::EndsWith(Bytes::from_static(b"suf")))
+            ColumnPredicate::new(
+                s.clone(),
+                ValuePredicate::EndsWith(Bytes::from_static(b"suf"))
+            )
         );
         assert_eq!(
             s.contains("mid"),
-            ColumnCondition::new(s.clone(), Predicate::Contains(Bytes::from_static(b"mid")))
+            ColumnPredicate::new(
+                s.clone(),
+                ValuePredicate::Contains(Bytes::from_static(b"mid"))
+            )
         );
         assert_eq!(
             s.not_contains("bad"),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 s.clone(),
-                Predicate::NotContains(Bytes::from_static(b"bad"))
+                ValuePredicate::NotContains(Bytes::from_static(b"bad"))
             )
         );
         assert_eq!(
             s.like("a%b_"),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 s.clone(),
-                Predicate::Like {
+                ValuePredicate::Like {
                     pattern: Bytes::from_static(b"a%b_"),
                     escape: None,
                     negated: false,
@@ -1094,9 +1134,9 @@ mod tests {
         );
         assert_eq!(
             s.not_like("a%b_"),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 s.clone(),
-                Predicate::Like {
+                ValuePredicate::Like {
                     pattern: Bytes::from_static(b"a%b_"),
                     escape: None,
                     negated: true,
@@ -1105,9 +1145,9 @@ mod tests {
         );
         assert_eq!(
             s.like_escape(r"100\%", b'\\'),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 s.clone(),
-                Predicate::Like {
+                ValuePredicate::Like {
                     pattern: Bytes::from_static(br"100\%"),
                     escape: Some(b'\\'),
                     negated: false,
@@ -1116,9 +1156,9 @@ mod tests {
         );
         assert_eq!(
             s.not_like_escape(r"100\_%", b'\\'),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 s,
-                Predicate::Like {
+                ValuePredicate::Like {
                     pattern: Bytes::from_static(br"100\_%"),
                     escape: Some(b'\\'),
                     negated: true,
@@ -1147,9 +1187,9 @@ mod tests {
 
         assert_eq!(
             row_number().between(100_i64, 199_i64),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 ColumnSelector::RowNumber,
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(100), true)),
                     upper: Some((ScalarValue::Int64(199), true)),
                 }
@@ -1157,19 +1197,19 @@ mod tests {
         );
         assert_eq!(
             row_group_index().is_in([0_i64, 2_i64]),
-            ColumnCondition::new(
+            ColumnPredicate::new(
                 ColumnSelector::RowGroupIndex,
-                Predicate::In(Arc::from([ScalarValue::Int64(0), ScalarValue::Int64(2)]))
+                ValuePredicate::In(Arc::from([ScalarValue::Int64(0), ScalarValue::Int64(2)]))
             )
         );
         assert_eq!(
             row_number().is_null().or_null(),
-            ColumnCondition::new(ColumnSelector::RowNumber, Predicate::IsNull)
+            ColumnPredicate::new(ColumnSelector::RowNumber, ValuePredicate::IsNull)
                 .with_null_allowed(true)
         );
         assert_eq!(
             row_group_index().is_not_null(),
-            ColumnCondition::new(ColumnSelector::RowGroupIndex, Predicate::IsNotNull)
+            ColumnPredicate::new(ColumnSelector::RowGroupIndex, ValuePredicate::IsNotNull)
         );
     }
 
@@ -1179,11 +1219,11 @@ mod tests {
         let cond = col("geom").bbox_intersects(bbox);
         assert_eq!(
             cond,
-            ColumnCondition::new(col("geom"), Predicate::BboxIntersects(bbox))
+            ColumnPredicate::new(col("geom"), ValuePredicate::BboxIntersects(bbox))
         );
         assert!(!cond.null_allowed);
         let nullable = cond.or_null();
         assert!(nullable.null_allowed);
-        assert_eq!(nullable.pred, Predicate::BboxIntersects(bbox));
+        assert_eq!(nullable.predicate, ValuePredicate::BboxIntersects(bbox));
     }
 }

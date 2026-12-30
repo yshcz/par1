@@ -355,7 +355,7 @@ fn eval_filter(
             eval_predicate_on_array(
                 array.as_ref(),
                 ancestor_nulls.as_ref(),
-                &cond.pred,
+                &cond.predicate,
                 cond.null_allowed,
             )
         }
@@ -579,19 +579,19 @@ fn apply_ancestor_nulls(array: &ArrayRef, ancestor_nulls: Option<&NullBuffer>) -
 pub fn eval_predicate_on_array(
     array: &dyn Array,
     ancestor_nulls: Option<&NullBuffer>,
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
 ) -> Result<Vec<bool>> {
     let len = array.len();
 
     // Fast path for IsNull / IsNotNull (works uniformly for every DataType).
     match predicate {
-        Predicate::IsNull => {
+        ValuePredicate::IsNull => {
             return Ok((0..len)
                 .map(|i| is_logically_null(array, ancestor_nulls, i))
                 .collect());
         }
-        Predicate::IsNotNull => {
+        ValuePredicate::IsNotNull => {
             return Ok((0..len)
                 .map(|i| {
                     if is_logically_null(array, ancestor_nulls, i) {
@@ -910,7 +910,7 @@ pub fn eval_predicate_on_array(
             i128::from,
         ),
         other => Err(ParquetError::invalid_input_fmt(format_args!(
-            "reference evaluator does not support Predicate on DataType::{other:?}"
+            "reference evaluator does not support ValuePredicate on DataType::{other:?}"
         ))),
     }
 }
@@ -918,7 +918,7 @@ pub fn eval_predicate_on_array(
 fn eval_dict<K: ArrowDictionaryKeyType>(
     array: &dyn Array,
     ancestor_nulls: Option<&NullBuffer>,
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
 ) -> Result<Vec<bool>> {
     let dict = array
@@ -942,7 +942,7 @@ fn eval_dict<K: ArrowDictionaryKeyType>(
 fn eval_int_prim<T: ArrowPrimitiveType>(
     array: &dyn Array,
     ancestor_nulls: Option<&NullBuffer>,
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     to_i128: fn(T::Native) -> i128,
 ) -> Result<Vec<bool>> {
@@ -965,7 +965,7 @@ fn eval_ord_col<V: Ord>(
     len: usize,
     ancestor_nulls: Option<&NullBuffer>,
     array: &dyn Array,
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     get: impl Fn(usize) -> V,
     parse_scalar: fn(&ScalarValue) -> Result<V>,
@@ -979,9 +979,9 @@ fn eval_ord_col<V: Ord>(
         NotIn(Vec<V>),
     }
     let parsed = match predicate {
-        Predicate::Eq(s) => Parsed::Eq(parse_scalar(s)?),
-        Predicate::NotEq(s) => Parsed::NotEq(parse_scalar(s)?),
-        Predicate::Range { lower, upper } => Parsed::Range(
+        ValuePredicate::Eq(s) => Parsed::Eq(parse_scalar(s)?),
+        ValuePredicate::NotEq(s) => Parsed::NotEq(parse_scalar(s)?),
+        ValuePredicate::Range { lower, upper } => Parsed::Range(
             lower
                 .as_ref()
                 .map(|(s, inc)| Ok::<_, ParquetError>((parse_scalar(s)?, *inc)))
@@ -991,24 +991,26 @@ fn eval_ord_col<V: Ord>(
                 .map(|(s, inc)| Ok::<_, ParquetError>((parse_scalar(s)?, *inc)))
                 .transpose()?,
         ),
-        Predicate::In(vs) => Parsed::In(vs.iter().map(parse_scalar).collect::<Result<Vec<_>>>()?),
-        Predicate::NotIn(vs) => {
+        ValuePredicate::In(vs) => {
+            Parsed::In(vs.iter().map(parse_scalar).collect::<Result<Vec<_>>>()?)
+        }
+        ValuePredicate::NotIn(vs) => {
             Parsed::NotIn(vs.iter().map(parse_scalar).collect::<Result<Vec<_>>>()?)
         }
-        Predicate::StartsWith(_)
-        | Predicate::EndsWith(_)
-        | Predicate::Contains(_)
-        | Predicate::NotContains(_)
-        | Predicate::Like { .. } => {
+        ValuePredicate::StartsWith(_)
+        | ValuePredicate::EndsWith(_)
+        | ValuePredicate::Contains(_)
+        | ValuePredicate::NotContains(_)
+        | ValuePredicate::Like { .. } => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
-        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported Predicate: {other:?}"
+                "unsupported ValuePredicate: {other:?}"
             )));
         }
     };
@@ -1050,7 +1052,7 @@ fn eval_float_col(
     len: usize,
     ancestor_nulls: Option<&NullBuffer>,
     array: &dyn Array,
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     get: impl Fn(usize) -> f64,
 ) -> Result<Vec<bool>> {
@@ -1062,9 +1064,9 @@ fn eval_float_col(
         NotIn(Vec<f64>),
     }
     let parsed = match predicate {
-        Predicate::Eq(s) => ParsedFloat::Eq(scalar_as_f64(s)?),
-        Predicate::NotEq(s) => ParsedFloat::NotEq(scalar_as_f64(s)?),
-        Predicate::Range { lower, upper } => ParsedFloat::Range(
+        ValuePredicate::Eq(s) => ParsedFloat::Eq(scalar_as_f64(s)?),
+        ValuePredicate::NotEq(s) => ParsedFloat::NotEq(scalar_as_f64(s)?),
+        ValuePredicate::Range { lower, upper } => ParsedFloat::Range(
             lower
                 .as_ref()
                 .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
@@ -1074,26 +1076,26 @@ fn eval_float_col(
                 .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_f64(s)?, *inc)))
                 .transpose()?,
         ),
-        Predicate::In(vs) => {
+        ValuePredicate::In(vs) => {
             ParsedFloat::In(vs.iter().map(scalar_as_f64).collect::<Result<Vec<_>>>()?)
         }
-        Predicate::NotIn(vs) => {
+        ValuePredicate::NotIn(vs) => {
             ParsedFloat::NotIn(vs.iter().map(scalar_as_f64).collect::<Result<Vec<_>>>()?)
         }
-        Predicate::StartsWith(_)
-        | Predicate::EndsWith(_)
-        | Predicate::Contains(_)
-        | Predicate::NotContains(_)
-        | Predicate::Like { .. } => {
+        ValuePredicate::StartsWith(_)
+        | ValuePredicate::EndsWith(_)
+        | ValuePredicate::Contains(_)
+        | ValuePredicate::NotContains(_)
+        | ValuePredicate::Like { .. } => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
-        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported Predicate: {other:?}"
+                "unsupported ValuePredicate: {other:?}"
             )));
         }
     };
@@ -1201,7 +1203,7 @@ fn eval_decimal_col(
     len: usize,
     ancestor_nulls: Option<&NullBuffer>,
     array: &dyn Array,
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     get: impl Fn(usize) -> i256,
 ) -> Result<Vec<bool>> {
@@ -1213,9 +1215,9 @@ fn eval_decimal_col(
         NotIn(Vec<DecimalScalar>),
     }
     let parsed = match predicate {
-        Predicate::Eq(s) => ParsedDec::Eq(scalar_as_decimal(s)?),
-        Predicate::NotEq(s) => ParsedDec::NotEq(scalar_as_decimal(s)?),
-        Predicate::Range { lower, upper } => ParsedDec::Range(
+        ValuePredicate::Eq(s) => ParsedDec::Eq(scalar_as_decimal(s)?),
+        ValuePredicate::NotEq(s) => ParsedDec::NotEq(scalar_as_decimal(s)?),
+        ValuePredicate::Range { lower, upper } => ParsedDec::Range(
             lower
                 .as_ref()
                 .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_decimal(s)?, *inc)))
@@ -1225,30 +1227,30 @@ fn eval_decimal_col(
                 .map(|(s, inc)| Ok::<_, ParquetError>((scalar_as_decimal(s)?, *inc)))
                 .transpose()?,
         ),
-        Predicate::In(vs) => ParsedDec::In(
+        ValuePredicate::In(vs) => ParsedDec::In(
             vs.iter()
                 .map(scalar_as_decimal)
                 .collect::<Result<Vec<_>>>()?,
         ),
-        Predicate::NotIn(vs) => ParsedDec::NotIn(
+        ValuePredicate::NotIn(vs) => ParsedDec::NotIn(
             vs.iter()
                 .map(scalar_as_decimal)
                 .collect::<Result<Vec<_>>>()?,
         ),
-        Predicate::StartsWith(_)
-        | Predicate::EndsWith(_)
-        | Predicate::Contains(_)
-        | Predicate::NotContains(_)
-        | Predicate::Like { .. } => {
+        ValuePredicate::StartsWith(_)
+        | ValuePredicate::EndsWith(_)
+        | ValuePredicate::Contains(_)
+        | ValuePredicate::NotContains(_)
+        | ValuePredicate::Like { .. } => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
                 "string/binary predicate not valid for {:?}",
                 array.data_type()
             )));
         }
-        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported Predicate: {other:?}"
+                "unsupported ValuePredicate: {other:?}"
             )));
         }
     };
@@ -1288,7 +1290,7 @@ fn eval_bytes_col<'a>(
     len: usize,
     ancestor_nulls: Option<&NullBuffer>,
     array: &'a dyn Array,
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     utf8: bool,
     get: impl Fn(usize) -> &'a [u8],
@@ -1306,12 +1308,12 @@ fn eval_bytes_col<'a>(
     Ok(out)
 }
 
-fn validate_bytes_pred(predicate: &Predicate, utf8: bool) -> Result<()> {
+fn validate_bytes_pred(predicate: &ValuePredicate, utf8: bool) -> Result<()> {
     match predicate {
-        Predicate::Eq(s) | Predicate::NotEq(s) => {
+        ValuePredicate::Eq(s) | ValuePredicate::NotEq(s) => {
             scalar_as_bytes(s)?;
         }
-        Predicate::Range { lower, upper } => {
+        ValuePredicate::Range { lower, upper } => {
             if let Some((s, _)) = lower {
                 scalar_as_bytes(s)?;
             }
@@ -1319,16 +1321,16 @@ fn validate_bytes_pred(predicate: &Predicate, utf8: bool) -> Result<()> {
                 scalar_as_bytes(s)?;
             }
         }
-        Predicate::In(vs) | Predicate::NotIn(vs) => {
+        ValuePredicate::In(vs) | ValuePredicate::NotIn(vs) => {
             for s in vs.iter() {
                 scalar_as_bytes(s)?;
             }
         }
-        Predicate::StartsWith(_)
-        | Predicate::EndsWith(_)
-        | Predicate::Contains(_)
-        | Predicate::NotContains(_) => {}
-        Predicate::Like {
+        ValuePredicate::StartsWith(_)
+        | ValuePredicate::EndsWith(_)
+        | ValuePredicate::Contains(_)
+        | ValuePredicate::NotContains(_) => {}
+        ValuePredicate::Like {
             pattern, escape, ..
         } => {
             if utf8 {
@@ -1344,21 +1346,21 @@ fn validate_bytes_pred(predicate: &Predicate, utf8: bool) -> Result<()> {
                 }
             }
         }
-        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported Predicate: {other:?}"
+                "unsupported ValuePredicate: {other:?}"
             )));
         }
     }
     Ok(())
 }
 
-fn eval_bytes_pred(val: &[u8], predicate: &Predicate, utf8: bool) -> Result<bool> {
+fn eval_bytes_pred(val: &[u8], predicate: &ValuePredicate, utf8: bool) -> Result<bool> {
     Ok(match predicate {
-        Predicate::Eq(s) => val == scalar_as_bytes(s)?,
-        Predicate::NotEq(s) => val != scalar_as_bytes(s)?,
-        Predicate::Range { lower, upper } => {
+        ValuePredicate::Eq(s) => val == scalar_as_bytes(s)?,
+        ValuePredicate::NotEq(s) => val != scalar_as_bytes(s)?,
+        ValuePredicate::Range { lower, upper } => {
             let lo_ok = match lower {
                 None => true,
                 Some((s, true)) => val >= scalar_as_bytes(s)?,
@@ -1371,7 +1373,7 @@ fn eval_bytes_pred(val: &[u8], predicate: &Predicate, utf8: bool) -> Result<bool
             };
             lo_ok && hi_ok
         }
-        Predicate::In(vs) => {
+        ValuePredicate::In(vs) => {
             for s in vs.iter() {
                 if val == scalar_as_bytes(s)? {
                     return Ok(true);
@@ -1379,7 +1381,7 @@ fn eval_bytes_pred(val: &[u8], predicate: &Predicate, utf8: bool) -> Result<bool
             }
             false
         }
-        Predicate::NotIn(vs) => {
+        ValuePredicate::NotIn(vs) => {
             for s in vs.iter() {
                 if val == scalar_as_bytes(s)? {
                     return Ok(false);
@@ -1387,19 +1389,19 @@ fn eval_bytes_pred(val: &[u8], predicate: &Predicate, utf8: bool) -> Result<bool
             }
             true
         }
-        Predicate::StartsWith(prefix) => val.starts_with(prefix.as_ref()),
-        Predicate::EndsWith(suffix) => val.ends_with(suffix.as_ref()),
-        Predicate::Contains(needle) => ref_contains(val, needle.as_ref()),
-        Predicate::NotContains(needle) => !ref_contains(val, needle.as_ref()),
-        Predicate::Like {
+        ValuePredicate::StartsWith(prefix) => val.starts_with(prefix.as_ref()),
+        ValuePredicate::EndsWith(suffix) => val.ends_with(suffix.as_ref()),
+        ValuePredicate::Contains(needle) => ref_contains(val, needle.as_ref()),
+        ValuePredicate::NotContains(needle) => !ref_contains(val, needle.as_ref()),
+        ValuePredicate::Like {
             pattern,
             escape,
             negated,
         } => ref_like_matches(val, pattern.as_ref(), *escape, utf8) != *negated,
-        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
+        ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported Predicate: {other:?}"
+                "unsupported ValuePredicate: {other:?}"
             )));
         }
     })

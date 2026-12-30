@@ -26,7 +26,7 @@ use par1_ir::schema::{IrSchema, IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
 use super::{
-    BatchFilter, ColumnFilter, DynamicFilter, DynamicSnapshot, Filter, FilterOrder, Predicate,
+    BatchFilter, ColumnFilter, DynamicFilter, DynamicSnapshot, Filter, FilterOrder, ValuePredicate,
 };
 use crate::settings::{PredicateSemantics, ResolvedColumns, VirtualColumn, VirtualColumnKind};
 
@@ -974,7 +974,7 @@ impl FilterPlan {
                             descriptor,
                             ctl.utf8_replace,
                             cond.semantics.with_defaults(ctl.semantics),
-                            &cond.pred,
+                            &cond.predicate,
                             cond.null_allowed,
                         )?;
                         if matches!(pred.kind, CompiledPredKind::AlwaysFalse) {
@@ -984,7 +984,7 @@ impl FilterPlan {
                     }
                     FilterTarget::Virtual(kind) => {
                         record_virtual(kind);
-                        let pred = compile_virtual_pred(kind, &cond.pred)?;
+                        let pred = compile_virtual_pred(kind, &cond.predicate)?;
                         if matches!(pred.kind, VirtualPredKind::AlwaysFalse) {
                             statically_false = true;
                         }
@@ -1204,7 +1204,7 @@ fn merge_virtual_static(filters: &[FilterProg]) -> Vec<CompiledVirtualPred> {
 /// storage layouts.
 pub(crate) fn compile_ir_predicate(
     data_type: &IrType,
-    pred: &Predicate,
+    pred: &ValuePredicate,
     null_allowed: bool,
     semantics: PredicateSemantics,
 ) -> Result<CompiledPredKind> {

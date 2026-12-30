@@ -12,7 +12,7 @@ use datafusion_physical_expr::expressions::{
 };
 use datafusion_physical_expr::utils::{split_conjunction, split_disjunction};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use par1_arrow::reader::Predicate;
+use par1_arrow::reader::ValuePredicate;
 
 use super::super::compile::{ColumnOutcome, is_lossless_order_preserving_cast};
 use super::super::literal::{PredicateLiteral, in_list_literals, to_predicate_literal};
@@ -44,13 +44,13 @@ impl DynamicPredicateCompiler {
         if let Some(is_null) = expr.downcast_ref::<IsNullExpr>()
             && self.matches_column(is_null.arg())
         {
-            return Some(ColumnOutcome::pred(Predicate::IsNull));
+            return Some(ColumnOutcome::pred(ValuePredicate::IsNull));
         }
 
         if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>()
             && self.matches_column(is_not_null.arg())
         {
-            return Some(ColumnOutcome::pred(Predicate::IsNotNull));
+            return Some(ColumnOutcome::pred(ValuePredicate::IsNotNull));
         }
 
         if let Some(bin) = expr.downcast_ref::<BinaryExpr>() {
@@ -83,12 +83,12 @@ impl DynamicPredicateCompiler {
         }
 
         match non_null_disjuncts.as_slice() {
-            [] => Some(ColumnOutcome::pred(Predicate::IsNull)),
+            [] => Some(ColumnOutcome::pred(ValuePredicate::IsNull)),
             [only] => {
                 let outcome = self.compile(only)?;
                 Some(match outcome {
                     ColumnOutcome::AlwaysTrue => ColumnOutcome::AlwaysTrue,
-                    ColumnOutcome::AlwaysFalse => ColumnOutcome::pred(Predicate::IsNull),
+                    ColumnOutcome::AlwaysFalse => ColumnOutcome::pred(ValuePredicate::IsNull),
                     ColumnOutcome::Pred { predicate, .. } => ColumnOutcome::Pred {
                         predicate,
                         null_allowed: true,
@@ -105,20 +105,20 @@ impl DynamicPredicateCompiler {
     /// Recognizes multi-key TopK lexicographic disjunctions such as
     /// `(a < T1) OR (a = T1 AND b < T2)` or `(a > T1) OR (a = T1 AND b > T2)`
     /// and extracts the sound single-column tightening bound `a <= T1` or `a >= T1`.
-    fn topk_bound(&self, disjuncts: &[&Arc<dyn PhysicalExpr>]) -> Option<Predicate> {
+    fn topk_bound(&self, disjuncts: &[&Arc<dyn PhysicalExpr>]) -> Option<ValuePredicate> {
         let bounds = disjuncts
             .iter()
             .map(|expr| self.leading_bounds(expr))
             .reduce(LeadingBounds::shared)?;
 
         if let Some(upper) = bounds.upper {
-            return Some(Predicate::Range {
+            return Some(ValuePredicate::Range {
                 lower: None,
                 upper: Some((upper, true)),
             });
         }
 
-        bounds.lower.map(|lower| Predicate::Range {
+        bounds.lower.map(|lower| ValuePredicate::Range {
             lower: Some((lower, true)),
             upper: None,
         })
@@ -159,7 +159,7 @@ impl DynamicPredicateCompiler {
     fn compile_and(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<ColumnOutcome> {
         let mut lower_bound: Option<(PredicateLiteral, bool)> = None;
         let mut upper_bound: Option<(PredicateLiteral, bool)> = None;
-        let mut best_point_or_set: Option<Predicate> = None;
+        let mut best_point_or_set: Option<ValuePredicate> = None;
 
         for conj in split_conjunction(expr) {
             let pred = match self.compile(conj) {
@@ -172,11 +172,11 @@ impl DynamicPredicateCompiler {
             };
 
             match pred {
-                Predicate::Range { lower, upper } => {
+                ValuePredicate::Range { lower, upper } => {
                     lower_bound = lower.or(lower_bound);
                     upper_bound = upper.or(upper_bound);
                 }
-                Predicate::Eq(_) | Predicate::In(_) => best_point_or_set = Some(pred),
+                ValuePredicate::Eq(_) | ValuePredicate::In(_) => best_point_or_set = Some(pred),
                 other if best_point_or_set.is_none() => best_point_or_set = Some(other),
                 _ => {}
             }
@@ -192,7 +192,7 @@ impl DynamicPredicateCompiler {
             return None;
         }
 
-        Some(ColumnOutcome::pred(Predicate::Range {
+        Some(ColumnOutcome::pred(ValuePredicate::Range {
             lower: lower_bound,
             upper: upper_bound,
         }))
@@ -220,7 +220,7 @@ impl DynamicPredicateCompiler {
             }
 
             let (lo, hi) = self.in_list_bounds(items)?;
-            return Some(ColumnOutcome::pred(Predicate::Range {
+            return Some(ColumnOutcome::pred(ValuePredicate::Range {
                 lower: Some((lo, true)),
                 upper: Some((hi, true)),
             }));

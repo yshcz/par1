@@ -167,9 +167,9 @@ pub mod ir {
 #[cfg(feature = "reader")]
 pub mod reader {
     pub use par1_reader::{
-        ColumnCondition, ColumnSelector, Columns, FooterOptions, GroupRows, IoBudget, OpenOptions,
-        ParquetFile, ParquetReader, Predicate, PruningOptions, Rows, ScalarValue, ScanMetrics,
-        ScanOptions, SchemaOptions, VirtualColumn, col,
+        ColumnPredicate, ColumnSelector, Columns, FooterOptions, GroupRows, IoBudget, OpenOptions,
+        ParquetFile, ParquetReader, PruningOptions, Rows, ScalarValue, ScanMetrics, ScanOptions,
+        SchemaOptions, ValuePredicate, VirtualColumn, col,
     };
 }
 

@@ -328,7 +328,7 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
     use par1_format::schema::{GroupType, PrimitiveType, SchemaDescriptor};
     use par1_format::types::{PhysicalType, Repetition};
     use par1_ir::bitmap::BitBuilder;
-    use par1_ir::pred::{Predicate, ScalarValue, col, row_group_index, row_number};
+    use par1_ir::pred::{ScalarValue, ValuePredicate, col, row_group_index, row_number};
 
     use super::{ScanOptions, ScanPhase, ScanPoll};
     use crate::file::{ParquetFile, ParquetFooter};
@@ -476,7 +476,7 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
     //    `VirtualDynamic` tightened to exclude RG 0: `planned_row_range()` MUST remain a
     //    sound superset covering the buffered rows that `poll_batch()` will still emit.
     #[derive(Debug)]
-    struct DynBox(Mutex<(u64, Option<Predicate>)>);
+    struct DynBox(Mutex<(u64, Option<ValuePredicate>)>);
     impl DynamicFilter for DynBox {
         fn snapshot(&self) -> crate::filter::DynamicSnapshot {
             let g = self.0.lock().unwrap();
@@ -563,7 +563,7 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
     {
         let mut g = dyn_rn.0.lock().unwrap();
         g.0 += 1;
-        g.1 = Some(Predicate::Range {
+        g.1 = Some(ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(1000), true)),
             upper: None,
         });
@@ -600,7 +600,7 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
     use arrow_schema::{DataType, Field, Schema};
     use bytes::Bytes;
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
-    use par1_ir::pred::{Predicate, ScalarValue, col, row_number};
+    use par1_ir::pred::{ScalarValue, ValuePredicate, col, row_number};
 
     use super::{FetchPhase, ScanOptions, ScanPhase, ScanPoll};
     use crate::file::ParquetFile;
@@ -611,7 +611,7 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
     };
 
     #[derive(Debug)]
-    struct DynBox(Mutex<(u64, Option<Predicate>)>);
+    struct DynBox(Mutex<(u64, Option<ValuePredicate>)>);
     impl DynamicFilter for DynBox {
         fn snapshot(&self) -> crate::filter::DynamicSnapshot {
             let g = self.0.lock().unwrap();
@@ -688,7 +688,7 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
     let tighten = |dyn_rn: &DynBox, min_row: i64| {
         let mut g = dyn_rn.0.lock().unwrap();
         g.0 += 1;
-        g.1 = Some(Predicate::Range {
+        g.1 = Some(ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(min_row), true)),
             upper: None,
         });

@@ -272,7 +272,7 @@ mod tests {
     use super::*;
     use crate::driver::ParquetReader;
     use crate::file::ParquetFile;
-    use crate::filter::{DynamicFilter, Filter, Predicate, col};
+    use crate::filter::{DynamicFilter, Filter, ValuePredicate, col};
     use crate::pruning::StatisticsConverter;
     use crate::scan::{ScanOptions, ScanPoll, SkipReason};
     use crate::settings::{
@@ -935,7 +935,7 @@ mod tests {
 
         // 4. DynamicFilter returning BboxIntersects prunes with DynamicFilterPruned.
         struct DynBbox {
-            pred: Mutex<Option<Predicate>>,
+            pred: Mutex<Option<ValuePredicate>>,
             generation: AtomicU64,
         }
         impl DynamicFilter for DynBbox {
@@ -951,7 +951,7 @@ mod tests {
             }
         }
         let dyn_src = Arc::new(DynBbox {
-            pred: Mutex::new(Some(Predicate::BboxIntersects(q))),
+            pred: Mutex::new(Some(ValuePredicate::BboxIntersects(q))),
             generation: AtomicU64::new(1),
         });
         let (dyn_ids, dyn_skipped) = read_ids(

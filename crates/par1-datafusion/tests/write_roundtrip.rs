@@ -44,7 +44,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use par1_arrow::reader::{
     AsyncParquetReader, ColumnSelector, Filter, OpenOptions, PageIndexPolicy, ParquetFile,
-    Predicate, PruningOptions, ScalarValue as PredicateLiteral, ScanOptions,
+    PruningOptions, ScalarValue as PredicateLiteral, ScanOptions, ValuePredicate,
 };
 use par1_arrow::schema::ARROW_SCHEMA_META_KEY;
 use par1_arrow::writer::{CompressionCodec, Encoding, SortingColumn};
@@ -986,7 +986,7 @@ async fn column_specific_options_encodings_bloom_filters_and_statistics() {
             .with_pruning(pruning)
             .with_filters(vec![Filter::pred(
                 ColumnSelector::Name("id".into()),
-                Predicate::Eq(PredicateLiteral::Int64(55)),
+                ValuePredicate::Eq(PredicateLiteral::Int64(55)),
             )]),
     )
     .await

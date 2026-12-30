@@ -10,7 +10,7 @@ use datafusion_physical_expr::expressions::{
 };
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use par1_arrow::reader::ScalarValue as PredicateLiteral;
-use par1_arrow::reader::{DynamicFilter, Predicate};
+use par1_arrow::reader::{DynamicFilter, ValuePredicate};
 
 use super::compile::{DynamicPredicateCompiler, MAX_DYNAMIC_IN_LIST_LEN};
 use super::{ColumnOutcome, DfDynamicFilterBridge, SnapshotCache};
@@ -48,7 +48,7 @@ fn bridge_snapshots_are_atomic_monotonic_and_keep_nulls_first() {
     assert!(snap2.null_allowed);
     assert_eq!(
         snap2.pred,
-        Some(Predicate::Range {
+        Some(ValuePredicate::Range {
             lower: None,
             upper: Some((PredicateLiteral::Int32(42), false)),
         })
@@ -69,7 +69,7 @@ fn bridge_snapshots_are_atomic_monotonic_and_keep_nulls_first() {
                 let threshold = 44 - i32::try_from(s.generation).unwrap();
                 assert_eq!(
                     s.pred,
-                    Some(Predicate::Range {
+                    Some(ValuePredicate::Range {
                         lower: None,
                         upper: Some((PredicateLiteral::Int32(threshold), false)),
                     })
@@ -95,7 +95,7 @@ fn bridge_snapshots_are_atomic_monotonic_and_keep_nulls_first() {
     assert!(!final_snap.null_allowed);
     assert_eq!(
         final_snap.pred,
-        Some(Predicate::Range {
+        Some(ValuePredicate::Range {
             lower: None,
             upper: Some((PredicateLiteral::Int32(1), false)),
         })
@@ -145,7 +145,7 @@ fn dynamic_filter_snapshot_lowering_handles_topk_nulls_first_and_composite() {
         compiler.compile(&nulls_first),
         Some(ColumnOutcome::Pred {
             null_allowed: true,
-            predicate: Predicate::Range {
+            predicate: ValuePredicate::Range {
                 lower: None,
                 upper: Some((PredicateLiteral::Int64(100), false)),
             }
@@ -179,7 +179,7 @@ fn dynamic_filter_snapshot_lowering_handles_topk_nulls_first_and_composite() {
         compiler.compile(&composite_topk),
         Some(ColumnOutcome::Pred {
             null_allowed: false,
-            predicate: Predicate::Range {
+            predicate: ValuePredicate::Range {
                 lower: None,
                 upper: Some((PredicateLiteral::Int64(50), true)),
             }
@@ -199,7 +199,7 @@ fn dynamic_filter_snapshot_lowering_handles_topk_nulls_first_and_composite() {
         compiler.compile(&big_in),
         Some(ColumnOutcome::Pred {
             null_allowed: false,
-            predicate: Predicate::Range {
+            predicate: ValuePredicate::Range {
                 lower: Some((PredicateLiteral::Int64(10), true)),
                 upper: Some((
                     PredicateLiteral::Int64(10 + MAX_DYNAMIC_IN_LIST_LEN as i64 + 5),
@@ -214,9 +214,9 @@ fn late_and_unsupported_updates_preserve_the_last_published_bound() {
     let mut cache = SnapshotCache::default();
     cache.publish(
         2,
-        Some(ColumnOutcome::pred(Predicate::Eq(PredicateLiteral::Int32(
-            7,
-        )))),
+        Some(ColumnOutcome::pred(ValuePredicate::Eq(
+            PredicateLiteral::Int32(7),
+        ))),
     );
     let published = cache.emitted.clone();
 
@@ -228,7 +228,7 @@ fn late_and_unsupported_updates_preserve_the_last_published_bound() {
     cache.publish(5, Some(ColumnOutcome::AlwaysTrue));
     assert_eq!(cache.emitted, published);
     cache.publish(6, Some(ColumnOutcome::AlwaysFalse));
-    assert_eq!(cache.emitted.pred, Some(Predicate::In(Arc::from([]))));
+    assert_eq!(cache.emitted.pred, Some(ValuePredicate::In(Arc::from([]))));
     assert_eq!(cache.emitted.generation, 6);
 }
 
@@ -259,7 +259,7 @@ fn topk_thresholds_follow_datafusion_comparisons() {
 
     assert_eq!(
         compiler.compile(&expr),
-        Some(ColumnOutcome::pred(Predicate::Range {
+        Some(ColumnOutcome::pred(ValuePredicate::Range {
             lower: None,
             upper: Some((PredicateLiteral::Float64(0.0), true)),
         }))

@@ -11,7 +11,7 @@
 //! they depend on the assembled column's validity.
 
 use par1_format::errors::{ParquetError, Result};
-use par1_reader::{ColumnCondition, ColumnSelector, CompiledCondition, Filter, Predicate};
+use par1_reader::{ColumnPredicate, ColumnSelector, CompiledCondition, Filter, ValuePredicate};
 
 use super::binding::{ColumnUse, FilterSchema};
 use super::predicate::{ResidualExpr, compile_residual};
@@ -67,7 +67,7 @@ impl FilterSchema<'_> {
 enum LoweredConjunct<'a> {
     AlwaysTrue,
     AlwaysFalse,
-    Pushdown(ColumnCondition),
+    Pushdown(ColumnPredicate),
     Residual(ResidualExpr<'a>),
 }
 
@@ -111,14 +111,14 @@ pub(super) fn flatten_and<'a>(expr: &'a FilterExpr, out: &mut Vec<&'a FilterExpr
 }
 
 fn lower_leaf_condition<'a>(
-    cond: ColumnCondition,
+    cond: ColumnPredicate,
     schema: FilterSchema<'_>,
 ) -> Result<LoweredConjunct<'a>> {
-    let column = schema.bind(&cond.column, ColumnUse::for_predicate(&cond.pred))?;
+    let column = schema.bind(&cond.column, ColumnUse::for_predicate(&cond.predicate))?;
     let compile_type = schema.compile_type_for_column(&column);
     let compiled = CompiledCondition::compile_with_semantics(
         &compile_type,
-        &cond.pred,
+        &cond.predicate,
         cond.null_allowed,
         cond.semantics,
     )?;
@@ -142,20 +142,20 @@ fn lower_conjunct<'a>(
         FilterExpr::Not(inner) => match inner.as_ref() {
             FilterExpr::And(children) if children.is_empty() => Ok(LoweredConjunct::AlwaysFalse),
             FilterExpr::Or(children) if children.is_empty() => Ok(LoweredConjunct::AlwaysTrue),
-            FilterExpr::Condition(ColumnCondition {
+            FilterExpr::Condition(ColumnPredicate {
                 column,
-                pred: Predicate::IsNull,
+                predicate: ValuePredicate::IsNull,
                 ..
             }) => lower_leaf_condition(column.clone().is_not_null(), schema),
-            FilterExpr::Condition(ColumnCondition {
+            FilterExpr::Condition(ColumnPredicate {
                 column,
-                pred: Predicate::IsNotNull,
+                predicate: ValuePredicate::IsNotNull,
                 null_allowed: false,
                 ..
             }) => lower_leaf_condition(column.clone().is_null(), schema),
-            FilterExpr::Condition(ColumnCondition {
+            FilterExpr::Condition(ColumnPredicate {
                 column,
-                pred: Predicate::IsNotNull,
+                predicate: ValuePredicate::IsNotNull,
                 null_allowed: true,
                 ..
             }) => {

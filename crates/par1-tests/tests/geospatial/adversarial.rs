@@ -7,7 +7,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use par1_arrow::reader::{
     BoundingBox, Columns, DynamicFilter, Filter, GeospatialStatistics, OpenOptions, ParquetFile,
-    Predicate, PruningOptions, ScanOptions, SkipReason, StatisticsConverter, col,
+    PruningOptions, ScanOptions, SkipReason, StatisticsConverter, ValuePredicate, col,
     prune_row_groups_by_bbox,
 };
 use par1_arrow::schema::{
@@ -180,7 +180,7 @@ fn adversarial_inf_wraparound_dynamic_filter_and_geography_soundness() {
     // 3. DynamicFilter pushing BboxIntersects triggers SkipReason::DynamicFilterPruned.
     #[derive(Debug)]
     struct DynBbox {
-        pred: Predicate,
+        pred: ValuePredicate,
     }
     impl DynamicFilter for DynBbox {
         fn snapshot(&self) -> par1_arrow::reader::DynamicSnapshot {
@@ -188,7 +188,7 @@ fn adversarial_inf_wraparound_dynamic_filter_and_geography_soundness() {
         }
     }
     let dyn_source = Arc::new(DynBbox {
-        pred: Predicate::BboxIntersects(BoundingBox::new(49.0, 52.0, 49.0, 52.0)),
+        pred: ValuePredicate::BboxIntersects(BoundingBox::new(49.0, 52.0, 49.0, 52.0)),
     });
     let counting = CountingSource::new(bytes.clone());
     let (dyn_batches, dyn_skips) = run_arrow_scan(

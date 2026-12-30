@@ -38,8 +38,8 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate,
-    PruningOptions, ScalarValue, ScanOptions, SchemaOptions,
+    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, PruningOptions,
+    ScalarValue, ScanOptions, SchemaOptions, ValuePredicate,
 };
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::{
@@ -151,7 +151,7 @@ impl Pred {
     }
 
     fn to_par1(self) -> Filter {
-        let range = |lo, hi| Predicate::Range {
+        let range = |lo, hi| ValuePredicate::Range {
             lower: lo,
             upper: hi,
         };
@@ -162,16 +162,16 @@ impl Pred {
                 Some((ScalarValue::Int32(i32::from(lo)), true)),
                 Some((ScalarValue::Int32(i32::from(hi)), true)),
             ),
-            Self::InI16(_, vals) => Predicate::In(
+            Self::InI16(_, vals) => ValuePredicate::In(
                 vals.iter()
                     .map(|&v| ScalarValue::Int32(i32::from(v)))
                     .collect(),
             ),
-            Self::EqI32(_, v) => Predicate::Eq(ScalarValue::Int32(v)),
-            Self::EqI64(_, v) => Predicate::Eq(ScalarValue::Int64(v)),
+            Self::EqI32(_, v) => ValuePredicate::Eq(ScalarValue::Int32(v)),
+            Self::EqI64(_, v) => ValuePredicate::Eq(ScalarValue::Int64(v)),
             Self::GeI64(_, v) => range(Some((ScalarValue::Int64(v), true)), None),
             Self::InI64(_, vals) => {
-                Predicate::In(vals.iter().map(|&v| ScalarValue::Int64(v)).collect())
+                ValuePredicate::In(vals.iter().map(|&v| ScalarValue::Int64(v)).collect())
             }
             Self::GtF64(_, v) => range(Some((ScalarValue::Float64(v), false)), None),
             Self::RangeTsMicros(_, lo, hi) => range(
@@ -179,7 +179,7 @@ impl Pred {
                 Some((ScalarValue::Int64(hi), false)),
             ),
             Self::EqStr(_, s) => {
-                Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(s.as_bytes())))
+                ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(s.as_bytes())))
             }
         };
         Filter::pred(ColumnSelector::Name(self.column().to_owned()), pred)

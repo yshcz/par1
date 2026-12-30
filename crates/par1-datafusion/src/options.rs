@@ -269,7 +269,7 @@ mod reader_imp {
     use datafusion_common::parquet_config::DFTimeUnit;
     use datafusion_common::{DataFusionError, Result};
     use par1_arrow::reader::{
-        FetchPolicy, FilterOrder, FloatCompareMode, OpenOptions, PageIndexPolicy, PruningOptions,
+        FetchPolicy, FilterOrder, FloatComparison, OpenOptions, PageIndexPolicy, PruningOptions,
         ScanOptions, SchemaOptions, StatisticsTrustPolicy, Utf8Mode,
     };
 
@@ -465,7 +465,7 @@ mod reader_imp {
 
             let mut read = ScanOptions::new()
                 .with_filter_order(filter_order)
-                .with_float_compare_mode(FloatCompareMode::TotalOrder)
+                .with_float_comparison(FloatComparison::TotalOrder)
                 .with_pruning(self.to_pruning_options())
                 .with_fetch_policy(self.reader.fetch_policy)
                 .with_verify_checksums(self.reader.verify_checksums);

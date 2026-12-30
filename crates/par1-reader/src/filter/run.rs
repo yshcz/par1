@@ -172,7 +172,7 @@ pub(crate) fn run_batch_filter(batch: &IrBatch, filter: &dyn BatchFilter) -> Res
 fn check_mask_len(pass: &BitBuf, expected: usize) -> Result<()> {
     if pass.len() != expected {
         return Err(ParquetError::invalid_input_fmt(format_args!(
-            "Predicate returned {} rows, expected {expected}",
+            "ValuePredicate returned {} rows, expected {expected}",
             pass.len()
         )));
     }

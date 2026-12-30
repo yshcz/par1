@@ -791,7 +791,7 @@ fn supported_and_invalid_scan_options() {
 
     // Supported settings, including virtual columns, filters, partial row
     // selections, FilterFirst, and byte budgets, build cleanly.
-    let filter = Filter::pred(ColumnSelector::Name("id".into()), Predicate::IsNotNull);
+    let filter = Filter::pred(ColumnSelector::Name("id".into()), ValuePredicate::IsNotNull);
     let decoder = meta.scan(
         ScanOptions::new()
             .with_virtual_columns(vec![
@@ -1390,7 +1390,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     // (a)(iii) Filtered OFFSET/LIMIT merge at the consumer in plan order.
     let filter = Filter::pred(
         ColumnSelector::Name("group".into()),
-        Predicate::In(Arc::from([ScalarValue::Int64(1), ScalarValue::Int64(4)])),
+        ValuePredicate::In(Arc::from([ScalarValue::Int64(1), ScalarValue::Int64(4)])),
     );
     let offset = 7usize;
     let limit = 19usize;
@@ -2485,7 +2485,7 @@ fn arrow_rows_api_sliced_masks_filters_offset_limit_and_errors() {
     // 2. Order of operations: `Rows` -> `Filter` (bypassed on unfiltered entry) -> offset -> limit.
     let filter = Filter::pred(
         ColumnSelector::Name("bucket".into()),
-        Predicate::Eq(ScalarValue::Int32(0)),
+        ValuePredicate::Eq(ScalarValue::Int32(0)),
     );
     let entries = vec![
         RefGroupEntry::all(2).with_ranges([10..40, 60..75]),

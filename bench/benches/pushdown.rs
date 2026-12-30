@@ -31,7 +31,7 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
     ColumnSelector, Columns, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile,
-    Predicate as Par1Predicate, ReadAt, ScalarValue, ScanMetrics, ScanOptions,
+    ReadAt, ScalarValue, ScanMetrics, ScanOptions, ValuePredicate as Par1Predicate,
 };
 use par1_arrow::writer::{
     ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel, WriteOptions,
