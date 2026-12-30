@@ -155,8 +155,8 @@ pub use par1_reader::file::{
     ParquetFooter, RowGroup, RowGroupChunksIter, RowGroupsIter, SharedPageIndex, SparsePageIndex,
 };
 pub use par1_reader::filter::{
-    ColumnCondition, ColumnSelector, ColumnStep, DynamicCondition, DynamicFilter, DynamicSnapshot,
-    FilterOrder, FloatCompareMode, Predicate, PredicateSemantics, ScalarValue, StringCompareMode,
+    Collation, ColumnPredicate, ColumnSelector, ColumnStep, DynamicCondition, DynamicFilter,
+    DynamicSnapshot, FilterOrder, FloatComparison, PredicateSemantics, ScalarValue, ValuePredicate,
     col, row_group_index, row_number,
 };
 pub use par1_reader::io;
@@ -200,9 +200,9 @@ pub mod file {
 /// Column and batch filters.
 pub mod filter {
     pub use super::{
-        ArrayFilter, BatchFilter, BoundingBox, ColumnCondition, ColumnSelector, ColumnStep,
-        DynamicCondition, DynamicFilter, DynamicSnapshot, Filter, FilterOrder, FloatCompareMode,
-        Predicate, PredicateSemantics, ScalarValue, StringCompareMode, col, row_group_index,
+        ArrayFilter, BatchFilter, BoundingBox, Collation, ColumnPredicate, ColumnSelector,
+        ColumnStep, DynamicCondition, DynamicFilter, DynamicSnapshot, Filter, FilterOrder,
+        FloatComparison, PredicateSemantics, ScalarValue, ValuePredicate, col, row_group_index,
         row_number,
     };
 }
@@ -210,10 +210,10 @@ pub mod filter {
 /// Read and open settings.
 pub mod settings {
     pub use super::{
-        Columns, FetchPolicy, FieldMatching, FloatCompareMode, FooterMode, FooterOptions,
+        Collation, Columns, FetchPolicy, FieldMatching, FloatComparison, FooterMode, FooterOptions,
         GroupRows, IndexErrorPolicy, IntoGroupRows, OpenOptions, PageIndexPolicy,
-        PredicateSemantics, PruningOptions, Rows, RowsBuilder, SchemaOptions, StringCompareMode,
-        Utf8Mode, VirtualColumn,
+        PredicateSemantics, PruningOptions, Rows, RowsBuilder, SchemaOptions, Utf8Mode,
+        VirtualColumn,
     };
 }
 
@@ -228,9 +228,9 @@ const _: () = {
     default::<AdaptiveFeedback>();
     clone::<AdaptiveFeedback>();
     send_sync_static::<AdaptiveFeedback>();
-    default::<FloatCompareMode>();
-    clone::<FloatCompareMode>();
-    send_sync_static::<FloatCompareMode>();
+    default::<FloatComparison>();
+    clone::<FloatComparison>();
+    send_sync_static::<FloatComparison>();
     send_sync_static::<dyn DynamicFilter>();
     send_static::<ParquetScan>();
     send_static::<ParquetReader<std::fs::File>>();

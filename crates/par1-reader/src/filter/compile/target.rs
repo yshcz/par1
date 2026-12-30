@@ -15,7 +15,7 @@ use par1_format::types::{ConvertedType, LogicalType, PhysicalType, SortOrder};
 use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrField, IrSchema, IrType, ParquetField, ParquetFieldKind};
 
-use super::super::{ColumnSelector, Predicate};
+use super::super::{ColumnSelector, ValuePredicate};
 use super::bind::bind_predicate;
 use super::{
     BytesPred, CmpPred, CompileCtl, CompiledPred, CompiledPredKind, CompiledVirtualPred, PruneCaps,
@@ -278,7 +278,7 @@ pub(crate) fn resolve_target(
 /// surviving rows.
 pub(crate) fn compile_virtual_pred(
     target: VirtualColumnKind,
-    pred: &Predicate,
+    pred: &ValuePredicate,
 ) -> Result<CompiledVirtualPred> {
     let kind = match bind_predicate(
         &IrType::Int64,
@@ -633,7 +633,7 @@ pub(crate) fn compile_pred(
     target: &ResolvedTarget,
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
-    pred: &Predicate,
+    pred: &ValuePredicate,
     null_allowed: bool,
 ) -> Result<CompiledPred> {
     compile_pred_with_semantics(
@@ -654,7 +654,7 @@ pub(crate) fn compile_pred_with_semantics(
     descriptor: &ColumnDescriptor,
     utf8_replace: bool,
     semantics: PredicateSemantics,
-    pred: &Predicate,
+    pred: &ValuePredicate,
     null_allowed: bool,
 ) -> Result<CompiledPred> {
     let kind = bind_predicate(
@@ -756,7 +756,7 @@ fn compute_caps(
         && typed.point_count().is_some()
         && !typed.has_nan_point();
 
-    // Predicate-specific restrictions on byte predicates.
+    // ValuePredicate-specific restrictions on byte predicates.
     if let TypedPred::Bytes(bp) = typed {
         match bp {
             // Byte statistics and Bloom filters describe the original bytes.

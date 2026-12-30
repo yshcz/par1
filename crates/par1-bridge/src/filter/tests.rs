@@ -135,7 +135,7 @@ mod integration {
     use par1_ir::{BitBuilder, IrBatch, IrColumn};
     use par1_reader::{
         ColumnSelector, ColumnStep, Columns, FieldMatching, Filter, OpenOptions, ParquetFile,
-        ParquetReader, Predicate, ScanOptions, SchemaOptions, VirtualColumn, col, row_number,
+        ParquetReader, ScanOptions, SchemaOptions, ValuePredicate, VirtualColumn, col, row_number,
     };
     use par1_writer::ParquetWriter;
 
@@ -264,11 +264,11 @@ mod integration {
         assert!(dbg.contains("BoundColumn"));
         assert!(!dbg.contains("FieldPath"));
         assert_eq!(
-            ColumnUse::for_predicate(&Predicate::IsNull),
+            ColumnUse::for_predicate(&ValuePredicate::IsNull),
             ColumnUse::NullCheck
         );
         assert_eq!(
-            ColumnUse::for_predicate(&Predicate::Eq(par1_reader::ScalarValue::Int64(1))),
+            ColumnUse::for_predicate(&ValuePredicate::Eq(par1_reader::ScalarValue::Int64(1))),
             ColumnUse::Value
         );
 

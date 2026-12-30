@@ -32,8 +32,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate,
-    ScalarValue, ScanOptions,
+    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue,
+    ScanOptions, ValuePredicate,
 };
 use par1_arrow::writer::{
     ColumnOptions, ColumnPath, Compression, DataPageVersion, Encoding, ParquetWriter,
@@ -636,12 +636,12 @@ enum IntPred {
 impl IntPred {
     fn to_par1(self, leaf: usize) -> Filter {
         let predicate = match self {
-            Self::Lt(v) => Predicate::Range {
+            Self::Lt(v) => ValuePredicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int32(v), false)),
             },
-            Self::Eq(v) => Predicate::Eq(ScalarValue::Int32(v)),
-            Self::Le(v) => Predicate::Range {
+            Self::Eq(v) => ValuePredicate::Eq(ScalarValue::Int32(v)),
+            Self::Le(v) => ValuePredicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int32(v), true)),
             },

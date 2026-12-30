@@ -16,7 +16,7 @@
 //! once per dictionary entry. A batch filter receives an [`IrBatch`] with
 //! the requested columns, including any lists or maps. Use
 //! [`CompiledCondition`] inside custom or batch filters to evaluate a
-//! [`Predicate`] directly against a materialized [`IrColumn`].
+//! [`ValuePredicate`] directly against a materialized [`IrColumn`].
 
 pub(crate) mod compile;
 pub(crate) mod pattern;
@@ -30,8 +30,8 @@ use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 pub use par1_ir::pred::{
-    ColumnCondition, ColumnSelector, ColumnStep, FloatCompareMode, Predicate, PredicateSemantics,
-    ScalarValue, StringCompareMode, col, row_group_index, row_number,
+    Collation, ColumnPredicate, ColumnSelector, ColumnStep, FloatComparison, PredicateSemantics,
+    ScalarValue, ValuePredicate, col, row_group_index, row_number,
 };
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn};
@@ -112,7 +112,7 @@ pub struct DynamicSnapshot {
     /// generation must carry the same `pred` and `null_allowed`.
     pub generation: u64,
     /// The predicate, or `None` when every row passes, NULL rows included.
-    pub pred: Option<Predicate>,
+    pub pred: Option<ValuePredicate>,
     /// Whether logically NULL rows pass. Ignored when `pred` is `None` or when
     /// targeting a non-null virtual column.
     pub null_allowed: bool,
@@ -122,7 +122,7 @@ impl DynamicSnapshot {
     /// A snapshot at `generation` that rows satisfying `pred` pass, and every
     /// row passes when `pred` is `None`. NULL rows fail a `Some` predicate.
     #[must_use]
-    pub fn new(generation: u64, pred: Option<Predicate>) -> Self {
+    pub fn new(generation: u64, pred: Option<ValuePredicate>) -> Self {
         Self {
             generation,
             pred,
@@ -167,7 +167,7 @@ impl DynamicSnapshot {
 /// use std::sync::atomic::{AtomicU64, Ordering};
 /// use par1_reader::ScanOptions;
 /// use par1_reader::filter::{
-///     DynamicFilter, DynamicSnapshot, Filter, Predicate, ScalarValue, col,
+///     DynamicFilter, DynamicSnapshot, Filter, ValuePredicate, ScalarValue, col,
 /// };
 ///
 /// struct MinBound {
@@ -189,7 +189,7 @@ impl DynamicSnapshot {
 /// impl DynamicFilter for MinBound {
 ///     fn snapshot(&self) -> DynamicSnapshot {
 ///         let state = self.state.lock().unwrap();
-///         let pred = state.1.map(|bound| Predicate::Range {
+///         let pred = state.1.map(|bound| ValuePredicate::Range {
 ///             lower: Some((ScalarValue::Int64(bound), false)),
 ///             upper: None,
 ///         });
@@ -264,15 +264,15 @@ impl DynamicCondition {
 
     /// Overrides floating-point comparisons for every snapshot.
     #[must_use]
-    pub const fn with_float_compare_mode(mut self, mode: FloatCompareMode) -> Self {
-        self.semantics = self.semantics.with_float_compare_mode(mode);
+    pub const fn with_float_comparison(mut self, mode: FloatComparison) -> Self {
+        self.semantics = self.semantics.with_float_comparison(mode);
         self
     }
 
     /// Overrides UTF-8 comparisons for every snapshot.
     #[must_use]
-    pub const fn with_string_compare_mode(mut self, mode: StringCompareMode) -> Self {
-        self.semantics = self.semantics.with_string_compare_mode(mode);
+    pub const fn with_collation(mut self, mode: Collation) -> Self {
+        self.semantics = self.semantics.with_collation(mode);
         self
     }
 }
@@ -342,7 +342,7 @@ impl fmt::Debug for DynamicCondition {
 pub enum Filter {
     /// A comparison on one column. For a virtual column, the reader can
     /// determine which rows match from the footer alone.
-    Pred(ColumnCondition),
+    Pred(ColumnPredicate),
     /// A predicate that can tighten during a scan. The reader checks for
     /// updates between windows, even if a virtual predicate has already
     /// narrowed the selection for the whole group.
@@ -372,8 +372,8 @@ impl Filter {
     /// Builds a structured single-column predicate filter with
     /// `null_allowed = false`.
     #[must_use]
-    pub fn pred(column: impl Into<ColumnSelector>, pred: Predicate) -> Self {
-        Self::Pred(ColumnCondition::new(column.into(), pred))
+    pub fn pred(column: impl Into<ColumnSelector>, pred: ValuePredicate) -> Self {
+        Self::Pred(ColumnPredicate::new(column.into(), pred))
     }
 
     /// Builds a dynamically tightening single-column predicate filter.
@@ -419,10 +419,10 @@ impl Filter {
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
-    pub fn with_float_compare_mode(self, mode: FloatCompareMode) -> Self {
+    pub fn with_float_comparison(self, mode: FloatComparison) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_float_compare_mode(mode)),
-            Self::Dynamic(cond) => Self::Dynamic(cond.with_float_compare_mode(mode)),
+            Self::Pred(cond) => Self::Pred(cond.with_float_comparison(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_float_comparison(mode)),
             other => other,
         }
     }
@@ -432,17 +432,17 @@ impl Filter {
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
-    pub fn with_string_compare_mode(self, mode: StringCompareMode) -> Self {
+    pub fn with_collation(self, mode: Collation) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_string_compare_mode(mode)),
-            Self::Dynamic(cond) => Self::Dynamic(cond.with_string_compare_mode(mode)),
+            Self::Pred(cond) => Self::Pred(cond.with_collation(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_collation(mode)),
             other => other,
         }
     }
 }
 
-impl From<ColumnCondition> for Filter {
-    fn from(cond: ColumnCondition) -> Self {
+impl From<ColumnPredicate> for Filter {
+    fn from(cond: ColumnPredicate) -> Self {
         Self::Pred(cond)
     }
 }
@@ -470,13 +470,13 @@ impl fmt::Debug for Filter {
     }
 }
 
-/// A precompiled single-column [`Predicate`] bound to a materialized [`IrType`].
+/// A precompiled single-column [`ValuePredicate`] bound to a materialized [`IrType`].
 ///
 /// Compile once per target column type and call [`Self::evaluate`] on each
 /// decoded [`IrColumn`] without repeating scalar validation or pattern
 /// compilation. Supports every column type accepted by [`Filter::Pred`]
-/// (including dictionary-encoded columns), plus [`Predicate::IsNull`] and
-/// [`Predicate::IsNotNull`] on any column type (including structs, lists, and
+/// (including dictionary-encoded columns), plus [`ValuePredicate::IsNull`] and
+/// [`ValuePredicate::IsNotNull`] on any column type (including structs, lists, and
 /// maps).
 ///
 /// # Example
@@ -485,12 +485,12 @@ impl fmt::Debug for Filter {
 /// use par1_ir::buffer::IrBuf;
 /// use par1_ir::schema::IrType;
 /// use par1_ir::IrColumn;
-/// use par1_reader::filter::{CompiledCondition, Predicate, ScalarValue};
+/// use par1_reader::filter::{CompiledCondition, ValuePredicate, ScalarValue};
 ///
 /// # fn main() -> par1_reader::Result<()> {
 /// let cond = CompiledCondition::compile(
 ///     &IrType::Int64,
-///     &Predicate::Eq(ScalarValue::Int64(42)),
+///     &ValuePredicate::Eq(ScalarValue::Int64(42)),
 ///     false,
 /// )?;
 /// let col = IrColumn::from_typed(
@@ -522,7 +522,7 @@ impl CompiledCondition {
     ///
     /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
     /// when `pred` or its scalar values are incompatible with `data_type`.
-    pub fn compile(data_type: &IrType, pred: &Predicate, null_allowed: bool) -> Result<Self> {
+    pub fn compile(data_type: &IrType, pred: &ValuePredicate, null_allowed: bool) -> Result<Self> {
         Self::compile_with_semantics(data_type, pred, null_allowed, PredicateSemantics::new())
     }
 
@@ -535,7 +535,7 @@ impl CompiledCondition {
     /// when `pred` or its scalar values are incompatible with `data_type`.
     pub fn compile_with_semantics(
         data_type: &IrType,
-        pred: &Predicate,
+        pred: &ValuePredicate,
         null_allowed: bool,
         semantics: PredicateSemantics,
     ) -> Result<Self> {
@@ -544,7 +544,7 @@ impl CompiledCondition {
     }
 
     /// Whether logically NULL rows pass this compiled condition (for example,
-    /// `true` for [`Predicate::IsNull`] even when compiled with
+    /// `true` for [`ValuePredicate::IsNull`] even when compiled with
     /// `null_allowed = false`, or when `null_allowed = true`).
     #[inline]
     #[must_use]

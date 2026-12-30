@@ -25,8 +25,8 @@ use par1_arrow::reader::{
     ArrayFilter, AsyncParquetReader, AsyncReadAt, BatchFilter, ColumnSelector, Columns,
     DynamicFilter, FetchPolicy, Filter, FilterOrder, FooterMode, GroupRows, IoFuture, IoHints,
     OpenOptions, PageIndexPolicy, ParquetErrorKind, ParquetFile, ParquetReader, ParquetScan,
-    Predicate, PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue, ScanOptions,
-    ScanPoll, SkipReason, VirtualColumn, col, is_virtual_column, row_group_index, row_number,
+    PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue, ScanOptions, ScanPoll,
+    SkipReason, ValuePredicate, VirtualColumn, col, is_virtual_column, row_group_index, row_number,
 };
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{self as arrow_rs, ArrowWriter};
@@ -728,24 +728,26 @@ enum IntPredOp {
 }
 
 impl IntPredOp {
-    fn to_predicate(&self) -> Predicate {
+    fn to_predicate(&self) -> ValuePredicate {
         match self {
-            Self::Eq(v) => Predicate::Eq(ScalarValue::Int64(*v)),
-            Self::NotEq(v) => Predicate::NotEq(ScalarValue::Int64(*v)),
-            Self::Between(lo, hi) => Predicate::Range {
+            Self::Eq(v) => ValuePredicate::Eq(ScalarValue::Int64(*v)),
+            Self::NotEq(v) => ValuePredicate::NotEq(ScalarValue::Int64(*v)),
+            Self::Between(lo, hi) => ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(*lo), true)),
                 upper: Some((ScalarValue::Int64(*hi), true)),
             },
-            Self::Range { lower, upper } => Predicate::Range {
+            Self::Range { lower, upper } => ValuePredicate::Range {
                 lower: lower.map(|(v, inc)| (ScalarValue::Int64(v), inc)),
                 upper: upper.map(|(v, inc)| (ScalarValue::Int64(v), inc)),
             },
-            Self::IsIn(vs) => Predicate::In(vs.iter().map(|&v| ScalarValue::Int64(v)).collect()),
-            Self::NotIn(vs) => {
-                Predicate::NotIn(vs.iter().map(|&v| ScalarValue::Int64(v)).collect())
+            Self::IsIn(vs) => {
+                ValuePredicate::In(vs.iter().map(|&v| ScalarValue::Int64(v)).collect())
             }
-            Self::IsNull => Predicate::IsNull,
-            Self::IsNotNull => Predicate::IsNotNull,
+            Self::NotIn(vs) => {
+                ValuePredicate::NotIn(vs.iter().map(|&v| ScalarValue::Int64(v)).collect())
+            }
+            Self::IsNull => ValuePredicate::IsNull,
+            Self::IsNotNull => ValuePredicate::IsNotNull,
         }
     }
 
@@ -788,16 +790,20 @@ enum StrPredOp {
 }
 
 impl StrPredOp {
-    fn to_predicate(&self) -> Predicate {
+    fn to_predicate(&self) -> ValuePredicate {
         match self {
-            Self::Eq(s) => Predicate::Eq(ScalarValue::from(*s)),
-            Self::NotEq(s) => Predicate::NotEq(ScalarValue::from(*s)),
-            Self::IsIn(vs) => Predicate::In(vs.iter().map(|&s| ScalarValue::from(s)).collect()),
-            Self::NotIn(vs) => Predicate::NotIn(vs.iter().map(|&s| ScalarValue::from(s)).collect()),
-            Self::StartsWith(p) => Predicate::StartsWith(Bytes::from_static(p.as_bytes())),
-            Self::Contains(n) => Predicate::Contains(Bytes::from_static(n.as_bytes())),
-            Self::IsNull => Predicate::IsNull,
-            Self::IsNotNull => Predicate::IsNotNull,
+            Self::Eq(s) => ValuePredicate::Eq(ScalarValue::from(*s)),
+            Self::NotEq(s) => ValuePredicate::NotEq(ScalarValue::from(*s)),
+            Self::IsIn(vs) => {
+                ValuePredicate::In(vs.iter().map(|&s| ScalarValue::from(s)).collect())
+            }
+            Self::NotIn(vs) => {
+                ValuePredicate::NotIn(vs.iter().map(|&s| ScalarValue::from(s)).collect())
+            }
+            Self::StartsWith(p) => ValuePredicate::StartsWith(Bytes::from_static(p.as_bytes())),
+            Self::Contains(n) => ValuePredicate::Contains(Bytes::from_static(n.as_bytes())),
+            Self::IsNull => ValuePredicate::IsNull,
+            Self::IsNotNull => ValuePredicate::IsNotNull,
         }
     }
 
@@ -2909,18 +2915,18 @@ fn arrow_rs_virtual_extension_types_and_datafusion_interop() {
 
 struct MutableDynamicPred {
     generation: AtomicU64,
-    pred: Mutex<Option<Predicate>>,
+    pred: Mutex<Option<ValuePredicate>>,
 }
 
 impl MutableDynamicPred {
-    fn new(initial: Option<Predicate>) -> Arc<Self> {
+    fn new(initial: Option<ValuePredicate>) -> Arc<Self> {
         Arc::new(Self {
             generation: AtomicU64::new(0),
             pred: Mutex::new(initial),
         })
     }
 
-    fn tighten(&self, pred: Predicate) {
+    fn tighten(&self, pred: ValuePredicate) {
         let mut slot = self.pred.lock().unwrap();
         *slot = Some(pred);
         self.generation.fetch_add(1, Ordering::Release);
@@ -3063,7 +3069,7 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
     assert_eq!(lazy_pf.footer().decoded_chunk_count(), Some(0));
 
     // Initial dynamic predicate accepts all Pass-1 winners (RGs 1..=4, excluding RG 0 & RG 5).
-    let dyn_pred = MutableDynamicPred::new(Some(Predicate::In(
+    let dyn_pred = MutableDynamicPred::new(Some(ValuePredicate::In(
         winning_rns
             .iter()
             .copied()
@@ -3140,7 +3146,7 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
                 if !tightened {
                     // First batch from RG 1 page 0 (`259, 273`): tighten mid-RG now!
                     assert_eq!(rns, vec![259, 273]);
-                    dyn_pred.tighten(Predicate::In(
+                    dyn_pred.tighten(ValuePredicate::In(
                         tightened_winners
                             .iter()
                             .copied()
@@ -3240,7 +3246,7 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
 
     // Companion check: Dynamic filter on shifted registered virtual column
     // across sync ParquetReader and AsyncParquetReader.
-    let shifted_dyn = MutableDynamicPred::new(Some(Predicate::In(
+    let shifted_dyn = MutableDynamicPred::new(Some(ValuePredicate::In(
         tightened_winners
             .iter()
             .map(|&r| ScalarValue::Int64(r + 10_000))
@@ -3328,7 +3334,7 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
                 emitted_before_stop += b.num_rows();
                 if chunks_after_rg0.is_none() {
                     chunks_after_rg0 = fresh_lazy.footer().decoded_chunk_count();
-                    none_to_empty.tighten(Predicate::In(Arc::from([])));
+                    none_to_empty.tighten(ValuePredicate::In(Arc::from([])));
                 }
             }
             ScanPoll::RowGroupSkipped { row_group, reason } => {
@@ -3863,7 +3869,7 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
         assert_eq!(src.read_count(), 0);
         assert_eq!(disjoint_lazy.footer().decoded_chunk_count(), Some(0));
 
-        let dyn_disjoint_pred = MutableDynamicPred::new(Some(Predicate::Range {
+        let dyn_disjoint_pred = MutableDynamicPred::new(Some(ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(10), true)),
             upper: Some((ScalarValue::Int64(19), true)),
         }));
@@ -4137,7 +4143,8 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
     }
 
     // Dynamic virtual filter returning wrong-type predicate surfaces InvalidInput at poll time.
-    let bad_dyn = MutableDynamicPred::new(Some(Predicate::Eq(ScalarValue::from("not_an_int"))));
+    let bad_dyn =
+        MutableDynamicPred::new(Some(ValuePredicate::Eq(ScalarValue::from("not_an_int"))));
     let mut bad_dyn_scan = fresh_lazy
         .scan(
             ScanOptions::new()

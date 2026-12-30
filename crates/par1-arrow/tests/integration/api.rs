@@ -130,7 +130,7 @@ struct Bound(u64);
 
 impl DynamicFilter for Bound {
     fn snapshot(&self) -> DynamicSnapshot {
-        let pred = Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x")));
+        let pred = ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x")));
         DynamicSnapshot::new(self.0, Some(pred))
     }
 }
@@ -151,7 +151,7 @@ fn filters_take_evaluators_and_closures() {
         },
         Filter::pred(
             ColumnSelector::Leaf(1),
-            Predicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
+            ValuePredicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
         )
         .or_null(),
     ];
@@ -251,16 +251,13 @@ fn settings_values() {
         )
     };
     assert_eq!(FetchPolicy::default(), FetchPolicy::Adaptive);
-    assert_eq!(FloatCompareMode::default(), FloatCompareMode::Ieee);
-    assert_eq!(
-        ScanOptions::new().float_compare_mode(),
-        FloatCompareMode::Ieee
-    );
+    assert_eq!(FloatComparison::default(), FloatComparison::Ieee);
+    assert_eq!(ScanOptions::new().float_comparison(), FloatComparison::Ieee);
     assert_eq!(
         ScanOptions::new()
-            .with_float_compare_mode(FloatCompareMode::TotalOrder)
-            .float_compare_mode(),
-        FloatCompareMode::TotalOrder
+            .with_float_comparison(FloatComparison::TotalOrder)
+            .float_comparison(),
+        FloatComparison::TotalOrder
     );
     assert_eq!(FilterOrder::default(), FilterOrder::Adaptive);
     let options = SchemaOptions::default();
@@ -313,8 +310,8 @@ fn reader_module_paths_and_signatures() {
         BloomFilterLoader, MetadataLoader, PageIndexLoader,
     );
     same_types!(reader, filter;
-        ColumnCondition, ColumnSelector, DynamicCondition, DynamicSnapshot, Filter, FilterOrder,
-        Predicate, ScalarValue,
+        ColumnPredicate, ColumnSelector, DynamicCondition, DynamicSnapshot, Filter, FilterOrder,
+        ValuePredicate, ScalarValue,
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     let _: fn(&'static str) -> filter::ColumnSelector = filter::col;

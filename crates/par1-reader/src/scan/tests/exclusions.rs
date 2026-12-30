@@ -456,7 +456,7 @@ fn exclude_rows_interact_with_virtual_columns_filter_offset_limit_and_unfiltered
 
     use super::ScanOptions;
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
     use crate::settings::{Columns, FooterMode, GroupRows, OpenOptions, Rows, VirtualColumn};
 
     let rg_sizes = [20usize, 25, 15];
@@ -530,7 +530,7 @@ fn exclude_rows_interact_with_virtual_columns_filter_offset_limit_and_unfiltered
     };
     let even_filter = Filter::pred(
         ColumnSelector::Name("parity".into()),
-        Predicate::Eq(ScalarValue::Int64(0)),
+        ValuePredicate::Eq(ScalarValue::Int64(0)),
     );
 
     // 1. Virtual-only Columns::None with file-wide exclusion decodes 0 column chunks.

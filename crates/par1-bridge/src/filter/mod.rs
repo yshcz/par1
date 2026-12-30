@@ -66,7 +66,7 @@ mod tests;
 use std::ops::Not;
 
 use par1_format::errors::Result;
-use par1_reader::{ColumnCondition, Filter, ParquetFile, VirtualColumn};
+use par1_reader::{ColumnPredicate, Filter, ParquetFile, VirtualColumn};
 
 pub use binding::{BoundColumn, ColumnUse, FilterSchema};
 
@@ -96,7 +96,7 @@ pub enum FilterExpr {
     /// the negated result is false.
     Not(Box<Self>),
     /// A test on one column. With `.or_null()`, null values pass the test.
-    Condition(ColumnCondition),
+    Condition(ColumnPredicate),
 }
 
 impl FilterExpr {
@@ -118,9 +118,9 @@ impl FilterExpr {
         Self::Not(Box::new(inner))
     }
 
-    /// Wraps a leaf [`ColumnCondition`].
+    /// Wraps a leaf [`ColumnPredicate`].
     #[must_use]
-    pub fn condition(condition: ColumnCondition) -> Self {
+    pub fn condition(condition: ColumnPredicate) -> Self {
         Self::Condition(condition)
     }
 }
@@ -133,8 +133,8 @@ impl Not for FilterExpr {
     }
 }
 
-impl From<ColumnCondition> for FilterExpr {
-    fn from(condition: ColumnCondition) -> Self {
+impl From<ColumnPredicate> for FilterExpr {
+    fn from(condition: ColumnPredicate) -> Self {
         Self::Condition(condition)
     }
 }

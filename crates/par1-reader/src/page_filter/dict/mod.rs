@@ -1,7 +1,7 @@
 //! Dictionary-page mask caching and key-stream filtering over [`LeafCore`].
 //!
 //! Splits filtering into two layers:
-//! - **Dictionary cache** ([`DictMaskCache`]): matches a [`Predicate`](crate::filter::Predicate)
+//! - **Dictionary cache** ([`DictMaskCache`]): matches a [`ValuePredicate`](crate::filter::ValuePredicate)
 //!   or [`ColumnFilter`](crate::filter::ColumnFilter) once per dictionary page,
 //!   caching a packed key-match bitset (`u64` bitset for `<= 64` entries,
 //!   general bitmap otherwise) or bypassing whole pages when zero entries match.

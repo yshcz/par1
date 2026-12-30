@@ -4,7 +4,7 @@ use napi::{JsValue, ValueType};
 use par1_bridge::format::geospatial::BoundingBox;
 use par1_bridge::ir::schema::IrType;
 use par1_bridge::reader::{
-    ColumnCondition, ColumnSelector, ParquetFile, Predicate, ScalarValue, VirtualColumn,
+    ColumnPredicate, ColumnSelector, ParquetFile, ScalarValue, ValuePredicate, VirtualColumn,
 };
 use par1_bridge::{ColumnUse, FilterExpr, FilterSchema};
 
@@ -117,7 +117,7 @@ fn parse_node(
             let selector =
                 parse_column_selector(&col_obj, schema.file(), schema.virtual_columns())?;
             let pred = parse_predicate(&pred_obj, &selector, schema)?;
-            let mut cond = ColumnCondition::new(selector, pred);
+            let mut cond = ColumnPredicate::new(selector, pred);
             if null_allowed {
                 cond = cond.or_null();
             }
@@ -465,15 +465,15 @@ fn parse_predicate(
     obj: &Object<'_>,
     selector: &ColumnSelector,
     schema: &FilterSchema<'_>,
-) -> napi::Result<Predicate> {
+) -> napi::Result<ValuePredicate> {
     let kind: String = obj
         .get("kind")
         .map_err(as_invalid_input)?
-        .ok_or_else(|| invalid_input("Predicate object is missing 'kind'"))?;
+        .ok_or_else(|| invalid_input("ValuePredicate object is missing 'kind'"))?;
 
     match kind.as_str() {
-        "isNull" => Ok(Predicate::IsNull),
-        "isNotNull" => Ok(Predicate::IsNotNull),
+        "isNull" => Ok(ValuePredicate::IsNull),
+        "isNotNull" => Ok(ValuePredicate::IsNotNull),
 
         "eq" | "ne" | "range" | "in" | "notIn" => {
             let bound = schema
@@ -495,13 +495,13 @@ fn parse_predicate(
                     };
 
                     Ok(if kind == "eq" {
-                        Predicate::Eq(scalar)
+                        ValuePredicate::Eq(scalar)
                     } else {
-                        Predicate::NotEq(scalar)
+                        ValuePredicate::NotEq(scalar)
                     })
                 }
 
-                "range" => Ok(Predicate::Range {
+                "range" => Ok(ValuePredicate::Range {
                     lower: parse_range_bound(obj, "lower", target_ty, true)?,
                     upper: parse_range_bound(obj, "upper", target_ty, false)?,
                 }),
@@ -511,7 +511,7 @@ fn parse_predicate(
                         obj.get("values")
                             .map_err(as_invalid_input)?
                             .ok_or_else(|| {
-                                invalid_input("Predicate 'in'/'notIn' requires 'values' array")
+                                invalid_input("ValuePredicate 'in'/'notIn' requires 'values' array")
                             })?;
 
                     let mut vals = Vec::with_capacity(arr.len() as usize);
@@ -530,19 +530,19 @@ fn parse_predicate(
 
                     let arc: std::sync::Arc<[ScalarValue]> = vals.into();
                     Ok(if kind == "in" {
-                        Predicate::In(arc)
+                        ValuePredicate::In(arc)
                     } else {
-                        Predicate::NotIn(arc)
+                        ValuePredicate::NotIn(arc)
                     })
                 }
                 _ => unreachable!(),
             }
         }
 
-        "startsWith" => Ok(Predicate::StartsWith(parse_bytes_arg(obj, "value")?)),
-        "endsWith" => Ok(Predicate::EndsWith(parse_bytes_arg(obj, "value")?)),
-        "contains" => Ok(Predicate::Contains(parse_bytes_arg(obj, "value")?)),
-        "notContains" => Ok(Predicate::NotContains(parse_bytes_arg(obj, "value")?)),
+        "startsWith" => Ok(ValuePredicate::StartsWith(parse_bytes_arg(obj, "value")?)),
+        "endsWith" => Ok(ValuePredicate::EndsWith(parse_bytes_arg(obj, "value")?)),
+        "contains" => Ok(ValuePredicate::Contains(parse_bytes_arg(obj, "value")?)),
+        "notContains" => Ok(ValuePredicate::NotContains(parse_bytes_arg(obj, "value")?)),
 
         "like" | "notLike" => {
             let pattern = parse_bytes_arg(obj, "pattern")?;
@@ -557,7 +557,7 @@ fn parse_predicate(
                 None => None,
             };
 
-            Ok(Predicate::Like {
+            Ok(ValuePredicate::Like {
                 pattern,
                 escape,
                 negated: kind == "notLike",
@@ -567,9 +567,11 @@ fn parse_predicate(
         "bboxIntersects" => {
             let bbox_obj: Object<'_> =
                 obj.get("bbox").map_err(as_invalid_input)?.ok_or_else(|| {
-                    invalid_input("Predicate 'bboxIntersects' requires 'bbox' object")
+                    invalid_input("ValuePredicate 'bboxIntersects' requires 'bbox' object")
                 })?;
-            Ok(Predicate::BboxIntersects(parse_bounding_box(&bbox_obj)?))
+            Ok(ValuePredicate::BboxIntersects(parse_bounding_box(
+                &bbox_obj,
+            )?))
         }
         other => Err(invalid_input(format!("Unknown predicate kind {other:?}"))),
     }
@@ -652,7 +654,11 @@ fn parse_range_bound(
 fn required_unknown<'env>(obj: &Object<'env>, key: &str) -> napi::Result<Unknown<'env>> {
     obj.get::<Unknown<'env>>(key)
         .map_err(as_invalid_input)?
-        .ok_or_else(|| invalid_input(format!("Predicate is missing required property {key:?}")))
+        .ok_or_else(|| {
+            invalid_input(format!(
+                "ValuePredicate is missing required property {key:?}"
+            ))
+        })
 }
 
 fn parse_bytes_arg(obj: &Object<'_>, key: &str) -> napi::Result<Bytes> {

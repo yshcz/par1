@@ -29,7 +29,7 @@
 //! files when annotated with `#[parquet(default)]`.
 //!
 //! To push predicates down to metadata pruning and page decoding, pass typed
-//! [`ColumnCondition`](crate::ColumnCondition) expressions from `T::cols()` to
+//! [`ColumnPredicate`](crate::ColumnPredicate) expressions from `T::cols()` to
 //! [`ScanOptions::with_filter`].
 //!
 //! # Example

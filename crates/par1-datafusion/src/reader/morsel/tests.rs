@@ -820,7 +820,7 @@ async fn batch_filter_fallback_and_pushdown_disabled_semantics() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let file = put_file(&store, "fallback.parquet", data).await;
 
-    // Multi-column predicate `a + b > 10` cannot lower to single-column Predicate:
+    // Multi-column predicate `a + b > 10` cannot lower to single-column ValuePredicate:
     // with pushdown_filters = true, Filter::Batch fallback enforces exact rows [5+6=11, 10+1=11, 2+9=11].
     let sum_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         col("a", &schema).unwrap(),
@@ -1262,7 +1262,7 @@ async fn page_index_metrics_distinguish_page_index_pruning_from_other_page_skips
         "expected selective predicate to retain matching pages via page index, got matched={page_matched}"
     );
 
-    // 2b. Predicate falling in the gap between page ranges survives row-group
+    // 2b. ValuePredicate falling in the gap between page ranges survives row-group
     //     statistics pruning and excludes every evaluated page via page indexes.
     let gap_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         Arc::new(BinaryExpr::new(

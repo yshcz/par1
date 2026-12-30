@@ -18,7 +18,8 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::schema::{IrType, ParquetField, ParquetFieldKind};
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, IrData};
 use par1_reader::{
-    BatchFilter, ColumnCondition, ColumnSelector, Columns, CompiledCondition, Filter, Predicate,
+    BatchFilter, ColumnPredicate, ColumnSelector, Columns, CompiledCondition, Filter,
+    ValuePredicate,
 };
 
 use super::FilterExpr;
@@ -77,7 +78,7 @@ struct BatchColumn {
 /// determines which rows have a value. Both conditions account for nulls
 /// in enclosing structs.
 #[derive(Debug)]
-struct ColumnPredicate {
+struct BoundColumnPredicate {
     column: BatchColumn,
     condition: CompiledCondition,
     /// Present when SQL three-valued evaluation needs the column's effective
@@ -86,7 +87,7 @@ struct ColumnPredicate {
     is_not_null: Option<CompiledCondition>,
 }
 
-impl ColumnPredicate {
+impl BoundColumnPredicate {
     fn mask(&self, batch: &IrBatch) -> Result<TruthMask> {
         let root_col = batch
             .column(self.column.index)
@@ -116,7 +117,7 @@ enum BatchPredicate {
     And(Vec<Self>),
     Or(Vec<Self>),
     Not(Box<Self>),
-    Column(Box<ColumnPredicate>),
+    Column(Box<BoundColumnPredicate>),
 }
 
 impl BatchPredicate {
@@ -289,14 +290,14 @@ impl<'a> BatchProjection<'a> {
 }
 
 fn compile_condition(
-    cond: &ColumnCondition,
+    cond: &ColumnPredicate,
     projection: &mut BatchProjection<'_>,
 ) -> Result<BoundNode> {
-    let usage = ColumnUse::for_predicate(&cond.pred);
+    let usage = ColumnUse::for_predicate(&cond.predicate);
     let (slot, data_type, is_virtual) = projection.bind_slot(&cond.column, usage)?;
     let condition = CompiledCondition::compile_with_semantics(
         &data_type,
-        &cond.pred,
+        &cond.predicate,
         cond.null_allowed,
         cond.semantics,
     )?;
@@ -305,7 +306,7 @@ fn compile_condition(
     } else {
         Some(CompiledCondition::compile(
             &data_type,
-            &Predicate::IsNotNull,
+            &ValuePredicate::IsNotNull,
             false,
         )?)
     };
@@ -401,7 +402,7 @@ fn project_node(
                     path: Vec::new(),
                 },
             };
-            BatchPredicate::Column(Box::new(ColumnPredicate {
+            BatchPredicate::Column(Box::new(BoundColumnPredicate {
                 column,
                 condition,
                 is_not_null,

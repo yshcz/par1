@@ -145,9 +145,9 @@ pub use file::{
     SharedPageIndex, SparsePageIndex,
 };
 pub use filter::{
-    BatchFilter, ColumnCondition, ColumnFilter, ColumnSelector, ColumnStep, CompiledCondition,
-    DynamicCondition, DynamicFilter, DynamicSnapshot, Filter, FilterOrder, FloatCompareMode,
-    Predicate, PredicateSemantics, ScalarValue, StringCompareMode, col, row_group_index,
+    BatchFilter, Collation, ColumnFilter, ColumnPredicate, ColumnSelector, ColumnStep,
+    CompiledCondition, DynamicCondition, DynamicFilter, DynamicSnapshot, Filter, FilterOrder,
+    FloatComparison, PredicateSemantics, ScalarValue, ValuePredicate, col, row_group_index,
     row_number,
 };
 pub use io::{
@@ -195,8 +195,8 @@ const _: () = {
     default::<AdaptiveFeedback>();
     clone::<AdaptiveFeedback>();
     send_sync_static::<AdaptiveFeedback>();
-    default::<FloatCompareMode>();
-    clone::<FloatCompareMode>();
+    default::<FloatComparison>();
+    clone::<FloatComparison>();
     send::<ParquetScan>();
     send::<MetadataLoader<ParquetFile>>();
     send::<MetadataLoader<ParquetFooter>>();
@@ -231,8 +231,8 @@ const _: () = {
     send_sync_static::<DynamicSnapshot>();
     clone::<DynamicSnapshot>();
     send_sync_static::<PredicateSemantics>();
-    send_sync_static::<FloatCompareMode>();
-    send_sync_static::<StringCompareMode>();
+    send_sync_static::<FloatComparison>();
+    send_sync_static::<Collation>();
     send_sync_static::<dyn ColumnFilter>();
     send_sync_static::<dyn BatchFilter>();
     send_sync_static::<dyn DynamicFilter>();

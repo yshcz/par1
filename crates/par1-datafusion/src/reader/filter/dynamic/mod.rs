@@ -14,7 +14,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use par1_arrow::reader::{
-    ColumnSelector, DynamicFilter, DynamicSnapshot, Filter, ParquetFile, Predicate,
+    ColumnSelector, DynamicFilter, DynamicSnapshot, Filter, ParquetFile, ValuePredicate,
 };
 
 use super::compile::ColumnOutcome;
@@ -134,7 +134,7 @@ impl SnapshotCache {
         let next = match outcome {
             ColumnOutcome::AlwaysTrue => DynamicSnapshot::new(generation, None),
             ColumnOutcome::AlwaysFalse => {
-                DynamicSnapshot::new(generation, Some(Predicate::In(Arc::from([]))))
+                DynamicSnapshot::new(generation, Some(ValuePredicate::In(Arc::from([]))))
             }
             ColumnOutcome::Pred {
                 predicate,

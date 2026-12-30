@@ -2269,7 +2269,7 @@ fn parquet_file_from_writer_metadata_avoids_footer_and_page_index_io() {
 
     let filter = Filter::pred(
         ColumnSelector::Name("k".into()),
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(1040), true)),
             upper: Some((ScalarValue::Int64(1070), true)),
         },
@@ -2386,7 +2386,7 @@ fn partial_page_index_provider_fetches_only_missing_kind_and_leaf_once() {
         .with_rows(Rows::row_groups([0, 0, 1]))
         .with_filter(Filter::pred(
             ColumnSelector::Name("k".into()),
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(40), true)),
                 upper: Some((ScalarValue::Int64(1045), true)),
             },
@@ -2768,7 +2768,7 @@ fn sub_reader_failures_and_memory_accounting_in_file_decoder() {
 
     let filter = Filter::pred(
         ColumnSelector::Name("k".into()),
-        Predicate::Eq(ScalarValue::Int64(1042)),
+        ValuePredicate::Eq(ScalarValue::Int64(1042)),
     );
     let baseline: Vec<RecordBatch> = two_rtt_file
         .scan(
@@ -2880,7 +2880,8 @@ fn sub_reader_failures_and_memory_accounting_in_file_decoder() {
 #[test]
 fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
     use par1_arrow::reader::{
-        ColumnSelector, Columns, Filter, FooterMode, Predicate, ScalarValue, ScanOptions, ScanPoll,
+        ColumnSelector, Columns, Filter, FooterMode, ScalarValue, ScanOptions, ScanPoll,
+        ValuePredicate,
     };
     use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, StatisticsLevel, WriteOptions};
 
@@ -2960,7 +2961,7 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
             .with_columns(Columns::names(["c3", "c12"]))
             .with_filter(Filter::pred(
                 ColumnSelector::Name("c0".into()),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(2000), true)),
                     upper: Some((ScalarValue::Int64(3010), true)),
                 },
@@ -3045,7 +3046,7 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
                 .with_columns(Columns::names(["c1"]))
                 .with_filter(Filter::pred(
                     ColumnSelector::Name("c0".into()),
-                    Predicate::Range {
+                    ValuePredicate::Range {
                         lower: Some((ScalarValue::Int64(2005), true)),
                         upper: None,
                     },
@@ -3061,7 +3062,7 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
                 .with_columns(Columns::names(["c1"]))
                 .with_filter(Filter::pred(
                     ColumnSelector::Name("c0".into()),
-                    Predicate::Range {
+                    ValuePredicate::Range {
                         lower: Some((ScalarValue::Int64(2005), true)),
                         upper: None,
                     },
@@ -3144,7 +3145,8 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
 #[test]
 fn lazy_footer_corrupt_unused_column_error_timing() {
     use par1_arrow::reader::{
-        ColumnSelector, Columns, Filter, FooterMode, Predicate, ScalarValue, ScanOptions, ScanPoll,
+        ColumnSelector, Columns, Filter, FooterMode, ScalarValue, ScanOptions, ScanPoll,
+        ValuePredicate,
     };
     use par1_arrow::writer::{ParquetWriter, WriteOptions};
 
@@ -3223,7 +3225,7 @@ fn lazy_footer_corrupt_unused_column_error_timing() {
                 .with_columns(Columns::names(["a"]))
                 .with_filter(Filter::pred(
                     ColumnSelector::Name("bad_lazy_col".into()),
-                    Predicate::Eq(ScalarValue::Int64(999)),
+                    ValuePredicate::Eq(ScalarValue::Int64(999)),
                 )),
         )
         .unwrap();
@@ -3252,7 +3254,7 @@ fn lazy_footer_corrupt_unused_column_error_timing() {
 #[test]
 fn lazy_footer_page_index_preloading_and_lengthless_bloom_filters() {
     use par1_arrow::reader::{
-        ColumnSelector, Columns, FooterMode, Predicate, ScalarValue, ScanOptions,
+        ColumnSelector, Columns, FooterMode, ScalarValue, ScanOptions, ValuePredicate,
     };
     use par1_arrow::writer::{BloomFilterOptions, ParquetWriter, StatisticsLevel, WriteOptions};
 
@@ -3360,7 +3362,7 @@ fn lazy_footer_page_index_preloading_and_lengthless_bloom_filters() {
         .with_columns(Columns::names(["v1"]))
         .with_filter(Filter::pred(
             ColumnSelector::Name("k".into()),
-            Predicate::Eq(ScalarValue::Int64(11)),
+            ValuePredicate::Eq(ScalarValue::Int64(11)),
         ));
     let eager_reader = eager_bf
         .scan(opts.clone())

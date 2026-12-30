@@ -136,7 +136,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         &target,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Int32(-1)),
+        &ValuePredicate::Eq(ScalarValue::Int32(-1)),
         true,
     )
     .unwrap();
@@ -148,7 +148,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         &target,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Int32(-1)),
+        &ValuePredicate::Eq(ScalarValue::Int32(-1)),
         false,
     )
     .unwrap();
@@ -170,10 +170,10 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs = FilterPlan::compile(
         &ctx,
         &[
-            Filter::pred(ColumnSelector::Name("u".into()), Predicate::IsNull),
+            Filter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
             Filter::pred(
                 ColumnSelector::Name("u".into()),
-                Predicate::Eq(ScalarValue::Int32(7)),
+                ValuePredicate::Eq(ScalarValue::Int32(7)),
             )
             .or_null(),
         ],
@@ -189,10 +189,10 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs_contra = FilterPlan::compile(
         &ctx,
         &[
-            Filter::pred(ColumnSelector::Name("u".into()), Predicate::IsNull),
+            Filter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
             Filter::pred(
                 ColumnSelector::Name("u".into()),
-                Predicate::Eq(ScalarValue::Int32(7)),
+                ValuePredicate::Eq(ScalarValue::Int32(7)),
             ),
         ],
         FilterOrder::Adaptive,
@@ -208,7 +208,7 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
         &target,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Int32(7)),
+        &ValuePredicate::Eq(ScalarValue::Int32(7)),
         false,
     )
     .unwrap();
@@ -275,35 +275,35 @@ fn float_sql_semantics_f16_f32_f64() {
         IrType::Float64,
     );
 
-    let eval64 = |pred: Predicate, null_allowed: bool| {
+    let eval64 = |pred: ValuePredicate, null_allowed: bool| {
         let c = compile_pred(&t64, descr.column(2), false, &pred, null_allowed).unwrap();
         bools(&filter_column(&arr64, None, &c).unwrap())
     };
 
     assert_eq!(
-        eval64(Predicate::Eq(ScalarValue::Float64(0.0)), false),
+        eval64(ValuePredicate::Eq(ScalarValue::Float64(0.0)), false),
         vec![true, true, false, false, false]
     );
     assert_eq!(
-        eval64(Predicate::Eq(ScalarValue::Float64(f64::NAN)), false),
+        eval64(ValuePredicate::Eq(ScalarValue::Float64(f64::NAN)), false),
         vec![false, false, false, false, false]
     );
     assert_eq!(
-        eval64(Predicate::Eq(ScalarValue::Float64(f64::NAN)), true),
+        eval64(ValuePredicate::Eq(ScalarValue::Float64(f64::NAN)), true),
         vec![false, false, false, false, true]
     );
     assert_eq!(
-        eval64(Predicate::NotEq(ScalarValue::Float64(5.0)), false),
+        eval64(ValuePredicate::NotEq(ScalarValue::Float64(5.0)), false),
         vec![true, true, true, false, false]
     );
     assert_eq!(
-        eval64(Predicate::NotEq(ScalarValue::Float64(f64::NAN)), false),
+        eval64(ValuePredicate::NotEq(ScalarValue::Float64(f64::NAN)), false),
         vec![true, true, true, true, false]
     );
     // Unbounded Range still rejects NaN!
     assert_eq!(
         eval64(
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: None,
                 upper: None,
             },
@@ -313,7 +313,7 @@ fn float_sql_semantics_f16_f32_f64() {
     );
     assert_eq!(
         eval64(
-            Predicate::In(Arc::from([
+            ValuePredicate::In(Arc::from([
                 ScalarValue::Float64(f64::NAN),
                 ScalarValue::Float64(0.0),
             ])),
@@ -323,7 +323,7 @@ fn float_sql_semantics_f16_f32_f64() {
     );
     assert_eq!(
         eval64(
-            Predicate::NotIn(Arc::from([
+            ValuePredicate::NotIn(Arc::from([
                 ScalarValue::Float64(f64::NAN),
                 ScalarValue::Float64(0.0),
             ])),
@@ -332,11 +332,11 @@ fn float_sql_semantics_f16_f32_f64() {
         vec![false, false, true, true, false]
     );
     assert_eq!(
-        eval64(Predicate::IsNull, false),
+        eval64(ValuePredicate::IsNull, false),
         vec![false, false, false, false, true]
     );
     assert_eq!(
-        eval64(Predicate::IsNotNull, false),
+        eval64(ValuePredicate::IsNotNull, false),
         vec![true, true, true, true, false]
     );
 
@@ -346,7 +346,7 @@ fn float_sql_semantics_f16_f32_f64() {
         &t32,
         descr.column(1),
         false,
-        &Predicate::Eq(ScalarValue::Float64(1.000_000_000_1)),
+        &ValuePredicate::Eq(ScalarValue::Float64(1.000_000_000_1)),
         true,
     )
     .unwrap();
@@ -358,7 +358,7 @@ fn float_sql_semantics_f16_f32_f64() {
         &t16,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Float32(1.0001_f32)),
+        &ValuePredicate::Eq(ScalarValue::Float32(1.0001_f32)),
         false,
     )
     .unwrap();
@@ -368,7 +368,7 @@ fn float_sql_semantics_f16_f32_f64() {
         &t16,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Float32(1.0001_f32)),
+        &ValuePredicate::Eq(ScalarValue::Float32(1.0001_f32)),
         true,
     )
     .unwrap();
@@ -401,7 +401,7 @@ fn float_sql_semantics_f16_f32_f64() {
     ];
 
     for &(lo, hi) in probe_bounds {
-        let pred = Predicate::Range {
+        let pred = ValuePredicate::Range {
             lower: lo.map(|(v, inc)| (ScalarValue::Float64(v), inc)),
             upper: hi.map(|(v, inc)| (ScalarValue::Float64(v), inc)),
         };
@@ -460,7 +460,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_strict,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: None,
             upper: Some((
                 ScalarValue::Bytes(Bytes::from_static("\u{10000}".as_bytes())),
@@ -485,7 +485,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_rep,
         descr.column(0),
         true,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: None,
             upper: Some((
                 ScalarValue::Bytes(Bytes::from_static("\u{10000}".as_bytes())),
@@ -503,7 +503,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_rep,
         descr.column(0),
         true,
-        &Predicate::StartsWith(Bytes::from_static(b"abc")),
+        &ValuePredicate::StartsWith(Bytes::from_static(b"abc")),
         false,
     )
     .unwrap();
@@ -515,7 +515,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_rep,
         descr.column(0),
         true,
-        &Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(
+        &ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
             "\u{FFFD}".as_bytes(),
         ))),
         false,
@@ -531,7 +531,7 @@ fn utf8_replace_disables_order_pruning_and_evals_replaced_values() {
         &t_rep,
         descr.column(0),
         true,
-        &Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"abc"))),
+        &ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"abc"))),
         false,
     )
     .unwrap();
@@ -626,7 +626,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_ba,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Bytes(Bytes::new())),
+        &ValuePredicate::Eq(ScalarValue::Bytes(Bytes::new())),
         false,
     )
     .unwrap();
@@ -654,7 +654,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_ba,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Bytes(Bytes::from_static(&[0x80])), true)),
             upper: Some((ScalarValue::Bytes(Bytes::from_static(&[0x00, 0x80])), false)),
         },
@@ -676,7 +676,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_flba,
         descr.column(1),
         false,
-        &Predicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
+        &ValuePredicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
             &huge.to_be_bytes(),
         ))),
         false,
@@ -698,7 +698,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_32,
         descr.column(2),
         false,
-        &Predicate::Eq(ScalarValue::Bytes(Bytes::new())),
+        &ValuePredicate::Eq(ScalarValue::Bytes(Bytes::new())),
         false,
     )
     .unwrap();
@@ -713,7 +713,7 @@ fn decimals_be_bytes_empty_zero_and_bloom_guard() {
         &t_64,
         descr.column(3),
         false,
-        &Predicate::Eq(ScalarValue::Int128(-1)),
+        &ValuePredicate::Eq(ScalarValue::Int128(-1)),
         false,
     )
     .unwrap();
@@ -783,7 +783,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Int64(-1)),
+        &ValuePredicate::Eq(ScalarValue::Int64(-1)),
         true,
     )
     .unwrap();
@@ -798,7 +798,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Int64(-MS_PER_DAY_I64)),
+        &ValuePredicate::Eq(ScalarValue::Int64(-MS_PER_DAY_I64)),
         false,
     )
     .unwrap();
@@ -820,7 +820,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(-MS_PER_DAY_I64 - 1), true)),
             upper: Some((ScalarValue::Int64(-1), true)),
         },
@@ -844,7 +844,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(-MS_PER_DAY_I64), false)),
             upper: Some((ScalarValue::Int64(MS_PER_DAY_I64), false)),
         },
@@ -868,7 +868,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(1), false)),
             upper: Some((ScalarValue::Int64(MS_PER_DAY_I64 - 1), false)),
         },
@@ -882,7 +882,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_days,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(-MS_PER_DAY_I64 - 1), true)),
             upper: Some((ScalarValue::Int64(1), false)),
         },
@@ -910,7 +910,7 @@ fn date64_from_int32_days_and_int64_ms() {
         &t_i64,
         descr.column(1),
         false,
-        &Predicate::Eq(ScalarValue::Int64(-1)),
+        &ValuePredicate::Eq(ScalarValue::Int64(-1)),
         false,
     )
     .unwrap();
@@ -986,7 +986,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         &t_b,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Bool(true)),
+        &ValuePredicate::Eq(ScalarValue::Bool(true)),
         false,
     )
     .unwrap();
@@ -1001,7 +1001,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         &t_96,
         descr.column(1),
         false,
-        &Predicate::Eq(ScalarValue::Int64(100)),
+        &ValuePredicate::Eq(ScalarValue::Int64(100)),
         false,
     )
     .unwrap();
@@ -1013,7 +1013,7 @@ fn lossy_undefined_and_boolean_pruning_capability_guards() {
         &t_geo,
         descr.column(2),
         false,
-        &Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"\x01\x02"))),
+        &ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"\x01\x02"))),
         false,
     )
     .unwrap();
@@ -1077,14 +1077,14 @@ fn struct_ancestor_null_synthesis_and_non_flat_detection() {
         &t,
         descr.column(0),
         false,
-        &Predicate::Eq(ScalarValue::Int32(0)),
+        &ValuePredicate::Eq(ScalarValue::Int32(0)),
         false,
     )
     .unwrap();
     assert_eq!(bools(&leaf.filter(&eq0).unwrap()), vec![true, false, false]);
 
     // s.x IS NULL -> row 1 is TRUE!
-    let is_null = compile_pred(&t, descr.column(0), false, &Predicate::IsNull, false).unwrap();
+    let is_null = compile_pred(&t, descr.column(0), false, &ValuePredicate::IsNull, false).unwrap();
     assert_eq!(
         bools(&leaf.filter(&is_null).unwrap()),
         vec![false, true, false]
@@ -1154,7 +1154,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
 
     // All three single-column filter variants reject repeated leaves via FilterPlan::compile.
     for filter in [
-        Filter::pred(ColumnSelector::Leaf(0), Predicate::IsNull),
+        Filter::pred(ColumnSelector::Leaf(0), ValuePredicate::IsNull),
         Filter::Column {
             column: ColumnSelector::Leaf(0),
             filter: Arc::new(Mod2Eval {
@@ -1195,8 +1195,8 @@ fn repeated_leaf_and_invalid_targets_rejected() {
         semantics: crate::settings::PredicateSemantics::new(),
     };
     for bad_pred in [
-        Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"hi"))),
-        Predicate::StartsWith(Bytes::from_static(b"hi")),
+        ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"hi"))),
+        ValuePredicate::StartsWith(Bytes::from_static(b"hi")),
     ] {
         let err = FilterPlan::compile(
             &i32_ctx,
@@ -1240,7 +1240,7 @@ impl ColumnFilter for Mod2Eval {
 
 struct StubDynamic {
     gen_num: AtomicU64,
-    pred: Option<Predicate>,
+    pred: Option<ValuePredicate>,
 }
 
 impl DynamicFilter for StubDynamic {
@@ -1303,7 +1303,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         &t_s,
         descr.column(1),
         false,
-        &Predicate::StartsWith(Bytes::from_static(b"al")),
+        &ValuePredicate::StartsWith(Bytes::from_static(b"al")),
         false,
     )
     .unwrap();
@@ -1322,7 +1322,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         vec![true, false, false, false, false]
     );
     let pred_is_null =
-        compile_pred(&t_s, descr.column(1), false, &Predicate::IsNull, false).unwrap();
+        compile_pred(&t_s, descr.column(1), false, &ValuePredicate::IsNull, false).unwrap();
     assert_eq!(
         bools(&filter_column(&dict_arr, Some(ancestor.mask()), &pred_is_null).unwrap()),
         vec![false, false, true, true, true]
@@ -1376,7 +1376,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     // FilterOrder::Fixed MUST preserve Filter::Batch before Filter::Column and DynamicColumn!
     let dyn_source = Arc::new(StubDynamic {
         gen_num: AtomicU64::new(1),
-        pred: Some(Predicate::Eq(ScalarValue::Int32(2))),
+        pred: Some(ValuePredicate::Eq(ScalarValue::Int32(2))),
     });
     let compiled = FilterPlan::compile(
         &ctx,
@@ -1385,7 +1385,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
                 columns: Columns::names(["x"]),
                 filter: Arc::new(batch_ok),
             },
-            Filter::pred(ColumnSelector::Name("x".into()), Predicate::IsNotNull),
+            Filter::pred(ColumnSelector::Name("x".into()), ValuePredicate::IsNotNull),
             Filter::dynamic(
                 ColumnSelector::Name("x".into()),
                 Arc::clone(&dyn_source) as Arc<dyn DynamicFilter>,
@@ -1466,7 +1466,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         vec![true, false, true, false]
     );
     // Dynamic IsNull still passes NULLs!
-    let is_null = DynamicSnapshot::new(1, Some(Predicate::IsNull));
+    let is_null = DynamicSnapshot::new(1, Some(ValuePredicate::IsNull));
     assert_eq!(
         bools(&eval_dynamic_snapshot(&x, dynamic, &is_null).unwrap()),
         vec![false, false, true, false]
@@ -1555,11 +1555,11 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         semantics: crate::settings::PredicateSemantics::new(),
     };
 
-    let cases: &[(&str, Predicate)] = &[
+    let cases: &[(&str, ValuePredicate)] = &[
         // Bool: exclusive `> true` lower is empty, mismatched upper must still fail.
         (
             "b",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Bool(true), false)),
                 upper: Some((ScalarValue::Int32(1), true)),
             },
@@ -1567,7 +1567,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // UInt8: exclusive `> 255` lower is empty, mismatched upper must still fail.
         (
             "u",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Int32(255), false)),
                 upper: Some((ScalarValue::Bool(true), true)),
             },
@@ -1575,14 +1575,14 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // Float16: NaN and `> +inf` lowers must still validate mismatched upper.
         (
             "f16",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Float32(f32::NAN), true)),
                 upper: Some((ScalarValue::Bytes(Bytes::from_static(b"bad")), true)),
             },
         ),
         (
             "f16",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Float64(f64::INFINITY), false)),
                 upper: Some((ScalarValue::Bool(false), true)),
             },
@@ -1590,7 +1590,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // Float32: NaN lower must still validate mismatched upper.
         (
             "f32",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Float32(f32::NAN), true)),
                 upper: Some((ScalarValue::Bool(true), true)),
             },
@@ -1598,14 +1598,14 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // Float64: NaN and `> +inf` lowers must still validate mismatched upper.
         (
             "f64",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Float64(f64::NAN), true)),
                 upper: Some((ScalarValue::Bytes(Bytes::from_static(b"bad")), true)),
             },
         ),
         (
             "f64",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Float64(f64::INFINITY), false)),
                 upper: Some((ScalarValue::Int32(0), true)),
             },
@@ -1613,7 +1613,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         // Decimal: out-of-range lower (> i128::MAX) must still validate mismatched upper.
         (
             "d",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Bytes(Bytes::from(vec![0x01; 33])), true)),
                 upper: Some((ScalarValue::Bool(true), true)),
             },
@@ -1638,7 +1638,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         &t_i,
         descr.column(t_i.leaf),
         false,
-        &Predicate::Eq(ScalarValue::Int32(10)),
+        &ValuePredicate::Eq(ScalarValue::Int32(10)),
         false,
     )
     .unwrap();
@@ -1646,7 +1646,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         &t_i,
         descr.column(t_i.leaf),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Int32(0), true)),
             upper: Some((ScalarValue::Int32(20), true)),
         },
@@ -1722,7 +1722,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &Predicate::Contains(Bytes::new()),
+        &ValuePredicate::Contains(Bytes::new()),
         false,
     )
     .unwrap();
@@ -1732,7 +1732,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &Predicate::NotContains(Bytes::new()),
+        &ValuePredicate::NotContains(Bytes::new()),
         true,
     )
     .unwrap();
@@ -1743,7 +1743,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &Predicate::Like {
+        &ValuePredicate::Like {
             pattern: Bytes::from_static(b"%google%"),
             escape: Some(b'\\'),
             negated: false,
@@ -1765,7 +1765,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &Predicate::Like {
+        &ValuePredicate::Like {
             pattern: Bytes::from_static(b"%google%"),
             escape: Some(b'\\'),
             negated: true,
@@ -1787,7 +1787,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &Predicate::Like {
+        &ValuePredicate::Like {
             pattern: Bytes::from_static(b"abc%"),
             escape: Some(b'\\'),
             negated: false,
@@ -1809,7 +1809,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_s,
         descr.column(t_s.leaf),
         false,
-        &Predicate::Like {
+        &ValuePredicate::Like {
             pattern: Bytes::from_static(b"exact"),
             escape: Some(b'\\'),
             negated: false,
@@ -1832,7 +1832,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_fx,
         descr.column(t_fx.leaf),
         false,
-        &Predicate::Contains(Bytes::from_static(b"12345")),
+        &ValuePredicate::Contains(Bytes::from_static(b"12345")),
         false,
     )
     .unwrap();
@@ -1842,7 +1842,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
         &t_fx,
         descr.column(t_fx.leaf),
         false,
-        &Predicate::NotContains(Bytes::from_static(b"12345")),
+        &ValuePredicate::NotContains(Bytes::from_static(b"12345")),
         false,
     )
     .unwrap();
@@ -1854,7 +1854,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             &t_b,
             descr.column(t_b.leaf),
             false,
-            &Predicate::Like {
+            &ValuePredicate::Like {
                 pattern: Bytes::from_static(b"%\xff_%"),
                 escape: None,
                 negated: false,
@@ -1868,7 +1868,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             &t_s,
             descr.column(t_s.leaf),
             false,
-            &Predicate::Like {
+            &ValuePredicate::Like {
                 pattern: Bytes::from_static(b"%\xff%"),
                 escape: Some(b'\\'),
                 negated: false,
@@ -1882,9 +1882,9 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
 
     // Non-bytes columns reject Contains / NotContains / Like.
     for pred in [
-        Predicate::Contains(Bytes::from_static(b"a")),
-        Predicate::NotContains(Bytes::from_static(b"a")),
-        Predicate::Like {
+        ValuePredicate::Contains(Bytes::from_static(b"a")),
+        ValuePredicate::NotContains(Bytes::from_static(b"a")),
+        ValuePredicate::Like {
             pattern: Bytes::from_static(b"%a%"),
             escape: Some(b'\\'),
             negated: false,
@@ -1904,7 +1904,7 @@ fn contains_and_like_compilation_lowering_and_pruning_capabilities() {
             &t_fx,
             descr.column(t_fx.leaf),
             false,
-            &Predicate::Like {
+            &ValuePredicate::Like {
                 pattern: Bytes::from_static(pattern),
                 escape,
                 negated,
@@ -1991,7 +1991,7 @@ fn null_column_is_null_and_is_not_null_compile_canonically() {
             &target,
             descr.column(0),
             false,
-            &Predicate::IsNull,
+            &ValuePredicate::IsNull,
             null_allowed,
         )
         .unwrap();
@@ -2008,7 +2008,7 @@ fn null_column_is_null_and_is_not_null_compile_canonically() {
         &target,
         descr.column(0),
         false,
-        &Predicate::IsNotNull,
+        &ValuePredicate::IsNotNull,
         false,
     )
     .unwrap();
@@ -2020,8 +2020,14 @@ fn null_column_is_null_and_is_not_null_compile_canonically() {
         vec![false, false, false]
     );
 
-    let is_not_null_true =
-        compile_pred(&target, descr.column(0), false, &Predicate::IsNotNull, true).unwrap();
+    let is_not_null_true = compile_pred(
+        &target,
+        descr.column(0),
+        false,
+        &ValuePredicate::IsNotNull,
+        true,
+    )
+    .unwrap();
     assert_eq!(is_not_null_true.kind, CompiledPredKind::AlwaysTrue);
     assert!(is_not_null_true.is_terminal());
     assert!(is_not_null_true.passes_null());
@@ -2087,7 +2093,7 @@ fn float_and_bytes_predicate_intersection() {
         utf8_replace: false,
         semantics: crate::settings::PredicateSemantics::new(),
     };
-    let compile = |name: &str, pred: Predicate, null_allowed: bool| {
+    let compile = |name: &str, pred: ValuePredicate, null_allowed: bool| {
         let target = resolve_target(&ctx, &ColumnSelector::Name(name.into())).unwrap();
         compile_pred(
             &target,
@@ -2107,7 +2113,7 @@ fn float_and_bytes_predicate_intersection() {
     for null_allowed in [false, true] {
         let ge_neg_inf = compile(
             "f64",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Float64(f64::NEG_INFINITY), true)),
                 upper: None,
             },
@@ -2115,7 +2121,7 @@ fn float_and_bytes_predicate_intersection() {
         );
         let le_pos_inf = compile(
             "f64",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Float64(f64::INFINITY), true)),
             },
@@ -2144,7 +2150,7 @@ fn float_and_bytes_predicate_intersection() {
     // Float64 tightening, signed-zero collapse, empty range, and In ∩ Range.
     let ge_zero = compile(
         "f64",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(-0.0), true)),
             upper: None,
         },
@@ -2152,7 +2158,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     let le_zero = compile(
         "f64",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Float64(0.0), true)),
         },
@@ -2168,7 +2174,7 @@ fn float_and_bytes_predicate_intersection() {
 
     let ge_one = compile(
         "f64",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(1.0), true)),
             upper: None,
         },
@@ -2176,7 +2182,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     let gt_one = compile(
         "f64",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(1.0), false)),
             upper: None,
         },
@@ -2184,7 +2190,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     let le_one = compile(
         "f64",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Float64(1.0), true)),
         },
@@ -2210,7 +2216,7 @@ fn float_and_bytes_predicate_intersection() {
 
     let in_f64 = compile(
         "f64",
-        Predicate::In(Arc::from([
+        ValuePredicate::In(Arc::from([
             ScalarValue::Float64(0.0),
             ScalarValue::Float64(1.0),
             ScalarValue::Float64(2.0),
@@ -2219,7 +2225,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     let range_f64 = compile(
         "f64",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(0.0), false)),
             upper: Some((ScalarValue::Float64(2.0), true)),
         },
@@ -2236,7 +2242,7 @@ fn float_and_bytes_predicate_intersection() {
     // Float32 tightening and Float16 unbounded range preservation.
     let f32_lo = compile(
         "f32",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Float32(1.0), true)),
             upper: None,
         },
@@ -2244,7 +2250,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     let f32_hi = compile(
         "f32",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Float32(2.0), false)),
         },
@@ -2265,7 +2271,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     let f16_unbounded = compile(
         "f16",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: None,
             upper: None,
         },
@@ -2289,7 +2295,7 @@ fn float_and_bytes_predicate_intersection() {
     let bs = |v: &'static [u8]| Bytes::from_static(v);
     let s_ge_b = compile(
         "s",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Bytes(bs(b"b")), true)),
             upper: None,
         },
@@ -2297,7 +2303,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     let s_lt_d = compile(
         "s",
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Bytes(bs(b"d")), false)),
         },
@@ -2315,7 +2321,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     let s_in_a = compile(
         "s",
-        Predicate::In(Arc::from([
+        ValuePredicate::In(Arc::from([
             ScalarValue::Bytes(bs(b"a")),
             ScalarValue::Bytes(bs(b"b")),
             ScalarValue::Bytes(bs(b"c")),
@@ -2324,7 +2330,7 @@ fn float_and_bytes_predicate_intersection() {
     );
     let s_in_b = compile(
         "s",
-        Predicate::In(Arc::from([
+        ValuePredicate::In(Arc::from([
             ScalarValue::Bytes(bs(b"b")),
             ScalarValue::Bytes(bs(b"c")),
             ScalarValue::Bytes(bs(b"d")),
@@ -2346,7 +2352,7 @@ fn float_and_bytes_predicate_intersection() {
     ] {
         let fx_lo = compile(
             "fx",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Bytes(bs(b"ab")), true)),
                 upper: None,
             },
@@ -2354,7 +2360,7 @@ fn float_and_bytes_predicate_intersection() {
         );
         let fx_hi = compile(
             "fx",
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Bytes(bs(b"ab")), true)),
             },
@@ -2372,8 +2378,8 @@ fn column_condition_converts_to_filter() {
         Filter::Pred(cond) => {
             assert_eq!(cond.column, ColumnSelector::Name("age".into()));
             assert_eq!(
-                cond.pred,
-                Predicate::Range {
+                cond.predicate,
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(18), true)),
                     upper: None,
                 }
@@ -2465,27 +2471,27 @@ fn interval_filter_compilation_and_evaluation() {
     let one_day_le = Bytes::copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
     let two_days_le = Bytes::copy_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
     let value_preds = [
-        Predicate::Eq(ScalarValue::Bytes(one_day_le.clone())),
-        Predicate::NotEq(ScalarValue::Bytes(one_day_le.clone())),
-        Predicate::Range {
+        ValuePredicate::Eq(ScalarValue::Bytes(one_day_le.clone())),
+        ValuePredicate::NotEq(ScalarValue::Bytes(one_day_le.clone())),
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Bytes(one_day_le.clone()), false)),
             upper: None,
         },
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Bytes(one_day_le.clone()), true)),
             upper: Some((ScalarValue::Bytes(two_days_le.clone()), true)),
         },
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Bytes(one_day_le.clone()), false)),
         },
-        Predicate::In(Arc::from([ScalarValue::Bytes(one_day_le.clone())])),
-        Predicate::NotIn(Arc::from([ScalarValue::Bytes(one_day_le.clone())])),
-        Predicate::StartsWith(Bytes::from_static(&[1, 0])),
-        Predicate::EndsWith(Bytes::from_static(&[0, 0])),
-        Predicate::Contains(Bytes::from_static(&[1])),
-        Predicate::NotContains(Bytes::from_static(&[1])),
-        Predicate::Like {
+        ValuePredicate::In(Arc::from([ScalarValue::Bytes(one_day_le.clone())])),
+        ValuePredicate::NotIn(Arc::from([ScalarValue::Bytes(one_day_le.clone())])),
+        ValuePredicate::StartsWith(Bytes::from_static(&[1, 0])),
+        ValuePredicate::EndsWith(Bytes::from_static(&[0, 0])),
+        ValuePredicate::Contains(Bytes::from_static(&[1])),
+        ValuePredicate::NotContains(Bytes::from_static(&[1])),
+        ValuePredicate::Like {
             pattern: Bytes::from_static(b"%"),
             escape: None,
             negated: false,
@@ -2510,7 +2516,7 @@ fn interval_filter_compilation_and_evaluation() {
             &target,
             descr.column(leaf_idx),
             false,
-            &Predicate::IsNull,
+            &ValuePredicate::IsNull,
             false,
         )
         .unwrap();
@@ -2519,7 +2525,7 @@ fn interval_filter_compilation_and_evaluation() {
             &target,
             descr.column(leaf_idx),
             false,
-            &Predicate::IsNotNull,
+            &ValuePredicate::IsNotNull,
             false,
         )
         .unwrap();
@@ -2550,9 +2556,22 @@ fn interval_filter_compilation_and_evaluation() {
         IrType::Interval(IntervalUnit::DayTime),
     );
     let t_dt = resolve_target(&ctx, &ColumnSelector::Name("iv_dt".into())).unwrap();
-    let dt_null = compile_pred(&t_dt, descr.column(0), false, &Predicate::IsNull, false).unwrap();
-    let dt_not_null =
-        compile_pred(&t_dt, descr.column(0), false, &Predicate::IsNotNull, false).unwrap();
+    let dt_null = compile_pred(
+        &t_dt,
+        descr.column(0),
+        false,
+        &ValuePredicate::IsNull,
+        false,
+    )
+    .unwrap();
+    let dt_not_null = compile_pred(
+        &t_dt,
+        descr.column(0),
+        false,
+        &ValuePredicate::IsNotNull,
+        false,
+    )
+    .unwrap();
     assert_eq!(
         bools(&filter_column(&dt_col, None, &dt_null).unwrap()),
         vec![false, false, false, false, true]
@@ -2586,7 +2605,7 @@ fn interval_filter_compilation_and_evaluation() {
         &t_ym,
         descr.column(3),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Int32(1), false)),
             upper: None,
         },
@@ -2681,7 +2700,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
             &t_ms,
             descr.column(0),
             false,
-            &Predicate::Eq(mid_leap.clone()),
+            &ValuePredicate::Eq(mid_leap.clone()),
             false,
         )
         .unwrap()
@@ -2693,7 +2712,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
             &t_ms,
             descr.column(0),
             false,
-            &Predicate::Eq(mid_leap.clone()),
+            &ValuePredicate::Eq(mid_leap.clone()),
             true,
         )
         .unwrap()
@@ -2705,7 +2724,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
             &t_ms,
             descr.column(0),
             false,
-            &Predicate::NotEq(mid_leap.clone()),
+            &ValuePredicate::NotEq(mid_leap.clone()),
             false,
         )
         .unwrap()
@@ -2716,7 +2735,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         &t_ms,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: None,
             upper: Some((mid_leap.clone(), false)),
         },
@@ -2727,7 +2746,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         &t_ms,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: None,
             upper: Some((mid_leap.clone(), true)),
         },
@@ -2738,7 +2757,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         &t_ms,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((mid_leap.clone(), false)),
             upper: None,
         },
@@ -2749,7 +2768,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         &t_ms,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((mid_leap.clone(), true)),
             upper: None,
         },
@@ -2787,7 +2806,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
         &t_ms,
         descr.column(0),
         false,
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((mid_leap.clone(), true)),
             upper: Some((mid_leap.clone(), true)),
         },
@@ -2859,7 +2878,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
                 &target,
                 descr.column(leaf_idx),
                 false,
-                &Predicate::Eq(leap_min.clone()),
+                &ValuePredicate::Eq(leap_min.clone()),
                 false,
             )
             .unwrap()
@@ -2871,7 +2890,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
                 &target,
                 descr.column(leaf_idx),
                 false,
-                &Predicate::Range {
+                &ValuePredicate::Range {
                     lower: None,
                     upper: Some((leap_min, true)),
                 },
@@ -2886,7 +2905,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
                 &target,
                 descr.column(leaf_idx),
                 false,
-                &Predicate::Range {
+                &ValuePredicate::Range {
                     lower: Some((leap_max.clone(), true)),
                     upper: None,
                 },
@@ -2901,7 +2920,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
                 &target,
                 descr.column(leaf_idx),
                 false,
-                &Predicate::Range {
+                &ValuePredicate::Range {
                     lower: None,
                     upper: Some((leap_max, true)),
                 },
@@ -2957,7 +2976,7 @@ fn leap_second_scalars_compile_exact_bounds_and_reject_mismatches() {
             target,
             descr.column(leaf_idx),
             false,
-            &Predicate::Eq(scalar),
+            &ValuePredicate::Eq(scalar),
             false,
         )
         .unwrap_err();
@@ -3551,7 +3570,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
 fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     // Int64 with NULLs and null_allowed = false vs true.
     let col_i64 = lanes(&[Some(10i64), None, Some(25), Some(30)], IrType::Int64);
-    let pred = Predicate::Range {
+    let pred = ValuePredicate::Range {
         lower: Some((ScalarValue::Int64(20), true)),
         upper: None,
     };
@@ -3593,7 +3612,7 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     };
     let dict_cond = CompiledCondition::compile(
         &dict_ty,
-        &Predicate::StartsWith(Bytes::from_static(b"Se")),
+        &ValuePredicate::StartsWith(Bytes::from_static(b"Se")),
         false,
     )
     .unwrap();
@@ -3609,7 +3628,7 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     );
     let d64_cond = CompiledCondition::compile(
         &IrType::Date64,
-        &Predicate::Eq(ScalarValue::Int64(1)),
+        &ValuePredicate::Eq(ScalarValue::Int64(1)),
         false,
     )
     .unwrap();
@@ -3621,9 +3640,12 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     // Decimal128 equality.
     let dec_ty = IrType::Decimal128(10, 2);
     let dec_col = lanes(&[Some(100i128), None, Some(250i128)], dec_ty.clone());
-    let dec_cond =
-        CompiledCondition::compile(&dec_ty, &Predicate::Eq(ScalarValue::Int128(250)), false)
-            .unwrap();
+    let dec_cond = CompiledCondition::compile(
+        &dec_ty,
+        &ValuePredicate::Eq(ScalarValue::Int128(250)),
+        false,
+    )
+    .unwrap();
     assert_eq!(
         bools(&dec_cond.evaluate(&dec_col, None).unwrap()),
         vec![false, false, true]
@@ -3634,26 +3656,28 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     let child = lanes(&[Some(1i32), Some(2), Some(3)], IrType::Int32);
     let struct_validity = Validity::from_bit_buf(bits([true, false, true]));
     let struct_col = IrColumn::from_struct(vec![child], 0, 3, struct_validity).unwrap();
-    let is_null = CompiledCondition::compile(&struct_ty, &Predicate::IsNull, false).unwrap();
+    let is_null = CompiledCondition::compile(&struct_ty, &ValuePredicate::IsNull, false).unwrap();
     assert!(is_null.passes_null());
     assert_eq!(
         bools(&is_null.evaluate(&struct_col, None).unwrap()),
         vec![false, true, false]
     );
-    let is_null_allowed = CompiledCondition::compile(&struct_ty, &Predicate::IsNull, true).unwrap();
+    let is_null_allowed =
+        CompiledCondition::compile(&struct_ty, &ValuePredicate::IsNull, true).unwrap();
     assert!(is_null_allowed.passes_null());
     assert_eq!(
         bools(&is_null_allowed.evaluate(&struct_col, None).unwrap()),
         vec![false, true, false]
     );
-    let is_not_null = CompiledCondition::compile(&struct_ty, &Predicate::IsNotNull, false).unwrap();
+    let is_not_null =
+        CompiledCondition::compile(&struct_ty, &ValuePredicate::IsNotNull, false).unwrap();
     assert!(!is_not_null.passes_null());
     assert_eq!(
         bools(&is_not_null.evaluate(&struct_col, None).unwrap()),
         vec![true, false, true]
     );
     let is_not_null_allowed =
-        CompiledCondition::compile(&struct_ty, &Predicate::IsNotNull, true).unwrap();
+        CompiledCondition::compile(&struct_ty, &ValuePredicate::IsNotNull, true).unwrap();
     assert!(is_not_null_allowed.passes_null());
     assert_eq!(
         bools(&is_not_null_allowed.evaluate(&struct_col, None).unwrap()),
@@ -3664,7 +3688,7 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     let null_col = IrColumn::from_null(3);
     assert_eq!(
         bools(
-            &CompiledCondition::compile(&IrType::Null, &Predicate::IsNull, false)
+            &CompiledCondition::compile(&IrType::Null, &ValuePredicate::IsNull, false)
                 .unwrap()
                 .evaluate(&null_col, None)
                 .unwrap()
@@ -3673,7 +3697,7 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     );
     assert_eq!(
         bools(
-            &CompiledCondition::compile(&IrType::Null, &Predicate::IsNotNull, false)
+            &CompiledCondition::compile(&IrType::Null, &ValuePredicate::IsNotNull, false)
                 .unwrap()
                 .evaluate(&null_col, None)
                 .unwrap()
@@ -3682,7 +3706,7 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     );
     assert_eq!(
         bools(
-            &CompiledCondition::compile(&IrType::Null, &Predicate::IsNotNull, true)
+            &CompiledCondition::compile(&IrType::Null, &ValuePredicate::IsNotNull, true)
                 .unwrap()
                 .evaluate(&null_col, None)
                 .unwrap()
@@ -3691,9 +3715,12 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     );
 
     let i8_col = lanes(&[Some(1i8), None, Some(2)], IrType::Int8);
-    let ood_or_null =
-        CompiledCondition::compile(&IrType::Int8, &Predicate::Eq(ScalarValue::Int32(999)), true)
-            .unwrap();
+    let ood_or_null = CompiledCondition::compile(
+        &IrType::Int8,
+        &ValuePredicate::Eq(ScalarValue::Int32(999)),
+        true,
+    )
+    .unwrap();
     assert!(ood_or_null.passes_null());
     let ancestor3 = bits([true, true, false]);
     assert_eq!(
@@ -3743,7 +3770,7 @@ fn compiled_condition_rejects_mismatched_types_and_lengths() {
     // Incompatible predicate scalar for column type.
     let err = CompiledCondition::compile(
         &IrType::Int32,
-        &Predicate::StartsWith(Bytes::from_static(b"a")),
+        &ValuePredicate::StartsWith(Bytes::from_static(b"a")),
         false,
     )
     .unwrap_err();
@@ -3751,22 +3778,29 @@ fn compiled_condition_rejects_mismatched_types_and_lengths() {
 
     // Non-nullability predicate on nested struct or DayTime interval type.
     let struct_ty = IrType::Struct(Box::new([IrField::new("x", IrType::Int32, true)]));
-    let err = CompiledCondition::compile(&struct_ty, &Predicate::Eq(ScalarValue::Int32(1)), false)
-        .unwrap_err();
+    let err = CompiledCondition::compile(
+        &struct_ty,
+        &ValuePredicate::Eq(ScalarValue::Int32(1)),
+        false,
+    )
+    .unwrap_err();
     assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
 
     let err = CompiledCondition::compile(
         &IrType::Interval(IntervalUnit::DayTime),
-        &Predicate::Eq(ScalarValue::Int32(1)),
+        &ValuePredicate::Eq(ScalarValue::Int32(1)),
         false,
     )
     .unwrap_err();
     assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
 
     // Mismatched column layout at evaluation time.
-    let i64_cond =
-        CompiledCondition::compile(&IrType::Int64, &Predicate::Eq(ScalarValue::Int64(1)), false)
-            .unwrap();
+    let i64_cond = CompiledCondition::compile(
+        &IrType::Int64,
+        &ValuePredicate::Eq(ScalarValue::Int64(1)),
+        false,
+    )
+    .unwrap();
     let utf8_col = strings(&[Some("a")]);
     assert!(i64_cond.evaluate(&utf8_col, None).is_err());
 
@@ -3856,7 +3890,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         &t_geom,
         descr.column(0),
         false,
-        &Predicate::BboxIntersects(q1),
+        &ValuePredicate::BboxIntersects(q1),
         false,
     )
     .unwrap();
@@ -3884,7 +3918,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         &t_geog,
         descr.column(1),
         false,
-        &Predicate::BboxIntersects(q1),
+        &ValuePredicate::BboxIntersects(q1),
         false,
     )
     .unwrap();
@@ -3912,7 +3946,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         &t_bin,
         descr.column(2),
         false,
-        &Predicate::BboxIntersects(q1),
+        &ValuePredicate::BboxIntersects(q1),
         false,
     )
     .unwrap_err();
@@ -3933,7 +3967,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         &t_bin_geom,
         descr.column(2),
         false,
-        &Predicate::BboxIntersects(q1),
+        &ValuePredicate::BboxIntersects(q1),
         false,
     )
     .unwrap();
@@ -3955,7 +3989,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         &t_bin_geog,
         descr.column(2),
         false,
-        &Predicate::BboxIntersects(q1),
+        &ValuePredicate::BboxIntersects(q1),
         false,
     )
     .unwrap();
@@ -3979,7 +4013,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         &t_geog_plain,
         descr.column(1),
         false,
-        &Predicate::BboxIntersects(q1),
+        &ValuePredicate::BboxIntersects(q1),
         false,
     )
     .unwrap();
@@ -4002,7 +4036,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
             &target,
             descr.column(col_idx),
             false,
-            &Predicate::BboxIntersects(q1),
+            &ValuePredicate::BboxIntersects(q1),
             false,
         )
         .unwrap_err();
@@ -4025,7 +4059,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
             &t_geom,
             descr.column(0),
             false,
-            &Predicate::BboxIntersects(bad),
+            &ValuePredicate::BboxIntersects(bad),
             false,
         )
         .unwrap_err();
@@ -4040,7 +4074,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         &t_geom,
         descr.column(0),
         false,
-        &Predicate::BboxIntersects(q2),
+        &ValuePredicate::BboxIntersects(q2),
         false,
     )
     .unwrap();
@@ -4051,7 +4085,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         &t_geom,
         descr.column(0),
         false,
-        &Predicate::BboxIntersects(q1),
+        &ValuePredicate::BboxIntersects(q1),
         true,
     )
     .unwrap();
@@ -4059,7 +4093,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         &t_geom,
         descr.column(0),
         false,
-        &Predicate::IsNotNull,
+        &ValuePredicate::IsNotNull,
         false,
     )
     .unwrap();
@@ -4067,7 +4101,14 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
     assert!(!folded.passes_null());
     assert!(folded.caps.geo_bbox);
 
-    let is_null = compile_pred(&t_geom, descr.column(0), false, &Predicate::IsNull, false).unwrap();
+    let is_null = compile_pred(
+        &t_geom,
+        descr.column(0),
+        false,
+        &ValuePredicate::IsNull,
+        false,
+    )
+    .unwrap();
     assert_eq!(
         c_geom.intersect(&is_null).unwrap().kind,
         CompiledPredKind::AlwaysFalse
@@ -4130,7 +4171,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(0),
         false,
         FloatOrder::TotalOrder.semantics(),
-        &Predicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
+        &ValuePredicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
             &f16_snan.to_le_bytes(),
         ))),
         false,
@@ -4154,7 +4195,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(1),
         false,
         FloatOrder::TotalOrder.semantics(),
-        &Predicate::Eq(ScalarValue::Float32(f32_snan)),
+        &ValuePredicate::Eq(ScalarValue::Float32(f32_snan)),
         false,
     )
     .unwrap();
@@ -4178,7 +4219,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(1),
         false,
         FloatOrder::TotalOrder.semantics(),
-        &Predicate::In(Arc::from([
+        &ValuePredicate::In(Arc::from([
             ScalarValue::Float32(f32_qnan2),
             ScalarValue::Float32(-0.0),
             ScalarValue::Float32(f32_qnan1),
@@ -4220,7 +4261,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
             descr.column(2),
             false,
             mode.semantics(),
-            &Predicate::Eq(ScalarValue::Float64(-0.0)),
+            &ValuePredicate::Eq(ScalarValue::Float64(-0.0)),
             false,
         )
         .unwrap();
@@ -4236,7 +4277,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::NanGreatest.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(f64_qnan1), false)),
             upper: None,
         },
@@ -4250,7 +4291,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::NanGreatest.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Float64(f64_neg_nan), true)),
         },
@@ -4264,7 +4305,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::NanGreatest.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(f64_neg_nan), true)),
             upper: None,
         },
@@ -4285,7 +4326,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::NanGreatest.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(f64::INFINITY), false)),
             upper: None,
         },
@@ -4305,7 +4346,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::NanGreatest.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Float64(f64_qnan1), false)),
         },
@@ -4327,7 +4368,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::NanGreatest.semantics(),
-        &Predicate::In(Arc::from([
+        &ValuePredicate::In(Arc::from([
             ScalarValue::Float64(f64_qnan1),
             ScalarValue::Float64(f64_neg_nan),
             ScalarValue::Float64(f64_snan),
@@ -4349,7 +4390,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::NanGreatest.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(0.0), true)),
             upper: None,
         },
@@ -4378,7 +4419,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::TotalOrder.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(f64::INFINITY), false)),
             upper: None,
         },
@@ -4404,7 +4445,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::TotalOrder.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Float64(f64::NEG_INFINITY), false)),
         },
@@ -4430,7 +4471,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::TotalOrder.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(f64::NEG_INFINITY), true)),
             upper: None,
         },
@@ -4442,7 +4483,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::TotalOrder.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Float64(f64::INFINITY), true)),
         },
@@ -4468,7 +4509,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         descr.column(2),
         false,
         FloatOrder::TotalOrder.semantics(),
-        &Predicate::Range {
+        &ValuePredicate::Range {
             lower: None,
             upper: None,
         },
@@ -4498,7 +4539,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         None,
     )
     .unwrap();
-    let eval32 = |mode: FloatOrder, pred: Predicate| -> Vec<bool> {
+    let eval32 = |mode: FloatOrder, pred: ValuePredicate| -> Vec<bool> {
         let compiled = compile_pred_with_semantics(
             &t32,
             descr.column(1),
@@ -4514,7 +4555,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
 
     // f32 <= 1e38: Ieee excludes all NaNs; TotalOrder keeps -NaN and excludes +NaNs;
     // NanGreatest excludes all NaNs.
-    let le_big32 = Predicate::Range {
+    let le_big32 = ValuePredicate::Range {
         lower: None,
         upper: Some((ScalarValue::Float32(1e38), true)),
     };
@@ -4541,14 +4582,14 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     assert_eq!(
         eval32(
             FloatOrder::Ieee,
-            Predicate::Eq(ScalarValue::Float32(f32_qnan1))
+            ValuePredicate::Eq(ScalarValue::Float32(f32_qnan1))
         ),
         vec![false; 10]
     );
     assert_eq!(
         eval32(
             FloatOrder::TotalOrder,
-            Predicate::Eq(ScalarValue::Float32(f32_qnan1))
+            ValuePredicate::Eq(ScalarValue::Float32(f32_qnan1))
         ),
         vec![
             false, false, false, false, false, false, false, false, true, false
@@ -4557,7 +4598,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     assert_eq!(
         eval32(
             FloatOrder::NanGreatest,
-            Predicate::Eq(ScalarValue::Float32(f32_qnan1))
+            ValuePredicate::Eq(ScalarValue::Float32(f32_qnan1))
         ),
         vec![
             true, false, false, false, false, false, false, true, true, true
@@ -4571,7 +4612,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         FloatOrder::NanGreatest,
     ] {
         assert_eq!(
-            eval32(mode, Predicate::Eq(ScalarValue::Float32(0.0))),
+            eval32(mode, ValuePredicate::Eq(ScalarValue::Float32(0.0))),
             vec![
                 false, false, false, true, true, false, false, false, false, false
             ],
@@ -4589,7 +4630,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         None,
     )
     .unwrap();
-    let eval64 = |mode: FloatOrder, pred: Predicate| -> Vec<bool> {
+    let eval64 = |mode: FloatOrder, pred: ValuePredicate| -> Vec<bool> {
         let compiled = compile_pred_with_semantics(
             &t64,
             descr.column(2),
@@ -4602,7 +4643,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         let mask = filter_column(&col64, None, &compiled).unwrap();
         (0..vals64.len()).map(|i| mask.mask().is_valid(i)).collect()
     };
-    let le_1e308 = Predicate::Range {
+    let le_1e308 = ValuePredicate::Range {
         lower: None,
         upper: Some((ScalarValue::Float64(1e308), true)),
     };
@@ -4621,14 +4662,14 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     assert_eq!(
         eval64(
             FloatOrder::TotalOrder,
-            Predicate::Eq(ScalarValue::Float64(f64_qnan1))
+            ValuePredicate::Eq(ScalarValue::Float64(f64_qnan1))
         ),
         vec![false, true, false, false, false, false]
     );
     assert_eq!(
         eval64(
             FloatOrder::NanGreatest,
-            Predicate::Eq(ScalarValue::Float64(f64_qnan1))
+            ValuePredicate::Eq(ScalarValue::Float64(f64_qnan1))
         ),
         vec![false, true, true, true, false, false]
     );
@@ -4657,45 +4698,45 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
             FloatOrder::Ieee => unreachable!(),
         }
     };
-    let f16_probes: Vec<Predicate> = vec![
-        Predicate::Eq(f16_scalar(F16::NEG_ZERO)),
-        Predicate::Eq(f16_scalar(f16_snan)),
-        Predicate::Eq(f16_scalar(f16_qnan1)),
-        Predicate::NotEq(f16_scalar(f16_qnan1)),
-        Predicate::In(Arc::from([
+    let f16_probes: Vec<ValuePredicate> = vec![
+        ValuePredicate::Eq(f16_scalar(F16::NEG_ZERO)),
+        ValuePredicate::Eq(f16_scalar(f16_snan)),
+        ValuePredicate::Eq(f16_scalar(f16_qnan1)),
+        ValuePredicate::NotEq(f16_scalar(f16_qnan1)),
+        ValuePredicate::In(Arc::from([
             f16_scalar(F16::ZERO),
             f16_scalar(f16_neg_nan),
             f16_scalar(f16_qnan1),
         ])),
-        Predicate::NotIn(Arc::from([
+        ValuePredicate::NotIn(Arc::from([
             f16_scalar(F16::NEG_ZERO),
             f16_scalar(f16_qnan2),
         ])),
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((f16_scalar(F16::INFINITY), false)),
             upper: None,
         },
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: None,
             upper: Some((f16_scalar(F16::NEG_INFINITY), false)),
         },
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((f16_scalar(F16::NEG_INFINITY), true)),
             upper: Some((f16_scalar(F16::INFINITY), true)),
         },
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: None,
             upper: Some((f16_scalar(F16::from_f64(10.0)), true)),
         },
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((f16_scalar(F16::from_f64(10.0)), false)),
             upper: None,
         },
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((f16_scalar(f16_neg_nan), true)),
             upper: Some((f16_scalar(f16_qnan1), false)),
         },
-        Predicate::Range {
+        ValuePredicate::Range {
             lower: Some((ScalarValue::Float64(1.0001), true)),
             upper: Some((ScalarValue::Float64(2.001), false)),
         },
@@ -4714,27 +4755,27 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
             let actual = filter_column(&all_f16_arr, None, &compiled).unwrap();
             for (i, &v) in all_f16.iter().enumerate() {
                 let expected = match pred {
-                    Predicate::Eq(ScalarValue::Bytes(b)) => {
+                    ValuePredicate::Eq(ScalarValue::Bytes(b)) => {
                         let rhs = F16::from_le_bytes([b[0], b[1]]);
                         f16_ref_cmp(v, rhs, mode).is_eq()
                     }
-                    Predicate::NotEq(ScalarValue::Bytes(b)) => {
+                    ValuePredicate::NotEq(ScalarValue::Bytes(b)) => {
                         let rhs = F16::from_le_bytes([b[0], b[1]]);
                         !f16_ref_cmp(v, rhs, mode).is_eq()
                     }
-                    Predicate::In(vs) => vs.iter().any(|s| {
+                    ValuePredicate::In(vs) => vs.iter().any(|s| {
                         let ScalarValue::Bytes(b) = s else {
                             unreachable!()
                         };
                         f16_ref_cmp(v, F16::from_le_bytes([b[0], b[1]]), mode).is_eq()
                     }),
-                    Predicate::NotIn(vs) => vs.iter().all(|s| {
+                    ValuePredicate::NotIn(vs) => vs.iter().all(|s| {
                         let ScalarValue::Bytes(b) = s else {
                             unreachable!()
                         };
                         !f16_ref_cmp(v, F16::from_le_bytes([b[0], b[1]]), mode).is_eq()
                     }),
-                    Predicate::Range { lower, upper } => {
+                    ValuePredicate::Range { lower, upper } => {
                         let lo_ok = match lower {
                             None => true,
                             Some((ScalarValue::Bytes(b), inc)) => {

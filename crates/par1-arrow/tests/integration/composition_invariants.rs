@@ -40,8 +40,8 @@ use par1_arrow::convert::{batch_to_arrow, schema_to_arrow};
 use par1_arrow::reader::{
     ArrayFilter, AsyncReadAt, ColumnSelector, Columns, DynamicFilter, FetchPolicy, Filter,
     FilterOrder, FooterMode, GroupRows, IoFuture, IoHints, OpenOptions, PageIndexPolicy,
-    ParquetFile, ParquetScan, Predicate, PruningOptions, RangeKind, ReadAt, RowGroupIndex,
-    RowNumber, Rows, ScalarValue, ScanOptions, ScanPoll, SchemaOptions, VirtualColumn, col,
+    ParquetFile, ParquetScan, PruningOptions, RangeKind, ReadAt, RowGroupIndex, RowNumber, Rows,
+    ScalarValue, ScanOptions, ScanPoll, SchemaOptions, ValuePredicate, VirtualColumn, col,
     is_virtual_column, row_group_index, row_number,
 };
 use par1_ir::bitmap::BitBuilder;
@@ -1009,12 +1009,12 @@ fn build_rich_metadata_fixture(skip_arrow_metadata: bool, include_field_ids: boo
 // ============================================================================
 
 struct StaticDynamicFilter {
-    pred: Option<Predicate>,
+    pred: Option<ValuePredicate>,
     generation: AtomicU64,
 }
 
 impl StaticDynamicFilter {
-    fn new(pred: Option<Predicate>) -> Arc<Self> {
+    fn new(pred: Option<ValuePredicate>) -> Arc<Self> {
         Arc::new(Self {
             pred,
             generation: AtomicU64::new(1),
@@ -1120,11 +1120,11 @@ impl par1_reader::BatchFilter for NativeIdPlusRnBatchFilter {
 #[test]
 fn plan_mutation_equivalence_arrow_and_native() {
     let fixture = build_matrix_fixture(&[17, 0, 23, 19, 15]);
-    let dyn_rn = StaticDynamicFilter::new(Some(Predicate::Range {
+    let dyn_rn = StaticDynamicFilter::new(Some(ValuePredicate::Range {
         lower: Some((ScalarValue::Int64(10), true)),
         upper: Some((ScalarValue::Int64(65), true)),
     }));
-    let dyn_rg = StaticDynamicFilter::new(Some(Predicate::In(
+    let dyn_rg = StaticDynamicFilter::new(Some(ValuePredicate::In(
         vec![
             ScalarValue::Int64(0),
             ScalarValue::Int64(2),
@@ -2757,7 +2757,7 @@ impl RefFilter {
             Self::NamedVirtualGe { name, bound, .. } => col(name.as_str()).ge(*bound).into(),
             Self::DynamicRowNum(bounds) => Filter::dynamic(
                 row_number(),
-                StaticDynamicFilter::new(bounds.map(|(lo, hi)| Predicate::Range {
+                StaticDynamicFilter::new(bounds.map(|(lo, hi)| ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(lo), true)),
                     upper: Some((ScalarValue::Int64(hi), true)),
                 })) as Arc<dyn DynamicFilter>,
@@ -2824,7 +2824,7 @@ impl RefFilter {
             Self::NamedVirtualGe { name, bound, .. } => col(name.as_str()).ge(*bound).into(),
             Self::DynamicRowNum(bounds) => par1_reader::Filter::dynamic(
                 row_number(),
-                StaticDynamicFilter::new(bounds.map(|(lo, hi)| Predicate::Range {
+                StaticDynamicFilter::new(bounds.map(|(lo, hi)| ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(lo), true)),
                     upper: Some((ScalarValue::Int64(hi), true)),
                 })) as Arc<dyn DynamicFilter>,
@@ -4288,7 +4288,7 @@ fn seeded_randomized_differential_matrix() {
     // exclusion mask, physical + virtual + dynamic + opaque filters, and
     // FilterFirst.
     let del_bits: Vec<bool> = (0..total).map(|i| i % 7 == 2).collect();
-    let shared_dyn = StaticDynamicFilter::new(Some(Predicate::Range {
+    let shared_dyn = StaticDynamicFilter::new(Some(ValuePredicate::Range {
         lower: Some((ScalarValue::Int64(5), true)),
         upper: Some((ScalarValue::Int64(68), true)),
     }));

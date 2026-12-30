@@ -12,10 +12,10 @@ use std::cmp::Ordering;
 
 use par1_format::errors::{ParquetError, Result};
 
-use super::super::{Predicate, ScalarValue};
+use super::super::{ScalarValue, ValuePredicate};
 use super::bound::{bind_bound, string_pred_invalid};
 use super::{CompiledPredKind, F16, FloatPred, TypedPred};
-use crate::settings::FloatCompareMode;
+use crate::settings::FloatComparison;
 
 /// The order used by binding, pruning, and evaluation. Resolve the public
 /// mode once so all execution paths must handle every supported order.
@@ -38,14 +38,14 @@ impl FloatOrder {
     }
 }
 
-impl TryFrom<FloatCompareMode> for FloatOrder {
+impl TryFrom<FloatComparison> for FloatOrder {
     type Error = ParquetError;
 
-    fn try_from(mode: FloatCompareMode) -> Result<Self> {
+    fn try_from(mode: FloatComparison) -> Result<Self> {
         match mode {
-            FloatCompareMode::Ieee => Ok(Self::Ieee),
-            FloatCompareMode::TotalOrder => Ok(Self::TotalOrder),
-            FloatCompareMode::NanGreatest => Ok(Self::NanGreatest),
+            FloatComparison::Ieee => Ok(Self::Ieee),
+            FloatComparison::TotalOrder => Ok(Self::TotalOrder),
+            FloatComparison::NanGreatest => Ok(Self::NanGreatest),
             _ => Err(ParquetError::invalid_input_fmt(format_args!(
                 "Unsupported floating-point comparison mode {mode:?}"
             ))),
@@ -56,10 +56,10 @@ impl TryFrom<FloatCompareMode> for FloatOrder {
 #[cfg(test)]
 impl FloatOrder {
     pub(crate) fn semantics(self) -> crate::PredicateSemantics {
-        crate::PredicateSemantics::new().with_float_compare_mode(match self {
-            Self::Ieee => FloatCompareMode::Ieee,
-            Self::TotalOrder => FloatCompareMode::TotalOrder,
-            Self::NanGreatest => FloatCompareMode::NanGreatest,
+        crate::PredicateSemantics::new().with_float_comparison(match self {
+            Self::Ieee => FloatComparison::Ieee,
+            Self::TotalOrder => FloatComparison::TotalOrder,
+            Self::NanGreatest => FloatComparison::NanGreatest,
         })
     }
 }
@@ -862,7 +862,7 @@ pub(super) fn finalize_float_range<F: FloatValue>(
 
 #[inline(never)]
 fn bind_float_typed<F: FloatBindSpec>(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     mode: FloatOrder,
 ) -> Result<CompiledPredKind> {
@@ -872,15 +872,15 @@ fn bind_float_typed<F: FloatBindSpec>(
     };
 
     match predicate {
-        Predicate::Eq(s) => Ok(match bind_exact_scalar::<F>(s, mode)? {
+        ValuePredicate::Eq(s) => Ok(match bind_exact_scalar::<F>(s, mode)? {
             Some(v) => wrap_pred(FloatPred::Eq(v)),
             None => CompiledPredKind::fold_empty(null_allowed),
         }),
-        Predicate::NotEq(s) => Ok(match bind_exact_scalar::<F>(s, mode)? {
+        ValuePredicate::NotEq(s) => Ok(match bind_exact_scalar::<F>(s, mode)? {
             Some(v) => wrap_pred(FloatPred::NotEq(v)),
             None => CompiledPredKind::fold_non_null_tautology(null_allowed),
         }),
-        Predicate::Range { lower, upper } => {
+        ValuePredicate::Range { lower, upper } => {
             let lower_bound = bind_bound(lower.as_ref(), F::extract_scalar)?;
             let upper_bound = bind_bound(upper.as_ref(), F::extract_scalar)?;
             let lo = match lower_bound {
@@ -909,8 +909,8 @@ fn bind_float_typed<F: FloatBindSpec>(
                 FloatRangeFold::Pred(p) => wrap_pred(p),
             })
         }
-        Predicate::In(vs) | Predicate::NotIn(vs) => {
-            let negated = matches!(predicate, Predicate::NotIn(_));
+        ValuePredicate::In(vs) | ValuePredicate::NotIn(vs) => {
+            let negated = matches!(predicate, ValuePredicate::NotIn(_));
             let mut vals = Vec::with_capacity(vs.len());
             for s in vs.iter() {
                 if let Some(v) = bind_exact_scalar::<F>(s, mode)? {
@@ -924,18 +924,18 @@ fn bind_float_typed<F: FloatBindSpec>(
                 wrap_pred,
             ))
         }
-        Predicate::StartsWith(_)
-        | Predicate::EndsWith(_)
-        | Predicate::Contains(_)
-        | Predicate::NotContains(_)
-        | Predicate::Like { .. } => Err(string_pred_invalid()),
-        Predicate::IsNull | Predicate::IsNotNull => unreachable!(),
-        _ => crate::nyi(format_args!("Predicate variant {predicate:?}")),
+        ValuePredicate::StartsWith(_)
+        | ValuePredicate::EndsWith(_)
+        | ValuePredicate::Contains(_)
+        | ValuePredicate::NotContains(_)
+        | ValuePredicate::Like { .. } => Err(string_pred_invalid()),
+        ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
+        _ => crate::nyi(format_args!("ValuePredicate variant {predicate:?}")),
     }
 }
 
 pub(super) fn bind_float16(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     mode: FloatOrder,
 ) -> Result<CompiledPredKind> {
@@ -943,7 +943,7 @@ pub(super) fn bind_float16(
 }
 
 pub(super) fn bind_float32(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     mode: FloatOrder,
 ) -> Result<CompiledPredKind> {
@@ -951,7 +951,7 @@ pub(super) fn bind_float32(
 }
 
 pub(super) fn bind_float64(
-    predicate: &Predicate,
+    predicate: &ValuePredicate,
     null_allowed: bool,
     mode: FloatOrder,
 ) -> Result<CompiledPredKind> {

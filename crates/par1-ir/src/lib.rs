@@ -32,7 +32,7 @@
 //! window built by [`BitBuilder`], and [`Validity`] wraps a non-empty
 //! [`BitBuf`] that normalizes all-valid columns to `None`.
 //!
-//! Column-filter types ([`ColumnCondition`], [`Predicate`],
+//! Column-filter types ([`ColumnPredicate`], [`ValuePredicate`],
 //! [`ColumnSelector`], [`ScalarValue`], and [`col`]) live in [`pred`] so row
 //! codecs and the reader share one filter representation.
 //!
@@ -110,7 +110,7 @@ pub use geospatial::{GeospatialKind, GeospatialRef, GeospatialType};
 pub use mask::BitSlice;
 pub use offset::{ListViewRanges, Offset, OffsetSlice, Offsets};
 pub use pred::{
-    ColumnCondition, ColumnSelector, ColumnStep, Predicate, ScalarValue, col, row_group_index,
+    ColumnPredicate, ColumnSelector, ColumnStep, ScalarValue, ValuePredicate, col, row_group_index,
     row_number,
 };
 pub use scalar::{Pod, Scalar};

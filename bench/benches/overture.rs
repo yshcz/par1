@@ -43,8 +43,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, Predicate,
-    ScalarValue, ScanOptions, SchemaOptions,
+    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue,
+    ScanOptions, SchemaOptions, ValuePredicate,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
@@ -225,11 +225,11 @@ impl Pred {
         match self {
             Self::EqStr(_, v) => Filter::pred(
                 column,
-                Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(v.as_bytes()))),
+                ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(v.as_bytes()))),
             ),
             Self::InStr(_, vals) => Filter::pred(
                 column,
-                Predicate::In(
+                ValuePredicate::In(
                     vals.iter()
                         .map(|&v| ScalarValue::Bytes(Bytes::from_static(v.as_bytes())))
                         .collect(),
@@ -237,7 +237,7 @@ impl Pred {
             ),
             Self::LikeStr(_, pat) => Filter::pred(
                 column,
-                Predicate::Like {
+                ValuePredicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: false,
@@ -245,36 +245,36 @@ impl Pred {
             ),
             Self::GeI32(_, v) => Filter::pred(
                 column,
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(v), true)),
                     upper: None,
                 },
             ),
-            Self::IsNotNull(_) => Filter::pred(column, Predicate::IsNotNull),
+            Self::IsNotNull(_) => Filter::pred(column, ValuePredicate::IsNotNull),
             Self::GtF64(_, v) => Filter::pred(
                 column,
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Float64(v), false)),
                     upper: None,
                 },
             ),
             Self::LtF64(_, v) => Filter::pred(
                 column,
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float64(v), false)),
                 },
             ),
             Self::GeF64(_, v) => Filter::pred(
                 column,
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Float64(v), true)),
                     upper: None,
                 },
             ),
             Self::LeF64(_, v) => Filter::pred(
                 column,
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float64(v), true)),
                 },

@@ -13,8 +13,8 @@ use par1_ir::schema::{IrField, IrType};
 
 use super::virtual_type::{ParsedVirtualColumn, is_virtual_column, parse_virtual_column_field};
 use super::{
-    ColumnCondition, ColumnSelector, Columns, DynamicCondition, DynamicFilter, FloatCompareMode,
-    ParquetError, Predicate, PredicateSemantics, Result, StringCompareMode, filter_adapter,
+    Collation, ColumnPredicate, ColumnSelector, Columns, DynamicCondition, DynamicFilter,
+    FloatComparison, ParquetError, PredicateSemantics, Result, ValuePredicate, filter_adapter,
 };
 
 /// Opaque single-column filter hook evaluated over an Arrow array or its
@@ -97,7 +97,7 @@ where
 #[non_exhaustive]
 pub enum Filter {
     /// A structured predicate on one column.
-    Pred(ColumnCondition),
+    Pred(ColumnPredicate),
     /// A predicate on one column that can tighten during the read.
     Dynamic(DynamicCondition),
     /// A custom test on one column.
@@ -120,8 +120,8 @@ pub enum Filter {
     },
 }
 
-impl From<ColumnCondition> for Filter {
-    fn from(cond: ColumnCondition) -> Self {
+impl From<ColumnPredicate> for Filter {
+    fn from(cond: ColumnPredicate) -> Self {
         Self::Pred(cond)
     }
 }
@@ -136,8 +136,8 @@ impl Filter {
     /// Builds a structured single-column predicate filter with
     /// `null_allowed = false`.
     #[must_use]
-    pub fn pred(column: impl Into<ColumnSelector>, pred: Predicate) -> Self {
-        Self::Pred(ColumnCondition::new(column.into(), pred))
+    pub fn pred(column: impl Into<ColumnSelector>, pred: ValuePredicate) -> Self {
+        Self::Pred(ColumnPredicate::new(column.into(), pred))
     }
 
     /// Builds a dynamically tightening single-column predicate filter.
@@ -183,10 +183,10 @@ impl Filter {
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
-    pub fn with_float_compare_mode(self, mode: FloatCompareMode) -> Self {
+    pub fn with_float_comparison(self, mode: FloatComparison) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_float_compare_mode(mode)),
-            Self::Dynamic(cond) => Self::Dynamic(cond.with_float_compare_mode(mode)),
+            Self::Pred(cond) => Self::Pred(cond.with_float_comparison(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_float_comparison(mode)),
             other => other,
         }
     }
@@ -196,10 +196,10 @@ impl Filter {
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
-    pub fn with_string_compare_mode(self, mode: StringCompareMode) -> Self {
+    pub fn with_collation(self, mode: Collation) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_string_compare_mode(mode)),
-            Self::Dynamic(cond) => Self::Dynamic(cond.with_string_compare_mode(mode)),
+            Self::Pred(cond) => Self::Pred(cond.with_collation(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_collation(mode)),
             other => other,
         }
     }

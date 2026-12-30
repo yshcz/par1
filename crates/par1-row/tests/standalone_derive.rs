@@ -5,8 +5,8 @@
 #![cfg(feature = "derive")]
 
 use par1_row::{
-    ColumnCondition, ColumnSelector, ColumnStep, ParquetRead, ParquetRow, ParquetSchema,
-    ParquetWrite, Predicate, ScalarValue, col, iter_batch,
+    ColumnPredicate, ColumnSelector, ColumnStep, ParquetRead, ParquetRow, ParquetSchema,
+    ParquetWrite, ScalarValue, ValuePredicate, col, iter_batch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ParquetRow)]
@@ -135,13 +135,16 @@ fn standalone_batch_roundtrip_and_cols() {
     assert_eq!(ColumnSelector::from(cols.name.clone()), col("name"));
     assert_eq!(
         cols.id.eq(42),
-        ColumnCondition::new(expected_id_selector, Predicate::Eq(ScalarValue::Int64(42)))
+        ColumnPredicate::new(
+            expected_id_selector,
+            ValuePredicate::Eq(ScalarValue::Int64(42))
+        )
     );
     assert_eq!(
         cols.status.eq(Status::Completed).or_null(),
-        ColumnCondition::new(
+        ColumnPredicate::new(
             ColumnSelector::Name("status".to_string()),
-            Predicate::Eq(ScalarValue::Bytes(bytes::Bytes::from_static(b"done"))),
+            ValuePredicate::Eq(ScalarValue::Bytes(bytes::Bytes::from_static(b"done"))),
         )
         .with_null_allowed(true)
     );
@@ -312,9 +315,9 @@ fn standalone_geospatial_roundtrip_borrowed_and_cols() {
     );
     assert_eq!(
         cols.boundary.is_null(),
-        ColumnCondition::new(
+        ColumnPredicate::new(
             ColumnSelector::steps([ColumnStep::field_id("boundary", 12)]),
-            Predicate::IsNull,
+            ValuePredicate::IsNull,
         )
     );
     assert_eq!(

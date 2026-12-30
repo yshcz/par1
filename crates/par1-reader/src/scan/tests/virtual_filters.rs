@@ -11,7 +11,7 @@ fn virtual_filter_pruning_lazy_footer_offset_index_and_filter_toggle() {
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
     use crate::filter::{
-        DynamicFilter, Filter, Predicate, ScalarValue, col, row_group_index, row_number,
+        DynamicFilter, Filter, ScalarValue, ValuePredicate, col, row_group_index, row_number,
     };
     use crate::settings::{
         Columns, FooterMode, GroupRows, OpenOptions, PageIndexPolicy, Rows, VirtualColumn,
@@ -297,7 +297,7 @@ fn virtual_filter_pruning_lazy_footer_offset_index_and_filter_toggle() {
     struct FixedDynRg;
     impl DynamicFilter for FixedDynRg {
         fn snapshot(&self) -> crate::filter::DynamicSnapshot {
-            crate::filter::DynamicSnapshot::new(1, Some(Predicate::Eq(ScalarValue::Int64(99))))
+            crate::filter::DynamicSnapshot::new(1, Some(ValuePredicate::Eq(ScalarValue::Int64(99))))
         }
     }
     let pf_dyn = open_lazy();
@@ -672,21 +672,21 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
     use crate::filter::{
-        DynamicFilter, Filter, FilterOrder, Predicate, ScalarValue, col, row_group_index,
+        DynamicFilter, Filter, FilterOrder, ScalarValue, ValuePredicate, col, row_group_index,
         row_number,
     };
     use crate::settings::{Columns, FooterMode, OpenOptions, PageIndexPolicy, PruningOptions};
 
     struct MutableDyn {
-        state: Mutex<(u64, Option<Predicate>)>,
+        state: Mutex<(u64, Option<ValuePredicate>)>,
     }
     impl MutableDyn {
-        fn new(pred: Option<Predicate>) -> Arc<Self> {
+        fn new(pred: Option<ValuePredicate>) -> Arc<Self> {
             Arc::new(Self {
                 state: Mutex::new((1, pred)),
             })
         }
-        fn set(&self, pred: Option<Predicate>) {
+        fn set(&self, pred: Option<ValuePredicate>) {
             let mut guard = self.state.lock().unwrap();
             guard.0 += 1;
             guard.1 = pred;
@@ -785,7 +785,7 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
         // Tighten mid-RG 0 to `row_number() < 25`: windows 10..20 and 20..25 emit,
         // 25..40 drop mid-RG, and RG 1 & RG 2 prune with DynamicFilterPruned under
         // both ALL and DECODE_ONLY.
-        dyn_rn.set(Some(Predicate::Range {
+        dyn_rn.set(Some(ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Int64(25), false)),
         }));
@@ -825,13 +825,13 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
     got.extend_from_slice(b0.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
     assert_eq!(got, (0..10_i64).collect::<Vec<_>>());
     // Tighten mid-RG 0 to `row_group_index() != 0`: drops remaining rows 10..40 of RG 0.
-    dyn_rg.set(Some(Predicate::NotEq(ScalarValue::Int64(0))));
+    dyn_rg.set(Some(ValuePredicate::NotEq(ScalarValue::Int64(0))));
     // Next batch comes from RG 1 (40..50).
     let b1 = poll_next(&mut scan_rg, &mut skips).unwrap();
     got.extend_from_slice(b1.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
     assert_eq!(got, (0..10_i64).chain(40..50_i64).collect::<Vec<_>>());
     // Tighten to `row_group_index() == 1`: rest of RG 1 emits, RG 2 pruned with 0 chunk decodes.
-    dyn_rg.set(Some(Predicate::Eq(ScalarValue::Int64(1))));
+    dyn_rg.set(Some(ValuePredicate::Eq(ScalarValue::Int64(1))));
     while let Some(b) = poll_next(&mut scan_rg, &mut skips) {
         got.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
     }
@@ -841,7 +841,7 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
 
     // 3. Dynamic virtual `IsNotNull` (`AlwaysTrue`) tightened to `IsNull` (`AlwaysFalse`) mid-RG.
     let pf_null = open_lazy();
-    let dyn_null = MutableDyn::new(Some(Predicate::IsNotNull));
+    let dyn_null = MutableDyn::new(Some(ValuePredicate::IsNotNull));
     let mut scan_null = pf_null
         .scan(
             ScanOptions::new()
@@ -859,7 +859,7 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
         b0.column(0).unwrap().as_scalar_slice::<i64>().unwrap(),
         &(0..10_i64).collect::<Vec<_>>()
     );
-    dyn_null.set(Some(Predicate::IsNull));
+    dyn_null.set(Some(ValuePredicate::IsNull));
     assert!(poll_next(&mut scan_null, &mut skips).is_none());
     assert_eq!(
         skips,
@@ -871,9 +871,9 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
 
     // 4. Type-mismatched dynamic virtual predicate surfaces `InvalidInput` on first window.
     let pf_bad = open_lazy();
-    let dyn_bad = MutableDyn::new(Some(Predicate::Eq(ScalarValue::Bytes(Bytes::from_static(
-        b"bad",
-    )))));
+    let dyn_bad = MutableDyn::new(Some(ValuePredicate::Eq(ScalarValue::Bytes(
+        Bytes::from_static(b"bad"),
+    ))));
     let mut reader_bad = pf_bad
         .scan(
             ScanOptions::new()
@@ -939,7 +939,7 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
                 // After > 64 rows have passed with `dyn_adapt == None` (demoting it
                 // to Bucket 2), tighten mid-RG to `row_number() < 120`.
                 if !tightened && *slice.last().unwrap() >= 80 {
-                    dyn_adapt.set(Some(Predicate::Range {
+                    dyn_adapt.set(Some(ValuePredicate::Range {
                         lower: None,
                         upper: Some((ScalarValue::Int64(120), false)),
                     }));
@@ -1363,7 +1363,9 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
 
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnFilter, DynamicFilter, Filter, Predicate, ScalarValue, row_number};
+    use crate::filter::{
+        ColumnFilter, DynamicFilter, Filter, ScalarValue, ValuePredicate, row_number,
+    };
     use crate::io::{IoHints, RangeKind};
     use crate::settings::{Columns, FetchPolicy, OpenOptions, PageIndexPolicy};
 
@@ -1529,7 +1531,7 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
     // 4. FilterFirst + Filter::Dynamic(row_number()) tightening after batch 0 (page 0):
     //    pages 1, 2, 3 fetch ZERO payload pages.
     struct ToggleDyn {
-        state: Mutex<(u64, Option<Predicate>)>,
+        state: Mutex<(u64, Option<ValuePredicate>)>,
     }
     impl DynamicFilter for ToggleDyn {
         fn snapshot(&self) -> crate::filter::DynamicSnapshot {
@@ -1563,7 +1565,7 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
                 if dyn_rows == PAGE_ROWS {
                     let mut guard = dyn_src.state.lock().unwrap();
                     guard.0 += 1;
-                    guard.1 = Some(Predicate::Range {
+                    guard.1 = Some(ValuePredicate::Range {
                         lower: None,
                         upper: Some((ScalarValue::Int64(PAGE_ROWS as i64), false)),
                     });
@@ -1844,7 +1846,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
     use crate::file::footer::RowGroupChunkCache;
     use crate::file::{ParquetFile, ParquetFooter};
     use crate::filter::compile::{CompileCtl, FilterPlan};
-    use crate::filter::{ColumnFilter, DynamicFilter, Filter, FilterOrder, Predicate, col};
+    use crate::filter::{ColumnFilter, DynamicFilter, Filter, FilterOrder, ValuePredicate, col};
     use crate::selection::RowSelection;
     use crate::settings::{Columns, SchemaOptions, VirtualColumn, VirtualColumnKind};
     use crate::value::ChunkOptions;
@@ -2001,7 +2003,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
     );
 
     // VirtualDynamic, VirtualColumn, and pure-virtual Batch at the same boundary.
-    struct FixedDynPred(Predicate);
+    struct FixedDynPred(ValuePredicate);
     impl DynamicFilter for FixedDynPred {
         fn snapshot(&self) -> crate::filter::DynamicSnapshot {
             crate::filter::DynamicSnapshot::new(1, Some(self.0.clone()))
@@ -2013,7 +2015,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
             -20,
             Filter::dynamic(
                 col("rn"),
-                Arc::new(FixedDynPred(Predicate::Range {
+                Arc::new(FixedDynPred(ValuePredicate::Range {
                     lower: Some((crate::filter::ScalarValue::Int64(base + 6), true)),
                     upper: None,
                 }))
@@ -2149,7 +2151,7 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
     use arrow_schema::{DataType, Field, Schema};
     use bytes::Bytes;
     use par1_arrow::writer::{ParquetWriter, StatisticsLevel, WriteOptions};
-    use par1_ir::pred::{Predicate, col, row_number};
+    use par1_ir::pred::{ValuePredicate, col, row_number};
 
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
@@ -2193,7 +2195,7 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
         4
     );
 
-    struct FixedDyn(Option<Predicate>);
+    struct FixedDyn(Option<ValuePredicate>);
     impl DynamicFilter for FixedDyn {
         fn snapshot(&self) -> crate::filter::DynamicSnapshot {
             crate::filter::DynamicSnapshot::new(1, self.0.clone())
@@ -2228,7 +2230,7 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
             .with_filter(col("id").lt(64_i64))
             .with_filter(Filter::dynamic(
                 row_number(),
-                Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
+                Arc::new(FixedDyn(Some(row_number().ge(128_i64).predicate))),
             )),
     );
     assert_eq!(skips, vec![(0, SkipReason::DynamicFilterPruned)]);
@@ -2244,7 +2246,7 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
             .with_filter(row_number().ge(192_i64))
             .with_filter(Filter::dynamic(
                 row_number(),
-                Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
+                Arc::new(FixedDyn(Some(row_number().ge(128_i64).predicate))),
             )),
     );
     assert_eq!(skips, vec![(0, SkipReason::PageIndexPruned)]);
@@ -2280,7 +2282,7 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
             )
             .with_filter(Filter::dynamic(
                 row_number(),
-                Arc::new(FixedDyn(Some(row_number().ge(128_i64).pred))),
+                Arc::new(FixedDyn(Some(row_number().ge(128_i64).predicate))),
             )),
     );
     assert_eq!(skips, vec![(0, SkipReason::Empty)]);
@@ -2528,18 +2530,18 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
 
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
-    use crate::filter::{DynamicFilter, Filter, Predicate, ScalarValue};
+    use crate::filter::{DynamicFilter, Filter, ScalarValue, ValuePredicate};
     use crate::settings::{
         Columns, FooterMode, GroupRows, OpenOptions, PageIndexPolicy, PruningOptions, Rows,
     };
 
     struct MutableDyn {
         generation: AtomicU64,
-        pred: Mutex<Option<Predicate>>,
+        pred: Mutex<Option<ValuePredicate>>,
     }
 
     impl MutableDyn {
-        fn new(pred: Option<Predicate>) -> Arc<Self> {
+        fn new(pred: Option<ValuePredicate>) -> Arc<Self> {
             Arc::new(Self {
                 generation: AtomicU64::new(0),
                 pred: Mutex::new(pred),
@@ -2653,7 +2655,7 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
     // 2. DECODE_ONLY + VirtualDynamic: excludes RG 0 and RG 1 with DynamicFilterPruned,
     //    narrowing planned_row_range() and decoding 0 chunks for excluded RGs.
     let pf_dyn = open_lazy();
-    let dyn_rn = MutableDyn::new(Some(Predicate::Range {
+    let dyn_rn = MutableDyn::new(Some(ValuePredicate::Range {
         lower: Some((ScalarValue::Int64(22), true)),
         upper: Some((ScalarValue::Int64(26), true)),
     }));
@@ -2741,13 +2743,13 @@ fn decode_only_with_bloom_filters_skips_virtually_excluded_future_rgs() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::{ParquetFile, ParquetFooter};
-    use crate::filter::{DynamicFilter, Filter, Predicate, ScalarValue};
+    use crate::filter::{DynamicFilter, Filter, ScalarValue, ValuePredicate};
     use crate::io::IoHints;
     use crate::settings::{
         Columns, FooterMode, OpenOptions, PageIndexPolicy, PruningOptions, Rows,
     };
 
-    struct StaticDyn(Predicate);
+    struct StaticDyn(ValuePredicate);
     impl DynamicFilter for StaticDyn {
         fn snapshot(&self) -> crate::filter::DynamicSnapshot {
             crate::filter::DynamicSnapshot::new(1, Some(self.0.clone()))
@@ -2848,7 +2850,7 @@ fn decode_only_with_bloom_filters_skips_virtually_excluded_future_rgs() {
 
     // 2. VirtualDynamic excludes future RG 1 & RG 2: only RG 0 requests a bloom filter.
     let pf_dyn = open_lazy();
-    let dyn_rn = Arc::new(StaticDyn(Predicate::Range {
+    let dyn_rn = Arc::new(StaticDyn(ValuePredicate::Range {
         lower: None,
         upper: Some((ScalarValue::Int64(8), false)),
     }));

@@ -636,7 +636,7 @@ impl Default for PruningOptions {
     }
 }
 
-pub use par1_ir::pred::{FloatCompareMode, PredicateSemantics, StringCompareMode};
+pub use par1_ir::pred::{Collation, FloatComparison, PredicateSemantics};
 
 #[cfg(test)]
 mod tests;

@@ -33,8 +33,8 @@ use crate::nested::NestedField;
 use crate::nested::leaf::NestedLeafDecoder;
 use crate::selection::{RowSelection, complement_ranges, merge_ranges};
 use crate::settings::{
-    Columns, FetchPolicy, FloatCompareMode, GroupRowsRepr, PredicateSemantics, PruningOptions,
-    ResolvedColumns, Rows, RowsRepr, StringCompareMode, Utf8Mode, VirtualColumn, resolve_columns,
+    Collation, Columns, FetchPolicy, FloatComparison, GroupRowsRepr, PredicateSemantics,
+    PruningOptions, ResolvedColumns, Rows, RowsRepr, Utf8Mode, VirtualColumn, resolve_columns,
 };
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
@@ -90,13 +90,13 @@ impl ScanOptions {
     }
 
     /// Default floating-point comparison mode.
-    pub fn float_compare_mode(&self) -> FloatCompareMode {
-        self.predicate_semantics().float_compare_mode()
+    pub fn float_comparison(&self) -> FloatComparison {
+        self.predicate_semantics().float_comparison()
     }
 
     /// Default UTF-8 comparison mode.
-    pub fn string_compare_mode(&self) -> StringCompareMode {
-        self.predicate_semantics().string_compare_mode()
+    pub fn collation(&self) -> Collation {
+        self.predicate_semantics().collation()
     }
 
     /// Selects the physical file columns included in output batches (default:
@@ -190,14 +190,14 @@ impl ScanOptions {
 
     /// Sets the default floating-point comparison mode for structured
     /// predicates.
-    pub fn with_float_compare_mode(self, mode: FloatCompareMode) -> Self {
-        let semantics = self.predicate_semantics().with_float_compare_mode(mode);
+    pub fn with_float_comparison(self, mode: FloatComparison) -> Self {
+        let semantics = self.predicate_semantics().with_float_comparison(mode);
         self.with_predicate_semantics(semantics)
     }
 
     /// Sets the default mode for UTF-8 equality, membership, and ranges.
-    pub fn with_string_compare_mode(self, mode: StringCompareMode) -> Self {
-        let semantics = self.predicate_semantics().with_string_compare_mode(mode);
+    pub fn with_collation(self, mode: Collation) -> Self {
+        let semantics = self.predicate_semantics().with_collation(mode);
         self.with_predicate_semantics(semantics)
     }
 
@@ -1256,7 +1256,7 @@ fn field_leaves(field: &ParquetField) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, Predicate, ScalarValue};
+    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
     use crate::settings::OpenOptions;
     use arrow_array::{Float32Array, Int32Array, RecordBatch, StructArray};
     use arrow_schema::{DataType as ArrowType, Field as ArrowField, Fields as ArrowFields, Schema};
@@ -1297,21 +1297,21 @@ mod tests {
         let options = ScanOptions::new()
             .with_filter(Filter::pred(
                 ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Float32(-10.0), true)),
                     upper: None,
                 },
             ))
             .with_filter(Filter::pred(
                 ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float32(30.0), true)),
                 },
             ))
             .with_filter(Filter::pred(
                 ColumnSelector::Path(vec!["bbox".into(), "ymin".into()]),
-                Predicate::Range {
+                ValuePredicate::Range {
                     lower: Some((ScalarValue::Float32(0.0), true)),
                     upper: None,
                 },

@@ -8,8 +8,8 @@ use bytes::Bytes;
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrBuf, IrColumn};
 use par1::{
-    ColumnSelector, Columns, Filter, ParquetFile, ParquetReader, ParquetWriter, Predicate, Result,
-    ScalarValue, ScanOptions,
+    ColumnSelector, Columns, Filter, ParquetFile, ParquetReader, ParquetWriter, Result,
+    ScalarValue, ScanOptions, ValuePredicate,
 };
 
 #[test]
@@ -48,7 +48,7 @@ fn native_facade_projects_and_filters() -> Result<()> {
         .with_columns(Columns::names(["payload"]))
         .with_filter(Filter::pred(
             ColumnSelector::Name("id".into()),
-            Predicate::Eq(ScalarValue::Int32(1)),
+            ValuePredicate::Eq(ScalarValue::Int32(1)),
         ));
     let mut reader = ParquetReader::open_with(file, options)?;
     let output = reader.next().expect("batch with matching rows")?;
@@ -278,7 +278,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
         .with_window_bytes(64 * 1024)
         .with_filter(Filter::pred(
             ColumnSelector::Name("a".into()),
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(100), true)),
                 upper: None,
             },
@@ -289,7 +289,7 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
         })
         .with_filter(Filter::pred(
             ColumnSelector::Name("a".into()),
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int64(2200), false)),
             },
@@ -332,14 +332,14 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
         .with_filter_order(FilterOrder::Fixed)
         .with_filter(Filter::pred(
             ColumnSelector::Name("a".into()),
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(0), true)),
                 upper: None,
             },
         ))
         .with_filter(Filter::pred(
             ColumnSelector::Name("b".into()),
-            Predicate::Range {
+            ValuePredicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int64(5), false)),
             },
