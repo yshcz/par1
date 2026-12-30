@@ -8,7 +8,7 @@
 //! from row counts alone. For file columns, it can check statistics, Bloom
 //! filters, and page indexes before fetching values, and offload structured
 //! predicates directly onto `PLAIN` and dictionary pages (caching dynamic
-//! dictionary results per generation). A [`DynamicFilter`] can tighten these
+//! dictionary results per generation). A [`DynamicPredicateSource`] can tighten these
 //! checks as new information arrives during a scan.
 //!
 //! Use a [`ColumnFilter`] for a custom test on one column or a [`BatchFilter`]
@@ -76,7 +76,7 @@ where
 
 /// Opaque multi-column filter hook over a projected native [`IrBatch`].
 ///
-/// Use [`Filter::Batch`] for predicates spanning multiple columns or targeting
+/// Use [`ScanFilter::Batch`] for predicates spanning multiple columns or targeting
 /// repeated (`List` / `Map`) columns. Any
 /// `Fn(&IrBatch) -> Result<BitBuf> + Send + Sync` closure implements
 /// `BatchFilter` directly.
@@ -98,34 +98,35 @@ where
     }
 }
 
-/// One consistent reading of a [`DynamicFilter`]: a generation together with
-/// the predicate it stands for.
+/// One consistent reading of a [`DynamicPredicateSource`]: a generation together
+/// with the predicate it stands for.
 ///
-/// A row passes when `pred` is `None`, when its value satisfies `pred`, or
-/// when it is logically NULL and `null_allowed` is set. A top-K over
+/// A row passes when `predicate` is `None`, when its value satisfies `predicate`,
+/// or when it is logically NULL and `null_allowed` is set. A top-K over
 /// `x ASC NULLS FIRST` whose current K-th value is `t`, for example, is
-/// `pred = x < t` with `null_allowed = true`.
+/// `predicate = x < t` with `null_allowed = true`.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
-pub struct DynamicSnapshot {
+pub struct PredicateSnapshot {
     /// Version of the predicate. Two snapshots of one source with the same
-    /// generation must carry the same `pred` and `null_allowed`.
+    /// generation must carry the same `predicate` and `null_allowed`.
     pub generation: u64,
     /// The predicate, or `None` when every row passes, NULL rows included.
-    pub pred: Option<ValuePredicate>,
-    /// Whether logically NULL rows pass. Ignored when `pred` is `None` or when
-    /// targeting a non-null virtual column.
+    pub predicate: Option<ValuePredicate>,
+    /// Whether logically NULL rows pass. Ignored when `predicate` is `None` or
+    /// when targeting a non-null virtual column.
     pub null_allowed: bool,
 }
 
-impl DynamicSnapshot {
-    /// A snapshot at `generation` that rows satisfying `pred` pass, and every
-    /// row passes when `pred` is `None`. NULL rows fail a `Some` predicate.
+impl PredicateSnapshot {
+    /// A snapshot at `generation` that rows satisfying `predicate` pass, and
+    /// every row passes when `predicate` is `None`. NULL rows fail a `Some`
+    /// predicate.
     #[must_use]
-    pub fn new(generation: u64, pred: Option<ValuePredicate>) -> Self {
+    pub fn new(generation: u64, predicate: Option<ValuePredicate>) -> Self {
         Self {
             generation,
-            pred,
+            predicate,
             null_allowed: false,
         }
     }
@@ -141,7 +142,7 @@ impl DynamicSnapshot {
 /// Single-column predicate source that may tighten during a read (for example
 /// top-K bounds or hash-join build keys).
 ///
-/// The reader takes a [`DynamicSnapshot`] at each row-group and row-window
+/// The reader takes a [`PredicateSnapshot`] at each row-group and row-window
 /// boundary and evaluates rows against that snapshot only.
 ///
 /// # Contract
@@ -167,7 +168,7 @@ impl DynamicSnapshot {
 /// use std::sync::atomic::{AtomicU64, Ordering};
 /// use par1_reader::ScanOptions;
 /// use par1_reader::filter::{
-///     DynamicFilter, DynamicSnapshot, Filter, ValuePredicate, ScalarValue, col,
+///     DynamicPredicateSource, PredicateSnapshot, ScanFilter, ValuePredicate, ScalarValue, col,
 /// };
 ///
 /// struct MinBound {
@@ -186,14 +187,14 @@ impl DynamicSnapshot {
 ///     }
 /// }
 ///
-/// impl DynamicFilter for MinBound {
-///     fn snapshot(&self) -> DynamicSnapshot {
+/// impl DynamicPredicateSource for MinBound {
+///     fn snapshot(&self) -> PredicateSnapshot {
 ///         let state = self.state.lock().unwrap();
 ///         let pred = state.1.map(|bound| ValuePredicate::Range {
 ///             lower: Some((ScalarValue::Int64(bound), false)),
 ///             upper: None,
 ///         });
-///         DynamicSnapshot::new(state.0, pred)
+///         PredicateSnapshot::new(state.0, pred)
 ///     }
 ///
 ///     fn generation(&self) -> u64 {
@@ -205,17 +206,17 @@ impl DynamicSnapshot {
 ///     state: Mutex::new((0, None)),
 ///     generation: AtomicU64::new(0),
 /// });
-/// assert!(bound.snapshot().pred.is_none());
+/// assert!(bound.snapshot().predicate.is_none());
 /// bound.tighten(100);
 /// assert_eq!(bound.generation(), 1);
-/// assert!(bound.snapshot().pred.is_some());
+/// assert!(bound.snapshot().predicate.is_some());
 ///
-/// let _options = ScanOptions::new().with_filter(Filter::dynamic(col("score"), bound));
+/// let _options = ScanOptions::new().with_filter(ScanFilter::dynamic(col("score"), bound));
 /// ```
-pub trait DynamicFilter: Send + Sync {
+pub trait DynamicPredicateSource: Send + Sync {
     /// Returns the current generation and predicate, read together so that
     /// the predicate is the one the generation stands for.
-    fn snapshot(&self) -> DynamicSnapshot;
+    fn snapshot(&self) -> PredicateSnapshot;
 
     /// Returns the current generation alone.
     ///
@@ -231,23 +232,23 @@ pub trait DynamicFilter: Send + Sync {
 /// A dynamically tightening single-column condition. Comparison rules stay
 /// fixed across snapshots so previously excluded rows never become eligible.
 ///
-/// Converts directly into [`Filter`] via `From` / `Into`.
+/// Converts directly into [`ScanFilter`] via `From` / `Into`.
 #[derive(Clone)]
 #[non_exhaustive]
-pub struct DynamicCondition {
+pub struct DynamicPredicate {
     /// Target physical leaf or virtual column.
     pub column: ColumnSelector,
     /// Dynamic predicate source.
-    pub source: Arc<dyn DynamicFilter>,
+    pub source: Arc<dyn DynamicPredicateSource>,
     /// Comparison rules that override the scan defaults for every snapshot.
     pub semantics: PredicateSemantics,
 }
 
-impl DynamicCondition {
+impl DynamicPredicate {
     /// Creates a new dynamic condition targeting `column` using the scan's
     /// default comparison rules for every snapshot.
     #[must_use]
-    pub fn new(column: impl Into<ColumnSelector>, source: Arc<dyn DynamicFilter>) -> Self {
+    pub fn new(column: impl Into<ColumnSelector>, source: Arc<dyn DynamicPredicateSource>) -> Self {
         Self {
             column: column.into(),
             source,
@@ -275,11 +276,33 @@ impl DynamicCondition {
         self.semantics = self.semantics.with_collation(mode);
         self
     }
+
+    /// Supplies comparison defaults for rules not already overridden on this
+    /// dynamic condition.
+    #[must_use]
+    pub const fn with_default_semantics(mut self, defaults: PredicateSemantics) -> Self {
+        self.semantics = self.semantics.with_defaults(defaults);
+        self
+    }
+
+    /// Supplies a floating-point comparison mode default if not already
+    /// overridden on this dynamic condition.
+    #[must_use]
+    pub const fn with_default_float_comparison(self, mode: FloatComparison) -> Self {
+        self.with_default_semantics(PredicateSemantics::new().with_float_comparison(mode))
+    }
+
+    /// Supplies a UTF-8 comparison mode default if not already overridden on
+    /// this dynamic condition.
+    #[must_use]
+    pub const fn with_default_collation(self, mode: Collation) -> Self {
+        self.with_default_semantics(PredicateSemantics::new().with_collation(mode))
+    }
 }
 
-impl fmt::Debug for DynamicCondition {
+impl fmt::Debug for DynamicPredicate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DynamicCondition")
+        f.debug_struct("DynamicPredicate")
             .field("column", &self.column)
             .field("generation", &self.source.generation())
             .field("semantics", &self.semantics)
@@ -312,14 +335,14 @@ impl fmt::Debug for DynamicCondition {
 /// ```
 /// use std::sync::Arc;
 /// use par1_ir::{BitBuf, BitBuilder, IrColumn, IrType};
-/// use par1_reader::filter::{Filter, col};
+/// use par1_reader::filter::{ScanFilter, col};
 /// use par1_reader::{ScanOptions, Result};
 ///
 /// let age = col("age").ge(18i32);
 /// let country = col("country").eq("US");
-/// let even_ids = Filter::Column {
-///     column: col("id"),
-///     filter: Arc::new(|values: &IrColumn, _ty: &IrType| -> Result<BitBuf> {
+/// let even_ids = ScanFilter::column(
+///     col("id"),
+///     Arc::new(|values: &IrColumn, _ty: &IrType| -> Result<BitBuf> {
 ///         let mut bits = BitBuilder::new(values.len());
 ///         if let Some(vals) = values.data().as_scalar_slice::<i64>() {
 ///             for &v in vals {
@@ -330,7 +353,7 @@ impl fmt::Debug for DynamicCondition {
 ///         }
 ///         Ok(bits.finish_bit_buf())
 ///     }),
-/// };
+/// );
 ///
 /// let _options = ScanOptions::new()
 ///     .with_filter(age)
@@ -339,14 +362,14 @@ impl fmt::Debug for DynamicCondition {
 /// ```
 #[derive(Clone)]
 #[non_exhaustive]
-pub enum Filter {
+pub enum ScanFilter {
     /// A comparison on one column. For a virtual column, the reader can
     /// determine which rows match from the footer alone.
     Pred(ColumnPredicate),
     /// A predicate that can tighten during a scan. The reader checks for
     /// updates between windows, even if a virtual predicate has already
     /// narrowed the selection for the whole group.
-    Dynamic(DynamicCondition),
+    Dynamic(DynamicPredicate),
     /// A custom test on one column. A virtual input supplies non-null
     /// `Int64` values computed from row positions.
     Column {
@@ -368,7 +391,7 @@ pub enum Filter {
     },
 }
 
-impl Filter {
+impl ScanFilter {
     /// Builds a structured single-column predicate filter with
     /// `null_allowed = false`.
     #[must_use]
@@ -378,31 +401,30 @@ impl Filter {
 
     /// Builds a dynamically tightening single-column predicate filter.
     #[must_use]
-    pub fn dynamic(column: impl Into<ColumnSelector>, source: Arc<dyn DynamicFilter>) -> Self {
-        Self::Dynamic(DynamicCondition::new(column, source))
+    pub fn dynamic(
+        column: impl Into<ColumnSelector>,
+        source: Arc<dyn DynamicPredicateSource>,
+    ) -> Self {
+        Self::Dynamic(DynamicPredicate::new(column, source))
     }
 
-    /// Allows logically NULL rows to pass a [`Filter::Pred`] predicate.
-    ///
-    /// Leaves non-predicate filter variants unchanged.
+    /// Builds an opaque single-column callback filter.
     #[must_use]
-    pub fn or_null(self) -> Self {
-        self.with_null_allowed(true)
-    }
-
-    /// Sets whether logically NULL rows pass a [`Filter::Pred`] predicate.
-    ///
-    /// Leaves non-predicate filter variants unchanged.
-    #[must_use]
-    pub fn with_null_allowed(self, allowed: bool) -> Self {
-        match self {
-            Self::Pred(cond) => Self::Pred(cond.with_null_allowed(allowed)),
-            other => other,
+    pub fn column(column: impl Into<ColumnSelector>, filter: Arc<dyn ColumnFilter>) -> Self {
+        Self::Column {
+            column: column.into(),
+            filter,
         }
     }
 
-    /// Replaces the comparison overrides on a [`Filter::Pred`] or
-    /// [`Filter::Dynamic`] filter.
+    /// Builds an opaque multi-column batch callback filter.
+    #[must_use]
+    pub fn batch(columns: Columns, filter: Arc<dyn BatchFilter>) -> Self {
+        Self::Batch { columns, filter }
+    }
+
+    /// Replaces the comparison overrides on a [`ScanFilter::Pred`] or
+    /// [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
@@ -414,8 +436,8 @@ impl Filter {
         }
     }
 
-    /// Overrides floating-point comparisons on a [`Filter::Pred`] or
-    /// [`Filter::Dynamic`] filter.
+    /// Overrides floating-point comparisons on a [`ScanFilter::Pred`] or
+    /// [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
@@ -427,33 +449,72 @@ impl Filter {
         }
     }
 
-    /// Overrides UTF-8 comparisons on a [`Filter::Pred`] or [`Filter::Dynamic`]
-    /// filter.
+    /// Overrides UTF-8 collation on a [`ScanFilter::Pred`] or
+    /// [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
-    pub fn with_collation(self, mode: Collation) -> Self {
+    pub fn with_collation(self, collation: Collation) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_collation(mode)),
-            Self::Dynamic(cond) => Self::Dynamic(cond.with_collation(mode)),
+            Self::Pred(cond) => Self::Pred(cond.with_collation(collation)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_collation(collation)),
+            other => other,
+        }
+    }
+
+    /// Applies comparison defaults to rules not already overridden on a
+    /// [`ScanFilter::Pred`] or [`ScanFilter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_default_semantics(self, defaults: PredicateSemantics) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_default_semantics(defaults)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_default_semantics(defaults)),
+            other => other,
+        }
+    }
+
+    /// Applies a floating-point comparison default to rules not already
+    /// overridden on a [`ScanFilter::Pred`] or [`ScanFilter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_default_float_comparison(self, mode: FloatComparison) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_default_float_comparison(mode)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_default_float_comparison(mode)),
+            other => other,
+        }
+    }
+
+    /// Applies a UTF-8 collation default to rules not already overridden on a
+    /// [`ScanFilter::Pred`] or [`ScanFilter::Dynamic`] filter.
+    ///
+    /// Leaves opaque callback variants unchanged.
+    #[must_use]
+    pub fn with_default_collation(self, collation: Collation) -> Self {
+        match self {
+            Self::Pred(cond) => Self::Pred(cond.with_default_collation(collation)),
+            Self::Dynamic(cond) => Self::Dynamic(cond.with_default_collation(collation)),
             other => other,
         }
     }
 }
 
-impl From<ColumnPredicate> for Filter {
+impl From<ColumnPredicate> for ScanFilter {
     fn from(cond: ColumnPredicate) -> Self {
         Self::Pred(cond)
     }
 }
 
-impl From<DynamicCondition> for Filter {
-    fn from(cond: DynamicCondition) -> Self {
+impl From<DynamicPredicate> for ScanFilter {
+    fn from(cond: DynamicPredicate) -> Self {
         Self::Dynamic(cond)
     }
 }
 
-impl fmt::Debug for Filter {
+impl fmt::Debug for ScanFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pred(cond) => f.debug_tuple("Pred").field(cond).finish(),
@@ -474,7 +535,7 @@ impl fmt::Debug for Filter {
 ///
 /// Compile once per target column type and call [`Self::evaluate`] on each
 /// decoded [`IrColumn`] without repeating scalar validation or pattern
-/// compilation. Supports every column type accepted by [`Filter::Pred`]
+/// compilation. Supports every column type accepted by [`ScanFilter::Pred`]
 /// (including dictionary-encoded columns), plus [`ValuePredicate::IsNull`] and
 /// [`ValuePredicate::IsNotNull`] on any column type (including structs, lists, and
 /// maps).

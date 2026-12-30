@@ -332,7 +332,7 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
 
     use super::{ScanOptions, ScanPhase, ScanPoll};
     use crate::file::{ParquetFile, ParquetFooter};
-    use crate::filter::{DynamicFilter, Filter};
+    use crate::filter::{DynamicPredicateSource, ScanFilter};
     use crate::io::IoHints;
     use crate::settings::{
         Columns, FetchPolicy, OpenOptions, PageIndexPolicy, PruningOptions, Rows, SchemaOptions,
@@ -444,9 +444,9 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
         ParquetErrorKind::General(_)
     ));
 
-    // 5. `Filter::Batch` targeting `row_number()` + `unfiltered -> enable(true)` on
+    // 5. `ScanFilter::Batch` targeting `row_number()` + `unfiltered -> enable(true)` on
     //    corrupt preceding RG fails rather than falling back to offset 0.
-    let batch_filter = Filter::Batch {
+    let batch_filter = ScanFilter::Batch {
         columns: Columns::from([row_number()]),
         filter: Arc::new(|batch: &par1_ir::IrBatch| {
             let mut bb = BitBuilder::new(batch.num_rows());
@@ -477,10 +477,10 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
     //    sound superset covering the buffered rows that `poll_batch()` will still emit.
     #[derive(Debug)]
     struct DynBox(Mutex<(u64, Option<ValuePredicate>)>);
-    impl DynamicFilter for DynBox {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+    impl DynamicPredicateSource for DynBox {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
             let g = self.0.lock().unwrap();
-            crate::filter::DynamicSnapshot::new(g.0, g.1.clone())
+            crate::filter::PredicateSnapshot::new(g.0, g.1.clone())
         }
     }
 
@@ -520,9 +520,9 @@ fn planned_row_range_ignores_unplanned_corrupt_rg_and_preserves_ondemand_ready_r
                 .with_io_hints(IoHints::REMOTE)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_filter(col("id").ge(0_i64))
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     row_number(),
-                    Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                    Arc::clone(&dyn_rn) as Arc<dyn DynamicPredicateSource>,
                 )),
         )
         .unwrap();
@@ -604,7 +604,7 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
 
     use super::{FetchPhase, ScanOptions, ScanPhase, ScanPoll};
     use crate::file::ParquetFile;
-    use crate::filter::{DynamicFilter, Filter};
+    use crate::filter::{DynamicPredicateSource, ScanFilter};
     use crate::io::IoHints;
     use crate::settings::{
         Columns, FetchPolicy, OpenOptions, PageIndexPolicy, PruningOptions, VirtualColumn,
@@ -612,10 +612,10 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
 
     #[derive(Debug)]
     struct DynBox(Mutex<(u64, Option<ValuePredicate>)>);
-    impl DynamicFilter for DynBox {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+    impl DynamicPredicateSource for DynBox {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
             let g = self.0.lock().unwrap();
-            crate::filter::DynamicSnapshot::new(g.0, g.1.clone())
+            crate::filter::PredicateSnapshot::new(g.0, g.1.clone())
         }
     }
 
@@ -708,9 +708,9 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_io_hints(IoHints::REMOTE)
                     .with_pruning(pruning)
-                    .with_filter(Filter::dynamic(
+                    .with_filter(ScanFilter::dynamic(
                         row_number(),
-                        Arc::clone(&dyn_idle) as Arc<dyn DynamicFilter>,
+                        Arc::clone(&dyn_idle) as Arc<dyn DynamicPredicateSource>,
                     )),
             )
             .unwrap();
@@ -720,7 +720,7 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
         assert!(drain_remaining_rows(&mut scan_idle).is_empty());
 
         // 2. Payload-wait state (`SuspendedWindow::Payload`, `ready_rows() == 0`):
-        //    only `Filter::Dynamic(row_number())` -> prepass approves window 0 (rows 0..64),
+        //    only `ScanFilter::Dynamic(row_number())` -> prepass approves window 0 (rows 0..64),
         //    then suspends waiting for payload `v` I/O. Tightening to `>= 1000` must STILL
         //    report a range covering RG 0 (`0..256`), while pruning RG 1 (`256..512`)!
         let dyn_payload = Arc::new(DynBox(Mutex::new((0, None))));
@@ -735,9 +735,9 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_io_hints(IoHints::REMOTE)
                     .with_pruning(pruning)
-                    .with_filter(Filter::dynamic(
+                    .with_filter(ScanFilter::dynamic(
                         row_number(),
-                        Arc::clone(&dyn_payload) as Arc<dyn DynamicFilter>,
+                        Arc::clone(&dyn_payload) as Arc<dyn DynamicPredicateSource>,
                     )),
             )
             .unwrap();
@@ -788,9 +788,9 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_io_hints(IoHints::REMOTE)
                     .with_pruning(pruning)
-                    .with_filter(Filter::dynamic(
+                    .with_filter(ScanFilter::dynamic(
                         row_number(),
-                        Arc::clone(&dyn_filter_wait) as Arc<dyn DynamicFilter>,
+                        Arc::clone(&dyn_filter_wait) as Arc<dyn DynamicPredicateSource>,
                     ))
                     .with_filter(col("k").ge(0_i64)),
             )
@@ -839,9 +839,9 @@ fn planned_row_range_stays_sound_across_ondemand_window_lifecycle_and_dynamic_ti
                     .with_fetch_policy(FetchPolicy::FilterFirst)
                     .with_io_hints(IoHints::REMOTE)
                     .with_pruning(pruning)
-                    .with_filter(Filter::dynamic(
+                    .with_filter(ScanFilter::dynamic(
                         row_number(),
-                        Arc::clone(&dyn_after_b0) as Arc<dyn DynamicFilter>,
+                        Arc::clone(&dyn_after_b0) as Arc<dyn DynamicPredicateSource>,
                     )),
             )
             .unwrap();

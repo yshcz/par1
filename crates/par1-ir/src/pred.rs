@@ -2,7 +2,7 @@
 //! callers building untyped column filters with [`col`] / [`ColumnSelector`].
 //!
 //! `par1_reader::filter` re-exports these types directly and implements
-//! `From<ColumnPredicate> for Filter`, so both typed `par1-row` handles and
+//! `From<ColumnPredicate> for ScanFilter`, so both typed `par1-row` handles and
 //! untyped [`col`] selectors produce conditions that pass straight into
 //! `ScanOptions`.
 
@@ -725,7 +725,7 @@ impl PredicateSemantics {
 /// A single-column structured condition built from a [`ColumnSelector`] or a
 /// typed `par1-row` `Col` handle.
 ///
-/// Converts directly into `par1_reader::Filter` via `From` / `Into`.
+/// Converts directly into `par1_reader::ScanFilter` via `From` / `Into`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ColumnPredicate {

@@ -10,7 +10,7 @@ use datafusion_physical_expr::expressions::{
 };
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use par1_arrow::reader::ScalarValue as PredicateLiteral;
-use par1_arrow::reader::{DynamicFilter, ValuePredicate};
+use par1_arrow::reader::{DynamicPredicateSource, ValuePredicate};
 
 use super::compile::{DynamicPredicateCompiler, MAX_DYNAMIC_IN_LIST_LEN};
 use super::{ColumnOutcome, DfDynamicFilterBridge, SnapshotCache};
@@ -30,7 +30,7 @@ fn bridge_snapshots_are_atomic_monotonic_and_keep_nulls_first() {
     // Initial generation 1: lit(true) -> pass-all.
     let snap1 = bridge.snapshot();
     assert_eq!(snap1.generation, 1);
-    assert!(snap1.pred.is_none());
+    assert!(snap1.predicate.is_none());
 
     // Update to TopK NULLS FIRST predicate: `a < 42 OR a IS NULL`.
     let lt_42: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
@@ -47,7 +47,7 @@ fn bridge_snapshots_are_atomic_monotonic_and_keep_nulls_first() {
     assert_eq!(snap2.generation, 2);
     assert!(snap2.null_allowed);
     assert_eq!(
-        snap2.pred,
+        snap2.predicate,
         Some(ValuePredicate::Range {
             lower: None,
             upper: Some((PredicateLiteral::Int32(42), false)),
@@ -68,7 +68,7 @@ fn bridge_snapshots_are_atomic_monotonic_and_keep_nulls_first() {
             if s.generation >= 2 {
                 let threshold = 44 - i32::try_from(s.generation).unwrap();
                 assert_eq!(
-                    s.pred,
+                    s.predicate,
                     Some(ValuePredicate::Range {
                         lower: None,
                         upper: Some((PredicateLiteral::Int32(threshold), false)),
@@ -94,7 +94,7 @@ fn bridge_snapshots_are_atomic_monotonic_and_keep_nulls_first() {
     assert_eq!(final_snap.generation, dyn_expr.snapshot_generation());
     assert!(!final_snap.null_allowed);
     assert_eq!(
-        final_snap.pred,
+        final_snap.predicate,
         Some(ValuePredicate::Range {
             lower: None,
             upper: Some((PredicateLiteral::Int32(1), false)),
@@ -228,7 +228,10 @@ fn late_and_unsupported_updates_preserve_the_last_published_bound() {
     cache.publish(5, Some(ColumnOutcome::AlwaysTrue));
     assert_eq!(cache.emitted, published);
     cache.publish(6, Some(ColumnOutcome::AlwaysFalse));
-    assert_eq!(cache.emitted.pred, Some(ValuePredicate::In(Arc::from([]))));
+    assert_eq!(
+        cache.emitted.predicate,
+        Some(ValuePredicate::In(Arc::from([])))
+    );
     assert_eq!(cache.emitted.generation, 6);
 }
 

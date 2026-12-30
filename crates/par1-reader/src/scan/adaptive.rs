@@ -29,7 +29,7 @@ pub(super) fn resolve_fetch_strategy(
         .any(|l| l.usage.has_filter() && l.validated_oi.is_some());
 
     match policy {
-        FetchPolicy::RowGroup => FetchStrategy::RowGroup,
+        FetchPolicy::Eager => FetchStrategy::RowGroup,
         FetchPolicy::FilterFirst => {
             if has_output_only || has_indexed_filter {
                 FetchStrategy::FilterFirst

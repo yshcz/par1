@@ -26,7 +26,8 @@ use par1_ir::schema::{IrSchema, IrType, LossyTarget};
 
 use super::pattern::{CompiledContains, CompiledLike};
 use super::{
-    BatchFilter, ColumnFilter, DynamicFilter, DynamicSnapshot, Filter, FilterOrder, ValuePredicate,
+    BatchFilter, ColumnFilter, DynamicPredicateSource, FilterOrder, PredicateSnapshot, ScanFilter,
+    ValuePredicate,
 };
 use crate::settings::{PredicateSemantics, ResolvedColumns, VirtualColumn, VirtualColumnKind};
 
@@ -658,7 +659,7 @@ pub(crate) struct CompiledVirtualPred {
     pub(crate) kind: VirtualPredKind,
 }
 
-/// Resolved physical and virtual columns supplied to one `Filter::Batch` hook.
+/// Resolved physical and virtual columns supplied to one `ScanFilter::Batch` hook.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedBatchColumns {
     /// Physical columns in file/output schema order.
@@ -700,7 +701,7 @@ pub(crate) enum FilterProg {
         /// Resolved single-column target.
         target: ResolvedTarget,
         /// Dynamic predicate source.
-        source: Arc<dyn DynamicFilter>,
+        source: Arc<dyn DynamicPredicateSource>,
         /// Parquet column descriptor retained for on-demand snapshot binding.
         descriptor: Arc<ColumnDescriptor>,
         /// `Utf8Mode::Replace` flag retained for on-demand snapshot binding.
@@ -731,7 +732,7 @@ pub(crate) enum FilterProg {
         /// Target virtual column kind.
         target: VirtualColumnKind,
         /// Dynamic predicate source.
-        source: Arc<dyn DynamicFilter>,
+        source: Arc<dyn DynamicPredicateSource>,
     },
     /// Opaque single-column filter hook on a virtual column.
     VirtualColumn {
@@ -787,7 +788,7 @@ impl FilterProg {
     /// for this snapshot, without folding the filter away for good).
     pub(crate) fn compile_dynamic_snapshot(
         &self,
-        snapshot: &DynamicSnapshot,
+        snapshot: &PredicateSnapshot,
     ) -> Result<Option<CompiledPred>> {
         let Self::Dynamic {
             target,
@@ -801,7 +802,7 @@ impl FilterProg {
                 "compile_dynamic_snapshot called on non-Dynamic filter",
             ));
         };
-        let Some(pred) = &snapshot.pred else {
+        let Some(pred) = &snapshot.predicate else {
             return Ok(None);
         };
         compile_pred_with_semantics(
@@ -836,14 +837,14 @@ impl FilterProg {
     /// for this snapshot, without folding the filter away for good).
     pub(crate) fn compile_virtual_dynamic_snapshot(
         &self,
-        snapshot: &DynamicSnapshot,
+        snapshot: &PredicateSnapshot,
     ) -> Result<Option<CompiledVirtualPred>> {
         let Self::VirtualDynamic { target, .. } = self else {
             return Err(ParquetError::general(
                 "compile_virtual_dynamic_snapshot called on non-VirtualDynamic filter",
             ));
         };
-        let Some(pred) = &snapshot.pred else {
+        let Some(pred) = &snapshot.predicate else {
             return Ok(None);
         };
         compile_virtual_pred(*target, pred).map(Some)
@@ -940,11 +941,11 @@ pub(crate) struct FilterPlan {
 
 impl FilterPlan {
     /// Compiles `filters` against `ctl`, preserving caller registration order
-    /// (so `FilterOrder::Fixed` never reorders `Filter::Batch` behind
+    /// (so `FilterOrder::Fixed` never reorders `ScanFilter::Batch` behind
     /// single-column filters).
     pub(crate) fn compile(
         ctl: &CompileCtl<'_>,
-        filters: &[Filter],
+        filters: &[ScanFilter],
         order: FilterOrder,
     ) -> Result<Self> {
         let mut compiled = Vec::with_capacity(filters.len());
@@ -965,7 +966,7 @@ impl FilterPlan {
 
         for (id, filter) in filters.iter().enumerate() {
             match filter {
-                Filter::Pred(cond) => match resolve_filter_target(ctl, &cond.column)? {
+                ScanFilter::Pred(cond) => match resolve_filter_target(ctl, &cond.column)? {
                     FilterTarget::Physical(resolved) => {
                         has_physical_stats_filters = true;
                         let descriptor = ctl.parquet_schema.column(resolved.leaf);
@@ -991,7 +992,7 @@ impl FilterPlan {
                         compiled.push(FilterProg::VirtualPred { id, pred });
                     }
                 },
-                Filter::Dynamic(cond) => match resolve_filter_target(ctl, &cond.column)? {
+                ScanFilter::Dynamic(cond) => match resolve_filter_target(ctl, &cond.column)? {
                     FilterTarget::Physical(resolved) => {
                         has_physical_stats_filters = true;
                         let descriptor = Arc::clone(&ctl.parquet_schema.columns()[resolved.leaf]);
@@ -1013,24 +1014,26 @@ impl FilterPlan {
                         });
                     }
                 },
-                Filter::Column { column, filter } => match resolve_filter_target(ctl, column)? {
-                    FilterTarget::Physical(target) => {
-                        compiled.push(FilterProg::Column {
-                            id,
-                            target,
-                            filter: Arc::clone(filter),
-                        });
+                ScanFilter::Column { column, filter } => {
+                    match resolve_filter_target(ctl, column)? {
+                        FilterTarget::Physical(target) => {
+                            compiled.push(FilterProg::Column {
+                                id,
+                                target,
+                                filter: Arc::clone(filter),
+                            });
+                        }
+                        FilterTarget::Virtual(kind) => {
+                            record_virtual(kind);
+                            compiled.push(FilterProg::VirtualColumn {
+                                id,
+                                target: kind,
+                                filter: Arc::clone(filter),
+                            });
+                        }
                     }
-                    FilterTarget::Virtual(kind) => {
-                        record_virtual(kind);
-                        compiled.push(FilterProg::VirtualColumn {
-                            id,
-                            target: kind,
-                            filter: Arc::clone(filter),
-                        });
-                    }
-                },
-                Filter::Batch { columns, filter } => {
+                }
+                ScanFilter::Batch { columns, filter } => {
                     let columns = resolve_batch_columns(ctl, columns)?;
                     for &kind in &columns.virtual_cols {
                         record_virtual(kind);
@@ -1088,7 +1091,7 @@ impl FilterPlan {
     }
 
     /// Whether any filter targets a virtual column (including virtual columns
-    /// in `Filter::Batch`).
+    /// in `ScanFilter::Batch`).
     #[inline]
     pub(crate) fn has_virtual_filters(&self) -> bool {
         self.has_row_group_index_filters || self.has_row_number_filters()

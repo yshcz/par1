@@ -9,9 +9,9 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use super::{
-    AdaptiveFeedback, AsyncReadAt, Collation, Columns, FetchPolicy, Filter, FilterOrder,
-    FloatComparison, IoHints, IoRequest, MemoryUsage, OpenOptions, ParquetFile, PredicateSemantics,
-    PruningOptions, ReadAt, RequestId, Result, Rows, ScanMetrics, ScanPoll, VirtualColumn,
+    AdaptiveFeedback, AsyncReadAt, Collation, Columns, FetchPolicy, FilterOrder, FloatComparison,
+    IoHints, IoRequest, MemoryUsage, OpenOptions, ParquetFile, PredicateSemantics, PruningOptions,
+    ReadAt, RequestId, Result, Rows, ScanFilter, ScanMetrics, ScanPoll, VirtualColumn,
 };
 
 impl ParquetFile {
@@ -400,7 +400,7 @@ pub struct ScanOptions {
     native: par1_reader::ScanOptions,
     rows: Rows,
     virtual_columns: Vec<VirtualColumn>,
-    filters: Vec<Filter>,
+    filters: Vec<ScanFilter>,
 }
 
 impl ScanOptions {
@@ -430,7 +430,7 @@ impl ScanOptions {
     }
 
     /// Selects the physical file columns included in output batches (default:
-    /// [`Columns::All`]); columns referenced only by [`Filter`]s are fetched
+    /// [`Columns::All`]); columns referenced only by [`ScanFilter`]s are fetched
     /// automatically when needed. Virtual output columns are registered
     /// separately with [`Self::with_virtual_column`] or
     /// [`Self::with_virtual_columns`].
@@ -493,7 +493,7 @@ impl ScanOptions {
     /// [`col`](super::col), [`row_number`](super::row_number), or
     /// [`row_group_index`](super::row_group_index)); a row is returned if it
     /// passes every filter.
-    pub fn with_filter(mut self, filter: impl Into<Filter>) -> Self {
+    pub fn with_filter(mut self, filter: impl Into<ScanFilter>) -> Self {
         self.filters.push(filter.into());
         self
     }
@@ -503,7 +503,7 @@ impl ScanOptions {
     pub fn with_filters<I, F>(mut self, filters: I) -> Self
     where
         I: IntoIterator<Item = F>,
-        F: Into<Filter>,
+        F: Into<ScanFilter>,
     {
         self.filters.extend(filters.into_iter().map(Into::into));
         self
@@ -598,7 +598,7 @@ impl ScanOptions {
     ///
     /// Reusing feedback across files with different filter counts discards
     /// only per-filter ordering stats and falls back to cold-start order;
-    /// advancing a [`DynamicFilter`](super::DynamicFilter)'s generation resets
+    /// advancing a [`DynamicPredicateSource`](super::DynamicPredicateSource)'s generation resets
     /// only that filter's entry.
     pub fn with_adaptive_feedback(mut self, feedback: AdaptiveFeedback) -> Self {
         self.native = self.native.with_adaptive_feedback(feedback);
@@ -622,7 +622,7 @@ impl ScanOptions {
             let batch_kv: Option<Arc<[par1_format::metadata::KeyValue]>> = if self
                 .filters
                 .iter()
-                .any(|f| matches!(f, Filter::Batch { .. }))
+                .any(|f| matches!(f, ScanFilter::Batch { .. }))
             {
                 key_value_metadata.map(Arc::from)
             } else {
@@ -1086,7 +1086,7 @@ mod tests {
 
         use arrow_array::{Array, BooleanArray, Float32Array};
 
-        use super::super::{ArrayFilter, ColumnSelector};
+        use super::super::{ColumnFilter, ColumnSelector};
 
         struct ReadyAsync(Bytes);
 
@@ -1134,7 +1134,7 @@ mod tests {
 
         struct PositiveFilter;
 
-        impl ArrayFilter for PositiveFilter {
+        impl ColumnFilter for PositiveFilter {
             fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
                 Ok(eval_values(values, |v| v > 0, |v| v > 0.0))
             }
@@ -1183,11 +1183,11 @@ mod tests {
         let float_file = write_batch(&float_batch);
 
         let options = ScanOptions::new()
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: ColumnSelector::Name("v".to_owned()),
                 filter: Arc::new(PositiveFilter),
             })
-            .with_filter(Filter::Batch {
+            .with_filter(ScanFilter::Batch {
                 columns: Columns::Leaves(vec![0]),
                 filter: Arc::new(|batch: &RecordBatch| {
                     Ok(eval_values(

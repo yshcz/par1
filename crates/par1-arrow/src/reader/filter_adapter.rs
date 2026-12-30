@@ -1,6 +1,6 @@
 //! Runs Arrow filter callbacks inside a native scan.
 //!
-//! [`ArrayFilter`] receives one Arrow array and [`BatchFilter`] receives
+//! [`ColumnFilter`] receives one Arrow array and [`BatchFilter`] receives
 //! the requested columns together. The adapter converts the returned
 //! Boolean array to a native selection mask. A null result drops the row.
 
@@ -16,10 +16,10 @@ use par1_format::metadata::KeyValue;
 use par1_ir::schema::{IrSchema, IrType};
 use par1_ir::{BitBuf, IrBatch, IrColumn};
 
-use super::{ArrayFilter, BatchFilter};
+use super::{BatchFilter, ColumnFilter};
 use par1_reader::filter::{BatchFilter as NativeBatchFilter, ColumnFilter as NativeColumnFilter};
 
-pub(super) fn column_filter(filter: Arc<dyn ArrayFilter>) -> Arc<dyn NativeColumnFilter> {
+pub(super) fn column_filter(filter: Arc<dyn ColumnFilter>) -> Arc<dyn NativeColumnFilter> {
     Arc::new(ColumnAdapter {
         filter,
         data_type: OnceLock::new(),
@@ -38,7 +38,7 @@ pub(super) fn batch_filter(
 }
 
 struct ColumnAdapter {
-    filter: Arc<dyn ArrayFilter>,
+    filter: Arc<dyn ColumnFilter>,
     data_type: OnceLock<(IrType, ArrowType)>,
 }
 
@@ -109,7 +109,7 @@ mod tests {
 
     struct GreaterThanTen;
 
-    impl ArrayFilter for GreaterThanTen {
+    impl ColumnFilter for GreaterThanTen {
         fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
             let mask = if let Some(ints) = values.as_any().downcast_ref::<Int32Array>() {
                 ints.values().iter().map(|&v| v > 10).collect::<Vec<_>>()
@@ -194,9 +194,9 @@ mod tests {
         use crate::reader::is_virtual_column;
         use arrow_schema::extension::ExtensionType;
 
-        // Single-column ArrayFilter targeting virtual Int64 values (row_number / row_group_index).
+        // Single-column ColumnFilter targeting virtual Int64 values (row_number / row_group_index).
         struct EvenInt64;
-        impl ArrayFilter for EvenInt64 {
+        impl ColumnFilter for EvenInt64 {
             fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
                 let ints = values
                     .as_any()
@@ -361,6 +361,39 @@ mod tests {
         assert_eq!(
             bitmap_to_boolean_array(zero_col_adapter.filter(&zero_col_batch).unwrap()),
             BooleanArray::from(vec![true, false, true])
+        );
+    }
+
+    #[test]
+    fn column_filter_blanket_impl_accepts_closures() {
+        let filter = super::super::ScanFilter::column(
+            "id",
+            Arc::new(|values: &dyn Array| -> Result<BooleanArray> {
+                let ints = values.as_any().downcast_ref::<Int32Array>().unwrap();
+                Ok(BooleanArray::from(
+                    ints.values()
+                        .iter()
+                        .map(|&v| v % 2 == 0)
+                        .collect::<Vec<_>>(),
+                ))
+            }),
+        );
+        let super::super::ScanFilter::Column { filter, .. } = filter else {
+            panic!("expected ScanFilter::Column");
+        };
+        assert!(!filter.passes_null());
+        let adapter = column_filter(filter);
+        let col = IrColumn::from_typed(
+            &IrType::Int32,
+            IrBuf::from_vec(vec![1_i32, 2, 3, 4]),
+            0,
+            4,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            bitmap_to_boolean_array(adapter.filter(&col, &IrType::Int32).unwrap()),
+            BooleanArray::from(vec![false, true, false, true])
         );
     }
 }

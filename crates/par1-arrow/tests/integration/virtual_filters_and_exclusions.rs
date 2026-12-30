@@ -22,11 +22,12 @@ use arrow_schema::extension::{
 use arrow_schema::{DataType, Field, FieldRef, Schema};
 use bytes::Bytes;
 use par1_arrow::reader::{
-    ArrayFilter, AsyncParquetReader, AsyncReadAt, BatchFilter, ColumnSelector, Columns,
-    DynamicFilter, FetchPolicy, Filter, FilterOrder, FooterMode, GroupRows, IoFuture, IoHints,
+    AsyncParquetReader, AsyncReadAt, BatchFilter, ColumnFilter, ColumnSelector, Columns,
+    DynamicPredicateSource, FetchPolicy, FilterOrder, FooterMode, GroupRows, IoFuture, IoHints,
     OpenOptions, PageIndexPolicy, ParquetErrorKind, ParquetFile, ParquetReader, ParquetScan,
-    PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue, ScanOptions, ScanPoll,
-    SkipReason, ValuePredicate, VirtualColumn, col, is_virtual_column, row_group_index, row_number,
+    PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue, ScanFilter, ScanOptions,
+    ScanPoll, SkipReason, ValuePredicate, VirtualColumn, col, is_virtual_column, row_group_index,
+    row_number,
 };
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{self as arrow_rs, ArrowWriter};
@@ -861,7 +862,7 @@ struct ModArrayFilter {
     passes_null: bool,
 }
 
-impl ArrayFilter for ModArrayFilter {
+impl ColumnFilter for ModArrayFilter {
     fn filter(&self, values: &dyn Array) -> par1_arrow::reader::Result<BooleanArray> {
         let arr = values.as_primitive::<arrow_array::types::Int64Type>();
         let mask: Vec<Option<bool>> = arr
@@ -908,16 +909,16 @@ enum RefFilter {
         remainder: i64,
         passes_null: bool,
     },
-    /// Pure-virtual `Filter::Batch` over `[row_number(), row_group_index()]`.
+    /// Pure-virtual `ScanFilter::Batch` over `[row_number(), row_group_index()]`.
     PureVirtBatchExplicit { rn_mod: i64, rg_allowed: Vec<i64> },
-    /// Pure-virtual `Filter::Batch` via `Columns::names` over registered virtual columns.
+    /// Pure-virtual `ScanFilter::Batch` via `Columns::names` over registered virtual columns.
     PureVirtBatchNamed {
         rn_name: &'static str,
         rn_offset: i64,
         rg_name: &'static str,
         min_sum: i64,
     },
-    /// Mixed physical + virtual `Filter::Batch`: checks `score.unwrap_or(rn_val) >= threshold`
+    /// Mixed physical + virtual `ScanFilter::Batch`: checks `score.unwrap_or(rn_val) >= threshold`
     /// and verifies `BooleanArray` NULL entries do not pass.
     MixedCoalesceBatch {
         rn_name: &'static str,
@@ -925,38 +926,45 @@ enum RefFilter {
         threshold: i64,
         emit_null_for_false: bool,
     },
-    /// Mixed physical + virtual `Filter::Batch` via `Columns::Selectors` combining
+    /// Mixed physical + virtual `ScanFilter::Batch` via `Columns::Selectors` combining
     /// `[col("id"), row_number(), col("plain_note")]` with duplicate `row_number()`
     /// to verify selector deduplication and physical-before-virtual ordering.
     MixedSelectorBatch { divisor: i64 },
 }
 
 impl RefFilter {
-    fn to_filter(&self) -> Filter {
+    fn to_filter(&self) -> ScanFilter {
         match self {
             Self::PhysInt {
                 col_name,
                 op,
                 null_allowed,
-            } => Filter::pred(col(*col_name), op.to_predicate()).with_null_allowed(*null_allowed),
+            } => ScanFilter::from(
+                par1_ir::ColumnPredicate::new(col(*col_name), op.to_predicate())
+                    .with_null_allowed(*null_allowed),
+            ),
             Self::PhysStr {
                 col_name,
                 op,
                 null_allowed,
-            } => Filter::pred(col(*col_name), op.to_predicate()).with_null_allowed(*null_allowed),
+            } => ScanFilter::from(
+                par1_ir::ColumnPredicate::new(col(*col_name), op.to_predicate())
+                    .with_null_allowed(*null_allowed),
+            ),
             Self::VirtPred {
                 target,
                 op,
                 null_allowed,
-            } => {
-                Filter::pred(target.selector(), op.to_predicate()).with_null_allowed(*null_allowed)
-            }
+            } => ScanFilter::from(
+                par1_ir::ColumnPredicate::new(target.selector(), op.to_predicate())
+                    .with_null_allowed(*null_allowed),
+            ),
             Self::PhysColumnMod {
                 col_name,
                 modulus,
                 remainder,
                 passes_null,
-            } => Filter::Column {
+            } => ScanFilter::Column {
                 column: col(*col_name),
                 filter: Arc::new(ModArrayFilter {
                     modulus: *modulus,
@@ -969,7 +977,7 @@ impl RefFilter {
                 modulus,
                 remainder,
                 passes_null,
-            } => Filter::Column {
+            } => ScanFilter::Column {
                 column: target.selector(),
                 filter: Arc::new(ModArrayFilter {
                     modulus: *modulus,
@@ -980,7 +988,7 @@ impl RefFilter {
             Self::PureVirtBatchExplicit { rn_mod, rg_allowed } => {
                 let rn_mod = *rn_mod;
                 let rg_allowed = rg_allowed.clone();
-                Filter::Batch {
+                ScanFilter::Batch {
                     columns: Columns::from([row_number(), row_group_index()]),
                     filter: Arc::new(move |batch: &RecordBatch| {
                         assert_eq!(batch.num_columns(), 2);
@@ -1013,7 +1021,7 @@ impl RefFilter {
                 let rn_name = *rn_name;
                 let rg_name = *rg_name;
                 let min_sum = *min_sum;
-                Filter::Batch {
+                ScanFilter::Batch {
                     // Intentionally repeat `rn_name` to verify deduplication.
                     columns: Columns::names([rn_name, rg_name, rn_name]),
                     filter: Arc::new(move |batch: &RecordBatch| {
@@ -1047,7 +1055,7 @@ impl RefFilter {
                 let emit_null_for_false = *emit_null_for_false;
                 // List virtual name BEFORE physical name to verify BatchFilter
                 // receives physical columns first, then virtual columns.
-                Filter::Batch {
+                ScanFilter::Batch {
                     columns: Columns::names([rn_name, "score"]),
                     filter: Arc::new(move |batch: &RecordBatch| {
                         assert_eq!(batch.num_columns(), 2);
@@ -1081,7 +1089,7 @@ impl RefFilter {
             }
             Self::MixedSelectorBatch { divisor } => {
                 let divisor = *divisor;
-                Filter::Batch {
+                ScanFilter::Batch {
                     // Mix selectors out of schema order and duplicate `row_number()`.
                     columns: Columns::from([
                         col("plain_note"),
@@ -1412,7 +1420,7 @@ fn verify_case_across_matrix(
 
     let prunings = [PruningOptions::ALL, PruningOptions::DECODE_ONLY];
     let policies = [
-        FetchPolicy::RowGroup,
+        FetchPolicy::Eager,
         FetchPolicy::FilterFirst,
         FetchPolicy::Adaptive,
     ];
@@ -1614,7 +1622,7 @@ fn differential_virtual_filters_and_exclusions_full_matrix() {
             batch_size: 5,
             window_bytes: 256,
         },
-        // Virtual + physical Filter::Column (ArrayFilter) + Rows::exclude_ranges
+        // Virtual + physical ScanFilter::Column (ColumnFilter) + Rows::exclude_ranges
         // (unsorted, overlapping, inverted, out-of-bounds clamped).
         DifferentialCase {
             label: "column_hooks_and_exclude_ranges".into(),
@@ -1655,7 +1663,7 @@ fn differential_virtual_filters_and_exclusions_full_matrix() {
             batch_size: 5,
             window_bytes: 384,
         },
-        // Pure-virtual + mixed physical/virtual Filter::Batch + Rows::exclude_mask
+        // Pure-virtual + mixed physical/virtual ScanFilter::Batch + Rows::exclude_mask
         // with sliced non-zero bit offset.
         DifferentialCase {
             label: "pure_and_mixed_batch_filters_with_sliced_exclude_mask".into(),
@@ -1831,7 +1839,7 @@ fn differential_virtual_filters_and_exclusions_full_matrix() {
         verify_case_across_matrix(&fixture, &pf, case, true);
     }
 
-    // Verify `Filter::Batch { columns: Columns::All, .. }` stays physical-only
+    // Verify `ScanFilter::Batch { columns: Columns::All, .. }` stays physical-only
     // even when virtual columns are registered on the scan.
     let phys_col_count = pf.arrow_schema().fields().len();
     let seen_cols = Arc::new(AtomicUsize::new(0));
@@ -1844,7 +1852,7 @@ fn differential_virtual_filters_and_exclusions_full_matrix() {
                     VirtualColumn::row_number("rn"),
                     VirtualColumn::row_group_index("rg"),
                 ])
-                .with_filter(Filter::Batch {
+                .with_filter(ScanFilter::Batch {
                     columns: Columns::All,
                     filter: Arc::new(move |batch: &RecordBatch| {
                         assert_eq!(batch.num_columns(), phys_col_count);
@@ -2270,7 +2278,7 @@ fn iceberg_v3_end_to_end_workflow_and_schema_hint() {
     dv_deleted.extend(384u64..512);
     let dv_set: std::collections::HashSet<u64> = dv_deleted.iter().copied().collect();
 
-    let coalesce_filter = || Filter::Batch {
+    let coalesce_filter = || ScanFilter::Batch {
         columns: Columns::names(["_row_id", "_row_id_synth"]),
         filter: Arc::new(|batch: &RecordBatch| {
             assert_eq!(batch.num_columns(), 2);
@@ -2661,7 +2669,7 @@ fn arrow_rs_virtual_extension_types_and_datafusion_interop() {
             .with_virtual_columns(vcols.clone())
             .with_filter(col("_pos_arrow_rs").between(20i64, 70i64))
             .with_filter(col("_rg_par1").is_in([0i64, 2i64]))
-            .with_filter(Filter::Batch {
+            .with_filter(ScanFilter::Batch {
                 columns: Columns::names(["id", "_pos_par1"]),
                 filter: Arc::new(|batch: &RecordBatch| {
                     // Extension metadata flows into BatchFilter schemas too.
@@ -2910,7 +2918,7 @@ fn arrow_rs_virtual_extension_types_and_datafusion_interop() {
 }
 
 // ============================================================================
-// 4. DuckDB-style 2-pass Late Materialization with Filter::Dynamic on row_number
+// 4. DuckDB-style 2-pass Late Materialization with ScanFilter::Dynamic on row_number
 // ============================================================================
 
 struct MutableDynamicPred {
@@ -2933,10 +2941,10 @@ impl MutableDynamicPred {
     }
 }
 
-impl DynamicFilter for MutableDynamicPred {
-    fn snapshot(&self) -> par1_arrow::reader::DynamicSnapshot {
+impl DynamicPredicateSource for MutableDynamicPred {
+    fn snapshot(&self) -> par1_arrow::reader::PredicateSnapshot {
         let pred = self.pred.lock().unwrap();
-        par1_arrow::reader::DynamicSnapshot::new(
+        par1_arrow::reader::PredicateSnapshot::new(
             self.generation.load(Ordering::Acquire),
             pred.clone(),
         )
@@ -3057,7 +3065,7 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
         .collect();
     assert_eq!(winning_rns, expected_pass1);
 
-    // ---- Pass 2: wide-payload scan with Filter::Dynamic on row_number() ----
+    // ---- Pass 2: wide-payload scan with ScanFilter::Dynamic on row_number() ----
     // Open a fresh FooterMode::Lazy handle so we can assert exact decoded_chunk_count.
     let lazy_pf = ParquetFile::open(
         &file_bytes,
@@ -3083,9 +3091,9 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
             ScanOptions::new()
                 .with_columns(Columns::names(["k", "blob_a", "blob_b"]))
                 .with_virtual_columns(vec![VirtualColumn::row_number("rn")])
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     row_number(),
-                    Arc::clone(&dyn_pred) as Arc<dyn DynamicFilter>,
+                    Arc::clone(&dyn_pred) as Arc<dyn DynamicPredicateSource>,
                 ))
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_io_hints(hints)
@@ -3256,9 +3264,9 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
         ScanOptions::new()
             .with_columns(Columns::names(["k"]))
             .with_virtual_columns(vec![VirtualColumn::row_number_with_offset("rn_s", 10_000)])
-            .with_filter(Filter::dynamic(
+            .with_filter(ScanFilter::dynamic(
                 col("rn_s"),
-                Arc::clone(&shifted_dyn) as Arc<dyn DynamicFilter>,
+                Arc::clone(&shifted_dyn) as Arc<dyn DynamicPredicateSource>,
             ))
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_io_hints(hints)
@@ -3296,7 +3304,7 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
     assert_eq!(sync_shifted, want_shifted);
     assert_eq!(async_shifted, want_shifted);
 
-    // Companion check: `DynamicFilter` on `row_number()` starting as `None`
+    // Companion check: `DynamicPredicateSource` on `row_number()` starting as `None`
     // (passes all) and tightening mid-RG 0 to an empty set (`AlwaysFalse`)
     // immediately stops fetching RG 0's remaining payload pages and skips RGs 1..5
     // with `DynamicFilterPruned` and 0 additional lazy chunk decodes.
@@ -3314,9 +3322,9 @@ fn duckdb_two_pass_late_materialization_dynamic_row_number() {
             ScanOptions::new()
                 .with_columns(Columns::names(["blob_a"]))
                 .with_virtual_columns(vec![VirtualColumn::row_number("rn")])
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     row_number(),
-                    Arc::clone(&none_to_empty) as Arc<dyn DynamicFilter>,
+                    Arc::clone(&none_to_empty) as Arc<dyn DynamicPredicateSource>,
                 ))
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_io_hints(hints)
@@ -3603,7 +3611,7 @@ fn adversarial_planned_row_range_mutations_and_failed_scan() {
                 ScanOptions::new()
                     .with_columns(Columns::names(["id"]))
                     .with_virtual_columns(vec![VirtualColumn::row_number("rn")])
-                    .with_fetch_policy(FetchPolicy::RowGroup)
+                    .with_fetch_policy(FetchPolicy::Eager)
                     .with_offset(5),
             )
             .unwrap();
@@ -3645,7 +3653,7 @@ fn adversarial_planned_row_range_mutations_and_failed_scan() {
             .scan(
                 ScanOptions::new()
                     .with_columns(Columns::names(["id"]))
-                    .with_fetch_policy(FetchPolicy::RowGroup),
+                    .with_fetch_policy(FetchPolicy::Eager),
             )
             .unwrap();
         assert!(matches!(scan.poll_batch().unwrap(), ScanPoll::NeedIo));
@@ -3688,7 +3696,7 @@ fn adversarial_planned_row_range_mutations_and_failed_scan() {
                     // Virtual filter narrows RG 0 to 8..13 and completely excludes RG 2 & RG 3!
                     .with_filter(row_number().between(8i64, 12i64))
                     .with_filter(col("score").ge(-5i64))
-                    .with_fetch_policy(FetchPolicy::RowGroup),
+                    .with_fetch_policy(FetchPolicy::Eager),
             )
             .unwrap();
         assert_eq!(scan.planned_row_range().unwrap(), Some(8..13));
@@ -3771,22 +3779,22 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
     for filters in [
         // rn_a == 105 (file row 5) AND rn_b == 210 (file row 10)
         vec![
-            Filter::from(col("rn_a").eq(105i64)),
-            Filter::from(col("rn_b").eq(210i64)),
+            ScanFilter::from(col("rn_a").eq(105i64)),
+            ScanFilter::from(col("rn_b").eq(210i64)),
         ],
         // rn_a in [100..=110] (file 0..=10) AND rn_b in [215..=225] (file 15..=25)
         vec![
-            Filter::from(col("rn_a").between(100i64, 110i64)),
-            Filter::from(col("rn_b").between(215i64, 225i64)),
+            ScanFilter::from(col("rn_a").between(100i64, 110i64)),
+            ScanFilter::from(col("rn_b").between(215i64, 225i64)),
         ],
         // Out-of-domain i128 literal on Int64 virtual column folds to AlwaysFalse.
-        vec![Filter::from(row_number().eq(i128::from(i64::MAX) + 1))],
+        vec![ScanFilter::from(row_number().eq(i128::from(i64::MAX) + 1))],
         // Empty IN list on virtual column folds to AlwaysFalse.
-        vec![Filter::from(row_number().is_in(Vec::<i64>::new()))],
+        vec![ScanFilter::from(row_number().is_in(Vec::<i64>::new()))],
         // Contradictory same-target virtual predicates fold statically.
         vec![
-            Filter::from(row_number().ge(20i64)),
-            Filter::from(row_number().le(10i64)),
+            ScanFilter::from(row_number().ge(20i64)),
+            ScanFilter::from(row_number().le(10i64)),
         ],
     ] {
         // Fresh lazy ParquetFile per case so DECODE_ONLY below does not populate
@@ -3878,9 +3886,9 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
                 ScanOptions::new()
                     .with_columns(Columns::names(["id"]))
                     .with_rows(Rows::exclude_ranges([10..20, 27..112]))
-                    .with_filter(Filter::dynamic(
+                    .with_filter(ScanFilter::dynamic(
                         row_number(),
-                        dyn_disjoint_pred as Arc<dyn DynamicFilter>,
+                        dyn_disjoint_pred as Arc<dyn DynamicPredicateSource>,
                     )),
             )
             .unwrap();
@@ -3978,28 +3986,31 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
         Arc::new(|b: &RecordBatch| Ok(BooleanArray::from(vec![true; b.num_rows()])));
 
     let collision_filters = vec![
-        ("pred_col_id", Filter::from(col("id").eq(0i64))),
+        ("pred_col_id", ScanFilter::from(col("id").eq(0i64))),
         (
             "dynamic_col_id",
-            Filter::dynamic(col("id"), Arc::clone(&dummy_dyn) as Arc<dyn DynamicFilter>),
+            ScanFilter::dynamic(
+                col("id"),
+                Arc::clone(&dummy_dyn) as Arc<dyn DynamicPredicateSource>,
+            ),
         ),
         (
             "column_hook_col_id",
-            Filter::Column {
+            ScanFilter::Column {
                 column: col("id"),
-                filter: Arc::clone(&dummy_col_filter) as Arc<dyn ArrayFilter>,
+                filter: Arc::clone(&dummy_col_filter) as Arc<dyn ColumnFilter>,
             },
         ),
         (
             "batch_names_id",
-            Filter::Batch {
+            ScanFilter::Batch {
                 columns: Columns::names(["id"]),
                 filter: Arc::clone(&noop_batch),
             },
         ),
         (
             "batch_selectors_col_id",
-            Filter::Batch {
+            ScanFilter::Batch {
                 columns: Columns::from([col("id")]),
                 filter: Arc::clone(&noop_batch),
             },
@@ -4025,7 +4036,7 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
                 .with_virtual_columns(vec![VirtualColumn::row_number("id")])
                 .with_filter(row_number().between(0i64, 4i64))
                 .with_filter(ColumnSelector::path(["id"]).ge(0i64))
-                .with_filter(Filter::Batch {
+                .with_filter(ScanFilter::Batch {
                     columns: Columns::from([ColumnSelector::leaf(0), row_number()]),
                     filter: Arc::new(|b: &RecordBatch| {
                         Ok(BooleanArray::from(vec![true; b.num_rows()]))
@@ -4054,28 +4065,31 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
         VirtualColumn::row_group_index("v"),
     ];
     let dup_collision_filters = vec![
-        ("dup_pred", Filter::from(col("v").eq(0i64))),
+        ("dup_pred", ScanFilter::from(col("v").eq(0i64))),
         (
             "dup_dynamic",
-            Filter::dynamic(col("v"), Arc::clone(&dummy_dyn) as Arc<dyn DynamicFilter>),
+            ScanFilter::dynamic(
+                col("v"),
+                Arc::clone(&dummy_dyn) as Arc<dyn DynamicPredicateSource>,
+            ),
         ),
         (
             "dup_column",
-            Filter::Column {
+            ScanFilter::Column {
                 column: col("v"),
-                filter: Arc::clone(&dummy_col_filter) as Arc<dyn ArrayFilter>,
+                filter: Arc::clone(&dummy_col_filter) as Arc<dyn ColumnFilter>,
             },
         ),
         (
             "dup_batch_names",
-            Filter::Batch {
+            ScanFilter::Batch {
                 columns: Columns::names(["v"]),
                 filter: Arc::clone(&noop_batch),
             },
         ),
         (
             "dup_batch_selectors",
-            Filter::Batch {
+            ScanFilter::Batch {
                 columns: Columns::from([col("v")]),
                 filter: Arc::clone(&noop_batch),
             },
@@ -4108,27 +4122,30 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
     assert_eq!(dup_ok[0].num_rows(), 1);
 
     // 4. Non-UTF8 & wrong-type predicates on virtual columns -> InvalidInput.
-    let wrong_type_filters: Vec<(&str, Filter)> = vec![
-        ("rn_eq_str", Filter::from(row_number().eq("abc"))),
+    let wrong_type_filters: Vec<(&str, ScanFilter)> = vec![
+        ("rn_eq_str", ScanFilter::from(row_number().eq("abc"))),
         (
             "rn_eq_non_utf8",
-            Filter::from(row_number().eq(b"\xff\xfe\x80".as_slice())),
+            ScanFilter::from(row_number().eq(b"\xff\xfe\x80".as_slice())),
         ),
         (
             "rg_starts_with_str",
-            Filter::from(row_group_index().starts_with("0")),
+            ScanFilter::from(row_group_index().starts_with("0")),
         ),
         (
             "rg_ends_with_str",
-            Filter::from(row_group_index().ends_with("0")),
+            ScanFilter::from(row_group_index().ends_with("0")),
         ),
-        ("rn_contains_str", Filter::from(row_number().contains("1"))),
-        ("rn_like_str", Filter::from(row_number().like("1%"))),
-        ("rn_eq_bool", Filter::from(row_number().eq(true))),
-        ("rn_eq_f64", Filter::from(row_number().eq(1.5f64))),
+        (
+            "rn_contains_str",
+            ScanFilter::from(row_number().contains("1")),
+        ),
+        ("rn_like_str", ScanFilter::from(row_number().like("1%"))),
+        ("rn_eq_bool", ScanFilter::from(row_number().eq(true))),
+        ("rn_eq_f64", ScanFilter::from(row_number().eq(1.5f64))),
         (
             "registered_non_utf8_starts_with",
-            Filter::from(col("rn_pos").starts_with(b"\x80\xff")),
+            ScanFilter::from(col("rn_pos").starts_with(b"\x80\xff")),
         ),
     ];
     for (label, filter) in wrong_type_filters {
@@ -4150,9 +4167,9 @@ fn adversarial_contradictory_cross_offset_collisions_and_invalid_inputs() {
             ScanOptions::new()
                 .with_columns(Columns::None)
                 .with_virtual_columns(vec![VirtualColumn::row_number("rn")])
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     row_number(),
-                    bad_dyn as Arc<dyn DynamicFilter>,
+                    bad_dyn as Arc<dyn DynamicPredicateSource>,
                 )),
         )
         .unwrap();
@@ -4293,7 +4310,7 @@ fn async_reader_parity_virtual_filters_exclusions_offsets_and_lazy_footer() {
         .with_rows(Rows::exclude_indices([0, 5, 27, 62, 111]))
         .with_filter(col("rn_neg").ge(-980i64))
         .with_filter(col("score").gt(-10i64).or_null())
-        .with_filter(Filter::Batch {
+        .with_filter(ScanFilter::Batch {
             columns: Columns::names(["score", "rn_neg"]),
             filter: Arc::new(|b: &RecordBatch| {
                 let scores = b.column(0).as_primitive::<arrow_array::types::Int64Type>();

@@ -9,7 +9,7 @@ use super::plan::PlannedRowGroup;
 use super::requests::{ReqKey, RequestTracker};
 use super::row_group::RowGroupExecution;
 use crate::decode::{AdaptiveFeedback, RowBudget};
-use crate::filter::{Filter, FilterOrder};
+use crate::filter::{FilterOrder, ScanFilter};
 use crate::io::IoHints;
 use crate::selection::RowSelection;
 use crate::settings::{
@@ -23,7 +23,7 @@ pub(super) struct ScanSettings {
     pub(super) columns: Columns,
     pub(super) virtual_columns: Vec<VirtualColumn>,
     pub(super) rows: Rows,
-    pub(super) filters: Vec<Filter>,
+    pub(super) filters: Vec<ScanFilter>,
     pub(super) filter_order: FilterOrder,
     pub(super) semantics: PredicateSemantics,
     pub(super) pruning: PruningOptions,

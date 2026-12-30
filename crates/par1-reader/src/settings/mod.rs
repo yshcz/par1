@@ -50,7 +50,7 @@ pub enum Utf8Mode {
 /// - [`ScanOptions::with_columns`](crate::ScanOptions::with_columns) accepts
 ///   only file columns. Add computed columns separately with
 ///   [`ScanOptions::with_virtual_column`](crate::ScanOptions::with_virtual_column).
-/// - [`Filter::Batch`](crate::Filter::Batch) also accepts virtual columns
+/// - [`ScanFilter::Batch`](crate::ScanFilter::Batch) also accepts virtual columns
 ///   through [`Self::Names`] or [`Self::Selectors`]. The filter receives file
 ///   columns first, then each virtual column in the order first selected.
 ///   [`Self::All`] always refers to file columns alone.
@@ -546,7 +546,7 @@ impl VirtualColumnKind {
 /// Controls whether a filtered row group fetches all needed columns upfront or
 /// reads filter columns ahead of payload columns.
 ///
-/// Fetching all columns upfront ([`Self::RowGroup`]) minimizes storage round
+/// Fetching all columns upfront ([`Self::Eager`]) minimizes storage round
 /// trips at the cost of reading payload bytes for rows later discarded by
 /// filters. Fetching filter columns first ([`Self::FilterFirst`]) avoids
 /// reading excluded payload pages (when an `OffsetIndex` is available) at the
@@ -554,16 +554,16 @@ impl VirtualColumnKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FetchPolicy {
-    /// Chooses per row group between [`Self::RowGroup`] and
+    /// Chooses per row group between [`Self::Eager`] and
     /// [`Self::FilterFirst`] based on storage hints (in-memory sources always
-    /// use [`Self::RowGroup`]), the filter columns' share of selected bytes,
+    /// use [`Self::Eager`]), the filter columns' share of selected bytes,
     /// whether potentially skippable payload bytes exceed
     /// [`IoHints::coalesce_gap`](crate::IoHints::coalesce_gap), and observed
     /// selectivity from earlier row groups.
     #[default]
     Adaptive,
     /// Fetches every needed column of a row group in one round upfront.
-    RowGroup,
+    Eager,
     /// Fetches filter columns first, then requests only the payload pages
     /// containing surviving rows (requires an `OffsetIndex` to skip individual
     /// payload pages).
@@ -597,8 +597,8 @@ pub struct PruningOptions {
     /// Skip pages (or whole row groups) using the column and offset page
     /// indexes before fetching data.
     pub page_index: bool,
-    /// Evaluate [`Filter::Pred`](crate::Filter::Pred) and
-    /// [`Filter::Column`](crate::Filter::Column) against dictionary pages
+    /// Evaluate [`ScanFilter::Pred`](crate::ScanFilter::Pred) and
+    /// [`ScanFilter::Column`](crate::ScanFilter::Column) against dictionary pages
     /// during row-group decode so dictionary-encoded data pages whose keys
     /// cannot match are skipped without decoding values.
     pub dictionary_pages: bool,

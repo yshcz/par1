@@ -27,7 +27,7 @@
 //!    logical read rounds, rounds to first batch, `pages_decompressed`,
 //!    `pages_skipped`, `row_groups_pruned`, wall time, and arithmetic
 //!    simulated RTT estimates (`wall + rounds * 20ms` / `50ms`, without
-//!    sleeping) across `FetchPolicy::RowGroup`, `FetchPolicy::FilterFirst`,
+//!    sleeping) across `FetchPolicy::Eager`, `FetchPolicy::FilterFirst`,
 //!    and `FetchPolicy::Adaptive`.
 //!
 //! Environment variables:
@@ -51,8 +51,9 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile,
-    PruningOptions, ScalarValue, ScanMetrics, ScanOptions, SchemaOptions, ValuePredicate,
+    ColumnSelector, Columns, FetchPolicy, OpenOptions, PageIndexPolicy, ParquetFile,
+    PruningOptions, ScalarValue, ScanFilter, ScanMetrics, ScanOptions, SchemaOptions,
+    ValuePredicate,
 };
 use par1_arrow::writer::{
     BloomFilterOptions, ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel,
@@ -176,7 +177,7 @@ enum Int64Pred {
 
 impl Int64Pred {
     /// Builds the corresponding `par1` column filter on `column_name`.
-    fn to_par1_filter(self, column_name: &str) -> Filter {
+    fn to_par1_filter(self, column_name: &str) -> ScanFilter {
         let predicate = match self {
             Self::Eq(v) => ValuePredicate::Eq(ScalarValue::Int64(v)),
             Self::Range { lower, upper } => ValuePredicate::Range {
@@ -184,7 +185,7 @@ impl Int64Pred {
                 upper: Some((ScalarValue::Int64(upper), false)),
             },
         };
-        Filter::pred(ColumnSelector::Name(column_name.to_owned()), predicate)
+        ScanFilter::pred(ColumnSelector::Name(column_name.to_owned()), predicate)
     }
 
     /// Evaluates the predicate on a decoded `Int64Array` for `parquet`'s
@@ -770,7 +771,7 @@ fn run_par1(
     fixture: &Fixture,
     use_view_schema: bool,
     columns: Columns,
-    filter: Option<Filter>,
+    filter: Option<ScanFilter>,
     policy: FetchPolicy,
 ) -> RunTelemetry {
     let remote = CountingRemoteSource::new(fixture.file_bytes.clone());
@@ -956,7 +957,7 @@ fn run_best_of(reps: usize) {
 
     // 1. Unfiltered full-read baseline.
     let (base_par1_ms, base_old_ms) = if case_selected("baseline_full") {
-        let par1_check = run_par1(&fixture, false, Columns::All, None, FetchPolicy::RowGroup);
+        let par1_check = run_par1(&fixture, false, Columns::All, None, FetchPolicy::Eager);
         let old_check = run_parquet(&fixture, None, None);
         if par1_check.rows != old_check || par1_check.rows != rows {
             record_failure(
@@ -969,7 +970,7 @@ fn run_best_of(reps: usize) {
             (f64::NAN, f64::NAN)
         } else {
             let (par1_ms, tel) = best_ms(reps, || {
-                run_par1(&fixture, false, Columns::All, None, FetchPolicy::RowGroup)
+                run_par1(&fixture, false, Columns::All, None, FetchPolicy::Eager)
             });
             let (old_ms, _) = best_ms(reps, || run_parquet(&fixture, None, None));
             println!();
@@ -1018,7 +1019,7 @@ fn run_best_of(reps: usize) {
         );
 
         let policies = [
-            ("RowGroup", FetchPolicy::RowGroup),
+            ("RowGroup", FetchPolicy::Eager),
             ("FilterFirst", FetchPolicy::FilterFirst),
             ("Adaptive", FetchPolicy::Adaptive),
         ];
@@ -1124,7 +1125,7 @@ fn run_best_of(reps: usize) {
                     case.use_view_schema,
                     proj.clone(),
                     None,
-                    FetchPolicy::RowGroup,
+                    FetchPolicy::Eager,
                 )
             });
             let (rg_ms, rg_tel) = best_ms(reps, || {
@@ -1133,7 +1134,7 @@ fn run_best_of(reps: usize) {
                     case.use_view_schema,
                     proj.clone(),
                     Some(filter.clone()),
-                    FetchPolicy::RowGroup,
+                    FetchPolicy::Eager,
                 )
             });
             let (ff_ms, ff_tel) = best_ms(reps, || {
@@ -1194,7 +1195,7 @@ fn bench_criterion(c: &mut Criterion) {
         let mut group = c.benchmark_group("baseline_full");
         group.throughput(Throughput::Elements(rows as u64));
         group.bench_function("par1_unfiltered", |b| {
-            b.iter(|| run_par1(&fixture, false, Columns::All, None, FetchPolicy::RowGroup));
+            b.iter(|| run_par1(&fixture, false, Columns::All, None, FetchPolicy::Eager));
         });
         group.bench_function("parquet_unfiltered", |b| {
             b.iter(|| run_parquet(&fixture, None, None));
@@ -1224,7 +1225,7 @@ fn bench_criterion(c: &mut Criterion) {
         let mut group = c.benchmark_group(&case.name);
         group.throughput(Throughput::Elements(rows as u64));
         for (policy_name, policy) in [
-            ("par1_row_group", FetchPolicy::RowGroup),
+            ("par1_row_group", FetchPolicy::Eager),
             ("par1_filter_first", FetchPolicy::FilterFirst),
             ("par1_adaptive", FetchPolicy::Adaptive),
         ] {
@@ -1281,7 +1282,7 @@ fn bench_criterion(c: &mut Criterion) {
                     case.use_view_schema,
                     proj.clone(),
                     None,
-                    FetchPolicy::RowGroup,
+                    FetchPolicy::Eager,
                 )
             });
         });

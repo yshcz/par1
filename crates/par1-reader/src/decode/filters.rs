@@ -69,8 +69,8 @@ const MAX_ACCUM: f64 = 1e15;
 /// - tier 3: dictionary-encoded single-column predicate
 /// - tier 4: fixed-width single-column predicate
 /// - tier 5: variable-width (`BYTE_ARRAY`) single-column predicate
-/// - tier 6: `Filter::Column` (`ColumnFilter` callback)
-/// - tier 7: physical or mixed `Filter::Batch` (`BatchFilter` callback)
+/// - tier 6: `ScanFilter::Column` (`ColumnFilter` callback)
+/// - tier 7: physical or mixed `ScanFilter::Batch` (`BatchFilter` callback)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ColdFilterKey {
     pub(crate) tier: u8,
@@ -414,7 +414,7 @@ fn cmp_filter_rank(
 /// - payload page/byte survival ratio (`0.0..=1.0`),
 /// - row-group hit rate (`0.0..=1.0`), and
 /// - per-filter cost and selectivity in filter registration order, paired with
-///   each [`DynamicFilter`](crate::DynamicFilter)'s last observed generation.
+///   each [`DynamicPredicateSource`](crate::DynamicPredicateSource)'s last observed generation.
 ///
 /// Extract a snapshot with
 /// [`ParquetScan::adaptive_feedback`](crate::ParquetScan::adaptive_feedback),
@@ -500,7 +500,7 @@ impl AdaptiveFeedback {
     /// Non-finite or negative internal samples are ignored and accumulators
     /// stay bounded. When both snapshots carry per-filter samples with
     /// different filter counts, per-filter stats are cleared rather than
-    /// misindexed. When a [`DynamicFilter`](crate::DynamicFilter) slot has a
+    /// misindexed. When a [`DynamicPredicateSource`](crate::DynamicPredicateSource) slot has a
     /// newer generation on one side, the newer generation's stats replace the
     /// older side's entry while sibling filters and file-level rates merge
     /// normally.
@@ -823,7 +823,7 @@ pub(super) struct FilterStats {
     /// Per-filter scanned row counts aligned with `metrics`.
     pub(super) input_rows: Vec<u64>,
     /// Intra-RG cumulative adaptive stats per filter (reset per filter when a
-    /// `DynamicFilter` generation changes).
+    /// `DynamicPredicateSource` generation changes).
     rg_adaptive: Vec<FilterFeedback>,
 }
 
@@ -836,7 +836,7 @@ pub(crate) struct FilterRuntime {
     /// File-global 0-based starting row index of this row group (`0` when no
     /// row-number filter is active).
     file_row_offset: i64,
-    /// Last observed `DynamicFilter::generation()` per filter index, captured
+    /// Last observed `DynamicPredicateSource::generation()` per filter index, captured
     /// alongside `prior_feedback` before chunk I/O so later generation bumps
     /// invalidate stale priors before the first window runs.
     dynamic_generations: Vec<Option<u64>>,
@@ -1803,7 +1803,7 @@ impl FilterRuntime {
 
     /// Runs active filters on `win` starting at `win.next_filter_pos()`,
     /// preserving `FilterOrder::Fixed` registration order, snapshotting
-    /// `DynamicFilter` at window start, sharing decoded columns in
+    /// `DynamicPredicateSource` at window start, sharing decoded columns in
     /// `win.columns`, measuring execution time excluding column decode and
     /// initialization overhead, and periodically reordering under
     /// `FilterOrder::Adaptive`.
@@ -1817,7 +1817,7 @@ impl FilterRuntime {
         let mut dynamic_gen_changed = false;
 
         // Before running window filters from scratch, check if any
-        // DynamicFilter generation advanced since setup or the prior window
+        // DynamicPredicateSource generation advanced since setup or the prior window
         // (e.g. during chunk I/O or after hand-off) so stale prior stats are
         // invalidated before selecting window 0's execution order.
         if win.next_filter_pos() == Some(0) {
@@ -2431,8 +2431,8 @@ mod tests {
     use crate::file::footer::RowGroupChunkCache;
     use crate::filter::compile::{CompileCtl, FilterPlan};
     use crate::filter::{
-        DynamicFilter, Filter, FilterOrder, ScalarValue, ValuePredicate, col, row_group_index,
-        row_number,
+        DynamicPredicateSource, FilterOrder, ScalarValue, ScanFilter, ValuePredicate, col,
+        row_group_index, row_number,
     };
     use crate::selection::{RowSelection, WindowSelection};
     use crate::settings::VirtualColumn;
@@ -2464,10 +2464,10 @@ mod tests {
         }
     }
 
-    impl DynamicFilter for MutableDyn {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+    impl DynamicPredicateSource for MutableDyn {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
             let pred = self.pred.lock().unwrap();
-            crate::filter::DynamicSnapshot::new(
+            crate::filter::PredicateSnapshot::new(
                 self.generation.load(AtomicOrdering::Acquire),
                 pred.clone(),
             )
@@ -2562,7 +2562,7 @@ mod tests {
         footer: &ParquetFooter,
         resolved: &crate::settings::ResolvedColumns,
         vcols: &[VirtualColumn],
-        filters: &[Filter],
+        filters: &[ScanFilter],
         order: FilterOrder,
         row_group: usize,
         file_row_offset: i64,
@@ -2705,7 +2705,7 @@ mod tests {
 
         // Window covers RG 1 (`file_row_offset = 20`), `rg_start = 4`, len = 10 ->
         // 0-based file rows 24..34 (`rn_pos`: 1024..1034, `rn_neg`: -26..-16).
-        let run_case = |filters: &[Filter],
+        let run_case = |filters: &[ScanFilter],
                         sel: WindowSelection,
                         use_prepass: bool,
                         order: FilterOrder|
@@ -2724,7 +2724,7 @@ mod tests {
         };
 
         let sparse = sparse_window_selection(10, &[1, 3, 5, 7, 9]);
-        let cases: &[(&str, Vec<Filter>, WindowSelection, Vec<usize>)] = &[
+        let cases: &[(&str, Vec<ScanFilter>, WindowSelection, Vec<usize>)] = &[
             (
                 "always_true",
                 vec![row_number().is_not_null().into()],
@@ -2932,11 +2932,14 @@ mod tests {
             let dyn_rn = MutableDyn::new(None);
             let dyn_rg = MutableDyn::new(Some(ValuePredicate::Eq(ScalarValue::Int64(1))));
             let filters = vec![
-                Filter::from(col("rn_pos").ge(132_i64)),
-                Filter::dynamic(row_number(), Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>),
-                Filter::dynamic(
+                ScanFilter::from(col("rn_pos").ge(132_i64)),
+                ScanFilter::dynamic(
+                    row_number(),
+                    Arc::clone(&dyn_rn) as Arc<dyn DynamicPredicateSource>,
+                ),
+                ScanFilter::dynamic(
                     row_group_index(),
-                    Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
+                    Arc::clone(&dyn_rg) as Arc<dyn DynamicPredicateSource>,
                 ),
             ];
             let mut state = test_decode_state(1, 30, false);
@@ -2976,7 +2979,7 @@ mod tests {
 
             // Window evaluator directly returns `Err` when `offset + file_row_offset + rg_start + max_rel`
             // overflows `i64`.
-            let overflow_filters = vec![Filter::from(col("rn_pos").ge(0_i64))];
+            let overflow_filters = vec![ScanFilter::from(col("rn_pos").ge(0_i64))];
             let mut overflow_state = test_decode_state(1, 30, false);
             let mut overflow_rt = build_virtual_runtime(
                 &footer,

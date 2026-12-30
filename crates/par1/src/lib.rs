@@ -286,14 +286,14 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AdaptiveFeedback, AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk,
-    ColumnFilter, Columns, CompiledCondition, DynamicCondition, DynamicFilter, DynamicSnapshot,
-    FetchId, FetchPolicy, Filter, FilterOrder, FooterMode, FooterOptions, GroupRows,
-    IndexErrorPolicy, IntoGroupRows, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler,
-    LeafMapping, MemoryUsage, MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader,
-    PageIndexPolicy, PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader, ParquetScan,
-    PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder, ScanMetrics, ScanOptions,
-    ScanPoll, SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter,
-    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
+    ColumnFilter, Columns, CompiledCondition, DynamicPredicate, DynamicPredicateSource, FetchId,
+    FetchPolicy, FilterOrder, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,
+    IntoGroupRows, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
+    MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy,
+    PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader, ParquetScan, PredicateSnapshot,
+    PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder, ScanFilter, ScanMetrics,
+    ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex,
+    StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
     geography_bbox_may_intersect, geometry_bbox_may_intersect, prune_row_groups_by_bbox,
     row_group_may_match_bbox,
 };
@@ -481,9 +481,9 @@ mod reader_tests {
         let _: fn(&VirtualColumn) -> &ir::IrField = VirtualColumn::field;
         let _: fn(&VirtualColumn) -> Option<i64> = VirtualColumn::row_number_offset;
         let _: fn(O, Rows) -> O = O::with_rows;
-        let _: fn(O, Filter) -> O = O::with_filter;
+        let _: fn(O, ScanFilter) -> O = O::with_filter;
         let _: fn(O, ColumnPredicate) -> O = O::with_filter;
-        let _: fn(O, DynamicCondition) -> O = O::with_filter;
+        let _: fn(O, DynamicPredicate) -> O = O::with_filter;
         let _: fn(O, FilterOrder) -> O = O::with_filter_order;
         let _: fn(O, PredicateSemantics) -> O = O::with_predicate_semantics;
         let _: fn(O, FloatComparison) -> O = O::with_float_comparison;
@@ -493,6 +493,16 @@ mod reader_tests {
         let _: fn(&O) -> Collation = O::collation;
         let _: fn(O, PruningOptions) -> O = O::with_pruning;
         let _: fn(O, FetchPolicy) -> O = O::with_fetch_policy;
+        let _ = (
+            FetchPolicy::Adaptive,
+            FetchPolicy::Eager,
+            FetchPolicy::FilterFirst,
+        );
+        let _: fn(&'static str, std::sync::Arc<dyn DynamicPredicateSource>) -> ScanFilter =
+            ScanFilter::dynamic;
+        let _: fn(&'static str, std::sync::Arc<dyn ColumnFilter>) -> ScanFilter =
+            ScanFilter::column;
+        let _: fn(Columns, std::sync::Arc<dyn BatchFilter>) -> ScanFilter = ScanFilter::batch;
         let _: fn(O, IoHints) -> O = O::with_io_hints;
         let _: fn(O, AdaptiveFeedback) -> O = O::with_adaptive_feedback;
         let _: fn() -> Rows = Rows::all;
@@ -540,10 +550,11 @@ mod reader_tests {
             ValuePredicate,
             ColumnPredicate,
             ScalarValue,
-            DynamicSnapshot,
+            PredicateSnapshot,
         )> = None;
-        let _: fn(u64, Option<ValuePredicate>) -> DynamicSnapshot = DynamicSnapshot::new;
-        let _: fn(DynamicSnapshot, bool) -> DynamicSnapshot = DynamicSnapshot::with_null_allowed;
+        let _: fn(u64, Option<ValuePredicate>) -> PredicateSnapshot = PredicateSnapshot::new;
+        let _: fn(PredicateSnapshot, bool) -> PredicateSnapshot =
+            PredicateSnapshot::with_null_allowed;
         let _: fn(&ir::IrType, &ValuePredicate, bool) -> Result<CompiledCondition> =
             CompiledCondition::compile;
         let _: fn(&CompiledCondition) -> bool = CompiledCondition::passes_null;
@@ -556,7 +567,11 @@ mod reader_tests {
         let _: fn() -> ColumnSelector = row_number;
         let _: fn() -> ColumnSelector = row_group_index;
         let _: Option<(&dyn ColumnFilter, &dyn BatchFilter)> = None;
-        let _: Option<(&dyn DynamicFilter, DynamicCondition, &dyn PageIndexProvider)> = None;
+        let _: Option<(
+            &dyn DynamicPredicateSource,
+            DynamicPredicate,
+            &dyn PageIndexProvider,
+        )> = None;
         type IndexTargets<'a> = &'a [(usize, usize, PageIndexKind)];
         let _: fn(&ParquetFile, IndexTargets, IndexErrorPolicy) -> Result<PageIndexLoader> =
             ParquetFile::page_index_loader;

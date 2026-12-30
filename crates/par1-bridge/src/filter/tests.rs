@@ -134,8 +134,9 @@ mod integration {
     use par1_ir::values::Utf8Values;
     use par1_ir::{BitBuilder, IrBatch, IrColumn};
     use par1_reader::{
-        ColumnSelector, ColumnStep, Columns, FieldMatching, Filter, OpenOptions, ParquetFile,
-        ParquetReader, ScanOptions, SchemaOptions, ValuePredicate, VirtualColumn, col, row_number,
+        ColumnSelector, ColumnStep, Columns, FieldMatching, OpenOptions, ParquetFile,
+        ParquetReader, ScanFilter, ScanOptions, SchemaOptions, ValuePredicate, VirtualColumn, col,
+        row_number,
     };
     use par1_writer::ParquetWriter;
 
@@ -419,11 +420,11 @@ mod integration {
         ]);
         let lowered = lower_filter_expr(&leaf_expr, &file, &[]).unwrap();
         assert_eq!(lowered.len(), 2);
-        assert!(matches!(lowered[0], Filter::Pred(_)));
-        assert!(matches!(lowered[1], Filter::Pred(_)));
+        assert!(matches!(lowered[0], ScanFilter::Pred(_)));
+        assert!(matches!(lowered[1], ScanFilter::Pred(_)));
         assert_eq!(run_query(&bytes, &file, &leaf_expr), vec![1, 4]);
 
-        // Double negation / singleton Or still unwrap for native Filter::Pred pushdown.
+        // Double negation / singleton Or still unwrap for native ScanFilter::Pred pushdown.
         let unwrapped = !!FilterExpr::or([FilterExpr::and([
             col("score").ge(80i32).into(),
             col("id").le(3i64).into(),
@@ -433,11 +434,11 @@ mod integration {
         assert!(
             lowered_unwrapped
                 .iter()
-                .all(|f| matches!(f, Filter::Pred(_)))
+                .all(|f| matches!(f, ScanFilter::Pred(_)))
         );
         assert_eq!(run_query(&bytes, &file, &unwrapped), vec![1]);
 
-        // Group-column IsNull / NOT(IsNull) via Name, Path, and FieldId routes to Filter::Batch.
+        // Group-column IsNull / NOT(IsNull) via Name, Path, and FieldId routes to ScanFilter::Batch.
         for group_expr in [
             !FilterExpr::from(col("request").is_null()),
             !FilterExpr::from(ColumnSelector::path(["request"]).is_null()),
@@ -445,7 +446,7 @@ mod integration {
         ] {
             let lowered_group = lower_filter_expr(&group_expr, &file, &[]).unwrap();
             assert_eq!(lowered_group.len(), 1);
-            assert!(matches!(lowered_group[0], Filter::Batch { .. }));
+            assert!(matches!(lowered_group[0], ScanFilter::Batch { .. }));
             assert_eq!(run_query(&bytes, &file, &group_expr), vec![1, 2, 4, 5]);
         }
 
@@ -457,7 +458,7 @@ mod integration {
         ] {
             let lowered_false = lower_filter_expr(&always_false, &file, &[]).unwrap();
             assert_eq!(lowered_false.len(), 1);
-            assert!(matches!(lowered_false[0], Filter::Pred(_)));
+            assert!(matches!(lowered_false[0], ScanFilter::Pred(_)));
             assert_eq!(run_query(&bytes, &file, &always_false), Vec::<i64>::new());
         }
 
@@ -713,7 +714,7 @@ mod integration {
         let bytes = Bytes::from(bytes);
         let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
 
-        // Both duplicate-named children selected in the same Filter::Batch.
+        // Both duplicate-named children selected in the same ScanFilter::Batch.
         let steps_second =
             ColumnSelector::steps([ColumnStep::name("s"), ColumnStep::field_id("x", 20)]);
         let expr = FilterExpr::or([
@@ -893,7 +894,7 @@ mod integration {
 
         // Pushdown IsNull on Geometry and residual NOT(Eq(WKB)) on Geography.
         let is_null_filters = fs.lower(&col("geom").is_null().into()).unwrap();
-        assert!(matches!(is_null_filters.as_slice(), [Filter::Pred(_)]));
+        assert!(matches!(is_null_filters.as_slice(), [ScanFilter::Pred(_)]));
         let mut null_ids = Vec::new();
         let mut opts = ScanOptions::new().with_columns(Columns::names(["id"]));
         for f in is_null_filters {
@@ -919,12 +920,12 @@ mod integration {
         // Row 1 is NULL -> NOT(UNKNOWN) = UNKNOWN -> excluded; only row 2 (id=30) matches.
         assert_eq!(not_a_ids, vec![30]);
 
-        // BboxIntersects pushdown (`Filter::Pred`) and residual `NOT(BboxIntersects)` (`Filter::Batch`).
+        // BboxIntersects pushdown (`ScanFilter::Pred`) and residual `NOT(BboxIntersects)` (`ScanFilter::Batch`).
         let box_a = par1_format::geospatial::BoundingBox::new(0.0, 2.0, 0.0, 3.0);
         let bbox_filters = fs
             .lower(&col("geom").bbox_intersects(box_a).into())
             .unwrap();
-        assert!(matches!(bbox_filters.as_slice(), [Filter::Pred(_)]));
+        assert!(matches!(bbox_filters.as_slice(), [ScanFilter::Pred(_)]));
         let mut opts_bbox = ScanOptions::new().with_columns(Columns::names(["id"]));
         for f in bbox_filters {
             opts_bbox = opts_bbox.with_filter(f);
@@ -943,7 +944,7 @@ mod integration {
             .unwrap();
         assert!(matches!(
             not_bbox_filters.as_slice(),
-            [Filter::Batch { .. }]
+            [ScanFilter::Batch { .. }]
         ));
         let mut opts_not_bbox = ScanOptions::new().with_columns(Columns::names(["id"]));
         for f in not_bbox_filters {
@@ -1072,7 +1073,7 @@ mod integration {
             let geom_filters = fs
                 .lower(&col("geom").bbox_intersects(box_a).into())
                 .unwrap();
-            assert!(matches!(geom_filters.as_slice(), [Filter::Pred(_)]));
+            assert!(matches!(geom_filters.as_slice(), [ScanFilter::Pred(_)]));
             let opts = ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_filters(geom_filters);
@@ -1089,7 +1090,7 @@ mod integration {
                     col("geom").bbox_intersects(box_a).into(),
                 ))
                 .unwrap();
-            assert!(matches!(not_geom.as_slice(), [Filter::Batch { .. }]));
+            assert!(matches!(not_geom.as_slice(), [ScanFilter::Batch { .. }]));
             let opts_not = ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_filters(not_geom);
@@ -1108,7 +1109,7 @@ mod integration {
                     col("geog").bbox_intersects(north_box).into(),
                 ]))
                 .unwrap();
-            assert!(matches!(or_geog.as_slice(), [Filter::Batch { .. }]));
+            assert!(matches!(or_geog.as_slice(), [ScanFilter::Batch { .. }]));
             let opts_geog = ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_filters(or_geog);

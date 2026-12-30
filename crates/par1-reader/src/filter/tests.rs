@@ -100,7 +100,7 @@ fn strings(values: &[Option<&str>]) -> IrColumn {
 fn eval_dynamic_snapshot(
     column: &IrColumn,
     filter: &FilterProg,
-    snapshot: &DynamicSnapshot,
+    snapshot: &PredicateSnapshot,
 ) -> Result<BitBuf> {
     let Some(snapshot) = filter.compile_dynamic_snapshot(snapshot)? else {
         return Ok(bits(std::iter::repeat_n(true, column.len())));
@@ -170,12 +170,14 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs = FilterPlan::compile(
         &ctx,
         &[
-            Filter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
-            Filter::pred(
-                ColumnSelector::Name("u".into()),
-                ValuePredicate::Eq(ScalarValue::Int32(7)),
-            )
-            .or_null(),
+            ScanFilter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
+            ScanFilter::from(
+                crate::filter::ColumnPredicate::new(
+                    ColumnSelector::Name("u".into()),
+                    ValuePredicate::Eq(ScalarValue::Int32(7)),
+                )
+                .or_null(),
+            ),
         ],
         FilterOrder::Adaptive,
     )
@@ -189,8 +191,8 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs_contra = FilterPlan::compile(
         &ctx,
         &[
-            Filter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
-            Filter::pred(
+            ScanFilter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
+            ScanFilter::pred(
                 ColumnSelector::Name("u".into()),
                 ValuePredicate::Eq(ScalarValue::Int32(7)),
             ),
@@ -1137,8 +1139,8 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     assert!(descr.column(0).max_rep_level() > 0);
     let err = resolve_target(&ctx, &ColumnSelector::Leaf(0)).unwrap_err();
     assert!(
-        matches!(err.kind(), par1_format::errors::ParquetErrorKind::InvalidInput(msg) if msg.contains("Filter::Batch")),
-        "expected InvalidInput mentioning Filter::Batch, got {err:?}"
+        matches!(err.kind(), par1_format::errors::ParquetErrorKind::InvalidInput(msg) if msg.contains("ScanFilter::Batch")),
+        "expected InvalidInput mentioning ScanFilter::Batch, got {err:?}"
     );
     let err_name = resolve_target(&ctx, &ColumnSelector::Name("items".into())).unwrap_err();
     assert!(matches!(
@@ -1154,15 +1156,15 @@ fn repeated_leaf_and_invalid_targets_rejected() {
 
     // All three single-column filter variants reject repeated leaves via FilterPlan::compile.
     for filter in [
-        Filter::pred(ColumnSelector::Leaf(0), ValuePredicate::IsNull),
-        Filter::Column {
+        ScanFilter::pred(ColumnSelector::Leaf(0), ValuePredicate::IsNull),
+        ScanFilter::Column {
             column: ColumnSelector::Leaf(0),
             filter: Arc::new(Mod2Eval {
                 allow_null: false,
                 wrong_len: false,
             }),
         },
-        Filter::dynamic(
+        ScanFilter::dynamic(
             ColumnSelector::Leaf(0),
             Arc::new(StubDynamic {
                 gen_num: AtomicU64::new(0),
@@ -1200,7 +1202,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     ] {
         let err = FilterPlan::compile(
             &i32_ctx,
-            &[Filter::pred(ColumnSelector::Name("n".into()), bad_pred)],
+            &[ScanFilter::pred(ColumnSelector::Name("n".into()), bad_pred)],
             FilterOrder::Adaptive,
         )
         .unwrap_err();
@@ -1243,9 +1245,9 @@ struct StubDynamic {
     pred: Option<ValuePredicate>,
 }
 
-impl DynamicFilter for StubDynamic {
-    fn snapshot(&self) -> DynamicSnapshot {
-        DynamicSnapshot::new(self.gen_num.load(Ordering::Relaxed), self.pred.clone())
+impl DynamicPredicateSource for StubDynamic {
+    fn snapshot(&self) -> PredicateSnapshot {
+        PredicateSnapshot::new(self.gen_num.load(Ordering::Relaxed), self.pred.clone())
     }
 }
 
@@ -1373,7 +1375,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         Err(par1_format::errors::ParquetErrorKind::InvalidInput(_))
     ));
 
-    // FilterOrder::Fixed MUST preserve Filter::Batch before Filter::Column and DynamicColumn!
+    // FilterOrder::Fixed MUST preserve ScanFilter::Batch before ScanFilter::Column and DynamicColumn!
     let dyn_source = Arc::new(StubDynamic {
         gen_num: AtomicU64::new(1),
         pred: Some(ValuePredicate::Eq(ScalarValue::Int32(2))),
@@ -1381,16 +1383,16 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     let compiled = FilterPlan::compile(
         &ctx,
         &[
-            Filter::Batch {
+            ScanFilter::Batch {
                 columns: Columns::names(["x"]),
                 filter: Arc::new(batch_ok),
             },
-            Filter::pred(ColumnSelector::Name("x".into()), ValuePredicate::IsNotNull),
-            Filter::dynamic(
+            ScanFilter::pred(ColumnSelector::Name("x".into()), ValuePredicate::IsNotNull),
+            ScanFilter::dynamic(
                 ColumnSelector::Name("x".into()),
-                Arc::clone(&dyn_source) as Arc<dyn DynamicFilter>,
+                Arc::clone(&dyn_source) as Arc<dyn DynamicPredicateSource>,
             ),
-            Filter::Column {
+            ScanFilter::Column {
                 column: ColumnSelector::Name("x".into()),
                 filter: Arc::new(Mod2Eval {
                     allow_null: false,
@@ -1450,7 +1452,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
     // when `null_allowed` is unset.
     let dynamic = &compiled.filters()[2];
     assert_eq!(
-        bools(&eval_dynamic_snapshot(&x, dynamic, &DynamicSnapshot::new(0, None)).unwrap()),
+        bools(&eval_dynamic_snapshot(&x, dynamic, &PredicateSnapshot::new(0, None)).unwrap()),
         vec![true, true, true, true]
     );
     // Some(Eq(2)) rejects NULLs without `null_allowed`.
@@ -1466,7 +1468,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
         vec![true, false, true, false]
     );
     // Dynamic IsNull still passes NULLs!
-    let is_null = DynamicSnapshot::new(1, Some(ValuePredicate::IsNull));
+    let is_null = PredicateSnapshot::new(1, Some(ValuePredicate::IsNull));
     assert_eq!(
         bools(&eval_dynamic_snapshot(&x, dynamic, &is_null).unwrap()),
         vec![false, false, true, false]
@@ -2373,9 +2375,9 @@ fn float_and_bytes_predicate_intersection() {
 #[test]
 fn column_condition_converts_to_filter() {
     let cond = col("age").ge(18i32);
-    let filter: Filter = cond.into();
+    let filter: ScanFilter = cond.into();
     match filter {
-        Filter::Pred(cond) => {
+        ScanFilter::Pred(cond) => {
             assert_eq!(cond.column, ColumnSelector::Name("age".into()));
             assert_eq!(
                 cond.predicate,
@@ -2386,13 +2388,13 @@ fn column_condition_converts_to_filter() {
             );
             assert!(!cond.null_allowed);
         }
-        other => panic!("expected Filter::Pred, got {other:?}"),
+        other => panic!("expected ScanFilter::Pred, got {other:?}"),
     }
 
-    let nullable: Filter = col("age").ge(18i32).or_null().into();
+    let nullable: ScanFilter = col("age").ge(18i32).or_null().into();
     match nullable {
-        Filter::Pred(cond) => assert!(cond.null_allowed),
-        other => panic!("expected Filter::Pred, got {other:?}"),
+        ScanFilter::Pred(cond) => assert!(cond.null_allowed),
+        other => panic!("expected ScanFilter::Pred, got {other:?}"),
     }
 }
 
@@ -3317,7 +3319,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         for cols in [Columns::names([name]), Columns::from([col(name)])] {
             let err = FilterPlan::compile(
                 &ambig_ctl,
-                &[Filter::Batch {
+                &[ScanFilter::Batch {
                     columns: cols,
                     filter: Arc::new(|b: &IrBatch| {
                         Ok(bits(std::iter::repeat_n(true, b.num_rows())))
@@ -3342,18 +3344,18 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     assert!(disambig.has_virtual_filters());
     assert!(disambig.has_physical_stats_filters());
 
-    // 4. Filter::Dynamic & Filter::Column compile to VirtualDynamic / VirtualColumn.
+    // 4. ScanFilter::Dynamic & ScanFilter::Column compile to VirtualDynamic / VirtualColumn.
     struct EmptyDyn;
-    impl DynamicFilter for EmptyDyn {
-        fn snapshot(&self) -> DynamicSnapshot {
-            DynamicSnapshot::new(0, None)
+    impl DynamicPredicateSource for EmptyDyn {
+        fn snapshot(&self) -> PredicateSnapshot {
+            PredicateSnapshot::new(0, None)
         }
     }
     let dyn_and_col = FilterPlan::compile(
         &ctl,
         &[
-            Filter::dynamic(col("row_id"), Arc::new(EmptyDyn)),
-            Filter::Column {
+            ScanFilter::dynamic(col("row_id"), Arc::new(EmptyDyn)),
+            ScanFilter::Column {
                 column: row_group_index(),
                 filter: Arc::new(|c: &IrColumn, _ty: &IrType| {
                     Ok(bits(std::iter::repeat_n(true, c.len())))
@@ -3381,7 +3383,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     assert!(dyn_and_col.has_row_group_index_filters());
     assert!(!dyn_and_col.has_physical_stats_filters());
 
-    // 5. Filter::Batch resolution & BatchVirtualKey deduplication.
+    // 5. ScanFilter::Batch resolution & BatchVirtualKey deduplication.
     let noop_batch: Arc<dyn BatchFilter> =
         Arc::new(|b: &IrBatch| Ok(bits(std::iter::repeat_n(true, b.num_rows()))));
     let batch_vcols = vec![
@@ -3399,7 +3401,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     // Columns::All remains physical-only even when virtual columns are registered.
     let all_batch = FilterPlan::compile(
         &batch_ctl,
-        &[Filter::Batch {
+        &[ScanFilter::Batch {
             columns: Columns::All,
             filter: Arc::clone(&noop_batch),
         }],
@@ -3418,7 +3420,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     // while repeating each selector deduplicates cleanly.
     let dedup_batch = FilterPlan::compile(
         &batch_ctl,
-        &[Filter::Batch {
+        &[ScanFilter::Batch {
             columns: Columns::from([
                 col("val"),
                 col("my_rn"),
@@ -3458,10 +3460,10 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         panic!("expected Batch");
     }
 
-    // Pure-virtual Filter::Batch has 0 physical leaves.
+    // Pure-virtual ScanFilter::Batch has 0 physical leaves.
     let pure_virt = FilterPlan::compile(
         &batch_ctl,
-        &[Filter::Batch {
+        &[ScanFilter::Batch {
             columns: Columns::names(["shifted_rn", "shifted_rn"]),
             filter: Arc::clone(&noop_batch),
         }],
@@ -3481,7 +3483,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
         panic!("expected Batch");
     }
 
-    // Filter::Batch resolves ColumnSelector::Steps alongside virtual selectors and rejects empty/missing steps.
+    // ScanFilter::Batch resolves ColumnSelector::Steps alongside virtual selectors and rejects empty/missing steps.
     let g_steps_1 = SchemaType::group_builder("g_old")
         .with_repetition(Repetition::OPTIONAL)
         .with_id(10)
@@ -3526,7 +3528,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     };
     let steps_plan = FilterPlan::compile(
         &steps_ctl,
-        &[Filter::Batch {
+        &[ScanFilter::Batch {
             columns: Columns::from([
                 ColumnSelector::steps([
                     ColumnStep::field_id("renamed", 20),
@@ -3555,7 +3557,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     ] {
         let err = FilterPlan::compile(
             &steps_ctl,
-            &[Filter::Batch {
+            &[ScanFilter::Batch {
                 columns: Columns::from([bad_steps]),
                 filter: Arc::clone(&noop_batch),
             }],

@@ -77,14 +77,14 @@ pub(super) enum VirtualKey {
 /// to recover the group's validity. A virtual column requires no file data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum BoundTarget {
-    /// Non-repeated primitive leaf eligible for native `Filter::Pred` pushdown.
+    /// Non-repeated primitive leaf eligible for native `ScanFilter::Pred` pushdown.
     Primitive {
         path: FieldPath,
         data_type: IrType,
         leaf: usize,
     },
     /// Non-repeated group column (`Struct`, `List`, `Map`) whose validity is
-    /// checked via `Filter::Batch` by projecting a single readable `anchor_leaf`.
+    /// checked via `ScanFilter::Batch` by projecting a single readable `anchor_leaf`.
     Group {
         path: FieldPath,
         data_type: IrType,
@@ -753,7 +753,7 @@ fn scan_parquet_tree<'a>(
     }
 }
 
-/// Picks a single readable Parquet leaf under `node` so `Filter::Batch`
+/// Picks a single readable Parquet leaf under `node` so `ScanFilter::Batch`
 /// projects `node` (and its validity bitmap) with minimal I/O, preferring a
 /// non-repeated primitive leaf inside structs before falling back to any leaf.
 fn pick_group_anchor_leaf(node: &ParquetField) -> Option<usize> {

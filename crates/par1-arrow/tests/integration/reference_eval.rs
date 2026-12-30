@@ -14,7 +14,7 @@
 //!   boundary bytes.
 //! - `StartsWith`/`EndsWith` across `Utf8`/`LargeUtf8`/`Utf8View`/`Binary`/
 //!   `LargeBinary`/`BinaryView`/`FixedSizeBinary`/`Dictionary`.
-//! - All four `Filter` variants (`Column`, `ColumnEval`, `DynamicColumn`,
+//! - All four `ScanFilter` variants (`Column`, `ColumnEval`, `DynamicColumn`,
 //!   `Batch`), `Projection::None`, partial nested projections, and
 //!   discontinuous `RowSelection` + duplicate/reordered `GroupRows` +
 //!   global `offset`/`limit`.
@@ -213,7 +213,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::pred(
             ColumnSelector::Name("f32".into()),
             ValuePredicate::Eq(ScalarValue::Float32(0.0)),
         )),
@@ -244,7 +244,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res_f16 = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::pred(
             ColumnSelector::Name("f16".into()),
             ValuePredicate::Eq(ScalarValue::Float32(1.0001_f32)),
         )),
@@ -256,7 +256,7 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res_f16_bytes = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::pred(
             ColumnSelector::Name("f16".into()),
             ValuePredicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
                 &F16::from_f32(0.0).to_le_bytes(),
@@ -291,13 +291,13 @@ fn uint8_out_of_domain_with_null_allowed() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(
-            Filter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::from(
+            par1_ir::ColumnPredicate::new(
                 ColumnSelector::Name("u".into()),
                 ValuePredicate::Eq(ScalarValue::Int32(-1)),
             )
             .or_null(),
-        ),
+        )),
     )
     .unwrap();
     assert_eq!(collect_i32(&res.batches, 0), vec![Some(1), Some(3)]);
@@ -306,7 +306,7 @@ fn uint8_out_of_domain_with_null_allowed() {
     let res_false = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::pred(
             ColumnSelector::Name("u".into()),
             ValuePredicate::Eq(ScalarValue::Int32(-1)),
         )),
@@ -319,17 +319,17 @@ fn uint8_out_of_domain_with_null_allowed() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_filter(Filter::pred(
+            .with_filter(ScanFilter::pred(
                 ColumnSelector::Name("u".into()),
                 ValuePredicate::IsNull,
             ))
-            .with_filter(
-                Filter::pred(
+            .with_filter(ScanFilter::from(
+                par1_ir::ColumnPredicate::new(
                     ColumnSelector::Name("u".into()),
                     ValuePredicate::Eq(ScalarValue::Int32(7)),
                 )
                 .or_null(),
-            ),
+            )),
     )
     .unwrap();
     assert_eq!(collect_i32(&res_conj.batches, 0), vec![Some(1), Some(3)]);
@@ -403,7 +403,7 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         evaluate_file(
             &file,
             &meta,
-            &ReferenceQuery::new().with_filter(Filter::pred(
+            &ReferenceQuery::new().with_filter(ScanFilter::pred(
                 ColumnSelector::Path(vec!["s".into(), "x".into()]),
                 ValuePredicate::Eq(ScalarValue::Int32(0)),
             )),
@@ -412,7 +412,7 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         evaluate_batches(
             &meta,
             std::slice::from_ref(&batch),
-            &ReferenceQuery::new().with_filter(Filter::pred(
+            &ReferenceQuery::new().with_filter(ScanFilter::pred(
                 ColumnSelector::Path(vec!["s".into(), "x".into()]),
                 ValuePredicate::Eq(ScalarValue::Int32(0)),
             )),
@@ -426,7 +426,7 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_null = evaluate_batches(
         &meta,
         std::slice::from_ref(&batch),
-        &ReferenceQuery::new().with_filter(Filter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::pred(
             ColumnSelector::Path(vec!["s".into(), "x".into()]),
             ValuePredicate::IsNull,
         )),
@@ -464,7 +464,7 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_deep = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::pred(
             ColumnSelector::Path(vec!["outer".into(), "inner".into(), "k".into()]),
             ValuePredicate::Eq(ScalarValue::Int32(0)),
         )),
@@ -478,13 +478,13 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         &meta,
         &ReferenceQuery::new()
             .with_columns(Columns::paths([["s", "y"]]))
-            .with_filter(
-                Filter::pred(
+            .with_filter(ScanFilter::from(
+                par1_ir::ColumnPredicate::new(
                     ColumnSelector::Path(vec!["s".into(), "x".into()]),
                     ValuePredicate::Eq(ScalarValue::Int32(0)),
                 )
                 .or_null(),
-            ),
+            )),
     )
     .unwrap();
     assert_eq!(res_partial.total_rows(), 2); // rows 0 and 1
@@ -497,13 +497,13 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     assert!(partial_s.is_valid(0));
     assert!(partial_s.is_null(1));
 
-    // Filter::ColumnEval on s.x also respects Struct ancestor NULL synthesis:
+    // ScanFilter::ColumnEval on s.x also respects Struct ancestor NULL synthesis:
     // Row 1 has s = NULL and child slot 0 (even), so allow_null=false rejects it
     // while allow_null=true accepts it.
     let res_eval_no_null = evaluate_batches(
         &meta,
         std::slice::from_ref(&batch),
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(ScanFilter::Column {
             column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
             filter: Arc::new(EvenEval { allow_null: false }),
         }),
@@ -514,7 +514,7 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_eval_with_null = evaluate_batches(
         &meta,
         &[batch],
-        &ReferenceQuery::new().with_filter(Filter::Column {
+        &ReferenceQuery::new().with_filter(ScanFilter::Column {
             column: ColumnSelector::Path(vec!["s".into(), "x".into()]),
             filter: Arc::new(EvenEval { allow_null: true }),
         }),
@@ -750,7 +750,7 @@ struct EvenEval {
     allow_null: bool,
 }
 
-impl ArrayFilter for EvenEval {
+impl ColumnFilter for EvenEval {
     fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
         let a = values.as_any().downcast_ref::<Int32Array>().unwrap();
         // Deliberately emit a NULL boolean on value == 99 (must count as false).
@@ -775,13 +775,13 @@ struct ToggleDynamic {
     threshold: Option<i32>,
 }
 
-impl DynamicFilter for ToggleDynamic {
-    fn snapshot(&self) -> DynamicSnapshot {
+impl DynamicPredicateSource for ToggleDynamic {
+    fn snapshot(&self) -> PredicateSnapshot {
         let pred = self.threshold.map(|t| ValuePredicate::Range {
             lower: Some((ScalarValue::Int32(t), true)),
             upper: None,
         });
-        DynamicSnapshot::new(self.generation.load(Ordering::Relaxed), pred)
+        PredicateSnapshot::new(self.generation.load(Ordering::Relaxed), pred)
     }
 }
 
@@ -821,14 +821,14 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     let file = write_parquet_rgs(&[rg0, rg1]);
     let meta = open_meta(&file);
 
-    // Filter::ColumnEval with null_matches = true:
+    // ScanFilter::ColumnEval with null_matches = true:
     // RG0: id 0 (x=2 even -> true), id 1 (x=99 -> NULL bool -> false), id 2 (x=NULL -> null_matches=true), id 3 (x=4 -> true).
     let res_eval = evaluate_file(
         &file,
         &meta,
         &ReferenceQuery::new()
             .with_row_groups([0])
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: ColumnSelector::Name("x".into()),
                 filter: Arc::new(EvenEval { allow_null: true }),
             }),
@@ -839,7 +839,7 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         vec![Some(0), Some(2), Some(3)]
     );
 
-    // Filter::DynamicColumn with current() == None passes every row.
+    // ScanFilter::DynamicColumn with current() == None passes every row.
     let dyn_none = Arc::new(ToggleDynamic {
         generation: AtomicU64::new(0),
         threshold: None,
@@ -847,13 +847,15 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     let res_dyn_none = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new()
-            .with_filter(Filter::dynamic(ColumnSelector::Name("x".into()), dyn_none)),
+        &ReferenceQuery::new().with_filter(ScanFilter::dynamic(
+            ColumnSelector::Name("x".into()),
+            dyn_none,
+        )),
     )
     .unwrap();
     assert_eq!(res_dyn_none.total_rows(), 9);
 
-    // Filter::DynamicColumn with current() == Some(x >= 8) keeps rows with id 1 (99), 13 (8), 14 (10).
+    // ScanFilter::DynamicColumn with current() == Some(x >= 8) keeps rows with id 1 (99), 13 (8), 14 (10).
     let dyn_some = Arc::new(ToggleDynamic {
         generation: AtomicU64::new(1),
         threshold: Some(8),
@@ -861,8 +863,10 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
     let res_dyn_some = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new()
-            .with_filter(Filter::dynamic(ColumnSelector::Name("x".into()), dyn_some)),
+        &ReferenceQuery::new().with_filter(ScanFilter::dynamic(
+            ColumnSelector::Name("x".into()),
+            dyn_some,
+        )),
     )
     .unwrap();
     assert_eq!(
@@ -870,8 +874,8 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         vec![Some(1), Some(13), Some(14)]
     );
 
-    // Filter::Batch: x + y >= 12 (NULL when x is NULL -> counts as false).
-    let batch_filter = Filter::Batch {
+    // ScanFilter::Batch: x + y >= 12 (NULL when x is NULL -> counts as false).
+    let batch_filter = ScanFilter::Batch {
         columns: Columns::names(["x", "y"]),
         filter: Arc::new(|b: &RecordBatch| {
             let x = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
@@ -900,7 +904,7 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &meta,
         &ReferenceQuery::new()
             .with_columns(Columns::None)
-            .with_filter(Filter::pred(
+            .with_filter(ScanFilter::pred(
                 ColumnSelector::Name("y".into()),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(4), true)),
@@ -934,7 +938,7 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &meta,
         &ReferenceQuery::new()
             .with_entries(plan)
-            .with_filter(Filter::pred(
+            .with_filter(ScanFilter::pred(
                 ColumnSelector::Name("x".into()),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(8), true)),
@@ -1026,7 +1030,7 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(Filter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::pred(
             ColumnSelector::Name("u64".into()),
             ValuePredicate::Eq(ScalarValue::Int128(i128::from(u64::MAX))),
         )),
@@ -1104,7 +1108,7 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
     let res_views = evaluate_file(
         &view_file,
         &view_meta,
-        &ReferenceQuery::new().with_filter(Filter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::pred(
             ColumnSelector::Leaf(1),
             ValuePredicate::StartsWith(Bytes::from_static(b"longer_")),
         )),
@@ -1321,8 +1325,10 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
 
         for (col, pred) in preds {
             for null_allowed in [false, true] {
-                let filter = Filter::pred(ColumnSelector::Name(col.into()), pred.clone())
-                    .with_null_allowed(null_allowed);
+                let filter = ScanFilter::from(
+                    par1_ir::ColumnPredicate::new(ColumnSelector::Name(col.into()), pred.clone())
+                        .with_null_allowed(null_allowed),
+                );
                 let meta = open_meta(&file);
                 let expected = evaluate_file(
                     &file,

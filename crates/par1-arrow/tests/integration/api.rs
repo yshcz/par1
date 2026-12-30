@@ -120,7 +120,7 @@ fn metadata_opens_through_any_source() {
 
 struct Lowercase;
 
-impl ArrayFilter for Lowercase {
+impl ColumnFilter for Lowercase {
     fn filter(&self, values: &dyn Array) -> Result<BooleanArray> {
         Ok(BooleanArray::from(vec![true; values.len()]))
     }
@@ -128,32 +128,34 @@ impl ArrayFilter for Lowercase {
 
 struct Bound(u64);
 
-impl DynamicFilter for Bound {
-    fn snapshot(&self) -> DynamicSnapshot {
+impl DynamicPredicateSource for Bound {
+    fn snapshot(&self) -> PredicateSnapshot {
         let pred = ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x")));
-        DynamicSnapshot::new(self.0, Some(pred))
+        PredicateSnapshot::new(self.0, Some(pred))
     }
 }
 
 #[test]
 fn filters_take_evaluators_and_closures() {
     let filters = vec![
-        Filter::Column {
+        ScanFilter::Column {
             column: ColumnSelector::Path(vec!["a".into(), "b.c".into()]),
             filter: Arc::new(Lowercase),
         },
-        Filter::dynamic(ColumnSelector::FieldId(3), Arc::new(Bound(7))),
-        Filter::Batch {
+        ScanFilter::dynamic(ColumnSelector::FieldId(3), Arc::new(Bound(7))),
+        ScanFilter::Batch {
             columns: Columns::leaves([0, 2]),
             filter: Arc::new(|batch: &RecordBatch| {
                 Ok(BooleanArray::from(vec![false; batch.num_rows()]))
             }),
         },
-        Filter::pred(
-            ColumnSelector::Leaf(1),
-            ValuePredicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
-        )
-        .or_null(),
+        ScanFilter::from(
+            par1_ir::ColumnPredicate::new(
+                ColumnSelector::Leaf(1),
+                ValuePredicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
+            )
+            .or_null(),
+        ),
     ];
     // Shared with another thread.
     let moved = filters.clone();
@@ -310,7 +312,7 @@ fn reader_module_paths_and_signatures() {
         BloomFilterLoader, MetadataLoader, PageIndexLoader,
     );
     same_types!(reader, filter;
-        ColumnPredicate, ColumnSelector, DynamicCondition, DynamicSnapshot, Filter, FilterOrder,
+        ColumnPredicate, ColumnSelector, DynamicPredicate, PredicateSnapshot, ScanFilter, FilterOrder,
         ValuePredicate, ScalarValue,
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
@@ -319,7 +321,7 @@ fn reader_module_paths_and_signatures() {
     let _: fn() -> filter::ColumnSelector = filter::row_number;
     let _: fn() -> reader::ColumnSelector = reader::row_group_index;
     let _: fn() -> filter::ColumnSelector = filter::row_group_index;
-    same_traits!(reader, filter; ArrayFilter, BatchFilter, DynamicFilter);
+    same_traits!(reader, filter; ColumnFilter, BatchFilter, DynamicPredicateSource);
     same_types!(reader, virtual_type; RowNumber, RowGroupIndex);
     let _: fn(&Field) -> bool = reader::is_virtual_column;
     let _: fn(&Field) -> bool = virtual_type::is_virtual_column;
@@ -418,7 +420,7 @@ fn reader_module_paths_and_signatures() {
     let _: fn(&FieldRef) -> reader::Result<reader::VirtualColumn> =
         |field| settings::VirtualColumn::try_from(field);
 
-    type ArrayFn = fn(&dyn filter::ArrayFilter, &dyn Array) -> reader::Result<BooleanArray>;
+    type ArrayFn = fn(&dyn filter::ColumnFilter, &dyn Array) -> reader::Result<BooleanArray>;
     type BatchFn = fn(&dyn filter::BatchFilter, &RecordBatch) -> reader::Result<BooleanArray>;
     let _: ArrayFn = |f, array| f.filter(array);
     let _: BatchFn = |f, batch| f.filter(batch);

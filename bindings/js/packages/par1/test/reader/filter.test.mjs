@@ -39,6 +39,23 @@ describe("@par1/par1 reader filters & pruning", () => {
       assert.equal(prunedRows.length, 1);
       assert.equal(prunedRows[0].id, 35);
 
+      // fetchPolicy: "eager" works identically and legacy "row-group" is rejected.
+      const eagerRows = await readParquetRows(SAMPLE_PATH, {
+        columns: ["id", "city"],
+        filter: col("id").eq(35n),
+        fetchPolicy: "eager",
+        int64: "number",
+      });
+      assert.deepEqual(eagerRows, prunedRows);
+      await assert.rejects(
+        () =>
+          readParquetRows(SAMPLE_PATH, {
+            columns: ["id"],
+            fetchPolicy: /** @type {any} */ ("row-group"),
+          }),
+        (err) => err instanceof ParquetError && err.code === "invalid-input",
+      );
+
       const metrics = prunedScan.metrics();
       assert.equal(metrics.rowGroupsPruned, 1);
       assert.equal(metrics.rowGroupsRead, 1);

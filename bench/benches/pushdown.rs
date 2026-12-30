@@ -30,8 +30,8 @@ use arrow_schema::{ArrowError, Field, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, FetchPolicy, Filter, OpenOptions, PageIndexPolicy, ParquetFile,
-    ReadAt, ScalarValue, ScanMetrics, ScanOptions, ValuePredicate as Par1Predicate,
+    ColumnSelector, Columns, FetchPolicy, OpenOptions, PageIndexPolicy, ParquetFile, ReadAt,
+    ScalarValue, ScanFilter, ScanMetrics, ScanOptions, ValuePredicate as Par1Predicate,
 };
 use par1_arrow::writer::{
     ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel, WriteOptions,
@@ -110,7 +110,7 @@ impl Test {
         }
     }
 
-    fn par1(self, leaf: usize) -> Filter {
+    fn par1(self, leaf: usize) -> ScanFilter {
         let predicate = match self {
             Self::NonEmpty => Par1Predicate::NotEq(ScalarValue::Bytes(Bytes::new())),
             Self::I32Lt(v) => Par1Predicate::Range {
@@ -130,7 +130,7 @@ impl Test {
                 upper: None,
             },
         };
-        Filter::pred(ColumnSelector::Leaf(leaf), predicate)
+        ScanFilter::pred(ColumnSelector::Leaf(leaf), predicate)
     }
 }
 
@@ -806,7 +806,7 @@ impl Cpu {
                     fixture,
                     plan,
                     &fixture.file,
-                    FetchPolicy::RowGroup,
+                    FetchPolicy::Eager,
                     matches!(self, Self::Par1Push),
                     visit,
                 )
@@ -830,7 +830,7 @@ enum Remote {
 }
 
 const REMOTE: [Remote; 4] = [
-    Remote::Par1(FetchPolicy::RowGroup, "row_group"),
+    Remote::Par1(FetchPolicy::Eager, "row_group"),
     Remote::Par1(FetchPolicy::FilterFirst, "filter_first"),
     Remote::Par1(FetchPolicy::Adaptive, "adaptive"),
     Remote::Pq,

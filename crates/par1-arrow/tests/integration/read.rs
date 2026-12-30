@@ -791,7 +791,7 @@ fn supported_and_invalid_scan_options() {
 
     // Supported settings, including virtual columns, filters, partial row
     // selections, FilterFirst, and byte budgets, build cleanly.
-    let filter = Filter::pred(ColumnSelector::Name("id".into()), ValuePredicate::IsNotNull);
+    let filter = ScanFilter::pred(ColumnSelector::Name("id".into()), ValuePredicate::IsNotNull);
     let decoder = meta.scan(
         ScanOptions::new()
             .with_virtual_columns(vec![
@@ -1388,7 +1388,7 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     assert_same_rows(&parallel_repeated, &single_repeated, &"repeated [2, 0, 2]");
 
     // (a)(iii) Filtered OFFSET/LIMIT merge at the consumer in plan order.
-    let filter = Filter::pred(
+    let filter = ScanFilter::pred(
         ColumnSelector::Name("group".into()),
         ValuePredicate::In(Arc::from([ScalarValue::Int64(1), ScalarValue::Int64(4)])),
     );
@@ -2482,8 +2482,8 @@ fn arrow_rows_api_sliced_masks_filters_offset_limit_and_errors() {
         }
     }
 
-    // 2. Order of operations: `Rows` -> `Filter` (bypassed on unfiltered entry) -> offset -> limit.
-    let filter = Filter::pred(
+    // 2. Order of operations: `Rows` -> `ScanFilter` (bypassed on unfiltered entry) -> offset -> limit.
+    let filter = ScanFilter::pred(
         ColumnSelector::Name("bucket".into()),
         ValuePredicate::Eq(ScalarValue::Int32(0)),
     );

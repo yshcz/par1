@@ -8,8 +8,8 @@ use bytes::Bytes;
 use par1::ir::schema::{IrField, IrSchema, IrType};
 use par1::ir::{IrBatch, IrBuf, IrColumn};
 use par1::{
-    ColumnSelector, Columns, Filter, ParquetFile, ParquetReader, ParquetWriter, Result,
-    ScalarValue, ScanOptions, ValuePredicate,
+    ColumnSelector, Columns, ParquetFile, ParquetReader, ParquetWriter, Result, ScalarValue,
+    ScanFilter, ScanOptions, ValuePredicate,
 };
 
 #[test]
@@ -46,7 +46,7 @@ fn native_facade_projects_and_filters() -> Result<()> {
     let file = Bytes::from(file);
     let options = ScanOptions::new()
         .with_columns(Columns::names(["payload"]))
-        .with_filter(Filter::pred(
+        .with_filter(ScanFilter::pred(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Eq(ScalarValue::Int32(1)),
         ));
@@ -276,25 +276,25 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
         .with_filter_order(FilterOrder::Fixed)
         .with_batch_size(64)
         .with_window_bytes(64 * 1024)
-        .with_filter(Filter::pred(
+        .with_filter(ScanFilter::pred(
             ColumnSelector::Name("a".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(100), true)),
                 upper: None,
             },
         ))
-        .with_filter(Filter::Column {
+        .with_filter(ScanFilter::Column {
             column: ColumnSelector::Name("b".into()),
             filter: col_hook,
         })
-        .with_filter(Filter::pred(
+        .with_filter(ScanFilter::pred(
             ColumnSelector::Name("a".into()),
             ValuePredicate::Range {
                 lower: None,
                 upper: Some((ScalarValue::Int64(2200), false)),
             },
         ))
-        .with_filter(Filter::Batch {
+        .with_filter(ScanFilter::Batch {
             columns: Columns::names(["a", "s"]),
             filter: batch_hook,
         })
@@ -330,14 +330,14 @@ fn deferred_selection_chained_filters_views_and_large_unfiltered_batch() -> Resu
     )?;
     let view_opts = ScanOptions::new()
         .with_filter_order(FilterOrder::Fixed)
-        .with_filter(Filter::pred(
+        .with_filter(ScanFilter::pred(
             ColumnSelector::Name("a".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(0), true)),
                 upper: None,
             },
         ))
-        .with_filter(Filter::pred(
+        .with_filter(ScanFilter::pred(
             ColumnSelector::Name("b".into()),
             ValuePredicate::Range {
                 lower: None,

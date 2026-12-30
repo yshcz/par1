@@ -145,7 +145,8 @@ pub use pruning::{
     prune_row_groups_by_bbox, row_group_may_match_bbox,
 };
 pub use settings_impl::{
-    ArrayFilter, BatchFilter, Filter, GroupRows, IntoGroupRows, Rows, RowsBuilder, VirtualColumn,
+    BatchFilter, ColumnFilter, GroupRows, IntoGroupRows, Rows, RowsBuilder, ScanFilter,
+    VirtualColumn,
 };
 pub use virtual_type::{RowGroupIndex, RowNumber, is_virtual_column};
 
@@ -155,9 +156,9 @@ pub use par1_reader::file::{
     ParquetFooter, RowGroup, RowGroupChunksIter, RowGroupsIter, SharedPageIndex, SparsePageIndex,
 };
 pub use par1_reader::filter::{
-    Collation, ColumnPredicate, ColumnSelector, ColumnStep, DynamicCondition, DynamicFilter,
-    DynamicSnapshot, FilterOrder, FloatComparison, PredicateSemantics, ScalarValue, ValuePredicate,
-    col, row_group_index, row_number,
+    Collation, ColumnPredicate, ColumnSelector, ColumnStep, DynamicPredicate,
+    DynamicPredicateSource, FilterOrder, FloatComparison, PredicateSemantics, PredicateSnapshot,
+    ScalarValue, ValuePredicate, col, row_group_index, row_number,
 };
 pub use par1_reader::io;
 pub use par1_reader::io::{
@@ -200,10 +201,10 @@ pub mod file {
 /// Column and batch filters.
 pub mod filter {
     pub use super::{
-        ArrayFilter, BatchFilter, BoundingBox, Collation, ColumnPredicate, ColumnSelector,
-        ColumnStep, DynamicCondition, DynamicFilter, DynamicSnapshot, Filter, FilterOrder,
-        FloatComparison, PredicateSemantics, ScalarValue, ValuePredicate, col, row_group_index,
-        row_number,
+        BatchFilter, BoundingBox, Collation, ColumnFilter, ColumnPredicate, ColumnSelector,
+        ColumnStep, DynamicPredicate, DynamicPredicateSource, FilterOrder, FloatComparison,
+        PredicateSemantics, PredicateSnapshot, ScalarValue, ScanFilter, ValuePredicate, col,
+        row_group_index, row_number,
     };
 }
 
@@ -231,7 +232,7 @@ const _: () = {
     default::<FloatComparison>();
     clone::<FloatComparison>();
     send_sync_static::<FloatComparison>();
-    send_sync_static::<dyn DynamicFilter>();
+    send_sync_static::<dyn DynamicPredicateSource>();
     send_static::<ParquetScan>();
     send_static::<ParquetReader<std::fs::File>>();
     send_static::<AsyncParquetReader<Box<dyn AsyncReadAt>>>();
@@ -248,12 +249,12 @@ const _: () = {
     send_sync_static::<Rows>();
     send_sync_static::<RowsBuilder>();
     send_sync_static::<GroupRows>();
-    send_sync_static::<Filter>();
-    send_sync_static::<DynamicCondition>();
-    send_sync_static::<DynamicSnapshot>();
-    send_sync_static::<dyn ArrayFilter>();
+    send_sync_static::<ScanFilter>();
+    send_sync_static::<DynamicPredicate>();
+    send_sync_static::<PredicateSnapshot>();
+    send_sync_static::<dyn ColumnFilter>();
     send_sync_static::<dyn BatchFilter>();
-    clone::<DynamicSnapshot>();
+    clone::<PredicateSnapshot>();
     clone::<ParquetFile>();
     clone::<ParquetFooter>();
     clone::<OpenOptions>();

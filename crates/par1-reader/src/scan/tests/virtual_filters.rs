@@ -11,7 +11,8 @@ fn virtual_filter_pruning_lazy_footer_offset_index_and_filter_toggle() {
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
     use crate::filter::{
-        DynamicFilter, Filter, ScalarValue, ValuePredicate, col, row_group_index, row_number,
+        DynamicPredicateSource, ScalarValue, ScanFilter, ValuePredicate, col, row_group_index,
+        row_number,
     };
     use crate::settings::{
         Columns, FooterMode, GroupRows, OpenOptions, PageIndexPolicy, Rows, VirtualColumn,
@@ -295,9 +296,12 @@ fn virtual_filter_pruning_lazy_footer_offset_index_and_filter_toggle() {
 
     // 5. Dynamic virtual filter pruning excludes RGs with `DynamicFilterPruned` and 0 chunks.
     struct FixedDynRg;
-    impl DynamicFilter for FixedDynRg {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
-            crate::filter::DynamicSnapshot::new(1, Some(ValuePredicate::Eq(ScalarValue::Int64(99))))
+    impl DynamicPredicateSource for FixedDynRg {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
+            crate::filter::PredicateSnapshot::new(
+                1,
+                Some(ValuePredicate::Eq(ScalarValue::Int64(99))),
+            )
         }
     }
     let pf_dyn = open_lazy();
@@ -305,7 +309,7 @@ fn virtual_filter_pruning_lazy_footer_offset_index_and_filter_toggle() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["x"]))
-                .with_filter(Filter::dynamic(row_group_index(), Arc::new(FixedDynRg))),
+                .with_filter(ScanFilter::dynamic(row_group_index(), Arc::new(FixedDynRg))),
         )
         .unwrap();
     assert_eq!(scan.planned_row_range().unwrap(), None);
@@ -333,7 +337,7 @@ fn virtual_filter_decode_only_matches_pruning_all_across_predicates() {
 
     use super::ScanOptions;
     use crate::file::ParquetFile;
-    use crate::filter::{Filter, FilterOrder, col, row_group_index, row_number};
+    use crate::filter::{FilterOrder, ScanFilter, col, row_group_index, row_number};
     use crate::settings::{
         Columns, GroupRows, OpenOptions, PageIndexPolicy, PruningOptions, Rows, VirtualColumn,
     };
@@ -392,7 +396,7 @@ fn virtual_filter_decode_only_matches_pruning_all_across_predicates() {
             .build()
     };
 
-    let run_ids = |filters: Vec<Filter>,
+    let run_ids = |filters: Vec<ScanFilter>,
                    rows: Option<Rows>,
                    pruning: PruningOptions,
                    order: FilterOrder,
@@ -423,7 +427,7 @@ fn virtual_filter_decode_only_matches_pruning_all_across_predicates() {
 
     // Predicates covering Eq, NotEq, Range, In, NotIn, IsNull, IsNotNull on
     // RowNumber (offset 0, >0, <0) and RowGroupIndex.
-    let cases: Vec<(&str, Vec<Filter>, bool)> = vec![
+    let cases: Vec<(&str, Vec<ScanFilter>, bool)> = vec![
         ("rn0_eq_hit", vec![row_number().eq(37_i64).into()], false),
         (
             "rn0_eq_boundary",
@@ -627,14 +631,14 @@ fn virtual_filter_decode_only_matches_pruning_all_across_predicates() {
     // `WindowColumn::Selected` compaction and dropping when virtual narrows
     // `win.sel`; Adaptive puts virtual Tier 0 first).
     for vfilter in [
-        Filter::from(row_number().between(8_i64, 58_i64)),
-        Filter::from(row_number().eq(15_i64)),
-        Filter::from(row_number().ne(15_i64)),
-        Filter::from(row_number().is_in([5_i64, 15, 25, 35, 65])),
-        Filter::from(row_number().not_in([10_i64, 20, 30, 40])),
-        Filter::from(row_group_index().eq(1_i64)),
+        ScanFilter::from(row_number().between(8_i64, 58_i64)),
+        ScanFilter::from(row_number().eq(15_i64)),
+        ScanFilter::from(row_number().ne(15_i64)),
+        ScanFilter::from(row_number().is_in([5_i64, 15, 25, 35, 65])),
+        ScanFilter::from(row_number().not_in([10_i64, 20, 30, 40])),
+        ScanFilter::from(row_group_index().eq(1_i64)),
     ] {
-        let chained = vec![Filter::from(col("k").ge(2_i64)), vfilter];
+        let chained = vec![ScanFilter::from(col("k").ge(2_i64)), vfilter];
         let expected = run_ids(
             chained.clone(),
             Some(sparse_rows()),
@@ -672,8 +676,8 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
     use crate::filter::{
-        DynamicFilter, Filter, FilterOrder, ScalarValue, ValuePredicate, col, row_group_index,
-        row_number,
+        DynamicPredicateSource, FilterOrder, ScalarValue, ScanFilter, ValuePredicate, col,
+        row_group_index, row_number,
     };
     use crate::settings::{Columns, FooterMode, OpenOptions, PageIndexPolicy, PruningOptions};
 
@@ -692,10 +696,10 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
             guard.1 = pred;
         }
     }
-    impl DynamicFilter for MutableDyn {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+    impl DynamicPredicateSource for MutableDyn {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
             let guard = self.state.lock().unwrap();
-            crate::filter::DynamicSnapshot::new(guard.0, guard.1.clone())
+            crate::filter::PredicateSnapshot::new(guard.0, guard.1.clone())
         }
     }
 
@@ -768,9 +772,9 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
                     .with_columns(Columns::names(["id"]))
                     .with_batch_size(10)
                     .with_pruning(pruning)
-                    .with_filter(Filter::dynamic(
+                    .with_filter(ScanFilter::dynamic(
                         row_number(),
-                        Arc::clone(&dyn_rn) as Arc<dyn DynamicFilter>,
+                        Arc::clone(&dyn_rn) as Arc<dyn DynamicPredicateSource>,
                     )),
             )
             .unwrap();
@@ -812,9 +816,9 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_batch_size(10)
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     row_group_index(),
-                    Arc::clone(&dyn_rg) as Arc<dyn DynamicFilter>,
+                    Arc::clone(&dyn_rg) as Arc<dyn DynamicPredicateSource>,
                 )),
         )
         .unwrap();
@@ -847,9 +851,9 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_batch_size(10)
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     row_number(),
-                    Arc::clone(&dyn_null) as Arc<dyn DynamicFilter>,
+                    Arc::clone(&dyn_null) as Arc<dyn DynamicPredicateSource>,
                 )),
         )
         .unwrap();
@@ -878,7 +882,7 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
-                .with_filter(Filter::dynamic(row_number(), dyn_bad)),
+                .with_filter(ScanFilter::dynamic(row_number(), dyn_bad)),
         )
         .unwrap()
         .into_reader(file.clone());
@@ -922,9 +926,9 @@ fn virtual_dynamic_filter_tightening_mid_rg_across_rgs_and_adaptive() {
                 .with_batch_size(20)
                 .with_filter_order(FilterOrder::Adaptive)
                 .with_filter(col("k").eq(0_i64))
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     row_number(),
-                    Arc::clone(&dyn_adapt) as Arc<dyn DynamicFilter>,
+                    Arc::clone(&dyn_adapt) as Arc<dyn DynamicPredicateSource>,
                 )),
         )
         .unwrap();
@@ -976,7 +980,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnFilter, Filter, FilterOrder, col, row_group_index, row_number};
+    use crate::filter::{ColumnFilter, FilterOrder, ScanFilter, col, row_group_index, row_number};
     use crate::settings::{Columns, FooterMode, OpenOptions, PageIndexPolicy, VirtualColumn};
 
     // 3 row groups * 20 rows = 60 rows.
@@ -1050,12 +1054,12 @@ fn virtual_column_filter_hooks_and_batch_filters() {
         out
     };
 
-    // 1. Filter::Column on `row_number()` and `row_group_index()` WITHOUT with_virtual_columns.
+    // 1. ScanFilter::Column on `row_number()` and `row_group_index()` WITHOUT with_virtual_columns.
     let rn_col_x = collect_x(
         ScanOptions::new()
             .with_columns(Columns::names(["x"]))
             .with_batch_size(9)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(ModColumnFilter {
                     pred: |v| v % 4 == 1,
@@ -1071,7 +1075,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
         ScanOptions::new()
             .with_columns(Columns::names(["x"]))
             .with_batch_size(9)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_group_index(),
                 filter: Arc::new(ModColumnFilter {
                     pred: |rg| rg == 0 || rg == 2,
@@ -1080,7 +1084,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
     );
     assert_eq!(rg_col_x, (0..20_i64).chain(40..60_i64).collect::<Vec<_>>());
 
-    // 2. Filter::Column on shifted `col("rn")` (positive & negative offsets) WITH
+    // 2. ScanFilter::Column on shifted `col("rn")` (positive & negative offsets) WITH
     //    with_virtual_columns, plus confirming explicit `row_number()` stays 0-based
     //    and chaining after a physical filter exercises `apply_relative_mask`.
     let shifted_pos_x = collect_x(
@@ -1093,19 +1097,19 @@ fn virtual_column_filter_hooks_and_batch_filters() {
             .with_batch_size(7)
             .with_filter_order(FilterOrder::Fixed)
             .with_filter(col("x").ge(10_i64))
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: col("rn"),
                 filter: Arc::new(ModColumnFilter {
                     pred: |v| (1_015..1_045).contains(&v) && v % 2 == 0,
                 }),
             })
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: col("rn_neg"),
                 filter: Arc::new(ModColumnFilter {
                     pred: |v| (-30..-10).contains(&v),
                 }),
             })
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(ModColumnFilter { pred: |v| v < 36 }),
             }),
@@ -1116,7 +1120,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
         (20..36_i64).filter(|v| v % 2 == 0).collect::<Vec<_>>()
     );
 
-    // Wrong mask length from virtual Filter::Column returns InvalidInput.
+    // Wrong mask length from virtual ScanFilter::Column returns InvalidInput.
     struct BadLenFilter;
     impl ColumnFilter for BadLenFilter {
         fn filter(&self, column: &IrColumn, _ty: &IrType) -> Result<par1_ir::BitBuf> {
@@ -1130,7 +1134,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["x"]))
-                .with_filter(Filter::Column {
+                .with_filter(ScanFilter::Column {
                     column: row_number(),
                     filter: Arc::new(BadLenFilter),
                 }),
@@ -1140,7 +1144,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
     let err = r_bad.next().unwrap().unwrap_err();
     assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
 
-    // 3. Pure-virtual Filter::Batch (`Columns::from([row_number()])`) with
+    // 3. Pure-virtual ScanFilter::Batch (`Columns::from([row_number()])`) with
     //    Columns::None + FooterMode::Lazy performs 0 physical I/O and 0 chunk decodes.
     let pf_pure = open_lazy();
     let seen_pure_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1150,7 +1154,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
             ScanOptions::new()
                 .with_columns(Columns::None)
                 .with_virtual_columns(vec![VirtualColumn::row_number("my_rn")])
-                .with_filter(Filter::Batch {
+                .with_filter(ScanFilter::Batch {
                     columns: Columns::from([col("my_rn"), row_number(), row_number()]),
                     filter: Arc::new(move |b: &IrBatch| {
                         let mut guard = seen_pure_clone.lock().unwrap();
@@ -1180,7 +1184,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
             ScanPoll::Ready(b) => {
                 pure_rns.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
             }
-            ScanPoll::NeedIo => panic!("pure-virtual Filter::Batch must not request I/O"),
+            ScanPoll::NeedIo => panic!("pure-virtual ScanFilter::Batch must not request I/O"),
             ScanPoll::RowGroupSkipped { .. } => {}
             ScanPoll::Finished => break,
         }
@@ -1198,7 +1202,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
     assert_eq!(pf_pure.footer().decoded_chunk_count(), Some(0));
     assert_eq!(scan_pure.metrics().compressed_bytes_consumed, 0);
 
-    // 4. Mixed physical + virtual Filter::Batch simulating Iceberg V3
+    // 4. Mixed physical + virtual ScanFilter::Batch simulating Iceberg V3
     //    `COALESCE(physical_row_id, first_row_id + row_number)`.
     let seen_mixed_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_mixed_clone = Arc::clone(&seen_mixed_names);
@@ -1207,7 +1211,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
             .with_columns(Columns::names(["x"]))
             .with_virtual_columns(vec![VirtualColumn::row_number_with_offset("_pos", 10_000)])
             .with_batch_size(11)
-            .with_filter(Filter::Batch {
+            .with_filter(ScanFilter::Batch {
                 columns: Columns::from([col("physical_row_id"), col("_pos")]),
                 filter: Arc::new(move |b: &IrBatch| {
                     let mut guard = seen_mixed_clone.lock().unwrap();
@@ -1254,12 +1258,12 @@ fn virtual_column_filter_hooks_and_batch_filters() {
         .collect();
     assert_eq!(mixed_x, want_mixed);
 
-    // Same mixed Filter::Batch using explicit `row_number()` WITHOUT with_virtual_columns.
+    // Same mixed ScanFilter::Batch using explicit `row_number()` WITHOUT with_virtual_columns.
     let mixed_unproj = collect_x(
         ScanOptions::new()
             .with_columns(Columns::names(["x"]))
             .with_batch_size(13)
-            .with_filter(Filter::Batch {
+            .with_filter(ScanFilter::Batch {
                 columns: Columns::from([col("physical_row_id"), row_number()]),
                 filter: Arc::new(|b: &IrBatch| {
                     assert_eq!(b.num_columns(), 2);
@@ -1281,7 +1285,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
     );
     assert_eq!(mixed_unproj, vec![12, 25, 59]);
 
-    // 5. `Filter::Batch { columns: Columns::All, .. }` stays strictly physical-only
+    // 5. `ScanFilter::Batch { columns: Columns::All, .. }` stays strictly physical-only
     //    even when `with_virtual_columns` is configured on the scan.
     let seen_all_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_all_clone = Arc::clone(&seen_all_names);
@@ -1292,7 +1296,7 @@ fn virtual_column_filter_hooks_and_batch_filters() {
                 VirtualColumn::row_number("rn"),
                 VirtualColumn::row_group_index("rg"),
             ])
-            .with_filter(Filter::Batch {
+            .with_filter(ScanFilter::Batch {
                 columns: Columns::All,
                 filter: Arc::new(move |b: &IrBatch| {
                     let mut guard = seen_all_clone.lock().unwrap();
@@ -1336,11 +1340,11 @@ fn virtual_column_filter_hooks_and_batch_filters() {
         ScanOptions::new()
             .with_columns(Columns::names(["x"]))
             .with_filter_order(FilterOrder::Adaptive)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: col("x"),
                 filter: Arc::new(CountingPhysFilter(Arc::clone(&phys_calls))),
             })
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(ModColumnFilter { pred: |_| false }),
             }),
@@ -1364,7 +1368,7 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
     use crate::filter::{
-        ColumnFilter, DynamicFilter, Filter, ScalarValue, ValuePredicate, row_number,
+        ColumnFilter, DynamicPredicateSource, ScalarValue, ScanFilter, ValuePredicate, row_number,
     };
     use crate::io::{IoHints, RangeKind};
     use crate::settings::{Columns, FetchPolicy, OpenOptions, PageIndexPolicy};
@@ -1465,14 +1469,14 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
         }
     }
 
-    // 1. FilterFirst + Filter::Column(row_number()) keeping only rows in page 2 (128..192):
+    // 1. FilterFirst + ScanFilter::Column(row_number()) keeping only rows in page 2 (128..192):
     //    pages 0, 1, 3 MUST fetch zero payload pages.
     let (vals, pages, skips, pages_skipped) = run_recording_pages(
         ScanOptions::new()
             .with_columns(Columns::names(["payload"]))
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_prefetch_bytes(0)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(RangeHook {
                     keep: |r| (140..150).contains(&r),
@@ -1486,13 +1490,13 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
     assert!(skips.is_empty());
     assert_eq!(pages_skipped, 3);
 
-    // 2. FilterFirst + Filter::Column(row_number()) dropping ALL rows fetches ZERO payload pages.
+    // 2. FilterFirst + ScanFilter::Column(row_number()) dropping ALL rows fetches ZERO payload pages.
     let (vals, pages, skips, pages_skipped) = run_recording_pages(
         ScanOptions::new()
             .with_columns(Columns::names(["payload"]))
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_prefetch_bytes(0)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(RangeHook { keep: |_| false }),
             }),
@@ -1502,14 +1506,14 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
     assert_eq!(skips, vec![SkipReason::FilteredOut]);
     assert_eq!(pages_skipped, 4);
 
-    // 3. FilterFirst + pure-virtual Filter::Batch keeping page 0 and page 3 only:
+    // 3. FilterFirst + pure-virtual ScanFilter::Batch keeping page 0 and page 3 only:
     //    middle pages 1 and 2 fetch ZERO payload pages.
     let (vals, pages, skips, pages_skipped) = run_recording_pages(
         ScanOptions::new()
             .with_columns(Columns::names(["payload"]))
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_prefetch_bytes(0)
-            .with_filter(Filter::Batch {
+            .with_filter(ScanFilter::Batch {
                 columns: Columns::from([row_number()]),
                 filter: Arc::new(|b: &IrBatch| {
                     let rns = b.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
@@ -1528,15 +1532,15 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
     assert!(skips.is_empty());
     assert_eq!(pages_skipped, 2);
 
-    // 4. FilterFirst + Filter::Dynamic(row_number()) tightening after batch 0 (page 0):
+    // 4. FilterFirst + ScanFilter::Dynamic(row_number()) tightening after batch 0 (page 0):
     //    pages 1, 2, 3 fetch ZERO payload pages.
     struct ToggleDyn {
         state: Mutex<(u64, Option<ValuePredicate>)>,
     }
-    impl DynamicFilter for ToggleDyn {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+    impl DynamicPredicateSource for ToggleDyn {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
             let guard = self.state.lock().unwrap();
-            crate::filter::DynamicSnapshot::new(guard.0, guard.1.clone())
+            crate::filter::PredicateSnapshot::new(guard.0, guard.1.clone())
         }
     }
     let dyn_src = Arc::new(ToggleDyn {
@@ -1549,9 +1553,9 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
                 .with_batch_size(PAGE_ROWS)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_prefetch_bytes(0)
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     row_number(),
-                    Arc::clone(&dyn_src) as Arc<dyn DynamicFilter>,
+                    Arc::clone(&dyn_src) as Arc<dyn DynamicPredicateSource>,
                 )),
         )
         .unwrap();
@@ -1604,7 +1608,7 @@ fn virtual_filter_first_and_adaptive_skip_dropped_payload_pages() {
             .with_fetch_policy(FetchPolicy::Adaptive)
             .with_io_hints(IoHints::REMOTE)
             .with_prefetch_bytes(0)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(RangeHook {
                     keep: |r| (130..135).contains(&r),
@@ -1628,7 +1632,7 @@ fn virtual_residual_filter_columns_none_zero_io_and_exact_metrics() {
 
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnFilter, Filter, row_group_index, row_number};
+    use crate::filter::{ColumnFilter, ScanFilter, row_group_index, row_number};
     use crate::settings::{
         Columns, FooterMode, OpenOptions, PageIndexPolicy, PruningOptions, VirtualColumn,
     };
@@ -1704,7 +1708,7 @@ fn virtual_residual_filter_columns_none_zero_io_and_exact_metrics() {
         (batches, skips, m)
     };
 
-    // 1. Columns::None WITHOUT with_virtual_columns + Filter::Column(row_number())
+    // 1. Columns::None WITHOUT with_virtual_columns + ScanFilter::Column(row_number())
     //    keeping even rows (10 per RG = 20 total), OFFSET 3, LIMIT 7 -> stops in RG 0.
     let pf1 = open_lazy();
     let (batches, skips, m) = drive_no_io(
@@ -1713,7 +1717,7 @@ fn virtual_residual_filter_columns_none_zero_io_and_exact_metrics() {
             .with_columns(Columns::None)
             .with_offset(3)
             .with_limit(7)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(EvenRowFilter),
             }),
@@ -1749,7 +1753,7 @@ fn virtual_residual_filter_columns_none_zero_io_and_exact_metrics() {
         &pf3,
         ScanOptions::new()
             .with_columns(Columns::None)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(DropAllRowFilter),
             }),
@@ -1768,7 +1772,7 @@ fn virtual_residual_filter_columns_none_zero_io_and_exact_metrics() {
         ScanOptions::new()
             .with_columns(Columns::None)
             .with_offset(50)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(EvenRowFilter),
             }),
@@ -1798,7 +1802,7 @@ fn virtual_residual_filter_columns_none_zero_io_and_exact_metrics() {
             .with_batch_size(4)
             .with_offset(3)
             .with_limit(7)
-            .with_filter(Filter::Batch {
+            .with_filter(ScanFilter::Batch {
                 columns: Columns::from([row_number(), row_group_index()]),
                 filter: Arc::new(|b: &IrBatch| {
                     let rns = b.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
@@ -1846,7 +1850,9 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
     use crate::file::footer::RowGroupChunkCache;
     use crate::file::{ParquetFile, ParquetFooter};
     use crate::filter::compile::{CompileCtl, FilterPlan};
-    use crate::filter::{ColumnFilter, DynamicFilter, Filter, FilterOrder, ValuePredicate, col};
+    use crate::filter::{
+        ColumnFilter, DynamicPredicateSource, FilterOrder, ScanFilter, ValuePredicate, col,
+    };
     use crate::selection::RowSelection;
     use crate::settings::{Columns, SchemaOptions, VirtualColumn, VirtualColumnKind};
     use crate::value::ChunkOptions;
@@ -1878,7 +1884,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
 
     let run_virtual_decoder = |file_row_offset: i64,
                                col_offset: i64,
-                               filter: Filter,
+                               filter: ScanFilter,
                                binding: FilterBinding|
      -> Result<Vec<i64>> {
         let vcols = vec![VirtualColumn::row_number_with_offset("rn", col_offset)];
@@ -2004,16 +2010,16 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
 
     // VirtualDynamic, VirtualColumn, and pure-virtual Batch at the same boundary.
     struct FixedDynPred(ValuePredicate);
-    impl DynamicFilter for FixedDynPred {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
-            crate::filter::DynamicSnapshot::new(1, Some(self.0.clone()))
+    impl DynamicPredicateSource for FixedDynPred {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
+            crate::filter::PredicateSnapshot::new(1, Some(self.0.clone()))
         }
     }
     assert_eq!(
         run_virtual_decoder(
             i64::MAX - 2,
             -20,
-            Filter::dynamic(
+            ScanFilter::dynamic(
                 col("rn"),
                 Arc::new(FixedDynPred(ValuePredicate::Range {
                     lower: Some((crate::filter::ScalarValue::Int64(base + 6), true)),
@@ -2041,7 +2047,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
         run_virtual_decoder(
             i64::MAX - 2,
             -20,
-            Filter::Column {
+            ScanFilter::Column {
                 column: col("rn"),
                 filter: Arc::new(KeepOddShift(base)),
             },
@@ -2061,7 +2067,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
         run_virtual_decoder(
             i64::MAX - 2,
             -20,
-            Filter::Batch {
+            ScanFilter::Batch {
                 columns: Columns::names(["rn"]),
                 filter: Arc::new(move |b: &IrBatch| {
                     let vals = b.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
@@ -2156,7 +2162,7 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
     use crate::settings::{Columns, GroupRows, OpenOptions, PageIndexPolicy, Rows};
-    use crate::{DynamicFilter, Filter};
+    use crate::{DynamicPredicateSource, ScanFilter};
 
     const PAGE_ROWS: usize = 64;
     const TOTAL_ROWS: usize = PAGE_ROWS * 4;
@@ -2196,9 +2202,9 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
     );
 
     struct FixedDyn(Option<ValuePredicate>);
-    impl DynamicFilter for FixedDyn {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
-            crate::filter::DynamicSnapshot::new(1, self.0.clone())
+    impl DynamicPredicateSource for FixedDyn {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
+            crate::filter::PredicateSnapshot::new(1, self.0.clone())
         }
     }
 
@@ -2228,7 +2234,7 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
         ScanOptions::new()
             .with_columns(Columns::names(["id"]))
             .with_filter(col("id").lt(64_i64))
-            .with_filter(Filter::dynamic(
+            .with_filter(ScanFilter::dynamic(
                 row_number(),
                 Arc::new(FixedDyn(Some(row_number().ge(128_i64).predicate))),
             )),
@@ -2244,7 +2250,7 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
             .with_columns(Columns::names(["id"]))
             .with_filter(col("id").lt(64_i64))
             .with_filter(row_number().ge(192_i64))
-            .with_filter(Filter::dynamic(
+            .with_filter(ScanFilter::dynamic(
                 row_number(),
                 Arc::new(FixedDyn(Some(row_number().ge(128_i64).predicate))),
             )),
@@ -2280,7 +2286,7 @@ fn virtual_dynamic_plus_page_index_and_empty_bitmap_skip_reasons() {
                     .row_group(0, GroupRows::mask(unverified_zeros))
                     .build(),
             )
-            .with_filter(Filter::dynamic(
+            .with_filter(ScanFilter::dynamic(
                 row_number(),
                 Arc::new(FixedDyn(Some(row_number().ge(128_i64).predicate))),
             )),
@@ -2304,7 +2310,7 @@ fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_orde
     use super::{ScanOptions, ScanPoll};
     use crate::file::ParquetFile;
     use crate::settings::{Columns, FetchPolicy, OpenOptions, PageIndexPolicy, PruningOptions};
-    use crate::{ColumnFilter, Filter, FilterOrder, RangeKind, Result};
+    use crate::{ColumnFilter, FilterOrder, RangeKind, Result, ScanFilter};
 
     const PAGE_ROWS: usize = 64;
     const TOTAL_ROWS: usize = PAGE_ROWS * 4;
@@ -2395,7 +2401,7 @@ fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_orde
     }
 
     // 1. Adaptive + FilterFirst: physical filter registered FIRST, residual virtual
-    //    Filter::Column registered SECOND (keeping only page 2: rows 140..150).
+    //    ScanFilter::Column registered SECOND (keeping only page 2: rows 140..150).
     //    Zero-I/O virtual prepass runs first and avoids fetching physical `k` pages 0, 1, 3.
     let log = Arc::new(Mutex::new(Vec::new()));
     let (rows, k_pages, payload_pages) = run_recording(
@@ -2404,7 +2410,7 @@ fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_orde
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_filter_order(FilterOrder::Adaptive)
             .with_prefetch_bytes(0)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: col("k"),
                 filter: Arc::new(Hook {
                     tag: "phys",
@@ -2412,7 +2418,7 @@ fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_orde
                     log: Arc::clone(&log),
                 }),
             })
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(Hook {
                     tag: "virt",
@@ -2455,7 +2461,7 @@ fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_orde
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_filter_order(FilterOrder::Fixed)
             .with_prefetch_bytes(0)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: col("k"),
                 filter: Arc::new(Hook {
                     tag: "phys",
@@ -2463,7 +2469,7 @@ fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_orde
                     log: Arc::clone(&fixed_log),
                 }),
             })
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(Hook {
                     tag: "virt",
@@ -2488,7 +2494,7 @@ fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_orde
             .with_fetch_policy(FetchPolicy::FilterFirst)
             .with_filter_order(FilterOrder::Fixed)
             .with_prefetch_bytes(0)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(Hook {
                     tag: "virt",
@@ -2496,7 +2502,7 @@ fn filter_first_virtual_prepass_skips_physical_filter_io_and_respects_fixed_orde
                     log: Arc::clone(&fixed_virt_first_log),
                 }),
             })
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: col("k"),
                 filter: Arc::new(Hook {
                     tag: "phys",
@@ -2530,7 +2536,7 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
 
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
-    use crate::filter::{DynamicFilter, Filter, ScalarValue, ValuePredicate};
+    use crate::filter::{DynamicPredicateSource, ScalarValue, ScanFilter, ValuePredicate};
     use crate::settings::{
         Columns, FooterMode, GroupRows, OpenOptions, PageIndexPolicy, PruningOptions, Rows,
     };
@@ -2549,10 +2555,10 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
         }
     }
 
-    impl DynamicFilter for MutableDyn {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+    impl DynamicPredicateSource for MutableDyn {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
             let pred = self.pred.lock().unwrap();
-            crate::filter::DynamicSnapshot::new(
+            crate::filter::PredicateSnapshot::new(
                 self.generation.load(Ordering::Acquire),
                 pred.clone(),
             )
@@ -2664,9 +2670,9 @@ fn decode_only_prunes_virtual_pred_and_virtual_dynamic_without_physical_stats() 
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_filter(Filter::dynamic(
+                .with_filter(ScanFilter::dynamic(
                     row_number(),
-                    dyn_rn as Arc<dyn DynamicFilter>,
+                    dyn_rn as Arc<dyn DynamicPredicateSource>,
                 )),
         )
         .unwrap();
@@ -2743,16 +2749,16 @@ fn decode_only_with_bloom_filters_skips_virtually_excluded_future_rgs() {
 
     use super::{ScanOptions, ScanPoll};
     use crate::file::{ParquetFile, ParquetFooter};
-    use crate::filter::{DynamicFilter, Filter, ScalarValue, ValuePredicate};
+    use crate::filter::{DynamicPredicateSource, ScalarValue, ScanFilter, ValuePredicate};
     use crate::io::IoHints;
     use crate::settings::{
         Columns, FooterMode, OpenOptions, PageIndexPolicy, PruningOptions, Rows,
     };
 
     struct StaticDyn(ValuePredicate);
-    impl DynamicFilter for StaticDyn {
-        fn snapshot(&self) -> crate::filter::DynamicSnapshot {
-            crate::filter::DynamicSnapshot::new(1, Some(self.0.clone()))
+    impl DynamicPredicateSource for StaticDyn {
+        fn snapshot(&self) -> crate::filter::PredicateSnapshot {
+            crate::filter::PredicateSnapshot::new(1, Some(self.0.clone()))
         }
     }
 
@@ -2860,7 +2866,7 @@ fn decode_only_with_bloom_filters_skips_virtually_excluded_future_rgs() {
                 .with_columns(Columns::names(["k"]))
                 .with_pruning(pruning)
                 .with_filter(col("k").eq(51_i64))
-                .with_filter(Filter::dynamic(row_number(), dyn_rn))
+                .with_filter(ScanFilter::dynamic(row_number(), dyn_rn))
                 .with_io_hints(IoHints::REMOTE),
         )
         .unwrap();
@@ -2925,7 +2931,7 @@ fn decode_only_opaque_virtual_callbacks_preserve_order() {
 
     use super::{ScanOptions, ScanPoll, SkipReason};
     use crate::file::ParquetFile;
-    use crate::filter::{BatchFilter, ColumnFilter, Filter, FilterOrder};
+    use crate::filter::{BatchFilter, ColumnFilter, FilterOrder, ScanFilter};
     use crate::settings::{Columns, OpenOptions, PruningOptions, VirtualColumn};
 
     struct LogColHook {
@@ -3027,7 +3033,7 @@ fn decode_only_opaque_virtual_callbacks_preserve_order() {
             .with_pruning(PruningOptions::DECODE_ONLY)
             .with_filter_order(FilterOrder::Fixed)
             .with_filter(row_group_index().eq(1_i64))
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: col("k"),
                 filter: Arc::new(LogColHook {
                     tag: "phys",
@@ -3035,7 +3041,7 @@ fn decode_only_opaque_virtual_callbacks_preserve_order() {
                     log: Arc::clone(&fixed_log),
                 }),
             })
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(LogColHook {
                     tag: "virt_col",
@@ -3043,7 +3049,7 @@ fn decode_only_opaque_virtual_callbacks_preserve_order() {
                     log: Arc::clone(&fixed_log),
                 }),
             })
-            .with_filter(Filter::Batch {
+            .with_filter(ScanFilter::Batch {
                 columns: Columns::names(["rn"]),
                 filter: Arc::new(LogBatchHook {
                     tag: "virt_batch",
@@ -3069,7 +3075,7 @@ fn decode_only_opaque_virtual_callbacks_preserve_order() {
             .with_columns(Columns::names(["k"]))
             .with_pruning(PruningOptions::DECODE_ONLY)
             .with_filter_order(FilterOrder::Adaptive)
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: col("k"),
                 filter: Arc::new(LogColHook {
                     tag: "phys",
@@ -3077,7 +3083,7 @@ fn decode_only_opaque_virtual_callbacks_preserve_order() {
                     log: Arc::clone(&adaptive_log),
                 }),
             })
-            .with_filter(Filter::Column {
+            .with_filter(ScanFilter::Column {
                 column: row_number(),
                 filter: Arc::new(LogColHook {
                     tag: "virt_col",

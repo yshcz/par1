@@ -38,8 +38,8 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, PruningOptions,
-    ScalarValue, ScanOptions, SchemaOptions, ValuePredicate,
+    ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile, PruningOptions,
+    ScalarValue, ScanFilter, ScanOptions, SchemaOptions, ValuePredicate,
 };
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::{
@@ -150,7 +150,7 @@ impl Pred {
         }
     }
 
-    fn to_par1(self) -> Filter {
+    fn to_par1(self) -> ScanFilter {
         let range = |lo, hi| ValuePredicate::Range {
             lower: lo,
             upper: hi,
@@ -182,7 +182,7 @@ impl Pred {
                 ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(s.as_bytes())))
             }
         };
-        Filter::pred(ColumnSelector::Name(self.column().to_owned()), pred)
+        ScanFilter::pred(ColumnSelector::Name(self.column().to_owned()), pred)
     }
 }
 
@@ -443,7 +443,7 @@ struct PreparedQuery<'a> {
     pq_projection: ProjectionMask,
     pq_preds: Vec<(Pred, ProjectionMask)>,
     par1_columns: Columns,
-    par1_filters: Vec<Filter>,
+    par1_filters: Vec<ScanFilter>,
 }
 
 impl<'a> PreparedQuery<'a> {

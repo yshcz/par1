@@ -70,7 +70,7 @@ impl FieldKey {
 /// Generated on `<Struct>Cols` by `T::cols()`. ValuePredicate methods build
 /// [`ColumnPredicate`] values whose literal types are checked against `T` at
 /// compile time via [`IntoColScalar`], and convert directly into
-/// `par1_reader::Filter`.
+/// `par1_reader::ScanFilter`.
 ///
 /// # NULL semantics
 ///

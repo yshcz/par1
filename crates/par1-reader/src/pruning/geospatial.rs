@@ -272,7 +272,7 @@ mod tests {
     use super::*;
     use crate::driver::ParquetReader;
     use crate::file::ParquetFile;
-    use crate::filter::{DynamicFilter, Filter, ValuePredicate, col};
+    use crate::filter::{DynamicPredicateSource, ScanFilter, ValuePredicate, col};
     use crate::pruning::StatisticsConverter;
     use crate::scan::{ScanOptions, ScanPoll, SkipReason};
     use crate::settings::{
@@ -707,7 +707,7 @@ mod tests {
                             "unpruned scan must not skip via metadata pruning: {unpruned_skipped:?}"
                         );
 
-                        // Every row group pruned by low-level API is also skipped by Filter::Pred.
+                        // Every row group pruned by low-level API is also skipped by ScanFilter::Pred.
                         let skipped_rgs: Vec<usize> = skipped
                             .iter()
                             .filter(|(_, r)| *r == SkipReason::StatsPruned)
@@ -721,7 +721,7 @@ mod tests {
                             .collect();
                         assert_eq!(
                             skipped_rgs, expected_skipped,
-                            "low-level pruning must match Filter::Pred skipping for query={query:?} null={null_allowed}"
+                            "low-level pruning must match ScanFilter::Pred skipping for query={query:?} null={null_allowed}"
                         );
                     }
                 }
@@ -768,7 +768,7 @@ mod tests {
                 preserve_column_index: false,
             },
             // RG 1: LineString far away with geodesic coverage bbox in [50..60, 50..60].
-            // Low-level API prunes RG 1; Filter::Pred keeps RG 1 and fails closed on non-empty
+            // Low-level API prunes RG 1; ScanFilter::Pred keeps RG 1 and fails closed on non-empty
             // line so with_pruning == without_pruning holds unconditionally.
             RowGroupSpec {
                 rows: vec![
@@ -827,7 +827,7 @@ mod tests {
             &query
         ));
 
-        // Filter::Pred prunes RG 0 (point-only), keeps RG 1 (line -> fails closed on id=10, drops empty id=11),
+        // ScanFilter::Pred prunes RG 0 (point-only), keeps RG 1 (line -> fails closed on id=10, drops empty id=11),
         // and keeps RG 2 (out-of-domain -> matches id=20).
         let (pruned, skipped) = read_ids(
             &file,
@@ -933,15 +933,15 @@ mod tests {
         .sum();
         assert_eq!(row_count, 2);
 
-        // 4. DynamicFilter returning BboxIntersects prunes with DynamicFilterPruned.
+        // 4. DynamicPredicateSource returning BboxIntersects prunes with DynamicFilterPruned.
         struct DynBbox {
             pred: Mutex<Option<ValuePredicate>>,
             generation: AtomicU64,
         }
-        impl DynamicFilter for DynBbox {
-            fn snapshot(&self) -> crate::filter::DynamicSnapshot {
+        impl DynamicPredicateSource for DynBbox {
+            fn snapshot(&self) -> crate::filter::PredicateSnapshot {
                 let pred = self.pred.lock().unwrap();
-                crate::filter::DynamicSnapshot::new(
+                crate::filter::PredicateSnapshot::new(
                     self.generation.load(Ordering::Acquire),
                     pred.clone(),
                 )
@@ -959,7 +959,7 @@ mod tests {
             &bytes,
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
-                .with_filter(Filter::dynamic(col("geom"), dyn_src)),
+                .with_filter(ScanFilter::dynamic(col("geom"), dyn_src)),
         );
         assert_eq!(dyn_ids, vec![1, 2]);
         assert_eq!(dyn_skipped, vec![(1, SkipReason::DynamicFilterPruned)]);
@@ -1167,7 +1167,7 @@ mod tests {
         let q = BoundingBox::new(0.0, 10.0, 0.0, 10.0);
 
         // Plain unannotated BYTE_ARRAY with WKB bytes: low-level helper fails closed,
-        // and Filter::Pred::BboxIntersects rejects unannotated plain binary with InvalidInput
+        // and ScanFilter::Pred::BboxIntersects rejects unannotated plain binary with InvalidInput
         // so planar vs geodesic semantics are never guessed silently.
         let plain_rgs = vec![
             RowGroupSpec::auto(vec![
@@ -1276,7 +1276,7 @@ mod tests {
         ));
 
         // Geography with unknown geospatial_types (None) or GeometryCollection ([7]):
-        // low-level API prunes on geodesic bbox, while Filter::Pred fails closed on RG pruning.
+        // low-level API prunes on geodesic bbox, while ScanFilter::Pred fails closed on RG pruning.
         let geog_rgs = vec![
             RowGroupSpec {
                 rows: vec![(1, Some(wkb_point(&[50.0, 50.0], 0, true)))],
@@ -1330,7 +1330,7 @@ mod tests {
             geog_skipped
                 .iter()
                 .all(|(_, r)| *r == SkipReason::FilteredOut),
-            "Filter::Pred must not RG-prune Geography without point-only types: {geog_skipped:?}"
+            "ScanFilter::Pred must not RG-prune Geography without point-only types: {geog_skipped:?}"
         );
     }
 
@@ -1515,7 +1515,7 @@ mod tests {
 
         // Query in the interior X gap (-10..10) overlapping Y (0..2):
         let q_gap = BoundingBox::new(-10.0, 10.0, -10.0, 10.0);
-        // Both prune_row_groups_by_bbox and Filter::Pred prune ONLY point-only RG 1,
+        // Both prune_row_groups_by_bbox and ScanFilter::Pred prune ONLY point-only RG 1,
         // keeping RG 0 (LineString) and RG 2 (unknown types) so planar lines survive!
         assert_eq!(
             prune_row_groups_by_bbox(&file, "geom", &q_gap, false).unwrap(),
@@ -1533,7 +1533,7 @@ mod tests {
                 "disjoint Y/Z/M query {q_disjoint:?} should prune all 3 RGs"
             );
         }
-        // Filter::Pred prunes ONLY point-only RG 1; keeps RG 0 & RG 2 so planar lines survive!
+        // ScanFilter::Pred prunes ONLY point-only RG 1; keeps RG 0 & RG 2 so planar lines survive!
         let (pruned, skips) = read_ids(
             &file,
             &bytes,

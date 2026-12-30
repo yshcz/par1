@@ -18,7 +18,7 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::schema::{IrType, ParquetField, ParquetFieldKind};
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, IrData};
 use par1_reader::{
-    BatchFilter, ColumnPredicate, ColumnSelector, Columns, CompiledCondition, Filter,
+    BatchFilter, ColumnPredicate, ColumnSelector, Columns, CompiledCondition, ScanFilter,
     ValuePredicate,
 };
 
@@ -41,11 +41,11 @@ pub(super) enum ResidualExpr<'a> {
     },
 }
 
-/// Compiles `residual` into a [`Filter::Batch`] backed by a [`BatchPredicate`].
+/// Compiles `residual` into a [`ScanFilter::Batch`] backed by a [`BatchPredicate`].
 pub(super) fn compile_residual(
     residual: ResidualExpr<'_>,
     schema: FilterSchema<'_>,
-) -> Result<Filter> {
+) -> Result<ScanFilter> {
     let mut projection = BatchProjection::new(schema);
     let root = match residual {
         ResidualExpr::Expr(expr) => compile_expr(expr, &mut projection)?,
@@ -250,7 +250,7 @@ impl<'a> BatchProjection<'a> {
         }
     }
 
-    fn finish(self, root: BoundNode) -> Filter {
+    fn finish(self, root: BoundNode) -> ScanFilter {
         let roots = self.schema.file().leaf_mapping().fields();
         let mut root_batch_indices = vec![None; roots.len()];
         let mut num_physical_cols = 0usize;
@@ -282,7 +282,7 @@ impl<'a> BatchProjection<'a> {
             &root_batch_indices,
             num_physical_cols,
         );
-        Filter::Batch {
+        ScanFilter::Batch {
             columns,
             filter: Arc::new(predicate),
         }

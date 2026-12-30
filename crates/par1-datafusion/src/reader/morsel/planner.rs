@@ -445,7 +445,7 @@ fn build_morsel(
     // Build a boundary dynamic RG pruner whenever statistics pruning is
     // enabled and the predicate watches an active dynamic filter. This covers
     // pushdown-disabled scans as well as mixed queries combining native
-    // `Filter::Dynamic` conjuncts with multi-column dynamic expressions;
+    // `ScanFilter::Dynamic` conjuncts with multi-column dynamic expressions;
     // `dynamically_skipped` prevents double-counting with `DynamicFilterPruned`.
     let dynamic_rg_pruner = adapted_predicate.as_ref().and_then(|pred| {
         if !enable_stats_pruning {

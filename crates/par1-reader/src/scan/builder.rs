@@ -26,7 +26,7 @@ use crate::file::footer::{
     checked_row_number_max_bound, prefix_row_offsets_i64, validate_virtual_row_extent,
 };
 use crate::filter::compile::{CompileCtl, FilterPlan, FilterProg};
-use crate::filter::{Filter, FilterOrder};
+use crate::filter::{FilterOrder, ScanFilter};
 use crate::io::IoHints;
 use crate::leaf::FlatLeafDecoder;
 use crate::nested::NestedField;
@@ -100,7 +100,7 @@ impl ScanOptions {
     }
 
     /// Selects the physical file columns included in output batches (default:
-    /// [`Columns::All`]); columns referenced only by [`Filter`]s are fetched
+    /// [`Columns::All`]); columns referenced only by [`ScanFilter`]s are fetched
     /// automatically when needed. Virtual output columns are registered
     /// separately with [`Self::with_virtual_column`] or
     /// [`Self::with_virtual_columns`].
@@ -158,7 +158,7 @@ impl ScanOptions {
     }
 
     /// Adds a filter; a row is returned if it passes every filter.
-    pub fn with_filter(mut self, filter: impl Into<Filter>) -> Self {
+    pub fn with_filter(mut self, filter: impl Into<ScanFilter>) -> Self {
         self.settings.filters.push(filter.into());
         self
     }
@@ -167,7 +167,7 @@ impl ScanOptions {
     pub fn with_filters<I, F>(mut self, filters: I) -> Self
     where
         I: IntoIterator<Item = F>,
-        F: Into<Filter>,
+        F: Into<ScanFilter>,
     {
         self.settings
             .filters
@@ -272,7 +272,7 @@ impl ScanOptions {
     ///
     /// Reusing feedback across files with different filter counts discards
     /// only per-filter ordering stats and falls back to cold-start order;
-    /// advancing a [`DynamicFilter`](crate::DynamicFilter)'s generation resets
+    /// advancing a [`DynamicPredicateSource`](crate::DynamicPredicateSource)'s generation resets
     /// only that filter's entry.
     pub fn with_adaptive_feedback(mut self, feedback: crate::decode::AdaptiveFeedback) -> Self {
         self.settings.adaptive_feedback = feedback;
@@ -1256,7 +1256,7 @@ fn field_leaves(field: &ParquetField) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, Filter, ScalarValue, ValuePredicate};
+    use crate::filter::{ColumnSelector, ScalarValue, ScanFilter, ValuePredicate};
     use crate::settings::OpenOptions;
     use arrow_array::{Float32Array, Int32Array, RecordBatch, StructArray};
     use arrow_schema::{DataType as ArrowType, Field as ArrowField, Fields as ArrowFields, Schema};
@@ -1295,21 +1295,21 @@ mod tests {
         let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
         let options = ScanOptions::new()
-            .with_filter(Filter::pred(
+            .with_filter(ScanFilter::pred(
                 ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Float32(-10.0), true)),
                     upper: None,
                 },
             ))
-            .with_filter(Filter::pred(
+            .with_filter(ScanFilter::pred(
                 ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
                 ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float32(30.0), true)),
                 },
             ))
-            .with_filter(Filter::pred(
+            .with_filter(ScanFilter::pred(
                 ColumnSelector::Path(vec!["bbox".into(), "ymin".into()]),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Float32(0.0), true)),

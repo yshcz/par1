@@ -821,7 +821,7 @@ async fn batch_filter_fallback_and_pushdown_disabled_semantics() {
     let file = put_file(&store, "fallback.parquet", data).await;
 
     // Multi-column predicate `a + b > 10` cannot lower to single-column ValuePredicate:
-    // with pushdown_filters = true, Filter::Batch fallback enforces exact rows [5+6=11, 10+1=11, 2+9=11].
+    // with pushdown_filters = true, ScanFilter::Batch fallback enforces exact rows [5+6=11, 10+1=11, 2+9=11].
     let sum_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         col("a", &schema).unwrap(),
         Operator::Plus,

@@ -32,7 +32,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue,
+    ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue, ScanFilter,
     ScanOptions, ValuePredicate,
 };
 use par1_arrow::writer::{
@@ -634,7 +634,7 @@ enum IntPred {
 }
 
 impl IntPred {
-    fn to_par1(self, leaf: usize) -> Filter {
+    fn to_par1(self, leaf: usize) -> ScanFilter {
         let predicate = match self {
             Self::Lt(v) => ValuePredicate::Range {
                 lower: None,
@@ -646,7 +646,7 @@ impl IntPred {
                 upper: Some((ScalarValue::Int32(v), true)),
             },
         };
-        Filter::pred(ColumnSelector::Leaf(leaf), predicate)
+        ScanFilter::pred(ColumnSelector::Leaf(leaf), predicate)
     }
 
     fn to_pq(self, mask: ProjectionMask) -> Box<dyn ArrowPredicate> {

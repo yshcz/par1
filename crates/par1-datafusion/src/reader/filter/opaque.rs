@@ -1,4 +1,4 @@
-//! Fallback single-column (`Filter::Column`) and multi-column (`Filter::Batch`)
+//! Fallback single-column (`ScanFilter::Column`) and multi-column (`ScanFilter::Batch`)
 //! DataFusion expression filters.
 
 use std::collections::{BTreeSet, HashMap};
@@ -16,7 +16,9 @@ use datafusion_common::{DataFusionError, Result, ScalarValue as DfScalarValue};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use par1_arrow::reader::{ArrayFilter, BatchFilter, ColumnSelector, Columns, Filter, ParquetFile};
+use par1_arrow::reader::{
+    BatchFilter, ColumnFilter, ColumnSelector, Columns, ParquetFile, ScanFilter,
+};
 
 use crate::error::df_to_par1_error;
 
@@ -24,7 +26,7 @@ pub(super) fn build_opaque_filter(
     expr: &Arc<dyn PhysicalExpr>,
     metadata: &ParquetFile,
     dynamic: bool,
-) -> Result<Filter> {
+) -> Result<ScanFilter> {
     let physical_schema = metadata.arrow_schema();
     let referenced = collect_referenced_root_indices(expr, physical_schema)?;
 
@@ -39,7 +41,7 @@ pub(super) fn build_opaque_filter(
             && !root_field.data_type().is_nested()
             && let Some(filter) = DfColumnArrayFilter::try_new(Arc::clone(expr), root_field)?
         {
-            return Ok(Filter::Column {
+            return Ok(ScanFilter::Column {
                 column: ColumnSelector::Leaf(leaf),
                 filter: Arc::new(filter),
             });
@@ -53,13 +55,13 @@ pub(super) fn build_opaque_filter(
         Columns::Roots(referenced)
     };
 
-    Ok(Filter::Batch {
+    Ok(ScanFilter::Batch {
         columns,
         filter: Arc::new(batch_filter),
     })
 }
 
-/// [`ArrayFilter`] evaluating an opaque DataFusion [`PhysicalExpr`]
+/// [`ColumnFilter`] evaluating an opaque DataFusion [`PhysicalExpr`]
 /// over a single flat column (or its dictionary values).
 struct DfColumnArrayFilter {
     expr: Arc<dyn PhysicalExpr>,
@@ -77,7 +79,7 @@ impl DfColumnArrayFilter {
 
         // Evaluate once on a 1-row NULL array to determine `passes_null()`.
         // If evaluation fails on NULL (for example `10 / COALESCE(i, 0) > 0`),
-        // return `Ok(None)` so the caller falls back to `Filter::Batch` rather
+        // return `Ok(None)` so the caller falls back to `ScanFilter::Batch` rather
         // than caching `passes_null = false`: dictionary-page offload skips
         // calling `filter()` on NULL rows and would otherwise drop the runtime
         // error, while files without NULLs still succeed without failing
@@ -100,7 +102,7 @@ impl DfColumnArrayFilter {
     }
 }
 
-impl ArrayFilter for DfColumnArrayFilter {
+impl ColumnFilter for DfColumnArrayFilter {
     fn filter(&self, values: &dyn Array) -> par1_arrow::reader::Result<BooleanArray> {
         let len = values.len();
         let col = make_array(values.to_data());
@@ -394,11 +396,11 @@ mod tests {
             arg: Arc::new(Column::new("i", 0)),
         });
 
-        // Dictionary-encoded file with a NULL row: must lower to `Filter::Batch`
+        // Dictionary-encoded file with a NULL row: must lower to `ScanFilter::Batch`
         // and surface the runtime error instead of dropping the NULL row.
         let (bytes_with_null, meta_with_null) = write_dict_i32(vec![Some(1), None, Some(2)]);
         let filter = build_opaque_filter(&expr, &meta_with_null, false).unwrap();
-        assert!(matches!(filter, Filter::Batch { .. }));
+        assert!(matches!(filter, ScanFilter::Batch { .. }));
 
         let reader = meta_with_null
             .scan(ScanOptions::new().with_filters(vec![filter]))
@@ -406,17 +408,17 @@ mod tests {
             .into_reader(bytes_with_null);
         let err = reader
             .collect::<par1_arrow::reader::Result<Vec<_>>>()
-            .expect_err("NULL row must surface runtime error under Filter::Batch");
+            .expect_err("NULL row must surface runtime error under ScanFilter::Batch");
         assert!(
             err.to_string().contains("null input rejected"),
             "unexpected error: {err}"
         );
 
         // Dictionary-encoded file without NULLs: lowering still chooses
-        // `Filter::Batch` without failing eagerly, and scanning succeeds.
+        // `ScanFilter::Batch` without failing eagerly, and scanning succeeds.
         let (bytes_no_null, meta_no_null) = write_dict_i32(vec![Some(1), Some(2)]);
         let filter_ok = build_opaque_filter(&expr, &meta_no_null, false).unwrap();
-        assert!(matches!(filter_ok, Filter::Batch { .. }));
+        assert!(matches!(filter_ok, ScanFilter::Batch { .. }));
 
         let reader_ok = meta_no_null
             .scan(ScanOptions::new().with_filters(vec![filter_ok]))

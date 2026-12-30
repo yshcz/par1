@@ -62,7 +62,7 @@ fn dictionary_values_keep_identity_across_filtered_coalesced_batches() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["color"]))
-                .with_filter(Filter::pred(
+                .with_filter(ScanFilter::pred(
                     ColumnSelector::Name("keep".into()),
                     ValuePredicate::Eq(ScalarValue::Bool(true)),
                 ))
@@ -423,7 +423,7 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
 
         for (filter_col, mode_name) in [("k_clust", "clustered"), ("k_scat", "scattered")] {
             for &(sel_label, thresh) in thresholds {
-                let filter = Filter::pred(
+                let filter = ScanFilter::pred(
                     ColumnSelector::Name(filter_col.into()),
                     ValuePredicate::Range {
                         lower: None,
@@ -460,7 +460,7 @@ fn selective_decode_all_encodings_selectivities_clustered_and_scattered_v1_and_v
         // Verify Arrow Dictionary target (`DictFamily::select_page`) across both
         // pure dictionary pages and mid-chunk PLAIN fallback pages.
         for (filter_col, thresh) in [("k_clust", 500), ("k_scat", 150)] {
-            let filter = Filter::pred(
+            let filter = ScanFilter::pred(
                 ColumnSelector::Name(filter_col.into()),
                 ValuePredicate::Range {
                     lower: None,
@@ -562,7 +562,7 @@ fn dense_scattered_plain_values_span_page_boundaries() {
     ] {
         let projection = Columns::Names(cols.iter().map(|&c| c.to_owned()).collect());
         for threshold in [0, 1, 10, 25, 50, 90, 100] {
-            let filter = Filter::pred(
+            let filter = ScanFilter::pred(
                 ColumnSelector::Name("key".into()),
                 ValuePredicate::Range {
                     lower: None,
@@ -582,7 +582,7 @@ fn dense_scattered_plain_values_span_page_boundaries() {
                     .with_columns(projection.clone())
                     .with_filter(filter.clone())
                     .with_pruning(PruningOptions::DECODE_ONLY)
-                    .with_fetch_policy(FetchPolicy::RowGroup)
+                    .with_fetch_policy(FetchPolicy::Eager)
                     .with_batch_size(BATCH)
             };
             let got = drive_decoder(meta.scan(options()).unwrap(), &file);
@@ -629,7 +629,7 @@ fn selective_decode_small_batch_bytes_mid_window_short_reads() {
     ]);
 
     for (filter_col, label) in [("k_scat", "scattered"), ("k_clust", "clustered")] {
-        let filter = Filter::pred(
+        let filter = ScanFilter::pred(
             ColumnSelector::Name(filter_col.into()),
             ValuePredicate::Range {
                 lower: None,
@@ -737,7 +737,7 @@ fn native_delta_and_split_selections_span_pages() {
                     .is_set(Encoding::BYTE_STREAM_SPLIT)
             );
             let proj = Columns::names(["delta", "split"]);
-            let filter = Filter::pred(
+            let filter = ScanFilter::pred(
                 ColumnSelector::Name("key".into()),
                 ValuePredicate::Range {
                     lower: None,
@@ -755,7 +755,7 @@ fn native_delta_and_split_selections_span_pages() {
                         .with_limit(limit),
                 )
                 .unwrap();
-                for policy in [FetchPolicy::RowGroup, FetchPolicy::FilterFirst] {
+                for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
                     let dec = meta
                         .scan(
                             ScanOptions::new()
@@ -883,7 +883,7 @@ fn selective_decode_float_signed_zero_and_nan_bits() {
         ("k_scat", 40, "dense-40%"),
         ("k_clust", 50, "clustered-50%"),
     ] {
-        let filter = Filter::pred(
+        let filter = ScanFilter::pred(
             ColumnSelector::Name(filter_col.into()),
             ValuePredicate::Range {
                 lower: None,
@@ -1060,7 +1060,7 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         .unwrap()
         .with_requested_schema(Arc::clone(&read_schema))
         .unwrap();
-    let filter_bad = Filter::pred(
+    let filter_bad = ScanFilter::pred(
         ColumnSelector::Name("k".into()),
         ValuePredicate::Eq(ScalarValue::Int32(1)),
     );
@@ -1101,7 +1101,7 @@ fn selective_decode_utf8_replace_and_skipped_invalid_plain_utf8() {
         .unwrap()
         .with_requested_schema(read_schema)
         .unwrap();
-    let filter_valid = Filter::pred(
+    let filter_valid = ScanFilter::pred(
         ColumnSelector::Name("k".into()),
         ValuePredicate::Eq(ScalarValue::Int32(0)),
     );
@@ -1208,7 +1208,7 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
         ("k_clust", "clustered-single-5%"),
         ("k_clust_multi", "clustered-multi-8%"),
     ] {
-        let filter = Filter::pred(
+        let filter = ScanFilter::pred(
             ColumnSelector::Name(col.into()),
             ValuePredicate::Eq(ScalarValue::Int32(0)),
         );
@@ -1255,7 +1255,7 @@ fn selective_decode_utf8_view_compacts_sparse_page_buffers() {
     }
 
     // High selectivity (90% >= 75%) preserves exact output without over-copying.
-    let filter_90 = Filter::pred(
+    let filter_90 = ScanFilter::pred(
         ColumnSelector::Name("k_scat".into()),
         ValuePredicate::Range {
             lower: None,
@@ -1296,7 +1296,7 @@ fn self_filtered_view_dictionary_keeps_shared_buffers() {
         true,
     )]));
     let phrase = |k: usize| format!("phrase-{:02}-abcdefghij", k % 40);
-    let not_empty = Filter::pred(
+    let not_empty = ScanFilter::pred(
         ColumnSelector::Name("text".into()),
         ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
     );
@@ -1457,17 +1457,19 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
     };
     let filter = |want_empty: bool, null_allowed: bool| {
         let empty = ScalarValue::Bytes(Bytes::new());
-        Filter::pred(
-            ColumnSelector::Name("s".into()),
-            if want_empty {
-                ValuePredicate::Eq(empty)
-            } else {
-                ValuePredicate::NotEq(empty)
-            },
+        ScanFilter::from(
+            par1_ir::ColumnPredicate::new(
+                ColumnSelector::Name("s".into()),
+                if want_empty {
+                    ValuePredicate::Eq(empty)
+                } else {
+                    ValuePredicate::NotEq(empty)
+                },
+            )
+            .with_null_allowed(null_allowed),
         )
-        .with_null_allowed(null_allowed)
     };
-    let read_options = |projection: &Columns, filter: &Filter| {
+    let read_options = |projection: &Columns, filter: &ScanFilter| {
         ScanOptions::new()
             .with_columns(projection.clone())
             .with_filter(filter.clone())
@@ -1513,7 +1515,7 @@ fn plain_empty_comparisons_match_reference_and_check_utf8() {
 
     // With a filter on `id` before or after it, in a fixed order, the
     // string filter sees narrowed windows or is not the last to run.
-    let id_above = Filter::pred(
+    let id_above = ScanFilter::pred(
         ColumnSelector::Name("id".into()),
         ValuePredicate::Range {
             lower: Some((ScalarValue::Int32(1000), false)),
@@ -1613,7 +1615,7 @@ fn selective_decode_utf8_view_keeps_zero_copy_across_dense_page_batches() {
         let file = write_par1(&[batch], props);
         let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
         let proj = Columns::Names(vec!["text".into()]);
-        let filter = Filter::pred(
+        let filter = ScanFilter::pred(
             ColumnSelector::Name("keep_dense".into()),
             ValuePredicate::Eq(ScalarValue::Int32(1)),
         );
@@ -1680,7 +1682,7 @@ fn selective_decode_utf8_view_keeps_zero_copy_across_dense_page_batches() {
 fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
     struct ContainsSubstr(&'static str);
 
-    impl ArrayFilter for ContainsSubstr {
+    impl ColumnFilter for ContainsSubstr {
         fn filter(&self, values: &dyn Array) -> par1_format::errors::Result<BooleanArray> {
             let views = values
                 .as_any()
@@ -1769,10 +1771,10 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
             .with_max_row_group_rows(Some(n));
         let file = write_par1(&[batch], props);
 
-        let filters: Vec<(&str, Filter, Columns)> = vec![
+        let filters: Vec<(&str, ScanFilter, Columns)> = vec![
             (
                 "view_not_empty_joined",
-                Filter::pred(
+                ScanFilter::pred(
                     ColumnSelector::Name("model".into()),
                     ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
                 ),
@@ -1780,16 +1782,18 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
             ),
             (
                 "view_not_empty_null_allowed",
-                Filter::pred(
-                    ColumnSelector::Name("model".into()),
-                    ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
-                )
-                .or_null(),
+                ScanFilter::from(
+                    par1_ir::ColumnPredicate::new(
+                        ColumnSelector::Name("model".into()),
+                        ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
+                    )
+                    .or_null(),
+                ),
                 Columns::Names(vec!["model".into(), "user_id".into()]),
             ),
             (
                 "view_single_hit",
-                Filter::pred(
+                ScanFilter::pred(
                     ColumnSelector::Name("model".into()),
                     ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
                         b"device-model-07-long-suffix",
@@ -1799,7 +1803,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
             ),
             (
                 "view_column_eval",
-                Filter::Column {
+                ScanFilter::Column {
                     column: ColumnSelector::Name("model".into()),
                     filter: Arc::new(ContainsSubstr("model-1")),
                 },
@@ -1807,7 +1811,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
             ),
             (
                 "fixed_small_multi_hit",
-                Filter::pred(
+                ScanFilter::pred(
                     ColumnSelector::Name("small_id".into()),
                     ValuePredicate::In(Arc::from([
                         ScalarValue::Int32(3),
@@ -1819,16 +1823,18 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
             ),
             (
                 "fixed_small_single_hit_null_allowed",
-                Filter::pred(
-                    ColumnSelector::Name("small_id".into()),
-                    ValuePredicate::Eq(ScalarValue::Int32(21)),
-                )
-                .or_null(),
+                ScanFilter::from(
+                    par1_ir::ColumnPredicate::new(
+                        ColumnSelector::Name("small_id".into()),
+                        ValuePredicate::Eq(ScalarValue::Int32(21)),
+                    )
+                    .or_null(),
+                ),
                 Columns::Names(vec!["small_id".into(), "user_id".into()]),
             ),
             (
                 "fixed_wide_multi_hit",
-                Filter::pred(
+                ScanFilter::pred(
                     ColumnSelector::Name("wide_id".into()),
                     ValuePredicate::Range {
                         lower: Some((ScalarValue::Int32(175), false)),
@@ -1919,7 +1925,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
     let file = write_par1(&[batch], props);
     let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let proj = Columns::Names(vec!["text".into(), "id".into()]);
-    let filter = Filter::pred(
+    let filter = ScanFilter::pred(
         ColumnSelector::Name("text".into()),
         ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
     );
@@ -1952,7 +1958,7 @@ fn dict_select_mode_matches_reference_for_fixed_views_nulls_and_joins() {
 fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
     struct ContainsEval(&'static str, bool);
 
-    impl ArrayFilter for ContainsEval {
+    impl ColumnFilter for ContainsEval {
         fn filter(&self, values: &dyn Array) -> par1_format::errors::Result<BooleanArray> {
             let views = values
                 .as_any()
@@ -2063,15 +2069,15 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
         "url".into(),
         "user_id".into(),
     ]);
-    let f_phrase = Filter::pred(
+    let f_phrase = ScanFilter::pred(
         ColumnSelector::Name("phrase".into()),
         ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
     );
-    let f_title = Filter::Column {
+    let f_title = ScanFilter::Column {
         column: ColumnSelector::Name("title".into()),
         filter: Arc::new(ContainsEval("Google", false)),
     };
-    let f_url = Filter::Column {
+    let f_url = ScanFilter::Column {
         column: ColumnSelector::Name("url".into()),
         filter: Arc::new(ContainsEval("google", true)),
     };
@@ -2107,11 +2113,11 @@ fn multi_filter_selected_aware_execution_matches_reference_and_skips_pages() {
 
     // 2. Repeated filter on the SAME Selected column + Batch filter referencing
     //    both a Selected column (`phrase`) and an undecoded column (`user_id`).
-    let f_phrase2 = Filter::pred(
+    let f_phrase2 = ScanFilter::pred(
         ColumnSelector::Name("phrase".into()),
         ValuePredicate::StartsWith(Bytes::from_static(b"query-term-00")),
     );
-    let f_batch = Filter::Batch {
+    let f_batch = ScanFilter::Batch {
         columns: Columns::Names(vec!["user_id".into(), "phrase".into()]),
         filter: Arc::new(IdMatchesMod(20)),
     };
@@ -2214,7 +2220,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
     // 1. Sparse URL LIKE '%google%' (FilterAndOutput): matches reference and
     //    direct-packs surviving >12B URLs into tiny buffers (< 16 KiB total)
     //    instead of pinning ~20 x 50 KiB page buffers.
-    let f_url_google = Filter::pred(
+    let f_url_google = ScanFilter::pred(
         ColumnSelector::Name("url".into()),
         ValuePredicate::Like {
             pattern: Bytes::from_static(b"%google%"),
@@ -2259,15 +2265,17 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
     );
 
     // 2. Consume-only (filter column not projected) + null_allowed = true.
-    let f_url_not_google_null = Filter::pred(
-        ColumnSelector::Name("url".into()),
-        ValuePredicate::Like {
-            pattern: Bytes::from_static(b"%google%"),
-            escape: Some(b'\\'),
-            negated: true,
-        },
-    )
-    .or_null();
+    let f_url_not_google_null = ScanFilter::from(
+        par1_ir::ColumnPredicate::new(
+            ColumnSelector::Name("url".into()),
+            ValuePredicate::Like {
+                pattern: Bytes::from_static(b"%google%"),
+                escape: Some(b'\\'),
+                negated: true,
+            },
+        )
+        .or_null(),
+    );
     let meta_c = ParquetFile::open(&file, OpenOptions::default()).unwrap();
     let expected_c = evaluate_file(
         &file,
@@ -2292,11 +2300,11 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
     // 3. Q22-style 3-filter first-class LIKE conjunction:
     //    `phrase <> ''` -> `title LIKE '%Google%'` -> `url NOT LIKE '%google%'`
     //    in both Fixed and Adaptive orders, skipping untouched url pages.
-    let f_phrase = Filter::pred(
+    let f_phrase = ScanFilter::pred(
         ColumnSelector::Name("phrase".into()),
         ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
     );
-    let f_title = Filter::pred(
+    let f_title = ScanFilter::pred(
         ColumnSelector::Name("title".into()),
         ValuePredicate::Like {
             pattern: Bytes::from_static(b"%Google%"),
@@ -2304,7 +2312,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
             negated: false,
         },
     );
-    let f_url_not = Filter::pred(
+    let f_url_not = ScanFilter::pred(
         ColumnSelector::Name("url".into()),
         ValuePredicate::Like {
             pattern: Bytes::from_static(b"%google%"),
@@ -2347,7 +2355,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
 
     // 4. Clustered (>= 16 consecutive selected rows) narrowed selection into
     //    PLAIN Contains filter (`gate == 1` selects 500..540).
-    let f_gate = Filter::pred(
+    let f_gate = ScanFilter::pred(
         ColumnSelector::Name("gate".into()),
         ValuePredicate::Eq(ScalarValue::Int32(1)),
     );
@@ -2398,7 +2406,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
         Field::new("id", DataType::Int32, false),
         Field::new("raw", DataType::Utf8View, false),
     ]));
-    let f_raw_google = Filter::pred(
+    let f_raw_google = ScanFilter::pred(
         ColumnSelector::Name("raw".into()),
         ValuePredicate::Contains(Bytes::from_static(b"google")),
     );
@@ -2432,7 +2440,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
     let narrow_batches: Vec<RecordBatch> = meta_narrow
         .scan(
             ScanOptions::new()
-                .with_filter(Filter::pred(
+                .with_filter(ScanFilter::pred(
                     ColumnSelector::Name("id".into()),
                     ValuePredicate::NotEq(ScalarValue::Int32(1)),
                 ))
@@ -2479,7 +2487,7 @@ fn plain_bytes_inverted_engine_compacts_sparse_skips_pages_and_checks_utf8() {
     let rep_batches: Vec<RecordBatch> = meta_rep
         .scan(
             ScanOptions::new()
-                .with_filter(Filter::pred(
+                .with_filter(ScanFilter::pred(
                     ColumnSelector::Name("raw".into()),
                     ValuePredicate::Contains(Bytes::from_static("\u{FFFD}".as_bytes())),
                 ))
@@ -2529,7 +2537,7 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
 
     // Dense (50% across 2048-row batches): output batches must share the exact
     // same dictionary buffer pointer without compacting/copying per batch.
-    let dense_filter = Filter::pred(
+    let dense_filter = ScanFilter::pred(
         ColumnSelector::Name("k_dense".into()),
         ValuePredicate::Eq(ScalarValue::Int32(0)),
     );
@@ -2572,7 +2580,7 @@ fn dense_selective_dict_views_keep_shared_buffer_while_sparse_compacts() {
 
     // Sparse (2%): output buffers must compact tightly instead of pinning the
     // ~280 KiB dictionary page.
-    let sparse_filter = Filter::pred(
+    let sparse_filter = ScanFilter::pred(
         ColumnSelector::Name("k_sparse".into()),
         ValuePredicate::Eq(ScalarValue::Int32(0)),
     );

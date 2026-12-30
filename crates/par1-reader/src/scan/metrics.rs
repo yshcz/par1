@@ -22,10 +22,10 @@ pub enum SkipReason {
     /// Its page index ([`PruningOptions::page_index`](crate::PruningOptions::page_index))
     /// proves that no row passes the filters.
     PageIndexPruned,
-    /// The current [`DynamicFilter`](crate::DynamicFilter) rules out the
+    /// The current [`DynamicPredicateSource`](crate::DynamicPredicateSource) rules out the
     /// group using column metadata or row positions.
     DynamicFilterPruned,
-    /// It was decoded and no row passed the registered [`Filter`](crate::Filter)s.
+    /// It was decoded and no row passed the registered [`ScanFilter`](crate::ScanFilter)s.
     FilteredOut,
     /// The row limit ([`ScanOptions::with_limit`](super::ScanOptions::with_limit) or
     /// [`ParquetScan::tighten_limit`](super::ParquetScan::tighten_limit)) was reached before it.

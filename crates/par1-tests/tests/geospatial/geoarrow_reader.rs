@@ -11,7 +11,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use par1_arrow::reader::{
-    BoundingBox, Columns, Filter, OpenOptions, ParquetFile, ParquetReader, PruningOptions,
+    BoundingBox, Columns, OpenOptions, ParquetFile, ParquetReader, PruningOptions, ScanFilter,
     ScanOptions, StatisticsConverter, col,
 };
 use par1_arrow::schema::{
@@ -340,10 +340,10 @@ fn geoarrow_crs_ree_embedded_conflict_and_projjson_kv_end_to_end() {
             "{err}"
         );
 
-        // Filter::Batch callback receives the resolved PROJJSON CRS metadata.
+        // ScanFilter::Batch callback receives the resolved PROJJSON CRS metadata.
         let seen_meta = Arc::new(std::sync::Mutex::new(None::<String>));
         let seen_meta_cb = Arc::clone(&seen_meta);
-        let batch_filter = Filter::Batch {
+        let batch_filter = ScanFilter::Batch {
             columns: Columns::names(["g"]),
             filter: Arc::new(move |batch: &RecordBatch| {
                 *seen_meta_cb.lock().unwrap() = batch
@@ -368,7 +368,7 @@ fn geoarrow_crs_ree_embedded_conflict_and_projjson_kv_end_to_end() {
         assert_eq!(
             seen_meta.lock().unwrap().as_deref(),
             Some(expected_meta.as_str()),
-            "Filter::Batch must see resolved projjson:<key> (use_embed={use_embed})"
+            "ScanFilter::Batch must see resolved projjson:<key> (use_embed={use_embed})"
         );
     }
 

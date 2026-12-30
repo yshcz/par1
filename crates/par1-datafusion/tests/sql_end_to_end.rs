@@ -760,14 +760,14 @@ async fn topk_nulls_first_last_and_hash_join_dynamic_filter_sql() {
         .unwrap();
     }
 
-    // 1. TopK NULLS FIRST (must retain NULL rows via `DynamicSnapshot::null_allowed = true`).
+    // 1. TopK NULLS FIRST (must retain NULL rows via `PredicateSnapshot::null_allowed = true`).
     let sql_nulls_first = "SELECT score FROM fact ORDER BY score ASC NULLS FIRST, id ASC LIMIT 4";
     let nf_push = collect_i32_col(ctx_push.sql(sql_nulls_first).await.unwrap(), 0).await;
     let nf_ref = collect_i32_col(ctx_ref.sql(sql_nulls_first).await.unwrap(), 0).await;
     assert_eq!(nf_push, vec![None, None, Some(0), Some(1)]);
     assert_eq!(nf_push, nf_ref);
 
-    // 2. TopK NULLS LAST (must exclude NULL rows via `DynamicSnapshot::null_allowed = false`).
+    // 2. TopK NULLS LAST (must exclude NULL rows via `PredicateSnapshot::null_allowed = false`).
     let sql_nulls_last = "SELECT score FROM fact ORDER BY score ASC NULLS LAST, id ASC LIMIT 4";
     let nl_push = collect_i32_col(ctx_push.sql(sql_nulls_last).await.unwrap(), 0).await;
     let nl_ref = collect_i32_col(ctx_ref.sql(sql_nulls_last).await.unwrap(), 0).await;

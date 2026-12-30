@@ -14,7 +14,8 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use par1_arrow::reader::{
-    ColumnSelector, DynamicFilter, DynamicSnapshot, Filter, ParquetFile, ValuePredicate,
+    ColumnSelector, DynamicPredicateSource, ParquetFile, PredicateSnapshot, ScanFilter,
+    ValuePredicate,
 };
 
 use super::compile::ColumnOutcome;
@@ -25,7 +26,7 @@ use compile::DynamicPredicateCompiler;
 pub(super) fn try_dynamic_bound(
     conjunct: &Arc<dyn PhysicalExpr>,
     metadata: &ParquetFile,
-) -> Option<Filter> {
+) -> Option<ScanFilter> {
     let expr: Arc<dyn Any + Send + Sync> = conjunct.clone();
     let expr = expr.downcast::<DynamicFilterPhysicalExpr>().ok()?;
     let mut leading = None;
@@ -48,7 +49,7 @@ pub(super) fn try_dynamic_bound(
         return None;
     }
 
-    Some(Filter::dynamic(
+    Some(ScanFilter::dynamic(
         ColumnSelector::Leaf(leaf),
         Arc::new(DfDynamicFilterBridge::new(expr, Arc::clone(field))),
     ))
@@ -87,8 +88,8 @@ impl DfDynamicFilterBridge {
     }
 }
 
-impl DynamicFilter for DfDynamicFilterBridge {
-    fn snapshot(&self) -> DynamicSnapshot {
+impl DynamicPredicateSource for DfDynamicFilterBridge {
+    fn snapshot(&self) -> PredicateSnapshot {
         let generation = self.expr.snapshot_generation();
         {
             let cache = self.cache.lock().expect("dynamic filter mutex poisoned");
@@ -116,7 +117,7 @@ impl DynamicFilter for DfDynamicFilterBridge {
 #[derive(Default)]
 struct SnapshotCache {
     last_seen: Option<u64>,
-    emitted: DynamicSnapshot,
+    emitted: PredicateSnapshot,
 }
 
 impl SnapshotCache {
@@ -132,20 +133,22 @@ impl SnapshotCache {
         };
 
         let next = match outcome {
-            ColumnOutcome::AlwaysTrue => DynamicSnapshot::new(generation, None),
+            ColumnOutcome::AlwaysTrue => PredicateSnapshot::new(generation, None),
             ColumnOutcome::AlwaysFalse => {
-                DynamicSnapshot::new(generation, Some(ValuePredicate::In(Arc::from([]))))
+                PredicateSnapshot::new(generation, Some(ValuePredicate::In(Arc::from([]))))
             }
             ColumnOutcome::Pred {
                 predicate,
                 null_allowed,
-            } => DynamicSnapshot::new(generation, Some(predicate)).with_null_allowed(null_allowed),
+            } => {
+                PredicateSnapshot::new(generation, Some(predicate)).with_null_allowed(null_allowed)
+            }
         };
 
         // DataFusion tightens the source condition. Never discard an existing
         // bound or re-enable NULLs when extracting a partial condition.
-        if self.emitted.pred.is_some()
-            && (next.pred.is_none() || (!self.emitted.null_allowed && next.null_allowed))
+        if self.emitted.predicate.is_some()
+            && (next.predicate.is_none() || (!self.emitted.null_allowed && next.null_allowed))
         {
             return;
         }

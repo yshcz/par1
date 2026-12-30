@@ -43,7 +43,7 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, Filter, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue,
+    ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue, ScanFilter,
     ScanOptions, SchemaOptions, ValuePredicate,
 };
 use parquet::arrow::ProjectionMask;
@@ -215,7 +215,7 @@ impl Pred {
         }
     }
 
-    fn to_par1_filter(self) -> Filter {
+    fn to_par1_filter(self) -> ScanFilter {
         let path = self.path();
         let column = if path.len() == 1 {
             ColumnSelector::Name(path[0].to_owned())
@@ -223,11 +223,11 @@ impl Pred {
             ColumnSelector::Path(path.iter().map(|&s| s.to_owned()).collect())
         };
         match self {
-            Self::EqStr(_, v) => Filter::pred(
+            Self::EqStr(_, v) => ScanFilter::pred(
                 column,
                 ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(v.as_bytes()))),
             ),
-            Self::InStr(_, vals) => Filter::pred(
+            Self::InStr(_, vals) => ScanFilter::pred(
                 column,
                 ValuePredicate::In(
                     vals.iter()
@@ -235,7 +235,7 @@ impl Pred {
                         .collect(),
                 ),
             ),
-            Self::LikeStr(_, pat) => Filter::pred(
+            Self::LikeStr(_, pat) => ScanFilter::pred(
                 column,
                 ValuePredicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
@@ -243,36 +243,36 @@ impl Pred {
                     negated: false,
                 },
             ),
-            Self::GeI32(_, v) => Filter::pred(
+            Self::GeI32(_, v) => ScanFilter::pred(
                 column,
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(v), true)),
                     upper: None,
                 },
             ),
-            Self::IsNotNull(_) => Filter::pred(column, ValuePredicate::IsNotNull),
-            Self::GtF64(_, v) => Filter::pred(
+            Self::IsNotNull(_) => ScanFilter::pred(column, ValuePredicate::IsNotNull),
+            Self::GtF64(_, v) => ScanFilter::pred(
                 column,
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Float64(v), false)),
                     upper: None,
                 },
             ),
-            Self::LtF64(_, v) => Filter::pred(
+            Self::LtF64(_, v) => ScanFilter::pred(
                 column,
                 ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float64(v), false)),
                 },
             ),
-            Self::GeF64(_, v) => Filter::pred(
+            Self::GeF64(_, v) => ScanFilter::pred(
                 column,
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Float64(v), true)),
                     upper: None,
                 },
             ),
-            Self::LeF64(_, v) => Filter::pred(
+            Self::LeF64(_, v) => ScanFilter::pred(
                 column,
                 ValuePredicate::Range {
                     lower: None,
@@ -632,7 +632,7 @@ struct PreparedQuery<'a> {
     pq_projection: ProjectionMask,
     pq_pred_masks: Vec<(Pred, usize, ProjectionMask)>,
     par1_columns: Columns,
-    par1_filters: Vec<Filter>,
+    par1_filters: Vec<ScanFilter>,
 }
 
 impl<'a> PreparedQuery<'a> {

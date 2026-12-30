@@ -37,7 +37,7 @@ pub(crate) enum FilterTarget {
 }
 
 /// Deduplication key for virtual columns selected in a
-/// [`Filter::Batch`](super::super::Filter::Batch).
+/// [`ScanFilter::Batch`](super::super::ScanFilter::Batch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BatchVirtualKey {
     /// Registered `ScanOptions::with_virtual_columns` entry by registration index.
@@ -101,7 +101,7 @@ pub(crate) fn resolve_filter_target(
                 [] if nested_match => {
                     return Err(ParquetError::invalid_input_fmt(format_args!(
                         "Filter target column {name:?} is a nested column; use ColumnSelector::Path \
-                         for struct leaves or Filter::Batch for List/Map columns"
+                         for struct leaves or ScanFilter::Batch for List/Map columns"
                     )));
                 }
                 [] => {
@@ -229,7 +229,7 @@ pub(crate) fn resolve_filter_target(
     if descriptor.max_rep_level() > 0 {
         return Err(ParquetError::invalid_input_fmt(format_args!(
             "Single-column filter cannot target repeated leaf '{}' (max_rep_level = {}); \
-             use Filter::Batch over the assembled List/Map column instead",
+             use ScanFilter::Batch over the assembled List/Map column instead",
             descriptor.path(),
             descriptor.max_rep_level()
         )));
@@ -244,7 +244,7 @@ pub(crate) fn resolve_filter_target(
     let leaf_field = find_struct_leaf(root_field, leaf, &mut Vec::new()).ok_or_else(|| {
         ParquetError::invalid_input_fmt(format_args!(
             "Single-column filter cannot target leaf '{}' inside a List/Map; \
-             use Filter::Batch over the assembled column instead",
+             use ScanFilter::Batch over the assembled column instead",
             descriptor.path()
         ))
     })?;
@@ -301,7 +301,7 @@ pub(crate) fn compile_virtual_pred(
     Ok(CompiledVirtualPred { target, kind })
 }
 
-/// Resolves `columns` for a [`Filter::Batch`](super::super::Filter::Batch)
+/// Resolves `columns` for a [`ScanFilter::Batch`](super::super::ScanFilter::Batch)
 /// hook with virtual-column awareness: physical columns appear first in
 /// file/output schema order, followed by deduplicated virtual columns in
 /// first-appearance selection order.
