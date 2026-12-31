@@ -16,9 +16,7 @@ use par1_ir::schema::IrSchema;
 use super::binding::{BoundColumn, ColumnUsage, RowBudget};
 use super::budget::IrColumnBudget;
 use super::demand::{DecodeStep, LeafDemand, ResidencySource, Resident};
-use super::filters::{
-    FilterRuntime, run_active_filters_on_window, run_zero_io_virtual_filters_on_window,
-};
+use super::filters::{FilterRuntime, run_filters, run_virtual_prepass};
 use super::join::join_following_windows;
 use super::metrics::{RowGroupMetrics, ScanMetrics};
 use super::output::{OutputBuffer, OutputPlan};
@@ -867,11 +865,7 @@ impl RowGroupDecoder {
                             .as_ref()
                             .is_some_and(FilterRuntime::has_active_zero_io_virtual_filters)
                     {
-                        run_zero_io_virtual_filters_on_window(
-                            &mut self.state,
-                            self.filters.as_mut(),
-                            &mut win,
-                        )?;
+                        run_virtual_prepass(&mut self.state, self.filters.as_mut(), &mut win)?;
                         if !win.filters_done()
                             && let Some(bounds) = win.sel.selected_bounds()
                             && (bounds.start > 0 || bounds.end < win.sel.len())
@@ -886,7 +880,7 @@ impl RowGroupDecoder {
                             self.active_window = Some(SuspendedWindow::Filter(win));
                             break Some(missing);
                         }
-                        run_active_filters_on_window(
+                        run_filters(
                             &mut self.state,
                             self.filters.as_mut(),
                             &mut win,

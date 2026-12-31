@@ -8,7 +8,7 @@ use par1_ir::schema::IrType;
 
 use super::binding::{BoundColumn, FilterBinding, RowBudget};
 use super::budget::IrColumnBudget;
-use super::filters::{FilterChain, FilterRuntime, run_active_filters_on_window};
+use super::filters::{FilterRuntime, RowGroupFilterPlan, run_filters};
 use super::state::DecodeState;
 use super::window::{RowWindow, WindowColumn};
 use crate::selection::WindowSelection;
@@ -138,10 +138,10 @@ impl JoinedFilterCols {
 impl DecodeState {
     /// Projected output columns (`0..self.output_columns()`) referenced by at
     /// least one active (non-skipped) filter in `chain`.
-    fn actively_filtered_output_columns(&self, chain: &FilterChain) -> Vec<usize> {
+    fn actively_filtered_output_columns(&self, chain: &RowGroupFilterPlan) -> Vec<usize> {
         let output_columns = self.output_columns();
         let mut cols = Vec::new();
-        for prog in chain.plan.filters() {
+        for prog in chain.scan_plan.filters() {
             if chain.skip_filter[prog.id()] {
                 continue;
             }
@@ -269,7 +269,7 @@ pub(super) fn join_following_windows(
         Vec::new()
     } else {
         match filters.as_deref() {
-            Some(filters) => state.actively_filtered_output_columns(&filters.chain),
+            Some(filters) => state.actively_filtered_output_columns(&filters.plan),
             None => return Ok(()),
         }
     };
@@ -297,7 +297,7 @@ pub(super) fn join_following_windows(
             state.settle_filter_columns(win);
             settled_win = true;
         }
-        run_active_filters_on_window(
+        run_filters(
             state,
             filters.as_deref_mut(),
             &mut next,

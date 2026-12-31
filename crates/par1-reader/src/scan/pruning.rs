@@ -697,8 +697,8 @@ impl ParquetScan {
                 parquet,
                 row_group,
                 &mut self.rg_chunks,
-                &rt.chain.plan,
-                &rt.chain.skip_filter,
+                &rt.plan.scan_plan,
+                &rt.plan.skip_filter,
                 StatisticsTrustPolicy::SpecCompliant,
             )?;
             if !bloom_leaves.is_empty() {
@@ -727,7 +727,7 @@ impl ParquetScan {
                     );
                 }
                 let inspected =
-                    self.append_future_bloom_targets(row_group, &rt.chain.plan, &mut targets);
+                    self.append_future_bloom_targets(row_group, &rt.plan.scan_plan, &mut targets);
                 #[cfg(test)]
                 {
                     self.last_bloom_lookahead_inspected = inspected;
@@ -776,8 +776,8 @@ impl ParquetScan {
             parquet,
             row_group,
             &mut self.rg_chunks,
-            &filters.chain.plan,
-            &filters.chain.skip_filter,
+            &filters.plan.scan_plan,
+            &filters.plan.skip_filter,
             by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
         )? {
@@ -930,8 +930,8 @@ impl ParquetScan {
                         &merged,
                         row_group,
                         &mut self.rg_chunks,
-                        &rt.chain.plan,
-                        &rt.chain.skip_filter,
+                        &rt.plan.scan_plan,
+                        &rt.plan.skip_filter,
                         Some(&selection),
                         static_selection,
                         self.pad_chunks,

@@ -7,254 +7,55 @@
 //! With adaptive ordering, the decoder uses the cost and number of rows
 //! removed by earlier checks to decide which filters to try first.
 
+mod plan;
+mod recorder;
+mod selection;
+mod single;
+
 use std::sync::Arc;
 use std::time::Instant;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::metadata::{ColumnChunk, FooterView};
-use par1_format::types::{Encoding, PageType, PhysicalType};
-use par1_ir::bit::{BitChunks, low_bits};
+use par1_format::metadata::FooterView;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::{BinaryLayout, IrType};
-use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, Validity};
+use par1_ir::{BitBuf, IrBatch, Validity};
 
 use super::binding::FilterBinding;
-use super::state::{DecodeState, chunk_ended};
+use super::state::DecodeState;
 use super::virtual_columns::{
     checked_row_group_index, checked_window_row_base, materialize_virtual_column,
 };
-use super::window::{MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn};
-use crate::adaptive::{
-    AdaptiveFeedback, ColdStartKey, FilterFeedback, FilterMetrics, rank_adaptive_filters,
-};
+use super::window::{RowWindow, WindowColumn};
+use crate::adaptive::{AdaptiveFeedback, FilterFeedback, FilterMetrics, rank_adaptive_filters};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
-use crate::filter::eval::materialized::{
-    filter_column, run_batch_filter, run_column_filter, struct_leaf,
-};
-use crate::filter::predicate::{
-    OrdPredicate, PhysicalPredicate, PhysicalPredicateKind, VirtualPredicate, VirtualPredicateKind,
-};
-use crate::leaf::FlatLeafDecoder;
-use crate::page_filter::{
-    DictCacheKey, DictFilterCtl, DictFilterMode, FilterStep, PredFilterCtl, filter_dict_hook,
-    filter_pred,
-};
-use crate::selection::{SelectionView, WindowSelection};
+use crate::filter::eval::materialized::{run_batch_filter, run_column_filter, struct_leaf};
+use crate::filter::predicate::{OrdPredicate, VirtualPredicate, VirtualPredicateKind};
+use crate::page_filter::filter_dict_hook;
+use crate::selection::WindowSelection;
 use crate::settings::VirtualColumnKind;
-use crate::transform::{
-    compact_column, compact_column_view, compact_shared_column, compact_sparse_view_column,
-    compact_validity, gather_u16_indices,
-};
+use crate::transform::{compact_column, compact_shared_column, compact_validity};
+pub(crate) use plan::RowGroupFilterPlan;
+#[cfg(test)]
+pub(crate) use plan::cold_filter_keys;
+use plan::cold_filter_keys as compute_cold_filter_keys;
+use recorder::{FilterRecorder, refresh_dynamic_generation};
+use single::{ColumnFilterSpec, run_compiled_pred_filter, run_single_column_filter};
 
 #[inline]
-fn is_view_ir_type(ty: &IrType) -> bool {
+pub(super) fn is_view_ir_type(ty: &IrType) -> bool {
     matches!(ty, IrType::Utf8View) || ty.binary_layout() == Some(BinaryLayout::BinaryView)
-}
-
-/// Returns whether a column chunk's data pages are dictionary-encoded.
-fn is_chunk_dictionary_encoded(chunk: &ColumnChunk<'_>) -> bool {
-    if let Some(stats) = chunk.encoding_stats()
-        && !stats.is_empty()
-    {
-        let mut has_dict_data = false;
-        let mut has_non_dict_data = false;
-        for stat in stats {
-            if stat.count() <= 0 {
-                continue;
-            }
-            if matches!(
-                stat.page_type(),
-                PageType::DATA_PAGE | PageType::DATA_PAGE_V2
-            ) {
-                if matches!(
-                    stat.encoding(),
-                    Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-                ) {
-                    has_dict_data = true;
-                } else {
-                    has_non_dict_data = true;
-                }
-            }
-        }
-        if has_dict_data || has_non_dict_data {
-            return has_dict_data && !has_non_dict_data;
-        }
-    }
-    let encodings = chunk.encodings_mask();
-    chunk.dictionary_page_offset().is_some()
-        || encodings.is_set(Encoding::RLE_DICTIONARY)
-        || encodings.is_set(Encoding::PLAIN_DICTIONARY)
-}
-
-/// Computes cold-start static sort keys for every filter in `plan` against
-/// `footer`'s `row_group`, indexed by registration order (`0..n`).
-pub(crate) fn cold_filter_keys(
-    plan: &ScanFilterPlan,
-    footer: FooterView<'_>,
-    row_group: usize,
-    rg_chunks: &mut RowGroupChunkCache,
-) -> Result<Vec<ColdStartKey>> {
-    let schema_descr = footer.schema();
-    let num_cols = footer.row_group(row_group).num_columns();
-    let mut leaf_info = |leaf: usize| -> Result<(u64, u8)> {
-        if leaf >= num_cols {
-            let tier = if schema_descr
-                .columns()
-                .get(leaf)
-                .is_some_and(|col| col.physical_type() == PhysicalType::BYTE_ARRAY)
-            {
-                5
-            } else {
-                4
-            };
-            return Ok((u64::MAX, tier));
-        }
-        let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
-        let bytes = u64::try_from(chunk.total_compressed_size()).unwrap_or(u64::MAX);
-        let tier = if is_chunk_dictionary_encoded(&chunk) {
-            3
-        } else if schema_descr
-            .columns()
-            .get(leaf)
-            .is_some_and(|col| col.physical_type() == PhysicalType::BYTE_ARRAY)
-        {
-            5
-        } else {
-            4
-        };
-        Ok((bytes, tier))
-    };
-
-    let mut keys = Vec::with_capacity(plan.filters().len());
-    for prog in plan.filters() {
-        let key = match prog {
-            CompiledFilter::VirtualPredicate { id, .. }
-            | CompiledFilter::VirtualDynamic { id, .. } => ColdStartKey {
-                tier: 0,
-                compressed_bytes: 0,
-                id: *id,
-            },
-            CompiledFilter::VirtualColumn { id, .. } => ColdStartKey {
-                tier: 1,
-                compressed_bytes: 0,
-                id: *id,
-            },
-            CompiledFilter::Predicate { id, pred: compiled } => {
-                let (compressed_bytes, single_tier) = leaf_info(compiled.target.leaf)?;
-                let tier = if compiled.is_terminal() {
-                    2
-                } else {
-                    single_tier
-                };
-                ColdStartKey {
-                    tier,
-                    compressed_bytes,
-                    id: *id,
-                }
-            }
-            CompiledFilter::Dynamic { id, target, .. } => {
-                let (compressed_bytes, tier) = leaf_info(target.leaf)?;
-                ColdStartKey {
-                    tier,
-                    compressed_bytes,
-                    id: *id,
-                }
-            }
-            CompiledFilter::Column { id, target, .. } => {
-                let (compressed_bytes, _) = leaf_info(target.leaf)?;
-                ColdStartKey {
-                    tier: 6,
-                    compressed_bytes,
-                    id: *id,
-                }
-            }
-            CompiledFilter::Batch { id, columns, .. } => {
-                let leaves = columns.leaves();
-                if leaves.is_empty() && !columns.virtual_cols.is_empty() {
-                    ColdStartKey {
-                        tier: 1,
-                        compressed_bytes: 0,
-                        id: *id,
-                    }
-                } else {
-                    let mut bytes = 0u64;
-                    for &leaf in leaves {
-                        let (leaf_bytes, _) = leaf_info(leaf)?;
-                        bytes = bytes.saturating_add(leaf_bytes);
-                    }
-                    ColdStartKey {
-                        tier: 7,
-                        compressed_bytes: bytes,
-                        id: *id,
-                    }
-                }
-            }
-        };
-        keys.push(key);
-    }
-    Ok(keys)
-}
-
-/// Ordered chain of filters active on one [`RowGroupDecoder`](super::RowGroupDecoder).
-#[derive(Debug, Clone)]
-pub(crate) struct FilterChain {
-    pub(crate) plan: Arc<ScanFilterPlan>,
-    /// Indexed by [`CompiledFilter::id`]: `true` when row-group statistics already
-    /// proved this static filter `AllMatched` on this row group.
-    pub(crate) skip_filter: Vec<bool>,
-    /// Indexed by [`CompiledFilter::id`]: `BoundColumn` binding for each filter.
-    pub(crate) bindings: Arc<[FilterBinding]>,
-    /// Cold-start static ordering keys indexed by registration order (`0..n`);
-    /// populated only under [`FilterOrder::Adaptive`].
-    cold_keys: Vec<ColdStartKey>,
-    /// Cross-row-group feedback prior indexed by registration order (`0..n`);
-    /// populated only under [`FilterOrder::Adaptive`].
-    prior_feedback: Vec<FilterFeedback>,
-    /// Filter indices (`0..plan.filters().len()`) in execution order
-    /// (strictly `0..n` for [`FilterOrder::Fixed`]).
-    pub(crate) run_order: Vec<usize>,
-}
-
-impl FilterChain {
-    /// The column and struct path filter `id` reads, which must be a
-    /// single-column filter.
-    fn single_binding(&self, id: usize) -> Result<(usize, &[usize])> {
-        match &self.bindings[id] {
-            FilterBinding::Single {
-                col_idx,
-                struct_path,
-            } => Ok((*col_idx, struct_path)),
-            FilterBinding::Virtual | FilterBinding::Batch { .. } => Err(ParquetError::general_fmt(
-                format_args!("Filter {id} reads one physical column but has a non-single binding"),
-            )),
-        }
-    }
-}
-
-/// Mutable per-filter counters kept separate from [`FilterChain`] so filter
-/// execution can borrow the plan immutably while recording samples.
-#[derive(Debug)]
-pub(super) struct FilterStats {
-    /// Per-filter runtime counters for this row group, indexed by registration
-    /// order (`0..num_filters`), merged into adaptive feedback on row-group
-    /// completion.
-    pub(super) metrics: Vec<FilterMetrics>,
-    /// Per-filter scanned row counts aligned with `metrics`.
-    pub(super) input_rows: Vec<u64>,
-    /// Intra-RG cumulative adaptive stats per filter (reset per filter when a
-    /// `DynamicPredicateSource` generation changes).
-    rg_adaptive: Vec<FilterFeedback>,
 }
 
 /// Active filter chain together with its per-row-group counters, adaptive
 /// feedback, and dynamic-filter generation snapshots.
 #[derive(Debug)]
 pub(crate) struct FilterRuntime {
-    pub(crate) chain: FilterChain,
-    pub(super) stats: FilterStats,
+    pub(crate) plan: RowGroupFilterPlan,
+    pub(super) stats: FilterRecorder,
     /// File-global 0-based starting row index of this row group (`0` when no
     /// row-number filter is active).
     file_row_offset: i64,
@@ -318,7 +119,7 @@ impl FilterRuntime {
             .map(CompiledFilter::dynamic_generation)
             .collect();
         let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
-            let cold_keys = cold_filter_keys(&plan, footer, row_group, rg_chunks)?;
+            let cold_keys = compute_cold_filter_keys(&plan, footer, row_group, rg_chunks)?;
             let run_order = adaptive.rank_filters(&cold_keys);
             let prior = if adaptive.filters().len() == n {
                 adaptive.filters().to_vec()
@@ -341,15 +142,15 @@ impl FilterRuntime {
                 .is_some_and(|prog| is_zero_io_virtual_prog(prog, &bindings[prog.id()]))
         };
         Ok(Self {
-            chain: FilterChain {
-                plan,
+            plan: RowGroupFilterPlan {
+                scan_plan: plan,
                 skip_filter,
                 bindings,
                 cold_keys,
                 prior_feedback,
                 run_order,
             },
-            stats: FilterStats {
+            stats: FilterRecorder {
                 metrics: vec![FilterMetrics::default(); n],
                 input_rows: vec![0; n],
                 rg_adaptive: vec![FilterFeedback::default(); n],
@@ -365,7 +166,7 @@ impl FilterRuntime {
     /// Whether the active execution order holds at least one filter.
     #[inline]
     pub(super) fn has_filters(&self) -> bool {
-        !self.chain.run_order.is_empty()
+        !self.plan.run_order.is_empty()
     }
 
     /// Whether any active zero-I/O virtual filter is eligible to run before
@@ -374,21 +175,6 @@ impl FilterRuntime {
     pub(super) fn has_active_zero_io_virtual_filters(&self) -> bool {
         self.has_active_zero_io_virtual
     }
-}
-
-/// Configuration governing offload and selective decode for one single-column
-/// filter evaluation.
-struct SingleColFilter<'a> {
-    filter_id: usize,
-    /// Generation keying this filter's cached dictionary masks (`0` unless
-    /// the filter is dynamic).
-    dict_generation: u64,
-    col_idx: usize,
-    struct_path: &'a [usize],
-    try_offload: bool,
-    allow_dict: bool,
-    exclusive_skip_denom: usize,
-    select_denom: usize,
 }
 
 /// Runs eligible zero-I/O virtual filters on `win` before requesting physical
@@ -405,7 +191,7 @@ struct SingleColFilter<'a> {
 /// completed virtual filters. When this pass finishes filtering `win` (either
 /// by eliminating all rows or because no active physical filter remains),
 /// records payload-page survival and pre-LIMIT filter metrics once.
-pub(super) fn run_zero_io_virtual_filters_on_window(
+pub(super) fn run_virtual_prepass(
     state: &mut DecodeState,
     filters: Option<&mut FilterRuntime>,
     win: &mut RowWindow,
@@ -427,7 +213,7 @@ pub(super) fn run_zero_io_virtual_filters_on_window(
 /// disjointly, records pre/post-filter payload page survival and pre-LIMIT
 /// filter metrics once filters finish, and updates [`FilterOrder::Adaptive`]
 /// order at clean window boundaries.
-pub(super) fn run_active_filters_on_window(
+pub(super) fn run_filters(
     state: &mut DecodeState,
     filters: Option<&mut FilterRuntime>,
     win: &mut RowWindow,
@@ -446,414 +232,50 @@ pub(super) fn run_active_filters_on_window(
     Ok(())
 }
 
-/// Records the current generation of dynamic filter `id`, resetting its
-/// feedback if the generation advanced since it was last seen.
-/// Returns whether it advanced.
-fn refresh_dynamic_generation(
-    dynamic_generations: &mut [Option<u64>],
-    rg_adaptive: &mut [FilterFeedback],
-    prior_feedback: &mut [FilterFeedback],
-    id: usize,
-    generation: u64,
-) -> bool {
-    let advanced = dynamic_generations[id].is_some_and(|prev| prev != generation);
-    if advanced {
-        rg_adaptive[id] = FilterFeedback::default();
-        if let Some(prior) = prior_feedback.get_mut(id) {
-            *prior = FilterFeedback::default();
-        }
-    }
-    dynamic_generations[id] = Some(generation);
-    advanced
-}
-
-impl FilterStats {
-    /// Records one filter runtime measurement for both cross-RG and intra-RG
-    /// [`FilterOrder::Adaptive`] ranking.
-    fn record_sample(
-        &mut self,
-        id: usize,
-        rows_in: u64,
-        rows_out: u64,
-        rows_scanned: u64,
-        run_nanos: u64,
-    ) {
-        if let Some(m) = self.metrics.get_mut(id) {
-            m.rows_in = m.rows_in.saturating_add(rows_in);
-            m.rows_out = m.rows_out.saturating_add(rows_out);
-            m.run_nanos = m.run_nanos.saturating_add(run_nanos);
-        }
-        if let Some(ev) = self.input_rows.get_mut(id) {
-            *ev = ev.saturating_add(rows_scanned.max(rows_in));
-        }
-        if let Some(stat) = self.rg_adaptive.get_mut(id) {
-            stat.add_window(rows_in, rows_out, rows_scanned, run_nanos);
-        }
-    }
-
-    /// Commits a page-level [`FilterStep`] onto `win`, splitting any short-read
-    /// tail, narrowing `win.sel`, updating `win.columns[spec.col_idx]` and
-    /// view-sharing flags, and recording filter metrics. Returns `Ok(false)` on
-    /// [`FilterStep::Fallback`].
-    fn apply_filter_step(
-        &mut self,
-        state: &mut DecodeState,
-        win: &mut RowWindow,
-        spec: &SingleColFilter<'_>,
-        step: FilterStep,
-        rows_scanned_all: bool,
-        start: Instant,
-    ) -> Result<bool> {
-        let col_idx = spec.col_idx;
-        let want = win.sel.len();
-        let (mask, values, peeked) = match step {
-            FilterStep::Fallback => return Ok(false),
-            FilterStep::Consumed(mask) => (mask, None, false),
-            FilterStep::Peeked(mask) => (mask, None, true),
-            FilterStep::Selected { mask, values } => (mask, Some(*values), false),
-        };
-        if mask.is_empty() {
-            return Err(chunk_ended(&state.columns[col_idx], state.row_group));
-        }
-        if mask.len() < want {
-            state.split_open_window(win, mask.len());
-        }
-        let rows_in = win.sel.selected_count() as u64;
-        let rows_scanned = if rows_scanned_all {
-            win.sel.len() as u64
-        } else {
-            rows_in
-        };
-        state.apply_window_mask(win, mask.mask())?;
-        if peeked {
-            win.peeked = true;
-        } else {
-            win.columns[col_idx] = match values {
-                Some(values) if !win.sel.is_empty() => {
-                    debug_assert_eq!(values.len(), win.sel.selected_count());
-                    WindowColumn::Selected {
-                        col: values,
-                        rel_pos: None,
-                    }
-                }
-                _ => WindowColumn::Consumed,
-            };
-        }
-        if col_idx < state.output_columns()
-            && is_view_ir_type(&state.columns[col_idx].ir_type)
-            && win.columns[col_idx].is_undecoded()
-            && !win.shared_view_columns.contains(&col_idx)
-        {
-            win.shared_view_columns.push(col_idx);
-        }
-        self.record_window_sample(win, spec.filter_id, rows_in, rows_scanned, start);
-        Ok(true)
-    }
-
-    /// Runs a single-column filter (compiled predicate or opaque hook) on
-    /// `win`, attempting `offload` when the column is flat and undecoded and
-    /// falling back to [`DecodeState::prepare_filter_columns`] plus
-    /// `match_selected` / `match_dense`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper sharing offload and fallback dispatch for single-column filters"
-    )]
-    fn run_single_column_filter(
-        &mut self,
-        chain: &FilterChain,
-        state: &mut DecodeState,
-        win: &mut RowWindow,
-        spec: SingleColFilter<'_>,
-        pool: Option<&mut BufPool>,
-        offload: impl FnOnce(
-            &mut FlatLeafDecoder,
-            &IrType,
-            &WindowSelection,
-            Option<DictFilterCtl<'_>>,
-            bool,
-        ) -> Result<(FilterStep, bool)>,
-        match_selected: impl FnOnce(&IrColumn) -> Result<BitBuf>,
-        match_dense: impl FnOnce(&IrColumn, &WindowSelection) -> Result<(BitBuf, bool, u64)>,
-    ) -> Result<()> {
-        let cur_pos = win
-            .next_filter_pos()
-            .expect("running filter has active position");
-        let exclusive_filter_only = state.is_exclusive_filter_only(spec.col_idx, chain, cur_pos);
-        let flat_undecoded = spec.struct_path.is_empty()
-            && win.columns[spec.col_idx].is_undecoded()
-            && state.columns[spec.col_idx].nested.is_none();
-
-        if flat_undecoded && spec.try_offload {
-            state.open_and_flush_column(spec.col_idx)?;
-            let col_ty = &state.columns[spec.col_idx].ir_type;
-            let dict_key = spec.allow_dict.then(|| DictCacheKey {
-                filter_id: spec.filter_id,
-                target_type: col_ty.clone(),
-                generation: spec.dict_generation,
-            });
-            let dict = dict_key.as_ref().map(|key| DictFilterCtl {
-                mode: self.choose_dict_filter_mode(
-                    chain,
-                    col_ty,
-                    win,
-                    &spec,
-                    exclusive_filter_only,
-                ),
-                key,
-                budget_bytes: state.dict_filter_budget,
-            });
-            let start = Instant::now();
-            let decoder = state.stage.flat_decoder_mut(spec.col_idx)?;
-            let (step, rows_scanned_all) =
-                offload(decoder, col_ty, &win.sel, dict, exclusive_filter_only)?;
-            if self.apply_filter_step(state, win, &spec, step, rows_scanned_all, start)? {
-                return Ok(());
-            }
-        }
-
-        if !state.prepare_filter_columns(
-            chain,
-            win,
-            &[spec.col_idx],
-            flat_undecoded,
-            spec.select_denom,
-            pool,
-        )? {
+/// Evaluates a compiled virtual-column predicate on `win` without
+/// materializing a column, using O(1) whole-window keep/drop fast paths
+/// before building a packed mask for partial windows.
+fn run_virtual_pred_filter(
+    stats: &mut FilterRecorder,
+    state: &DecodeState,
+    win: &mut RowWindow,
+    filter_id: usize,
+    file_row_offset: i64,
+    pred: &VirtualPredicate,
+) -> Result<()> {
+    let rows_in = win.sel.selected_count() as u64;
+    match &pred.kind {
+        VirtualPredicateKind::AlwaysTrue => {
+            stats.record_sample(filter_id, rows_in, rows_in, rows_in, 0);
             return Ok(());
         }
-        let rows_in = win.sel.selected_count() as u64;
-        let start = Instant::now();
-        let rows_scanned = match &win.columns[spec.col_idx] {
-            WindowColumn::Selected { col: arr, rel_pos } => {
-                debug_assert!(rel_pos.is_none());
-                debug_assert!(spec.struct_path.is_empty());
-                debug_assert_eq!(arr.len(), win.sel.selected_count());
-                let rel_mask = match_selected(arr)?;
-                if exclusive_filter_only {
-                    win.columns[spec.col_idx] = WindowColumn::Consumed;
-                }
-                state.apply_relative_mask(win, rel_mask.mask())?;
-                rows_in
-            }
-            WindowColumn::Dense(arr) => {
-                let (mask, is_relative, rows_scanned) = match_dense(arr, &win.sel)?;
-                if is_relative {
-                    state.apply_relative_mask(win, mask.mask())?;
-                } else {
-                    state.apply_window_mask(win, mask.mask())?;
-                }
-                rows_scanned
-            }
-            WindowColumn::Undecoded | WindowColumn::Consumed => {
-                unreachable!("filter column decoded")
-            }
-        };
-        self.record_window_sample(win, spec.filter_id, rows_in, rows_scanned, start);
-        Ok(())
-    }
-
-    /// Runs a compiled single-column predicate (static or dynamic snapshot) on
-    /// `win`, offloading onto the flat leaf's page stream when possible and
-    /// falling back to selective or dense decode plus [`filter_column`]
-    /// otherwise. `dict_generation` keys cached dictionary masks: `0` for a
-    /// static predicate, the snapshot generation for a dynamic one.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper sharing Pred and Dynamic filter execution"
-    )]
-    fn run_compiled_pred_filter(
-        &mut self,
-        chain: &FilterChain,
-        state: &mut DecodeState,
-        win: &mut RowWindow,
-        filter_id: usize,
-        dict_generation: u64,
-        col_idx: usize,
-        struct_path: &[usize],
-        compiled: &PhysicalPredicate,
-        pool: Option<&mut BufPool>,
-    ) -> Result<()> {
-        let keeps_all = matches!(compiled.kind, PhysicalPredicateKind::AlwaysTrue);
-        if keeps_all || matches!(compiled.kind, PhysicalPredicateKind::AlwaysFalse) {
-            let rows_in = win.sel.selected_count() as u64;
-            let rows_scanned = win.sel.len() as u64;
-            let rows_out = if keeps_all {
-                rows_in
-            } else {
-                win.sel = WindowSelection::None(win.sel.len());
-                drop_selected_columns(win);
-                0
-            };
-            self.record_sample(filter_id, rows_in, rows_out, rows_scanned, 0);
+        VirtualPredicateKind::AlwaysFalse => {
+            win.sel = WindowSelection::None(win.sel.len());
+            drop_selected_columns(win);
+            stats.record_sample(filter_id, rows_in, 0, rows_in, 0);
             return Ok(());
         }
-
-        let is_null_only = matches!(
-            compiled.kind,
-            PhysicalPredicateKind::IsNull | PhysicalPredicateKind::IsNotNull
-        );
-        let is_var_bytes = state.columns[col_idx].ir_type.is_utf8()
-            || state.columns[col_idx].ir_type.binary_layout().is_some();
-        let spec = SingleColFilter {
-            filter_id,
-            dict_generation,
-            col_idx,
-            struct_path,
-            try_offload: true,
-            allow_dict: state.dictionary_pruning && !is_null_only,
-            exclusive_skip_denom: 0,
-            select_denom: if is_var_bytes { 2 } else { 8 },
-        };
-        self.run_single_column_filter(
-            chain,
-            state,
-            win,
-            spec,
-            pool,
-            // Try page-level offload (Null -> Dict -> PLAIN bytes -> PLAIN fixed)
-            // before decoding values into a window column.
-            |decoder, _col_ty, sel, dict, exclusive_filter_only| {
-                let ctl = PredFilterCtl {
-                    sel,
-                    pred: &compiled.kind,
-                    exclusive_filter_only,
-                    dict,
-                };
-                let step = filter_pred(decoder, &ctl, &mut |dict_col| {
-                    filter_column(dict_col, None, compiled)
-                })?;
-                let rows_scanned_all =
-                    matches!(step, FilterStep::Consumed(_) | FilterStep::Peeked(_));
-                Ok((step, rows_scanned_all))
-            },
-            |arr| filter_column(arr, None, compiled),
-            |arr, sel| {
-                let mask = if struct_path.is_empty() {
-                    filter_column(arr, None, compiled)?
-                } else {
-                    struct_leaf(arr, struct_path)?.filter(compiled)?
-                };
-                Ok((mask, false, sel.len() as u64))
-            },
-        )
+        VirtualPredicateKind::Ord(_) => {}
     }
 
-    /// Whether peeking the dictionary keys of the view column that filter
-    /// `filter_id` reads pays off: when most rows fail the filter, so the
-    /// gather of the few survivors costs less than gathering every row and
-    /// comparing views. Unknown until the filter ran on a window, in this row
-    /// group or (with adaptive order) an earlier one.
-    fn view_peek_pays(&self, chain: &FilterChain, filter_id: usize) -> bool {
-        /// Above this pass ratio the second walk over the keys costs more
-        /// than the views it saves.
-        const MAX_PASS_RATIO: f64 = 0.5;
-        let ratio = match self.metrics.get(filter_id) {
-            Some(m) if m.rows_in > 0 => Some(m.rows_out as f64 / m.rows_in as f64),
-            _ => chain
-                .prior_feedback
-                .get(filter_id)
-                .and_then(FilterFeedback::pass_ratio),
-        };
-        ratio.is_some_and(|r| r < MAX_PASS_RATIO)
-    }
-
-    /// Chooses the [`DictFilterMode`] for running `spec` against a
-    /// dictionary-encoded column across both built-in predicates and user
-    /// [`ColumnFilter`](crate::filter::ColumnFilter) hooks.
-    fn choose_dict_filter_mode(
-        &self,
-        chain: &FilterChain,
-        col_ty: &IrType,
-        win: &RowWindow,
-        spec: &SingleColFilter<'_>,
-        exclusive_filter_only: bool,
-    ) -> DictFilterMode {
-        let is_view = is_view_ir_type(col_ty);
-        if exclusive_filter_only {
-            if spec.exclusive_skip_denom > 0
-                && !win.sel.is_all()
-                && win
-                    .sel
-                    .selected_count()
-                    .saturating_mul(spec.exclusive_skip_denom)
-                    <= win.sel.len()
-            {
-                DictFilterMode::PruneOnly
-            } else {
-                DictFilterMode::Consume
-            }
-        } else if matches!(win.sel, WindowSelection::All(_)) {
-            DictFilterMode::Select
-        } else if win.sel.selected_count().saturating_mul(2) <= win.sel.len()
-            || (is_view && !self.view_peek_pays(chain, spec.filter_id))
-        {
-            DictFilterMode::PruneOnly
-        } else {
-            DictFilterMode::Peek
-        }
-    }
-
-    /// Records the sample of filter `filter_id` once its mask is applied to
-    /// `win`: `rows_in` rows were selected before it, `rows_scanned` were
-    /// examined, and execution started at `start`.
-    fn record_window_sample(
-        &mut self,
-        win: &RowWindow,
-        filter_id: usize,
-        rows_in: u64,
-        rows_scanned: u64,
-        start: Instant,
-    ) {
-        let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let rows_out = win.sel.selected_count() as u64;
-        self.record_sample(filter_id, rows_in, rows_out, rows_scanned, elapsed);
-    }
-
-    /// Evaluates a compiled virtual-column predicate on `win` without
-    /// materializing a column, using O(1) whole-window keep/drop fast paths
-    /// before building a packed mask for partial windows.
-    fn run_virtual_pred_filter(
-        &mut self,
-        state: &DecodeState,
-        win: &mut RowWindow,
-        filter_id: usize,
-        file_row_offset: i64,
-        pred: &VirtualPredicate,
-    ) -> Result<()> {
-        let rows_in = win.sel.selected_count() as u64;
-        match &pred.kind {
-            VirtualPredicateKind::AlwaysTrue => {
-                self.record_sample(filter_id, rows_in, rows_in, rows_in, 0);
-                return Ok(());
-            }
-            VirtualPredicateKind::AlwaysFalse => {
+    let start = Instant::now();
+    let VirtualPredicateKind::Ord(ord) = &pred.kind else {
+        unreachable!("AlwaysTrue/AlwaysFalse returned above");
+    };
+    match pred.target {
+        VirtualColumnKind::RowGroupIndex => {
+            let rg_i64 = checked_row_group_index(state.row_group)?;
+            if !ord.matches_i64(rg_i64) {
                 win.sel = WindowSelection::None(win.sel.len());
                 drop_selected_columns(win);
-                self.record_sample(filter_id, rows_in, 0, rows_in, 0);
-                return Ok(());
-            }
-            VirtualPredicateKind::Ord(_) => {}
-        }
-
-        let start = Instant::now();
-        let VirtualPredicateKind::Ord(ord) = &pred.kind else {
-            unreachable!("AlwaysTrue/AlwaysFalse returned above");
-        };
-        match pred.target {
-            VirtualColumnKind::RowGroupIndex => {
-                let rg_i64 = checked_row_group_index(state.row_group)?;
-                if !ord.matches_i64(rg_i64) {
-                    win.sel = WindowSelection::None(win.sel.len());
-                    drop_selected_columns(win);
-                }
-            }
-            VirtualColumnKind::RowNumber { offset } => {
-                eval_row_number_ord_on_window(state, win, file_row_offset, offset, ord)?;
             }
         }
-        self.record_window_sample(win, filter_id, rows_in, rows_in, start);
-        Ok(())
+        VirtualColumnKind::RowNumber { offset } => {
+            eval_row_number_ord_on_window(state, win, file_row_offset, offset, ord)?;
+        }
     }
+    stats.record_window_sample(win, filter_id, rows_in, rows_in, start);
+    Ok(())
 }
 
 /// Evaluates an `OrdPredicate<i64>` targeting `VirtualColumnKind::RowNumber { offset }`
@@ -972,13 +394,13 @@ fn build_row_number_hits_mask(len: usize, base: i64, hits: &[i64], match_hit: bo
 }
 
 /// Executes one active zero-I/O virtual filter `prog` on `win`, borrowing
-/// `FilterRuntime` fields disjointly from `self.chain.plan`.
+/// `FilterRuntime` fields disjointly from `self.plan.scan_plan`.
 #[expect(
     clippy::too_many_arguments,
     reason = "borrows FilterRuntime fields disjointly from chain.plan"
 )]
 fn run_zero_io_virtual_prog(
-    stats: &mut FilterStats,
+    stats: &mut FilterRecorder,
     dynamic_generations: &mut [Option<u64>],
     prior_feedback: &mut [FilterFeedback],
     bindings: &[FilterBinding],
@@ -990,7 +412,7 @@ fn run_zero_io_virtual_prog(
 ) -> Result<()> {
     match prog {
         CompiledFilter::VirtualPredicate { id, pred } => {
-            stats.run_virtual_pred_filter(state, win, *id, file_row_offset, pred)?;
+            run_virtual_pred_filter(stats, state, win, *id, file_row_offset, pred)?;
         }
         CompiledFilter::VirtualDynamic { id, source, .. } => {
             let id = *id;
@@ -1006,7 +428,7 @@ fn run_zero_io_virtual_prog(
             // Never cache an empty snapshot across the row group.
             let compiled = prog.compile_virtual_dynamic_snapshot(&snapshot)?;
             if let Some(compiled) = compiled {
-                stats.run_virtual_pred_filter(state, win, id, file_row_offset, &compiled)?;
+                run_virtual_pred_filter(stats, state, win, id, file_row_offset, &compiled)?;
             } else {
                 let rows_in = win.sel.selected_count() as u64;
                 stats.record_sample(id, rows_in, rows_in, rows_in, 0);
@@ -1073,15 +495,15 @@ fn run_zero_io_virtual_prog(
 
 impl FilterRuntime {
     /// Refreshes generations of all `Dynamic` and `VirtualDynamic` filters in
-    /// `self.chain.plan`, invalidating stale feedback for any that advanced.
+    /// `self.plan.scan_plan`, invalidating stale feedback for any that advanced.
     fn refresh_all_dynamic_generations(&mut self) -> bool {
         let mut changed = false;
-        for prog in self.chain.plan.filters() {
+        for prog in self.plan.scan_plan.filters() {
             if let Some(generation) = prog.dynamic_generation() {
                 changed |= refresh_dynamic_generation(
                     &mut self.dynamic_generations,
                     &mut self.stats.rg_adaptive,
-                    &mut self.chain.prior_feedback,
+                    &mut self.plan.prior_feedback,
                     prog.id(),
                     generation,
                 );
@@ -1091,16 +513,16 @@ impl FilterRuntime {
     }
 
     /// Stably partitions active zero-I/O virtual filters ahead of physical
-    /// filters in `self.chain.run_order` so on-demand `FilterFirst` runs all
+    /// filters in `self.plan.run_order` so on-demand `FilterFirst` runs all
     /// active zero-I/O virtual filters before requesting physical filter
     /// leaves, while preserving adaptive ordering within each group.
     fn partition_zero_io_virtual_first(&mut self) {
-        let filters = self.chain.plan.filters();
-        let bindings = &self.chain.bindings;
-        let skip = &self.chain.skip_filter;
+        let filters = self.plan.scan_plan.filters();
+        let bindings = &self.plan.bindings;
+        let skip = &self.plan.skip_filter;
         let mut seen_physical = false;
         let mut needs_partition = false;
-        for &idx in &self.chain.run_order {
+        for &idx in &self.plan.run_order {
             let prog = &filters[idx];
             if skip[prog.id()] {
                 continue;
@@ -1117,9 +539,9 @@ impl FilterRuntime {
         if !needs_partition {
             return;
         }
-        let mut virt = Vec::with_capacity(self.chain.run_order.len());
-        let mut phys = Vec::with_capacity(self.chain.run_order.len());
-        for &idx in &self.chain.run_order {
+        let mut virt = Vec::with_capacity(self.plan.run_order.len());
+        let mut phys = Vec::with_capacity(self.plan.run_order.len());
+        for &idx in &self.plan.run_order {
             let prog = &filters[idx];
             if !skip[prog.id()] && is_zero_io_virtual_prog(prog, &bindings[prog.id()]) {
                 virt.push(idx);
@@ -1128,7 +550,7 @@ impl FilterRuntime {
             }
         }
         virt.extend(phys);
-        self.chain.run_order = virt;
+        self.plan.run_order = virt;
     }
 
     /// Records completion of one fully-filtered window and triggers periodic
@@ -1142,13 +564,13 @@ impl FilterRuntime {
         }
     }
 
-    /// Re-ranks `self.chain.run_order` under [`FilterOrder::Adaptive`] from
+    /// Re-ranks `self.plan.run_order` under [`FilterOrder::Adaptive`] from
     /// this row group's feedback, falling back to the prior feedback of filters
     /// without enough samples yet. Does nothing for fixed order, a single
     /// filter, or while a queued window is mid-way through filtering.
     fn rerank_filters(&mut self, state: &DecodeState) {
-        let num_filters = self.chain.run_order.len();
-        if self.chain.plan.order() != FilterOrder::Adaptive
+        let num_filters = self.plan.run_order.len();
+        if self.plan.scan_plan.order() != FilterOrder::Adaptive
             || num_filters <= 1
             || !state.can_reorder_filters()
         {
@@ -1159,18 +581,14 @@ impl FilterRuntime {
                 if self.stats.rg_adaptive[i].has_min_samples() {
                     self.stats.rg_adaptive[i]
                 } else {
-                    self.chain
-                        .prior_feedback
-                        .get(i)
-                        .copied()
-                        .unwrap_or_default()
+                    self.plan.prior_feedback.get(i).copied().unwrap_or_default()
                 }
             })
             .collect();
-        self.chain.run_order = rank_adaptive_filters(&self.chain.cold_keys, &effective);
+        self.plan.run_order = rank_adaptive_filters(&self.plan.cold_keys, &effective);
     }
 
-    /// Runs the leading zero-I/O virtual prefix of `self.chain.run_order` on
+    /// Runs the leading zero-I/O virtual prefix of `self.plan.run_order` on
     /// `win` before physical filter I/O under on-demand (`FilterFirst`) reads,
     /// stopping at the first active physical filter.
     fn run_zero_io_virtual_prepass(
@@ -1178,7 +596,7 @@ impl FilterRuntime {
         state: &DecodeState,
         win: &mut RowWindow,
     ) -> Result<()> {
-        let num_filters = self.chain.run_order.len();
+        let num_filters = self.plan.run_order.len();
         let mut dynamic_gen_changed = false;
 
         if win.next_filter_pos() == Some(0) {
@@ -1186,7 +604,7 @@ impl FilterRuntime {
             if dynamic_gen_changed {
                 self.rerank_filters(state);
             }
-            if self.chain.plan.order() == FilterOrder::Adaptive && state.can_reorder_filters() {
+            if self.plan.scan_plan.order() == FilterOrder::Adaptive && state.can_reorder_filters() {
                 self.partition_zero_io_virtual_first();
             }
         }
@@ -1196,20 +614,20 @@ impl FilterRuntime {
                 win.mark_filters_done();
                 break;
             }
-            let filter_idx = self.chain.run_order[pos];
-            let prog = &self.chain.plan.filters()[filter_idx];
-            if self.chain.skip_filter[prog.id()] {
+            let filter_idx = self.plan.run_order[pos];
+            let prog = &self.plan.scan_plan.filters()[filter_idx];
+            if self.plan.skip_filter[prog.id()] {
                 win.advance_filter(num_filters);
                 continue;
             }
-            if !is_zero_io_virtual_prog(prog, &self.chain.bindings[prog.id()]) {
+            if !is_zero_io_virtual_prog(prog, &self.plan.bindings[prog.id()]) {
                 break;
             }
             run_zero_io_virtual_prog(
                 &mut self.stats,
                 &mut self.dynamic_generations,
-                &mut self.chain.prior_feedback,
-                &self.chain.bindings,
+                &mut self.plan.prior_feedback,
+                &self.plan.bindings,
                 self.file_row_offset,
                 state,
                 win,
@@ -1239,7 +657,7 @@ impl FilterRuntime {
         win: &mut RowWindow,
         mut pool: Option<&mut BufPool>,
     ) -> Result<()> {
-        let num_filters = self.chain.run_order.len();
+        let num_filters = self.plan.run_order.len();
         let mut dynamic_gen_changed = false;
 
         // Before running window filters from scratch, check if any
@@ -1258,17 +676,18 @@ impl FilterRuntime {
                 win.mark_filters_done();
                 break;
             }
-            let filter_idx = self.chain.run_order[pos];
-            let prog = &self.chain.plan.filters()[filter_idx];
-            if self.chain.skip_filter[prog.id()] {
+            let filter_idx = self.plan.run_order[pos];
+            let prog = &self.plan.scan_plan.filters()[filter_idx];
+            if self.plan.skip_filter[prog.id()] {
                 win.advance_filter(num_filters);
                 continue;
             }
             match prog {
                 CompiledFilter::Predicate { id, pred: compiled } => {
-                    let (col_idx, struct_path) = self.chain.single_binding(*id)?;
-                    self.stats.run_compiled_pred_filter(
-                        &self.chain,
+                    let (col_idx, struct_path) = self.plan.single_binding(*id)?;
+                    run_compiled_pred_filter(
+                        &mut self.stats,
+                        &self.plan,
                         state,
                         win,
                         *id,
@@ -1288,7 +707,7 @@ impl FilterRuntime {
                     dynamic_gen_changed |= refresh_dynamic_generation(
                         &mut self.dynamic_generations,
                         &mut self.stats.rg_adaptive,
-                        &mut self.chain.prior_feedback,
+                        &mut self.plan.prior_feedback,
                         id,
                         snapshot.generation,
                     );
@@ -1296,9 +715,10 @@ impl FilterRuntime {
                     // Never cache an empty snapshot across the row group.
                     let compiled = prog.compile_dynamic_snapshot(&snapshot)?;
                     if let Some(compiled) = compiled {
-                        let (col_idx, struct_path) = self.chain.single_binding(id)?;
-                        self.stats.run_compiled_pred_filter(
-                            &self.chain,
+                        let (col_idx, struct_path) = self.plan.single_binding(id)?;
+                        run_compiled_pred_filter(
+                            &mut self.stats,
+                            &self.plan,
                             state,
                             win,
                             id,
@@ -1314,13 +734,13 @@ impl FilterRuntime {
                     }
                 }
                 CompiledFilter::Column { id, filter, target } => {
-                    let (col_idx, struct_path) = self.chain.single_binding(*id)?;
+                    let (col_idx, struct_path) = self.plan.single_binding(*id)?;
                     // Run once on the dictionary page rather than per window.
                     // A hook on Dictionary(K, V) expects the full dictionary
                     // layout, not just the values column.
                     let allow_dict = state.dictionary_pruning
                         && !matches!(state.columns[col_idx].ir_type, IrType::Dict { .. });
-                    let spec = SingleColFilter {
+                    let spec = ColumnFilterSpec {
                         filter_id: *id,
                         dict_generation: 0,
                         col_idx,
@@ -1330,8 +750,9 @@ impl FilterRuntime {
                         exclusive_skip_denom: 8,
                         select_denom: 2,
                     };
-                    self.stats.run_single_column_filter(
-                        &self.chain,
+                    run_single_column_filter(
+                        &mut self.stats,
+                        &self.plan,
                         state,
                         win,
                         spec,
@@ -1389,8 +810,8 @@ impl FilterRuntime {
                     run_zero_io_virtual_prog(
                         &mut self.stats,
                         &mut self.dynamic_generations,
-                        &mut self.chain.prior_feedback,
-                        &self.chain.bindings,
+                        &mut self.plan.prior_feedback,
+                        &self.plan.bindings,
                         self.file_row_offset,
                         state,
                         win,
@@ -1406,13 +827,13 @@ impl FilterRuntime {
                     let FilterBinding::Batch {
                         schema,
                         col_indices,
-                    } = &self.chain.bindings[*id]
+                    } = &self.plan.bindings[*id]
                     else {
                         return Err(ParquetError::general("Batch filter binding mismatch"));
                     };
                     if !col_indices.is_empty()
                         && !state.prepare_filter_columns(
-                            &self.chain,
+                            &self.plan,
                             win,
                             col_indices,
                             true,
@@ -1476,357 +897,12 @@ impl FilterRuntime {
 }
 
 /// Drops any `WindowColumn::Selected` entries once `win.sel` becomes empty.
-fn drop_selected_columns(win: &mut RowWindow) {
+pub(super) fn drop_selected_columns(win: &mut RowWindow) {
     for col in &mut win.columns {
         if matches!(col, WindowColumn::Selected { .. }) {
             *col = WindowColumn::Consumed;
         }
     }
-}
-
-impl DecodeState {
-    /// Whether no queued short-read tail is mid-way through filter execution,
-    /// so mutating `chain.run_order` cannot skip or duplicate a filter.
-    fn can_reorder_filters(&self) -> bool {
-        match self.stage.as_open() {
-            Some(open) => open
-                .pending_windows
-                .iter()
-                .all(RowWindow::is_filter_boundary),
-            None => true,
-        }
-    }
-
-    /// Whether `col_idx` is a filter-only column not referenced by any later
-    /// active filter in `chain.run_order[cur_pos + 1..]`, making
-    /// non-materializing page offloads sound.
-    fn is_exclusive_filter_only(
-        &self,
-        col_idx: usize,
-        chain: &FilterChain,
-        cur_pos: usize,
-    ) -> bool {
-        if !self.columns[col_idx].usage.is_filter_only() {
-            return false;
-        }
-        for &later_idx in &chain.run_order[cur_pos + 1..] {
-            let later_prog = &chain.plan.filters()[later_idx];
-            if chain.skip_filter[later_prog.id()] {
-                continue;
-            }
-            match &chain.bindings[later_prog.id()] {
-                FilterBinding::Single { col_idx: c, .. } if *c == col_idx => return false,
-                FilterBinding::Batch { col_indices, .. } if col_indices.contains(&col_idx) => {
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        true
-    }
-
-    /// Decodes (selectively when `allow_selected` holds and survival is at most
-    /// `1 / select_denom`, otherwise densely) and materializes `cols` in `win`.
-    /// Returns `Ok(false)` when a short-read split leaves `win.sel` empty.
-    fn prepare_filter_columns(
-        &mut self,
-        chain: &FilterChain,
-        win: &mut RowWindow,
-        cols: &[usize],
-        allow_selected: bool,
-        select_denom: usize,
-        mut pool: Option<&mut BufPool>,
-    ) -> Result<bool> {
-        if allow_selected && !win.sel.is_all() {
-            let dense_threshold_met =
-                win.sel.selected_count().saturating_mul(select_denom) <= win.sel.len();
-            let cur_pos = win
-                .next_filter_pos()
-                .expect("running filter has active position");
-            for &c in cols {
-                if win.columns[c].is_undecoded()
-                    && self.columns[c].nested.is_none()
-                    && (dense_threshold_met
-                        || matches!(self.columns[c].ir_type, IrType::Dict { .. }))
-                {
-                    let compact_views = !self.is_exclusive_filter_only(c, chain, cur_pos);
-                    self.decode_filter_column_selected(win, c, compact_views, pool.as_deref_mut())?;
-                    if win.sel.is_empty() {
-                        break;
-                    }
-                }
-            }
-        }
-        if !win.sel.is_empty() && cols.iter().any(|&c| win.columns[c].is_undecoded()) {
-            self.ensure_columns_decoded(win, cols, pool)?;
-        }
-        if win.sel.is_empty() {
-            return Ok(false);
-        }
-        for &c in cols {
-            win.columns[c].materialize(&self.columns[c].ir_type)?;
-        }
-        Ok(true)
-    }
-
-    /// Narrows any existing `WindowColumn::Selected` columns in `win` according
-    /// to `rel_sel` (whose length equals the prior `selected_count`), deferring
-    /// physical gathering via ascending `u16` positions when `col.len() <= 65_536`.
-    /// Sparse byte-view columns dropping below 25% cumulative survival are still
-    /// compacted eagerly so dead page buffers are released right away.
-    fn compact_selected_columns(
-        &self,
-        win: &mut RowWindow,
-        rel_sel: RelativeMask<'_>,
-    ) -> Result<()> {
-        let rel_len = rel_sel.len();
-        let next_len = rel_sel.selected_count();
-        if next_len == 0 {
-            drop_selected_columns(win);
-            return Ok(());
-        }
-        if next_len == rel_len {
-            return Ok(());
-        }
-        let eager_release_views = next_len.saturating_mul(4) < rel_len;
-        let mut owned_rel: Option<WindowSelection> = None;
-        for (c, win_col) in win.columns.iter_mut().enumerate() {
-            if !matches!(win_col, WindowColumn::Selected { .. }) {
-                continue;
-            }
-            let WindowColumn::Selected { col, rel_pos } =
-                std::mem::replace(win_col, WindowColumn::Consumed)
-            else {
-                unreachable!();
-            };
-            if col.len() <= MAX_FILTER_WINDOW_ROWS {
-                let next_pos = match rel_pos {
-                    Some(mut pos) => {
-                        debug_assert_eq!(pos.len(), rel_len);
-                        compact_u16_in_place(&mut pos, rel_sel);
-                        pos
-                    }
-                    None => {
-                        debug_assert_eq!(col.len(), rel_len);
-                        collect_u16_positions(next_len, rel_sel)
-                    }
-                };
-                let is_view = is_view_ir_type(&self.columns[c].ir_type);
-                if is_view && next_len.saturating_mul(4) < col.len() {
-                    let gathered = gather_u16_indices(&col, &self.columns[c].ir_type, &next_pos)?;
-                    let compacted = compact_sparse_view_column(gathered, &[], 0, false)?;
-                    *win_col = WindowColumn::Selected {
-                        col: compacted,
-                        rel_pos: None,
-                    };
-                } else {
-                    *win_col = WindowColumn::Selected {
-                        col,
-                        rel_pos: Some(next_pos),
-                    };
-                }
-            } else {
-                let materialized =
-                    WindowColumn::materialize_selected(col, &self.columns[c].ir_type, rel_pos)?;
-                let rel_view = match rel_sel {
-                    RelativeMask::View(view) => view,
-                    RelativeMask::Borrowed { mask, .. } => owned_rel
-                        .get_or_insert_with(|| WindowSelection::from_mask(mask))
-                        .as_view(),
-                };
-                let mut compacted =
-                    compact_column_view(materialized, &self.columns[c].ir_type, rel_view)?;
-                if eager_release_views {
-                    compacted = compact_sparse_view_column(compacted, &[], 0, false)?;
-                }
-                *win_col = WindowColumn::Selected {
-                    col: compacted,
-                    rel_pos: None,
-                };
-            }
-        }
-        Ok(())
-    }
-
-    /// Intersects `win.sel` with `mask` evaluated over the currently selected
-    /// rows of `win` (full-window when `win.sel.is_all()`, relative otherwise).
-    fn apply_selected_mask(&self, win: &mut RowWindow, mask: BitSlice<'_>) -> Result<()> {
-        if win.sel.is_all() {
-            self.apply_window_mask(win, mask)
-        } else {
-            self.apply_relative_mask(win, mask)
-        }
-    }
-
-    /// Intersects `win.sel` with full-window `mask` while keeping any existing
-    /// `WindowColumn::Selected` columns aligned to `win.sel.selected_count()`.
-    fn apply_window_mask(&self, win: &mut RowWindow, mask: BitSlice<'_>) -> Result<()> {
-        let has_selected = win
-            .columns
-            .iter()
-            .any(|col| matches!(col, WindowColumn::Selected { .. }));
-        if !has_selected {
-            win.sel.and_mask(mask);
-            return Ok(());
-        }
-        if matches!(win.sel, WindowSelection::All(_)) {
-            assert_eq!(
-                mask.len(),
-                win.sel.len(),
-                "WindowSelection::and_mask_returning_relative length mismatch"
-            );
-            let selected = mask.valid_count();
-            win.sel = WindowSelection::from_mask(mask);
-            return self.compact_selected_columns(win, RelativeMask::Borrowed { mask, selected });
-        }
-        let rel_sel = win.sel.and_mask_returning_relative(mask);
-        self.compact_selected_columns(win, RelativeMask::View(rel_sel.as_view()))
-    }
-
-    /// Intersects `win.sel` with relative `rel_mask` (length `win.sel.selected_count()`)
-    /// while keeping any existing `WindowColumn::Selected` columns aligned.
-    fn apply_relative_mask(&self, win: &mut RowWindow, rel_mask: BitSlice<'_>) -> Result<()> {
-        let prev_sel = win.sel.selected_count();
-        let next_sel = rel_mask.valid_count();
-        win.sel.and_relative(rel_mask);
-        if next_sel == 0 {
-            drop_selected_columns(win);
-            return Ok(());
-        }
-        if next_sel == prev_sel {
-            return Ok(());
-        }
-        self.compact_selected_columns(
-            win,
-            RelativeMask::Borrowed {
-                mask: rel_mask,
-                selected: next_sel,
-            },
-        )
-    }
-}
-
-/// Borrowed relative narrowing mask for [`DecodeState::compact_selected_columns`],
-/// avoiding [`WindowSelection`] allocation when narrowing `u16` index buffers.
-#[derive(Clone, Copy)]
-enum RelativeMask<'a> {
-    View(SelectionView<'a>),
-    Borrowed { mask: BitSlice<'a>, selected: usize },
-}
-
-impl RelativeMask<'_> {
-    #[inline]
-    fn len(self) -> usize {
-        match self {
-            Self::View(view) => view.len(),
-            Self::Borrowed { mask, .. } => mask.len(),
-        }
-    }
-
-    #[inline]
-    fn selected_count(self) -> usize {
-        match self {
-            Self::View(view) => view.selected_count(),
-            Self::Borrowed { selected, .. } => selected,
-        }
-    }
-
-    #[inline]
-    fn for_each_word(self, mut f: impl FnMut(usize, u64)) {
-        match self {
-            Self::View(SelectionView::Empty(_)) => {}
-            Self::View(SelectionView::All(len)) => {
-                let full = len / 64;
-                for wi in 0..full {
-                    f(wi * 64, u64::MAX);
-                }
-                let rem = len % 64;
-                if rem > 0 {
-                    f(full * 64, low_bits(rem as u32));
-                }
-            }
-            Self::View(SelectionView::Mask(mask)) => {
-                if mask.bit_offset() == 0 {
-                    let words = mask.words();
-                    let full = mask.len() / 64;
-                    for (wi, &word) in words[..full].iter().enumerate() {
-                        f(wi * 64, word);
-                    }
-                    let rem = mask.len() % 64;
-                    if rem > 0 {
-                        f(full * 64, words[full] & low_bits(rem as u32));
-                    }
-                } else {
-                    let mut base = 0usize;
-                    while base < mask.len() {
-                        let (word, width) = mask.word_at(base);
-                        f(base, word);
-                        base += width;
-                    }
-                }
-            }
-            Self::Borrowed { mask, .. } => {
-                let chunks = BitChunks::new(mask.bytes(), mask.offset(), mask.len());
-                let full = chunks.chunk_len();
-                for (wi, word) in chunks.iter().enumerate() {
-                    f(wi * 64, word);
-                }
-                let rem = chunks.remainder_len();
-                if rem > 0 {
-                    f(full * 64, chunks.remainder_bits() & low_bits(rem as u32));
-                }
-            }
-        }
-    }
-}
-
-/// Compacts deferred `u16` row positions in place across set bit words of
-/// `rel_sel`, avoiding per-bit run stitching on scattered filter masks.
-#[inline]
-fn compact_u16_in_place(pos: &mut Vec<u16>, rel_sel: RelativeMask<'_>) {
-    let mut write = 0usize;
-    rel_sel.for_each_word(|base, mut word| {
-        if word == 0 {
-            return;
-        }
-        if word == u64::MAX {
-            if write != base {
-                pos.copy_within(base..base + 64, write);
-            }
-            write += 64;
-            return;
-        }
-        while word != 0 {
-            let tz = word.trailing_zeros() as usize;
-            pos[write] = pos[base + tz];
-            write += 1;
-            word &= word - 1;
-        }
-    });
-    pos.truncate(write);
-}
-
-/// Collects ascending set bit indices (`< 65_536`) of `rel_sel` via a 64-entry
-/// stack buffer so each 64-bit word performs one slice extend without per-bit
-/// capacity checks.
-#[inline]
-fn collect_u16_positions(next_len: usize, rel_sel: RelativeMask<'_>) -> Vec<u16> {
-    let mut pos = Vec::with_capacity(next_len);
-    let mut tmp = [0u16; 64];
-    rel_sel.for_each_word(|base, mut word| {
-        if word == 0 {
-            return;
-        }
-        let mut n = 0usize;
-        while word != 0 {
-            tmp[n & 63] = (base + word.trailing_zeros() as usize) as u16;
-            n += 1;
-            word &= word - 1;
-        }
-        pos.extend_from_slice(&tmp[..n]);
-    });
-    debug_assert_eq!(pos.len(), next_len);
-    pos
 }
 
 #[cfg(test)]
@@ -1845,10 +921,8 @@ mod tests {
     use par1_ir::schema::{IrField, IrSchema, IrType};
     use par1_ir::{IrColumn, IrData};
 
-    use super::{
-        AdaptiveFeedback, ColdStartKey, FilterFeedback, FilterRuntime, rank_adaptive_filters,
-        run_active_filters_on_window, run_zero_io_virtual_filters_on_window,
-    };
+    use super::{FilterRuntime, run_filters, run_virtual_prepass};
+    use crate::adaptive::{AdaptiveFeedback, ColdStartKey, FilterFeedback, rank_adaptive_filters};
     use crate::decode::binding::{BoundColumn, FilterBinding};
     use crate::decode::output::OutputPlan;
     use crate::decode::row_group::{RowGroupDecoder, RowGroupDecoderConfig};
@@ -2143,9 +1217,9 @@ mod tests {
             assert!(rt.has_active_zero_io_virtual_filters());
             let mut win = make_window(4, sel, Vec::new());
             if use_prepass {
-                run_zero_io_virtual_filters_on_window(&mut state, Some(&mut rt), &mut win).unwrap();
+                run_virtual_prepass(&mut state, Some(&mut rt), &mut win).unwrap();
             } else {
-                run_active_filters_on_window(&mut state, Some(&mut rt), &mut win, None).unwrap();
+                run_filters(&mut state, Some(&mut rt), &mut win, None).unwrap();
             }
             assert!(win.filters_done());
             win.sel.selected_indices().collect()
@@ -2299,7 +1373,7 @@ mod tests {
                 rel_pos: None,
             }],
         );
-        run_active_filters_on_window(&mut state, Some(&mut rt), &mut win, None).unwrap();
+        run_filters(&mut state, Some(&mut rt), &mut win, None).unwrap();
         assert_eq!(
             win.sel.selected_indices().collect::<Vec<_>>(),
             vec![2, 3, 4, 5]
@@ -2345,8 +1419,7 @@ mod tests {
                 rel_pos: None,
             }],
         );
-        run_active_filters_on_window(&mut state, Some(&mut rt_empty), &mut win_empty, None)
-            .unwrap();
+        run_filters(&mut state, Some(&mut rt_empty), &mut win_empty, None).unwrap();
         assert!(win_empty.sel.is_empty());
         assert!(matches!(win_empty.columns[0], WindowColumn::Consumed));
     }
@@ -2376,7 +1449,7 @@ mod tests {
             // Window 0 (rg_start = 0, file rows 30..40, rn_pos 130..140):
             // static `rn_pos >= 132` keeps 2..10; `dyn_rn` is None; `dyn_rg == 1` matches.
             let mut w0 = make_window(0, WindowSelection::All(10), Vec::new());
-            run_active_filters_on_window(&mut state, Some(&mut rt), &mut w0, None).unwrap();
+            run_filters(&mut state, Some(&mut rt), &mut w0, None).unwrap();
             assert_eq!(
                 w0.sel.selected_indices().collect::<Vec<_>>(),
                 (2..10).collect::<Vec<_>>()
@@ -2389,7 +1462,7 @@ mod tests {
                 upper: Some((ScalarValue::Int64(45), true)),
             }));
             let mut w1 = make_window(10, WindowSelection::All(10), Vec::new());
-            run_zero_io_virtual_filters_on_window(&mut state, Some(&mut rt), &mut w1).unwrap();
+            run_virtual_prepass(&mut state, Some(&mut rt), &mut w1).unwrap();
             assert!(w1.filters_done());
             assert_eq!(
                 w1.sel.selected_indices().collect::<Vec<_>>(),
@@ -2401,7 +1474,7 @@ mod tests {
             // eliminates entire window cleanly.
             dyn_rg.set(Some(ValuePredicate::NotEq(ScalarValue::Int64(1))));
             let mut w2 = make_window(20, WindowSelection::All(10), Vec::new());
-            run_active_filters_on_window(&mut state, Some(&mut rt), &mut w2, None).unwrap();
+            run_filters(&mut state, Some(&mut rt), &mut w2, None).unwrap();
             assert!(w2.sel.is_empty());
             assert_eq!(rt.dynamic_generations[2], Some(1));
 
@@ -2419,7 +1492,7 @@ mod tests {
                 i64::MAX - 50,
             );
             let mut w_ovf = make_window(0, WindowSelection::All(10), Vec::new());
-            let err = run_active_filters_on_window(
+            let err = run_filters(
                 &mut overflow_state,
                 Some(&mut overflow_rt),
                 &mut w_ovf,
