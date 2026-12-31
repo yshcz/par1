@@ -939,26 +939,23 @@ impl RefFilter {
                 col_name,
                 op,
                 null_allowed,
-            } => ScanFilter::from(
-                par1_ir::ColumnPredicate::new(col(*col_name), op.to_predicate())
-                    .with_null_allowed(*null_allowed),
-            ),
+            } => par1_reader::filter::ColumnPredicate::new(col(*col_name), op.to_predicate())
+                .with_null_allowed(*null_allowed)
+                .into(),
             Self::PhysStr {
                 col_name,
                 op,
                 null_allowed,
-            } => ScanFilter::from(
-                par1_ir::ColumnPredicate::new(col(*col_name), op.to_predicate())
-                    .with_null_allowed(*null_allowed),
-            ),
+            } => par1_reader::filter::ColumnPredicate::new(col(*col_name), op.to_predicate())
+                .with_null_allowed(*null_allowed)
+                .into(),
             Self::VirtPred {
                 target,
                 op,
                 null_allowed,
-            } => ScanFilter::from(
-                par1_ir::ColumnPredicate::new(target.selector(), op.to_predicate())
-                    .with_null_allowed(*null_allowed),
-            ),
+            } => par1_reader::filter::ColumnPredicate::new(target.selector(), op.to_predicate())
+                .with_null_allowed(*null_allowed)
+                .into(),
             Self::PhysColumnMod {
                 col_name,
                 modulus,

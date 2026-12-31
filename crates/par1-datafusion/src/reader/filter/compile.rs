@@ -1,4 +1,4 @@
-//! Structured single-column predicate compilation (`ScanFilter::Pred`), leaf
+//! Structured single-column predicate compilation (`ScanFilter::Expr`), leaf
 //! target resolution, and lossless cast inversion.
 
 use std::ops::ControlFlow;
@@ -415,10 +415,10 @@ impl<'a> PredicateCompiler<'a> {
             values.push(value);
         }
 
-        Some(ScanFilter::pred(
+        Some(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Leaf(common?),
             ValuePredicate::In(values.into()),
-        ))
+        )))
     }
 
     fn compile_or(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<StaticFilterOutcome> {

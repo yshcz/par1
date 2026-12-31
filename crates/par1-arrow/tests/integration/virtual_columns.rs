@@ -19,11 +19,11 @@ use arrow_buffer::BooleanBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, UnionFields, UnionMode};
 use bytes::Bytes;
 use par1_arrow::reader::{
-    AsyncReadAt, ColumnFilter, ColumnSelector, Columns, DynamicPredicateSource, FetchPolicy,
-    FooterMode, IoFuture, IoHints, OpenOptions, PageIndexPolicy, ParquetErrorKind, ParquetFile,
-    ParquetReader, PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows, ScalarValue, ScanFilter,
-    ScanOptions, ScanPoll, SkipReason, ValuePredicate, VirtualColumn, col, is_virtual_column,
-    row_group_index, row_number,
+    AsyncReadAt, ColumnFilter, ColumnPredicate, ColumnSelector, Columns, DynamicPredicateSource,
+    FetchPolicy, FooterMode, IoFuture, IoHints, OpenOptions, PageIndexPolicy, ParquetErrorKind,
+    ParquetFile, ParquetReader, PruningOptions, ReadAt, RowGroupIndex, RowNumber, Rows,
+    ScalarValue, ScanFilter, ScanOptions, ScanPoll, SkipReason, ValuePredicate, VirtualColumn, col,
+    is_virtual_column, row_group_index, row_number,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -649,13 +649,13 @@ fn virtual_columns_filters_offset_limit_and_filter_first() {
     let filter_cases: Vec<FilterCase> = vec![
         (
             "plain_int_pred",
-            vec![ScanFilter::pred(
+            vec![ScanFilter::expr(ColumnPredicate::new(
                 col("id"),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(150), true)),
                     upper: Some((ScalarValue::Int64(680), false)),
                 },
-            )],
+            ))],
             Box::new(|r| r.id >= 150 && r.id < 680),
         ),
         (

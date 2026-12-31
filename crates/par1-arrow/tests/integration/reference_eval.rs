@@ -213,10 +213,10 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(ScanFilter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Name("f32".into()),
             ValuePredicate::Eq(ScalarValue::Float32(0.0)),
-        )),
+        ))),
     )
     .unwrap();
     assert_eq!(collect_i32(&res.batches, 0), vec![Some(0), Some(1)]);
@@ -244,10 +244,10 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res_f16 = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(ScanFilter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Name("f16".into()),
             ValuePredicate::Eq(ScalarValue::Float32(1.0001_f32)),
-        )),
+        ))),
     )
     .unwrap();
     assert_eq!(res_f16.total_rows(), 0);
@@ -256,12 +256,12 @@ fn float_sql_semantics_zero_nan_and_f16() {
     let res_f16_bytes = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(ScanFilter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Name("f16".into()),
             ValuePredicate::Eq(ScalarValue::Bytes(Bytes::copy_from_slice(
                 &F16::from_f32(0.0).to_le_bytes(),
             ))),
-        )),
+        ))),
     )
     .unwrap();
     assert_eq!(
@@ -291,13 +291,14 @@ fn uint8_out_of_domain_with_null_allowed() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(ScanFilter::from(
-            par1_ir::ColumnPredicate::new(
+        &ReferenceQuery::new().with_filter(
+            ColumnPredicate::new(
                 ColumnSelector::Name("u".into()),
                 ValuePredicate::Eq(ScalarValue::Int32(-1)),
             )
-            .or_null(),
-        )),
+            .or_null()
+            .into(),
+        ),
     )
     .unwrap();
     assert_eq!(collect_i32(&res.batches, 0), vec![Some(1), Some(3)]);
@@ -306,10 +307,10 @@ fn uint8_out_of_domain_with_null_allowed() {
     let res_false = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(ScanFilter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Name("u".into()),
             ValuePredicate::Eq(ScalarValue::Int32(-1)),
-        )),
+        ))),
     )
     .unwrap();
     assert_eq!(res_false.total_rows(), 0);
@@ -319,17 +320,18 @@ fn uint8_out_of_domain_with_null_allowed() {
         &file,
         &meta,
         &ReferenceQuery::new()
-            .with_filter(ScanFilter::pred(
+            .with_filter(ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Name("u".into()),
                 ValuePredicate::IsNull,
-            ))
-            .with_filter(ScanFilter::from(
-                par1_ir::ColumnPredicate::new(
+            )))
+            .with_filter(
+                ColumnPredicate::new(
                     ColumnSelector::Name("u".into()),
                     ValuePredicate::Eq(ScalarValue::Int32(7)),
                 )
-                .or_null(),
-            )),
+                .or_null()
+                .into(),
+            ),
     )
     .unwrap();
     assert_eq!(collect_i32(&res_conj.batches, 0), vec![Some(1), Some(3)]);
@@ -403,19 +405,19 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         evaluate_file(
             &file,
             &meta,
-            &ReferenceQuery::new().with_filter(ScanFilter::pred(
+            &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Path(vec!["s".into(), "x".into()]),
                 ValuePredicate::Eq(ScalarValue::Int32(0)),
-            )),
+            ))),
         )
         .unwrap(),
         evaluate_batches(
             &meta,
             std::slice::from_ref(&batch),
-            &ReferenceQuery::new().with_filter(ScanFilter::pred(
+            &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Path(vec!["s".into(), "x".into()]),
                 ValuePredicate::Eq(ScalarValue::Int32(0)),
-            )),
+            ))),
         )
         .unwrap(),
     ] {
@@ -426,10 +428,10 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_null = evaluate_batches(
         &meta,
         std::slice::from_ref(&batch),
-        &ReferenceQuery::new().with_filter(ScanFilter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Path(vec!["s".into(), "x".into()]),
             ValuePredicate::IsNull,
-        )),
+        ))),
     )
     .unwrap();
     assert_eq!(collect_i32(&res_null.batches, 0), vec![Some(20)]);
@@ -464,10 +466,10 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
     let res_deep = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(ScanFilter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Path(vec!["outer".into(), "inner".into(), "k".into()]),
             ValuePredicate::Eq(ScalarValue::Int32(0)),
-        )),
+        ))),
     )
     .unwrap();
     assert_eq!(collect_i32(&res_deep.batches, 0), vec![Some(10)]);
@@ -478,13 +480,14 @@ fn struct_ancestor_null_synthesis_preserves_buffers() {
         &meta,
         &ReferenceQuery::new()
             .with_columns(Columns::paths([["s", "y"]]))
-            .with_filter(ScanFilter::from(
-                par1_ir::ColumnPredicate::new(
+            .with_filter(
+                ColumnPredicate::new(
                     ColumnSelector::Path(vec!["s".into(), "x".into()]),
                     ValuePredicate::Eq(ScalarValue::Int32(0)),
                 )
-                .or_null(),
-            )),
+                .or_null()
+                .into(),
+            ),
     )
     .unwrap();
     assert_eq!(res_partial.total_rows(), 2); // rows 0 and 1
@@ -904,13 +907,13 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &meta,
         &ReferenceQuery::new()
             .with_columns(Columns::None)
-            .with_filter(ScanFilter::pred(
+            .with_filter(ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Name("y".into()),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(4), true)),
                     upper: None,
                 },
-            )),
+            ))),
     )
     .unwrap();
     assert_eq!(res_none.schema.fields().len(), 0);
@@ -938,13 +941,13 @@ fn all_filter_variants_projection_none_and_discontinuous_plan() {
         &meta,
         &ReferenceQuery::new()
             .with_entries(plan)
-            .with_filter(ScanFilter::pred(
+            .with_filter(ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Name("x".into()),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Int32(8), true)),
                     upper: None,
                 },
-            ))
+            )))
             .with_offset(2)
             .with_limit(3),
     )
@@ -1030,10 +1033,10 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
     let res = evaluate_file(
         &file,
         &meta,
-        &ReferenceQuery::new().with_filter(ScanFilter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Name("u64".into()),
             ValuePredicate::Eq(ScalarValue::Int128(i128::from(u64::MAX))),
-        )),
+        ))),
     )
     .unwrap();
     assert_eq!(res.total_rows(), 1);
@@ -1108,10 +1111,10 @@ fn broad_arrow_type_matrix_and_exact_comparison() {
     let res_views = evaluate_file(
         &view_file,
         &view_meta,
-        &ReferenceQuery::new().with_filter(ScanFilter::pred(
+        &ReferenceQuery::new().with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Leaf(1),
             ValuePredicate::StartsWith(Bytes::from_static(b"longer_")),
-        )),
+        ))),
     )
     .unwrap();
     assert_eq!(collect_i32(&res_views.batches, 0), vec![Some(1)]);
@@ -1325,10 +1328,10 @@ fn contains_and_like_match_reference_across_string_binary_dict_and_fixed() {
 
         for (col, pred) in preds {
             for null_allowed in [false, true] {
-                let filter = ScanFilter::from(
-                    par1_ir::ColumnPredicate::new(ColumnSelector::Name(col.into()), pred.clone())
-                        .with_null_allowed(null_allowed),
-                );
+                let filter: ScanFilter =
+                    ColumnPredicate::new(ColumnSelector::Name(col.into()), pred.clone())
+                        .with_null_allowed(null_allowed)
+                        .into();
                 let meta = open_meta(&file);
                 let expected = evaluate_file(
                     &file,

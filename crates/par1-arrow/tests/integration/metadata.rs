@@ -2267,13 +2267,13 @@ fn parquet_file_from_writer_metadata_avoids_footer_and_page_index_io() {
     }
     assert!(!index_ranges.is_empty());
 
-    let filter = ScanFilter::pred(
+    let filter = ScanFilter::expr(ColumnPredicate::new(
         ColumnSelector::Name("k".into()),
         ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(1040), true)),
             upper: Some((ScalarValue::Int64(1070), true)),
         },
-    );
+    ));
     let read_opts = ScanOptions::new()
         .with_filter(filter)
         .with_pruning(PruningOptions::ALL)
@@ -2384,13 +2384,13 @@ fn partial_page_index_provider_fetches_only_missing_kind_and_leaf_once() {
 
     let opts = ScanOptions::new()
         .with_rows(Rows::row_groups([0, 0, 1]))
-        .with_filter(ScanFilter::pred(
+        .with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Name("k".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(40), true)),
                 upper: Some((ScalarValue::Int64(1045), true)),
             },
-        ))
+        )))
         .with_pruning(PruningOptions::ALL)
         .with_fetch_policy(FetchPolicy::FilterFirst);
 
@@ -2766,10 +2766,10 @@ fn sub_reader_failures_and_memory_accounting_in_file_decoder() {
         }
     });
 
-    let filter = ScanFilter::pred(
+    let filter = ScanFilter::expr(ColumnPredicate::new(
         ColumnSelector::Name("k".into()),
         ValuePredicate::Eq(ScalarValue::Int64(1042)),
-    );
+    ));
     let baseline: Vec<RecordBatch> = two_rtt_file
         .scan(
             ScanOptions::new()
@@ -2959,13 +2959,13 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
         ScanOptions::new().with_columns(Columns::none()),
         ScanOptions::new()
             .with_columns(Columns::names(["c3", "c12"]))
-            .with_filter(ScanFilter::pred(
+            .with_filter(ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Name("c0".into()),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Int64(2000), true)),
                     upper: Some((ScalarValue::Int64(3010), true)),
                 },
-            )),
+            ))),
     ];
     let handles: Vec<_> = queries
         .into_iter()
@@ -3044,13 +3044,13 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["c1"]))
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(ColumnPredicate::new(
                     ColumnSelector::Name("c0".into()),
                     ValuePredicate::Range {
                         lower: Some((ScalarValue::Int64(2005), true)),
                         upper: None,
                     },
-                )),
+                ))),
         )
         .unwrap()
         .into_reader(bytes.clone())
@@ -3060,13 +3060,13 @@ fn lazy_footer_concurrent_projections_exact_chunk_counts_and_memory_release() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["c1"]))
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(ColumnPredicate::new(
                     ColumnSelector::Name("c0".into()),
                     ValuePredicate::Range {
                         lower: Some((ScalarValue::Int64(2005), true)),
                         upper: None,
                     },
-                )),
+                ))),
         )
         .unwrap()
         .into_reader(bytes.clone())
@@ -3223,10 +3223,10 @@ fn lazy_footer_corrupt_unused_column_error_timing() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["a"]))
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(ColumnPredicate::new(
                     ColumnSelector::Name("bad_lazy_col".into()),
                     ValuePredicate::Eq(ScalarValue::Int64(999)),
-                )),
+                ))),
         )
         .unwrap();
     let err = match dec_filt.poll_batch() {
@@ -3360,10 +3360,10 @@ fn lazy_footer_page_index_preloading_and_lengthless_bloom_filters() {
     // Filter for odd value `11` (in stats range [0, 62] of RG 0, absent from Bloom filter!).
     let opts = ScanOptions::new()
         .with_columns(Columns::names(["v1"]))
-        .with_filter(ScanFilter::pred(
+        .with_filter(ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Name("k".into()),
             ValuePredicate::Eq(ScalarValue::Int64(11)),
-        ));
+        )));
     let eager_reader = eager_bf
         .scan(opts.clone())
         .unwrap()

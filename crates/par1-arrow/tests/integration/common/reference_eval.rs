@@ -350,7 +350,8 @@ fn eval_filter(
     filter: &ScanFilter,
 ) -> Result<Vec<bool>> {
     match filter {
-        ScanFilter::Pred(cond) => {
+        ScanFilter::Expr(expr) if expr.as_predicate().is_some() => {
+            let cond = expr.as_predicate().unwrap();
             let (array, ancestor_nulls) = resolve_target_array(metadata, full_batch, &cond.column)?;
             eval_predicate_on_array(
                 array.as_ref(),
@@ -910,7 +911,7 @@ pub fn eval_predicate_on_array(
             i128::from,
         ),
         other => Err(ParquetError::invalid_input_fmt(format_args!(
-            "reference evaluator does not support ValuePredicate on DataType::{other:?}"
+            "reference evaluator does not support Predicate on DataType::{other:?}"
         ))),
     }
 }
@@ -1010,7 +1011,7 @@ fn eval_ord_col<V: Ord>(
         ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ValuePredicate: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     };
@@ -1095,7 +1096,7 @@ fn eval_float_col(
         ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ValuePredicate: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     };
@@ -1250,7 +1251,7 @@ fn eval_decimal_col(
         ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ValuePredicate: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     };
@@ -1349,7 +1350,7 @@ fn validate_bytes_pred(predicate: &ValuePredicate, utf8: bool) -> Result<()> {
         ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ValuePredicate: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     }
@@ -1401,7 +1402,7 @@ fn eval_bytes_pred(val: &[u8], predicate: &ValuePredicate, utf8: bool) -> Result
         ValuePredicate::IsNull | ValuePredicate::IsNotNull => unreachable!(),
         other => {
             return Err(ParquetError::invalid_input_fmt(format_args!(
-                "unsupported ValuePredicate: {other:?}"
+                "unsupported Predicate: {other:?}"
             )));
         }
     })

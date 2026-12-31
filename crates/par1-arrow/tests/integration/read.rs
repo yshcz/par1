@@ -791,7 +791,10 @@ fn supported_and_invalid_scan_options() {
 
     // Supported settings, including virtual columns, filters, partial row
     // selections, FilterFirst, and byte budgets, build cleanly.
-    let filter = ScanFilter::pred(ColumnSelector::Name("id".into()), ValuePredicate::IsNotNull);
+    let filter = ScanFilter::expr(ColumnPredicate::new(
+        ColumnSelector::Name("id".into()),
+        ValuePredicate::IsNotNull,
+    ));
     let decoder = meta.scan(
         ScanOptions::new()
             .with_virtual_columns(vec![
@@ -1388,10 +1391,10 @@ fn multi_reader_parallel_execution_and_fault_isolation() {
     assert_same_rows(&parallel_repeated, &single_repeated, &"repeated [2, 0, 2]");
 
     // (a)(iii) Filtered OFFSET/LIMIT merge at the consumer in plan order.
-    let filter = ScanFilter::pred(
+    let filter = ScanFilter::expr(ColumnPredicate::new(
         ColumnSelector::Name("group".into()),
         ValuePredicate::In(Arc::from([ScalarValue::Int64(1), ScalarValue::Int64(4)])),
-    );
+    ));
     let offset = 7usize;
     let limit = 19usize;
     let single_filtered: Vec<RecordBatch> = file
@@ -2483,10 +2486,10 @@ fn arrow_rows_api_sliced_masks_filters_offset_limit_and_errors() {
     }
 
     // 2. Order of operations: `Rows` -> `ScanFilter` (bypassed on unfiltered entry) -> offset -> limit.
-    let filter = ScanFilter::pred(
+    let filter = ScanFilter::expr(ColumnPredicate::new(
         ColumnSelector::Name("bucket".into()),
         ValuePredicate::Eq(ScalarValue::Int32(0)),
-    );
+    ));
     let entries = vec![
         RefGroupEntry::all(2).with_ranges([10..40, 60..75]),
         RefGroupEntry::all(0)

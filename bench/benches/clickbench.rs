@@ -44,8 +44,8 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue, ScanFilter,
-    ScanOptions, SchemaOptions, ValuePredicate,
+    ColumnPredicate, ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile,
+    ScalarValue, ScanFilter, ScanOptions, SchemaOptions, ValuePredicate,
 };
 use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
@@ -136,46 +136,49 @@ impl Pred {
     fn to_par1_filter(self) -> ScanFilter {
         let column = ColumnSelector::Name(self.column().to_owned());
         match self {
-            Self::EqI16(_, v) => {
-                ScanFilter::pred(column, ValuePredicate::Eq(ScalarValue::Int32(i32::from(v))))
-            }
-            Self::NeqI16(_, v) => ScanFilter::pred(
+            Self::EqI16(_, v) => ScanFilter::expr(ColumnPredicate::new(
+                column,
+                ValuePredicate::Eq(ScalarValue::Int32(i32::from(v))),
+            )),
+            Self::NeqI16(_, v) => ScanFilter::expr(ColumnPredicate::new(
                 column,
                 ValuePredicate::NotEq(ScalarValue::Int32(i32::from(v))),
-            ),
-            Self::InI16(_, a, b) => ScanFilter::pred(
+            )),
+            Self::InI16(_, a, b) => ScanFilter::expr(ColumnPredicate::new(
                 column,
                 ValuePredicate::In(Arc::from([
                     ScalarValue::Int32(i32::from(a)),
                     ScalarValue::Int32(i32::from(b)),
                 ])),
-            ),
-            Self::EqI32(_, v) => {
-                ScanFilter::pred(column, ValuePredicate::Eq(ScalarValue::Int32(v)))
-            }
-            Self::EqI64(_, v) => {
-                ScanFilter::pred(column, ValuePredicate::Eq(ScalarValue::Int64(v)))
-            }
-            Self::NotEmpty(_) => ScanFilter::pred(
+            )),
+            Self::EqI32(_, v) => ScanFilter::expr(ColumnPredicate::new(
+                column,
+                ValuePredicate::Eq(ScalarValue::Int32(v)),
+            )),
+            Self::EqI64(_, v) => ScanFilter::expr(ColumnPredicate::new(
+                column,
+                ValuePredicate::Eq(ScalarValue::Int64(v)),
+            )),
+            Self::NotEmpty(_) => ScanFilter::expr(ColumnPredicate::new(
                 column,
                 ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
-            ),
-            Self::Like(_, pat) => ScanFilter::pred(
+            )),
+            Self::Like(_, pat) => ScanFilter::expr(ColumnPredicate::new(
                 column,
                 ValuePredicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: false,
                 },
-            ),
-            Self::NotLike(_, pat) => ScanFilter::pred(
+            )),
+            Self::NotLike(_, pat) => ScanFilter::expr(ColumnPredicate::new(
                 column,
                 ValuePredicate::Like {
                     pattern: Bytes::from_static(pat.as_bytes()),
                     escape: Some(b'\\'),
                     negated: true,
                 },
-            ),
+            )),
         }
     }
 }
