@@ -14,12 +14,33 @@ use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, IrData};
 use par1_kernel::bitops::pack_flags64;
 use par1_kernel::compare::{MatchPrimitive, PrimPred};
 
-use super::predicate::{
+use crate::filter::predicate::{
     BytesPredicate, FloatOrder, FloatPredicate, FloatValue, MS_PER_DAY_I64, OrdPredicate,
     PhysicalPredicate, PhysicalPredicateKind, TypedPredicate, for_each_int_pred,
 };
-use super::{BatchFilter, ColumnFilter};
+use crate::filter::{BatchFilter, ColumnFilter};
 use par1_format::F16;
+
+impl PhysicalPredicateKind {
+    /// Evaluates this compiled predicate against a materialized [`IrColumn`],
+    /// returning one pass bit per row.
+    pub(crate) fn evaluate_ir(
+        &self,
+        column: &IrColumn,
+        ancestor: Option<BitSlice<'_>>,
+    ) -> Result<BitBuf> {
+        if let Some(mask) = ancestor
+            && mask.len() != column.len()
+        {
+            return Err(ParquetError::invalid_input_fmt(format_args!(
+                "Ancestor validity mask length {} does not match column length {}",
+                mask.len(),
+                column.len()
+            )));
+        }
+        match_predicate(column, ancestor, self)
+    }
+}
 
 enum FilterColumn<'a> {
     Borrowed(&'a IrColumn),
@@ -172,7 +193,7 @@ pub(crate) fn run_batch_filter(batch: &IrBatch, filter: &dyn BatchFilter) -> Res
 fn check_mask_len(pass: &BitBuf, expected: usize) -> Result<()> {
     if pass.len() != expected {
         return Err(ParquetError::invalid_input_fmt(format_args!(
-            "ValuePredicate returned {} rows, expected {expected}",
+            "Predicate returned {} rows, expected {expected}",
             pass.len()
         )));
     }

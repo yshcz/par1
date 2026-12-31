@@ -28,10 +28,12 @@ use super::window::{MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::eval::materialized::{
+    filter_column, run_batch_filter, run_column_filter, struct_leaf,
+};
 use crate::filter::predicate::{
     OrdPredicate, PhysicalPredicate, PhysicalPredicateKind, VirtualPredicate, VirtualPredicateKind,
 };
-use crate::filter::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use crate::leaf::FlatLeafDecoder;
 use crate::page_filter::{
     DictCacheKey, DictFilterCtl, DictFilterMode, FilterStep, PredFilterCtl, filter_dict_hook,
