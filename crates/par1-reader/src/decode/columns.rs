@@ -11,9 +11,9 @@ use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::BufPool;
 
 use super::binding::{BoundColumn, RowBudget};
-use super::state::{
-    ChunkBytes, ChunkInput, ColumnDecoder, DecodeState, ResidencySource, chunk_ended,
-};
+use super::demand::ResidencySource;
+use super::residency::{ChunkBytes, ChunkInput, ColumnDecoder};
+use super::state::{DecodeState, chunk_ended};
 use super::window::{
     FilterProgress, MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn, split_window,
 };

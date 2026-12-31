@@ -15,18 +15,17 @@ use par1_ir::schema::IrSchema;
 
 use super::binding::{BoundColumn, ColumnUsage, RowBudget};
 use super::budget::IrColumnBudget;
+use super::demand::{DecodeStep, LeafDemand, ResidencySource, Resident};
 use super::filters::{
     FilterRuntime, run_active_filters_on_window, run_zero_io_virtual_filters_on_window,
 };
 use super::join::join_following_windows;
 use super::metrics::{RowGroupMetrics, ScanMetrics};
 use super::output::{OutputBuffer, OutputPlan};
+use super::residency::ColumnCursor;
 #[cfg(test)]
-use super::state::ColumnDecoder;
-use super::state::{
-    ColumnCursor, DecodePhase, DecodeState, DecodeStep, LeafDemand, OpenDecodeState,
-    PROJECTION_NONE_FILTER_WINDOW, ResidencySource, Resident,
-};
+use super::residency::ColumnDecoder;
+use super::state::{DecodePhase, DecodeState, OpenDecodeState, PROJECTION_NONE_FILTER_WINDOW};
 use super::survival::PayloadPageTracker;
 use super::window::{RowWindow, SuspendedWindow, WindowColumn};
 use crate::adaptive::FilterMetrics;

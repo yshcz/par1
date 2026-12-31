@@ -8,10 +8,12 @@
 mod binding;
 mod budget;
 mod columns;
+mod demand;
 mod filters;
 mod join;
 mod metrics;
 mod output;
+mod residency;
 mod row_group;
 mod state;
 mod survival;
@@ -19,14 +21,13 @@ mod virtual_columns;
 mod window;
 
 pub(crate) use binding::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding, RowBudget};
+pub(crate) use demand::{DecodeStep, LeafDemand, ResidencySource, Resident};
 pub(crate) use filters::FilterRuntime;
 #[cfg(test)]
 pub(crate) use filters::cold_filter_keys;
 pub use metrics::ScanMetrics;
 pub(crate) use output::OutputPlan;
+pub(crate) use residency::{ChunkBytes, ChunkInput};
 pub(crate) use row_group::{RowGroupDecoder, RowGroupDecoderConfig};
-pub(crate) use state::{
-    ChunkBytes, ChunkInput, DecodeState, DecodeStep, LeafDemand, PROJECTION_NONE_FILTER_WINDOW,
-    ResidencySource, Resident,
-};
+pub(crate) use state::{DecodeState, PROJECTION_NONE_FILTER_WINDOW};
 pub(crate) use virtual_columns::VirtualColumnPlan;
