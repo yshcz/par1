@@ -19,7 +19,8 @@ use par1_ir::buffer::BufPool;
 use par1_ir::schema::{BinaryLayout, IrType};
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, Validity};
 
-use super::state::{DecodeState, FilterBinding, chunk_ended};
+use super::binding::FilterBinding;
+use super::state::{DecodeState, chunk_ended};
 use super::virtual_columns::{
     checked_row_group_index, checked_window_row_base, materialize_virtual_column,
 };
@@ -1848,9 +1849,10 @@ mod tests {
         AdaptiveFeedback, ColdStartKey, FilterFeedback, FilterRuntime, rank_adaptive_filters,
         run_active_filters_on_window, run_zero_io_virtual_filters_on_window,
     };
+    use crate::decode::binding::{BoundColumn, FilterBinding};
     use crate::decode::output::OutputPlan;
-    use crate::decode::row_group::{RowGroupDecoder, RowGroupInit};
-    use crate::decode::state::{BoundColumn, DecodeState, FilterBinding};
+    use crate::decode::row_group::{RowGroupDecoder, RowGroupDecoderConfig};
+    use crate::decode::state::DecodeState;
     use crate::decode::window::{FilterProgress, RowWindow, WindowColumn};
     use crate::file::ParquetFooter;
     use crate::file::footer::RowGroupChunkCache;
@@ -1966,7 +1968,7 @@ mod tests {
             (Arc::new(IrSchema::new(vec![])), Arc::from(Vec::new()))
         };
         let phys_count = columns.len();
-        RowGroupDecoder::new(RowGroupInit {
+        RowGroupDecoder::new(RowGroupDecoderConfig {
             row_group,
             selection: RowSelection::all(rg_rows),
             output_plan: OutputPlan::new(schema, phys_count, None),

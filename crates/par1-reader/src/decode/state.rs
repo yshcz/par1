@@ -7,311 +7,24 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
-use par1_format::schema::ColumnDescriptor;
-use par1_ir::schema::{IrSchema, IrType};
+use par1_ir::schema::IrSchema;
 use par1_ir::{IrBatch, IrColumn};
 
+use super::binding::{BoundColumn, ColumnUsage, RowBudget};
+use super::metrics::RowGroupMetrics;
 use super::output::{OutputBuffer, OutputPlan};
+use super::survival::PayloadPageTracker;
 use super::window::{RowWindow, SuspendedWindow};
 use crate::file::validate::ValidatedOffsetIndex;
 use crate::leaf::FlatLeafDecoder;
-use crate::nested::{BatchBudget, NestedDecoder, NestedField};
+use crate::nested::{BatchBudget, NestedDecoder};
 use crate::page::{PageMetrics, SharedPageCache, SparsePage};
-use crate::selection::{SelectionCursor, WindowSelection};
+use crate::selection::SelectionCursor;
 use crate::value::{ChunkDecodeInfo, ChunkOptions};
 
 /// Window size used to evaluate `FilterOnly` columns when `Columns::None`
 /// emits one coalesced 0-column batch per row group.
 pub(crate) const PROJECTION_NONE_FILTER_WINDOW: usize = 8192;
-
-/// Counters of a scan.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ScanMetrics {
-    /// Row groups decoded.
-    pub row_groups_read: u64,
-    /// Row groups skipped without decoding any page.
-    pub row_groups_pruned: u64,
-    /// Pages decompressed.
-    pub pages_decompressed: u64,
-    /// Pages skipped without decompressing them.
-    pub pages_skipped: u64,
-    /// Pages eliminated by Parquet `ColumnIndex`/`OffsetIndex` page-index pruning.
-    pub page_index_pages_pruned: u64,
-    /// Pages retained after Parquet `ColumnIndex`/`OffsetIndex` page-index evaluation.
-    pub page_index_pages_matched: u64,
-    /// Rows decoded, before filters.
-    pub rows_decoded: u64,
-    /// Rows in the batches returned.
-    pub rows_emitted: u64,
-    /// Compressed bytes the reader consumed.
-    pub compressed_bytes_consumed: u64,
-}
-
-impl ScanMetrics {
-    /// Adds `other` to these counters.
-    ///
-    /// The counters saturate: row counts come from the footer, and an empty
-    /// projection emits a row group's claimed rows without decoding them.
-    pub(crate) fn add(&mut self, other: &Self) {
-        let add = |a: &mut u64, b: u64| *a = a.saturating_add(b);
-        add(&mut self.row_groups_read, other.row_groups_read);
-        add(&mut self.row_groups_pruned, other.row_groups_pruned);
-        add(&mut self.pages_decompressed, other.pages_decompressed);
-        add(&mut self.pages_skipped, other.pages_skipped);
-        add(
-            &mut self.page_index_pages_pruned,
-            other.page_index_pages_pruned,
-        );
-        add(
-            &mut self.page_index_pages_matched,
-            other.page_index_pages_matched,
-        );
-        add(&mut self.rows_decoded, other.rows_decoded);
-        add(&mut self.rows_emitted, other.rows_emitted);
-        add(
-            &mut self.compressed_bytes_consumed,
-            other.compressed_bytes_consumed,
-        );
-    }
-}
-
-/// How a bound column or leaf chunk is used by this read (2-bit
-/// `FILTER | OUTPUT` flags).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ColumnUsage(u8);
-
-impl ColumnUsage {
-    const FILTER_BIT: u8 = 1 << 0;
-    const OUTPUT_BIT: u8 = 1 << 1;
-
-    /// Decoded only for filter evaluation; omitted from output batches.
-    pub(crate) const FILTER: Self = Self(Self::FILTER_BIT);
-    /// Decoded only after filters leave surviving rows in a window; skipped in
-    /// O(1) via `pending_skips` across eliminated windows.
-    pub(crate) const OUTPUT: Self = Self(Self::OUTPUT_BIT);
-    /// Matches both filter and output leaves.
-    pub(crate) const ALL: Self = Self(Self::FILTER_BIT | Self::OUTPUT_BIT);
-
-    #[inline]
-    pub(crate) const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    #[inline]
-    pub(crate) const fn intersects(self, other: Self) -> bool {
-        (self.0 & other.0) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn has_filter(self) -> bool {
-        (self.0 & Self::FILTER_BIT) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn has_output(self) -> bool {
-        (self.0 & Self::OUTPUT_BIT) != 0
-    }
-
-    #[inline]
-    pub(crate) const fn is_filter_only(self) -> bool {
-        self.0 == Self::FILTER_BIT
-    }
-
-    #[inline]
-    pub(crate) const fn is_output_only(self) -> bool {
-        self.0 == Self::OUTPUT_BIT
-    }
-}
-
-impl std::fmt::Debug for ColumnUsage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Self::FILTER_BIT => f.write_str("ColumnUsage::FILTER"),
-            Self::OUTPUT_BIT => f.write_str("ColumnUsage::OUTPUT"),
-            x if x == (Self::FILTER_BIT | Self::OUTPUT_BIT) => {
-                f.write_str("ColumnUsage::FILTER_AND_OUTPUT")
-            }
-            other => f.debug_tuple("ColumnUsage").field(&other).finish(),
-        }
-    }
-}
-
-/// A physical Parquet leaf column bound to a projected or filter column.
-#[derive(Debug)]
-pub(crate) struct BoundLeaf {
-    /// The leaf column index in the Parquet schema.
-    pub(crate) leaf: usize,
-    pub(crate) descriptor: Arc<ColumnDescriptor>,
-}
-
-/// A logical column of a read (output or filter-only): the leaves it decodes,
-/// the native column type, and for a nested field how its leaves are assembled.
-#[derive(Debug)]
-pub(crate) struct BoundColumn {
-    /// The leaves, in schema order: one for a flat column, those of `nested`
-    /// for a nested field.
-    pub(crate) leaves: Vec<BoundLeaf>,
-    /// The type of the field in the projected/filter schema.
-    pub(crate) ir_type: IrType,
-    /// The tree of a nested field; `None` for a flat column.
-    pub(crate) nested: Option<Arc<NestedField>>,
-    /// Whether this column is used for filtering, output, or both.
-    pub(crate) usage: ColumnUsage,
-}
-
-impl BoundColumn {
-    /// The flat column of the leaf `leaf`, of the schema's column `descriptor`,
-    /// read as `ir_type`, with usage [`ColumnUsage::OUTPUT`].
-    pub(crate) fn flat(leaf: usize, descriptor: Arc<ColumnDescriptor>, ir_type: IrType) -> Self {
-        Self {
-            leaves: vec![BoundLeaf { leaf, descriptor }],
-            ir_type,
-            nested: None,
-            usage: ColumnUsage::OUTPUT,
-        }
-    }
-
-    /// The name of the column, for errors: its path in the Parquet schema for
-    /// a flat column, the field's name for a nested one.
-    pub(super) fn name(&self) -> String {
-        match (&self.nested, self.leaves.first()) {
-            (Some(field), _) => field.root.field.name().to_owned(),
-            (None, Some(leaf)) => leaf.descriptor.path().parts().join("."),
-            (None, None) => String::new(),
-        }
-    }
-}
-
-/// Pre-resolved column index binding for one compiled filter program.
-#[derive(Debug, Clone)]
-pub(crate) enum FilterBinding {
-    /// Single-column physical filter (`Pred`, `Column`, `Dynamic`): reads
-    /// `BoundColumn[col_idx]` and walks `struct_path` (empty for flat leaves).
-    Single {
-        col_idx: usize,
-        struct_path: Vec<usize>,
-    },
-    /// Single-column virtual filter (`VirtualPred`, `VirtualDynamic`,
-    /// `VirtualColumn`): references no physical [`BoundColumn`].
-    Virtual,
-    /// Multi-column `ScanFilter::Batch`: assembles a native batch with physical
-    /// `col_indices` followed by any virtual columns stored on `CompiledFilter::Batch`.
-    Batch {
-        schema: Arc<IrSchema>,
-        col_indices: Vec<usize>,
-    },
-}
-
-/// Remaining global offset and row limit threaded explicitly through row-group
-/// decoding.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct RowBudget {
-    pub(crate) offset: usize,
-    pub(crate) limit: Option<usize>,
-}
-
-/// Counters owned by one [`RowGroupDecoder`](super::RowGroupDecoder).
-#[derive(Debug, Default)]
-pub(super) struct RowGroupMetrics {
-    /// Total rows emitted across this row group (used to distinguish 0-row
-    /// filtered row groups).
-    pub(super) total_emitted_ever: usize,
-    /// Total post-filter surviving rows seen across this row group (used to
-    /// distinguish `FilteredOut` from `OffsetSkipped` and as fallback numerator
-    /// for `pages_survival_ratio`).
-    pub(super) total_survivors: usize,
-    /// Post-filter survivors consumed by global `offset` (restored if an
-    /// unemitted row group is cancelled before returning a batch).
-    pub(super) offset_consumed: usize,
-    pub(super) decode: ScanMetrics,
-}
-
-impl RowGroupMetrics {
-    pub(super) fn record_emitted(&mut self, rows: usize) {
-        self.total_emitted_ever += rows;
-        self.decode.rows_emitted += rows as u64;
-    }
-}
-
-/// Tracks distinct candidate and surviving payload pages (both counts and
-/// compressed bytes for adaptive fetch-policy decisions), recorded per window
-/// right after filter evaluation (before `OFFSET`/`LIMIT`).
-#[derive(Debug)]
-pub(super) struct PayloadPageTracker {
-    oi: ValidatedOffsetIndex,
-    highest_candidate: Option<usize>,
-    pub(super) candidate_pages: usize,
-    pub(super) candidate_bytes: u64,
-    highest_touched: Option<usize>,
-    pub(super) touched_pages: usize,
-    pub(super) touched_bytes: u64,
-}
-
-impl PayloadPageTracker {
-    pub(super) fn new(oi: ValidatedOffsetIndex) -> Self {
-        Self {
-            oi,
-            highest_candidate: None,
-            candidate_pages: 0,
-            candidate_bytes: 0,
-            highest_touched: None,
-            touched_pages: 0,
-            touched_bytes: 0,
-        }
-    }
-
-    pub(super) fn record_candidates(&mut self, rg_start: usize, pre_filter_sel: &WindowSelection) {
-        record_pages_in_window(
-            &self.oi,
-            rg_start,
-            pre_filter_sel,
-            &mut self.highest_candidate,
-            &mut self.candidate_pages,
-            &mut self.candidate_bytes,
-        );
-    }
-
-    pub(super) fn record_surviving(&mut self, rg_start: usize, post_filter_sel: &WindowSelection) {
-        record_pages_in_window(
-            &self.oi,
-            rg_start,
-            post_filter_sel,
-            &mut self.highest_touched,
-            &mut self.touched_pages,
-            &mut self.touched_bytes,
-        );
-    }
-}
-
-fn record_pages_in_window(
-    oi: &ValidatedOffsetIndex,
-    rg_start: usize,
-    sel: &WindowSelection,
-    highest: &mut Option<usize>,
-    count: &mut usize,
-    bytes: &mut u64,
-) {
-    let Some(bounds) = sel.selected_bounds() else {
-        return;
-    };
-    let row_range = rg_start + bounds.start..rg_start + bounds.end;
-    for ord in oi.pages_for_row_range(row_range) {
-        if highest.is_some_and(|last| ord <= last) {
-            continue;
-        }
-        let p = &oi.pages[ord];
-        let page_start = p.first_row_index;
-        let page_end = page_start.saturating_add(p.row_count);
-        let rel_start = page_start.saturating_sub(rg_start);
-        let rel_end = page_end.saturating_sub(rg_start).min(sel.len());
-        if sel.any_selected_in(rel_start..rel_end) {
-            *highest = Some(ord);
-            *count += 1;
-            *bytes = bytes.saturating_add(p.compressed_page_size);
-        }
-    }
-}
 
 /// The reader of a decoded column.
 #[derive(Debug)]
@@ -357,7 +70,7 @@ impl ColumnDecoder {
     }
 }
 
-/// Per-column decoder handle and deferred skip count inside [`RowGroupDecodeState`].
+/// Per-column decoder handle and deferred skip count inside [`OpenDecodeState`].
 #[derive(Debug)]
 pub(super) struct ColumnCursor {
     pub(super) decoder: Option<ColumnDecoder>,
@@ -489,9 +202,9 @@ pub(crate) trait ResidencySource {
 
 /// Active column cursors, lazily-staged leaf chunks, live sparse page lengths,
 /// nested batch budget, and queued short-read windows inside
-/// [`DecodeStage::Open`].
+/// [`DecodePhase::Open`].
 #[derive(Debug)]
-pub(super) struct RowGroupDecodeState {
+pub(super) struct OpenDecodeState {
     pub(super) columns: Vec<ColumnCursor>,
     pub(super) staged_chunks: HashMap<usize, ChunkInput>,
     /// Per active leaf ascending queue of `(end_row, compressed_byte_len)` for
@@ -504,20 +217,20 @@ pub(super) struct RowGroupDecodeState {
 /// Lifecycle stage of a [`RowGroupDecoder`](super::RowGroupDecoder)'s column
 /// cursors and lazily staged leaf chunks.
 #[derive(Debug)]
-pub(super) enum DecodeStage {
+pub(super) enum DecodePhase {
     /// Open row group holding lazily initialized column cursors
     /// (`0..active_columns`), deferred skip counts, staged chunks for unopened
     /// columns, and any short-read pending windows.
-    Open(RowGroupDecodeState),
+    Open(OpenDecodeState),
     /// Decoding finished or pre-resolved into buffered output.
     Drained,
     /// Decoding failed.
     Failed,
 }
 
-impl DecodeStage {
+impl DecodePhase {
     #[inline]
-    pub(super) fn as_open(&self) -> Option<&RowGroupDecodeState> {
+    pub(super) fn as_open(&self) -> Option<&OpenDecodeState> {
         match self {
             Self::Open(open) => Some(open),
             _ => None,
@@ -525,7 +238,7 @@ impl DecodeStage {
     }
 
     #[inline]
-    pub(super) fn as_open_mut(&mut self) -> Option<&mut RowGroupDecodeState> {
+    pub(super) fn as_open_mut(&mut self) -> Option<&mut OpenDecodeState> {
         match self {
             Self::Open(open) => Some(open),
             _ => None,
@@ -580,7 +293,7 @@ pub(crate) struct DecodeState {
     /// residual filters are attached, else `output_plan.physical_columns()`).
     pub(super) active_columns: usize,
     pub(super) options: ChunkOptions,
-    pub(super) stage: DecodeStage,
+    pub(super) stage: DecodePhase,
     /// Buffered ready batches (or coalesced `Columns::None` count) waiting
     /// to be emitted.
     pub(super) output: OutputBuffer,
@@ -648,7 +361,7 @@ impl DecodeState {
         let cur_len = win.sel.len();
         let survivors = win.sel.selected_count();
         self.metrics.decode.rows_decoded += cur_len as u64;
-        self.metrics.total_survivors += survivors;
+        self.metrics.surviving_rows += survivors;
     }
 
     /// Records candidate (pre-filter) and surviving (post-filter) payload pages
@@ -673,7 +386,7 @@ impl DecodeState {
         budget: &mut RowBudget,
     ) -> (usize, usize) {
         if !filter_accounted {
-            self.metrics.total_survivors += survivors;
+            self.metrics.surviving_rows += survivors;
         }
         let skip = budget.offset.min(survivors);
         budget.offset -= skip;
@@ -694,21 +407,21 @@ impl DecodeState {
         active_window: Option<&SuspendedWindow>,
         budget: RowBudget,
     ) -> usize {
-        if matches!(self.stage, DecodeStage::Failed) {
+        if matches!(self.stage, DecodePhase::Failed) {
             return 0;
         }
         let ready = self.output.ready_rows();
-        if matches!(self.stage, DecodeStage::Drained) {
+        if matches!(self.stage, DecodePhase::Drained) {
             return ready;
         }
         let active_sel = active_window.map_or(0, |w| w.window().sel.selected_count());
         let pending_sel: usize = match &self.stage {
-            DecodeStage::Open(open) => open
+            DecodePhase::Open(open) => open
                 .pending_windows
                 .iter()
                 .map(|w| w.sel.selected_count())
                 .sum(),
-            DecodeStage::Drained | DecodeStage::Failed => 0,
+            DecodePhase::Drained | DecodePhase::Failed => 0,
         };
         let remaining = active_sel + pending_sel + self.cursor.remaining_selected();
         let capped = match budget.limit {
@@ -736,57 +449,4 @@ pub(super) fn chunk_ended(column: &BoundColumn, row_group: usize) -> ParquetErro
         "The column chunk of {} in row group {row_group} ends before its rows",
         column.name()
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::PayloadPageTracker;
-    use crate::file::validate::{ValidatedOffsetIndex, ValidatedPage};
-    use crate::selection::WindowSelection;
-
-    #[test]
-    fn payload_page_tracker_weights_bytes_separately_from_counts() {
-        let oi = ValidatedOffsetIndex {
-            pages: vec![
-                ValidatedPage {
-                    offset: 0,
-                    compressed_page_size: 1_000,
-                    first_row_index: 0,
-                    row_count: 10,
-                },
-                ValidatedPage {
-                    offset: 1_000,
-                    compressed_page_size: 100,
-                    first_row_index: 10,
-                    row_count: 10,
-                },
-                ValidatedPage {
-                    offset: 1_100,
-                    compressed_page_size: 100,
-                    first_row_index: 20,
-                    row_count: 10,
-                },
-                ValidatedPage {
-                    offset: 1_200,
-                    compressed_page_size: 100,
-                    first_row_index: 30,
-                    row_count: 10,
-                },
-            ],
-            rg_num_rows: 40,
-        };
-        let mut tracker = PayloadPageTracker::new(oi);
-        tracker.record_candidates(0, &WindowSelection::All(40));
-        // Two touches inside page 0 count its page and compressed bytes once.
-        tracker.record_surviving(0, &WindowSelection::All(5));
-        tracker.record_surviving(5, &WindowSelection::All(5));
-        assert_eq!((tracker.candidate_pages, tracker.touched_pages), (4, 1));
-        assert_eq!(
-            (tracker.candidate_bytes, tracker.touched_bytes),
-            (1_300, 1_000)
-        );
-        let page_ratio = tracker.touched_pages as f64 / tracker.candidate_pages as f64;
-        let byte_ratio = tracker.touched_bytes as f64 / tracker.candidate_bytes as f64;
-        assert!(page_ratio < 0.5 && byte_ratio > 0.5);
-    }
 }

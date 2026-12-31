@@ -14,7 +14,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
 
     use super::ScanOptions;
     use crate::decode::{
-        OutputPlan, Resident, RowBudget, RowGroupDecoder, RowGroupInit, VirtualColumnPlan,
+        OutputPlan, Resident, RowBudget, RowGroupDecoder, RowGroupDecoderConfig, VirtualColumnPlan,
     };
     use crate::file::{ParquetFile, ParquetFooter};
     use crate::selection::RowSelection;
@@ -401,7 +401,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
             } else {
                 expected_mask.clone()
             };
-            let mut decoder = RowGroupDecoder::new(RowGroupInit {
+            let mut decoder = RowGroupDecoder::new(RowGroupDecoderConfig {
                 row_group: 0,
                 selection: sel,
                 output_plan: OutputPlan::new(
@@ -442,7 +442,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
     // negative offset near file_row_offset == i64::MAX - 2 succeeds across
     // multiple windows (rg_start = 0, 5, 10) where file_row_offset + rg_start
     // alone would overflow i64::MAX.
-    let mut neg_multi = RowGroupDecoder::new(RowGroupInit {
+    let mut neg_multi = RowGroupDecoder::new(RowGroupDecoderConfig {
         row_group: 0,
         selection: RowSelection::all(12),
         output_plan: OutputPlan::new(
@@ -475,7 +475,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
 
     // Per-window checked_view_row_base rejects overflow when take > 0, and
     // skips overflow checks on empty windows (take == 0).
-    let mut bad_rn = RowGroupDecoder::new(RowGroupInit {
+    let mut bad_rn = RowGroupDecoder::new(RowGroupDecoderConfig {
         row_group: 0,
         selection: RowSelection::all(3),
         output_plan: OutputPlan::new(
@@ -537,7 +537,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
         )]));
         // Row group index > i32::MAX succeeds now that RowGroupIndex is Int64.
         let past_i32 = (i32::MAX as usize) + 1;
-        let mut wide_rg = RowGroupDecoder::new(RowGroupInit {
+        let mut wide_rg = RowGroupDecoder::new(RowGroupDecoderConfig {
             row_group: past_i32,
             selection: RowSelection::all(2),
             output_plan: OutputPlan::new(
@@ -570,7 +570,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
         );
 
         // Row group index > i64::MAX fails cleanly for RowGroupIndex.
-        let mut bad_rg = RowGroupDecoder::new(RowGroupInit {
+        let mut bad_rg = RowGroupDecoder::new(RowGroupDecoderConfig {
             row_group: (i64::MAX as usize) + 1,
             selection: RowSelection::all(2),
             output_plan: OutputPlan::new(
@@ -814,7 +814,7 @@ fn virtual_columns_mask_word_patterns_zero_all_ones_and_sparse() {
     use par1_ir::schema::{IrField, IrSchema, IrType};
 
     use crate::decode::{
-        OutputPlan, Resident, RowBudget, RowGroupDecoder, RowGroupInit, VirtualColumnPlan,
+        OutputPlan, Resident, RowBudget, RowGroupDecoder, RowGroupDecoderConfig, VirtualColumnPlan,
     };
     use crate::selection::RowSelection;
     use crate::settings::VirtualColumnKind;
@@ -860,7 +860,7 @@ fn virtual_columns_mask_word_patterns_zero_all_ones_and_sparse() {
         };
         let mut offsets = vec![0i64; rg_idx + 1];
         offsets[rg_idx] = file_row_offset;
-        let mut decoder = RowGroupDecoder::new(RowGroupInit {
+        let mut decoder = RowGroupDecoder::new(RowGroupDecoderConfig {
             row_group: rg_idx,
             selection: sliced,
             output_plan: OutputPlan::new(

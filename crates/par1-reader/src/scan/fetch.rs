@@ -18,7 +18,7 @@ use super::state::committed_bytes;
 use super::strategy::resolve_fetch_strategy;
 use super::{ParquetScan, ScanPoll};
 use crate::decode::{
-    ColumnUsage, DecodeStep, FilterRuntime, Resident, RowGroupDecoder, RowGroupInit,
+    ColumnUsage, DecodeStep, FilterRuntime, Resident, RowGroupDecoder, RowGroupDecoderConfig,
 };
 use crate::file::PageIndexProvider;
 use crate::file::page_index::MergedPageIndex;
@@ -41,7 +41,7 @@ pub(super) enum FetchStartOutcome {
 }
 
 impl ParquetScan {
-    /// Assembles a [`RowGroupInit`] for [`RowGroupDecoder::new`].
+    /// Assembles a [`RowGroupDecoderConfig`] for [`RowGroupDecoder::new`].
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper assembling resolved row-group initialization inputs"
@@ -55,7 +55,7 @@ impl ParquetScan {
         window_rows: usize,
         leaf_page_indexes: Vec<ValidatedOffsetIndex>,
         payload_page_indexes: Vec<(usize, ValidatedOffsetIndex)>,
-    ) -> RowGroupInit {
+    ) -> RowGroupDecoderConfig {
         let batch_size = if self.output_plan.is_zero_column() {
             usize::MAX
         } else {
@@ -64,7 +64,7 @@ impl ParquetScan {
         let dict_filter_budget = usize::try_from(self.exec.prefetch_bytes / 4)
             .unwrap_or(MAX_DICT_FILTER_BUDGET_BYTES)
             .min(MAX_DICT_FILTER_BUDGET_BYTES);
-        RowGroupInit {
+        RowGroupDecoderConfig {
             row_group,
             selection,
             output_plan: self.output_plan.clone(),
@@ -198,7 +198,7 @@ impl ParquetScan {
             eff_batch,
         )?;
         // All required column-chunk metadata has been copied into LeafFetchPlan
-        // and RowGroupInit; release decoded chunks immediately.
+        // and RowGroupDecoderConfig; release decoded chunks immediately.
         self.rg_chunks.clear();
         let leaf_page_indexes: Vec<_> = leaves
             .iter()
@@ -416,8 +416,8 @@ impl ParquetScan {
         let has_residual_filters = decoder.has_residual_filters();
         self.record_rg_feedback(decoder);
         self.metrics.add(&decoder.metrics());
-        if has_residual_filters && decoder.total_emitted_ever() == 0 {
-            let reason = if decoder.total_survivors() > 0 {
+        if has_residual_filters && decoder.rows_emitted() == 0 {
+            let reason = if decoder.surviving_rows() > 0 {
                 SkipReason::OffsetSkipped
             } else {
                 SkipReason::FilteredOut
