@@ -79,7 +79,7 @@ pub(crate) enum FilterStep {
     /// passing rows into `values` in the same pass.
     Selected { mask: BitBuf, values: Box<IrColumn> },
     /// Offload did not apply (zero rows consumed); caller falls back to
-    /// decoding and host-side [`crate::filter::run`].
+    /// decoding and host-side [`crate::filter::eval::materialized`].
     Fallback,
 }
 

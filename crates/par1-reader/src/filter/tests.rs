@@ -19,11 +19,11 @@ use par1_ir::{BitBuf, IrBatch, IrColumn, Validity};
 
 use super::bind::{compile_pred, compile_pred_with_semantics, find_struct_leaf, resolve_target};
 use super::compile::{CompiledFilter, ScanFilterPlan};
+use super::eval::materialized::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use super::predicate::{
     BytesPredicate, Comparison, CompileContext, F16, FloatOrder, FloatPredicate, MS_PER_DAY_I64,
     OrdPredicate, PhysicalPredicateKind, PruningCapabilities, TypedPredicate,
 };
-use super::run::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use super::*;
 use crate::settings::Columns;
 

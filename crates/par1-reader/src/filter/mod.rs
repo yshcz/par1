@@ -20,10 +20,10 @@
 
 pub(crate) mod bind;
 pub(crate) mod compile;
+pub(crate) mod eval;
 pub(crate) mod optimize;
 pub(crate) mod pattern;
 pub(crate) mod predicate;
-pub(crate) mod run;
 
 #[cfg(test)]
 mod tests;
@@ -31,7 +31,7 @@ mod tests;
 use std::fmt;
 use std::sync::Arc;
 
-use par1_format::errors::{ParquetError, Result};
+use par1_format::errors::Result;
 pub use par1_ir::pred::{
     Collation, ColumnPredicate, ColumnSelector, ColumnStep, FloatComparison, PredicateSemantics,
     ScalarValue, ValuePredicate, col, row_group_index, row_number,
@@ -640,16 +640,7 @@ impl CompiledCondition {
     /// if `ancestor` has a different length than `column`, or an error if a
     /// value predicate encounters an incompatible physical column layout.
     pub fn evaluate(&self, column: &IrColumn, ancestor: Option<BitSlice<'_>>) -> Result<BitBuf> {
-        if let Some(mask) = ancestor
-            && mask.len() != column.len()
-        {
-            return Err(ParquetError::invalid_input_fmt(format_args!(
-                "Ancestor validity mask length {} does not match column length {}",
-                mask.len(),
-                column.len()
-            )));
-        }
-        run::match_predicate(column, ancestor, &self.kind)
+        self.kind.evaluate_ir(column, ancestor)
     }
 }
 

@@ -27,10 +27,10 @@ use par1_kernel::plain::decode::{
 };
 
 use super::{FilterMode, FilterStep, filter_plain_rows};
+use crate::filter::eval::materialized::{float_pred_to_prim, ord_pred_to_prim};
 use crate::filter::predicate::TypedPredicate;
 #[cfg(test)]
 use crate::filter::predicate::{FloatOrder, f64_nan_greatest_key, f64_total_order_key};
-use crate::filter::run::{float_pred_to_prim, ord_pred_to_prim};
 use crate::leaf::LeafCore;
 use crate::leaf::slot::{ActiveDemand, ActiveMask, DataPage, LevelScratch, PageStage};
 use crate::selection::{
