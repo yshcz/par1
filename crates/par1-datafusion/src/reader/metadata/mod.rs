@@ -18,13 +18,13 @@ use par1_io::AsyncReadAt;
 use par1_object_store::ObjectStoreReader;
 
 use crate::error::par1_to_df_error;
-use crate::options::Par1Options;
+use crate::options::{Par1Options, object_store_io_hints};
 use crate::reader::schema::{apply_top_level_coercions, base_schema_options};
 
 pub use cache::Par1FileMetadata;
 pub(crate) use cache::{InFlightMetadataLoads, get_cached_metadata, put_cached_metadata};
 use io::io_to_df_error;
-pub(crate) use io::{object_store_io_hints, read_object_ranges, read_object_ranges_io};
+pub(crate) use io::{read_object_ranges, read_object_ranges_io};
 use page_index::{FileSlice, PageIndexRead, page_index_span};
 
 impl InFlightMetadataLoads {

@@ -8,7 +8,7 @@ use datafusion_common::{DataFusionError, Result};
 use datafusion_datasource::TableSchema;
 
 #[cfg(feature = "reader")]
-pub(crate) use reader_imp::strip_non_extension_metadata;
+pub(crate) use reader_imp::{object_store_io_hints, strip_non_extension_metadata};
 
 /// Parquet settings for one table or write operation.
 ///
@@ -268,9 +268,10 @@ mod reader_imp {
     use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, TimeUnit, UnionFields};
     use datafusion_common::parquet_config::DFTimeUnit;
     use datafusion_common::{DataFusionError, Result};
+    use object_store::OBJECT_STORE_COALESCE_DEFAULT;
     use par1_arrow::reader::{
-        FetchPolicy, FilterOrder, FloatComparison, OpenOptions, PageIndexPolicy, PruningOptions,
-        ScanOptions, SchemaOptions, StatisticsTrustPolicy, Utf8Mode,
+        FetchPolicy, FilterOrder, FloatComparison, IoHints, OpenOptions, PageIndexPolicy,
+        PruningOptions, ScanOptions, SchemaOptions, StatisticsTrustPolicy, Utf8Mode,
     };
 
     use super::{Par1Options, validate_options};
@@ -485,6 +486,20 @@ mod reader_imp {
             DFTimeUnit::Microsecond => TimeUnit::Microsecond,
             DFTimeUnit::Nanosecond => TimeUnit::Nanosecond,
         }
+    }
+
+    /// Returns [`IoHints`] tuned for DataFusion `ObjectStore` scans.
+    ///
+    /// Matches `object_store::OBJECT_STORE_COALESCE_DEFAULT` (1 MiB coalesce gap
+    /// without a percentage overread cap so small filter columns separated by
+    /// sub-MiB gaps merge into one request) and disables artificial 8 MiB request
+    /// splitting so contiguous row-group reads stay single-shot.
+    #[must_use]
+    pub(crate) fn object_store_io_hints() -> IoHints {
+        IoHints::REMOTE
+            .with_coalesce_gap(OBJECT_STORE_COALESCE_DEFAULT)
+            .with_max_coalesce_overread_percent(None)
+            .with_max_fetch(0)
     }
 
     /// Strips schema-level metadata and non-extension field metadata recursively,
