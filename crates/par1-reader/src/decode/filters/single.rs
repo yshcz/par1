@@ -10,9 +10,9 @@ use par1_ir::{BitBuf, IrColumn};
 
 use super::super::state::{DecodeState, chunk_ended};
 use super::super::window::{RowWindow, WindowColumn};
+use super::is_view_ir_type;
 use super::plan::RowGroupFilterPlan;
 use super::recorder::FilterRecorder;
-use super::{drop_selected_columns, is_view_ir_type};
 use crate::adaptive::FilterFeedback;
 use crate::filter::eval::materialized::{filter_column, struct_leaf};
 use crate::filter::predicate::{PhysicalPredicate, PhysicalPredicateKind};
@@ -220,8 +220,7 @@ pub(super) fn run_compiled_pred_filter(
         let rows_out = if keeps_all {
             rows_in
         } else {
-            win.sel = WindowSelection::None(win.sel.len());
-            drop_selected_columns(win);
+            state.clear_window_selection(win);
             0
         };
         stats.record_sample(filter_id, rows_in, rows_out, rows_scanned, 0);
