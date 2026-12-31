@@ -5,7 +5,7 @@ use par1_format::types::Encoding;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::{BitBuf, IrColumn};
 
-use super::super::{FilterMode, FilterStep, filter_nulls_rows};
+use super::super::{FilterMode, PageFilterOutcome, filter_nulls_rows};
 use super::filter_bytes_rows;
 use super::scan::{filter_plain_chunked, walk_plain_empty};
 use super::sink::ChunkViewSink;
@@ -41,10 +41,10 @@ impl FlatLeaf {
         mode: FilterMode,
     ) -> Result<Option<(BitBuf, Option<IrColumn>)>> {
         match filter_bytes_rows(self.core_mut(), sel, pred, null_allowed, utf8, mode)? {
-            FilterStep::Consumed(mask) => Ok(Some((mask, None))),
-            FilterStep::Selected { mask, values } => Ok(Some((mask, Some(*values)))),
-            FilterStep::Fallback => Ok(None),
-            FilterStep::Peeked(_) => unreachable!("PLAIN bytes never peeks"),
+            PageFilterOutcome::Consumed(mask) => Ok(Some((mask, None))),
+            PageFilterOutcome::Selected { mask, values } => Ok(Some((mask, Some(*values)))),
+            PageFilterOutcome::Fallback => Ok(None),
+            PageFilterOutcome::Peeked(_) => unreachable!("PLAIN bytes never peeks"),
         }
     }
 }

@@ -26,7 +26,7 @@ use par1_kernel::plain::decode::{
     narrow_i32_bytes_to_u16,
 };
 
-use super::{FilterMode, FilterStep, filter_plain_rows};
+use super::{FilterMode, PageFilterOutcome, filter_plain_rows};
 use crate::filter::eval::materialized::{float_pred_to_prim, ord_pred_to_prim};
 use crate::filter::predicate::TypedPredicate;
 #[cfg(test)]
@@ -930,7 +930,7 @@ pub(crate) fn filter_fixed_rows(
     pred: &TypedPredicate,
     null_allowed: bool,
     mode: FilterMode,
-) -> Result<FilterStep> {
+) -> Result<PageFilterOutcome> {
     let select = mode == FilterMode::Select;
     macro_rules! dispatch {
         ($spec:ty, $prim:expr) => {{
@@ -987,7 +987,7 @@ pub(crate) fn filter_fixed_rows(
         (PlainFixedKind::I32ToU8, TypedPredicate::UInt8(p)) => {
             dispatch!(PlainI32ToU8, ord_pred_to_prim(p))
         }
-        _ => Ok(FilterStep::Fallback),
+        _ => Ok(PageFilterOutcome::Fallback),
     }
 }
 
@@ -997,7 +997,7 @@ fn filter_fixed_erased(
     sel: &WindowSelection,
     null_allowed: bool,
     filter: &mut dyn FixedFilter,
-) -> Result<FilterStep> {
+) -> Result<PageFilterOutcome> {
     let select = filter.is_selecting();
     let Some((mask, empty_sel)) = filter_plain_rows(core, sel, |leaf, demand, out| {
         leaf.materialize_page()?;
@@ -1016,17 +1016,17 @@ fn filter_fixed_erased(
         )
     })?
     else {
-        return Ok(FilterStep::Fallback);
+        return Ok(PageFilterOutcome::Fallback);
     };
     if !select {
-        return Ok(FilterStep::Consumed(mask));
+        return Ok(PageFilterOutcome::Consumed(mask));
     }
     let values = if empty_sel {
         filter.finish_empty()?
     } else {
         filter.finish_selected(mask.count_set())?
     };
-    Ok(FilterStep::Selected {
+    Ok(PageFilterOutcome::Selected {
         mask,
         values: Box::new(values),
     })
@@ -1051,10 +1051,10 @@ mod tests {
     use crate::value::fixed::{Fixed, NarrowI32, Native};
     use par1_ir::BitBuf;
 
-    fn unwrap_fixed_step(step: FilterStep) -> (BitBuf, Option<IrColumn>) {
+    fn unwrap_fixed_step(step: PageFilterOutcome) -> (BitBuf, Option<IrColumn>) {
         match step {
-            FilterStep::Consumed(mask) => (mask, None),
-            FilterStep::Selected { mask, values } => (mask, Some(*values)),
+            PageFilterOutcome::Consumed(mask) => (mask, None),
+            PageFilterOutcome::Selected { mask, values } => (mask, Some(*values)),
             _ => panic!("expected Consumed or Selected"),
         }
     }
