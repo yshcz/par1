@@ -1846,7 +1846,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
     use crate::adaptive::AdaptiveFeedback;
     use crate::decode::{
         FilterBinding, FilterRuntime, OutputPlan, Resident, RowBudget, RowGroupDecoder,
-        RowGroupInit, VirtualColumnPlan,
+        RowGroupDecoderConfig, VirtualColumnPlan,
     };
     use crate::file::footer::RowGroupChunkCache;
     use crate::file::{ParquetFile, ParquetFooter};
@@ -1914,7 +1914,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
             &mut rg_chunks,
             &AdaptiveFeedback::default(),
         )?;
-        let mut decoder = RowGroupDecoder::new(RowGroupInit {
+        let mut decoder = RowGroupDecoder::new(RowGroupDecoderConfig {
             row_group: 0,
             selection: RowSelection::all(12),
             output_plan: OutputPlan::new(

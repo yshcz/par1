@@ -10,9 +10,9 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::buffer::BufPool;
 
+use super::binding::{BoundColumn, RowBudget};
 use super::state::{
-    BoundColumn, ChunkBytes, ChunkInput, ColumnDecoder, DecodeState, ResidencySource, RowBudget,
-    chunk_ended,
+    ChunkBytes, ChunkInput, ColumnDecoder, DecodeState, ResidencySource, chunk_ended,
 };
 use super::window::{
     FilterProgress, MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn, split_window,

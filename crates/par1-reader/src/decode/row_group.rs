@@ -13,18 +13,21 @@ use par1_ir::buffer::BufPool;
 #[cfg(test)]
 use par1_ir::schema::IrSchema;
 
+use super::binding::{BoundColumn, ColumnUsage, RowBudget};
+use super::budget::IrColumnBudget;
 use super::filters::{
     FilterRuntime, run_active_filters_on_window, run_zero_io_virtual_filters_on_window,
 };
-use super::join::{IrColumnBudget, join_following_windows};
+use super::join::join_following_windows;
+use super::metrics::{RowGroupMetrics, ScanMetrics};
 use super::output::{OutputBuffer, OutputPlan};
 #[cfg(test)]
 use super::state::ColumnDecoder;
 use super::state::{
-    BoundColumn, ColumnCursor, ColumnUsage, DecodeStage, DecodeState, DecodeStep, LeafDemand,
-    PROJECTION_NONE_FILTER_WINDOW, PayloadPageTracker, ResidencySource, Resident, RowBudget,
-    RowGroupDecodeState, RowGroupMetrics, ScanMetrics,
+    ColumnCursor, DecodePhase, DecodeState, DecodeStep, LeafDemand, OpenDecodeState,
+    PROJECTION_NONE_FILTER_WINDOW, ResidencySource, Resident,
 };
+use super::survival::PayloadPageTracker;
 use super::window::{RowWindow, SuspendedWindow, WindowColumn};
 use crate::adaptive::FilterMetrics;
 use crate::file::validate::ValidatedOffsetIndex;
@@ -39,7 +42,7 @@ use crate::transform::{
 use crate::value::ChunkOptions;
 
 /// Initialization arguments for [`RowGroupDecoder::new`].
-pub(crate) struct RowGroupInit {
+pub(crate) struct RowGroupDecoderConfig {
     pub(crate) row_group: usize,
     pub(crate) selection: RowSelection,
     pub(crate) output_plan: OutputPlan,
@@ -215,7 +218,7 @@ impl RowGroupDecoder {
     /// Creates a row-group decoder with all active column cursors initially
     /// unopened so filter and payload columns open lazily as their bytes arrive
     /// and stay open across windows.
-    pub(crate) fn new(init: RowGroupInit) -> Self {
+    pub(crate) fn new(init: RowGroupDecoderConfig) -> Self {
         let has_residual_filters = init.filters.is_some();
         let output_columns = init.output_plan.physical_columns();
         let is_zero_column = init.output_plan.is_zero_column();
@@ -306,7 +309,7 @@ impl RowGroupDecoder {
                     max_batch_bytes: Some(init.batch_bytes.max(1)),
                     ..init.options
                 },
-                stage: DecodeStage::Open(RowGroupDecodeState {
+                stage: DecodePhase::Open(OpenDecodeState {
                     columns: (0..active_columns)
                         .map(|_| ColumnCursor::unopened())
                         .collect(),
@@ -344,7 +347,7 @@ impl RowGroupDecoder {
     ) -> Self {
         let len = row_range.len();
         let col_count = decoders.len();
-        let mut decoder = Self::new(RowGroupInit {
+        let mut decoder = Self::new(RowGroupDecoderConfig {
             row_group: 0,
             selection: RowSelection::all(len),
             output_plan: OutputPlan::new(schema, col_count, None),
@@ -360,7 +363,7 @@ impl RowGroupDecoder {
             dict_filter_budget: 16 * 1024 * 1024,
         });
         decoder.state.orig_rg_cursor = row_range.start;
-        decoder.state.stage = DecodeStage::Open(RowGroupDecodeState {
+        decoder.state.stage = DecodePhase::Open(OpenDecodeState {
             columns: decoders
                 .into_iter()
                 .map(|d| ColumnCursor::open(ColumnDecoder::Flat(d)))
@@ -464,7 +467,7 @@ impl RowGroupDecoder {
                 .sum();
             return Some((touched as f64 / total_candidates as f64).clamp(0.0, 1.0));
         }
-        Some((self.state.metrics.total_survivors as f64 / rows_decoded as f64).clamp(0.0, 1.0))
+        Some((self.state.metrics.surviving_rows as f64 / rows_decoded as f64).clamp(0.0, 1.0))
     }
 
     /// Compressed-byte-weighted payload page survival ratio for indexed payload
@@ -501,14 +504,14 @@ impl RowGroupDecoder {
             return None;
         }
         let complete = match &self.state.stage {
-            DecodeStage::Open(open) => open
+            DecodePhase::Open(open) => open
                 .pending_windows
                 .iter()
                 .all(|w| w.filters_done() && w.sel.is_empty()),
-            DecodeStage::Drained => true,
-            DecodeStage::Failed => false,
+            DecodePhase::Drained => true,
+            DecodePhase::Failed => false,
         };
-        complete.then_some(self.state.metrics.total_survivors != 0)
+        complete.then_some(self.state.metrics.surviving_rows != 0)
     }
 
     /// Per-filter evaluation metrics accumulated for this row group.
@@ -555,14 +558,14 @@ impl RowGroupDecoder {
 
     /// Total rows emitted across this row group.
     #[inline]
-    pub(crate) fn total_emitted_ever(&self) -> usize {
-        self.state.metrics.total_emitted_ever
+    pub(crate) fn rows_emitted(&self) -> usize {
+        self.state.metrics.rows_emitted
     }
 
     /// Total post-filter surviving rows seen across this row group.
     #[inline]
-    pub(crate) fn total_survivors(&self) -> usize {
-        self.state.metrics.total_survivors
+    pub(crate) fn surviving_rows(&self) -> usize {
+        self.state.metrics.surviving_rows
     }
 
     /// Caps `budget` and any buffered output to return at most `remaining_rows`
@@ -580,7 +583,7 @@ impl RowGroupDecoder {
     /// The compressed bytes this decoder holds, until it is done under `budget`.
     pub(crate) fn buffered_bytes_with(&self, budget: RowBudget) -> u64 {
         match (&self.state.stage, self.is_done_with(budget)) {
-            (DecodeStage::Failed | DecodeStage::Drained, _) | (_, true) => 0,
+            (DecodePhase::Failed | DecodePhase::Drained, _) | (_, true) => 0,
             _ => self.state.chunk_bytes,
         }
     }
@@ -735,7 +738,7 @@ impl RowGroupDecoder {
         match result {
             Ok(RawStep::Batch(batch)) => {
                 if self.state.cursor.is_finished()
-                    || matches!(self.state.stage, DecodeStage::Drained)
+                    || matches!(self.state.stage, DecodePhase::Drained)
                     || budget.limit == Some(0)
                 {
                     self.state.cursor.release_storage();
@@ -744,7 +747,7 @@ impl RowGroupDecoder {
             }
             Ok(RawStep::Done) => {
                 if self.state.cursor.is_finished()
-                    || matches!(self.state.stage, DecodeStage::Drained)
+                    || matches!(self.state.stage, DecodePhase::Drained)
                     || budget.limit == Some(0)
                 {
                     self.state.cursor.release_storage();
@@ -753,7 +756,7 @@ impl RowGroupDecoder {
                 Ok(RawStep::Done)
             }
             Err(err) => {
-                self.state.stage = DecodeStage::Failed;
+                self.state.stage = DecodePhase::Failed;
                 self.state.cursor.release_storage();
                 self.active_window = None;
                 self.state.clear_shared_pages();
@@ -774,7 +777,7 @@ impl RowGroupDecoder {
         budget: &mut RowBudget,
         mut pool: Option<&mut BufPool>,
     ) -> Result<RawStep<S::Missing>> {
-        if matches!(self.state.stage, DecodeStage::Failed)
+        if matches!(self.state.stage, DecodePhase::Failed)
             || (!self.state.started && !source.is_on_demand() && self.is_done_with(*budget))
         {
             return Ok(RawStep::Done);
@@ -782,7 +785,7 @@ impl RowGroupDecoder {
         if let Some(batch) = self.state.output.pop_batch() {
             return Ok(RawStep::Batch(batch));
         }
-        if matches!(self.state.stage, DecodeStage::Drained) || budget.limit == Some(0) {
+        if matches!(self.state.stage, DecodePhase::Drained) || budget.limit == Some(0) {
             return Ok(
                 match self
                     .state
@@ -819,8 +822,8 @@ impl RowGroupDecoder {
             self.state.cursor.finish();
             self.state.orig_rg_cursor += rem;
             self.state.selected_ordinal += available;
-            self.state.metrics.total_survivors += take;
-            self.state.stage = DecodeStage::Drained;
+            self.state.metrics.surviving_rows += take;
+            self.state.stage = DecodePhase::Drained;
             let carried = self.state.output.take_projection_none_raw();
             let total_rows = take + carried;
             if total_rows == 0 {

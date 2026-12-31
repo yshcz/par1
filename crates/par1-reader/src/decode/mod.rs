@@ -5,23 +5,28 @@
 //! within the group stays available throughout, so virtual columns can
 //! recover its original file position even after filtering.
 
+mod binding;
+mod budget;
 mod columns;
 mod filters;
 mod join;
+mod metrics;
 mod output;
 mod row_group;
 mod state;
+mod survival;
 mod virtual_columns;
 mod window;
 
+pub(crate) use binding::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding, RowBudget};
 pub(crate) use filters::FilterRuntime;
 #[cfg(test)]
 pub(crate) use filters::cold_filter_keys;
+pub use metrics::ScanMetrics;
 pub(crate) use output::OutputPlan;
-pub(crate) use row_group::{RowGroupDecoder, RowGroupInit};
-pub use state::ScanMetrics;
+pub(crate) use row_group::{RowGroupDecoder, RowGroupDecoderConfig};
 pub(crate) use state::{
-    BoundColumn, BoundLeaf, ChunkBytes, ChunkInput, ColumnUsage, DecodeState, DecodeStep,
-    FilterBinding, LeafDemand, PROJECTION_NONE_FILTER_WINDOW, ResidencySource, Resident, RowBudget,
+    ChunkBytes, ChunkInput, DecodeState, DecodeStep, LeafDemand, PROJECTION_NONE_FILTER_WINDOW,
+    ResidencySource, Resident,
 };
 pub(crate) use virtual_columns::VirtualColumnPlan;

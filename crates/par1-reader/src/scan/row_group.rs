@@ -191,7 +191,7 @@ impl ScanPhase {
             Self::Bloom(s) => s.plan_idx == plan_idx,
             Self::PageIndex(s) => s.plan_idx == plan_idx,
             Self::Reading(s) => {
-                s.plan_idx == plan_idx && !s.plan_popped && s.decoder.total_emitted_ever() == 0
+                s.plan_idx == plan_idx && !s.plan_popped && s.decoder.rows_emitted() == 0
             }
             Self::Idle | Self::Failed(_) => false,
         }
