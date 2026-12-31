@@ -301,9 +301,9 @@ pub(super) fn compute_footer_batch_rows(
 /// Collects Parquet leaf indices targeted by active single-column filters (for
 /// lazy `ColumnIndex` loading).
 pub(super) fn active_column_index_leaves(filters: &FilterRuntime) -> Vec<usize> {
-    let chain = &filters.chain;
+    let chain = &filters.plan;
     let mut leaves = Vec::new();
-    for prog in chain.plan.filters() {
+    for prog in chain.scan_plan.filters() {
         if chain.skip_filter.get(prog.id()).copied().unwrap_or(false) {
             continue;
         }

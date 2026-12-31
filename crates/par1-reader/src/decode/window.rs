@@ -101,7 +101,7 @@ impl WindowColumn {
 /// Filter execution cursor for one [`RowWindow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FilterProgress {
-    /// Next position to run inside `FilterChain::run_order`.
+    /// Next position to run inside `RowGroupFilterPlan::run_order`.
     At(usize),
     /// All active filters have completed (or no active filters apply).
     Done,
@@ -162,7 +162,7 @@ impl RowWindow {
         )
     }
 
-    /// Position in `FilterChain::run_order` to resume from, or `None` once all
+    /// Position in `RowGroupFilterPlan::run_order` to resume from, or `None` once all
     /// active filters have completed.
     #[inline]
     pub(super) fn next_filter_pos(&self) -> Option<usize> {
