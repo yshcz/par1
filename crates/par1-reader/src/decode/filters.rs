@@ -7,7 +7,6 @@
 //! With adaptive ordering, the decoder uses the cost and number of rows
 //! removed by earlier checks to decide which filters to try first.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,11 +19,14 @@ use par1_ir::buffer::BufPool;
 use par1_ir::schema::{BinaryLayout, IrType};
 use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn, Validity};
 
-use super::state::{DecodeState, FilterBinding, FilterMetrics, chunk_ended};
+use super::state::{DecodeState, FilterBinding, chunk_ended};
 use super::virtual_columns::{
     checked_row_group_index, checked_window_row_base, materialize_virtual_column,
 };
 use super::window::{MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn};
+use crate::adaptive::{
+    AdaptiveFeedback, ColdStartKey, FilterFeedback, FilterMetrics, rank_adaptive_filters,
+};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
@@ -49,35 +51,6 @@ use crate::transform::{
 #[inline]
 fn is_view_ir_type(ty: &IrType) -> bool {
     matches!(ty, IrType::Utf8View) || ty.binary_layout() == Some(BinaryLayout::BinaryView)
-}
-
-/// Minimum input rows a filter must observe before adaptive filter ordering
-/// overrides its cold-start static ordering with runtime cost-per-drop stats.
-const MIN_ADAPTIVE_SAMPLES: f64 = 64.0;
-
-/// Exponential decay factor applied when folding row-group or cross-file
-/// feedback into existing accumulators.
-const DECAY: f64 = 0.5;
-
-/// Upper bound on accumulated runtime counters so repeated merges stay finite.
-const MAX_ACCUM: f64 = 1e15;
-
-/// Cold-start static ordering key for one compiled filter within a row group.
-///
-/// Ordered lexicographically by `(tier, compressed_bytes, id)`:
-/// - tier 0: structured virtual predicate (`VirtualPred`, `VirtualDynamic`)
-/// - tier 1: opaque virtual callback (`VirtualColumn`, pure-virtual `Batch`)
-/// - tier 2: `IsNull` / `IsNotNull` (or constant-folded) single-column predicate
-/// - tier 3: dictionary-encoded single-column predicate
-/// - tier 4: fixed-width single-column predicate
-/// - tier 5: variable-width (`BYTE_ARRAY`) single-column predicate
-/// - tier 6: `ScanFilter::Column` (`ColumnFilter` callback)
-/// - tier 7: physical or mixed `ScanFilter::Batch` (`BatchFilter` callback)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ColdFilterKey {
-    pub(crate) tier: u8,
-    pub(crate) compressed_bytes: u64,
-    pub(crate) id: usize,
 }
 
 /// Returns whether a column chunk's data pages are dictionary-encoded.
@@ -122,7 +95,7 @@ pub(crate) fn cold_filter_keys(
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
-) -> Result<Vec<ColdFilterKey>> {
+) -> Result<Vec<ColdStartKey>> {
     let schema_descr = footer.schema();
     let num_cols = footer.row_group(row_group).num_columns();
     let mut leaf_info = |leaf: usize| -> Result<(u64, u8)> {
@@ -158,12 +131,12 @@ pub(crate) fn cold_filter_keys(
     for prog in plan.filters() {
         let key = match prog {
             CompiledFilter::VirtualPredicate { id, .. }
-            | CompiledFilter::VirtualDynamic { id, .. } => ColdFilterKey {
+            | CompiledFilter::VirtualDynamic { id, .. } => ColdStartKey {
                 tier: 0,
                 compressed_bytes: 0,
                 id: *id,
             },
-            CompiledFilter::VirtualColumn { id, .. } => ColdFilterKey {
+            CompiledFilter::VirtualColumn { id, .. } => ColdStartKey {
                 tier: 1,
                 compressed_bytes: 0,
                 id: *id,
@@ -175,7 +148,7 @@ pub(crate) fn cold_filter_keys(
                 } else {
                     single_tier
                 };
-                ColdFilterKey {
+                ColdStartKey {
                     tier,
                     compressed_bytes,
                     id: *id,
@@ -183,7 +156,7 @@ pub(crate) fn cold_filter_keys(
             }
             CompiledFilter::Dynamic { id, target, .. } => {
                 let (compressed_bytes, tier) = leaf_info(target.leaf)?;
-                ColdFilterKey {
+                ColdStartKey {
                     tier,
                     compressed_bytes,
                     id: *id,
@@ -191,7 +164,7 @@ pub(crate) fn cold_filter_keys(
             }
             CompiledFilter::Column { id, target, .. } => {
                 let (compressed_bytes, _) = leaf_info(target.leaf)?;
-                ColdFilterKey {
+                ColdStartKey {
                     tier: 6,
                     compressed_bytes,
                     id: *id,
@@ -200,7 +173,7 @@ pub(crate) fn cold_filter_keys(
             CompiledFilter::Batch { id, columns, .. } => {
                 let leaves = columns.leaves();
                 if leaves.is_empty() && !columns.virtual_cols.is_empty() {
-                    ColdFilterKey {
+                    ColdStartKey {
                         tier: 1,
                         compressed_bytes: 0,
                         id: *id,
@@ -211,7 +184,7 @@ pub(crate) fn cold_filter_keys(
                         let (leaf_bytes, _) = leaf_info(leaf)?;
                         bytes = bytes.saturating_add(leaf_bytes);
                     }
-                    ColdFilterKey {
+                    ColdStartKey {
                         tier: 7,
                         compressed_bytes: bytes,
                         id: *id,
@@ -222,559 +195,6 @@ pub(crate) fn cold_filter_keys(
         keys.push(key);
     }
     Ok(keys)
-}
-
-/// Decayed or cumulative runtime filter sample used by adaptive filter ranking.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct FilterFeedback {
-    rows_in: f64,
-    rows_dropped: f64,
-    rows_scanned: f64,
-    run_nanos: f64,
-}
-
-impl FilterFeedback {
-    /// Returns whether no valid input rows have been observed yet.
-    #[inline]
-    fn is_empty(&self) -> bool {
-        let fields = [
-            self.rows_in,
-            self.rows_dropped,
-            self.rows_scanned,
-            self.run_nanos,
-        ];
-        self.rows_in <= 0.0 || fields.iter().any(|x| !x.is_finite() || *x < 0.0)
-    }
-
-    /// Returns a sanitized copy with finite, non-negative, bounded fields
-    /// (`0.0 <= rows_dropped <= rows_in <= rows_scanned <= MAX_ACCUM` and
-    /// `0.0 <= run_nanos <= MAX_ACCUM`), or [`Self::default`] if any field is
-    /// non-finite or negative, or if `rows_in == 0.0`.
-    fn sanitized(self) -> Self {
-        if self.is_empty() {
-            return Self::default();
-        }
-        let mut out = Self {
-            rows_in: self.rows_in,
-            rows_dropped: self.rows_dropped.min(self.rows_in),
-            rows_scanned: self.rows_scanned.max(self.rows_in),
-            run_nanos: self.run_nanos,
-        };
-        out.bound_accum();
-        if out.rows_in <= 0.0 {
-            return Self::default();
-        }
-        out
-    }
-
-    /// Scales all four accumulators proportionally if any exceeds [`MAX_ACCUM`]
-    /// so drop rate and per-row cost ratios stay invariant.
-    fn bound_accum(&mut self) {
-        let peak = self.rows_in.max(self.rows_scanned).max(self.run_nanos);
-        if peak > MAX_ACCUM {
-            let scale = MAX_ACCUM / peak;
-            self.rows_in *= scale;
-            self.rows_dropped = (self.rows_dropped * scale).min(self.rows_in);
-            self.rows_scanned = (self.rows_scanned * scale).max(self.rows_in);
-            self.run_nanos *= scale;
-        }
-    }
-
-    /// Accumulates one observed window sample directly (intra-row-group).
-    fn add_window(&mut self, rows_in: u64, rows_out: u64, rows_scanned: u64, run_nanos: u64) {
-        self.rows_in += rows_in as f64;
-        self.rows_dropped += rows_in.saturating_sub(rows_out) as f64;
-        self.rows_scanned += rows_scanned.max(rows_in) as f64;
-        self.run_nanos += run_nanos as f64;
-        self.bound_accum();
-    }
-
-    /// Folds `other` into `self` with exponential decay ([`DECAY`]), ignoring
-    /// empty or invalid inputs and keeping all accumulators bounded.
-    fn merge_decayed(&mut self, other: Self) {
-        let other = other.sanitized();
-        if other.is_empty() {
-            return;
-        }
-        let cur = self.sanitized();
-        if cur.is_empty() {
-            *self = other;
-            return;
-        }
-        self.rows_in = cur.rows_in * DECAY + other.rows_in;
-        self.rows_dropped = (cur.rows_dropped * DECAY + other.rows_dropped).min(self.rows_in);
-        self.rows_scanned = (cur.rows_scanned * DECAY + other.rows_scanned).max(self.rows_in);
-        self.run_nanos = cur.run_nanos * DECAY + other.run_nanos;
-        self.bound_accum();
-    }
-
-    /// Merges one row group's filter metrics with exponential decay (`0.5`) so
-    /// cross-row-group feedback adapts to shifting distributions and stays
-    /// bounded even if reports are duplicated.
-    fn merge_row_group(&mut self, metrics: &FilterMetrics, scanned_rows: u64) {
-        if metrics.rows_in == 0 {
-            return;
-        }
-        let sample = Self {
-            rows_in: metrics.rows_in as f64,
-            rows_dropped: metrics.rows_dropped() as f64,
-            rows_scanned: scanned_rows.max(metrics.rows_in) as f64,
-            run_nanos: metrics.run_nanos as f64,
-        };
-        self.merge_decayed(sample);
-    }
-
-    /// Returns whether this filter has accumulated enough input rows for
-    /// runtime cost-per-drop ordering.
-    #[inline]
-    fn has_min_samples(&self) -> bool {
-        self.rows_in.is_finite() && self.rows_in >= MIN_ADAPTIVE_SAMPLES
-    }
-
-    /// The fraction of input rows that passed, once any row was observed.
-    fn pass_ratio(&self) -> Option<f64> {
-        let fb = self.sanitized();
-        (!fb.is_empty()).then(|| (1.0 - fb.rows_dropped / fb.rows_in).clamp(0.0, 1.0))
-    }
-}
-
-/// Ranks filter indices (`0..cold_keys.len()`) for adaptive ordering:
-///
-/// Tier 0 structured virtual predicates (`VirtualPred`, `VirtualDynamic`)
-/// perform zero I/O and O(1) range arithmetic, so they always partition ahead
-/// of opaque virtual callbacks (tier 1) and physical filters (tiers 2–7).
-/// Within each partition (tier 0 vs. tier >= 1), filters are ordered into:
-///
-/// - Bucket 0: observed (`rows_in >= MIN_ADAPTIVE_SAMPLES`) and dropping rows
-///   (`rows_dropped > 0`), ordered by ascending `cost_per_drop`
-///   (`per_row_cost / drop_rate`).
-/// - Bucket 1: insufficient runtime observations (`rows_in < MIN_ADAPTIVE_SAMPLES`),
-///   ordered by `cold_keys`.
-/// - Bucket 2: observed and dropping zero rows (`rows_dropped == 0`), ordered
-///   by ascending per-row cost.
-///
-/// Ties within every bucket break deterministically by `cold_keys` (ending with
-/// original registration index).
-pub(crate) fn rank_adaptive_filters(
-    cold_keys: &[ColdFilterKey],
-    stats: &[FilterFeedback],
-) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..cold_keys.len()).collect();
-    par1_ir::sort::sort_by(&mut order, |&a, &b| {
-        cmp_filter_rank(a, b, cold_keys, stats)
-            .then_with(|| a.cmp(&b))
-            .is_lt()
-    });
-    order
-}
-
-fn filter_rank_key(id: usize, stats: &[FilterFeedback]) -> (u8, f64) {
-    let Some(fb) = stats.get(id).copied().map(FilterFeedback::sanitized) else {
-        return (1, 0.0);
-    };
-    if !fb.has_min_samples() {
-        return (1, 0.0);
-    }
-    let rows_scanned = fb.rows_scanned.max(fb.rows_in).max(1.0);
-    // Small floor ensures distinct drop rates still separate when a coarse
-    // wall clock reports 0 ns on short windows.
-    let effective_nanos = fb.run_nanos.max(rows_scanned * 0.01).max(1.0);
-    let per_row_cost = effective_nanos / rows_scanned;
-    if fb.rows_dropped > 0.0 {
-        let drop_rate = (fb.rows_dropped / fb.rows_in).clamp(f64::MIN_POSITIVE, 1.0);
-        (0, per_row_cost / drop_rate)
-    } else {
-        (2, per_row_cost)
-    }
-}
-
-fn cmp_filter_rank(
-    a: usize,
-    b: usize,
-    cold_keys: &[ColdFilterKey],
-    stats: &[FilterFeedback],
-) -> Ordering {
-    let non_tier0_a = cold_keys[a].tier != 0;
-    let non_tier0_b = cold_keys[b].tier != 0;
-    let (bucket_a, score_a) = filter_rank_key(a, stats);
-    let (bucket_b, score_b) = filter_rank_key(b, stats);
-    non_tier0_a
-        .cmp(&non_tier0_b)
-        .then_with(|| bucket_a.cmp(&bucket_b))
-        .then_with(|| match bucket_a {
-            1 => Ordering::Equal,
-            _ => score_a.total_cmp(&score_b),
-        })
-        .then_with(|| cold_keys[a].cmp(&cold_keys[b]))
-}
-
-/// Runtime feedback gathered by a [`ParquetScan`](crate::ParquetScan) across
-/// completed row groups, reusable across files in a multi-file scan.
-///
-/// Captures exponentially weighted estimates of:
-/// - payload page/byte survival ratio (`0.0..=1.0`),
-/// - row-group hit rate (`0.0..=1.0`), and
-/// - per-filter cost and selectivity in filter registration order, paired with
-///   each [`DynamicPredicateSource`](crate::DynamicPredicateSource)'s last observed generation.
-///
-/// Extract a snapshot with
-/// [`ParquetScan::adaptive_feedback`](crate::ParquetScan::adaptive_feedback),
-/// seed a later file via
-/// [`ScanOptions::with_adaptive_feedback`](crate::ScanOptions::with_adaptive_feedback),
-/// or combine snapshots from concurrent file scans with [`Self::merge`].
-///
-/// Reusing feedback across files with different filter counts or tightened
-/// dynamic filters degrades safely without panicking or misindexing:
-/// mismatched filter counts discard per-filter ordering stats and fall back to
-/// cold-start order, while advancing a dynamic filter's generation resets only
-/// that filter's entry without disturbing sibling filters or file-level rates.
-///
-/// ```
-/// use par1_reader::{AdaptiveFeedback, ScanOptions};
-///
-/// let mut shared = AdaptiveFeedback::new();
-/// assert!(shared.is_empty());
-///
-/// let per_file = AdaptiveFeedback::default();
-/// shared.merge(&per_file);
-///
-/// let _opts = ScanOptions::new().with_adaptive_feedback(shared.clone());
-/// ```
-#[derive(Debug, Default, Clone)]
-pub struct AdaptiveFeedback {
-    /// EWMA of observed payload page (or row) survival ratios in `0.0..=1.0`.
-    survival_ratio: Option<f64>,
-    /// EWMA of whether complete row groups had at least one surviving row.
-    row_group_hit_rate: Option<f64>,
-    /// Per-filter decayed runtime feedback indexed by registration order.
-    filters: Vec<FilterFeedback>,
-    /// Last observed generation per filter for [`CompiledFilter::Dynamic`] and
-    /// [`CompiledFilter::VirtualDynamic`], so tightening a dynamic filter
-    /// invalidates stale cross-RG/cross-file feedback.
-    dynamic_generations: Vec<Option<u64>>,
-}
-
-impl AdaptiveFeedback {
-    /// Empty feedback carrying no runtime observations.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Whether no survival ratio, row-group hit rate, or per-filter runtime
-    /// observation has been recorded yet.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.survival_ratio().is_none()
-            && self.row_group_hit_rate().is_none()
-            && self.filter_count() == 0
-    }
-
-    /// Number of filters currently carrying per-filter runtime feedback, or
-    /// `0` when no per-filter observations are retained.
-    #[must_use]
-    pub fn filter_count(&self) -> usize {
-        if self.filters.iter().any(|f| !f.is_empty()) {
-            self.filters.len()
-        } else {
-            0
-        }
-    }
-
-    /// EWMA of observed payload page (or row) survival ratio in `0.0..=1.0`,
-    /// if any filtered row group has been observed.
-    #[must_use]
-    pub fn survival_ratio(&self) -> Option<f64> {
-        sanitize_ratio(self.survival_ratio)
-    }
-
-    /// EWMA of whether complete filtered row groups had at least one surviving
-    /// row (`0.0..=1.0`), if any complete row group has been observed.
-    #[must_use]
-    pub fn row_group_hit_rate(&self) -> Option<f64> {
-        sanitize_ratio(self.row_group_hit_rate)
-    }
-
-    /// Combines runtime feedback from another scan (for example a concurrent
-    /// file scan over the same filter chain) into `self`.
-    ///
-    /// Non-finite or negative internal samples are ignored and accumulators
-    /// stay bounded. When both snapshots carry per-filter samples with
-    /// different filter counts, per-filter stats are cleared rather than
-    /// misindexed. When a [`DynamicPredicateSource`](crate::DynamicPredicateSource) slot has a
-    /// newer generation on one side, the newer generation's stats replace the
-    /// older side's entry while sibling filters and file-level rates merge
-    /// normally.
-    pub fn merge(&mut self, other: &Self) {
-        self.sanitize();
-        if let Some(ratio) = other.survival_ratio {
-            ewma(&mut self.survival_ratio, ratio);
-        }
-        if let Some(hit_rate) = other.row_group_hit_rate {
-            ewma(&mut self.row_group_hit_rate, hit_rate);
-        }
-
-        let self_has_samples = !self.filters.is_empty();
-        let other_has_samples = other.filters.iter().any(|f| !f.sanitized().is_empty());
-        let self_slots = self.slot_count();
-        let other_slots = other.slot_count();
-
-        match (self_has_samples, other_has_samples) {
-            (false, false) => {
-                if other_slots == 0 {
-                    return;
-                }
-                if self_slots == 0 {
-                    self.dynamic_generations
-                        .clone_from(&other.dynamic_generations);
-                } else if self_slots == other_slots {
-                    self.dynamic_generations.resize(self_slots, None);
-                    for (i, sg) in self.dynamic_generations.iter_mut().enumerate() {
-                        *sg = match (*sg, other.dynamic_gen(i)) {
-                            (Some(a), Some(b)) => Some(a.max(b)),
-                            _ => None,
-                        };
-                    }
-                } else {
-                    self.dynamic_generations.clear();
-                }
-            }
-            (true, false) => {
-                if self_slots == other_slots {
-                    self.dynamic_generations.resize(self_slots, None);
-                    self.invalidate_older_generations(&other.dynamic_generations);
-                }
-            }
-            (false, true) => {
-                let prev_gens = std::mem::take(&mut self.dynamic_generations);
-                self.filters = (0..other_slots)
-                    .map(|i| other.sanitized_filter(i))
-                    .collect();
-                self.dynamic_generations
-                    .clone_from(&other.dynamic_generations);
-                self.dynamic_generations.resize(other_slots, None);
-                if self_slots == other_slots {
-                    self.invalidate_older_generations(&prev_gens);
-                }
-            }
-            (true, true) => {
-                if self_slots != other_slots {
-                    self.clear_filters();
-                    return;
-                }
-                self.filters.resize(self_slots, FilterFeedback::default());
-                self.dynamic_generations.resize(self_slots, None);
-                for i in 0..self_slots {
-                    let o_fb = other.sanitized_filter(i);
-                    match (self.dynamic_generations[i], other.dynamic_gen(i)) {
-                        (None, None) => self.filters[i].merge_decayed(o_fb),
-                        (Some(a), Some(b)) if a == b => self.filters[i].merge_decayed(o_fb),
-                        (Some(a), Some(b)) if b > a => {
-                            self.filters[i] = o_fb;
-                            self.dynamic_generations[i] = Some(b);
-                        }
-                        (Some(_), Some(_)) => {}
-                        (Some(_), None) | (None, Some(_)) => {
-                            self.filters[i] = FilterFeedback::default();
-                            self.dynamic_generations[i] = None;
-                        }
-                    }
-                }
-                self.drop_empty_filters();
-            }
-        }
-    }
-
-    fn slot_count(&self) -> usize {
-        self.filters.len().max(self.dynamic_generations.len())
-    }
-
-    fn clear_filters(&mut self) {
-        self.filters.clear();
-        self.dynamic_generations.clear();
-    }
-
-    fn dynamic_gen(&self, idx: usize) -> Option<u64> {
-        self.dynamic_generations.get(idx).copied().flatten()
-    }
-
-    fn sanitized_filter(&self, idx: usize) -> FilterFeedback {
-        self.filters
-            .get(idx)
-            .copied()
-            .unwrap_or_default()
-            .sanitized()
-    }
-
-    /// Resets any dynamic filter slot whose recorded generation is older than
-    /// `other_gens`, advancing that slot to the newer generation.
-    fn invalidate_older_generations(&mut self, other_gens: &[Option<u64>]) {
-        for (i, sg) in self.dynamic_generations.iter_mut().enumerate() {
-            if let (Some(cur), Some(newer)) = (*sg, other_gens.get(i).copied().flatten())
-                && newer > cur
-            {
-                if let Some(slot) = self.filters.get_mut(i) {
-                    *slot = FilterFeedback::default();
-                }
-                *sg = Some(newer);
-            }
-        }
-        self.drop_empty_filters();
-    }
-
-    /// Sanitizes all fields in place so invalid or out-of-range values never
-    /// propagate into fetch or ordering decisions.
-    fn sanitize(&mut self) {
-        self.survival_ratio = sanitize_ratio(self.survival_ratio);
-        self.row_group_hit_rate = sanitize_ratio(self.row_group_hit_rate);
-        for fb in &mut self.filters {
-            *fb = fb.sanitized();
-        }
-        self.drop_empty_filters();
-    }
-
-    fn drop_empty_filters(&mut self) {
-        if self.filters.iter().all(FilterFeedback::is_empty) {
-            self.filters.clear();
-        }
-    }
-
-    /// Aligns seeded feedback with `plan` when constructing a
-    /// [`ParquetScan`](crate::ParquetScan): sanitizes all values, discards
-    /// per-filter stats when filter counts differ, and resets any filter slot
-    /// whose kind changed or whose dynamic generation moved.
-    pub(crate) fn prepare_for_plan(&mut self, plan: Option<&ScanFilterPlan>) {
-        self.sanitize();
-        let Some(plan) = plan else {
-            self.clear_filters();
-            return;
-        };
-        let n = plan.filters().len();
-        let seeded_slots = self.slot_count();
-        if seeded_slots > 0 && seeded_slots != n {
-            self.clear_filters();
-        }
-        if !self.filters.is_empty() {
-            self.filters.resize(n, FilterFeedback::default());
-        }
-        self.dynamic_generations.resize(n, None);
-        self.align_generations(plan.filters());
-    }
-
-    /// Clears stale cross-RG feedback for any [`CompiledFilter::Dynamic`] or
-    /// [`CompiledFilter::VirtualDynamic`] whose generation changed since the
-    /// previous row group.
-    pub(crate) fn sync_dynamic_generations(&mut self, plan: &ScanFilterPlan) {
-        if self.dynamic_generations.len() != plan.filters().len() {
-            self.prepare_for_plan(Some(plan));
-            return;
-        }
-        self.align_generations(plan.filters());
-    }
-
-    /// Aligns `dynamic_generations` with `filters` (same length), clearing
-    /// per-filter stats for any slot whose dynamic generation or kind changed.
-    fn align_generations(&mut self, filters: &[CompiledFilter]) {
-        for prog in filters {
-            let id = prog.id();
-            let current = prog.dynamic_generation();
-            if self.dynamic_generations[id] != current {
-                if let Some(slot) = self.filters.get_mut(id) {
-                    *slot = FilterFeedback::default();
-                }
-                self.dynamic_generations[id] = current;
-            }
-        }
-        self.drop_empty_filters();
-    }
-
-    /// Records one row group's observed survival ratio (`0.0..=1.0`), ignoring
-    /// non-finite values.
-    pub(crate) fn record_survival_ratio(&mut self, ratio: f64) {
-        ewma(&mut self.survival_ratio, ratio);
-    }
-
-    /// Records whether a complete filtered row group had any survivors.
-    pub(crate) fn record_row_group_hit(&mut self, hit: bool) {
-        ewma(&mut self.row_group_hit_rate, f64::from(u8::from(hit)));
-    }
-
-    /// Merges per-filter measurements from a finished or reported row group.
-    pub(crate) fn record_filter_metrics(&mut self, metrics: &[FilterMetrics], input_rows: &[u64]) {
-        if metrics.is_empty() {
-            return;
-        }
-        if self.filters.len() != metrics.len() {
-            self.filters.clear();
-            self.filters
-                .resize(metrics.len(), FilterFeedback::default());
-        }
-        for (idx, m) in metrics.iter().enumerate() {
-            let input = input_rows.get(idx).copied().unwrap_or(m.rows_in);
-            self.filters[idx].merge_row_group(m, input);
-        }
-        self.drop_empty_filters();
-    }
-
-    /// Per-filter cross-row-group feedback slice.
-    fn filters(&self) -> &[FilterFeedback] {
-        &self.filters
-    }
-
-    /// Computes the initial adaptive filter order for a new row group using
-    /// cross-row-group feedback and `cold_keys`.
-    pub(crate) fn rank_filters(&self, cold_keys: &[ColdFilterKey]) -> Vec<usize> {
-        if !self.filters.is_empty() && self.filters.len() != cold_keys.len() {
-            return rank_adaptive_filters(cold_keys, &[]);
-        }
-        rank_adaptive_filters(cold_keys, &self.filters)
-    }
-}
-
-/// Clamps finite ratios into `0.0..=1.0`, discarding non-finite values.
-fn sanitize_ratio(v: Option<f64>) -> Option<f64> {
-    v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0))
-}
-
-/// Folds finite `sample` (clamped to `0.0..=1.0`) into the exponentially
-/// weighted average `avg` with weight one half, starting from the first
-/// sample.
-fn ewma(avg: &mut Option<f64>, sample: f64) {
-    if !sample.is_finite() {
-        return;
-    }
-    let sample = sample.clamp(0.0, 1.0);
-    let prev = sanitize_ratio(*avg);
-    *avg = Some(prev.map_or(sample, |p| 0.5 * p + 0.5 * sample));
-}
-
-#[cfg(test)]
-impl AdaptiveFeedback {
-    /// Constructs a raw snapshot (including potentially invalid floats) for
-    /// unit-testing sanitization and merge invariants.
-    pub(crate) fn from_raw_parts_for_test(
-        survival_ratio: Option<f64>,
-        row_group_hit_rate: Option<f64>,
-        filters: Vec<(f64, f64, f64, f64)>,
-        dynamic_generations: Vec<Option<u64>>,
-    ) -> Self {
-        Self {
-            survival_ratio,
-            row_group_hit_rate,
-            filters: filters
-                .into_iter()
-                .map(
-                    |(rows_in, rows_dropped, rows_scanned, run_nanos)| FilterFeedback {
-                        rows_in,
-                        rows_dropped,
-                        rows_scanned,
-                        run_nanos,
-                    },
-                )
-                .collect(),
-            dynamic_generations,
-        }
-    }
 }
 
 /// Ordered chain of filters active on one [`RowGroupDecoder`](super::RowGroupDecoder).
@@ -788,7 +208,7 @@ pub(crate) struct FilterChain {
     pub(crate) bindings: Arc<[FilterBinding]>,
     /// Cold-start static ordering keys indexed by registration order (`0..n`);
     /// populated only under [`FilterOrder::Adaptive`].
-    cold_keys: Vec<ColdFilterKey>,
+    cold_keys: Vec<ColdStartKey>,
     /// Cross-row-group feedback prior indexed by registration order (`0..n`);
     /// populated only under [`FilterOrder::Adaptive`].
     prior_feedback: Vec<FilterFeedback>,
@@ -2425,7 +1845,7 @@ mod tests {
     use par1_ir::{IrColumn, IrData};
 
     use super::{
-        AdaptiveFeedback, ColdFilterKey, FilterFeedback, FilterRuntime, rank_adaptive_filters,
+        AdaptiveFeedback, ColdStartKey, FilterFeedback, FilterRuntime, rank_adaptive_filters,
         run_active_filters_on_window, run_zero_io_virtual_filters_on_window,
     };
     use crate::decode::output::OutputPlan;
@@ -2627,17 +2047,17 @@ mod tests {
         // id 1: structured virtual filter (tier 0: VirtualPred / VirtualDynamic)
         // id 2: opaque virtual callback (tier 1: VirtualColumn / pure-virtual Batch)
         let keys = [
-            ColdFilterKey {
+            ColdStartKey {
                 tier: 4,
                 compressed_bytes: 512,
                 id: 0,
             },
-            ColdFilterKey {
+            ColdStartKey {
                 tier: 0,
                 compressed_bytes: 0,
                 id: 1,
             },
-            ColdFilterKey {
+            ColdStartKey {
                 tier: 1,
                 compressed_bytes: 0,
                 id: 2,
@@ -2666,22 +2086,22 @@ mod tests {
     #[test]
     fn rank_adaptive_filters_orders_multiple_tier0_by_bucket() {
         let keys = [
-            ColdFilterKey {
+            ColdStartKey {
                 tier: 0,
                 compressed_bytes: 0,
                 id: 0,
             },
-            ColdFilterKey {
+            ColdStartKey {
                 tier: 0,
                 compressed_bytes: 0,
                 id: 1,
             },
-            ColdFilterKey {
+            ColdStartKey {
                 tier: 0,
                 compressed_bytes: 0,
                 id: 2,
             },
-            ColdFilterKey {
+            ColdStartKey {
                 tier: 4,
                 compressed_bytes: 128,
                 id: 3,

@@ -275,7 +275,7 @@ impl ScanOptions {
     /// only per-filter ordering stats and falls back to cold-start order;
     /// advancing a [`DynamicPredicateSource`](crate::DynamicPredicateSource)'s generation resets
     /// only that filter's entry.
-    pub fn with_adaptive_feedback(mut self, feedback: crate::decode::AdaptiveFeedback) -> Self {
+    pub fn with_adaptive_feedback(mut self, feedback: crate::adaptive::AdaptiveFeedback) -> Self {
         self.settings.adaptive_feedback = feedback;
         self
     }
@@ -295,7 +295,7 @@ pub(super) struct BuiltScan {
     pub(super) file: ParquetFile,
     pub(super) output_plan: OutputPlan,
     pub(super) exec: ExecSettings,
-    pub(super) adaptive_feedback: crate::decode::AdaptiveFeedback,
+    pub(super) adaptive_feedback: crate::adaptive::AdaptiveFeedback,
     pub(super) columns: Arc<[BoundColumn]>,
     pub(super) filter_plan: Option<Arc<ScanFilterPlan>>,
     pub(super) filter_bindings: Arc<[FilterBinding]>,
