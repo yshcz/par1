@@ -27,7 +27,8 @@ use par1_arrow::reader::{
 use par1_object_store::ObjectStoreReader;
 
 use crate::error::par1_to_df_error;
-use crate::reader::metadata::{object_store_io_hints, read_object_ranges_io};
+use crate::options::object_store_io_hints;
+use crate::reader::metadata::read_object_ranges_io;
 use crate::reader::metrics::{ByteProgress, Par1FileMetrics};
 use crate::reader::pruning::{Par1PruningStatistics, build_pruning_predicate};
 use crate::reader::schema::ProjectedBatchAdapter;

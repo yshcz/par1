@@ -13,8 +13,9 @@ use par1_arrow::reader::{
 use par1_format::metadata::{column_index_range, offset_index_range};
 
 use crate::error::par1_to_df_error;
+use crate::options::object_store_io_hints;
 
-use super::io::{object_store_io_hints, read_object_ranges};
+use super::io::read_object_ranges;
 
 /// Computes the tightest valid file byte span `[min_start..max_end]` covering
 /// every column index and offset index declared in `metadata`'s footer, or

@@ -6,27 +6,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result};
-use object_store::{OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta, ObjectStore};
-use par1_arrow::reader::IoHints;
+use object_store::{ObjectMeta, ObjectStore};
 use par1_format::errors::ParquetError;
 use par1_io::AsyncReadAt;
 use par1_object_store::ObjectStoreReader;
 
 use crate::error::par1_to_df_error;
-
-/// Returns [`IoHints`] tuned for DataFusion `ObjectStore` scans.
-///
-/// Matches `object_store::OBJECT_STORE_COALESCE_DEFAULT` (1 MiB coalesce gap
-/// without a percentage overread cap so small filter columns separated by
-/// sub-MiB gaps merge into one request) and disables artificial 8 MiB request
-/// splitting so contiguous row-group reads stay single-shot.
-#[must_use]
-pub(crate) fn object_store_io_hints() -> IoHints {
-    IoHints::REMOTE
-        .with_coalesce_gap(OBJECT_STORE_COALESCE_DEFAULT)
-        .with_max_coalesce_overread_percent(None)
-        .with_max_fetch(0)
-}
 
 pub(super) fn io_to_df_error(err: io::Error) -> DataFusionError {
     par1_to_df_error(ParquetError::io(err))
