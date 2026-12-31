@@ -552,6 +552,8 @@ mod reader_tests {
             ScalarValue,
             PredicateSnapshot,
         )> = None;
+        let _: fn(&ParquetFile, &ColumnSelector, &[VirtualColumn]) -> Result<ir::IrType> =
+            ParquetFile::filter_value_type;
         let _: fn(u64, Option<ValuePredicate>) -> PredicateSnapshot = PredicateSnapshot::new;
         let _: fn(PredicateSnapshot, bool) -> PredicateSnapshot =
             PredicateSnapshot::with_null_allowed;

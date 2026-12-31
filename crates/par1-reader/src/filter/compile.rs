@@ -11,9 +11,9 @@ use std::sync::Arc;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::ColumnDescriptor;
 
-use crate::filter::bind::{
-    FilterTarget, compile_pred_with_semantics, compile_virtual_pred, resolve_batch_columns,
-    resolve_filter_target,
+use crate::filter::bind::BoundTarget;
+use crate::filter::bind::target::{
+    compile_pred_with_semantics, compile_virtual_pred, resolve_batch_columns, resolve_value_target,
 };
 use crate::filter::optimize::intersect;
 use crate::filter::predicate::{
@@ -307,8 +307,10 @@ impl ScanFilterPlan {
 
         for (id, filter) in filters.iter().enumerate() {
             match filter {
-                ScanFilter::Pred(cond) => match resolve_filter_target(ctl, &cond.column)? {
-                    FilterTarget::Physical(resolved) => {
+                ScanFilter::Pred(cond) => match resolve_value_target(ctl, &cond.column)? {
+                    BoundTarget::Primitive {
+                        target: resolved, ..
+                    } => {
                         has_physical_stats_filters = true;
                         let descriptor = ctl.parquet_schema.column(resolved.leaf);
                         let pred = compile_pred_with_semantics(
@@ -324,7 +326,7 @@ impl ScanFilterPlan {
                         }
                         compiled.push(CompiledFilter::Predicate { id, pred });
                     }
-                    FilterTarget::Virtual(kind) => {
+                    BoundTarget::Virtual { kind, .. } => {
                         record_virtual(kind);
                         let pred = compile_virtual_pred(kind, &cond.predicate)?;
                         if matches!(pred.kind, VirtualPredicateKind::AlwaysFalse) {
@@ -332,9 +334,14 @@ impl ScanFilterPlan {
                         }
                         compiled.push(CompiledFilter::VirtualPredicate { id, pred });
                     }
+                    BoundTarget::Group { .. } => {
+                        unreachable!("resolve_value_target rejects group columns")
+                    }
                 },
-                ScanFilter::Dynamic(cond) => match resolve_filter_target(ctl, &cond.column)? {
-                    FilterTarget::Physical(resolved) => {
+                ScanFilter::Dynamic(cond) => match resolve_value_target(ctl, &cond.column)? {
+                    BoundTarget::Primitive {
+                        target: resolved, ..
+                    } => {
                         has_physical_stats_filters = true;
                         let descriptor = Arc::clone(&ctl.parquet_schema.columns()[resolved.leaf]);
                         compiled.push(CompiledFilter::Dynamic {
@@ -346,7 +353,7 @@ impl ScanFilterPlan {
                             semantics: cond.semantics.with_defaults(ctl.semantics),
                         });
                     }
-                    FilterTarget::Virtual(kind) => {
+                    BoundTarget::Virtual { kind, .. } => {
                         record_virtual(kind);
                         compiled.push(CompiledFilter::VirtualDynamic {
                             id,
@@ -354,26 +361,30 @@ impl ScanFilterPlan {
                             source: Arc::clone(&cond.source),
                         });
                     }
-                },
-                ScanFilter::Column { column, filter } => {
-                    match resolve_filter_target(ctl, column)? {
-                        FilterTarget::Physical(target) => {
-                            compiled.push(CompiledFilter::Column {
-                                id,
-                                target,
-                                filter: Arc::clone(filter),
-                            });
-                        }
-                        FilterTarget::Virtual(kind) => {
-                            record_virtual(kind);
-                            compiled.push(CompiledFilter::VirtualColumn {
-                                id,
-                                target: kind,
-                                filter: Arc::clone(filter),
-                            });
-                        }
+                    BoundTarget::Group { .. } => {
+                        unreachable!("resolve_value_target rejects group columns")
                     }
-                }
+                },
+                ScanFilter::Column { column, filter } => match resolve_value_target(ctl, column)? {
+                    BoundTarget::Primitive { target, .. } => {
+                        compiled.push(CompiledFilter::Column {
+                            id,
+                            target,
+                            filter: Arc::clone(filter),
+                        });
+                    }
+                    BoundTarget::Virtual { kind, .. } => {
+                        record_virtual(kind);
+                        compiled.push(CompiledFilter::VirtualColumn {
+                            id,
+                            target: kind,
+                            filter: Arc::clone(filter),
+                        });
+                    }
+                    BoundTarget::Group { .. } => {
+                        unreachable!("resolve_value_target rejects group columns")
+                    }
+                },
                 ScanFilter::Batch { columns, filter } => {
                     let columns = resolve_batch_columns(ctl, columns)?;
                     for &kind in &columns.virtual_cols {

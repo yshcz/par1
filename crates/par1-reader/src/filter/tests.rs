@@ -17,7 +17,9 @@ use par1_ir::schema::{DictKey, FieldMatching, IrField, IrSchema, IrType, TimeUni
 use par1_ir::values::Utf8Values;
 use par1_ir::{BitBuf, IrBatch, IrColumn, Validity};
 
-use super::bind::{compile_pred, compile_pred_with_semantics, find_struct_leaf, resolve_target};
+use super::bind::target::{
+    compile_pred, compile_pred_with_semantics, find_struct_leaf, resolve_target,
+};
 use super::compile::{CompiledFilter, ScanFilterPlan};
 use super::eval::materialized::{filter_column, run_batch_filter, run_column_filter, struct_leaf};
 use super::predicate::{

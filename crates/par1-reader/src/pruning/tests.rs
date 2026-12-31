@@ -6494,7 +6494,7 @@ fn nullable_corrupt_null_and_nan_counts_fail_closed() {
 fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
     use super::trust::{ResolvedStats, StatValueRef};
     use crate::file::footer::RowGroupChunkCache;
-    use crate::filter::bind::{compile_pred_with_semantics, resolve_target};
+    use crate::filter::bind::target::{compile_pred_with_semantics, resolve_target};
     use par1_format::bloom_filter::Sbbf;
     use par1_kernel::bloom::hash_bytes;
 

@@ -16,6 +16,7 @@ use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrField, IrSchema, IrType, ParquetField, ParquetFieldKind};
 
 use super::scalar::bind_predicate;
+use super::{BoundTarget, ColumnUse, FilterBinder};
 use crate::filter::predicate::{
     BytesPredicate, Comparison, CompileContext, PhysicalPredicate, PhysicalPredicateKind,
     PhysicalTarget, PruningCapabilities, ResolvedBatchColumns, TypedPredicate, VirtualPredicate,
@@ -26,16 +27,6 @@ use crate::settings::{
     Columns, PredicateSemantics, ResolvedColumns, VirtualColumn, VirtualColumnKind, match_steps,
     read_leaves, resolve_columns,
 };
-
-/// Resolved target of a single-column filter: either a physical Parquet leaf
-/// column or a synthesized virtual column.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FilterTarget {
-    /// Physical non-repeated leaf column (`max_rep_level == 0`).
-    Physical(PhysicalTarget),
-    /// Synthesized virtual column (`Int64`, always non-null).
-    Virtual(VirtualColumnKind),
-}
 
 /// Deduplication key for virtual columns selected in a
 /// [`ScanFilter::Batch`](crate::filter::ScanFilter::Batch).
@@ -49,212 +40,16 @@ enum BatchVirtualKey {
     ExplicitRowGroupIndex,
 }
 
-/// Resolves `target` against `ctl` to either a physical leaf or a virtual
-/// column, rejecting missing/ambiguous targets and repeated leaves
+/// Resolves `target` against `ctl` to either a physical non-repeated leaf
+/// ([`BoundTarget::Primitive`]) or a virtual column ([`BoundTarget::Virtual`]),
+/// rejecting missing/ambiguous targets, group columns, and repeated leaves
 /// (`max_rep_level > 0`) with
 /// [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput).
-pub(crate) fn resolve_filter_target(
+pub(crate) fn resolve_value_target(
     ctl: &CompileContext<'_>,
     target: &ColumnSelector,
-) -> Result<FilterTarget> {
-    match target {
-        ColumnSelector::RowNumber => {
-            return Ok(FilterTarget::Virtual(VirtualColumnKind::RowNumber {
-                offset: 0,
-            }));
-        }
-        ColumnSelector::RowGroupIndex => {
-            return Ok(FilterTarget::Virtual(VirtualColumnKind::RowGroupIndex));
-        }
-        _ => {}
-    }
-
-    let mapping = ctl.mapping;
-    let leaf = match target {
-        ColumnSelector::Leaf(idx) => {
-            if mapping.field_for_leaf(*idx).is_none() {
-                return Err(ParquetError::invalid_input_fmt(format_args!(
-                    "Filter target leaf {idx} is not in the output schema (of {} Parquet leaves)",
-                    mapping.num_parquet_leaves()
-                )));
-            }
-            *idx
-        }
-        ColumnSelector::Name(name) => {
-            let mut flat_matches = Vec::new();
-            let mut nested_match = false;
-            for field in mapping.fields() {
-                if field.field().name() == name {
-                    match field.kind() {
-                        ParquetFieldKind::Primitive { leaf } => flat_matches.push(*leaf),
-                        _ => nested_match = true,
-                    }
-                }
-            }
-            let phys_matched = !flat_matches.is_empty() || nested_match;
-            if let Some(v_idx) =
-                resolve_unique_virtual_name(ctl.virtual_columns, name, phys_matched)?
-            {
-                return Ok(FilterTarget::Virtual(ctl.virtual_columns[v_idx].kind()));
-            }
-            match flat_matches.as_slice() {
-                [leaf] => *leaf,
-                [] if nested_match => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Filter target column {name:?} is a nested column; use ColumnSelector::Path \
-                         for struct leaves or ScanFilter::Batch for List/Map columns"
-                    )));
-                }
-                [] => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "The schema has no flat column named {name:?}"
-                    )));
-                }
-                _ => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Filter target column name {name:?} is ambiguous ({} matching columns)",
-                        flat_matches.len()
-                    )));
-                }
-            }
-        }
-        ColumnSelector::Path(path) => {
-            let parts: Vec<&str> = path.iter().map(String::as_str).collect();
-            let candidates: Vec<usize> = mapping
-                .leaves_for_path(&parts)
-                .into_iter()
-                .filter(|&leaf| mapping.root_for_leaf(leaf).is_some())
-                .collect();
-            let exact: Vec<usize> = candidates
-                .iter()
-                .copied()
-                .filter(|&leaf| ctl.parquet_schema.column(leaf).path().parts() == parts.as_slice())
-                .collect();
-            match exact.as_slice() {
-                [leaf] => *leaf,
-                [] if !candidates.is_empty() => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Filter target path {path:?} names a group, not a leaf column"
-                    )));
-                }
-                [] => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "The schema has no leaf column at path {path:?}"
-                    )));
-                }
-                _ => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Filter target path {path:?} is ambiguous ({} matching leaves)",
-                        exact.len()
-                    )));
-                }
-            }
-        }
-        ColumnSelector::FieldId(id) => {
-            let candidates: Vec<usize> = mapping
-                .leaves_for_field_id(*id)
-                .into_iter()
-                .filter(|&leaf| mapping.root_for_leaf(leaf).is_some())
-                .collect();
-            let exact: Vec<usize> = candidates
-                .iter()
-                .copied()
-                .filter(|&leaf| ctl.parquet_schema.column(leaf).primitive().field_id() == Some(*id))
-                .collect();
-            match exact.as_slice() {
-                [leaf] => *leaf,
-                [] if !candidates.is_empty() => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Filter target field_id {id} names a group, not a leaf column"
-                    )));
-                }
-                [] => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "The schema has no leaf column with field_id {id}"
-                    )));
-                }
-                _ => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Filter target field_id {id} is ambiguous ({} matching leaves)",
-                        exact.len()
-                    )));
-                }
-            }
-        }
-        ColumnSelector::Steps(steps) => {
-            if steps.is_empty() {
-                return Err(ParquetError::invalid_input(
-                    "Filter target steps cannot be empty",
-                ));
-            }
-            let matched = match_steps(mapping.fields(), steps);
-            let mut leaves = Vec::new();
-            let mut group_matches = 0usize;
-            for node in matched {
-                match node.kind() {
-                    ParquetFieldKind::Primitive { leaf }
-                        if mapping.root_for_leaf(*leaf).is_some() =>
-                    {
-                        leaves.push(*leaf);
-                    }
-                    ParquetFieldKind::Primitive { .. } => {}
-                    _ => group_matches += 1,
-                }
-            }
-            match (leaves.as_slice(), group_matches) {
-                ([leaf], 0) => *leaf,
-                ([], g) if g > 0 => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Filter target steps {steps:?} names a group, not a leaf column"
-                    )));
-                }
-                ([], 0) => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "The schema has no leaf column at steps {steps:?}"
-                    )));
-                }
-                (ls, g) => {
-                    return Err(ParquetError::invalid_input_fmt(format_args!(
-                        "Filter target steps {steps:?} is ambiguous ({} matching nodes: {} leaf, {g} group)",
-                        ls.len() + g,
-                        ls.len()
-                    )));
-                }
-            }
-        }
-        ColumnSelector::RowNumber | ColumnSelector::RowGroupIndex => unreachable!(),
-        _ => return crate::nyi(format_args!("ColumnSelector variant {target:?}")),
-    };
-
-    let descriptor = ctl.parquet_schema.column(leaf);
-    if descriptor.max_rep_level() > 0 {
-        return Err(ParquetError::invalid_input_fmt(format_args!(
-            "Single-column filter cannot target repeated leaf '{}' (max_rep_level = {}); \
-             use ScanFilter::Batch over the assembled List/Map column instead",
-            descriptor.path(),
-            descriptor.max_rep_level()
-        )));
-    }
-
-    let root_index = mapping.root_for_leaf(leaf).ok_or_else(|| {
-        ParquetError::invalid_input_fmt(format_args!(
-            "Leaf column {leaf} is not in the output schema"
-        ))
-    })?;
-    let root_field = &mapping.fields()[root_index];
-    let leaf_field = find_struct_leaf(root_field, leaf, &mut Vec::new()).ok_or_else(|| {
-        ParquetError::invalid_input_fmt(format_args!(
-            "Single-column filter cannot target leaf '{}' inside a List/Map; \
-             use ScanFilter::Batch over the assembled column instead",
-            descriptor.path()
-        ))
-    })?;
-
-    Ok(FilterTarget::Physical(PhysicalTarget {
-        leaf,
-        data_type: leaf_field.data_type().clone(),
-        lossy: leaf_field.lossy(),
-    }))
+) -> Result<BoundTarget> {
+    FilterBinder::from_ctl(ctl).bind(target, ColumnUse::Value)
 }
 
 /// Test-only helper resolving a physical single-column target directly.
@@ -263,11 +58,14 @@ pub(crate) fn resolve_target(
     ctl: &CompileContext<'_>,
     target: &ColumnSelector,
 ) -> Result<PhysicalTarget> {
-    match resolve_filter_target(ctl, target)? {
-        FilterTarget::Physical(resolved) => Ok(resolved),
-        FilterTarget::Virtual(kind) => Err(ParquetError::invalid_input_fmt(format_args!(
+    match resolve_value_target(ctl, target)? {
+        BoundTarget::Primitive { target, .. } => Ok(target),
+        BoundTarget::Virtual { kind, .. } => Err(ParquetError::invalid_input_fmt(format_args!(
             "Expected physical filter target, resolved virtual column {kind:?}"
         ))),
+        BoundTarget::Group { .. } => {
+            unreachable!("ColumnUse::Value never binds a group column")
+        }
     }
 }
 
@@ -308,7 +106,7 @@ pub(crate) fn compile_virtual_pred(
     Ok(VirtualPredicate { target, kind })
 }
 
-/// Resolves `columns` for a [`ScanFilter::Batch`](crate::filter::ScanFilter::Batch)
+/// Resolves `columns` for a [`ScanFilter::Batch`](super::super::ScanFilter::Batch)
 /// hook with virtual-column awareness: physical columns appear first in
 /// file/output schema order, followed by deduplicated virtual columns in
 /// first-appearance selection order.
@@ -503,7 +301,7 @@ pub(crate) fn resolve_batch_columns(
 
 /// Resolves a unique registered virtual column matching `name`, validating its
 /// `Int64` type and rejecting physical/virtual or duplicate-virtual ambiguity.
-fn resolve_unique_virtual_name(
+pub(crate) fn resolve_unique_virtual_name(
     virtual_columns: &[VirtualColumn],
     name: &str,
     phys_matched: bool,
@@ -766,7 +564,7 @@ fn compute_caps(
         && typed.point_count().is_some()
         && !typed.has_nan_point();
 
-    // ValuePredicate-specific restrictions on byte predicates.
+    // Predicate-specific restrictions on byte predicates.
     if let TypedPredicate::Bytes(bp) = typed {
         match bp {
             // Byte statistics and Bloom filters describe the original bytes.
