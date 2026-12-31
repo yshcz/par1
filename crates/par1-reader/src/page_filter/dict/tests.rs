@@ -15,7 +15,7 @@ use par1_ir::buffer::IrBuf;
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, IrColumn, IrData};
 
-use super::super::{DictFilterMode, FilterStep};
+use super::super::{DictFilterMode, PageFilterOutcome};
 use super::{filter_dict_rows, retained_dictionary_bytes};
 use crate::leaf::FlatLeaf;
 use crate::page::{PageBuffer, Pages};
@@ -184,7 +184,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             &mut never_eval,
         )
         .unwrap(),
-        FilterStep::Fallback
+        PageFilterOutcome::Fallback
     ));
     assert!(rejected.core().stream.dictionary.header().is_some());
     assert!(rejected.core().stream.dictionary.filter_state().is_none());
@@ -228,7 +228,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         &mut |dict| eval(dict, 20),
     )
     .unwrap();
-    assert!(matches!(out0, FilterStep::Consumed(ref m) if m.count_set() == 2));
+    assert!(matches!(out0, PageFilterOutcome::Consumed(ref m) if m.count_set() == 2));
     assert_eq!(eval_calls.get(), 1);
     let state = filtered.core().stream.dictionary.filter_state().unwrap();
     assert!(state.body.is_some());
@@ -249,7 +249,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             &mut never_eval,
         )
         .unwrap(),
-        FilterStep::Fallback
+        PageFilterOutcome::Fallback
     ));
     assert_eq!(
         filtered
@@ -273,7 +273,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
         &mut never_eval,
     )
     .unwrap();
-    assert!(matches!(out1, FilterStep::Consumed(ref m) if m.count_set() == 2));
+    assert!(matches!(out1, PageFilterOutcome::Consumed(ref m) if m.count_set() == 2));
 
     // Repeat the miss on the next page and compare ordinary fallback
     // rows with the same rows from the unfiltered decode.
@@ -289,7 +289,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
             &mut never_eval,
         )
         .unwrap(),
-        FilterStep::Fallback
+        PageFilterOutcome::Fallback
     ));
     assert_eq!(
         to_arrow(filtered.read_rows(2).unwrap()).to_data(),
@@ -322,7 +322,7 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
     .unwrap();
     assert!(matches!(
         out2,
-        FilterStep::Selected { ref values, ref mask }
+        PageFilterOutcome::Selected { ref values, ref mask }
         if values.len() == 2 && mask.count_set() == 2
     ));
     assert_eq!(eval_calls.get(), 2);
@@ -730,7 +730,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
         },
     )
     .unwrap();
-    let FilterStep::Consumed(mask) = outcome else {
+    let PageFilterOutcome::Consumed(mask) = outcome else {
         panic!("expected Evaluated");
     };
     assert_eq!(mask.len(), 128);
@@ -1095,7 +1095,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
             &mut never_eval,
         )
         .unwrap(),
-        FilterStep::Fallback
+        PageFilterOutcome::Fallback
     ));
 
     // Normal budget evaluates 16 active rows on 20_005-entry dictionary without
@@ -1112,7 +1112,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
         &mut never_eval,
     )
     .unwrap();
-    let FilterStep::Consumed(mask1) = out1 else {
+    let PageFilterOutcome::Consumed(mask1) = out1 else {
         panic!("expected Evaluated on large raw-bytes dictionary");
     };
     assert_eq!(mask1.len(), 16);
@@ -1133,7 +1133,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
         &mut never_eval,
     )
     .unwrap();
-    let FilterStep::Consumed(mask2) = out2 else {
+    let PageFilterOutcome::Consumed(mask2) = out2 else {
         panic!("expected Evaluated for second raw-bytes predicate");
     };
     assert_eq!(mask2.len(), 16);
@@ -1198,7 +1198,7 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
         },
     )
     .unwrap();
-    let FilterStep::Consumed(mask3) = out3 else {
+    let PageFilterOutcome::Consumed(mask3) = out3 else {
         panic!("expected Evaluated after lazy materialization");
     };
     assert_eq!(eval_calls.get(), 1);
@@ -1268,7 +1268,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
         },
     )
     .unwrap();
-    let FilterStep::Consumed(mask) = out else {
+    let PageFilterOutcome::Consumed(mask) = out else {
         panic!("expected Evaluated via lossy fallback");
     };
     let got: Vec<bool> = (0..keys.len()).map(|i| mask.mask().is_valid(i)).collect();
@@ -1400,7 +1400,7 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
             &mut no_entry_matches,
         )
         .unwrap();
-        let FilterStep::Consumed(mask) = step else {
+        let PageFilterOutcome::Consumed(mask) = step else {
             panic!("claimed_nulls={claimed_nulls}: expected Consumed");
         };
         let got: Vec<bool> = (0..4).map(|i| mask.mask().is_valid(i)).collect();
@@ -1425,7 +1425,7 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
             &mut no_entry_matches,
         )
         .unwrap();
-        let FilterStep::Consumed(mask) = step else {
+        let PageFilterOutcome::Consumed(mask) = step else {
             panic!("claimed_nulls={claimed_nulls}: expected Consumed on sparse sel");
         };
         let got: Vec<bool> = (0..4).map(|i| mask.mask().is_valid(i)).collect();
@@ -1445,7 +1445,7 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
             &mut no_entry_matches,
         )
         .unwrap();
-        let FilterStep::Selected { mask, values } = step else {
+        let PageFilterOutcome::Selected { mask, values } = step else {
             panic!("claimed_nulls={claimed_nulls}: expected Selected");
         };
         let got: Vec<bool> = (0..4).map(|i| mask.mask().is_valid(i)).collect();
@@ -1466,7 +1466,7 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
             &mut no_entry_matches,
         )
         .unwrap();
-        let FilterStep::Peeked(mask) = step else {
+        let PageFilterOutcome::Peeked(mask) = step else {
             panic!("claimed_nulls={claimed_nulls}: expected Peeked");
         };
         let got: Vec<bool> = (0..4).map(|i| mask.mask().is_valid(i)).collect();
@@ -1486,7 +1486,7 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
             &mut no_entry_matches,
         )
         .unwrap();
-        assert!(matches!(step, FilterStep::Fallback));
+        assert!(matches!(step, PageFilterOutcome::Fallback));
         let col = leaf.read_rows(4).unwrap();
         assert_eq!(col.len(), 4);
         assert_eq!(col.null_count(), 2);
@@ -1521,12 +1521,12 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
             )
             .unwrap();
             match (mode, step) {
-                (DictFilterMode::Select, FilterStep::Selected { mask, values }) => {
+                (DictFilterMode::Select, PageFilterOutcome::Selected { mask, values }) => {
                     assert_eq!(mask.len(), 2);
                     assert_eq!(mask.count_set(), 0);
                     assert_eq!(values.len(), 0);
                 }
-                (_, FilterStep::Consumed(mask)) => {
+                (_, PageFilterOutcome::Consumed(mask)) => {
                     assert_eq!(mask.len(), 2);
                     assert_eq!(mask.count_set(), 0);
                 }
@@ -1699,7 +1699,7 @@ fn dict_dynamic_generation_evicts_prior_mask_within_tight_budget() {
         &mut |dict| eval(dict, 20),
     )
     .unwrap();
-    assert!(matches!(out0, FilterStep::Consumed(ref m) if m.count_set() == 2));
+    assert!(matches!(out0, PageFilterOutcome::Consumed(ref m) if m.count_set() == 2));
     assert_eq!(eval_calls.get(), 1);
     assert_eq!(
         leaf.core()
@@ -1725,7 +1725,7 @@ fn dict_dynamic_generation_evicts_prior_mask_within_tight_budget() {
         &mut |dict| eval(dict, 30),
     )
     .unwrap();
-    assert!(matches!(out1, FilterStep::Consumed(ref m) if m.count_set() == 0));
+    assert!(matches!(out1, PageFilterOutcome::Consumed(ref m) if m.count_set() == 0));
     assert_eq!(eval_calls.get(), 2);
     let state = leaf.core().stream.dictionary.filter_state().unwrap();
     assert_eq!(state.cache.len(), 1);
@@ -1744,7 +1744,7 @@ fn dict_dynamic_generation_evicts_prior_mask_within_tight_budget() {
         &mut |dict| eval(dict, 30),
     )
     .unwrap();
-    assert!(matches!(out2, FilterStep::Consumed(ref m) if m.count_set() == 2));
+    assert!(matches!(out2, PageFilterOutcome::Consumed(ref m) if m.count_set() == 2));
     assert_eq!(eval_calls.get(), 3);
     assert_eq!(
         leaf.core()
@@ -1771,7 +1771,7 @@ fn dict_dynamic_generation_evicts_prior_mask_within_tight_budget() {
             &mut never_eval,
         )
         .unwrap(),
-        FilterStep::Fallback
+        PageFilterOutcome::Fallback
     ));
 
     // Re-running generation 2 of filter 0 hits the cached mask without
@@ -1787,6 +1787,6 @@ fn dict_dynamic_generation_evicts_prior_mask_within_tight_budget() {
         &mut never_eval,
     )
     .unwrap();
-    assert!(matches!(out3, FilterStep::Consumed(ref m) if m.count_set() == 2));
+    assert!(matches!(out3, PageFilterOutcome::Consumed(ref m) if m.count_set() == 2));
     assert_eq!(eval_calls.get(), 3);
 }

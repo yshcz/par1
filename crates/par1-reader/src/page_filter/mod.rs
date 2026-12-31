@@ -57,10 +57,10 @@ pub(crate) enum DictFilterMode {
     /// Match keys directly without materializing values (exclusive filter-only).
     Consume,
     /// Bypass whole zero-match pages; on matching pages match cloned cursors
-    /// and return [`FilterStep::Peeked`] without advancing the column cursor.
+    /// and return [`PageFilterOutcome::Peeked`] without advancing the column cursor.
     Peek,
     /// Bypass whole zero-match pages; on matching pages match keys and gather
-    /// only passing values in one pass ([`FilterStep::Selected`]), downgrading
+    /// only passing values in one pass ([`PageFilterOutcome::Selected`]), downgrading
     /// to [`Self::Peek`] when the decoder lacks fused selection.
     Select,
 }
@@ -69,7 +69,7 @@ pub(crate) enum DictFilterMode {
 ///
 /// Mirrors [`MaskedStep`](crate::value::MaskedStep): each variant states both
 /// the resulting pass mask and how the decoder's cursor moved.
-pub(crate) enum FilterStep {
+pub(crate) enum PageFilterOutcome {
     /// Consumed `mask.len()` rows (cursor advanced) without materializing values.
     Consumed(BitBuf),
     /// Matched `mask.len()` rows without advancing the cursor or building
@@ -83,9 +83,9 @@ pub(crate) enum FilterStep {
     Fallback,
 }
 
-/// Dictionary-cache offload parameters shared by [`PredFilterCtl`] and
+/// Dictionary-cache offload parameters shared by [`PageFilterRequest`] and
 /// [`filter_dict_hook`].
-pub(crate) struct DictFilterCtl<'a> {
+pub(crate) struct DictFilterOptions<'a> {
     pub(crate) mode: DictFilterMode,
     pub(crate) key: &'a DictCacheKey,
     pub(crate) budget_bytes: usize,
@@ -93,7 +93,7 @@ pub(crate) struct DictFilterCtl<'a> {
 
 /// Control block for offloading a compiled single-column predicate onto a
 /// [`FlatLeafDecoder`].
-pub(crate) struct PredFilterCtl<'a> {
+pub(crate) struct PageFilterRequest<'a> {
     /// Active window selection.
     pub(crate) sel: &'a WindowSelection,
     /// Normalized compiled predicate to match.
@@ -104,17 +104,17 @@ pub(crate) struct PredFilterCtl<'a> {
     /// Optional dictionary-cache offload parameters (`None` disables dictionary
     /// offload, e.g. for nullability-only predicates or when dictionary pruning
     /// is off).
-    pub(crate) dict: Option<DictFilterCtl<'a>>,
+    pub(crate) dict: Option<DictFilterOptions<'a>>,
 }
 
 /// Offloads a compiled single-column predicate onto `decoder`'s page stream,
 /// trying nullability, dictionary mask caching, `PLAIN` byte-array, and
-/// `PLAIN` fixed-width paths in order before returning [`FilterStep::Fallback`].
+/// `PLAIN` fixed-width paths in order before returning [`PageFilterOutcome::Fallback`].
 pub(crate) fn filter_pred(
     decoder: &mut FlatLeafDecoder,
-    ctl: &PredFilterCtl<'_>,
+    ctl: &PageFilterRequest<'_>,
     match_dict: &mut dyn FnMut(&IrColumn) -> Result<BitBuf>,
-) -> Result<FilterStep> {
+) -> Result<PageFilterOutcome> {
     let physical = decoder.physical_type();
     let utf8 = decoder.utf8_mode();
     let plain_bytes = plain_bytes_mode(physical, decoder.data_type(), utf8);
@@ -125,15 +125,15 @@ pub(crate) fn filter_pred(
         let core = leaf.core_mut();
         let (pred, null_allowed) = match ctl.pred {
             PhysicalPredicateKind::AlwaysTrue | PhysicalPredicateKind::AlwaysFalse => {
-                return Ok(FilterStep::Fallback);
+                return Ok(PageFilterOutcome::Fallback);
             }
             PhysicalPredicateKind::IsNull | PhysicalPredicateKind::IsNotNull => {
                 if ctl.exclusive_filter_only {
                     let keep_nulls = matches!(ctl.pred, PhysicalPredicateKind::IsNull);
                     let mask = filter_nulls_rows(core, ctl.sel.len(), keep_nulls)?;
-                    return Ok(FilterStep::Consumed(mask));
+                    return Ok(PageFilterOutcome::Consumed(mask));
                 }
-                return Ok(FilterStep::Fallback);
+                return Ok(PageFilterOutcome::Fallback);
             }
             PhysicalPredicateKind::Value { pred, null_allowed } => (pred, *null_allowed),
         };
@@ -153,7 +153,7 @@ pub(crate) fn filter_pred(
                 raw_bytes,
                 match_dict,
             )?;
-            if !matches!(step, FilterStep::Fallback) {
+            if !matches!(step, PageFilterOutcome::Fallback) {
                 return Ok(step);
             }
         }
@@ -171,7 +171,7 @@ pub(crate) fn filter_pred(
             return filter_fixed_rows(core, ctl.sel, kind, pred, null_allowed, mode);
         }
 
-        Ok(FilterStep::Fallback)
+        Ok(PageFilterOutcome::Fallback)
     })
 }
 
@@ -180,10 +180,10 @@ pub(crate) fn filter_pred(
 pub(crate) fn filter_dict_hook(
     decoder: &mut FlatLeafDecoder,
     sel: &WindowSelection,
-    dict: &DictFilterCtl<'_>,
+    dict: &DictFilterOptions<'_>,
     passes_null: bool,
     match_dict: &mut dyn FnMut(&IrColumn) -> Result<BitBuf>,
-) -> Result<FilterStep> {
+) -> Result<PageFilterOutcome> {
     decoder.run_guarded(|leaf| {
         filter_dict_rows(
             leaf.core_mut(),

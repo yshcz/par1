@@ -27,7 +27,7 @@ mod tests;
 use par1_format::errors::Result;
 use par1_ir::bitmap::BitBuilder;
 
-use super::{FilterMode, FilterStep, filter_plain_rows};
+use super::{FilterMode, PageFilterOutcome, filter_plain_rows};
 use crate::filter::predicate::BytesPredicate;
 use crate::leaf::LeafCore;
 use crate::leaf::slot::{
@@ -378,7 +378,7 @@ fn filter_loaded_page(
 /// Matches a byte-array predicate `pred` on active rows of `sel` while their
 /// pages are `PLAIN`, consuming the matched prefix.
 ///
-/// Returns [`FilterStep::Fallback`] (consuming zero rows) when the next page is
+/// Returns [`PageFilterOutcome::Fallback`] (consuming zero rows) when the next page is
 /// not `PLAIN` (or, for [`FilterMode::Select`], the column is not read as
 /// views).
 pub(crate) fn filter_bytes_rows(
@@ -388,7 +388,7 @@ pub(crate) fn filter_bytes_rows(
     null_allowed: bool,
     utf8: bool,
     mode: FilterMode,
-) -> Result<FilterStep> {
+) -> Result<PageFilterOutcome> {
     let cfg = PlainFilterCtl::new(pred, null_allowed, utf8, mode);
     if let Some(views) = core.values.as_views() {
         assert_eq!(
@@ -397,7 +397,7 @@ pub(crate) fn filter_bytes_rows(
             "filter_bytes_rows UTF-8 mode disagrees with Views policy"
         );
     } else if cfg.select() {
-        return Ok(FilterStep::Fallback);
+        return Ok(PageFilterOutcome::Fallback);
     }
     debug_assert_eq!(core.batch.len(), 0, "no read in progress");
     let has_sel_mask = sel.as_mask_slice().is_some();
@@ -473,10 +473,10 @@ pub(crate) fn filter_bytes_rows(
         }
     })?
     else {
-        return Ok(FilterStep::Fallback);
+        return Ok(PageFilterOutcome::Fallback);
     };
     if !cfg.select() {
-        return Ok(FilterStep::Consumed(mask));
+        return Ok(PageFilterOutcome::Consumed(mask));
     }
     let values = if empty_sel {
         core.values.finish_ir(None)?
@@ -487,7 +487,7 @@ pub(crate) fn filter_bytes_rows(
         debug_assert_eq!(col.len(), len);
         col
     };
-    Ok(FilterStep::Selected {
+    Ok(PageFilterOutcome::Selected {
         mask,
         values: Box::new(values),
     })

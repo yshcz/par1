@@ -18,7 +18,8 @@ use crate::filter::eval::materialized::{filter_column, struct_leaf};
 use crate::filter::predicate::{PhysicalPredicate, PhysicalPredicateKind};
 use crate::leaf::FlatLeafDecoder;
 use crate::page_filter::{
-    DictCacheKey, DictFilterCtl, DictFilterMode, FilterStep, PredFilterCtl, filter_pred,
+    DictCacheKey, DictFilterMode, DictFilterOptions, PageFilterOutcome, PageFilterRequest,
+    filter_pred,
 };
 use crate::selection::WindowSelection;
 
@@ -37,26 +38,26 @@ pub(super) struct ColumnFilterSpec<'a> {
     pub(super) select_denom: usize,
 }
 
-/// Commits a page-level [`FilterStep`] onto `win`, splitting any short-read
+/// Commits a page-level [`PageFilterOutcome`] onto `win`, splitting any short-read
 /// tail, narrowing `win.sel`, updating `win.columns[spec.col_idx]` and
 /// view-sharing flags, and recording filter metrics. Returns `Ok(false)` on
-/// [`FilterStep::Fallback`].
+/// [`PageFilterOutcome::Fallback`].
 fn apply_filter_step(
     stats: &mut FilterRecorder,
     state: &mut DecodeState,
     win: &mut RowWindow,
     spec: &ColumnFilterSpec<'_>,
-    step: FilterStep,
+    step: PageFilterOutcome,
     rows_scanned_all: bool,
     start: Instant,
 ) -> Result<bool> {
     let col_idx = spec.col_idx;
     let want = win.sel.len();
     let (mask, values, peeked) = match step {
-        FilterStep::Fallback => return Ok(false),
-        FilterStep::Consumed(mask) => (mask, None, false),
-        FilterStep::Peeked(mask) => (mask, None, true),
-        FilterStep::Selected { mask, values } => (mask, Some(*values), false),
+        PageFilterOutcome::Fallback => return Ok(false),
+        PageFilterOutcome::Consumed(mask) => (mask, None, false),
+        PageFilterOutcome::Peeked(mask) => (mask, None, true),
+        PageFilterOutcome::Selected { mask, values } => (mask, Some(*values), false),
     };
     if mask.is_empty() {
         return Err(chunk_ended(&state.columns[col_idx], state.row_group));
@@ -115,9 +116,9 @@ pub(super) fn run_single_column_filter(
         &mut FlatLeafDecoder,
         &IrType,
         &WindowSelection,
-        Option<DictFilterCtl<'_>>,
+        Option<DictFilterOptions<'_>>,
         bool,
-    ) -> Result<(FilterStep, bool)>,
+    ) -> Result<(PageFilterOutcome, bool)>,
     match_selected: impl FnOnce(&IrColumn) -> Result<BitBuf>,
     match_dense: impl FnOnce(&IrColumn, &WindowSelection) -> Result<(BitBuf, bool, u64)>,
 ) -> Result<()> {
@@ -137,7 +138,7 @@ pub(super) fn run_single_column_filter(
             target_type: col_ty.clone(),
             generation: spec.dict_generation,
         });
-        let dict = dict_key.as_ref().map(|key| DictFilterCtl {
+        let dict = dict_key.as_ref().map(|key| DictFilterOptions {
             mode: choose_dict_filter_mode(stats, chain, col_ty, win, &spec, exclusive_filter_only),
             key,
             budget_bytes: state.dict_filter_budget,
@@ -253,7 +254,7 @@ pub(super) fn run_compiled_pred_filter(
         // Try page-level offload (Null -> Dict -> PLAIN bytes -> PLAIN fixed)
         // before decoding values into a window column.
         |decoder, _col_ty, sel, dict, exclusive_filter_only| {
-            let ctl = PredFilterCtl {
+            let ctl = PageFilterRequest {
                 sel,
                 pred: &compiled.kind,
                 exclusive_filter_only,
@@ -262,7 +263,10 @@ pub(super) fn run_compiled_pred_filter(
             let step = filter_pred(decoder, &ctl, &mut |dict_col| {
                 filter_column(dict_col, None, compiled)
             })?;
-            let rows_scanned_all = matches!(step, FilterStep::Consumed(_) | FilterStep::Peeked(_));
+            let rows_scanned_all = matches!(
+                step,
+                PageFilterOutcome::Consumed(_) | PageFilterOutcome::Peeked(_)
+            );
             Ok((step, rows_scanned_all))
         },
         |arr| filter_column(arr, None, compiled),

@@ -1137,8 +1137,8 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
 
     use crate::filter::predicate::{BytesPredicate, OrdPredicate, TypedPredicate};
     use crate::page_filter::{
-        DictCacheKey, DictFilterMode, FilterMode, FilterStep, PlainFixedKind, filter_bytes_rows,
-        filter_dict_rows, filter_fixed_rows, filter_nulls_rows,
+        DictCacheKey, DictFilterMode, FilterMode, PageFilterOutcome, PlainFixedKind,
+        filter_bytes_rows, filter_dict_rows, filter_fixed_rows, filter_nulls_rows,
     };
 
     /// Packs `levels` MSB-first into deprecated Parquet v1 `BIT_PACKED` bytes.
@@ -1345,8 +1345,8 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
                     )
                     .unwrap()
                     {
-                        FilterStep::Consumed(mask) => (mask, None),
-                        FilterStep::Selected { mask, values } => (mask, Some(*values)),
+                        PageFilterOutcome::Consumed(mask) => (mask, None),
+                        PageFilterOutcome::Selected { mask, values } => (mask, Some(*values)),
                         _ => panic!("expected Consumed/Selected"),
                     };
                     let got: Vec<bool> = (0..rows).map(|i| mask.mask().is_valid(i)).collect();
@@ -1430,7 +1430,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
             );
             let mut leaf =
                 FlatLeaf::new(pages, rows as u64, max_def, Views::new(Utf8Policy::Strict));
-            let FilterStep::Consumed(mask) = filter_bytes_rows(
+            let PageFilterOutcome::Consumed(mask) = filter_bytes_rows(
                 leaf.core_mut(),
                 &WindowSelection::All(rows),
                 &str_pred,
@@ -1524,8 +1524,8 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
             )
             .unwrap();
             let (mask, selected) = match outcome {
-                FilterStep::Consumed(mask) => (mask, None),
-                FilterStep::Selected { values, mask } => (mask, Some(*values)),
+                PageFilterOutcome::Consumed(mask) => (mask, None),
+                PageFilterOutcome::Selected { values, mask } => (mask, Some(*values)),
                 _ => panic!("expected Consumed/Selected for max_def={max_def} mode={mode:?}"),
             };
             let got: Vec<bool> = (0..rows).map(|i| mask.mask().is_valid(i)).collect();

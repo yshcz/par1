@@ -24,7 +24,7 @@ use par1_ir::bitmap::BitBuilder;
 use par1_ir::{BitBuf, IrColumn, IrData, RawBuf};
 use par1_kernel::bitpack::low_bits;
 
-use super::{DictFilterMode, FilterStep};
+use super::{DictFilterMode, PageFilterOutcome};
 use crate::filter::predicate::BytesPredicate;
 use crate::leaf::LeafCore;
 use crate::leaf::header::validate_sparse_location;
@@ -370,9 +370,9 @@ pub(crate) fn filter_dict_rows(
     dict_budget_bytes: usize,
     raw_bytes: Option<(&BytesPredicate, Utf8Policy)>,
     match_dict: &mut dyn FnMut(&IrColumn) -> Result<BitBuf>,
-) -> Result<FilterStep> {
+) -> Result<PageFilterOutcome> {
     if core.is_null_only {
-        return Ok(FilterStep::Fallback);
+        return Ok(PageFilterOutcome::Fallback);
     }
     let mode = if mode == DictFilterMode::Select && !core.values.supports_dict_select() {
         DictFilterMode::Peek
@@ -386,7 +386,7 @@ pub(crate) fn filter_dict_rows(
         n
     };
     if n == 0 || core.stream.dictionary.is_filter_disabled() {
-        return Ok(FilterStep::Fallback);
+        return Ok(PageFilterOutcome::Fallback);
     }
     let active_rows = sel.selected_count();
     let sel_view = sel.as_view().subslice(0, n);
@@ -398,19 +398,19 @@ pub(crate) fn filter_dict_rows(
         if let Some(page) = core.page.as_mut() {
             if let Some(header) = page.unmaterialized_header() {
                 if !is_dict_encoding(header.encoding) {
-                    return Ok(FilterStep::Fallback);
+                    return Ok(PageFilterOutcome::Fallback);
                 }
                 break;
             }
             if let Some(data) = page.as_materialized_mut() {
                 if !data.is_dict_encoded(core.values.as_ref()) {
-                    return Ok(FilterStep::Fallback);
+                    return Ok(PageFilterOutcome::Fallback);
                 }
                 break;
             }
         }
         let Some(header) = core.stream.next_data_page()? else {
-            return Ok(FilterStep::Fallback);
+            return Ok(PageFilterOutcome::Fallback);
         };
         validate_sparse_location(&header, core.rows.cursor)?;
         if header.rows == 0 {
@@ -419,7 +419,7 @@ pub(crate) fn filter_dict_rows(
         let is_dict = is_dict_encoding(header.encoding);
         core.stream.stash(header);
         if !is_dict {
-            return Ok(FilterStep::Fallback);
+            return Ok(PageFilterOutcome::Fallback);
         }
         break;
     }
@@ -434,7 +434,7 @@ pub(crate) fn filter_dict_rows(
         match_dict,
     )?
     else {
-        return Ok(FilterStep::Fallback);
+        return Ok(PageFilterOutcome::Fallback);
     };
 
     let mut out = BitBuilder::new(n);
@@ -626,7 +626,7 @@ pub(crate) fn filter_dict_rows(
                     if peek {
                         let mask = out.finish_bit_buf();
                         debug_assert_eq!(mask.len(), k);
-                        return Ok(FilterStep::Peeked(mask));
+                        return Ok(PageFilterOutcome::Peeked(mask));
                     }
                     core.advance_open_page(k)?;
                     done += k;
@@ -636,7 +636,7 @@ pub(crate) fn filter_dict_rows(
     }
 
     if done == 0 {
-        return Ok(FilterStep::Fallback);
+        return Ok(PageFilterOutcome::Fallback);
     }
     let mask = out.finish_bit_buf();
     debug_assert_eq!(mask.len(), done);
@@ -645,10 +645,10 @@ pub(crate) fn filter_dict_rows(
         debug_assert_eq!(len, mask.count_set());
         let array = core.values.finish_ir(nulls)?;
         debug_assert_eq!(array.len(), len);
-        return Ok(FilterStep::Selected {
+        return Ok(PageFilterOutcome::Selected {
             values: Box::new(array),
             mask,
         });
     }
-    Ok(FilterStep::Consumed(mask))
+    Ok(PageFilterOutcome::Consumed(mask))
 }
