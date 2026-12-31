@@ -1843,9 +1843,10 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
     use par1_ir::schema::{IrField, IrSchema, IrType};
     use par1_ir::{IrBatch, IrColumn};
 
+    use crate::adaptive::AdaptiveFeedback;
     use crate::decode::{
-        AdaptiveFeedback, FilterBinding, FilterRuntime, OutputPlan, Resident, RowBudget,
-        RowGroupDecoder, RowGroupInit, VirtualColumnPlan,
+        FilterBinding, FilterRuntime, OutputPlan, Resident, RowBudget, RowGroupDecoder,
+        RowGroupInit, VirtualColumnPlan,
     };
     use crate::file::footer::RowGroupChunkCache;
     use crate::file::{ParquetFile, ParquetFooter};

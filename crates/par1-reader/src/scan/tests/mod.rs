@@ -1125,7 +1125,8 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
     use par1_ir::bitmap::BitBuilder;
     use par1_ir::{BitBuf, IrBatch};
 
-    use crate::decode::{AdaptiveFeedback, FilterMetrics, cold_filter_keys, rank_adaptive_filters};
+    use crate::adaptive::{AdaptiveFeedback, FilterMetrics, rank_adaptive_filters};
+    use crate::decode::cold_filter_keys;
     use crate::file::ParquetFile;
     use crate::filter::compile::ScanFilterPlan;
     use crate::filter::predicate::CompileContext;
@@ -4210,15 +4211,15 @@ fn deferred_bitmap_verification_skips_limit_and_stats_pruned_groups() {
 
 #[test]
 fn adaptive_feedback_merge_sanitization_mismatch_and_dynamic_generations() {
-    use crate::decode::{AdaptiveFeedback, ColdFilterKey, FilterMetrics};
+    use crate::adaptive::{AdaptiveFeedback, ColdStartKey, FilterMetrics};
 
     let keys2 = [
-        ColdFilterKey {
+        ColdStartKey {
             tier: 4,
             compressed_bytes: 100,
             id: 0,
         },
-        ColdFilterKey {
+        ColdStartKey {
             tier: 5,
             compressed_bytes: 500,
             id: 1,

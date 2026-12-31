@@ -6,7 +6,6 @@ use std::sync::Arc;
 use par1_format::errors::Result;
 use par1_ir::IrBatch;
 
-use super::adaptive::resolve_fetch_strategy;
 use super::input::{RowGroupInput, step_on_demand};
 use super::metrics::SkipReason;
 use super::plan::{
@@ -16,6 +15,7 @@ use super::plan::{
 use super::prefetch::{prefetch_next_filter_window, prefetch_payload_tail};
 use super::row_group::{FetchPhase, RowGroupExecution, ScanPhase};
 use super::state::committed_bytes;
+use super::strategy::resolve_fetch_strategy;
 use super::{ParquetScan, ScanPoll};
 use crate::decode::{
     ColumnUsage, DecodeStep, FilterRuntime, Resident, RowGroupDecoder, RowGroupInit,

@@ -46,9 +46,10 @@ MODULE_RANK: dict[str, int] = {
     "page": 3,
     "filter": 3,
     "transform": 3,
-    # encoding and pruning: value decoders and metadata pruning
+    # encoding, pruning, and adaptive feedback
     "value": 4,
     "pruning": 4,
+    "adaptive": 4,
     # row-aligned leaf cursor
     "leaf": 5,
     # repeated/nested leaf cursors (strictly above `leaf`)

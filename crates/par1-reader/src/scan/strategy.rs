@@ -1,10 +1,8 @@
-//! Cross-row-group adaptive feedback re-exports and adaptive fetch-policy
-//! selection ([`resolve_fetch_strategy`]).
-
-pub use crate::decode::AdaptiveFeedback;
+//! Adaptive fetch-policy selection ([`resolve_fetch_strategy`]).
 
 use super::plan::{FetchStrategy, LeafFetchPlan};
 use super::ranges::pages_for_selection;
+use crate::adaptive::AdaptiveFeedback;
 use crate::io::IoHints;
 use crate::selection::RowSelection;
 use crate::settings::FetchPolicy;

@@ -120,6 +120,7 @@
 
 #![forbid(unsafe_code)]
 
+mod adaptive;
 mod decode;
 pub mod driver;
 pub mod file;

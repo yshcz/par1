@@ -21,11 +21,12 @@ use super::output::{OutputBuffer, OutputPlan};
 #[cfg(test)]
 use super::state::ColumnDecoder;
 use super::state::{
-    BoundColumn, ColumnCursor, ColumnUsage, DecodeStage, DecodeState, DecodeStep, FilterMetrics,
-    LeafDemand, PROJECTION_NONE_FILTER_WINDOW, PayloadPageTracker, ResidencySource, Resident,
-    RowBudget, RowGroupDecodeState, RowGroupMetrics, ScanMetrics,
+    BoundColumn, ColumnCursor, ColumnUsage, DecodeStage, DecodeState, DecodeStep, LeafDemand,
+    PROJECTION_NONE_FILTER_WINDOW, PayloadPageTracker, ResidencySource, Resident, RowBudget,
+    RowGroupDecodeState, RowGroupMetrics, ScanMetrics,
 };
 use super::window::{RowWindow, SuspendedWindow, WindowColumn};
+use crate::adaptive::FilterMetrics;
 use crate::file::validate::ValidatedOffsetIndex;
 #[cfg(test)]
 use crate::leaf::FlatLeafDecoder;

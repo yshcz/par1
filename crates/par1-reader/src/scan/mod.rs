@@ -25,7 +25,6 @@
 //! 3. Deliver answers back by [`RequestId`] via [`ParquetScan::complete`],
 //!    [`ParquetScan::decline`], or [`ParquetScan::fail`].
 
-mod adaptive;
 mod advance;
 mod builder;
 mod fetch;
@@ -39,6 +38,7 @@ mod ranges;
 mod requests;
 mod row_group;
 mod state;
+mod strategy;
 
 use std::collections::HashMap;
 use std::io;
@@ -50,7 +50,7 @@ use par1_ir::IrBatch;
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrSchema;
 
-pub use adaptive::AdaptiveFeedback;
+pub use crate::adaptive::AdaptiveFeedback;
 pub use builder::ScanOptions;
 use builder::{BuiltScan, build_scan};
 pub use metrics::{MemoryUsage, ScanMetrics, SkipReason};
