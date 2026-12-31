@@ -597,7 +597,7 @@ pub struct PruningOptions {
     /// Skip pages (or whole row groups) using the column and offset page
     /// indexes before fetching data.
     pub page_index: bool,
-    /// Evaluate [`ScanFilter::Pred`](crate::ScanFilter::Pred) and
+    /// Evaluate [`ScanFilter::Expr`](crate::ScanFilter::Expr) and
     /// [`ScanFilter::Column`](crate::ScanFilter::Column) against dictionary pages
     /// during row-group decode so dictionary-encoded data pages whose keys
     /// cannot match are skipped without decoding values.

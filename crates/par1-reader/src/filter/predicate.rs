@@ -922,6 +922,23 @@ impl PhysicalPredicate {
     pub(crate) const fn passes_null(&self) -> bool {
         self.kind.passes_null()
     }
+
+    /// Moves this predicate out of an owned AST slot that implements [`Drop`],
+    /// leaving a zero-allocation `AlwaysFalse` placeholder behind.
+    #[inline]
+    pub(crate) fn take(&mut self) -> Self {
+        std::mem::replace(
+            self,
+            Self::terminal(
+                PhysicalTarget {
+                    leaf: 0,
+                    data_type: IrType::Null,
+                    lossy: None,
+                },
+                PhysicalPredicateKind::AlwaysFalse,
+            ),
+        )
+    }
 }
 
 /// Canonical normalized predicate over a non-null virtual `Int64` column.
@@ -959,6 +976,19 @@ pub(crate) struct VirtualPredicate {
     pub(crate) target: VirtualColumnKind,
     /// Normalized predicate over the virtual column's `i64` domain.
     pub(crate) kind: VirtualPredicateKind,
+}
+
+impl VirtualPredicate {
+    /// Moves this predicate out of an owned AST slot that implements [`Drop`],
+    /// leaving a zero-allocation `AlwaysFalse` placeholder behind.
+    #[inline]
+    pub(crate) fn take(&mut self) -> Self {
+        let placeholder = Self {
+            target: self.target,
+            kind: VirtualPredicateKind::AlwaysFalse,
+        };
+        std::mem::replace(self, placeholder)
+    }
 }
 
 /// Resolved physical and virtual columns supplied to one `ScanFilter::Batch` or

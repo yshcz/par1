@@ -173,7 +173,10 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs = ScanFilterPlan::compile(
         &ctx,
         &[
-            ScanFilter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
+            ScanFilter::expr(crate::filter::ColumnPredicate::new(
+                ColumnSelector::Name("u".into()),
+                ValuePredicate::IsNull,
+            )),
             ScanFilter::from(
                 crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("u".into()),
@@ -194,11 +197,14 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs_contra = ScanFilterPlan::compile(
         &ctx,
         &[
-            ScanFilter::pred(ColumnSelector::Name("u".into()), ValuePredicate::IsNull),
-            ScanFilter::pred(
+            ScanFilter::expr(crate::filter::ColumnPredicate::new(
+                ColumnSelector::Name("u".into()),
+                ValuePredicate::IsNull,
+            )),
+            ScanFilter::expr(crate::filter::ColumnPredicate::new(
                 ColumnSelector::Name("u".into()),
                 ValuePredicate::Eq(ScalarValue::Int32(7)),
-            ),
+            )),
         ],
         FilterOrder::Adaptive,
     )
@@ -1159,7 +1165,10 @@ fn repeated_leaf_and_invalid_targets_rejected() {
 
     // All three single-column filter variants reject repeated leaves via ScanFilterPlan::compile.
     for filter in [
-        ScanFilter::pred(ColumnSelector::Leaf(0), ValuePredicate::IsNull),
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
+            ColumnSelector::Leaf(0),
+            ValuePredicate::IsNull,
+        )),
         ScanFilter::Column {
             column: ColumnSelector::Leaf(0),
             filter: Arc::new(Mod2Eval {
@@ -1205,7 +1214,10 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     ] {
         let err = ScanFilterPlan::compile(
             &i32_ctx,
-            &[ScanFilter::pred(ColumnSelector::Name("n".into()), bad_pred)],
+            &[ScanFilter::expr(crate::filter::ColumnPredicate::new(
+                ColumnSelector::Name("n".into()),
+                bad_pred,
+            ))],
             FilterOrder::Adaptive,
         )
         .unwrap_err();
@@ -1390,7 +1402,10 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
                 columns: Columns::names(["x"]),
                 filter: Arc::new(batch_ok),
             },
-            ScanFilter::pred(ColumnSelector::Name("x".into()), ValuePredicate::IsNotNull),
+            ScanFilter::expr(crate::filter::ColumnPredicate::new(
+                ColumnSelector::Name("x".into()),
+                ValuePredicate::IsNotNull,
+            )),
             ScanFilter::dynamic(
                 ColumnSelector::Name("x".into()),
                 Arc::clone(&dyn_source) as Arc<dyn DynamicPredicateSource>,
@@ -1658,7 +1673,7 @@ fn range_validates_upper_even_when_lower_folds_empty() {
         false,
     )
     .unwrap();
-    let merged = eq_10.intersect(&range_0_20).unwrap();
+    let merged = eq_10.intersect_exact(&range_0_20).unwrap();
     assert_eq!(
         merged.kind,
         PhysicalPredicateKind::Value {
@@ -2142,7 +2157,7 @@ fn float_and_bytes_predicate_intersection() {
             },
             null_allowed,
         );
-        let merged = ge_neg_inf.intersect(&le_pos_inf).unwrap();
+        let merged = ge_neg_inf.intersect_exact(&le_pos_inf).unwrap();
         assert_eq!(
             merged.kind,
             PhysicalPredicateKind::Value {
@@ -2180,7 +2195,7 @@ fn float_and_bytes_predicate_intersection() {
         false,
     );
     assert_eq!(
-        ge_zero.intersect(&le_zero).unwrap().kind,
+        ge_zero.intersect_exact(&le_zero).unwrap().kind,
         PhysicalPredicateKind::Value {
             pred: TypedPredicate::Float64(FloatPredicate::Eq(0.0), FloatOrder::Ieee),
             null_allowed: false,
@@ -2212,7 +2227,7 @@ fn float_and_bytes_predicate_intersection() {
         false,
     );
     assert_eq!(
-        ge_one.intersect(&gt_one).unwrap().kind,
+        ge_one.intersect_exact(&gt_one).unwrap().kind,
         PhysicalPredicateKind::Value {
             pred: TypedPredicate::Float64(
                 FloatPredicate::Range {
@@ -2225,7 +2240,7 @@ fn float_and_bytes_predicate_intersection() {
         }
     );
     assert_eq!(
-        gt_one.intersect(&le_one).unwrap().kind,
+        gt_one.intersect_exact(&le_one).unwrap().kind,
         PhysicalPredicateKind::AlwaysFalse
     );
 
@@ -2247,7 +2262,7 @@ fn float_and_bytes_predicate_intersection() {
         false,
     );
     assert_eq!(
-        in_f64.intersect(&range_f64).unwrap().kind,
+        in_f64.intersect_exact(&range_f64).unwrap().kind,
         PhysicalPredicateKind::Value {
             pred: TypedPredicate::Float64(FloatPredicate::In(vec![1.0, 2.0]), FloatOrder::Ieee),
             null_allowed: false,
@@ -2272,7 +2287,7 @@ fn float_and_bytes_predicate_intersection() {
         false,
     );
     assert_eq!(
-        f32_lo.intersect(&f32_hi).unwrap().kind,
+        f32_lo.intersect_exact(&f32_hi).unwrap().kind,
         PhysicalPredicateKind::Value {
             pred: TypedPredicate::Float32(
                 FloatPredicate::Range {
@@ -2293,7 +2308,7 @@ fn float_and_bytes_predicate_intersection() {
         false,
     );
     assert_eq!(
-        f16_unbounded.intersect(&f16_unbounded).unwrap().kind,
+        f16_unbounded.intersect_exact(&f16_unbounded).unwrap().kind,
         PhysicalPredicateKind::Value {
             pred: TypedPredicate::Float16(
                 FloatPredicate::Range {
@@ -2325,7 +2340,7 @@ fn float_and_bytes_predicate_intersection() {
         false,
     );
     assert_eq!(
-        s_ge_b.intersect(&s_lt_d).unwrap().kind,
+        s_ge_b.intersect_exact(&s_lt_d).unwrap().kind,
         PhysicalPredicateKind::Value {
             pred: TypedPredicate::Bytes(BytesPredicate::Cmp(Comparison::Range {
                 lower: Some((bs(b"b"), true)),
@@ -2353,7 +2368,7 @@ fn float_and_bytes_predicate_intersection() {
         false,
     );
     assert_eq!(
-        s_in_a.intersect(&s_in_b).unwrap().kind,
+        s_in_a.intersect_exact(&s_in_b).unwrap().kind,
         PhysicalPredicateKind::Value {
             pred: TypedPredicate::Bytes(BytesPredicate::Cmp(Comparison::In(vec![
                 bs(b"b"),
@@ -2384,7 +2399,7 @@ fn float_and_bytes_predicate_intersection() {
             },
             null_allowed,
         );
-        assert_eq!(fx_lo.intersect(&fx_hi).unwrap().kind, expected);
+        assert_eq!(fx_lo.intersect_exact(&fx_hi).unwrap().kind, expected);
     }
 }
 
@@ -2393,7 +2408,8 @@ fn column_condition_converts_to_filter() {
     let cond = col("age").ge(18i32);
     let filter: ScanFilter = cond.into();
     match filter {
-        ScanFilter::Pred(cond) => {
+        ScanFilter::Expr(expr) => {
+            let cond = expr.as_predicate().expect("single predicate expr");
             assert_eq!(cond.column, ColumnSelector::Name("age".into()));
             assert_eq!(
                 cond.predicate,
@@ -2404,13 +2420,16 @@ fn column_condition_converts_to_filter() {
             );
             assert!(!cond.null_allowed);
         }
-        other => panic!("expected ScanFilter::Pred, got {other:?}"),
+        other => panic!("expected ScanFilter::Expr, got {other:?}"),
     }
 
     let nullable: ScanFilter = col("age").ge(18i32).or_null().into();
     match nullable {
-        ScanFilter::Pred(cond) => assert!(cond.null_allowed),
-        other => panic!("expected ScanFilter::Pred, got {other:?}"),
+        ScanFilter::Expr(expr) => {
+            let cond = expr.as_predicate().expect("single predicate expr");
+            assert!(cond.null_allowed);
+        }
+        other => panic!("expected ScanFilter::Expr, got {other:?}"),
     }
 }
 
@@ -4096,7 +4115,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         false,
     )
     .unwrap();
-    assert!(c_geom.intersect(&c_geom2).is_none());
+    assert!(c_geom.intersect_exact(&c_geom2).is_none());
 
     // IsNull / IsNotNull folding still works and preserves geo_bbox capability.
     let c_geom_or_null = compile_pred(
@@ -4115,7 +4134,7 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
         false,
     )
     .unwrap();
-    let folded = c_geom_or_null.intersect(&is_not_null).unwrap();
+    let folded = c_geom_or_null.intersect_exact(&is_not_null).unwrap();
     assert!(!folded.passes_null());
     assert!(folded.caps.geo_bbox);
 
@@ -4128,11 +4147,11 @@ fn bbox_intersects_compile_caps_validation_and_intersect() {
     )
     .unwrap();
     assert_eq!(
-        c_geom.intersect(&is_null).unwrap().kind,
+        c_geom.intersect_exact(&is_null).unwrap().kind,
         PhysicalPredicateKind::AlwaysFalse
     );
     assert_eq!(
-        c_geom_or_null.intersect(&is_null).unwrap().kind,
+        c_geom_or_null.intersect_exact(&is_null).unwrap().kind,
         PhysicalPredicateKind::IsNull
     );
 }
@@ -4415,7 +4434,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
         false,
     )
     .unwrap();
-    let ng_merged = ng_ge_zero.intersect(&ng_lt_nan).unwrap();
+    let ng_merged = ng_ge_zero.intersect_exact(&ng_lt_nan).unwrap();
     assert_eq!(
         ng_merged.kind,
         PhysicalPredicateKind::Value {
@@ -4509,7 +4528,7 @@ fn float_compare_mode_binding_intersection_and_eval_all_widths() {
     )
     .unwrap();
     assert_eq!(
-        to_ge_neg_inf.intersect(&to_le_pos_inf).unwrap().kind,
+        to_ge_neg_inf.intersect_exact(&to_le_pos_inf).unwrap().kind,
         PhysicalPredicateKind::Value {
             pred: TypedPredicate::Float64(
                 FloatPredicate::Range {

@@ -152,7 +152,7 @@ impl DecodeState {
                     }
                 }
                 FilterBinding::Virtual => {}
-                FilterBinding::Batch { col_indices, .. } => {
+                FilterBinding::Expr { col_indices } | FilterBinding::Batch { col_indices, .. } => {
                     for &col_idx in col_indices {
                         if col_idx < output_columns && !cols.contains(&col_idx) {
                             cols.push(col_idx);

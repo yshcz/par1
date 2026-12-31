@@ -3,8 +3,11 @@
 
 pub(crate) mod bound;
 pub(crate) mod float;
+pub(crate) mod projection;
 pub(crate) mod scalar;
 pub(crate) mod target;
+
+pub(crate) use projection::{any_selected, project_struct_path};
 
 use std::fmt;
 use std::ops::Range;
@@ -12,7 +15,7 @@ use std::ops::Range;
 use par1_format::errors::{ParquetError, Result};
 use par1_format::schema::{SchemaDescriptor, SchemaType};
 use par1_format::types::Repetition;
-use par1_ir::pred::{ColumnSelector, ColumnStep};
+use par1_ir::pred::{ColumnSelector, ColumnStep, ValuePredicate};
 use par1_ir::schema::read::SchemaMapping;
 use par1_ir::schema::{IrType, ParquetField, ParquetFieldKind};
 
@@ -31,6 +34,15 @@ pub(crate) enum ColumnUse {
     /// groups so a missing group stays distinct from a present group whose
     /// children are null.
     NullCheck,
+}
+
+impl ColumnUse {
+    pub(crate) const fn for_predicate(pred: &ValuePredicate) -> Self {
+        match pred {
+            ValuePredicate::IsNull | ValuePredicate::IsNotNull => Self::NullCheck,
+            _ => Self::Value,
+        }
+    }
 }
 
 /// Position of a field in the file's mapped output schema.
@@ -136,6 +148,14 @@ impl<'a> FilterBinder<'a> {
             mapping: file.leaf_mapping().mapping(),
             virtual_columns,
         }
+    }
+
+    pub(crate) const fn parquet_schema(&self) -> &'a SchemaDescriptor {
+        self.parquet_schema
+    }
+
+    pub(crate) fn fields(&self) -> &'a [ParquetField] {
+        self.mapping.fields()
     }
 
     /// Resolves the effective value [`IrType`] for a value-comparing predicate

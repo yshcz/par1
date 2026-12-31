@@ -15,7 +15,8 @@ use crate::filter::bind::BoundTarget;
 use crate::filter::bind::target::{
     compile_pred_with_semantics, compile_virtual_pred, resolve_batch_columns, resolve_value_target,
 };
-use crate::filter::optimize::intersect;
+use crate::filter::optimize::intersect::has_cross_offset_row_number_contradiction;
+use crate::filter::optimize::{CompiledExpr, LoweredTerm, lower_expr};
 use crate::filter::predicate::{
     CompileContext, PhysicalPredicate, PhysicalPredicateKind, PhysicalTarget, ResolvedBatchColumns,
     VirtualPredicate, VirtualPredicateKind,
@@ -84,7 +85,17 @@ pub(crate) enum CompiledFilter {
         /// Caller filter hook.
         filter: Arc<dyn ColumnFilter>,
     },
-    /// Opaque multi-column batch filter hook.
+    /// Declarative compound boolean expression compiled for three-valued
+    /// row-group/Bloom/page-index pruning, specialization, and evaluation.
+    Expr {
+        /// Registration order index.
+        id: usize,
+        /// Resolved physical and virtual columns referenced by the full expression.
+        columns: ResolvedBatchColumns,
+        /// Compiled expression plan and three-valued evaluator.
+        expr: Arc<CompiledExpr>,
+    },
+    /// Opaque multi-column caller batch filter hook.
     Batch {
         /// Registration order index.
         id: usize,
@@ -106,6 +117,7 @@ impl CompiledFilter {
             | Self::VirtualPredicate { id, .. }
             | Self::VirtualDynamic { id, .. }
             | Self::VirtualColumn { id, .. }
+            | Self::Expr { id, .. }
             | Self::Batch { id, .. } => *id,
         }
     }
@@ -250,6 +262,12 @@ impl fmt::Debug for CompiledFilter {
                 .field("id", id)
                 .field("target", target)
                 .finish_non_exhaustive(),
+            Self::Expr { id, columns, .. } => f
+                .debug_struct("Expr")
+                .field("leaves", &columns.leaves())
+                .field("virtual_cols", &columns.virtual_cols)
+                .field("id", id)
+                .finish_non_exhaustive(),
             Self::Batch { id, columns, .. } => f
                 .debug_struct("Batch")
                 .field("leaves", &columns.leaves())
@@ -274,7 +292,8 @@ pub(crate) struct ScanFilterPlan {
     statically_false: bool,
     /// Whether any compiled filter references `VirtualColumnKind::RowGroupIndex`.
     has_row_group_index_filters: bool,
-    /// Whether any compiled filter is a physical `Pred` or `Dynamic` filter.
+    /// Whether any compiled filter is a physical `Pred`, `Dynamic`, or `Expr`
+    /// with physical leaves.
     has_physical_stats_filters: bool,
     /// Maximum `RowNumber` starting offset across all virtual filter targets.
     max_virtual_row_number_offset: Option<i64>,
@@ -289,138 +308,184 @@ impl ScanFilterPlan {
         filters: &[ScanFilter],
         order: FilterOrder,
     ) -> Result<Self> {
-        let mut compiled = Vec::with_capacity(filters.len());
-        let mut statically_false = false;
-        let mut has_row_group_index_filters = false;
-        let mut has_physical_stats_filters = false;
-        let mut max_virtual_row_number_offset: Option<i64> = None;
+        struct Builder<'a> {
+            ctl: &'a CompileContext<'a>,
+            compiled: Vec<CompiledFilter>,
+            statically_false: bool,
+            has_row_group_index_filters: bool,
+            has_physical_stats_filters: bool,
+            max_virtual_row_number_offset: Option<i64>,
+        }
 
-        let mut record_virtual = |kind: VirtualColumnKind| match kind {
-            VirtualColumnKind::RowNumber { offset } => {
-                max_virtual_row_number_offset =
-                    Some(max_virtual_row_number_offset.map_or(offset, |cur| cur.max(offset)));
+        impl Builder<'_> {
+            fn record_virtual(&mut self, kind: VirtualColumnKind) {
+                match kind {
+                    VirtualColumnKind::RowNumber { offset } => {
+                        self.max_virtual_row_number_offset = Some(
+                            self.max_virtual_row_number_offset
+                                .map_or(offset, |cur| cur.max(offset)),
+                        );
+                    }
+                    VirtualColumnKind::RowGroupIndex => {
+                        self.has_row_group_index_filters = true;
+                    }
+                }
             }
-            VirtualColumnKind::RowGroupIndex => {
-                has_row_group_index_filters = true;
+
+            fn push_lowered_term(&mut self, term: LoweredTerm) -> Result<()> {
+                match term {
+                    LoweredTerm::AlwaysTrue => Ok(()),
+                    LoweredTerm::AlwaysFalse => {
+                        self.statically_false = true;
+                        Ok(())
+                    }
+                    LoweredTerm::Predicate(pred) => {
+                        let id = self.compiled.len();
+                        self.has_physical_stats_filters = true;
+                        if matches!(pred.kind, PhysicalPredicateKind::AlwaysFalse) {
+                            self.statically_false = true;
+                        }
+                        self.compiled.push(CompiledFilter::Predicate { id, pred });
+                        Ok(())
+                    }
+                    LoweredTerm::VirtualPredicate(pred) => {
+                        let id = self.compiled.len();
+                        self.record_virtual(pred.target);
+                        if matches!(pred.kind, VirtualPredicateKind::AlwaysFalse) {
+                            self.statically_false = true;
+                        }
+                        self.compiled
+                            .push(CompiledFilter::VirtualPredicate { id, pred });
+                        Ok(())
+                    }
+                    LoweredTerm::Expr { columns, expr } => {
+                        if expr.has_physical_leaves() {
+                            self.has_physical_stats_filters = true;
+                        }
+                        let id = self.compiled.len();
+                        let columns = resolve_batch_columns(self.ctl, &columns)?;
+                        for &kind in &columns.virtual_cols {
+                            self.record_virtual(kind);
+                        }
+                        self.compiled
+                            .push(CompiledFilter::Expr { id, columns, expr });
+                        Ok(())
+                    }
+                }
             }
+
+            fn push_batch(
+                &mut self,
+                columns: &crate::settings::Columns,
+                filter: Arc<dyn BatchFilter>,
+            ) -> Result<()> {
+                let id = self.compiled.len();
+                let columns = resolve_batch_columns(self.ctl, columns)?;
+                for &kind in &columns.virtual_cols {
+                    self.record_virtual(kind);
+                }
+                self.compiled.push(CompiledFilter::Batch {
+                    id,
+                    columns,
+                    filter,
+                });
+                Ok(())
+            }
+        }
+
+        let mut b = Builder {
+            ctl,
+            compiled: Vec::with_capacity(filters.len()),
+            statically_false: false,
+            has_row_group_index_filters: false,
+            has_physical_stats_filters: false,
+            max_virtual_row_number_offset: None,
         };
 
-        for (id, filter) in filters.iter().enumerate() {
+        for filter in filters {
             match filter {
-                ScanFilter::Pred(cond) => match resolve_value_target(ctl, &cond.column)? {
-                    BoundTarget::Primitive {
-                        target: resolved, ..
-                    } => {
-                        has_physical_stats_filters = true;
-                        let descriptor = ctl.parquet_schema.column(resolved.leaf);
-                        let pred = compile_pred_with_semantics(
-                            &resolved,
-                            descriptor,
-                            ctl.utf8_replace,
-                            cond.semantics.with_defaults(ctl.semantics),
-                            &cond.predicate,
-                            cond.null_allowed,
-                        )?;
-                        if matches!(pred.kind, PhysicalPredicateKind::AlwaysFalse) {
-                            statically_false = true;
+                ScanFilter::Expr(expr) => {
+                    lower_expr(expr, ctl, |term| b.push_lowered_term(term))?;
+                }
+                ScanFilter::Dynamic(cond) => {
+                    let id = b.compiled.len();
+                    match resolve_value_target(ctl, &cond.column)? {
+                        BoundTarget::Primitive { target, .. } => {
+                            b.has_physical_stats_filters = true;
+                            let descriptor = Arc::clone(&ctl.parquet_schema.columns()[target.leaf]);
+                            b.compiled.push(CompiledFilter::Dynamic {
+                                id,
+                                target,
+                                source: Arc::clone(&cond.source),
+                                descriptor,
+                                utf8_replace: ctl.utf8_replace,
+                                semantics: cond.semantics.with_defaults(ctl.semantics),
+                            });
                         }
-                        compiled.push(CompiledFilter::Predicate { id, pred });
-                    }
-                    BoundTarget::Virtual { kind, .. } => {
-                        record_virtual(kind);
-                        let pred = compile_virtual_pred(kind, &cond.predicate)?;
-                        if matches!(pred.kind, VirtualPredicateKind::AlwaysFalse) {
-                            statically_false = true;
+                        BoundTarget::Virtual { kind, .. } => {
+                            b.record_virtual(kind);
+                            b.compiled.push(CompiledFilter::VirtualDynamic {
+                                id,
+                                target: kind,
+                                source: Arc::clone(&cond.source),
+                            });
                         }
-                        compiled.push(CompiledFilter::VirtualPredicate { id, pred });
+                        BoundTarget::Group { .. } => {
+                            unreachable!("resolve_value_target never binds a group")
+                        }
                     }
-                    BoundTarget::Group { .. } => {
-                        unreachable!("resolve_value_target rejects group columns")
+                }
+                ScanFilter::Column { column, filter } => {
+                    let id = b.compiled.len();
+                    match resolve_value_target(ctl, column)? {
+                        BoundTarget::Primitive { target, .. } => {
+                            b.compiled.push(CompiledFilter::Column {
+                                id,
+                                target,
+                                filter: Arc::clone(filter),
+                            });
+                        }
+                        BoundTarget::Virtual { kind, .. } => {
+                            b.record_virtual(kind);
+                            b.compiled.push(CompiledFilter::VirtualColumn {
+                                id,
+                                target: kind,
+                                filter: Arc::clone(filter),
+                            });
+                        }
+                        BoundTarget::Group { .. } => {
+                            unreachable!("resolve_value_target never binds a group")
+                        }
                     }
-                },
-                ScanFilter::Dynamic(cond) => match resolve_value_target(ctl, &cond.column)? {
-                    BoundTarget::Primitive {
-                        target: resolved, ..
-                    } => {
-                        has_physical_stats_filters = true;
-                        let descriptor = Arc::clone(&ctl.parquet_schema.columns()[resolved.leaf]);
-                        compiled.push(CompiledFilter::Dynamic {
-                            id,
-                            target: resolved,
-                            source: Arc::clone(&cond.source),
-                            descriptor,
-                            utf8_replace: ctl.utf8_replace,
-                            semantics: cond.semantics.with_defaults(ctl.semantics),
-                        });
-                    }
-                    BoundTarget::Virtual { kind, .. } => {
-                        record_virtual(kind);
-                        compiled.push(CompiledFilter::VirtualDynamic {
-                            id,
-                            target: kind,
-                            source: Arc::clone(&cond.source),
-                        });
-                    }
-                    BoundTarget::Group { .. } => {
-                        unreachable!("resolve_value_target rejects group columns")
-                    }
-                },
-                ScanFilter::Column { column, filter } => match resolve_value_target(ctl, column)? {
-                    BoundTarget::Primitive { target, .. } => {
-                        compiled.push(CompiledFilter::Column {
-                            id,
-                            target,
-                            filter: Arc::clone(filter),
-                        });
-                    }
-                    BoundTarget::Virtual { kind, .. } => {
-                        record_virtual(kind);
-                        compiled.push(CompiledFilter::VirtualColumn {
-                            id,
-                            target: kind,
-                            filter: Arc::clone(filter),
-                        });
-                    }
-                    BoundTarget::Group { .. } => {
-                        unreachable!("resolve_value_target rejects group columns")
-                    }
-                },
+                }
                 ScanFilter::Batch { columns, filter } => {
-                    let columns = resolve_batch_columns(ctl, columns)?;
-                    for &kind in &columns.virtual_cols {
-                        record_virtual(kind);
-                    }
-                    compiled.push(CompiledFilter::Batch {
-                        id,
-                        columns,
-                        filter: Arc::clone(filter),
-                    });
+                    b.push_batch(columns, Arc::clone(filter))?;
                 }
             }
         }
 
         // Merging same-leaf / same-target static predicates also exposes
         // contradictions; `compiled` preserves caller registration order.
-        let merged_static = merge_static(&compiled, &[]);
-        let merged_virtual_static = merge_virtual_static(&compiled);
-        let statically_false = statically_false
+        let merged_static = merge_static(&b.compiled, &[]);
+        let merged_virtual_static = merge_virtual_static(&b.compiled);
+        let statically_false = b.statically_false
             || merged_static
                 .iter()
                 .any(|p| matches!(p.kind, PhysicalPredicateKind::AlwaysFalse))
             || merged_virtual_static
                 .iter()
                 .any(|p| matches!(p.kind, VirtualPredicateKind::AlwaysFalse))
-            || intersect::has_cross_offset_row_number_contradiction(&merged_virtual_static);
+            || has_cross_offset_row_number_contradiction(&merged_virtual_static);
 
         Ok(Self {
-            filters: compiled,
+            filters: b.compiled,
             order,
             merged_static,
             merged_virtual_static,
             statically_false,
-            has_row_group_index_filters,
-            has_physical_stats_filters,
-            max_virtual_row_number_offset,
+            has_row_group_index_filters: b.has_row_group_index_filters,
+            has_physical_stats_filters: b.has_physical_stats_filters,
+            max_virtual_row_number_offset: b.max_virtual_row_number_offset,
         })
     }
 
@@ -443,7 +508,7 @@ impl ScanFilterPlan {
     }
 
     /// Whether any filter targets a virtual column (including virtual columns
-    /// in `ScanFilter::Batch`).
+    /// in `ScanFilter::Batch` and `ScanFilter::Expr`).
     #[inline]
     pub(crate) fn has_virtual_filters(&self) -> bool {
         self.has_row_group_index_filters || self.has_row_number_filters()
@@ -461,8 +526,9 @@ impl ScanFilterPlan {
         self.has_row_group_index_filters
     }
 
-    /// Whether any filter is a physical `Pred` or `Dynamic` eligible for
-    /// column-chunk statistics pruning.
+    /// Whether any filter is a physical `Pred`, `Dynamic`, or compound
+    /// `FilterExpr` with physical leaves eligible for column-chunk statistics
+    /// pruning.
     #[inline]
     pub(crate) fn has_physical_stats_filters(&self) -> bool {
         self.has_physical_stats_filters
@@ -509,7 +575,7 @@ impl ScanFilterPlan {
 }
 
 /// Merges static physical predicates of `filters` not marked in `skip` into
-/// earlier predicates on the same leaf whenever [`PhysicalPredicate::intersect`]
+/// earlier predicates on the same leaf whenever [`PhysicalPredicate::intersect_exact`]
 /// simplifies their conjunction.
 fn merge_static(filters: &[CompiledFilter], skip: &[bool]) -> Vec<PhysicalPredicate> {
     let mut out: Vec<PhysicalPredicate> = Vec::new();
@@ -523,7 +589,7 @@ fn merge_static(filters: &[CompiledFilter], skip: &[bool]) -> Vec<PhysicalPredic
         let merged = out.iter_mut().any(|existing| {
             existing.target.leaf == pred.target.leaf
                 && existing
-                    .intersect(pred)
+                    .intersect_exact(pred)
                     .map(|combined| *existing = combined)
                     .is_some()
         });
@@ -535,8 +601,8 @@ fn merge_static(filters: &[CompiledFilter], skip: &[bool]) -> Vec<PhysicalPredic
 }
 
 /// Merges static virtual predicates of `filters` into earlier predicates on
-/// the same [`VirtualColumnKind`] whenever [`VirtualPredicate::intersect`]
-/// simplifies their conjunction.
+/// the same [`VirtualColumnKind`] whenever
+/// [`VirtualPredicate::intersect_exact`] simplifies their conjunction.
 fn merge_virtual_static(filters: &[CompiledFilter]) -> Vec<VirtualPredicate> {
     let mut out: Vec<VirtualPredicate> = Vec::new();
     for cf in filters {
@@ -546,7 +612,7 @@ fn merge_virtual_static(filters: &[CompiledFilter]) -> Vec<VirtualPredicate> {
         let merged = out.iter_mut().any(|existing| {
             existing.target == pred.target
                 && existing
-                    .intersect(pred)
+                    .intersect_exact(pred)
                     .map(|combined| *existing = combined)
                     .is_some()
         });
@@ -566,8 +632,7 @@ mod tests {
     use par1_format::types::{PhysicalType, Repetition};
     use par1_ir::schema::read::{ReadSchemaOptions, SchemaMapping, parquet_to_schema};
 
-    use super::ScanFilterPlan;
-    use crate::filter::predicate::CompileContext;
+    use super::{CompileContext, ScanFilterPlan};
     use crate::filter::{FilterOrder, col, row_number};
     use crate::settings::VirtualColumn;
 

@@ -26,7 +26,7 @@ impl FilterSchema<'_> {
     /// while leaf conditions marked `.or_null()` evaluate as two-valued before
     /// any enclosing `Not`). Standalone conjuncts—including unwrapped
     /// singleton `Or`, double negations `Not(Not(_))`, and negated nullability
-    /// checks—lower to native [`ScanFilter::Pred`] pushdown filters whenever
+    /// checks—lower to native [`ScanFilter::Expr`] pushdown filters whenever
     /// eligible; remaining `Or` / `Not` subtrees and group-column nullability
     /// checks compile into residual [`ScanFilter::Batch`] predicates.
     ///

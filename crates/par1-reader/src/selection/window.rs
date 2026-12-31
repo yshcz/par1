@@ -5,7 +5,6 @@ use std::ops::Range;
 
 #[cfg(test)]
 use arrow_buffer::BooleanBuffer;
-#[cfg(test)]
 use par1_ir::BitBuf;
 use par1_ir::BitSlice;
 use par1_ir::bit::{BitChunks, read_u64_le};
@@ -158,6 +157,81 @@ impl KernelRunner for AndMaskReturningRelative<'_> {
                 self.first_w * 64 + rel_last,
             )
         }
+    }
+}
+
+struct CompactMaskOp<'a, T> {
+    token: T,
+    words: &'a [u64],
+    mask_bytes: &'a [u8],
+    mask_offset: usize,
+    span_len: usize,
+}
+
+#[inline(always)]
+fn compact_mask_word<T: CpuToken>(token: T, sel_w: u64, m: u64, writer: &mut BitWriter<'_, true>) {
+    if sel_w == 0 {
+        return;
+    }
+    let kept = sel_w & m;
+    let ones = sel_w.count_ones() as usize;
+    if kept == sel_w {
+        writer.push_ones(ones);
+    } else if kept == 0 {
+        writer.push_zeros(ones);
+    } else {
+        writer.push(token.pext_u64(kept, sel_w), ones);
+    }
+}
+
+impl<T: CpuToken> BitWriterOp<true> for CompactMaskOp<'_, T> {
+    type Output = ();
+    type Error = par1_ir::IrError;
+
+    #[inline(always)]
+    fn run(self, writer: &mut BitWriter<'_, true>) -> par1_ir::Result<()> {
+        let chunks = BitChunks::new(self.mask_bytes, self.mask_offset, self.span_len);
+        for (&sel_w, m) in self.words.iter().zip(chunks.iter()) {
+            compact_mask_word(self.token, sel_w, m, writer);
+        }
+        let rem = chunks.remainder_len();
+        if rem > 0 {
+            let last = *self.words.last().expect("non-empty word span");
+            compact_mask_word(
+                self.token,
+                last,
+                chunks.remainder_bits() & tail_mask(rem),
+                writer,
+            );
+        }
+        Ok(())
+    }
+}
+
+struct CompactMask<'a> {
+    words: &'a [u64],
+    selected: usize,
+    mask_bytes: &'a [u8],
+    mask_offset: usize,
+    span_len: usize,
+    rel_bits: &'a mut BitBuilder,
+}
+
+impl KernelRunner for CompactMask<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run<T: CpuToken>(self, token: T) {
+        self.rel_bits.append_counted_op(
+            self.selected,
+            CompactMaskOp {
+                token,
+                words: self.words,
+                mask_bytes: self.mask_bytes,
+                mask_offset: self.mask_offset,
+                span_len: self.span_len,
+            },
+        );
     }
 }
 
@@ -571,6 +645,56 @@ impl WindowSelection {
                     *last_set = new_last;
                     Self::from_mask(rel_bits.finish_bit_buf().mask())
                 }
+            }
+        }
+    }
+
+    /// Compacts a window-local `mask` (length `self.len()`) onto the selected
+    /// rows of `self`, returning a relative [`BitBuf`] of length
+    /// `self.selected_count()` without mutating `self`.
+    pub(crate) fn compact_mask(&self, mask: BitSlice<'_>) -> BitBuf {
+        assert_eq!(
+            mask.len(),
+            self.len(),
+            "WindowSelection::compact_mask length mismatch"
+        );
+        match self {
+            Self::None(_) => BitBuilder::new(0).finish_bit_buf(),
+            Self::All(len) => {
+                let mut bb = BitBuilder::new(*len);
+                let chunks = BitChunks::new(mask.bytes(), mask.offset(), *len);
+                for w in &chunks {
+                    bb.append_word(w, 64);
+                }
+                let rem = chunks.remainder_len();
+                if rem > 0 {
+                    bb.append_word(chunks.remainder_bits() & tail_mask(rem), rem);
+                }
+                bb.finish_bit_buf()
+            }
+            Self::Mask {
+                words,
+                len,
+                selected,
+                first_set,
+                last_set,
+            } => {
+                let first_w = *first_set / 64;
+                let last_w = *last_set / 64;
+                let span_len = (*len).min((last_w + 1) * 64) - first_w * 64;
+                let mut rel_bits = BitBuilder::new(*selected);
+                dispatch_tiers!(
+                    CompactMask {
+                        words: &words[first_w..=last_w],
+                        selected: *selected,
+                        mask_bytes: mask.bytes(),
+                        mask_offset: mask.offset() + first_w * 64,
+                        span_len,
+                        rel_bits: &mut rel_bits,
+                    };
+                    Avx2FastBmi2, Popcnt, Baseline
+                );
+                rel_bits.finish_bit_buf()
             }
         }
     }
@@ -1020,6 +1144,14 @@ mod tests {
                             BitSlice::try_new(&wr_bytes, 0, want_rel_flags.len()).unwrap()
                         ),
                         "ret_rel len={len} off={bit_off}"
+                    );
+                    let got_compact = base_sel.compact_mask(other_slice);
+                    assert_eq!(
+                        WindowSelection::from_mask(got_compact.mask()),
+                        WindowSelection::from_mask(
+                            BitSlice::try_new(&wr_bytes, 0, want_rel_flags.len()).unwrap()
+                        ),
+                        "compact_mask len={len} off={bit_off}"
                     );
                     assert!(!get_bit(&[0], 0));
                 }

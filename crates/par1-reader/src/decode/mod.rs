@@ -9,6 +9,7 @@ mod binding;
 mod budget;
 mod columns;
 mod demand;
+mod expr_eval;
 mod filters;
 mod join;
 mod metrics;

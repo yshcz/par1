@@ -127,8 +127,12 @@ pub(crate) enum FilterBinding {
     /// Single-column virtual filter (`VirtualPredicate`, `VirtualDynamic`,
     /// `VirtualColumn`): references no physical [`BoundColumn`].
     Virtual,
-    /// Multi-column `ScanFilter::Batch`: assembles a native batch with physical
-    /// `col_indices` followed by any virtual columns stored on `CompiledFilter::Batch`.
+    /// Declarative `CompiledFilter::Expr`: evaluates lazily over physical
+    /// `col_indices` and virtual columns.
+    Expr { col_indices: Vec<usize> },
+    /// Multi-column opaque `ScanFilter::Batch`: assembles a native batch with
+    /// physical `col_indices` followed by any virtual columns stored on
+    /// `CompiledFilter::Batch`.
     Batch {
         schema: Arc<IrSchema>,
         col_indices: Vec<usize>,

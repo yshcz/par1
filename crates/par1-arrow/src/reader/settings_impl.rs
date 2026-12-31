@@ -262,7 +262,7 @@ impl ScanFilter {
     ) -> par1_reader::filter::ScanFilter {
         use par1_reader::filter::ScanFilter as Native;
         match self {
-            ScanFilter::Pred(cond) => Native::Pred(cond),
+            ScanFilter::Pred(cond) => Native::Expr(par1_ir::FilterExpr::from(cond)),
             ScanFilter::Dynamic(cond) => Native::Dynamic(cond),
             ScanFilter::Column { column, filter } => Native::Column {
                 column,

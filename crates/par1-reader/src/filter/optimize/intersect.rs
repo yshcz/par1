@@ -26,7 +26,7 @@ impl PhysicalPredicate {
     /// equivalent predicate, or `None` when they should remain separate
     /// conjunctive predicates.
     #[inline(never)]
-    pub(crate) fn intersect(&self, other: &Self) -> Option<Self> {
+    pub(crate) fn intersect_exact(&self, other: &Self) -> Option<Self> {
         if self.target.leaf != other.target.leaf {
             return None;
         }
@@ -204,7 +204,7 @@ impl PhysicalPredicate {
 
 impl VirtualPredicate {
     /// Conjunction (`self AND other`) when `self.target == other.target`.
-    pub(crate) fn intersect(&self, other: &Self) -> Option<Self> {
+    pub(crate) fn intersect_exact(&self, other: &Self) -> Option<Self> {
         if self.target != other.target {
             return None;
         }

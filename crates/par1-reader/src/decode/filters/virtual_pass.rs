@@ -18,7 +18,9 @@ use super::super::window::RowWindow;
 use super::recorder::{FilterRecorder, refresh_dynamic_generation};
 use crate::adaptive::FilterFeedback;
 use crate::filter::compile::CompiledFilter;
+use crate::filter::eval::eval_virtual_window_expr;
 use crate::filter::eval::materialized::{run_batch_filter, run_column_filter};
+use crate::filter::plan::WindowExprPlan;
 use crate::filter::predicate::{OrdPredicate, VirtualPredicate, VirtualPredicateKind};
 use crate::settings::VirtualColumnKind;
 
@@ -30,6 +32,14 @@ pub(super) fn is_zero_io_virtual_prog(prog: &CompiledFilter, binding: &FilterBin
         CompiledFilter::VirtualPredicate { .. }
         | CompiledFilter::VirtualDynamic { .. }
         | CompiledFilter::VirtualColumn { .. } => true,
+        CompiledFilter::Expr { columns, .. } => {
+            columns.leaves().is_empty()
+                && !columns.virtual_cols.is_empty()
+                && matches!(
+                    binding,
+                    FilterBinding::Expr { col_indices } if col_indices.is_empty()
+                )
+        }
         CompiledFilter::Batch { columns, .. } => {
             columns.leaves().is_empty()
                 && !columns.virtual_cols.is_empty()
@@ -213,6 +223,7 @@ pub(super) fn run_zero_io_virtual_prog(
     dynamic_generations: &mut [Option<u64>],
     prior_feedback: &mut [FilterFeedback],
     bindings: &[FilterBinding],
+    window_plans: &[Option<Arc<WindowExprPlan>>],
     file_row_offset: i64,
     state: &DecodeState,
     win: &mut RowWindow,
@@ -254,6 +265,31 @@ pub(super) fn run_zero_io_virtual_prog(
                 win.sel.as_view(),
             )?;
             let mask = run_column_filter(&col, &IrType::Int64, None, filter.as_ref())?;
+            state.apply_selected_mask(win, mask.mask())?;
+            stats.record_window_sample(win, *id, rows_in, rows_in, start);
+        }
+        CompiledFilter::Expr { id, .. } => {
+            let FilterBinding::Expr { col_indices } = &bindings[*id] else {
+                return Err(ParquetError::general("Expr filter binding mismatch"));
+            };
+            if !col_indices.is_empty() {
+                return Err(ParquetError::general(
+                    "Zero-I/O virtual expression filter unexpectedly bound physical columns",
+                ));
+            }
+            let window_plan = window_plans
+                .get(*id)
+                .and_then(Option::as_deref)
+                .ok_or_else(|| ParquetError::general("Missing virtual window expression plan"))?;
+            let rows_in = win.sel.selected_count() as u64;
+            let start = Instant::now();
+            let mask = eval_virtual_window_expr(
+                window_plan,
+                state.row_group,
+                file_row_offset,
+                win.rg_start,
+                &win.sel,
+            )?;
             state.apply_selected_mask(win, mask.mask())?;
             stats.record_window_sample(win, *id, rows_in, rows_in, start);
         }

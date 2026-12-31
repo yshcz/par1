@@ -11,10 +11,13 @@ use par1_ir::schema::IrType;
 use par1_ir::{IrBatch, Validity};
 
 use super::super::binding::FilterBinding;
+use super::super::expr_eval::eval_physical_window_expr;
 use super::super::state::DecodeState;
 use super::super::virtual_columns::materialize_virtual_column;
 use super::super::window::{RowWindow, WindowColumn};
-use super::plan::{RowGroupFilterPlan, cold_filter_keys as compute_cold_filter_keys};
+use super::plan::{
+    RowGroupFilterPlan, cold_filter_keys as compute_cold_filter_keys, leaf_cold_info,
+};
 use super::recorder::{FilterRecorder, refresh_dynamic_generation};
 use super::single::{ColumnFilterSpec, run_compiled_pred_filter, run_single_column_filter};
 use super::virtual_pass::{is_zero_io_virtual_prog, run_zero_io_virtual_prog};
@@ -23,6 +26,7 @@ use crate::file::footer::RowGroupChunkCache;
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
 use crate::filter::eval::materialized::{run_batch_filter, run_column_filter, struct_leaf};
+use crate::filter::plan::WindowExprPlan;
 use crate::page_filter::filter_dict_hook;
 use crate::transform::{compact_column, compact_shared_column, compact_validity};
 
@@ -95,11 +99,28 @@ impl FilterRuntime {
                 .find(|prog| !skip_filter[prog.id()])
                 .is_some_and(|prog| is_zero_io_virtual_prog(prog, &bindings[prog.id()]))
         };
+        let mut window_plans = vec![None; n];
+        for prog in plan.filters() {
+            if let CompiledFilter::Expr { id, expr, .. } = prog
+                && !skip_filter[*id]
+                && let FilterBinding::Expr { col_indices } = &bindings[*id]
+            {
+                let mut leaf_tier = |leaf: usize| -> u8 {
+                    leaf_cold_info(footer, row_group, rg_chunks, leaf).map_or(5, |(_, t)| t)
+                };
+                window_plans[*id] = Some(Arc::new(WindowExprPlan::compile(
+                    expr.root(),
+                    col_indices,
+                    &mut leaf_tier,
+                )));
+            }
+        }
         Ok(Self {
             plan: RowGroupFilterPlan {
                 scan_plan: plan,
                 skip_filter,
                 bindings,
+                window_plans,
                 cold_keys,
                 prior_feedback,
                 run_order,
@@ -321,6 +342,7 @@ impl FilterRuntime {
                 &mut self.dynamic_generations,
                 &mut self.plan.prior_feedback,
                 &self.plan.bindings,
+                &self.plan.window_plans,
                 self.file_row_offset,
                 state,
                 win,
@@ -505,12 +527,56 @@ impl FilterRuntime {
                         &mut self.dynamic_generations,
                         &mut self.plan.prior_feedback,
                         &self.plan.bindings,
+                        &self.plan.window_plans,
                         self.file_row_offset,
                         state,
                         win,
                         prog,
                         &mut dynamic_gen_changed,
                     )?;
+                }
+                CompiledFilter::Expr { id, .. } => {
+                    if is_zero_io_virtual_prog(prog, &self.plan.bindings[*id]) {
+                        run_zero_io_virtual_prog(
+                            &mut self.stats,
+                            &mut self.dynamic_generations,
+                            &mut self.plan.prior_feedback,
+                            &self.plan.bindings,
+                            &self.plan.window_plans,
+                            self.file_row_offset,
+                            state,
+                            win,
+                            prog,
+                            &mut dynamic_gen_changed,
+                        )?;
+                    } else {
+                        let window_plan = self
+                            .plan
+                            .window_plans
+                            .get(*id)
+                            .and_then(Option::as_deref)
+                            .ok_or_else(|| {
+                                ParquetError::general("Missing physical window expression plan")
+                            })?;
+                        let rows_in = win.sel.selected_count() as u64;
+                        let Some((mask, eval_nanos)) = eval_physical_window_expr(
+                            window_plan,
+                            &self.plan,
+                            state,
+                            win,
+                            self.file_row_offset,
+                            pool.as_deref_mut(),
+                        )?
+                        else {
+                            win.mark_filters_done();
+                            break;
+                        };
+                        let rows_in = win.sel.selected_count().min(rows_in as usize) as u64;
+                        state.apply_selected_mask(win, mask.mask())?;
+                        let rows_out = win.sel.selected_count() as u64;
+                        self.stats
+                            .record_sample(*id, rows_in, rows_out, rows_in, eval_nanos);
+                    }
                 }
                 CompiledFilter::Batch {
                     id,
