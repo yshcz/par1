@@ -14,7 +14,7 @@ use par1_ir::schema::{IrField, IrType};
 use super::virtual_type::{ParsedVirtualColumn, is_virtual_column, parse_virtual_column_field};
 use super::{
     Collation, ColumnPredicate, ColumnSelector, Columns, DynamicPredicate, DynamicPredicateSource,
-    FloatComparison, ParquetError, PredicateSemantics, Result, ValuePredicate, filter_adapter,
+    FilterExpr, FloatComparison, ParquetError, PredicateSemantics, Result, filter_adapter,
 };
 
 /// Opaque single-column filter hook evaluated over an Arrow array or its
@@ -80,9 +80,10 @@ where
 /// A condition on the rows returned by a scan. Each row must pass every
 /// filter enabled for its row group.
 ///
-/// - Use [`Self::Pred`] for a comparison such as `col("id").eq(42i64)`.
-///   Use [`Self::Dynamic`] when the condition can tighten during a scan.
-///   Both can rule out rows before the reader fetches column data.
+/// - Use [`Self::Expr`] (or convert a [`ColumnPredicate`] directly via `From`)
+///   for a comparison such as `col("id").eq(42i64)` or a compound boolean
+///   expression. Use [`Self::Dynamic`] when the condition can tighten during a
+///   scan. Both can rule out rows before the reader fetches column data.
 /// - Use [`Self::Column`] for a custom test on one column.
 /// - Use [`Self::Batch`] for lists, maps, or a test involving several
 ///   columns. Request virtual columns explicitly. `Columns::All` gives
@@ -109,8 +110,10 @@ where
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum ScanFilter {
-    /// A structured predicate on one column.
-    Pred(ColumnPredicate),
+    /// A structured predicate or compound boolean expression combining
+    /// [`ColumnPredicate`]s with `AND`, `OR`, and `NOT` under SQL three-valued
+    /// logic.
+    Expr(FilterExpr),
     /// A predicate on one column that can tighten during the read.
     Dynamic(DynamicPredicate),
     /// A custom test on one column.
@@ -134,8 +137,14 @@ pub enum ScanFilter {
 }
 
 impl From<ColumnPredicate> for ScanFilter {
-    fn from(cond: ColumnPredicate) -> Self {
-        Self::Pred(cond)
+    fn from(predicate: ColumnPredicate) -> Self {
+        Self::Expr(FilterExpr::from(predicate))
+    }
+}
+
+impl From<FilterExpr> for ScanFilter {
+    fn from(expr: FilterExpr) -> Self {
+        Self::Expr(expr)
     }
 }
 
@@ -146,11 +155,10 @@ impl From<DynamicPredicate> for ScanFilter {
 }
 
 impl ScanFilter {
-    /// Builds a structured single-column predicate filter with
-    /// `null_allowed = false`.
+    /// Builds a structured filter from a [`ColumnPredicate`] or [`FilterExpr`].
     #[must_use]
-    pub fn pred(column: impl Into<ColumnSelector>, pred: ValuePredicate) -> Self {
-        Self::Pred(ColumnPredicate::new(column.into(), pred))
+    pub fn expr(expr: impl Into<FilterExpr>) -> Self {
+        Self::Expr(expr.into())
     }
 
     /// Builds a dynamically tightening single-column predicate filter.
@@ -177,79 +185,79 @@ impl ScanFilter {
         Self::Batch { columns, filter }
     }
 
-    /// Replaces the comparison overrides on a [`ScanFilter::Pred`] or
+    /// Replaces the comparison overrides on a [`ScanFilter::Expr`] or
     /// [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
     pub fn with_semantics(self, semantics: PredicateSemantics) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_semantics(semantics)),
+            Self::Expr(expr) => Self::Expr(expr.with_semantics(semantics)),
             Self::Dynamic(cond) => Self::Dynamic(cond.with_semantics(semantics)),
             other => other,
         }
     }
 
-    /// Overrides floating-point comparisons on a [`ScanFilter::Pred`] or
+    /// Overrides floating-point comparisons on a [`ScanFilter::Expr`] or
     /// [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
     pub fn with_float_comparison(self, mode: FloatComparison) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_float_comparison(mode)),
+            Self::Expr(expr) => Self::Expr(expr.with_float_comparison(mode)),
             Self::Dynamic(cond) => Self::Dynamic(cond.with_float_comparison(mode)),
             other => other,
         }
     }
 
-    /// Overrides UTF-8 collation on a [`ScanFilter::Pred`] or
+    /// Overrides UTF-8 collation on a [`ScanFilter::Expr`] or
     /// [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
     pub fn with_collation(self, collation: Collation) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_collation(collation)),
+            Self::Expr(expr) => Self::Expr(expr.with_collation(collation)),
             Self::Dynamic(cond) => Self::Dynamic(cond.with_collation(collation)),
             other => other,
         }
     }
 
     /// Applies comparison defaults to rules not already overridden on a
-    /// [`ScanFilter::Pred`] or [`ScanFilter::Dynamic`] filter.
+    /// [`ScanFilter::Expr`] or [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
     pub fn with_default_semantics(self, defaults: PredicateSemantics) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_default_semantics(defaults)),
+            Self::Expr(expr) => Self::Expr(expr.with_default_semantics(defaults)),
             Self::Dynamic(cond) => Self::Dynamic(cond.with_default_semantics(defaults)),
             other => other,
         }
     }
 
     /// Applies a floating-point comparison default to rules not already
-    /// overridden on a [`ScanFilter::Pred`] or [`ScanFilter::Dynamic`] filter.
+    /// overridden on a [`ScanFilter::Expr`] or [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
     pub fn with_default_float_comparison(self, mode: FloatComparison) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_default_float_comparison(mode)),
+            Self::Expr(expr) => Self::Expr(expr.with_default_float_comparison(mode)),
             Self::Dynamic(cond) => Self::Dynamic(cond.with_default_float_comparison(mode)),
             other => other,
         }
     }
 
     /// Applies a UTF-8 collation default to rules not already overridden on a
-    /// [`ScanFilter::Pred`] or [`ScanFilter::Dynamic`] filter.
+    /// [`ScanFilter::Expr`] or [`ScanFilter::Dynamic`] filter.
     ///
     /// Leaves opaque callback variants unchanged.
     #[must_use]
     pub fn with_default_collation(self, collation: Collation) -> Self {
         match self {
-            Self::Pred(cond) => Self::Pred(cond.with_default_collation(collation)),
+            Self::Expr(expr) => Self::Expr(expr.with_default_collation(collation)),
             Self::Dynamic(cond) => Self::Dynamic(cond.with_default_collation(collation)),
             other => other,
         }
@@ -262,7 +270,7 @@ impl ScanFilter {
     ) -> par1_reader::filter::ScanFilter {
         use par1_reader::filter::ScanFilter as Native;
         match self {
-            ScanFilter::Pred(cond) => Native::Expr(par1_ir::FilterExpr::from(cond)),
+            ScanFilter::Expr(expr) => Native::Expr(expr),
             ScanFilter::Dynamic(cond) => Native::Dynamic(cond),
             ScanFilter::Column { column, filter } => Native::Column {
                 column,
@@ -279,7 +287,7 @@ impl ScanFilter {
 impl fmt::Debug for ScanFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Pred(cond) => f.debug_tuple("Pred").field(cond).finish(),
+            Self::Expr(expr) => f.debug_tuple("Expr").field(expr).finish(),
             Self::Dynamic(cond) => f.debug_tuple("Dynamic").field(cond).finish(),
             Self::Column { column, .. } => f
                 .debug_struct("Column")

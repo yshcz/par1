@@ -157,8 +157,8 @@ pub use par1_reader::file::{
 };
 pub use par1_reader::filter::{
     Collation, ColumnPredicate, ColumnSelector, ColumnStep, DynamicPredicate,
-    DynamicPredicateSource, FilterOrder, FloatComparison, PredicateSemantics, PredicateSnapshot,
-    ScalarValue, ValuePredicate, col, row_group_index, row_number,
+    DynamicPredicateSource, FilterExpr, FilterOrder, FloatComparison, PredicateSemantics,
+    PredicateSnapshot, ScalarValue, ValuePredicate, col, row_group_index, row_number,
 };
 pub use par1_reader::io;
 pub use par1_reader::io::{
@@ -202,9 +202,9 @@ pub mod file {
 pub mod filter {
     pub use super::{
         BatchFilter, BoundingBox, Collation, ColumnFilter, ColumnPredicate, ColumnSelector,
-        ColumnStep, DynamicPredicate, DynamicPredicateSource, FilterOrder, FloatComparison,
-        PredicateSemantics, PredicateSnapshot, ScalarValue, ScanFilter, ValuePredicate, col,
-        row_group_index, row_number,
+        ColumnStep, DynamicPredicate, DynamicPredicateSource, FilterExpr, FilterOrder,
+        FloatComparison, PredicateSemantics, PredicateSnapshot, ScalarValue, ScanFilter,
+        ValuePredicate, col, row_group_index, row_number,
     };
 }
 
@@ -250,6 +250,8 @@ const _: () = {
     send_sync_static::<RowsBuilder>();
     send_sync_static::<GroupRows>();
     send_sync_static::<ScanFilter>();
+    clone::<FilterExpr>();
+    send_sync_static::<FilterExpr>();
     send_sync_static::<DynamicPredicate>();
     send_sync_static::<PredicateSnapshot>();
     send_sync_static::<dyn ColumnFilter>();

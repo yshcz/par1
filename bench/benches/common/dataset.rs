@@ -38,8 +38,8 @@ use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile, PruningOptions,
-    ScalarValue, ScanFilter, ScanOptions, SchemaOptions, ValuePredicate,
+    ColumnPredicate, ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile,
+    PruningOptions, ScalarValue, ScanFilter, ScanOptions, SchemaOptions, ValuePredicate,
 };
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::{
@@ -182,7 +182,10 @@ impl Pred {
                 ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(s.as_bytes())))
             }
         };
-        ScanFilter::pred(ColumnSelector::Name(self.column().to_owned()), pred)
+        ScanFilter::expr(ColumnPredicate::new(
+            ColumnSelector::Name(self.column().to_owned()),
+            pred,
+        ))
     }
 }
 

@@ -51,8 +51,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, FetchPolicy, OpenOptions, PageIndexPolicy, ParquetFile,
-    PruningOptions, ScalarValue, ScanFilter, ScanMetrics, ScanOptions, SchemaOptions,
+    ColumnPredicate, ColumnSelector, Columns, FetchPolicy, OpenOptions, PageIndexPolicy,
+    ParquetFile, PruningOptions, ScalarValue, ScanFilter, ScanMetrics, ScanOptions, SchemaOptions,
     ValuePredicate,
 };
 use par1_arrow::writer::{
@@ -166,7 +166,7 @@ struct RunTelemetry {
     decode: ScanMetrics,
 }
 
-/// ValuePredicate specification evaluated identically by `par1` and `parquet`.
+/// Predicate specification evaluated identically by `par1` and `parquet`.
 #[derive(Debug, Clone, Copy)]
 enum Int64Pred {
     /// Exact match (`col == value`).
@@ -185,7 +185,10 @@ impl Int64Pred {
                 upper: Some((ScalarValue::Int64(upper), false)),
             },
         };
-        ScanFilter::pred(ColumnSelector::Name(column_name.to_owned()), predicate)
+        ScanFilter::expr(ColumnPredicate::new(
+            ColumnSelector::Name(column_name.to_owned()),
+            predicate,
+        ))
     }
 
     /// Evaluates the predicate on a decoded `Int64Array` for `parquet`'s

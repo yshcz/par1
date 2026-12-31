@@ -32,8 +32,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile, ScalarValue, ScanFilter,
-    ScanOptions, ValuePredicate,
+    ColumnPredicate, ColumnSelector, Columns, OpenOptions, PageIndexPolicy, ParquetFile,
+    ScalarValue, ScanFilter, ScanOptions, ValuePredicate,
 };
 use par1_arrow::writer::{
     ColumnOptions, ColumnPath, Compression, DataPageVersion, Encoding, ParquetWriter,
@@ -646,7 +646,7 @@ impl IntPred {
                 upper: Some((ScalarValue::Int32(v), true)),
             },
         };
-        ScanFilter::pred(ColumnSelector::Leaf(leaf), predicate)
+        ScanFilter::expr(ColumnPredicate::new(ColumnSelector::Leaf(leaf), predicate))
     }
 
     fn to_pq(self, mask: ProjectionMask) -> Box<dyn ArrowPredicate> {

@@ -149,13 +149,12 @@ fn filters_take_evaluators_and_closures() {
                 Ok(BooleanArray::from(vec![false; batch.num_rows()]))
             }),
         },
-        ScanFilter::from(
-            par1_ir::ColumnPredicate::new(
-                ColumnSelector::Leaf(1),
-                ValuePredicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
-            )
-            .or_null(),
-        ),
+        ColumnPredicate::new(
+            ColumnSelector::Leaf(1),
+            ValuePredicate::In(Arc::from([ScalarValue::Int32(1), ScalarValue::Int32(2)])),
+        )
+        .or_null()
+        .into(),
     ];
     // Shared with another thread.
     let moved = filters.clone();
@@ -312,8 +311,8 @@ fn reader_module_paths_and_signatures() {
         BloomFilterLoader, MetadataLoader, PageIndexLoader,
     );
     same_types!(reader, filter;
-        ColumnPredicate, ColumnSelector, DynamicPredicate, PredicateSnapshot, ScanFilter, FilterOrder,
-        ValuePredicate, ScalarValue,
+        ColumnPredicate, ColumnSelector, DynamicPredicate, PredicateSnapshot, ScanFilter, FilterExpr,
+        FilterOrder, ValuePredicate, ScalarValue,
     );
     let _: fn(&'static str) -> reader::ColumnSelector = reader::col;
     let _: fn(&'static str) -> filter::ColumnSelector = filter::col;
@@ -545,4 +544,68 @@ fn fluent_col_filters_and_mixed_columns_selectors() {
         .downcast_ref::<Int32Array>()
         .unwrap();
     assert_eq!(scores.values().as_ref(), &[20, 30]);
+}
+
+#[test]
+fn arrow_reader_evaluates_compound_filter_expr_with_three_valued_logic() {
+    use arrow_array::{BooleanArray, Int64Array, StringArray};
+    use arrow_schema::{Field, Schema};
+    use par1_arrow::reader::{Collation, FilterExpr, ScanFilter};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int64, false),
+        Field::new("country", DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
+        Field::new("cancelled", DataType::Boolean, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4, 5])),
+            Arc::new(StringArray::from(vec!["kr", "KR", "JP", "JP", "US"])),
+            Arc::new(Int64Array::from(vec![120_i64, 150, 150, 250, 500])),
+            Arc::new(BooleanArray::from(vec![
+                Some(false),
+                None,
+                Some(false),
+                Some(false),
+                Some(false),
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(&mut out, schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let bytes = Bytes::from(out);
+
+    let kr = col("country")
+        .eq("KR")
+        .and(col("amount").ge(100_i64))
+        .with_collation(Collation::AsciiCaseInsensitive);
+    let jp = col("country").eq("JP").and(col("amount").ge(200_i64));
+    let expr: FilterExpr = kr.or(jp).and(!col("cancelled").eq(true));
+    let filter: ScanFilter = expr.into();
+
+    let options = ScanOptions::new()
+        .with_columns(Columns::names(["order_id"]))
+        .with_filter(filter);
+    let batches: Vec<RecordBatch> = ParquetReader::open_with(bytes, options)
+        .unwrap()
+        .collect::<Result<_>>()
+        .unwrap();
+    let ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids, vec![1, 4]);
 }

@@ -252,8 +252,8 @@ pub use par1_io as io;
 pub use par1_io::{AsyncReadAt, AsyncWriteSink, IoFuture, IoHints, ReadAt, WriteFuture};
 pub use par1_ir as ir;
 pub use par1_ir::pred::{
-    Collation, ColumnPredicate, ColumnSelector, ColumnStep, FloatComparison, PredicateSemantics,
-    ScalarValue, ValuePredicate, col, row_group_index, row_number,
+    Collation, ColumnPredicate, ColumnSelector, ColumnStep, FilterExpr, FloatComparison,
+    PredicateSemantics, ScalarValue, ValuePredicate, col, row_group_index, row_number,
 };
 pub use par1_ir::schema::FieldMatching;
 #[cfg(feature = "kernel")]
@@ -498,11 +498,13 @@ mod reader_tests {
             FetchPolicy::Eager,
             FetchPolicy::FilterFirst,
         );
+        let _: fn(FilterExpr) -> ScanFilter = ScanFilter::expr;
         let _: fn(&'static str, std::sync::Arc<dyn DynamicPredicateSource>) -> ScanFilter =
             ScanFilter::dynamic;
         let _: fn(&'static str, std::sync::Arc<dyn ColumnFilter>) -> ScanFilter =
             ScanFilter::column;
         let _: fn(Columns, std::sync::Arc<dyn BatchFilter>) -> ScanFilter = ScanFilter::batch;
+        let _: fn(&FilterExpr) -> Option<&ColumnPredicate> = FilterExpr::as_predicate;
         let _: fn(O, IoHints) -> O = O::with_io_hints;
         let _: fn(O, AdaptiveFeedback) -> O = O::with_adaptive_feedback;
         let _: fn() -> Rows = Rows::all;
@@ -549,6 +551,7 @@ mod reader_tests {
             ColumnSelector,
             ValuePredicate,
             ColumnPredicate,
+            FilterExpr,
             ScalarValue,
             PredicateSnapshot,
         )> = None;

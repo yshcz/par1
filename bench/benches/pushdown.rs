@@ -30,8 +30,9 @@ use arrow_schema::{ArrowError, Field, Schema};
 use bytes::Bytes;
 use criterion::{Criterion, Throughput};
 use par1_arrow::reader::{
-    ColumnSelector, Columns, FetchPolicy, OpenOptions, PageIndexPolicy, ParquetFile, ReadAt,
-    ScalarValue, ScanFilter, ScanMetrics, ScanOptions, ValuePredicate as Par1Predicate,
+    ColumnPredicate, ColumnSelector, Columns, FetchPolicy, OpenOptions, PageIndexPolicy,
+    ParquetFile, ReadAt, ScalarValue, ScanFilter, ScanMetrics, ScanOptions,
+    ValuePredicate as Par1Predicate,
 };
 use par1_arrow::writer::{
     ColumnOptions, Compression, Encoding, ParquetWriter, StatisticsLevel, WriteOptions,
@@ -130,7 +131,7 @@ impl Test {
                 upper: None,
             },
         };
-        ScanFilter::pred(ColumnSelector::Leaf(leaf), predicate)
+        ScanFilter::expr(ColumnPredicate::new(ColumnSelector::Leaf(leaf), predicate))
     }
 }
 

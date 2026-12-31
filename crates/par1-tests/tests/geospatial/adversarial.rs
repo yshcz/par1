@@ -204,7 +204,7 @@ fn adversarial_inf_wraparound_dynamic_filter_and_geography_soundness() {
     assert_eq!(dyn_skips, vec![(1, SkipReason::DynamicFilterPruned)]);
 
     // 4. Geography soundness parity:
-    //    - Both prune_row_groups_by_bbox and ScanFilter::Pred prune ONLY RG 0 (point-only [1]),
+    //    - Both prune_row_groups_by_bbox and ScanFilter::Expr prune ONLY RG 0 (point-only [1]),
     //      while failing closed on RG 1 (contains linestring [2]) and RG 2 (contains
     //      GeometryCollection [7]), preserving exact equality with unpruned evaluation!
     let geog_q = BoundingBox::new(80.0, 90.0, 10.0, 20.0);
@@ -239,7 +239,7 @@ fn adversarial_inf_wraparound_dynamic_filter_and_geography_soundness() {
     // Row 2 is a Geography linestring (fails closed -> matched); row 4 is a GC containing a point at (5,5) (does not match).
     assert_eq!(geog_unpruned, vec![2]);
 
-    // Unknown geospatial_types (`None`) on Geography fails closed in ScanFilter::Pred too.
+    // Unknown geospatial_types (`None`) on Geography fails closed in ScanFilter::Expr too.
     let unknown_types_bytes = rewrite_footer(&bytes, |_, _, rgs| {
         rgs[0]
             .column_mut(2)
@@ -265,7 +265,7 @@ fn adversarial_inf_wraparound_dynamic_filter_and_geography_soundness() {
         !ut_skips
             .iter()
             .any(|(_, reason)| *reason == SkipReason::StatsPruned),
-        "Geography with unknown geospatial_types must not be StatsPruned by ScanFilter::Pred, got {ut_skips:?}"
+        "Geography with unknown geospatial_types must not be StatsPruned by ScanFilter::Expr, got {ut_skips:?}"
     );
 }
 

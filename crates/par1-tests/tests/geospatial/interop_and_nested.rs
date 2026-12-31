@@ -387,7 +387,7 @@ fn bidirectional_wire_interop_with_parquet_60() {
     assert_eq!(collect_ids(&got_batches), vec![200]);
     assert_eq!(got_skips, vec![(0, SkipReason::StatsPruned)]);
 
-    // Point-only Geography column written by parquet 60.2.0 also prunes RG 0 via ScanFilter::Pred!
+    // Point-only Geography column written by parquet 60.2.0 also prunes RG 0 via ScanFilter::Expr!
     let (got_geog_batches, got_geog_skips) = run_arrow_scan(
         par1_file
             .scan(
