@@ -1,71 +1,43 @@
 //! Unified 3-value statistics pruning
-//! (`AllExcluded` / `AllMatched` / `Partial`) for row groups and pages.
+//! (`NoMatch` / `AllMatch` / `MayMatch`) for row groups and pages.
 
 use std::cmp::Ordering;
 
-use super::StatisticsTrustPolicy;
 use super::geospatial::geospatial_stats_may_match_bbox;
-use super::trust::{ResolvedStats, StatValueRef, resolve_row_group_stats};
-use crate::file::footer::RowGroupChunkCache;
-use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use super::trust::{ResolvedStats, StatValueRef};
 use crate::filter::predicate::{
     BytesPredicate, Comparison, FloatOrder, FloatPredicate, FloatValue, OrdPredicate,
     PhysicalPredicate, PhysicalPredicateKind, PruningCapabilities, TypedPredicate,
 };
-use par1_format::errors::Result;
-use par1_format::metadata::FooterView;
 use par1_ir::column::Int256;
 
-/// 3-value metadata pruning outcome for one predicate on a row group or page.
+/// 3-value metadata pruning decision for one predicate on a row group or page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PruningResult {
+#[expect(
+    clippy::enum_variant_names,
+    reason = "Match suffix keeps NoMatch, AllMatch, and MayMatch self-descriptive at call sites"
+)]
+pub(crate) enum PruneDecision {
     /// Zero values in the unit can satisfy the predicate.
-    AllExcluded,
+    NoMatch,
     /// Zero values in the unit can fail the predicate.
-    AllMatched,
+    AllMatch,
     /// Values may pass or fail, or statistics are insufficient to prove either.
-    Partial,
-}
-
-/// Overall statistics-pruning outcome for one row group across all active
-/// filters of a read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RowGroupStatsOutcome {
-    /// At least one static filter proved no row in the row group can pass.
-    Excluded,
-    /// A dynamic filter snapshot proved no row in the row group can pass.
-    DynamicExcluded,
-    /// Every active filter is statically proven `AllMatched` with no opaque or
-    /// dynamic filters; row-level filter execution can be skipped.
-    AllMatched,
-    /// Row group survives statistics pruning and needs further filtering.
-    Partial,
-}
-
-/// Detailed row-group statistics pruning result, recording which individual
-/// static filters were proven `AllMatched` so they can be skipped for this row
-/// group.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RowGroupStatsPrune {
-    /// Overall row-group outcome.
-    pub(crate) outcome: RowGroupStatsOutcome,
-    /// Indexed by [`CompiledFilter::id`]: `true` iff that static filter was
-    /// proven `AllMatched` on this row group.
-    pub(crate) matched_filters: Vec<bool>,
+    MayMatch,
 }
 
 /// Checks one compiled predicate against validated row-group or page
 /// statistics using 3-value semantics:
-/// - 0 passable values -> [`PruningResult::AllExcluded`]
-/// - 0 failable values -> [`PruningResult::AllMatched`]
-/// - otherwise -> [`PruningResult::Partial`]
+/// - 0 passable values -> [`PruneDecision::NoMatch`]
+/// - 0 failable values -> [`PruneDecision::AllMatch`]
+/// - otherwise -> [`PruneDecision::MayMatch`]
 pub(crate) fn prune_stats_pred(
     compiled: &PhysicalPredicate,
     stats: &ResolvedStats<'_>,
-) -> PruningResult {
+) -> PruneDecision {
     match &compiled.kind {
-        PhysicalPredicateKind::AlwaysTrue => return PruningResult::AllMatched,
-        PhysicalPredicateKind::AlwaysFalse => return PruningResult::AllExcluded,
+        PhysicalPredicateKind::AlwaysTrue => return PruneDecision::AllMatch,
+        PhysicalPredicateKind::AlwaysFalse => return PruneDecision::NoMatch,
         _ => {}
     }
 
@@ -84,141 +56,12 @@ pub(crate) fn prune_stats_pred(
     let any_can_fail = null_can_fail || non_null_can_fail;
 
     if !any_can_pass {
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     } else if !any_can_fail {
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     } else {
-        PruningResult::Partial
+        PruneDecision::MayMatch
     }
-}
-
-/// Prunes `row_group` against footer statistics for every filter in `plan`.
-#[cfg(test)]
-pub(crate) fn prune_row_group(
-    footer: FooterView<'_>,
-    row_group: usize,
-    rg_chunks: &mut RowGroupChunkCache,
-    plan: &ScanFilterPlan,
-    policy: StatisticsTrustPolicy,
-) -> Result<RowGroupStatsPrune> {
-    prune_row_group_with_matched(footer, row_group, rg_chunks, plan, policy, &[])
-}
-
-/// Prunes `row_group` against footer statistics for every filter in `plan`,
-/// honoring `pre_matched` flags already proven by zero-I/O virtual pruning.
-pub(crate) fn prune_row_group_with_matched(
-    footer: FooterView<'_>,
-    row_group: usize,
-    rg_chunks: &mut RowGroupChunkCache,
-    plan: &ScanFilterPlan,
-    policy: StatisticsTrustPolicy,
-    pre_matched: &[bool],
-) -> Result<RowGroupStatsPrune> {
-    let filter_count = plan.filters().len();
-    let mut matched_filters = vec![false; filter_count];
-
-    if plan.is_statically_false() {
-        return Ok(RowGroupStatsPrune {
-            outcome: RowGroupStatsOutcome::Excluded,
-            matched_filters,
-        });
-    }
-
-    let file_meta = footer.properties();
-    let schema = footer.schema();
-    let num_cols = footer.row_group(row_group).num_columns();
-
-    // Check merged same-leaf static predicates first so conjunctions like
-    // `IsNull AND Eq(7, true)` or `x >= 10 AND x <= 20` can exclude the row group.
-    for merged in plan.pruning_preds() {
-        let leaf = merged.target.leaf;
-        if leaf >= num_cols {
-            continue;
-        }
-        let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
-        let descr = schema.column(leaf);
-        let resolved = resolve_row_group_stats(file_meta, leaf, descr, &chunk, policy);
-        if prune_stats_pred(merged, &resolved) == PruningResult::AllExcluded {
-            return Ok(RowGroupStatsPrune {
-                outcome: RowGroupStatsOutcome::Excluded,
-                matched_filters,
-            });
-        }
-    }
-
-    let mut all_matched = true;
-    for filter in plan.filters() {
-        match filter {
-            CompiledFilter::Predicate { id, pred } => {
-                let leaf = pred.target.leaf;
-                if leaf >= num_cols {
-                    all_matched = false;
-                    continue;
-                }
-                let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
-                let descr = schema.column(leaf);
-                let resolved = resolve_row_group_stats(file_meta, leaf, descr, &chunk, policy);
-                match prune_stats_pred(pred, &resolved) {
-                    PruningResult::AllExcluded => {
-                        return Ok(RowGroupStatsPrune {
-                            outcome: RowGroupStatsOutcome::Excluded,
-                            matched_filters,
-                        });
-                    }
-                    PruningResult::AllMatched => {
-                        matched_filters[*id] = true;
-                    }
-                    PruningResult::Partial => {
-                        all_matched = false;
-                    }
-                }
-            }
-            CompiledFilter::Dynamic { target, .. } => {
-                // Dynamic filters may tighten later, so they never allow
-                // proving RG-wide `AllMatched`; a snapshot that proves
-                // `AllExcluded` is sound because dynamic bounds only tighten.
-                all_matched = false;
-                if let Some(compiled) = filter.dynamic_snapshot()
-                    && target.leaf < num_cols
-                {
-                    let chunk = rg_chunks.get_or_decode(footer, row_group, target.leaf)?;
-                    let descr = schema.column(target.leaf);
-                    let resolved =
-                        resolve_row_group_stats(file_meta, target.leaf, descr, &chunk, policy);
-                    if prune_stats_pred(&compiled, &resolved) == PruningResult::AllExcluded {
-                        return Ok(RowGroupStatsPrune {
-                            outcome: RowGroupStatsOutcome::DynamicExcluded,
-                            matched_filters,
-                        });
-                    }
-                }
-            }
-            CompiledFilter::VirtualPredicate { id, .. } => {
-                if pre_matched.get(*id).copied().unwrap_or(false) {
-                    matched_filters[*id] = true;
-                } else {
-                    all_matched = false;
-                }
-            }
-            CompiledFilter::VirtualDynamic { .. }
-            | CompiledFilter::VirtualColumn { .. }
-            | CompiledFilter::Column { .. }
-            | CompiledFilter::Batch { .. } => {
-                all_matched = false;
-            }
-        }
-    }
-
-    let outcome = if all_matched {
-        RowGroupStatsOutcome::AllMatched
-    } else {
-        RowGroupStatsOutcome::Partial
-    };
-
-    Ok(RowGroupStatsPrune {
-        outcome,
-        matched_filters,
-    })
 }
 
 /// Returns `true` iff `stats` proves BOTH `min` and `max` are present and lie

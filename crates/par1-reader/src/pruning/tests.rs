@@ -16,9 +16,8 @@ use par1_format::types::{
 };
 use par1_ir::{IrColumn, IrData};
 
-use super::stats::{
-    PruningResult, RowGroupStatsOutcome, next_prefix, prune_row_group, prune_stats_pred,
-};
+use super::row_group::{StatsPruneDecision, prune_row_group};
+use super::stats::{PruneDecision, next_prefix, prune_stats_pred};
 use super::trust::{resolve_page_stats, resolve_row_group_stats};
 use super::{StatisticsConverter, StatisticsTrustPolicy};
 
@@ -285,7 +284,7 @@ fn eval_single_predicate(
     null_allowed: bool,
     utf8_replace: bool,
     policy: StatisticsTrustPolicy,
-) -> PruningResult {
+) -> PruneDecision {
     let filters = vec![ScanFilter::from(
         crate::filter::ColumnPredicate::new(ColumnSelector::Leaf(0), pred)
             .with_null_allowed(null_allowed),
@@ -347,7 +346,7 @@ fn parquet_686_legacy_decimal_flba_distrusted() {
         false,
         StatisticsTrustPolicy::SpecCompliant,
     );
-    assert_eq!(res, PruningResult::Partial);
+    assert_eq!(res, PruneDecision::MayMatch);
 }
 
 #[test]
@@ -448,7 +447,7 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -459,7 +458,7 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 
     // IgnoreWriterWorkarounds bypasses created_by check and allows PARQUET-1026 min == max.
@@ -478,7 +477,7 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
             false,
             StatisticsTrustPolicy::IgnoreWriterWorkarounds,
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
 
     // CDH 5.5.0 exception and 1.8.0 pass PARQUET-251, so PARQUET-1026 applies under SpecCompliant.
@@ -504,7 +503,7 @@ fn parquet_251_blocks_corrupt_writer_before_parquet_1026_and_preserves_null_coun
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::AllExcluded
+            PruneDecision::NoMatch
         );
     }
 
@@ -637,7 +636,7 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::Partial
+            PruneDecision::MayMatch
         );
     }
 
@@ -663,7 +662,7 @@ fn footer_column_orders_required_for_modern_stats_and_column_index() {
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
 }
 
@@ -849,28 +848,28 @@ fn truncated_plain_flba_bounds_prune_soundly_and_expose_exactness() {
         eval_rg0(ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
             &[0x0F, 0xFF, 0xFF, 0xFF]
         )))),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     // Shares min prefix with trailing zeros -> strictly > [0x10, 0x00], must NOT be excluded!
     assert_eq!(
         eval_rg0(ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
             &[0x10, 0x00, 0x00, 0x00]
         )))),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     // Interior value -> Partial (never AllMatched on truncated bounds).
     assert_eq!(
         eval_rg0(ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
             &[0x10, 0x00, 0xFF, 0xFF]
         )))),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     // Shares max prefix with trailing zeros -> strictly > [0x10, 0x01] -> excluded!
     assert_eq!(
         eval_rg0(ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(
             &[0x10, 0x01, 0x00, 0x00]
         )))),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     // Range: >= [0x10, 0x01, 0x00, 0x00] -> excluded; < [0x10, 0x01, 0x00, 0x00] -> AllMatched!
     assert_eq!(
@@ -881,7 +880,7 @@ fn truncated_plain_flba_bounds_prune_soundly_and_expose_exactness() {
             )),
             upper: None,
         }),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval_rg0(ValuePredicate::Range {
@@ -891,7 +890,7 @@ fn truncated_plain_flba_bounds_prune_soundly_and_expose_exactness() {
                 false,
             )),
         }),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     // Range: >= [0x10, 0x00, 0x00, 0x00] -> Partial (not falsely AllMatched because min is [0x10, 0x00]).
     assert_eq!(
@@ -902,7 +901,7 @@ fn truncated_plain_flba_bounds_prune_soundly_and_expose_exactness() {
             )),
             upper: None,
         }),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     // Range: > [0x0F, 0xFF, 0xFF, 0xFF] -> AllMatched!
     assert_eq!(
@@ -913,20 +912,20 @@ fn truncated_plain_flba_bounds_prune_soundly_and_expose_exactness() {
             )),
             upper: None,
         }),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     // StartsWith([0x10, 0x00]) -> Partial (not falsely AllMatched), StartsWith([0x10, 0x02]) -> AllExcluded.
     assert_eq!(
         eval_rg0(ValuePredicate::StartsWith(Bytes::from_static(&[
             0x10, 0x00
         ]))),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval_rg0(ValuePredicate::StartsWith(Bytes::from_static(&[
             0x10, 0x02
         ]))),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
 
     // StatisticsConverter as FixedSizeBinary(4): truncated bounds cannot fit
@@ -995,7 +994,7 @@ fn empty_byte_array_decimal_decodes_as_zero_without_panic() {
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
 }
 
@@ -1047,7 +1046,7 @@ fn float_nan_not_eq_and_not_in_require_known_zero_nan_count() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -1058,7 +1057,7 @@ fn float_nan_not_eq_and_not_in_require_known_zero_nan_count() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
 
     // Known nan_count == 0 -> AllExcluded!
@@ -1071,7 +1070,7 @@ fn float_nan_not_eq_and_not_in_require_known_zero_nan_count() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -1082,7 +1081,7 @@ fn float_nan_not_eq_and_not_in_require_known_zero_nan_count() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
 }
 
@@ -1230,13 +1229,13 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
         // MUST stay Partial, while > +0.0 and == 5.0 still exclude and != 5.0 still matches.
         assert_eq!(
             eval(0, ValuePredicate::Eq(c.scalar_zero.clone())),
-            PruningResult::Partial,
+            PruneDecision::MayMatch,
             "{}: RG 0 Eq(+0.0)",
             c.label
         );
         assert_eq!(
             eval(0, ValuePredicate::NotEq(c.scalar_zero.clone())),
-            PruningResult::Partial,
+            PruneDecision::MayMatch,
             "{}: RG 0 NotEq(+0.0)",
             c.label
         );
@@ -1248,7 +1247,7 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
                     upper: Some((c.scalar_zero.clone(), true)),
                 }
             ),
-            PruningResult::Partial,
+            PruneDecision::MayMatch,
             "{}: RG 0 <= +0.0",
             c.label
         );
@@ -1260,19 +1259,19 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
                     upper: None,
                 }
             ),
-            PruningResult::AllExcluded,
+            PruneDecision::NoMatch,
             "{}: RG 0 > +0.0",
             c.label
         );
         assert_eq!(
             eval(0, ValuePredicate::Eq(c.scalar_five.clone())),
-            PruningResult::AllExcluded,
+            PruneDecision::NoMatch,
             "{}: RG 0 Eq(5.0)",
             c.label
         );
         assert_eq!(
             eval(0, ValuePredicate::NotEq(c.scalar_five.clone())),
-            PruningResult::AllMatched,
+            PruneDecision::AllMatch,
             "{}: RG 0 NotEq(5.0)",
             c.label
         );
@@ -1280,13 +1279,13 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
         // RG 1 (min = max = -0.0, explicit nan_count = Some(0)): -0.0 == +0.0 in SQL -> AllMatched!
         assert_eq!(
             eval(1, ValuePredicate::Eq(c.scalar_zero.clone())),
-            PruningResult::AllMatched,
+            PruneDecision::AllMatch,
             "{}: RG 1 Eq(+0.0)",
             c.label
         );
         assert_eq!(
             eval(1, ValuePredicate::NotEq(c.scalar_zero.clone())),
-            PruningResult::AllExcluded,
+            PruneDecision::NoMatch,
             "{}: RG 1 NotEq(+0.0)",
             c.label
         );
@@ -1298,7 +1297,7 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
                     upper: None,
                 }
             ),
-            PruningResult::AllExcluded,
+            PruneDecision::NoMatch,
             "{}: RG 1 > +0.0",
             c.label
         );
@@ -1307,19 +1306,19 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
         for rg in 2..=4 {
             assert_eq!(
                 eval(rg, ValuePredicate::Eq(c.scalar_five.clone())),
-                PruningResult::AllExcluded,
+                PruneDecision::NoMatch,
                 "{}: RG {rg} Eq(5.0)",
                 c.label
             );
             assert_eq!(
                 eval(rg, ValuePredicate::NotEq(c.scalar_five.clone())),
-                PruningResult::AllMatched,
+                PruneDecision::AllMatch,
                 "{}: RG {rg} NotEq(5.0)",
                 c.label
             );
             assert_eq!(
                 eval(rg, ValuePredicate::IsNotNull),
-                PruningResult::AllMatched,
+                PruneDecision::AllMatch,
                 "{}: RG {rg} IsNotNull",
                 c.label
             );
@@ -1358,13 +1357,13 @@ fn float_ieee_total_order_neg_zero_matches_pos_zero_and_all_nan_handled() {
             );
             assert_eq!(
                 eval(rg, ValuePredicate::Eq(c.scalar_one.clone())),
-                PruningResult::Partial,
+                PruneDecision::MayMatch,
                 "{}: RG {rg} Eq(1.0)",
                 c.label
             );
             assert_eq!(
                 eval(rg, ValuePredicate::NotEq(c.scalar_one.clone())),
-                PruningResult::Partial,
+                PruneDecision::MayMatch,
                 "{}: RG {rg} NotEq(1.0)",
                 c.label
             );
@@ -1492,7 +1491,7 @@ fn float_type_defined_and_ieee_contradictory_or_oversized_nan_counts() {
                     false,
                     StatisticsTrustPolicy::SpecCompliant
                 ),
-                PruningResult::Partial,
+                PruneDecision::MayMatch,
                 "TD rg {rg} {tag}"
             );
         }
@@ -1568,7 +1567,7 @@ fn float_type_defined_and_ieee_contradictory_or_oversized_nan_counts() {
                     false,
                     StatisticsTrustPolicy::SpecCompliant
                 ),
-                PruningResult::Partial,
+                PruneDecision::MayMatch,
                 "IEEE rg {rg} {tag}"
             );
         }
@@ -1760,23 +1759,23 @@ fn float_ieee_total_order_unpaired_nan_bounds_and_statistics_converter_bits() {
         if want_all_nan {
             assert_eq!(
                 eval(rg, ValuePredicate::Eq(ScalarValue::Float64(5.0))),
-                PruningResult::AllExcluded,
+                PruneDecision::NoMatch,
                 "RG {rg} Eq(5.0)"
             );
             assert_eq!(
                 eval(rg, ValuePredicate::NotEq(ScalarValue::Float64(5.0))),
-                PruningResult::AllMatched,
+                PruneDecision::AllMatch,
                 "RG {rg} NotEq(5.0)"
             );
         } else {
             assert_eq!(
                 eval(rg, ValuePredicate::Eq(ScalarValue::Float64(5.0))),
-                PruningResult::Partial,
+                PruneDecision::MayMatch,
                 "RG {rg} Eq(5.0)"
             );
             assert_eq!(
                 eval(rg, ValuePredicate::NotEq(ScalarValue::Float64(5.0))),
-                PruningResult::Partial,
+                PruneDecision::MayMatch,
                 "RG {rg} NotEq(5.0)"
             );
         }
@@ -2095,7 +2094,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2106,7 +2105,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2117,7 +2116,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2128,7 +2127,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 
     // [NaN, NaN] + IsNotNull -> AllMatched; Eq(5.0) -> AllExcluded; NotEq(5.0) -> AllMatched.
@@ -2141,7 +2140,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2152,7 +2151,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2163,7 +2162,7 @@ fn float_type_defined_order_zero_widening_exactness_and_nan_discard() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 }
 
@@ -2201,7 +2200,7 @@ fn open_range_bound_is_partial_not_all_matched() {
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
 
     // [10, 20] with min == 10, max == 20, null_count == 0 -> AllMatched.
@@ -2217,7 +2216,7 @@ fn open_range_bound_is_partial_not_all_matched() {
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 }
 
@@ -2265,7 +2264,7 @@ fn utf8_replace_mode_disables_order_pruning_and_replacement_char_eq() {
             true,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
 
     // Eq("abc") contains no U+FFFD and lies outside [F0..., F2...] -> AllExcluded.
@@ -2278,7 +2277,7 @@ fn utf8_replace_mode_disables_order_pruning_and_replacement_char_eq() {
             true,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
 
     // Eq("\u{FFFD}") must NOT exclude (an invalid byte could replace to U+FFFD).
@@ -2293,7 +2292,7 @@ fn utf8_replace_mode_disables_order_pruning_and_replacement_char_eq() {
             true,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
 }
 
@@ -2340,7 +2339,7 @@ fn uint8_out_of_range_null_allowed_folds_to_is_null() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2351,7 +2350,7 @@ fn uint8_out_of_range_null_allowed_folds_to_is_null() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2362,7 +2361,7 @@ fn uint8_out_of_range_null_allowed_folds_to_is_null() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 }
 
@@ -2399,7 +2398,7 @@ fn float16_non_representable_and_int32_wrapping_to_uint8() {
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
 
     // 2) INT32 UINT_8 column (narrow-int wrapping `v as u8` decode):
@@ -2436,7 +2435,7 @@ fn float16_non_representable_and_int32_wrapping_to_uint8() {
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     let conv = StatisticsConverter::try_new(&wrapped_meta, 0).unwrap();
     let maxes = conv.row_group_maxes(&[0]).unwrap();
@@ -2498,7 +2497,7 @@ fn starts_with_pruning_and_all_ff_prefix() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2509,7 +2508,7 @@ fn starts_with_pruning_and_all_ff_prefix() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2520,7 +2519,7 @@ fn starts_with_pruning_and_all_ff_prefix() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 
     let ff = ValuePredicate::StartsWith(Bytes::from_static(b"\xff\xff"));
@@ -2533,7 +2532,7 @@ fn starts_with_pruning_and_all_ff_prefix() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval_single_predicate(
@@ -2544,7 +2543,7 @@ fn starts_with_pruning_and_all_ff_prefix() {
             false,
             StatisticsTrustPolicy::SpecCompliant
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 }
 
@@ -2763,7 +2762,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     );
     let parquet = meta.footer_view();
 
-    // 1) All static filters AllMatched -> RowGroupStatsOutcome::AllMatched.
+    // 1) All static filters AllMatched -> StatsPruneDecision::AllMatched.
     let all_match_filters = vec![
         ScanFilter::pred(
             ColumnSelector::Name("a".to_owned()),
@@ -2790,7 +2789,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         StatisticsTrustPolicy::SpecCompliant,
     )
     .unwrap();
-    assert_eq!(eval.outcome, RowGroupStatsOutcome::AllMatched);
+    assert_eq!(eval.outcome, StatsPruneDecision::AllMatched);
     assert_eq!(eval.matched_filters, vec![true, true]);
 
     // 2) Mixed AllMatched + Partial -> Partial with per-filter matched mask.
@@ -2810,7 +2809,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         StatisticsTrustPolicy::SpecCompliant,
     )
     .unwrap();
-    assert_eq!(eval_mixed.outcome, RowGroupStatsOutcome::Partial);
+    assert_eq!(eval_mixed.outcome, StatsPruneDecision::Partial);
     assert_eq!(eval_mixed.matched_filters, vec![true, false]);
 
     // 3) DynamicColumn blocks AllMatched even when its snapshot matches,
@@ -2833,7 +2832,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         StatisticsTrustPolicy::SpecCompliant,
     )
     .unwrap();
-    assert_eq!(eval_dyn.outcome, RowGroupStatsOutcome::Partial);
+    assert_eq!(eval_dyn.outcome, StatsPruneDecision::Partial);
     assert_eq!(eval_dyn.matched_filters, vec![true, false]);
 
     // Tighten dynamic filter past RG max -> Excluded.
@@ -2851,7 +2850,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
     .unwrap();
     assert_eq!(
         eval_dyn_excluded.outcome,
-        RowGroupStatsOutcome::DynamicExcluded
+        StatsPruneDecision::DynamicExcluded
     );
 
     // 4) Opaque Batch filter blocks AllMatched.
@@ -2875,7 +2874,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         StatisticsTrustPolicy::SpecCompliant,
     )
     .unwrap();
-    assert_eq!(eval_opaque.outcome, RowGroupStatsOutcome::Partial);
+    assert_eq!(eval_opaque.outcome, StatsPruneDecision::Partial);
     assert_eq!(eval_opaque.matched_filters, vec![true, false]);
 
     // 5) Merged contradictory same-leaf filters (`a >= 25 AND a <= 15`) -> Excluded.
@@ -2904,7 +2903,7 @@ fn eval_row_group_stats_all_matched_and_opaque_dynamic_gating() {
         StatisticsTrustPolicy::SpecCompliant,
     )
     .unwrap();
-    assert_eq!(eval_contradictory.outcome, RowGroupStatsOutcome::Excluded);
+    assert_eq!(eval_contradictory.outcome, StatsPruneDecision::Excluded);
 }
 
 fn chunk_with_range(
@@ -3640,7 +3639,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
     );
     let mut rg_chunks = crate::file::footer::RowGroupChunkCache::new();
     assert_eq!(
-        super::bloom::bloom_probe_targets(
+        super::row_group::bloom_probe_targets(
             parquet,
             0,
             &mut rg_chunks,
@@ -3652,7 +3651,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         vec![0]
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             parquet,
             0,
             &mut rg_chunks,
@@ -3662,7 +3661,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Keep
+        super::row_group::BloomPruneDecision::Keep
     );
 
     // 2) IN(1, 99) with ALL missing -> Excluded!
@@ -3675,7 +3674,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             parquet,
             0,
             &mut rg_chunks,
@@ -3685,11 +3684,11 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Excluded
+        super::row_group::BloomPruneDecision::Excluded
     );
     // Skipped (AllMatched) filter neither requests a Bloom probe nor excludes.
     assert!(
-        super::bloom::bloom_probe_targets(
+        super::row_group::bloom_probe_targets(
             parquet,
             0,
             &mut rg_chunks,
@@ -3701,7 +3700,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         .is_empty()
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             parquet,
             0,
             &mut rg_chunks,
@@ -3711,7 +3710,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Keep
+        super::row_group::BloomPruneDecision::Keep
     );
 
     // 3) null_allowed = true: excluded on RG 0 (null_count == Some(0)), kept on RG 1 (null_count == Some(1)).
@@ -3727,7 +3726,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             parquet,
             0,
             &mut rg_chunks,
@@ -3737,10 +3736,10 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Excluded
+        super::row_group::BloomPruneDecision::Excluded
     );
     assert!(
-        super::bloom::bloom_probe_targets(
+        super::row_group::bloom_probe_targets(
             parquet,
             1,
             &mut rg_chunks,
@@ -3752,7 +3751,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         .is_empty()
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             parquet,
             1,
             &mut rg_chunks,
@@ -3762,7 +3761,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Keep
+        super::row_group::BloomPruneDecision::Keep
     );
 
     // 4) Excluded types (UINT_8 without min/max domain proof, variable BYTE_ARRAY DECIMAL, BOOLEAN) -> NEVER probed or excluded!
@@ -3785,7 +3784,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert!(
-        super::bloom::bloom_probe_targets(
+        super::row_group::bloom_probe_targets(
             parquet,
             0,
             &mut rg_chunks,
@@ -3797,7 +3796,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         .is_empty()
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             parquet,
             0,
             &mut rg_chunks,
@@ -3807,7 +3806,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Keep
+        super::row_group::BloomPruneDecision::Keep
     );
 
     // 5) IN list larger than 100 entries is skipped by Bloom probing.
@@ -3821,7 +3820,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert!(
-        super::bloom::bloom_probe_targets(
+        super::row_group::bloom_probe_targets(
             parquet,
             0,
             &mut rg_chunks,
@@ -3833,7 +3832,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         .is_empty()
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             parquet,
             0,
             &mut rg_chunks,
@@ -3843,7 +3842,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Keep
+        super::row_group::BloomPruneDecision::Keep
     );
 
     // 6) DynamicColumn bloom miss -> DynamicExcluded!
@@ -3858,7 +3857,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             parquet,
             0,
             &mut rg_chunks,
@@ -3868,7 +3867,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::DynamicExcluded
+        super::row_group::BloomPruneDecision::DynamicExcluded
     );
 
     // 7) PhysicalType::INT32 retargeted to DataType::Timestamp(Second, None) compiles to
@@ -3922,7 +3921,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             ts_parquet,
             0,
             &mut rg_chunks,
@@ -3932,7 +3931,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Keep
+        super::row_group::BloomPruneDecision::Keep
     );
 
     // Value 99 (in i32 range, absent) -> Excluded.
@@ -3945,7 +3944,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             ts_parquet,
             0,
             &mut rg_chunks,
@@ -3955,7 +3954,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Excluded
+        super::row_group::BloomPruneDecision::Excluded
     );
 
     // Value outside i32 range (cannot equal any widened INT32 value) -> Excluded.
@@ -3971,7 +3970,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
         false,
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             ts_parquet,
             0,
             &mut rg_chunks,
@@ -3981,7 +3980,7 @@ fn eval_bloom_filters_in_conjunct_null_allowed_and_capability_guards() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::Excluded
+        super::row_group::BloomPruneDecision::Excluded
     );
 }
 
@@ -4386,19 +4385,19 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         // Conforming RG 0: Eq, NotEq, Range, In, NotIn all prune accurately.
         assert_eq!(
             eval_rg(0, ValuePredicate::Eq(ScalarValue::Int32(s.absent_low))),
-            PruningResult::AllExcluded,
+            PruneDecision::NoMatch,
             "{} Eq low miss",
             s.name
         );
         assert_eq!(
             eval_rg(0, ValuePredicate::Eq(ScalarValue::Int32(s.absent_high))),
-            PruningResult::AllExcluded,
+            PruneDecision::NoMatch,
             "{} Eq high miss",
             s.name
         );
         assert_eq!(
             eval_rg(0, ValuePredicate::NotEq(ScalarValue::Int32(s.absent_high))),
-            PruningResult::AllMatched,
+            PruneDecision::AllMatch,
             "{} NotEq miss -> AllMatched",
             s.name
         );
@@ -4410,7 +4409,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                     upper: Some((ScalarValue::Int32(s.dom_hi), true)),
                 }
             ),
-            PruningResult::AllMatched,
+            PruneDecision::AllMatch,
             "{} full-domain Range -> AllMatched",
             s.name
         );
@@ -4422,7 +4421,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                     upper: None,
                 }
             ),
-            PruningResult::AllExcluded,
+            PruneDecision::NoMatch,
             "{} high Range -> AllExcluded",
             s.name
         );
@@ -4434,7 +4433,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                     ScalarValue::Int32(s.absent_high),
                 ]))
             ),
-            PruningResult::AllExcluded,
+            PruneDecision::NoMatch,
             "{} In miss -> AllExcluded",
             s.name
         );
@@ -4446,7 +4445,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                     ScalarValue::Int32(s.absent_high),
                 ]))
             ),
-            PruningResult::AllMatched,
+            PruneDecision::AllMatch,
             "{} NotIn miss -> AllMatched",
             s.name
         );
@@ -4454,13 +4453,13 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         // Conforming singleton RG 1: Eq == present -> AllMatched, NotEq == present -> AllExcluded.
         assert_eq!(
             eval_rg(1, ValuePredicate::Eq(ScalarValue::Int32(s.present))),
-            PruningResult::AllMatched,
+            PruneDecision::AllMatch,
             "{} singleton Eq -> AllMatched",
             s.name
         );
         assert_eq!(
             eval_rg(1, ValuePredicate::NotEq(ScalarValue::Int32(s.present))),
-            PruningResult::AllExcluded,
+            PruneDecision::NoMatch,
             "{} singleton NotEq -> AllExcluded",
             s.name
         );
@@ -4482,7 +4481,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             ] {
                 assert_eq!(
                     eval_rg(bad_rg, pred.clone()),
-                    PruningResult::Partial,
+                    PruneDecision::MayMatch,
                     "{} rg={bad_rg} must stay Partial for {pred:?}",
                     s.name
                 );
@@ -4685,7 +4684,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
 
         let mut rg_chunks = crate::file::footer::RowGroupChunkCache::new();
         assert_eq!(
-            super::bloom::bloom_probe_targets(
+            super::row_group::bloom_probe_targets(
                 parquet,
                 0,
                 &mut rg_chunks,
@@ -4699,7 +4698,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
             s.name
         );
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 parquet,
                 0,
                 &mut rg_chunks,
@@ -4709,12 +4708,12 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Keep,
+            super::row_group::BloomPruneDecision::Keep,
             "{} present value must hit Bloom",
             s.name
         );
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 parquet,
                 0,
                 &mut rg_chunks,
@@ -4724,7 +4723,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Excluded,
+            super::row_group::BloomPruneDecision::Excluded,
             "{} absent values in domain-proven RG must be Excluded by Bloom",
             s.name
         );
@@ -4732,7 +4731,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
         // Out-of-domain and one-sided RGs (2, 3, 4, 5): NEVER probed and ALWAYS Keep!
         for bad_rg in [2usize, 3, 4, 5] {
             assert!(
-                super::bloom::bloom_probe_targets(
+                super::row_group::bloom_probe_targets(
                     parquet,
                     bad_rg,
                     &mut rg_chunks,
@@ -4746,7 +4745,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                 s.name
             );
             assert_eq!(
-                super::bloom::probe_bloom(
+                super::row_group::probe_bloom(
                     parquet,
                     bad_rg,
                     &mut rg_chunks,
@@ -4756,7 +4755,7 @@ fn narrow_int_domain_proven_stats_page_index_and_bloom() {
                     StatisticsTrustPolicy::SpecCompliant,
                 )
                 .unwrap(),
-                super::bloom::BloomPruningResult::Keep,
+                super::row_group::BloomPruneDecision::Keep,
                 "{} bad_rg={bad_rg} must not be excluded by Bloom",
                 s.name
             );
@@ -5268,7 +5267,7 @@ fn required_column_corrupt_null_count_and_null_pages_are_distrusted() {
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::AllExcluded
+            PruneDecision::NoMatch
         );
         assert_eq!(
             eval_single_predicate(
@@ -5279,7 +5278,7 @@ fn required_column_corrupt_null_count_and_null_pages_are_distrusted() {
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::AllMatched
+            PruneDecision::AllMatch
         );
         for null_allowed in [false, true] {
             assert_eq!(
@@ -5291,7 +5290,7 @@ fn required_column_corrupt_null_count_and_null_pages_are_distrusted() {
                     false,
                     StatisticsTrustPolicy::SpecCompliant,
                 ),
-                PruningResult::Partial
+                PruneDecision::MayMatch
             );
         }
     }
@@ -5308,7 +5307,7 @@ fn required_column_corrupt_null_count_and_null_pages_are_distrusted() {
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::AllExcluded
+            PruneDecision::NoMatch
         );
         assert_eq!(
             eval_single_predicate(
@@ -5319,7 +5318,7 @@ fn required_column_corrupt_null_count_and_null_pages_are_distrusted() {
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::AllMatched
+            PruneDecision::AllMatch
         );
     }
     assert_eq!(
@@ -5331,7 +5330,7 @@ fn required_column_corrupt_null_count_and_null_pages_are_distrusted() {
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
 
     // Corrupt page-level ColumnIndex on a REQUIRED column:
@@ -5515,7 +5514,7 @@ fn required_column_corrupt_null_count_and_null_pages_are_distrusted() {
         StatisticsTrustPolicy::SpecCompliant,
     )
     .unwrap();
-    assert_eq!(res_null.outcome, RowGroupStatsOutcome::AllMatched);
+    assert_eq!(res_null.outcome, StatsPruneDecision::AllMatched);
     let res_eq1 = prune_row_group(
         nested_meta.footer_view(),
         0,
@@ -5524,7 +5523,7 @@ fn required_column_corrupt_null_count_and_null_pages_are_distrusted() {
         StatisticsTrustPolicy::SpecCompliant,
     )
     .unwrap();
-    assert_eq!(res_eq1.outcome, RowGroupStatsOutcome::Excluded);
+    assert_eq!(res_eq1.outcome, StatsPruneDecision::Excluded);
 }
 
 #[test]
@@ -5612,7 +5611,7 @@ fn required_float_corrupt_null_count_discards_nan_count_and_bounds() {
                     false,
                     StatisticsTrustPolicy::SpecCompliant,
                 ),
-                PruningResult::AllExcluded
+                PruneDecision::NoMatch
             );
             assert_eq!(
                 eval_single_predicate(
@@ -5623,7 +5622,7 @@ fn required_float_corrupt_null_count_discards_nan_count_and_bounds() {
                     false,
                     StatisticsTrustPolicy::SpecCompliant,
                 ),
-                PruningResult::AllMatched
+                PruneDecision::AllMatch
             );
         }
 
@@ -5638,7 +5637,7 @@ fn required_float_corrupt_null_count_discards_nan_count_and_bounds() {
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::Partial
+            PruneDecision::MayMatch
         );
         assert_eq!(
             eval_single_predicate(
@@ -5652,7 +5651,7 @@ fn required_float_corrupt_null_count_discards_nan_count_and_bounds() {
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::Partial
+            PruneDecision::MayMatch
         );
 
         // RG 1 (`nan_count = num_values` with corrupt `null_count = 1`):
@@ -5666,7 +5665,7 @@ fn required_float_corrupt_null_count_discards_nan_count_and_bounds() {
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::Partial
+            PruneDecision::MayMatch
         );
 
         // Page-level ColumnIndex with corrupt null_count (> 0, < 0, and null_page)
@@ -5719,15 +5718,15 @@ fn required_float_corrupt_null_count_discards_nan_count_and_bounds() {
 
             assert_eq!(
                 prune_stats_pred(&compiled_neq1, &resolved),
-                PruningResult::Partial
+                PruneDecision::MayMatch
             );
             assert_eq!(
                 prune_stats_pred(&compiled_ge_neginf, &resolved),
-                PruningResult::Partial
+                PruneDecision::MayMatch
             );
             assert_eq!(
                 prune_stats_pred(&compiled_eq1, &resolved),
-                PruningResult::Partial
+                PruneDecision::MayMatch
             );
         }
     }
@@ -5812,7 +5811,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
     let mut rg_chunks = RowGroupChunkCache::new();
     for rg in 0..3usize {
         assert_eq!(
-            super::bloom::bloom_probe_targets(
+            super::row_group::bloom_probe_targets(
                 req_meta.footer_view(),
                 rg,
                 &mut rg_chunks,
@@ -5825,7 +5824,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
             "REQUIRED rg {rg} must be Bloom-eligible for Eq(99) OR IS NULL"
         );
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 req_meta.footer_view(),
                 rg,
                 &mut rg_chunks,
@@ -5835,11 +5834,11 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Excluded,
+            super::row_group::BloomPruneDecision::Excluded,
             "REQUIRED rg {rg} must prune Eq(99) OR IS NULL via Bloom"
         );
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 req_meta.footer_view(),
                 rg,
                 &mut rg_chunks,
@@ -5849,7 +5848,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Keep
+            super::row_group::BloomPruneDecision::Keep
         );
     }
 
@@ -5889,7 +5888,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
     let mut opt_chunks = RowGroupChunkCache::new();
     for rg in 0..2usize {
         assert!(
-            super::bloom::bloom_probe_targets(
+            super::row_group::bloom_probe_targets(
                 opt_meta.footer_view(),
                 rg,
                 &mut opt_chunks,
@@ -5901,7 +5900,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
             .is_empty()
         );
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 opt_meta.footer_view(),
                 rg,
                 &mut opt_chunks,
@@ -5911,7 +5910,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Keep
+            super::row_group::BloomPruneDecision::Keep
         );
     }
 
@@ -5969,7 +5968,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
             false,
         );
         assert!(
-            super::bloom::bloom_probe_targets(
+            super::row_group::bloom_probe_targets(
                 narrow_meta.footer_view(),
                 0,
                 &mut narrow_chunks,
@@ -5982,7 +5981,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
             "corrupt REQUIRED narrow-int RG must fail domain_guard (null_allowed={null_allowed})"
         );
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 narrow_meta.footer_view(),
                 0,
                 &mut narrow_chunks,
@@ -5992,12 +5991,12 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Keep,
+            super::row_group::BloomPruneDecision::Keep,
             "corrupt REQUIRED narrow-int RG must not prune via Bloom (null_allowed={null_allowed})"
         );
 
         assert_eq!(
-            super::bloom::bloom_probe_targets(
+            super::row_group::bloom_probe_targets(
                 narrow_meta.footer_view(),
                 1,
                 &mut narrow_chunks,
@@ -6010,7 +6009,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
             "clean REQUIRED narrow-int RG must be Bloom-eligible (null_allowed={null_allowed})"
         );
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 narrow_meta.footer_view(),
                 1,
                 &mut narrow_chunks,
@@ -6020,7 +6019,7 @@ fn required_column_bloom_eligibility_with_absent_or_corrupt_null_count() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Excluded,
+            super::row_group::BloomPruneDecision::Excluded,
             "clean REQUIRED narrow-int RG must prune via Bloom (null_allowed={null_allowed})"
         );
     }
@@ -6091,8 +6090,8 @@ fn row_selection_selected_bounds_all_representations_and_unaligned_bitmaps() {
 fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     use std::sync::Mutex;
 
-    use super::stats::prune_row_group_with_matched;
-    use super::virtual_cols::{VirtualRgOutcome, prune_virtual_row_group};
+    use super::row_group::prune_row_group_with_matched;
+    use super::virtual_cols::{VirtualPruneOutcome, prune_virtual_row_group};
     use crate::file::footer::RowGroupChunkCache;
     use crate::filter::{col, row_group_index, row_number};
     use crate::selection::{RowSelection, SelectionRepr};
@@ -6134,19 +6133,19 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let mut matched = vec![false; 1];
     assert_eq!(
         prune_virtual_row_group(&rg_plan, 0, 0, 50, &mut matched),
-        VirtualRgOutcome::Excluded
+        VirtualPruneOutcome::Excluded
     );
     assert_eq!(
         prune_virtual_row_group(&rg_plan, 1, 50, 0, &mut matched),
-        VirtualRgOutcome::Excluded
+        VirtualPruneOutcome::Excluded
     );
     assert_eq!(
         prune_virtual_row_group(&rg_plan, usize::MAX, 0, 50, &mut matched),
-        VirtualRgOutcome::Excluded
+        VirtualPruneOutcome::Excluded
     );
     assert_eq!(
         prune_virtual_row_group(&rg_plan, 1, 50, 50, &mut matched),
-        VirtualRgOutcome::Keep {
+        VirtualPruneOutcome::Keep {
             static_selection: None,
             dynamic_selection: None,
         }
@@ -6158,7 +6157,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let mut matched = vec![false; 1];
     assert_eq!(
         prune_virtual_row_group(&neg_plan, 0, 0, 20, &mut matched),
-        VirtualRgOutcome::Keep {
+        VirtualPruneOutcome::Keep {
             static_selection: Some(RowSelection::from_range(20, 5..11)),
             dynamic_selection: None,
         }
@@ -6169,7 +6168,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let eq_plan = compile(&[row_number().eq(50_i64).into()]);
     assert_eq!(
         prune_virtual_row_group(&eq_plan, 1, 50, 1, &mut [false]),
-        VirtualRgOutcome::Keep {
+        VirtualPruneOutcome::Keep {
             static_selection: None,
             dynamic_selection: None,
         }
@@ -6177,11 +6176,11 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let ne_plan = compile(&[row_number().ne(50_i64).into()]);
     assert_eq!(
         prune_virtual_row_group(&ne_plan, 1, 50, 1, &mut [false]),
-        VirtualRgOutcome::Excluded
+        VirtualPruneOutcome::Excluded
     );
     assert_eq!(
         prune_virtual_row_group(&ne_plan, 1, 48, 5, &mut [false]),
-        VirtualRgOutcome::Keep {
+        VirtualPruneOutcome::Keep {
             static_selection: Some(RowSelection::from_ranges(5, [0..2, 3..5])),
             dynamic_selection: None,
         }
@@ -6191,7 +6190,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let full_in = compile(&[row_number().is_in([10_i64, 11, 12]).into()]);
     assert_eq!(
         prune_virtual_row_group(&full_in, 1, 10, 3, &mut [false]),
-        VirtualRgOutcome::Keep {
+        VirtualPruneOutcome::Keep {
             static_selection: None,
             dynamic_selection: None,
         }
@@ -6199,13 +6198,13 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let full_not_in = compile(&[row_number().not_in([10_i64, 11, 12]).into()]);
     assert_eq!(
         prune_virtual_row_group(&full_not_in, 1, 10, 3, &mut [false]),
-        VirtualRgOutcome::Excluded
+        VirtualPruneOutcome::Excluded
     );
 
     // Dense alternating In / NotIn over 512 rows spills to Bitmap cleanly.
     let evens: Vec<i64> = (0..512_i64).step_by(2).collect();
     let dense_in = compile(&[row_number().is_in(evens.clone()).into()]);
-    let VirtualRgOutcome::Keep {
+    let VirtualPruneOutcome::Keep {
         static_selection: Some(sel),
         ..
     } = prune_virtual_row_group(&dense_in, 0, 0, 512, &mut [false])
@@ -6216,7 +6215,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     assert_eq!(sel.selected_rows(), 256);
 
     let dense_not_in = compile(&[row_number().not_in(evens).into()]);
-    let VirtualRgOutcome::Keep {
+    let VirtualPruneOutcome::Keep {
         static_selection: Some(sel),
         ..
     } = prune_virtual_row_group(&dense_not_in, 0, 0, 512, &mut [false])
@@ -6230,12 +6229,12 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let clamp_in = compile(&[col("off_pos").is_in([i64::MAX - 1, i64::MAX]).into()]);
     assert_eq!(
         prune_virtual_row_group(&clamp_in, 0, i64::MAX - 500, 100, &mut [false]),
-        VirtualRgOutcome::Excluded
+        VirtualPruneOutcome::Excluded
     );
     let clamp_not_in = compile(&[col("off_pos").not_in([i64::MAX - 1, i64::MAX]).into()]);
     assert_eq!(
         prune_virtual_row_group(&clamp_not_in, 0, i64::MAX - 500, 100, &mut [false]),
-        VirtualRgOutcome::Keep {
+        VirtualPruneOutcome::Keep {
             static_selection: None,
             dynamic_selection: None,
         }
@@ -6249,7 +6248,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let mut matched = vec![false; 2];
     assert_eq!(
         prune_virtual_row_group(&cross_ok, 0, 0, 50, &mut matched),
-        VirtualRgOutcome::Keep {
+        VirtualPruneOutcome::Keep {
             static_selection: Some(RowSelection::from_range(50, 10..16)),
             dynamic_selection: None,
         }
@@ -6262,7 +6261,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     ]);
     assert_eq!(
         prune_virtual_row_group(&cross_contra, 0, 0, 50, &mut [false, false]),
-        VirtualRgOutcome::Excluded
+        VirtualPruneOutcome::Excluded
     );
 
     // 4. Dynamic virtual filters: never marked in `matched_filters`, and
@@ -6289,7 +6288,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let mut matched = vec![false; 3];
     assert_eq!(
         prune_virtual_row_group(&three_way, 0, 0, 10, &mut matched),
-        VirtualRgOutcome::DynamicExcluded
+        VirtualPruneOutcome::DynamicExcluded
     );
 
     // Surviving dynamic snapshot narrows `dynamic_selection` without setting `matched_filters`.
@@ -6304,7 +6303,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
     let mut matched = vec![false; 2];
     assert_eq!(
         prune_virtual_row_group(&dyn_plan, 0, 0, 10, &mut matched),
-        VirtualRgOutcome::Keep {
+        VirtualPruneOutcome::Keep {
             static_selection: Some(RowSelection::from_range(10, 2..10)),
             dynamic_selection: Some(RowSelection::from_range(10, 4..9)),
         }
@@ -6324,7 +6323,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
         &[true],
     )
     .unwrap();
-    assert_eq!(pruned_matched.outcome, RowGroupStatsOutcome::AllMatched);
+    assert_eq!(pruned_matched.outcome, StatsPruneDecision::AllMatched);
     assert_eq!(pruned_matched.matched_filters, vec![true]);
 
     let pruned_unmatched = prune_row_group_with_matched(
@@ -6336,7 +6335,7 @@ fn virtual_pruning_static_dynamic_cross_offset_and_bounds_edge_cases() {
         &[false],
     )
     .unwrap();
-    assert_eq!(pruned_unmatched.outcome, RowGroupStatsOutcome::Partial);
+    assert_eq!(pruned_unmatched.outcome, StatsPruneDecision::Partial);
     assert_eq!(pruned_unmatched.matched_filters, vec![false]);
 }
 
@@ -6389,7 +6388,7 @@ fn nullable_corrupt_null_and_nan_counts_fail_closed() {
                 false,
                 StatisticsTrustPolicy::SpecCompliant,
             ),
-            PruningResult::Partial
+            PruneDecision::MayMatch
         );
     }
 
@@ -6436,7 +6435,7 @@ fn nullable_corrupt_null_and_nan_counts_fail_closed() {
             false,
             StatisticsTrustPolicy::SpecCompliant,
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
 
     // 3) Page level: corrupt `null_count > page_value_count`, negative `null_count`,
@@ -6584,24 +6583,24 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
         for pred in [&eq_100, &in_100] {
             assert_eq!(
                 eval(mode, pred, &stats_f64(10.0, 50.0, None, false)),
-                PruningResult::AllExcluded
+                PruneDecision::NoMatch
             );
             assert_eq!(
                 eval(mode, pred, &stats_f64(10.0, 50.0, Some(3), false)),
-                PruningResult::AllExcluded
+                PruneDecision::NoMatch
             );
             assert_eq!(
                 eval(mode, pred, &stats_f64(0.0, 0.0, Some(10), true)),
-                PruningResult::AllExcluded
+                PruneDecision::NoMatch
             );
         }
         assert_eq!(
             eval(mode, &eq_42, &stats_f64(42.0, 42.0, None, false)),
-            PruningResult::Partial
+            PruneDecision::MayMatch
         );
         assert_eq!(
             eval(mode, &eq_42, &stats_f64(42.0, 42.0, Some(0), false)),
-            PruningResult::AllMatched
+            PruneDecision::AllMatch
         );
     }
 
@@ -6616,15 +6615,15 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
     ] {
         assert_eq!(
             eval(mode, &neq_100, &stats_f64(10.0, 50.0, None, false)),
-            PruningResult::AllMatched
+            PruneDecision::AllMatch
         );
         assert_eq!(
             eval(mode, &neq_42, &stats_f64(42.0, 42.0, None, false)),
-            PruningResult::Partial
+            PruneDecision::MayMatch
         );
         assert_eq!(
             eval(mode, &neq_42, &stats_f64(42.0, 42.0, Some(0), false)),
-            PruningResult::AllExcluded
+            PruneDecision::NoMatch
         );
     }
 
@@ -6644,19 +6643,19 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
     ] {
         assert_eq!(
             eval(mode, &between, &stats_f64(10.0, 50.0, None, false)),
-            PruningResult::AllExcluded
+            PruneDecision::NoMatch
         );
         assert_eq!(
             eval(mode, &between, &stats_f64(10.0, 50.0, Some(2), false)),
-            PruningResult::AllExcluded
+            PruneDecision::NoMatch
         );
         assert_eq!(
             eval(mode, &inside, &stats_f64(10.0, 50.0, None, false)),
-            PruningResult::Partial
+            PruneDecision::MayMatch
         );
         assert_eq!(
             eval(mode, &inside, &stats_f64(10.0, 50.0, Some(0), false)),
-            PruningResult::AllMatched
+            PruneDecision::AllMatch
         );
     }
 
@@ -6671,7 +6670,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(10.0, 50.0, None, false)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6679,7 +6678,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(150.0, 200.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6687,7 +6686,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(150.0, 200.0, Some(0), false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         eval(
@@ -6695,7 +6694,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(10.0, 50.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6703,7 +6702,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(10.0, 50.0, Some(0), false)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6711,7 +6710,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(150.0, 200.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6719,7 +6718,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(150.0, 200.0, Some(0), false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         eval(
@@ -6727,7 +6726,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(10.0, 50.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6735,7 +6734,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(10.0, 50.0, Some(0), false)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6743,7 +6742,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &ge_100,
             &stats_f64(150.0, 200.0, None, false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 
     // Row 5: Upper-only x <= 1e308 (including the [42.0, +NaN] case!).
@@ -6757,7 +6756,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
     };
     assert_eq!(
         eval(FloatOrder::Ieee, &le_5, &stats_f64(10.0, 50.0, None, false)),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6765,7 +6764,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_1e308,
             &stats_f64(42.0, 42.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6773,7 +6772,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_1e308,
             &stats_f64(42.0, 42.0, Some(0), false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         eval(
@@ -6781,7 +6780,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_5,
             &stats_f64(10.0, 50.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6789,7 +6788,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_5,
             &stats_f64(10.0, 50.0, Some(0), false)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6797,7 +6796,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_1e308,
             &stats_f64(42.0, 42.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6805,7 +6804,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_1e308,
             &stats_f64(42.0, 42.0, Some(1), false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6813,7 +6812,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_1e308,
             &stats_f64(42.0, 42.0, Some(0), false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         eval(
@@ -6821,7 +6820,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_5,
             &stats_f64(10.0, 50.0, None, false)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6829,7 +6828,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_1e308,
             &stats_f64(42.0, 42.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6837,7 +6836,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &le_1e308,
             &stats_f64(42.0, 42.0, Some(0), false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 
     // Row 6 & 7: Eq(NaN) and NotEq(NaN).
@@ -6849,7 +6848,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &eq_nan,
             &stats_f64(1.0, 2.0, Some(0), false)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6857,7 +6856,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &eq_nan,
             &stats_f64(1.0, 2.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6865,7 +6864,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &eq_nan,
             &stats_f64(0.0, 0.0, Some(10), true)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6873,7 +6872,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &neq_nan,
             &stats_f64(1.0, 2.0, Some(0), false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         eval(
@@ -6881,7 +6880,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &neq_nan,
             &stats_f64(0.0, 0.0, Some(10), true)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6889,7 +6888,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &eq_nan,
             &stats_f64(1.0, 2.0, Some(0), false)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6897,7 +6896,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &eq_nan,
             &stats_f64(0.0, 0.0, Some(10), true)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         eval(
@@ -6905,7 +6904,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &neq_nan,
             &stats_f64(1.0, 2.0, Some(0), false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         eval(
@@ -6913,7 +6912,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &neq_nan,
             &stats_f64(0.0, 0.0, Some(10), true)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
 
     // Row 8: In([100.0, NaN]) / NotIn([100.0, NaN]).
@@ -6931,7 +6930,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &in_with_nan,
             &stats_f64(1.0, 2.0, Some(0), false)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6939,7 +6938,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &in_with_nan,
             &stats_f64(1.0, 2.0, None, false)
         ),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
     assert_eq!(
         eval(
@@ -6947,7 +6946,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &in_with_nan,
             &stats_f64(100.0, 100.0, None, false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         eval(
@@ -6955,7 +6954,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &not_in_with_nan,
             &stats_f64(100.0, 100.0, None, false)
         ),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         eval(
@@ -6963,7 +6962,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
             &not_in_with_nan,
             &stats_f64(1.0, 2.0, Some(0), false)
         ),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
 
     // Row 9: NaN-bounded Ranges under TotalOrder (f32 and f16 too).
@@ -6999,11 +6998,11 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
     };
     assert_eq!(
         prune_stats_pred(&gt_pos_inf_f32, &f32_no_nan),
-        PruningResult::AllExcluded
+        PruneDecision::NoMatch
     );
     assert_eq!(
         prune_stats_pred(&gt_pos_inf_f32, &f32_maybe_nan),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
 
     let lt_pos_nan_f16 = compile_pred_with_semantics(
@@ -7043,11 +7042,11 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
     };
     assert_eq!(
         prune_stats_pred(&lt_pos_nan_f16, &f16_no_nan),
-        PruningResult::AllMatched
+        PruneDecision::AllMatch
     );
     assert_eq!(
         prune_stats_pred(&lt_pos_nan_f16, &f16_maybe_nan),
-        PruningResult::Partial
+        PruneDecision::MayMatch
     );
 
     // Bloom filter soundness across all 3 modes: finite Eq/In (±0.0 included) prunes;
@@ -7103,7 +7102,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
         )
         .unwrap();
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 parquet,
                 0,
                 &mut rg_chunks,
@@ -7113,7 +7112,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Keep
+            super::row_group::BloomPruneDecision::Keep
         );
         // 999.0 misses -> Excluded in all 3 modes.
         let plan_miss = ScanFilterPlan::compile(
@@ -7126,7 +7125,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
         )
         .unwrap();
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 parquet,
                 0,
                 &mut rg_chunks,
@@ -7136,7 +7135,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Excluded
+            super::row_group::BloomPruneDecision::Excluded
         );
         // Eq(NaN) and In([999.0, NaN]) must NOT be bloom-pruned in TotalOrder or NanGreatest.
         if mode != FloatOrder::Ieee {
@@ -7154,7 +7153,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
                 )
                 .unwrap();
                 assert!(
-                    super::bloom::bloom_probe_targets(
+                    super::row_group::bloom_probe_targets(
                         parquet,
                         0,
                         &mut rg_chunks,
@@ -7167,7 +7166,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
                     "NaN Eq/In must disable bloom targets in {mode:?}"
                 );
                 assert_eq!(
-                    super::bloom::probe_bloom(
+                    super::row_group::probe_bloom(
                         parquet,
                         0,
                         &mut rg_chunks,
@@ -7177,7 +7176,7 @@ fn float_compare_mode_stats_and_bloom_pruning_soundness_matrix() {
                         StatisticsTrustPolicy::SpecCompliant,
                     )
                     .unwrap(),
-                    super::bloom::BloomPruningResult::Keep,
+                    super::row_group::BloomPruneDecision::Keep,
                     "NaN Eq/In must never bloom-prune in {mode:?}"
                 );
             }
@@ -7290,7 +7289,7 @@ fn ieee_total_order_omitted_nan_count_never_infers_nan_free_under_total_order() 
         StatisticsTrustPolicy::SpecCompliant,
     )
     .unwrap();
-    assert_eq!(p_rg0.outcome, RowGroupStatsOutcome::Partial);
+    assert_eq!(p_rg0.outcome, StatsPruneDecision::Partial);
     assert_eq!(p_rg0.matched_filters, vec![false]);
 
     // 2. RG-level: f <= 50.0 on RG 1 ([1000, 2000], nan_count = None) MUST stay Partial
@@ -7318,7 +7317,7 @@ fn ieee_total_order_omitted_nan_count_never_infers_nan_free_under_total_order() 
         )
         .unwrap()
         .outcome,
-        RowGroupStatsOutcome::Partial
+        StatsPruneDecision::Partial
     );
     assert_eq!(
         prune_row_group(
@@ -7330,7 +7329,7 @@ fn ieee_total_order_omitted_nan_count_never_infers_nan_free_under_total_order() 
         )
         .unwrap()
         .outcome,
-        RowGroupStatsOutcome::Excluded
+        StatsPruneDecision::Excluded
     );
 
     // 3. Page-index level: omitted ColumnIndex::nan_counts under IEEE_754_TOTAL_ORDER
@@ -7438,7 +7437,7 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
         .unwrap();
         assert_eq!(
             res.outcome,
-            RowGroupStatsOutcome::Partial,
+            StatsPruneDecision::Partial,
             "RG {rg_idx} must not be pruned when dynamic snapshot has null_allowed=true"
         );
     }
@@ -7450,7 +7449,7 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
         StatisticsTrustPolicy::SpecCompliant,
     )
     .unwrap();
-    assert_eq!(rg3.outcome, RowGroupStatsOutcome::DynamicExcluded);
+    assert_eq!(rg3.outcome, StatsPruneDecision::DynamicExcluded);
 
     // Tighten null_allowed true -> false: all four RGs now prune cleanly.
     dyn_src.update_with_null_allowed(lt_10, false);
@@ -7465,7 +7464,7 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
         .unwrap();
         assert_eq!(
             res.outcome,
-            RowGroupStatsOutcome::DynamicExcluded,
+            StatsPruneDecision::DynamicExcluded,
             "RG {rg_idx} must prune once null_allowed tightens to false"
         );
     }
@@ -7627,7 +7626,7 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
     // RG 1 (null_count = 2) and RG 2 (null_count = None): NOT eligible / Keep.
     for rg_idx in [1usize, 2] {
         assert!(
-            super::bloom::bloom_probe_targets(
+            super::row_group::bloom_probe_targets(
                 parquet,
                 rg_idx,
                 &mut rg_chunks,
@@ -7639,7 +7638,7 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
             .is_empty()
         );
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 parquet,
                 rg_idx,
                 &mut rg_chunks,
@@ -7649,12 +7648,12 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::Keep
+            super::row_group::BloomPruneDecision::Keep
         );
     }
     // RG 3 (null_count = 0): eligible and DynamicExcluded despite null_allowed.
     assert_eq!(
-        super::bloom::bloom_probe_targets(
+        super::row_group::bloom_probe_targets(
             parquet,
             3,
             &mut rg_chunks,
@@ -7666,7 +7665,7 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
         vec![0]
     );
     assert_eq!(
-        super::bloom::probe_bloom(
+        super::row_group::probe_bloom(
             parquet,
             3,
             &mut rg_chunks,
@@ -7676,14 +7675,14 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
             StatisticsTrustPolicy::SpecCompliant,
         )
         .unwrap(),
-        super::bloom::BloomPruningResult::DynamicExcluded
+        super::row_group::BloomPruneDecision::DynamicExcluded
     );
 
     // Tightening null_allowed true -> false makes RG 1 and RG 2 bloom-prunable.
     bloom_dyn.update_with_null_allowed(eq_missing, false);
     for rg_idx in [1usize, 2, 3] {
         assert_eq!(
-            super::bloom::probe_bloom(
+            super::row_group::probe_bloom(
                 parquet,
                 rg_idx,
                 &mut rg_chunks,
@@ -7693,7 +7692,7 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
                 StatisticsTrustPolicy::SpecCompliant,
             )
             .unwrap(),
-            super::bloom::BloomPruningResult::DynamicExcluded
+            super::row_group::BloomPruneDecision::DynamicExcluded
         );
     }
 }

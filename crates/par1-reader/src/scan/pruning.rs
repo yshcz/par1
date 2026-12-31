@@ -27,10 +27,10 @@ use crate::file::{PageIndexKind, PageIndexProvider};
 use crate::filter::compile::ScanFilterPlan;
 use crate::metadata::{BloomFilterLoader, PageIndexLoader};
 use crate::pruning::StatisticsTrustPolicy;
-use crate::pruning::bloom::{BloomPruningResult, bloom_probe_targets, probe_bloom};
 use crate::pruning::page_index::{PageIndexPruning, prune_pages_with_static_selection};
-use crate::pruning::stats::{RowGroupStatsOutcome, prune_row_group_with_matched};
-use crate::pruning::virtual_cols::{VirtualRgOutcome, prune_virtual_row_group};
+use crate::pruning::row_group::{BloomPruneDecision, bloom_probe_targets, probe_bloom};
+use crate::pruning::row_group::{StatsPruneDecision, prune_row_group_with_matched};
+use crate::pruning::virtual_cols::{VirtualPruneOutcome, prune_virtual_row_group};
 use crate::selection::RowSelection;
 use crate::settings::{FetchPolicy, IndexErrorPolicy};
 
@@ -68,7 +68,7 @@ enum VirtualSelectionStep {
     clippy::large_enum_variant,
     reason = "transient stack return value never stored in collections"
 )]
-pub(super) enum RgFilterPrune {
+pub(super) enum RowGroupPruneOutcome {
     Keep {
         filters: Option<FilterRuntime>,
         /// Optional exact RG-local selection from static virtual predicates,
@@ -127,7 +127,7 @@ pub(super) enum PageIndexLoadOutcome {
     clippy::large_enum_variant,
     reason = "transient stack return value never stored in collections"
 )]
-pub(super) enum PagePruneOutcome {
+pub(super) enum PagePruneStep {
     /// Page-index pruning proved zero rows survive in this row group.
     Skip(SkipReason),
     /// Surviving selection, remaining residual filters, validated filter
@@ -340,7 +340,7 @@ impl ParquetScan {
                         &pre_matched,
                     ) && matches!(
                         pruned.outcome,
-                        RowGroupStatsOutcome::Excluded | RowGroupStatsOutcome::DynamicExcluded
+                        StatsPruneDecision::Excluded | StatsPruneDecision::DynamicExcluded
                     ) {
                         continue;
                     }
@@ -385,11 +385,13 @@ impl ParquetScan {
         }
         pre_matched.fill(false);
         match prune_virtual_row_group(plan, rg, file_row_offset, rg_rows, pre_matched) {
-            VirtualRgOutcome::Excluded => Ok(VirtualSelectionStep::Skip(SkipReason::StatsPruned)),
-            VirtualRgOutcome::DynamicExcluded => {
+            VirtualPruneOutcome::Excluded => {
+                Ok(VirtualSelectionStep::Skip(SkipReason::StatsPruned))
+            }
+            VirtualPruneOutcome::DynamicExcluded => {
                 Ok(VirtualSelectionStep::Skip(SkipReason::DynamicFilterPruned))
             }
-            VirtualRgOutcome::Keep {
+            VirtualPruneOutcome::Keep {
                 static_selection,
                 dynamic_selection,
             } => {
@@ -417,22 +419,22 @@ impl ParquetScan {
     }
 
     /// Runs zero-I/O virtual selection and (when enabled) physical row-group
-    /// statistics pruning for `planned`: returns [`RgFilterPrune::Keep`] when
-    /// the row group survives or [`RgFilterPrune::Skip`] when pruned.
+    /// statistics pruning for `planned`: returns [`RowGroupPruneOutcome::Keep`] when
+    /// the row group survives or [`RowGroupPruneOutcome::Skip`] when pruned.
     pub(super) fn prune_rg_filters(
         &mut self,
         planned: &PlannedRowGroup,
         rg_rows: usize,
-    ) -> Result<RgFilterPrune> {
+    ) -> Result<RowGroupPruneOutcome> {
         if !planned.apply_filters {
-            return Ok(RgFilterPrune::Keep {
+            return Ok(RowGroupPruneOutcome::Keep {
                 filters: None,
                 static_virtual_selection: None,
                 dynamic_virtual_selection: None,
             });
         }
         let Some(plan) = &self.filter_plan else {
-            return Ok(RgFilterPrune::Keep {
+            return Ok(RowGroupPruneOutcome::Keep {
                 filters: None,
                 static_virtual_selection: None,
                 dynamic_virtual_selection: None,
@@ -453,7 +455,7 @@ impl ParquetScan {
                 &planned.selection,
                 &mut pre_matched,
             )? {
-            VirtualSelectionStep::Skip(reason) => return Ok(RgFilterPrune::Skip(reason)),
+            VirtualSelectionStep::Skip(reason) => return Ok(RowGroupPruneOutcome::Skip(reason)),
             VirtualSelectionStep::Keep {
                 file_row_offset,
                 static_selection,
@@ -462,7 +464,7 @@ impl ParquetScan {
         };
         if !self.exec.pruning.row_group_stats {
             if pre_matched.len() == plan.filters().len() && pre_matched.iter().all(|&m| m) {
-                return Ok(RgFilterPrune::Keep {
+                return Ok(RowGroupPruneOutcome::Keep {
                     filters: None,
                     static_virtual_selection,
                     dynamic_virtual_selection,
@@ -483,7 +485,7 @@ impl ParquetScan {
                 &mut self.rg_chunks,
                 &self.adaptive,
             )?;
-            return Ok(RgFilterPrune::Keep {
+            return Ok(RowGroupPruneOutcome::Keep {
                 filters: Some(rt),
                 static_virtual_selection,
                 dynamic_virtual_selection,
@@ -499,16 +501,16 @@ impl ParquetScan {
             &pre_matched,
         )?;
         match pruned.outcome {
-            RowGroupStatsOutcome::Excluded => Ok(RgFilterPrune::Skip(SkipReason::StatsPruned)),
-            RowGroupStatsOutcome::DynamicExcluded => {
-                Ok(RgFilterPrune::Skip(SkipReason::DynamicFilterPruned))
+            StatsPruneDecision::Excluded => Ok(RowGroupPruneOutcome::Skip(SkipReason::StatsPruned)),
+            StatsPruneDecision::DynamicExcluded => {
+                Ok(RowGroupPruneOutcome::Skip(SkipReason::DynamicFilterPruned))
             }
-            RowGroupStatsOutcome::AllMatched => Ok(RgFilterPrune::Keep {
+            StatsPruneDecision::AllMatched => Ok(RowGroupPruneOutcome::Keep {
                 filters: None,
                 static_virtual_selection,
                 dynamic_virtual_selection,
             }),
-            RowGroupStatsOutcome::Partial => {
+            StatsPruneDecision::Partial => {
                 let rt = FilterRuntime::new(
                     Arc::clone(plan),
                     pruned.matched_filters,
@@ -519,7 +521,7 @@ impl ParquetScan {
                     &mut self.rg_chunks,
                     &self.adaptive,
                 )?;
-                Ok(RgFilterPrune::Keep {
+                Ok(RowGroupPruneOutcome::Keep {
                     filters: Some(rt),
                     static_virtual_selection,
                     dynamic_virtual_selection,
@@ -629,7 +631,7 @@ impl ParquetScan {
                 ) else {
                     continue;
                 };
-                if pruned.outcome != RowGroupStatsOutcome::Partial {
+                if pruned.outcome != StatsPruneDecision::Partial {
                     continue;
                 }
                 matched_storage = pruned.matched_filters;
@@ -779,9 +781,9 @@ impl ParquetScan {
             by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
         )? {
-            BloomPruningResult::Excluded => Ok(Some(SkipReason::BloomPruned)),
-            BloomPruningResult::DynamicExcluded => Ok(Some(SkipReason::DynamicFilterPruned)),
-            BloomPruningResult::Keep => Ok(None),
+            BloomPruneDecision::Excluded => Ok(Some(SkipReason::BloomPruned)),
+            BloomPruneDecision::DynamicExcluded => Ok(Some(SkipReason::DynamicFilterPruned)),
+            BloomPruneDecision::Keep => Ok(None),
         }
     }
 
@@ -901,8 +903,8 @@ impl ParquetScan {
     }
 
     /// Evaluates loaded column and offset page indexes against active filters
-    /// for `row_group`, returning [`PagePruneOutcome::Skip`] if every row is
-    /// excluded or [`PagePruneOutcome::Keep`] with the refined selection and
+    /// for `row_group`, returning [`PagePruneStep::Skip`] if every row is
+    /// excluded or [`PagePruneStep::Keep`] with the refined selection and
     /// validated `OffsetIndex`es.
     pub(super) fn prune_row_group_pages(
         &mut self,
@@ -911,7 +913,7 @@ impl ParquetScan {
         static_selection: Option<&RowSelection>,
         mut filters: Option<FilterRuntime>,
         run_ci_pruning: bool,
-    ) -> Result<PagePruneOutcome> {
+    ) -> Result<PagePruneStep> {
         let (prevalidated_offset_indexes, partial_selection) =
             if run_ci_pruning && let Some(rt) = &filters {
                 let merged = MergedPageIndex::new(
@@ -950,7 +952,7 @@ impl ParquetScan {
                             } else {
                                 SkipReason::PageIndexPruned
                             };
-                            return Ok(PagePruneOutcome::Skip(reason));
+                            return Ok(PagePruneStep::Skip(reason));
                         }
                         PageIndexPruning::Selection {
                             selection: pruned_sel,
@@ -980,7 +982,7 @@ impl ParquetScan {
                 (Vec::new(), None)
             };
 
-        Ok(PagePruneOutcome::Keep {
+        Ok(PagePruneStep::Keep {
             selection,
             filters,
             prevalidated_offset_indexes,

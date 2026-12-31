@@ -18,7 +18,7 @@ use crate::settings::VirtualColumnKind;
     clippy::large_enum_variant,
     reason = "transient stack return value never stored in collections"
 )]
-pub(crate) enum VirtualRgOutcome {
+pub(crate) enum VirtualPruneOutcome {
     /// Static virtual predicate(s) proved zero rows in this row group pass.
     Excluded,
     /// Static virtual predicates survived, but a dynamic virtual filter
@@ -50,9 +50,9 @@ pub(crate) fn prune_virtual_row_group(
     file_row_offset: i64,
     rg_rows: usize,
     matched_filters: &mut [bool],
-) -> VirtualRgOutcome {
+) -> VirtualPruneOutcome {
     if plan.is_statically_false() {
-        return VirtualRgOutcome::Excluded;
+        return VirtualPruneOutcome::Excluded;
     }
 
     let mut static_selection: Option<RowSelection> = None;
@@ -71,11 +71,11 @@ pub(crate) fn prune_virtual_row_group(
     // intersection becomes empty.
     for pred in plan.merged_virtual_static() {
         match eval_virtual_pred_on_rg(pred, row_group, file_row_offset, rg_rows) {
-            VirtualPredEval::AllExcluded => return VirtualRgOutcome::Excluded,
+            VirtualPredEval::AllExcluded => return VirtualPruneOutcome::Excluded,
             VirtualPredEval::AllMatched => {}
             VirtualPredEval::Exact(sel) => {
                 if !intersect_into(&mut static_selection, sel) {
-                    return VirtualRgOutcome::Excluded;
+                    return VirtualPruneOutcome::Excluded;
                 }
             }
         }
@@ -99,16 +99,16 @@ pub(crate) fn prune_virtual_row_group(
             continue;
         };
         match eval_virtual_pred_on_rg(&compiled, row_group, file_row_offset, rg_rows) {
-            VirtualPredEval::AllExcluded => return VirtualRgOutcome::DynamicExcluded,
+            VirtualPredEval::AllExcluded => return VirtualPruneOutcome::DynamicExcluded,
             VirtualPredEval::AllMatched => {}
             VirtualPredEval::Exact(sel) => {
                 if let Some(static_sel) = &static_selection
                     && !static_sel.intersects(&sel)
                 {
-                    return VirtualRgOutcome::DynamicExcluded;
+                    return VirtualPruneOutcome::DynamicExcluded;
                 }
                 if !intersect_into(&mut dynamic_selection, sel) {
-                    return VirtualRgOutcome::DynamicExcluded;
+                    return VirtualPruneOutcome::DynamicExcluded;
                 }
             }
         }
@@ -120,10 +120,10 @@ pub(crate) fn prune_virtual_row_group(
     if let (Some(s), Some(d)) = (&static_selection, &dynamic_selection)
         && !s.intersects(d)
     {
-        return VirtualRgOutcome::DynamicExcluded;
+        return VirtualPruneOutcome::DynamicExcluded;
     }
 
-    VirtualRgOutcome::Keep {
+    VirtualPruneOutcome::Keep {
         static_selection,
         dynamic_selection,
     }

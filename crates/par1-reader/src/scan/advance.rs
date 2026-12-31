@@ -12,7 +12,9 @@ use par1_ir::IrBatch;
 
 use super::fetch::FetchStartOutcome;
 use super::metrics::SkipReason;
-use super::pruning::{BloomStartOutcome, PageIndexLoadOutcome, PagePruneOutcome, RgFilterPrune};
+use super::pruning::{
+    BloomStartOutcome, PageIndexLoadOutcome, PagePruneStep, RowGroupPruneOutcome,
+};
 use super::requests::ReqKey;
 use super::row_group::{BloomStage, PageIndexStage, ScanPhase};
 use super::{ParquetScan, ScanPoll, bloom_request_intent};
@@ -237,12 +239,12 @@ impl ParquetScan {
         self.active_static_selection = None;
         let (filters, static_virtual_selection, dynamic_virtual_selection) =
             match self.prune_rg_filters(&planned, rg_rows)? {
-                RgFilterPrune::Keep {
+                RowGroupPruneOutcome::Keep {
                     filters,
                     static_virtual_selection,
                     dynamic_virtual_selection,
                 } => (filters, static_virtual_selection, dynamic_virtual_selection),
-                RgFilterPrune::Skip(reason) => {
+                RowGroupPruneOutcome::Skip(reason) => {
                     self.plan.pop_front();
                     return Ok(self.skipped(row_group, reason));
                 }
@@ -336,11 +338,11 @@ impl ParquetScan {
                 filters,
                 run_ci_pruning,
             )? {
-            PagePruneOutcome::Skip(reason) => {
+            PagePruneStep::Skip(reason) => {
                 self.plan.pop_front();
                 return Ok(self.skipped(row_group, reason));
             }
-            PagePruneOutcome::Keep {
+            PagePruneStep::Keep {
                 selection,
                 filters,
                 prevalidated_offset_indexes,
