@@ -1,204 +1,28 @@
-//! Core decode state ([`DecodeState`]), column bindings, metrics, payload page
-//! trackers, residency proof ([`Resident`]), and demand protocol
-//! ([`ResidencySource`], [`LeafDemand`], [`DecodeStep`]).
+//! Core row-group decode state ([`DecodeState`], [`OpenDecodeState`],
+//! [`DecodePhase`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::ops::Range;
 use std::sync::Arc;
 
 use par1_format::errors::{ParquetError, Result};
 use par1_ir::schema::IrSchema;
-use par1_ir::{IrBatch, IrColumn};
 
-use super::binding::{BoundColumn, ColumnUsage, RowBudget};
+use super::binding::{BoundColumn, RowBudget};
 use super::metrics::RowGroupMetrics;
 use super::output::{OutputBuffer, OutputPlan};
+use super::residency::{ChunkInput, ColumnCursor, ColumnDecoder};
 use super::survival::PayloadPageTracker;
 use super::window::{RowWindow, SuspendedWindow};
 use crate::file::validate::ValidatedOffsetIndex;
 use crate::leaf::FlatLeafDecoder;
-use crate::nested::{BatchBudget, NestedDecoder};
-use crate::page::{PageMetrics, SharedPageCache, SparsePage};
+use crate::nested::BatchBudget;
+use crate::page::SharedPageCache;
 use crate::selection::SelectionCursor;
-use crate::value::{ChunkDecodeInfo, ChunkOptions};
+use crate::value::ChunkOptions;
 
 /// Window size used to evaluate `FilterOnly` columns when `Columns::None`
 /// emits one coalesced 0-column batch per row group.
 pub(crate) const PROJECTION_NONE_FILTER_WINDOW: usize = 8192;
-
-/// The reader of a decoded column.
-#[derive(Debug)]
-pub(crate) enum ColumnDecoder {
-    Flat(FlatLeafDecoder),
-    Nested(NestedDecoder),
-}
-
-impl ColumnDecoder {
-    pub(super) fn read(&mut self, n: usize) -> Result<IrColumn> {
-        match self {
-            Self::Flat(r) => r.read_ir(n),
-            Self::Nested(r) => r.read_ir(n),
-        }
-    }
-
-    pub(super) fn skip(&mut self, n: usize) -> Result<usize> {
-        match self {
-            Self::Flat(r) => r.skip_deferred(n),
-            Self::Nested(r) => r.skip(n),
-        }
-    }
-
-    pub(super) fn rows_left(&self) -> u64 {
-        match self {
-            Self::Flat(r) => r.rows_left(),
-            Self::Nested(r) => r.rows_left(),
-        }
-    }
-
-    pub(super) fn take_page_metrics(&mut self) -> PageMetrics {
-        match self {
-            Self::Flat(r) => r.take_page_metrics(),
-            Self::Nested(r) => r.take_page_metrics(),
-        }
-    }
-
-    pub(super) fn push_sparse_pages(&mut self, leaf: usize, pages: Vec<SparsePage>) {
-        match self {
-            Self::Flat(r) => r.push_sparse_pages(pages),
-            Self::Nested(r) => r.push_sparse_pages(leaf, pages),
-        }
-    }
-}
-
-/// Per-column decoder handle and deferred skip count inside [`OpenDecodeState`].
-#[derive(Debug)]
-pub(super) struct ColumnCursor {
-    pub(super) decoder: Option<ColumnDecoder>,
-    pub(super) pending_skips: usize,
-}
-
-impl ColumnCursor {
-    #[inline]
-    pub(super) fn unopened() -> Self {
-        Self {
-            decoder: None,
-            pending_skips: 0,
-        }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn open(decoder: ColumnDecoder) -> Self {
-        Self {
-            decoder: Some(decoder),
-            pending_skips: 0,
-        }
-    }
-}
-
-/// Owned bytes for one physical leaf column chunk: either a full contiguous
-/// column chunk or a sparse dictionary prefix plus selected data pages.
-#[derive(Debug, Clone)]
-pub(crate) enum ChunkBytes {
-    Contiguous(bytes::Bytes),
-    Sparse {
-        dict_prefix: Option<(bytes::Bytes, u64)>,
-        pages: VecDeque<SparsePage>,
-    },
-}
-
-impl ChunkBytes {
-    pub(crate) fn byte_len(&self) -> u64 {
-        match self {
-            Self::Contiguous(b) => b.len() as u64,
-            Self::Sparse {
-                dict_prefix, pages, ..
-            } => {
-                let d = dict_prefix.as_ref().map_or(0u64, |(b, _)| b.len() as u64);
-                let p: u64 = pages.iter().map(|sp| sp.bytes.len() as u64).sum();
-                d.saturating_add(p)
-            }
-        }
-    }
-}
-
-/// The bytes of one physical leaf column chunk and what the footer says about it.
-#[derive(Debug, Clone)]
-pub(crate) struct ChunkInput {
-    pub(crate) bytes: ChunkBytes,
-    pub(crate) meta: ChunkDecodeInfo,
-    /// The footer's `total_uncompressed_size` of the chunk, for estimates.
-    pub(crate) uncompressed_size: u64,
-}
-
-/// Compile-time witness that every remaining required byte range of a
-/// [`RowGroupDecoder`](super::RowGroupDecoder) has been flushed into its state,
-/// ensuring resident stepping cannot request additional leaves.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Resident(());
-
-impl Resident {
-    /// Witnesses residency after all required extents covering the remaining
-    /// row group have been flushed into [`DecodeState`].
-    #[inline]
-    pub(crate) const fn from_flushed_store() -> Self {
-        Self(())
-    }
-
-    /// Witnesses residency for a row group whose active columns reference zero
-    /// physical Parquet leaf chunks.
-    #[inline]
-    pub(crate) const fn no_leaves() -> Self {
-        Self(())
-    }
-
-    /// Witnesses residency for unit tests built over already-open leaf decoders.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn for_test() -> Self {
-        Self(())
-    }
-}
-
-/// Missing leaf range emitted internally by on-demand stepping.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LeafDemand {
-    pub(crate) usage: ColumnUsage,
-    pub(crate) rows: Range<usize>,
-}
-
-/// Outcome of one demand-driven step of [`RowGroupDecoder`](super::RowGroupDecoder).
-#[derive(Debug)]
-pub(crate) enum DecodeStep {
-    Batch(IrBatch),
-    NeedLeaves(LeafDemand),
-    Done,
-}
-
-/// Residency adapter parameterizing demand-driven decoding between
-/// proven-resident decoding (`Missing = Infallible`) and on-demand fetching
-/// (`Missing = LeafDemand`).
-pub(crate) trait ResidencySource {
-    type Missing;
-
-    /// Flushes all leaf bytes matching `usage` covering `rows` into `state`,
-    /// returning `Err(Self::Missing)` without flushing partial leaves when any
-    /// matching slot is not yet resident.
-    fn ensure(
-        &mut self,
-        state: &mut DecodeState,
-        usage: ColumnUsage,
-        rows: Range<usize>,
-    ) -> std::result::Result<(), Self::Missing>;
-
-    /// Whether leaves are fetched lazily per window (`FilterFirst`): on-demand
-    /// stepping skips speculative multi-window joining and cross-window output
-    /// coalescing, and trims/splits filtered payload windows across page gaps.
-    fn is_on_demand(&self) -> bool;
-
-    /// Whether skipping `gap` omits at least one complete output-only page.
-    fn gap_skips_payload_page(&self, gap: Range<usize>) -> bool;
-}
 
 /// Active column cursors, lazily-staged leaf chunks, live sparse page lengths,
 /// nested batch budget, and queued short-read windows inside
