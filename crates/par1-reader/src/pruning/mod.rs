@@ -12,6 +12,7 @@
 pub(crate) mod bloom;
 pub mod geospatial;
 pub(crate) mod page_index;
+pub(crate) mod row_group;
 mod stat_columns;
 pub(crate) mod stats;
 pub(crate) mod trust;

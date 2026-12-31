@@ -28,27 +28,11 @@ use crate::filter::bind::scalar::{
     exact_scaled_tick, format_time_unit_nanos, scalar_as_time_scaled, scalar_as_timestamp_scaled,
     try_scalar_as_i128,
 };
-use crate::filter::compile::ScanFilterPlan;
 use crate::filter::predicate::{
     MAX_BLOOM_IN_VALUES, PhysicalPredicate, PhysicalPredicateKind, TypedPredicate,
 };
 use crate::stat_bounds::is_decimal_column;
 use par1_format::F16;
-
-/// Outcome of evaluating bloom filters for one row group.
-///
-/// A bloom filter hit never proves `AllMatched` (false positives are possible
-/// and bloom filters only represent a subset of predicates).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BloomPruningResult {
-    /// No bloom filter ruled the row group out.
-    Keep,
-    /// A static `Eq`/`In` filter missed on every candidate -> `SkipReason::BloomPruned`.
-    Excluded,
-    /// A dynamic `Eq`/`In` filter snapshot missed on every candidate ->
-    /// `SkipReason::DynamicFilterPruned`.
-    DynamicExcluded,
-}
 
 /// Checks whether `value` may exist in `filter` for a column described by
 /// `descr` (`false` proves `value` is absent).
@@ -261,86 +245,7 @@ fn scalar_int<T: TryFrom<i128>>(value: &ScalarValue, what: &str) -> Result<T> {
     })
 }
 
-/// Returns sorted, deduplicated Parquet leaf indices in `row_group` that have a
-/// bloom filter recorded and at least one Bloom-eligible active predicate.
-pub(crate) fn bloom_probe_targets(
-    footer: FooterView<'_>,
-    row_group: usize,
-    rg_chunks: &mut RowGroupChunkCache,
-    compiled_filters: &ScanFilterPlan,
-    skip_filter: &[bool],
-    policy: StatisticsTrustPolicy,
-) -> Result<Vec<usize>> {
-    let file_meta = footer.properties();
-    let schema = footer.schema();
-    let num_cols = footer.row_group(row_group).num_columns();
-    let mut leaves = Vec::new();
-    let mut consider = |pred: &PhysicalPredicate| -> Result<()> {
-        let leaf = pred.target.leaf;
-        if leaf >= num_cols {
-            return Ok(());
-        }
-        let Some(descr) = schema.columns().get(leaf) else {
-            return Ok(());
-        };
-        let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
-        if chunk.bloom_filter_offset().is_none() {
-            return Ok(());
-        }
-        if is_bloom_eligible(pred, file_meta, leaf, descr, &chunk, policy) {
-            leaves.push(leaf);
-        }
-        Ok(())
-    };
-
-    // Merged same-leaf conjunctions (`x IN (1, 2) AND x IN (2, 3)`) need
-    // fewer probes, and never revive a filter that `skip_filter` marks.
-    for pred in compiled_filters.merged_static(skip_filter) {
-        consider(&pred)?;
-    }
-    for pred in compiled_filters.dynamic_snapshots(skip_filter) {
-        consider(&pred)?;
-    }
-
-    par1_ir::sort::sort_usize(&mut leaves);
-    leaves.dedup();
-    Ok(leaves)
-}
-
-/// Evaluates loaded bloom filters (`filters_by_leaf`, keyed by Parquet leaf
-/// index) against active static and dynamic predicates for `row_group`.
-///
-/// Uses AND-conjunct short-circuiting across filters: an `In(S)` predicate
-/// excludes the row group only when ALL candidates (and equivalent `±0.0`
-/// encodings) miss.
-pub(crate) fn probe_bloom(
-    footer: FooterView<'_>,
-    row_group: usize,
-    rg_chunks: &mut RowGroupChunkCache,
-    compiled_filters: &ScanFilterPlan,
-    skip_filter: &[bool],
-    filters_by_leaf: &HashMap<usize, Sbbf>,
-    policy: StatisticsTrustPolicy,
-) -> Result<BloomPruningResult> {
-    if filters_by_leaf.is_empty() {
-        return Ok(BloomPruningResult::Keep);
-    }
-
-    for pred in compiled_filters.merged_static(skip_filter) {
-        if probe_compiled_excluded(footer, row_group, rg_chunks, filters_by_leaf, &pred, policy)? {
-            return Ok(BloomPruningResult::Excluded);
-        }
-    }
-    for pred in compiled_filters.dynamic_snapshots(skip_filter) {
-        if probe_compiled_excluded(footer, row_group, rg_chunks, filters_by_leaf, &pred, policy)? {
-            return Ok(BloomPruningResult::DynamicExcluded);
-        }
-    }
-
-    Ok(BloomPruningResult::Keep)
-}
-
-fn probe_compiled_excluded(
+pub(crate) fn probe_compiled_excluded(
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
@@ -370,7 +275,7 @@ fn probe_compiled_excluded(
 
 /// Whether `pred` is eligible for bloom filter pruning given the chunk's
 /// metadata and trusted row-group statistics.
-fn is_bloom_eligible(
+pub(crate) fn is_bloom_eligible(
     pred: &PhysicalPredicate,
     file_meta: &FileProperties,
     leaf: usize,
