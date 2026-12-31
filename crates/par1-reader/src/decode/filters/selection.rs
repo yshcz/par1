@@ -10,8 +10,9 @@ use par1_ir::schema::IrType;
 use super::super::binding::FilterBinding;
 use super::super::state::DecodeState;
 use super::super::window::{MAX_FILTER_WINDOW_ROWS, RowWindow, WindowColumn};
+use super::is_view_ir_type;
 use super::plan::RowGroupFilterPlan;
-use super::{drop_selected_columns, is_view_ir_type};
+use super::runtime::drop_selected_columns;
 use crate::selection::{SelectionView, WindowSelection};
 use crate::transform::{compact_column_view, compact_sparse_view_column, gather_u16_indices};
 
@@ -177,6 +178,12 @@ impl DecodeState {
             }
         }
         Ok(())
+    }
+
+    /// Clears all remaining selected rows in `win` and drops any selected columns.
+    pub(super) fn clear_window_selection(&self, win: &mut RowWindow) {
+        win.sel = WindowSelection::None(win.sel.len());
+        drop_selected_columns(win);
     }
 
     /// Intersects `win.sel` with `mask` evaluated over the currently selected
