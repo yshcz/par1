@@ -764,13 +764,13 @@ fn virtual_columns_next_batch_into_pooling_and_native_async_reader() {
     let async_opts = ScanOptions::new()
         .with_columns(Columns::None)
         .with_virtual_columns(vcols())
-        .with_filter(ScanFilter::pred(
+        .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(20), true)),
                 upper: Some((ScalarValue::Int64(100), false)),
             },
-        ))
+        )))
         .with_batch_size(6)
         .with_offset(3)
         .with_limit(20);
@@ -1430,13 +1430,13 @@ fn virtual_columns_row_number_offsets_multiple_and_lazy_footer() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_virtual_columns(vcols())
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("id".into()),
                     ValuePredicate::Range {
                         lower: Some((ScalarValue::Int64(15), true)),
                         upper: Some((ScalarValue::Int64(90), false)),
                     },
-                ))
+                )))
                 .with_offset(2)
                 .with_limit(10)
                 .with_batch_size(4),
@@ -1623,10 +1623,10 @@ fn virtual_columns_lazy_footer_zero_chunk_decode_rows_and_plan_mutations() {
             ScanOptions::new()
                 .with_columns(Columns::names(["id"]))
                 .with_virtual_columns(vcols())
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("val".into()),
                     ValuePredicate::Eq(ScalarValue::Int64(1)),
-                ))
+                )))
                 .with_batch_size(50),
         )
         .unwrap();

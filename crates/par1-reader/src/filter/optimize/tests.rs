@@ -1,0 +1,738 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::{
+    ArrayRef, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
+    StructArray,
+};
+use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_schema::{DataType, Field, Fields, Schema};
+use bytes::Bytes;
+use par1_arrow::writer::ParquetWriter;
+use par1_ir::BitBuilder;
+use par1_ir::schema::IrType;
+
+use super::{MAX_FILTER_DEPTH, MAX_FILTER_NODES, check_expr_limits, flatten_and};
+use crate::file::ParquetFile;
+use crate::filter::bind::{ColumnUse, FilterBinder};
+use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::predicate::CompileContext;
+use crate::filter::truth::TruthMask;
+use crate::filter::{
+    Collation, ColumnSelector, FilterExpr, FilterOrder, FloatComparison, PredicateSemantics,
+    ScalarValue, ScanFilter, ValuePredicate, col, row_number,
+};
+use crate::settings::{Columns, OpenOptions, PruningOptions, Rows, Utf8Mode, VirtualColumn};
+use crate::{ParquetReader, ScanOptions};
+
+fn field_with_id(name: &str, dt: DataType, nullable: bool, id: i32) -> Field {
+    let mut meta = HashMap::new();
+    meta.insert("PARQUET:field_id".to_owned(), id.to_string());
+    Field::new(name, dt, nullable).with_metadata(meta)
+}
+
+fn write_arrow_fixture(batch: &RecordBatch) -> (Bytes, ParquetFile) {
+    let mut writer = ParquetWriter::try_new(Vec::new(), batch.schema()).unwrap();
+    writer.write(batch).unwrap();
+    let (_meta, raw) = writer.finish_into_inner().unwrap();
+    let bytes = Bytes::from(raw);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+    (bytes, file)
+}
+
+fn make_sample_fixture() -> (Bytes, ParquetFile) {
+    let city_field = Arc::new(field_with_id("city", DataType::Utf8, true, 101));
+    let req_fields = Fields::from(vec![Arc::clone(&city_field)]);
+    let item_field = Arc::new(field_with_id("item", DataType::Int32, false, 301));
+
+    let schema = Arc::new(Schema::new(vec![
+        field_with_id("id", DataType::Int64, false, 1),
+        field_with_id("score", DataType::Int32, true, 2),
+        field_with_id("request", DataType::Struct(req_fields.clone()), true, 100),
+        field_with_id("tags", DataType::List(Arc::clone(&item_field)), true, 300),
+        field_with_id("metric", DataType::Float64, true, 4),
+    ]));
+
+    // Rows:
+    // 0: id=1, score=Some(95), request=Some({ city: Some("Seoul") }), tags=Some([1, 2]), metric=Some(1.0)
+    // 1: id=2, score=None,     request=Some({ city: Some("Busan") }), tags=None,         metric=Some(f64::NAN)
+    // 2: id=3, score=Some(50), request=None (struct NULL),            tags=Some([3]),    metric=Some(5.0)
+    // 3: id=4, score=Some(80), request=Some({ city: Some("tokyo") }), tags=Some([]),     metric=None
+    // 4: id=5, score=None,     request=Some({ city: None }),          tags=None,         metric=Some(10.0)
+    let ids: ArrayRef = Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4, 5]));
+    let scores: ArrayRef = Arc::new(Int32Array::from(vec![
+        Some(95),
+        None,
+        Some(50),
+        Some(80),
+        None,
+    ]));
+    let city: ArrayRef = Arc::new(StringArray::from(vec![
+        Some("Seoul"),
+        Some("Busan"),
+        Some("Seoul"), // masked by parent struct NULL at row 2
+        Some("tokyo"),
+        None,
+    ]));
+    let req_nulls = NullBuffer::from(vec![true, true, false, true, true]);
+    let request: ArrayRef = Arc::new(StructArray::new(req_fields, vec![city], Some(req_nulls)));
+
+    let tag_values: ArrayRef = Arc::new(Int32Array::from(vec![1_i32, 2, 3]));
+    let tag_offsets = OffsetBuffer::new(vec![0_i32, 2, 2, 3, 3, 3].into());
+    let tag_nulls = NullBuffer::from(vec![true, false, true, true, false]);
+    let tags: ArrayRef = Arc::new(ListArray::new(
+        item_field,
+        tag_offsets,
+        tag_values,
+        Some(tag_nulls),
+    ));
+
+    let metrics: ArrayRef = Arc::new(Float64Array::from(vec![
+        Some(1.0),
+        Some(f64::NAN),
+        Some(5.0),
+        None,
+        Some(10.0),
+    ]));
+
+    let batch = RecordBatch::try_new(schema, vec![ids, scores, request, tags, metrics]).unwrap();
+    write_arrow_fixture(&batch)
+}
+
+fn read_ids(bytes: &Bytes, file: &ParquetFile, opts: ScanOptions) -> Vec<i64> {
+    let opts = opts.with_columns(Columns::roots([0]));
+    let reader: ParquetReader<Bytes> = file.scan(opts).unwrap().into_reader(bytes.clone());
+    let mut out = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        out.extend_from_slice(batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+    }
+    out
+}
+
+fn compile_plan(file: &ParquetFile, filters: &[ScanFilter]) -> crate::Result<ScanFilterPlan> {
+    let ctl = CompileContext {
+        parquet_schema: file.parquet_schema(),
+        mapping: file.leaf_mapping().mapping(),
+        virtual_columns: &[],
+        utf8_replace: file.schema_options().utf8_mode() == Utf8Mode::Replace,
+        semantics: PredicateSemantics::new(),
+    };
+    ScanFilterPlan::compile(&ctl, filters, FilterOrder::Fixed)
+}
+
+#[test]
+fn enforces_max_depth_and_max_node_budget() {
+    let mut deep = FilterExpr::from(col("id").eq(1_i64));
+    for _ in 0..MAX_FILTER_DEPTH {
+        deep = !deep;
+    }
+    assert!(check_expr_limits(&deep).is_err());
+
+    let wide = FilterExpr::all((0..=MAX_FILTER_NODES).map(|i| col("id").eq(i as i64)));
+    assert!(check_expr_limits(&wide).is_err());
+
+    // Alternating NOT/OR at max legal depth (255) must compile, evaluate, and drop
+    // cleanly without overflowing a constrained thread stack.
+    let (bytes, file) = make_sample_fixture();
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let mut expr = col("id").eq(3_i64).or(false);
+            // 127 pairs of !(OR(expr, FALSE)) => root at 0, leaf at max legal depth 255;
+            // odd negation count flips `id == 3` to `id != 3`.
+            for _ in 0..127 {
+                expr = !(expr.or(false));
+            }
+            read_ids(&bytes, &file, ScanOptions::new().with_filter(expr))
+        })
+        .unwrap();
+    assert_eq!(handle.join().unwrap(), vec![1, 2, 4, 5]);
+}
+
+#[test]
+fn flattens_nested_and_singleton_or_and_double_negation() {
+    let a = FilterExpr::from(col("a").eq(1_i64));
+    let b = FilterExpr::from(col("b").eq(2_i64));
+    let wrapped = !!FilterExpr::any([FilterExpr::all([a.clone(), b.clone()])]);
+    let mut out = Vec::new();
+    flatten_and(&wrapped, &mut out);
+    assert_eq!(out, vec![&a, &b]);
+}
+
+#[test]
+fn truth_mask_satisfies_sql_three_valued_kleene_algebra() {
+    // 0 = FALSE, 1 = TRUE, 2 = UNKNOWN (NULL), spanning >64 rows.
+    let states_a: Vec<u8> = (0..75_u8).map(|i| i % 3).collect();
+    let states_b: Vec<u8> = (0..75_u8).map(|i| (i / 3) % 3).collect();
+
+    let build = |states: &[u8]| {
+        let mut val = BitBuilder::new(states.len());
+        let mut known = BitBuilder::new(states.len());
+        for &s in states {
+            val.append(s == 1);
+            known.append(s != 2);
+        }
+        TruthMask::new(val.finish_bit_buf(), Some(known.finish_bit_buf()))
+    };
+
+    let mask_a = build(&states_a);
+    let mask_b = build(&states_b);
+
+    let not_a = build(&states_a).not().into_selection();
+    for (i, &a) in states_a.iter().enumerate() {
+        assert_eq!(not_a.mask().is_valid(i), a == 0, "NOT mismatch at {i}");
+    }
+
+    let and_ab = mask_a.and(&mask_b);
+    let not_and_ab = mask_a.and(&mask_b).not().into_selection();
+    let and_sel = and_ab.into_selection();
+    for (i, (&a, &b)) in states_a.iter().zip(&states_b).enumerate() {
+        let expected = match (a, b) {
+            (1, 1) => 1_u8,
+            (0, _) | (_, 0) => 0_u8,
+            _ => 2_u8,
+        };
+        assert_eq!(and_sel.mask().is_valid(i), expected == 1);
+        assert_eq!(not_and_ab.mask().is_valid(i), expected == 0);
+    }
+
+    let or_ab = mask_a.or(&mask_b);
+    let not_or_ab = mask_a.or(&mask_b).not().into_selection();
+    let or_sel = or_ab.into_selection();
+    for (i, (&a, &b)) in states_a.iter().zip(&states_b).enumerate() {
+        let expected = match (a, b) {
+            (1, _) | (_, 1) => 1_u8,
+            (0, 0) => 0_u8,
+            _ => 2_u8,
+        };
+        assert_eq!(or_sel.mask().is_valid(i), expected == 1);
+        assert_eq!(not_or_ab.mask().is_valid(i), expected == 0);
+    }
+
+    // TruthMask::unknown obeys Kleene laws under NOT, AND, and OR.
+    let unk = TruthMask::unknown(75);
+    let not_unk = TruthMask::unknown(75).not().into_selection();
+    let false_and_unk_not = TruthMask::constant(75, false)
+        .and(&unk)
+        .not()
+        .into_selection();
+    let true_or_unk = TruthMask::constant(75, true).or(&unk).into_selection();
+    let false_or_unk_not = TruthMask::constant(75, false)
+        .or(&unk)
+        .not()
+        .into_selection();
+    for i in 0..75 {
+        assert!(!not_unk.mask().is_valid(i));
+        assert!(false_and_unk_not.mask().is_valid(i));
+        assert!(true_or_unk.mask().is_valid(i));
+        assert!(!false_or_unk_not.mask().is_valid(i));
+    }
+}
+
+#[test]
+fn lowers_and_evaluates_pushdown_group_nulls_and_three_valued_exprs() {
+    let (bytes, file) = make_sample_fixture();
+
+    // Top-level AND of primitive leaves lowers directly to CompiledFilter::Predicate.
+    let leaf_expr = col("score")
+        .ge(80_i32)
+        .and(!ColumnSelector::path(["request", "city"]).is_null());
+    let plan = compile_plan(&file, &[leaf_expr.clone().into()]).unwrap();
+    assert_eq!(plan.filters().len(), 2);
+    assert!(
+        plan.filters()
+            .iter()
+            .all(|f| matches!(f, CompiledFilter::Predicate { .. }))
+    );
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(leaf_expr)),
+        vec![1, 4]
+    );
+
+    // Group null checks on Struct and List lower to CompiledFilter::Expr.
+    for group_expr in [
+        !col("request").is_null(),
+        !ColumnSelector::path(["request"]).is_null(),
+        !ColumnSelector::FieldId(100).is_null(),
+    ] {
+        let plan = compile_plan(&file, &[group_expr.clone().into()]).unwrap();
+        assert_eq!(plan.filters().len(), 1);
+        assert!(matches!(plan.filters()[0], CompiledFilter::Expr { .. }));
+        assert_eq!(
+            read_ids(&bytes, &file, ScanOptions::new().with_filter(group_expr)),
+            vec![1, 2, 4, 5]
+        );
+    }
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new().with_filter(FilterExpr::from(col("tags").is_null())),
+        ),
+        vec![2, 5]
+    );
+
+    // Three-valued OR, NOT, nested struct nulls, and virtual columns.
+    let or_expr = col("score")
+        .ge(90_i32)
+        .or(ColumnSelector::path(["request", "city"]).eq("Busan"))
+        .or(row_number().eq(3_i64));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(or_expr)),
+        vec![1, 2, 4]
+    );
+
+    let not_score = !col("score").ge(80_i32);
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(not_score)),
+        vec![3]
+    );
+
+    // Row 2 has NULL parent struct (`request = None`), so `NOT(request.city = "Seoul")`
+    // is UNKNOWN at row 2 and row 4 -> only Busan (2) and tokyo (4) survive.
+    let not_city = !ColumnSelector::path(["request", "city"]).eq("Seoul");
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(not_city)),
+        vec![2, 4]
+    );
+
+    // Named virtual column + physical columns in OR.
+    let line_vc = VirtualColumn::row_number_with_offset("line", 10);
+    let mixed = col("line")
+        .eq(11_i64)
+        .or(ColumnSelector::Leaf(1).eq(50_i32))
+        .or(ColumnSelector::FieldId(101).eq("tokyo"));
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new()
+                .with_virtual_column(line_vc)
+                .with_filter(mixed),
+        ),
+        vec![2, 3, 4]
+    );
+}
+
+#[test]
+fn validates_all_branches_and_handles_three_valued_literals_and_unfiltered_groups() {
+    let (bytes, file) = make_sample_fixture();
+
+    // Every branch is validated even under TRUE OR <bad> / FALSE AND <bad>.
+    assert!(
+        file.scan(ScanOptions::new().with_filter(FilterExpr::from(true).or(col("missing").eq(1))))
+            .is_err()
+    );
+    assert!(
+        file.scan(
+            ScanOptions::new().with_filter(FilterExpr::from(false).and(col("missing").eq(1)))
+        )
+        .is_err()
+    );
+    assert!(
+        file.scan(ScanOptions::new().with_filter(!col("missing").is_not_null().or_null()),)
+            .is_err()
+    );
+
+    // Pure three-valued constants: TRUE and NOT(FALSE) keep all rows;
+    // FALSE, UNKNOWN, NOT(TRUE), NOT(UNKNOWN), and (FALSE OR UNKNOWN) drop all rows.
+    for keep_all in [
+        FilterExpr::from(true),
+        FilterExpr::all(std::iter::empty::<FilterExpr>()),
+        !FilterExpr::from(false),
+        !FilterExpr::any(std::iter::empty::<FilterExpr>()),
+        FilterExpr::from(false).or(FilterExpr::from(true)),
+        FilterExpr::unknown().or(FilterExpr::from(true)),
+    ] {
+        assert_eq!(
+            read_ids(&bytes, &file, ScanOptions::new().with_filter(keep_all)),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    for drop_all in [
+        FilterExpr::from(false),
+        FilterExpr::unknown(),
+        FilterExpr::any(std::iter::empty::<FilterExpr>()),
+        !FilterExpr::from(true),
+        !FilterExpr::unknown(),
+        !FilterExpr::all(std::iter::empty::<FilterExpr>()),
+        !col("score").is_not_null().or_null(),
+        FilterExpr::from(false).or(FilterExpr::unknown()),
+        !FilterExpr::from(false).or(FilterExpr::unknown()),
+    ] {
+        // Also verify with pruning disabled so statically_false still excludes filtered groups.
+        assert_eq!(
+            read_ids(
+                &bytes,
+                &file,
+                ScanOptions::new()
+                    .with_pruning(PruningOptions::DECODE_ONLY)
+                    .with_filter(drop_all.clone()),
+            ),
+            Vec::<i64>::new()
+        );
+        // Unfiltered row groups (`apply_filters = false`) bypass constant FALSE/UNKNOWN.
+        let rows = Rows::builder().row_group_unfiltered(0, ..).build();
+        assert_eq!(
+            read_ids(
+                &bytes,
+                &file,
+                ScanOptions::new().with_rows(rows).with_filter(drop_all),
+            ),
+            vec![1, 2, 3, 4, 5]
+        );
+    }
+
+    // UNKNOWN inside OR / AND with a real column follows Kleene algebra.
+    let unk_or_id = FilterExpr::unknown().or(col("id").eq(3_i64));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(unk_or_id)),
+        vec![3]
+    );
+    let not_false_and_unk = !(col("id").eq(3_i64).and(FilterExpr::unknown()));
+    // At id != 3: FALSE AND UNKNOWN = FALSE -> NOT(FALSE) = TRUE.
+    // At id == 3: TRUE AND UNKNOWN = UNKNOWN -> NOT(UNKNOWN) = UNKNOWN -> dropped.
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new().with_filter(not_false_and_unk),
+        ),
+        vec![1, 2, 4, 5]
+    );
+}
+
+#[test]
+fn propagates_predicate_semantics_into_compound_or_and_not_expressions() {
+    let (bytes, file) = make_sample_fixture();
+
+    // Scan-level ASCII case-insensitive string + NanGreatest float semantics apply inside OR/NOT.
+    let expr = ColumnSelector::path(["request", "city"])
+        .eq("TOKYO")
+        .or(col("metric").gt(9.0_f64));
+    // Default (Binary + IEEE): "tokyo" != "TOKYO", NaN > 9.0 is false -> only row 4 (10.0, id=5).
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(expr.clone())),
+        vec![5]
+    );
+    // With scan-level AsciiCaseInsensitive + NanGreatest: row 1 (NaN > 9.0), row 3 ("tokyo"), row 4 (10.0).
+    let semantics = PredicateSemantics::new()
+        .with_collation(Collation::AsciiCaseInsensitive)
+        .with_float_comparison(FloatComparison::NanGreatest);
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new()
+                .with_predicate_semantics(semantics)
+                .with_filter(expr.clone()),
+        ),
+        vec![2, 4, 5]
+    );
+
+    // `with_default_*` fills unspecified leaf rules while preserving explicit leaf overrides.
+    let with_defaults = col("metric")
+        .gt(9.0_f64)
+        .with_float_comparison(FloatComparison::Ieee)
+        .or(ColumnSelector::path(["request", "city"]).eq("TOKYO"))
+        .with_default_collation(Collation::AsciiCaseInsensitive)
+        .with_default_float_comparison(FloatComparison::NanGreatest);
+    // Leaf kept Ieee (so NaN does not match), while city inherited AsciiCaseInsensitive (matches "tokyo").
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(with_defaults)),
+        vec![4, 5]
+    );
+
+    // `with_*` overrides leaf rules symmetrically with `ColumnPredicate`.
+    let overridden = col("metric")
+        .gt(9.0_f64)
+        .with_float_comparison(FloatComparison::Ieee)
+        .or(ColumnSelector::path(["request", "city"]).eq("TOKYO"))
+        .with_collation(Collation::AsciiCaseInsensitive)
+        .with_float_comparison(FloatComparison::NanGreatest);
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(overridden)),
+        vec![2, 4, 5]
+    );
+}
+
+#[test]
+fn filter_value_type_resolves_primitives_virtuals_and_rejects_groups() {
+    let (_bytes, file) = make_sample_fixture();
+    let line_vc = VirtualColumn::row_number_with_offset("line", 10);
+    let vcs = std::slice::from_ref(&line_vc);
+
+    assert_eq!(
+        file.filter_value_type(&col("score"), vcs).unwrap(),
+        IrType::Int32
+    );
+    assert_eq!(
+        file.filter_value_type(&ColumnSelector::FieldId(101), vcs)
+            .unwrap(),
+        IrType::Utf8
+    );
+    assert_eq!(
+        file.filter_value_type(&row_number(), vcs).unwrap(),
+        IrType::Int64
+    );
+    assert_eq!(
+        file.filter_value_type(&col("line"), vcs).unwrap(),
+        IrType::Int64
+    );
+
+    // Group columns and repeated leaves fail under value-type lookup.
+    assert!(file.filter_value_type(&col("request"), vcs).is_err());
+    assert!(file.filter_value_type(&col("tags"), vcs).is_err());
+    assert!(
+        file.filter_value_type(&ColumnSelector::FieldId(301), vcs)
+            .is_err()
+    );
+    assert_eq!(
+        ColumnUse::for_predicate(&ValuePredicate::IsNull),
+        ColumnUse::NullCheck
+    );
+    assert_eq!(
+        ColumnUse::for_predicate(&ValuePredicate::Eq(ScalarValue::Int64(1))),
+        ColumnUse::Value
+    );
+    assert!(
+        FilterBinder::from_file(&file, vcs)
+            .bind(&col("request"), ColumnUse::NullCheck)
+            .is_ok()
+    );
+}
+
+#[test]
+fn single_condition_and_compound_expr_bind_identically() {
+    let (bytes, file) = make_sample_fixture();
+
+    // Group null checks must behave identically as standalone ColumnPredicate and inside compound FilterExpr.
+    for (cond, expected) in [
+        (col("request").is_null(), vec![3]),
+        (col("request").is_not_null(), vec![1, 2, 4, 5]),
+        (ColumnSelector::path(["request"]).is_null(), vec![3]),
+        (ColumnSelector::FieldId(100).is_null(), vec![3]),
+        (col("tags").is_null(), vec![2, 5]),
+    ] {
+        let standalone = ScanFilter::from(cond.clone());
+        let compound = ScanFilter::from(cond.clone().and(true));
+
+        let plan_single = compile_plan(&file, std::slice::from_ref(&standalone)).unwrap();
+        let plan_compound = compile_plan(&file, std::slice::from_ref(&compound)).unwrap();
+        assert_eq!(plan_single.filters().len(), 1);
+        assert_eq!(plan_compound.filters().len(), 1);
+        assert!(matches!(
+            plan_single.filters()[0],
+            CompiledFilter::Expr { .. }
+        ));
+        assert!(matches!(
+            plan_compound.filters()[0],
+            CompiledFilter::Expr { .. }
+        ));
+
+        assert_eq!(
+            read_ids(&bytes, &file, ScanOptions::new().with_filter(standalone)),
+            expected
+        );
+        assert_eq!(
+            read_ids(&bytes, &file, ScanOptions::new().with_filter(compound)),
+            expected
+        );
+    }
+
+    // Parent struct and child leaf sharing the same Parquet field_id:
+    // IsNull/IsNotNull are ambiguous on both standalone ColumnPredicate and compound FilterExpr,
+    // while value predicates resolve unambiguously to the child leaf on both.
+    let child = Arc::new(field_with_id("val", DataType::Int32, true, 77));
+    let grp_fields = Fields::from(vec![Arc::clone(&child)]);
+    let dup_schema = Arc::new(Schema::new(vec![
+        field_with_id("id", DataType::Int64, false, 1),
+        field_with_id("wrap", DataType::Struct(grp_fields.clone()), true, 77),
+    ]));
+    let dup_ids: ArrayRef = Arc::new(Int64Array::from(vec![1_i64, 2, 3]));
+    let dup_vals: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), None, Some(20)]));
+    let dup_wrap: ArrayRef = Arc::new(StructArray::new(
+        grp_fields,
+        vec![dup_vals],
+        Some(NullBuffer::from(vec![true, true, false])),
+    ));
+    let dup_batch = RecordBatch::try_new(dup_schema, vec![dup_ids, dup_wrap]).unwrap();
+    let (dup_bytes, dup_file) = write_arrow_fixture(&dup_batch);
+
+    for bad_filter in [
+        ScanFilter::from(ColumnSelector::FieldId(77).is_null()),
+        ScanFilter::from(ColumnSelector::FieldId(77).is_null().and(true)),
+        ScanFilter::from(ColumnSelector::FieldId(77).is_not_null()),
+        ScanFilter::from(ColumnSelector::FieldId(77).is_not_null().and(true)),
+    ] {
+        let err = dup_file
+            .scan(ScanOptions::new().with_filter(bad_filter))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::InvalidInput(msg) if msg.contains("ambiguous")
+            ),
+            "expected ambiguous InvalidInput, got {err:?}"
+        );
+    }
+
+    for good_filter in [
+        ScanFilter::from(ColumnSelector::FieldId(77).eq(10_i32)),
+        ScanFilter::from(ColumnSelector::FieldId(77).eq(10_i32).and(true)),
+    ] {
+        assert_eq!(
+            read_ids(
+                &dup_bytes,
+                &dup_file,
+                ScanOptions::new().with_filter(good_filter),
+            ),
+            vec![1]
+        );
+    }
+
+    // Offset-aware physical/virtual ambiguity diagnostics match across standalone ColumnPredicate and compound FilterExpr.
+    let shifted_vc = VirtualColumn::row_number_with_offset("id", 100);
+    for amb in [
+        ScanFilter::from(col("id").eq(100_i64)),
+        ScanFilter::from(col("id").eq(100_i64).and(true)),
+    ] {
+        let err = file
+            .scan(
+                ScanOptions::new()
+                    .with_virtual_column(shifted_vc.clone())
+                    .with_filter(amb),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::InvalidInput(msg)
+                    if msg.contains("offset 100") && msg.contains("distinct name")
+            ),
+            "expected offset-aware InvalidInput, got {err:?}"
+        );
+    }
+
+    // Coexisting top-level Struct and primitive sharing the same name:
+    // Value predicates bind the unique primitive leaf (matching Path and FieldId),
+    // while IsNull/IsNotNull reject as ambiguous on both standalone ColumnPredicate and compound FilterExpr.
+    let mix_city = Arc::new(Field::new("city", DataType::Utf8, true));
+    let mix_req_fields = Fields::from(vec![Arc::clone(&mix_city)]);
+    let mix_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("request", DataType::Struct(mix_req_fields.clone()), true),
+        Field::new("request", DataType::Utf8, true),
+    ]));
+    let mix_ids: ArrayRef = Arc::new(Int64Array::from(vec![1_i64, 2]));
+    let mix_struct: ArrayRef = Arc::new(StructArray::new(
+        mix_req_fields,
+        vec![Arc::new(StringArray::from(vec![Some("Busan"), None])) as ArrayRef],
+        None,
+    ));
+    let mix_prim: ArrayRef = Arc::new(StringArray::from(vec![Some("Seoul"), Some("Tokyo")]));
+    let mix_batch = RecordBatch::try_new(mix_schema, vec![mix_ids, mix_struct, mix_prim]).unwrap();
+    let (mix_bytes, mix_file) = write_arrow_fixture(&mix_batch);
+
+    assert_eq!(
+        mix_file.filter_value_type(&col("request"), &[]).unwrap(),
+        IrType::Utf8
+    );
+    for value_filter in [
+        ScanFilter::from(col("request").eq("Seoul")),
+        ScanFilter::from(col("request").eq("Seoul").and(true)),
+        ScanFilter::from(ColumnSelector::path(["request"]).eq("Seoul")),
+    ] {
+        assert_eq!(
+            read_ids(
+                &mix_bytes,
+                &mix_file,
+                ScanOptions::new().with_filter(value_filter),
+            ),
+            vec![1]
+        );
+    }
+    for null_filter in [
+        ScanFilter::from(col("request").is_null()),
+        ScanFilter::from(col("request").is_null().and(true)),
+        ScanFilter::from(ColumnSelector::path(["request"]).is_null()),
+    ] {
+        let err = mix_file
+            .scan(ScanOptions::new().with_filter(null_filter))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                par1_format::errors::ParquetErrorKind::InvalidInput(msg) if msg.contains("ambiguous")
+            ),
+            "expected ambiguous InvalidInput, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn constant_folding_is_independent_of_operand_order_and_reads_zero_bytes() {
+    let (bytes, file) = make_sample_fixture();
+
+    let count_and_bytes = |expr: FilterExpr| -> (usize, u64) {
+        let opts = ScanOptions::new()
+            .with_columns(Columns::None)
+            .with_filter(expr);
+        let mut reader: ParquetReader<Bytes> = file.scan(opts).unwrap().into_reader(bytes.clone());
+        let mut rows = 0usize;
+        for batch in &mut reader {
+            rows += batch.unwrap().num_rows();
+        }
+        (rows, reader.metrics().compressed_bytes_consumed)
+    };
+
+    // Dominating TRUE in OR and dominating FALSE in AND fold in either operand order with 0 bytes read.
+    for expr in [
+        FilterExpr::from(true).or(col("score").ge(80_i32)),
+        col("score").ge(80_i32).or(true),
+        !(FilterExpr::from(false).and(col("score").ge(80_i32))),
+        !(col("score").ge(80_i32).and(false)),
+    ] {
+        assert_eq!(count_and_bytes(expr), (5, 0));
+    }
+
+    for expr in [
+        FilterExpr::from(false).and(col("score").ge(80_i32)),
+        col("score").ge(80_i32).and(false),
+        !(FilterExpr::from(true).or(col("score").ge(80_i32))),
+        !(col("score").ge(80_i32).or(true)),
+    ] {
+        assert_eq!(count_and_bytes(expr), (0, 0));
+    }
+
+    // Unreachable invalid branches are still validated regardless of operand order.
+    for bad in [
+        col("missing").eq(1_i32).or(true),
+        !(col("missing").eq(1_i32).and(false)),
+        col("missing").eq(1_i32).and(false),
+    ] {
+        assert!(file.scan(ScanOptions::new().with_filter(bad)).is_err());
+    }
+
+    // SQL UNKNOWN does not fold a dynamic sibling to a constant (needed for NOT).
+    for expr in [
+        !(col("id").eq(3_i64).and(FilterExpr::unknown())),
+        !(FilterExpr::unknown().and(col("id").eq(3_i64))),
+    ] {
+        assert_eq!(
+            read_ids(&bytes, &file, ScanOptions::new().with_filter(expr)),
+            vec![1, 2, 4, 5]
+        );
+    }
+    for expr in [
+        col("id").eq(3_i64).or(FilterExpr::unknown()),
+        FilterExpr::unknown().or(col("id").eq(3_i64)),
+    ] {
+        assert_eq!(
+            read_ids(&bytes, &file, ScanOptions::new().with_filter(expr)),
+            vec![3]
+        );
+    }
+}

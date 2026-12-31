@@ -10,6 +10,7 @@ use super::super::binding::FilterBinding;
 use crate::adaptive::{ColdStartKey, FilterFeedback};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::plan::WindowExprPlan;
 
 /// Returns whether a column chunk's data pages are dictionary-encoded.
 fn is_chunk_dictionary_encoded(chunk: &ColumnChunk<'_>) -> bool {
@@ -46,34 +47,19 @@ fn is_chunk_dictionary_encoded(chunk: &ColumnChunk<'_>) -> bool {
         || encodings.is_set(Encoding::PLAIN_DICTIONARY)
 }
 
-/// Computes cold-start static sort keys for every filter in `plan` against
-/// `footer`'s `row_group`, indexed by registration order (`0..n`).
-pub(crate) fn cold_filter_keys(
-    plan: &ScanFilterPlan,
+/// Looks up `(compressed_bytes, cold_tier)` for physical Parquet `leaf` in
+/// `row_group` (`3` for dictionary-encoded, `4` for fixed-width, `5` for
+/// `BYTE_ARRAY`).
+pub(super) fn leaf_cold_info(
     footer: FooterView<'_>,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
-) -> Result<Vec<ColdStartKey>> {
+    leaf: usize,
+) -> Result<(u64, u8)> {
     let schema_descr = footer.schema();
     let num_cols = footer.row_group(row_group).num_columns();
-    let mut leaf_info = |leaf: usize| -> Result<(u64, u8)> {
-        if leaf >= num_cols {
-            let tier = if schema_descr
-                .columns()
-                .get(leaf)
-                .is_some_and(|col| col.physical_type() == PhysicalType::BYTE_ARRAY)
-            {
-                5
-            } else {
-                4
-            };
-            return Ok((u64::MAX, tier));
-        }
-        let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
-        let bytes = u64::try_from(chunk.total_compressed_size()).unwrap_or(u64::MAX);
-        let tier = if is_chunk_dictionary_encoded(&chunk) {
-            3
-        } else if schema_descr
+    if leaf >= num_cols {
+        let tier = if schema_descr
             .columns()
             .get(leaf)
             .is_some_and(|col| col.physical_type() == PhysicalType::BYTE_ARRAY)
@@ -82,9 +68,32 @@ pub(crate) fn cold_filter_keys(
         } else {
             4
         };
-        Ok((bytes, tier))
+        return Ok((u64::MAX, tier));
+    }
+    let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
+    let bytes = u64::try_from(chunk.total_compressed_size()).unwrap_or(u64::MAX);
+    let tier = if is_chunk_dictionary_encoded(&chunk) {
+        3
+    } else if schema_descr
+        .columns()
+        .get(leaf)
+        .is_some_and(|col| col.physical_type() == PhysicalType::BYTE_ARRAY)
+    {
+        5
+    } else {
+        4
     };
+    Ok((bytes, tier))
+}
 
+/// Computes cold-start static sort keys for every filter in `plan` against
+/// `footer`'s `row_group`, indexed by registration order (`0..n`).
+pub(crate) fn cold_filter_keys(
+    plan: &ScanFilterPlan,
+    footer: FooterView<'_>,
+    row_group: usize,
+    rg_chunks: &mut RowGroupChunkCache,
+) -> Result<Vec<ColdStartKey>> {
     let mut keys = Vec::with_capacity(plan.filters().len());
     for prog in plan.filters() {
         let key = match prog {
@@ -100,7 +109,8 @@ pub(crate) fn cold_filter_keys(
                 id: *id,
             },
             CompiledFilter::Predicate { id, pred: compiled } => {
-                let (compressed_bytes, single_tier) = leaf_info(compiled.target.leaf)?;
+                let (compressed_bytes, single_tier) =
+                    leaf_cold_info(footer, row_group, rg_chunks, compiled.target.leaf)?;
                 let tier = if compiled.is_terminal() {
                     2
                 } else {
@@ -113,7 +123,8 @@ pub(crate) fn cold_filter_keys(
                 }
             }
             CompiledFilter::Dynamic { id, target, .. } => {
-                let (compressed_bytes, tier) = leaf_info(target.leaf)?;
+                let (compressed_bytes, tier) =
+                    leaf_cold_info(footer, row_group, rg_chunks, target.leaf)?;
                 ColdStartKey {
                     tier,
                     compressed_bytes,
@@ -121,14 +132,16 @@ pub(crate) fn cold_filter_keys(
                 }
             }
             CompiledFilter::Column { id, target, .. } => {
-                let (compressed_bytes, _) = leaf_info(target.leaf)?;
+                let (compressed_bytes, _) =
+                    leaf_cold_info(footer, row_group, rg_chunks, target.leaf)?;
                 ColdStartKey {
                     tier: 6,
                     compressed_bytes,
                     id: *id,
                 }
             }
-            CompiledFilter::Batch { id, columns, .. } => {
+            CompiledFilter::Expr { id, columns, .. }
+            | CompiledFilter::Batch { id, columns, .. } => {
                 let leaves = columns.leaves();
                 if leaves.is_empty() && !columns.virtual_cols.is_empty() {
                     ColdStartKey {
@@ -139,7 +152,7 @@ pub(crate) fn cold_filter_keys(
                 } else {
                     let mut bytes = 0u64;
                     for &leaf in leaves {
-                        let (leaf_bytes, _) = leaf_info(leaf)?;
+                        let (leaf_bytes, _) = leaf_cold_info(footer, row_group, rg_chunks, leaf)?;
                         bytes = bytes.saturating_add(leaf_bytes);
                     }
                     ColdStartKey {
@@ -164,6 +177,9 @@ pub(crate) struct RowGroupFilterPlan {
     pub(crate) skip_filter: Vec<bool>,
     /// Indexed by [`CompiledFilter::id`]: `BoundColumn` binding for each filter.
     pub(crate) bindings: Arc<[FilterBinding]>,
+    /// Indexed by [`CompiledFilter::id`]: cost-ordered window evaluation plans for
+    /// active [`CompiledFilter::Expr`] filters on this row group.
+    pub(super) window_plans: Vec<Option<Arc<WindowExprPlan>>>,
     /// Cold-start static ordering keys indexed by registration order (`0..n`);
     /// populated only under [`FilterOrder::Adaptive`](crate::FilterOrder::Adaptive).
     pub(super) cold_keys: Vec<ColdStartKey>,
@@ -184,9 +200,11 @@ impl RowGroupFilterPlan {
                 col_idx,
                 struct_path,
             } => Ok((*col_idx, struct_path)),
-            FilterBinding::Virtual | FilterBinding::Batch { .. } => Err(ParquetError::general_fmt(
-                format_args!("Filter {id} reads one physical column but has a non-single binding"),
-            )),
+            FilterBinding::Virtual | FilterBinding::Expr { .. } | FilterBinding::Batch { .. } => {
+                Err(ParquetError::general_fmt(format_args!(
+                    "Filter {id} reads one physical column but has a non-single binding"
+                )))
+            }
         }
     }
 }

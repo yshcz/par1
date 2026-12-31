@@ -442,7 +442,11 @@ impl ScanBuilder {
                 | CompiledFilter::VirtualColumn { .. } => {
                     bindings.push(FilterBinding::Virtual);
                 }
-                CompiledFilter::Batch {
+                CompiledFilter::Expr {
+                    columns: batch_cols,
+                    ..
+                }
+                | CompiledFilter::Batch {
                     columns: batch_cols,
                     ..
                 } => {
@@ -468,9 +472,13 @@ impl ScanBuilder {
                         };
                         col_indices.push(col_idx);
                     }
-                    bindings.push(FilterBinding::Batch {
-                        schema,
-                        col_indices,
+                    bindings.push(if matches!(prog, CompiledFilter::Expr { .. }) {
+                        FilterBinding::Expr { col_indices }
+                    } else {
+                        FilterBinding::Batch {
+                            schema,
+                            col_indices,
+                        }
                     });
                 }
             }
@@ -1296,27 +1304,27 @@ mod tests {
         let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
         let options = ScanOptions::new()
-            .with_filter(ScanFilter::pred(
+            .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                 ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Float32(-10.0), true)),
                     upper: None,
                 },
-            ))
-            .with_filter(ScanFilter::pred(
+            )))
+            .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                 ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
                 ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float32(30.0), true)),
                 },
-            ))
-            .with_filter(ScanFilter::pred(
+            )))
+            .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                 ColumnSelector::Path(vec!["bbox".into(), "ymin".into()]),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Float32(0.0), true)),
                     upper: None,
                 },
-            ));
+            )));
         let builder = ScanBuilder {
             file: meta,
             settings: options.settings,

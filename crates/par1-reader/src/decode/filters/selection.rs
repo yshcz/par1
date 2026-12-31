@@ -48,7 +48,9 @@ impl DecodeState {
             }
             match &chain.bindings[later_prog.id()] {
                 FilterBinding::Single { col_idx: c, .. } if *c == col_idx => return false,
-                FilterBinding::Batch { col_indices, .. } if col_indices.contains(&col_idx) => {
+                FilterBinding::Expr { col_indices } | FilterBinding::Batch { col_indices, .. }
+                    if col_indices.contains(&col_idx) =>
+                {
                     return false;
                 }
                 _ => {}
@@ -60,7 +62,7 @@ impl DecodeState {
     /// Decodes (selectively when `allow_selected` holds and survival is at most
     /// `1 / select_denom`, otherwise densely) and materializes `cols` in `win`.
     /// Returns `Ok(false)` when a short-read split leaves `win.sel` empty.
-    pub(super) fn prepare_filter_columns(
+    pub(in super::super) fn prepare_filter_columns(
         &mut self,
         chain: &RowGroupFilterPlan,
         win: &mut RowWindow,

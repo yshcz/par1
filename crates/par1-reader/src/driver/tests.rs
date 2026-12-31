@@ -378,13 +378,13 @@ fn async_reader_matches_sync_across_open_open_with_and_from_metadata() {
     let custom_hints = IoHints::REMOTE.with_footer_prefetch(32);
     let opts = ScanOptions::new()
         .with_columns(Columns::names(["id"]))
-        .with_filter(ScanFilter::pred(
+        .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(103), true)),
                 upper: Some((ScalarValue::Int64(107), false)),
             },
-        ))
+        )))
         .with_batch_size(2)
         .with_io_hints(custom_hints);
     let src = RecordingAsyncSource::new(data.clone(), true);
@@ -522,13 +522,13 @@ fn pull_driven_blocking_and_async_readers_match_batches_and_metrics() {
     let meta = ParquetFile::open(&data, OpenOptions::default()).unwrap();
     let opts = ScanOptions::new()
         .with_columns(Columns::names(["id", "name"]))
-        .with_filter(ScanFilter::pred(
+        .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(4), true)),
                 upper: Some((ScalarValue::Int64(106), false)),
             },
-        ))
+        )))
         .with_offset(1)
         .with_limit(9)
         .with_batch_size(3);
@@ -845,10 +845,10 @@ fn sync_dispatcher_recovers_when_budget_declines_all_prefetches() {
         .with_window_bytes(10 * 1024)
         .with_prefetch_bytes(1024 * 1024)
         .with_columns(Columns::names(["id", "a", "b"]))
-        .with_filter(ScanFilter::pred(
+        .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("id".into()),
             ValuePredicate::NotEq(ScalarValue::Int64(-1)),
-        ));
+        )));
 
     let mut decoder = meta.scan(read_options).unwrap();
     let mut dispatcher =

@@ -311,6 +311,7 @@ pub(super) fn active_column_index_leaves(filters: &FilterRuntime) -> Vec<usize> 
             CompiledFilter::Predicate { pred, .. } => leaves.push(pred.target.leaf),
             CompiledFilter::Dynamic { target, .. } => leaves.push(target.leaf),
             CompiledFilter::Column { .. }
+            | CompiledFilter::Expr { .. }
             | CompiledFilter::Batch { .. }
             | CompiledFilter::VirtualPredicate { .. }
             | CompiledFilter::VirtualDynamic { .. }

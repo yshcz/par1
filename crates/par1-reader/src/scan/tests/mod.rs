@@ -275,10 +275,10 @@ fn limit_ended_row_group_does_not_sample_predicate_hit_rate() {
             let mut options = ScanOptions::new()
                 .with_fetch_policy(policy)
                 .with_pruning(PruningOptions::DECODE_ONLY)
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("id".into()),
                     ValuePredicate::Eq(ScalarValue::Int64(0)),
-                ));
+                )));
             if let Some(limit) = limit {
                 options = options.with_limit(limit);
             }
@@ -365,10 +365,10 @@ fn terminal_payload_truncation_keeps_pre_limit_page_feedback() {
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_columns(Columns::names(["id"]))
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("keep".into()),
                     ValuePredicate::Eq(ScalarValue::Bool(true)),
-                ))
+                )))
                 .with_limit(2),
         )
         .unwrap();
@@ -451,15 +451,15 @@ fn filter_first_prefetch_options(filter_a: bool) -> crate::scan::ScanOptions {
     use crate::io::IoHints;
     use crate::{Columns, FetchPolicy, PruningOptions, ScanOptions};
 
-    let mut filters = vec![ScanFilter::pred(
+    let mut filters = vec![ScanFilter::expr(crate::filter::ColumnPredicate::new(
         ColumnSelector::Name("id".into()),
         ValuePredicate::NotEq(ScalarValue::Int64(-1)),
-    )];
+    ))];
     if filter_a {
-        filters.push(ScanFilter::pred(
+        filters.push(ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("a".into()),
             ValuePredicate::NotEq(ScalarValue::Int64(-1)),
-        ));
+        )));
     }
     ScanOptions::new()
         .with_fetch_policy(FetchPolicy::FilterFirst)
@@ -1232,35 +1232,35 @@ fn adaptive_cold_start_tier_size_and_registration_tiebreak() {
             filter: Arc::new(DummyArrayFilter),
         },
         // id 2: Variable-width PLAIN BYTE_ARRAY (tier 3, size 150)
-        ScanFilter::pred(
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("varlen_plain".into()),
             ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"s1"))),
-        ),
+        )),
         // id 3: Fixed-width PLAIN (tier 2, size 300, id 3)
-        ScanFilter::pred(
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("fixed_large".into()),
             ValuePredicate::Eq(ScalarValue::Int64(200)),
-        ),
+        )),
         // id 4: Fixed-width PLAIN (tier 2, size 300, id 4 -> tie-breaks after id 3)
-        ScanFilter::pred(
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("fixed_small".into()),
             ValuePredicate::Eq(ScalarValue::Int32(20)),
-        ),
+        )),
         // id 5: Dict-encoded (tier 1, size 800)
-        ScanFilter::pred(
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("dict_large".into()),
             ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"x"))),
-        ),
+        )),
         // id 6: Dict-encoded (tier 1, size 200 -> before id 5)
-        ScanFilter::pred(
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("dict_small".into()),
             ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"a"))),
-        ),
+        )),
         // id 7: IsNull (tier 0, even though compressed size is 9000)
-        ScanFilter::pred(
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("null_col".into()),
             ValuePredicate::IsNull,
-        ),
+        )),
         // id 8: Dynamic on dict_small (tier 1, size 200, id 8 -> after id 6)
         ScanFilter::dynamic(
             ColumnSelector::Name("dict_small".into()),
@@ -1432,10 +1432,10 @@ fn sparse_filtered_windows_read_output_columns_once_per_batch() {
         .filter(|i| i % 37 == 0 && !(2000..5000).contains(i) && i % 2 == 0)
         .collect();
     let eq = |column: &str| {
-        ScanFilter::pred(
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name(column.into()),
             ValuePredicate::Eq(ScalarValue::Int32(0)),
-        )
+        ))
     };
 
     for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
@@ -1601,10 +1601,10 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
                     ScanOptions::new()
                         .with_columns(Columns::names(["url", "id", "payload"]))
                         .with_filters([
-                            ScanFilter::pred(
+                            ScanFilter::expr(crate::filter::ColumnPredicate::new(
                                 ColumnSelector::Name("gate".into()),
                                 ValuePredicate::Eq(ScalarValue::Int32(0)),
-                            ),
+                            )),
                             ScanFilter::Column {
                                 column: ColumnSelector::Name("url".into()),
                                 filter: Arc::new(ContainsMarker),
@@ -1701,10 +1701,10 @@ fn sparse_filtered_windows_join_with_filter_and_output_columns() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["phrase", "id", "payload"]))
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("phrase".into()),
                     ValuePredicate::NotEq(ScalarValue::Bytes(Bytes::new())),
-                ))
+                )))
                 .with_fetch_policy(FetchPolicy::Eager)
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_batch_size(BATCH)
@@ -1805,10 +1805,10 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
         "expected explicit bloom filter lengths"
     );
 
-    let miss_filter = ScanFilter::pred(
+    let miss_filter = ScanFilter::expr(crate::filter::ColumnPredicate::new(
         ColumnSelector::Name("k".into()),
         ValuePredicate::Eq(ScalarValue::Int64(77)),
-    );
+    ));
     let slice_req =
         |range: &std::ops::Range<u64>| file.slice(range.start as usize..range.end as usize);
 
@@ -1938,10 +1938,10 @@ fn remote_bloom_filters_are_batched_across_row_groups() {
     let mut dec = meta
         .scan(
             ScanOptions::new()
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("k".into()),
                     ValuePredicate::Eq(ScalarValue::Int64(42)),
-                ))
+                )))
                 .with_pruning(PruningOptions::ALL)
                 .with_io_hints(IoHints::REMOTE),
         )
@@ -2280,13 +2280,13 @@ fn batch_releases_row_selection_cursor_storage_after_drain() {
             .scan(
                 ScanOptions::new()
                     .with_rows(rows)
-                    .with_filter(ScanFilter::pred(
+                    .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                         ColumnSelector::Name("id".into()),
                         ValuePredicate::Range {
                             lower: Some((ScalarValue::Int64(0), true)),
                             upper: None,
                         },
-                    ))
+                    )))
                     .with_pruning(PruningOptions::DECODE_ONLY)
                     .with_limit(4),
             )
@@ -2371,13 +2371,13 @@ fn batch_evicts_lazy_page_indexes_and_tracks_parent_cache_memory() {
     assert!(meta.page_index().is_none());
 
     let filter = || {
-        ScanFilter::pred(
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(10), true)),
                 upper: Some((ScalarValue::Int64(225), false)),
             },
-        )
+        ))
     };
 
     // Drive plan `[2, 0, 2]` through `poll_batch`, verifying per-RG lazy page-index
@@ -2531,10 +2531,10 @@ fn lazy_unfiltered_row_group_does_not_decode_inactive_filter_chunk() {
             ScanOptions::new()
                 .with_columns(Columns::names(["a"]))
                 .with_rows(Rows::builder().row_group_unfiltered(0, ..).build())
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("bad_filter_col".into()),
                     ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
-                ))
+                )))
                 .with_window_bytes(256),
         )
         .unwrap()
@@ -2578,10 +2578,10 @@ fn lazy_unfiltered_row_group_does_not_decode_inactive_filter_chunk() {
             ScanOptions::new()
                 .with_columns(Columns::names(["a"]))
                 .with_rows(Rows::builder().row_group_unfiltered(0, ..).build())
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("bad_filter_col".into()),
                     ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
-                )),
+                ))),
         )
         .unwrap()
         .into_reader(corrupt.clone())
@@ -2595,10 +2595,10 @@ fn lazy_unfiltered_row_group_does_not_decode_inactive_filter_chunk() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["a"]))
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("bad_filter_col".into()),
                     ValuePredicate::Eq(ScalarValue::Bytes(Bytes::from_static(b"nope"))),
-                )),
+                ))),
         )
         .unwrap();
     let err = match filtered.poll_batch() {
@@ -2686,10 +2686,10 @@ fn bloom_lookahead_caps_inspected_entries_when_no_targets_adoptable() {
         OpenOptions::new().with_footer_mode(FooterMode::Lazy),
     )
     .unwrap();
-    let filter = ScanFilter::pred(
+    let filter = ScanFilter::expr(crate::filter::ColumnPredicate::new(
         ColumnSelector::Name("k".into()),
         ValuePredicate::Eq(ScalarValue::Int64(51)),
-    );
+    ));
 
     let mut reader = lazy
         .scan(
@@ -2820,13 +2820,13 @@ fn lazy_page_index_location_scans_are_single_pass_and_cancel_safe() {
     let indexed = Bytes::from(out);
 
     let filter = || {
-        ScanFilter::pred(
+        ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(20), true)),
                 upper: Some((ScalarValue::Int64(40), false)),
             },
-        )
+        ))
     };
 
     // 1. Both CI & OI missing: filter leaf `id` was already decoded into `rg_chunks`
@@ -3500,13 +3500,13 @@ fn is_at_row_group_boundary_is_true_for_exhausted_on_demand_row_group() {
         .scan(
             ScanOptions::new()
                 .with_columns(Columns::names(["val"]))
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("id".into()),
                     ValuePredicate::Range {
                         lower: Some((ScalarValue::Int64(0), true)),
                         upper: None,
                     },
-                ))
+                )))
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_batch_size(16),
@@ -3603,13 +3603,13 @@ fn repeated_row_group_lazy_page_index_eviction_scales_linearly() {
         )
         .unwrap();
 
-        let filter = ScanFilter::pred(
+        let filter = ScanFilter::expr(crate::filter::ColumnPredicate::new(
             ColumnSelector::Name("id".into()),
             ValuePredicate::Range {
                 lower: Some((ScalarValue::Int64(4), true)),
                 upper: Some((ScalarValue::Int64(12), false)),
             },
-        );
+        ));
         let mut reader = meta
             .scan(
                 ScanOptions::new()
@@ -3932,13 +3932,13 @@ fn fatal_io_error_releases_plan_and_shared_row_mask() {
         .scan(
             ScanOptions::new()
                 .with_rows(Rows::mask(make_mask()))
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("id".into()),
                     ValuePredicate::Range {
                         lower: Some((ScalarValue::Int64(0), true)),
                         upper: None,
                     },
-                ))
+                )))
                 .with_pruning(PruningOptions::DECODE_ONLY)
                 .with_fetch_policy(FetchPolicy::FilterFirst)
                 .with_io_hints(IoHints::REMOTE)
@@ -4125,13 +4125,13 @@ fn deferred_bitmap_verification_skips_limit_and_stats_pruned_groups() {
     assert_eq!(r_lim1.total_bitmap_verifications, 1);
 
     // 3. Stats pruning skips RG 0 and RG 2 without popcounting their bitmaps.
-    let filter_rg1 = ScanFilter::pred(
+    let filter_rg1 = ScanFilter::expr(crate::filter::ColumnPredicate::new(
         ColumnSelector::Name("id".into()),
         ValuePredicate::Range {
             lower: Some((ScalarValue::Int64(104), true)),
             upper: Some((ScalarValue::Int64(120), false)),
         },
-    );
+    ));
     let mut r_stats = meta
         .scan(
             ScanOptions::new()
@@ -4517,13 +4517,13 @@ fn adaptive_feedback_cross_file_handoff_avoids_cold_probe_and_handles_mismatch()
 
     // High-survival filter (`k < 80`, 80% pass -> hit_rate = 1.0, survival = 0.8):
     // File 1 (cold) probes `k` first, then fetches `payload` in round 2 (2 rounds).
-    let high_filter = ScanFilter::pred(
+    let high_filter = ScanFilter::expr(crate::filter::ColumnPredicate::new(
         ColumnSelector::Name("k".into()),
         ValuePredicate::Range {
             lower: None,
             upper: Some((ScalarValue::Int32(80), false)),
         },
-    );
+    ));
     let make_opts = |filter: ScanFilter| {
         ScanOptions::new()
             .with_columns(Columns::names(["payload"]))
@@ -4557,10 +4557,10 @@ fn adaptive_feedback_cross_file_handoff_avoids_cold_probe_and_handles_mismatch()
 
     // Zero-hit filter (`k == 999`, 0% pass -> hit_rate = 0.0):
     // File 1 learns hit_rate = 0.0; File 2 keeps FilterFirst and skips `payload` I/O!
-    let zero_filter = ScanFilter::pred(
+    let zero_filter = ScanFilter::expr(crate::filter::ColumnPredicate::new(
         ColumnSelector::Name("k".into()),
         ValuePredicate::Eq(ScalarValue::Int32(999)),
-    );
+    ));
     let dec_z1 = meta.scan(make_opts(zero_filter.clone())).unwrap();
     let (z1_rounds, z1_r1, z1_rows, z_fb) = drive_and_count_rounds(dec_z1);
     assert_eq!((z1_rounds, z1_r1, z1_rows), (1, 1, 0));
@@ -4578,13 +4578,13 @@ fn adaptive_feedback_cross_file_handoff_avoids_cold_probe_and_handles_mismatch()
     let dec_mismatch = meta
         .scan(
             make_opts(high_filter.clone())
-                .with_filter(ScanFilter::pred(
+                .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
                     ColumnSelector::Name("k".into()),
                     ValuePredicate::Range {
                         lower: Some((ScalarValue::Int32(0), true)),
                         upper: None,
                     },
-                ))
+                )))
                 .with_adaptive_feedback(warm_fb.clone()),
         )
         .unwrap();

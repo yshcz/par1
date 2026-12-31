@@ -528,10 +528,10 @@ fn exclude_rows_interact_with_virtual_columns_filter_offset_limit_and_unfiltered
             VirtualColumn::row_group_index("rg"),
         ]
     };
-    let even_filter = ScanFilter::pred(
+    let even_filter = ScanFilter::expr(crate::filter::ColumnPredicate::new(
         ColumnSelector::Name("parity".into()),
         ValuePredicate::Eq(ScalarValue::Int64(0)),
-    );
+    ));
 
     // 1. Virtual-only Columns::None with file-wide exclusion decodes 0 column chunks.
     let mut mask_builder = BitBuilder::new(total_rows + 10);

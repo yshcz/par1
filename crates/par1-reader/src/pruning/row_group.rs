@@ -168,6 +168,7 @@ pub(crate) fn prune_row_group_with_matched(
             CompiledFilter::VirtualDynamic { .. }
             | CompiledFilter::VirtualColumn { .. }
             | CompiledFilter::Column { .. }
+            | CompiledFilter::Expr { .. }
             | CompiledFilter::Batch { .. } => {
                 all_matched = false;
             }
