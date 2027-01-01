@@ -22,6 +22,17 @@ use crate::filter::{ScalarValue, ValuePredicate};
 use crate::settings::{Collation, PredicateSemantics};
 
 impl PhysicalPredicateKind {
+    /// Compiles `pred` directly against a materialized column's [`IrType`]
+    /// using default [`PredicateSemantics`].
+    #[cfg(test)]
+    pub(crate) fn compile_ir(
+        data_type: &IrType,
+        pred: &ValuePredicate,
+        null_allowed: bool,
+    ) -> Result<Self> {
+        Self::compile_ir_with_semantics(data_type, pred, null_allowed, PredicateSemantics::new())
+    }
+
     /// Compiles `pred` directly against a materialized column's [`IrType`],
     /// unwrapping dictionary wrappers and binding values against native IR
     /// storage layouts.

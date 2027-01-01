@@ -286,14 +286,14 @@ pub use writer::{
 #[cfg(feature = "reader")]
 pub use reader::{
     AdaptiveFeedback, AsyncParquetReader, BatchFilter, BloomFilterLoader, ColumnChunk,
-    ColumnFilter, Columns, CompiledCondition, DynamicPredicate, DynamicPredicateSource, FetchId,
-    FetchPolicy, FilterOrder, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy,
-    IntoGroupRows, IoBudget, IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage,
-    MetadataLoader, OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy,
-    PageIndexProvider, ParquetFile, ParquetFooter, ParquetReader, ParquetScan, PredicateSnapshot,
-    PruningOptions, RangeKind, RequestId, RowGroup, Rows, RowsBuilder, ScanFilter, ScanMetrics,
-    ScanOptions, ScanPoll, SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex,
-    StatisticsConverter, StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
+    ColumnFilter, Columns, DynamicPredicate, DynamicPredicateSource, FetchId, FetchPolicy,
+    FilterOrder, FooterMode, FooterOptions, GroupRows, IndexErrorPolicy, IntoGroupRows, IoBudget,
+    IoFetch, IoIntent, IoRequest, IoScheduler, LeafMapping, MemoryUsage, MetadataLoader,
+    OpenOptions, PageIndexKind, PageIndexLoader, PageIndexPolicy, PageIndexProvider, ParquetFile,
+    ParquetFooter, ParquetReader, ParquetScan, PredicateSnapshot, PruningOptions, RangeKind,
+    RequestId, RowGroup, Rows, RowsBuilder, ScanFilter, ScanMetrics, ScanOptions, ScanPoll,
+    SchemaOptions, SharedPageIndex, SkipReason, SparsePageIndex, StatisticsConverter,
+    StatisticsTrustPolicy, Utf8Mode, VirtualColumn, check_bloom_filter,
     geography_bbox_may_intersect, geometry_bbox_may_intersect, prune_row_groups_by_bbox,
     row_group_may_match_bbox,
 };
@@ -560,14 +560,6 @@ mod reader_tests {
         let _: fn(u64, Option<ValuePredicate>) -> PredicateSnapshot = PredicateSnapshot::new;
         let _: fn(PredicateSnapshot, bool) -> PredicateSnapshot =
             PredicateSnapshot::with_null_allowed;
-        let _: fn(&ir::IrType, &ValuePredicate, bool) -> Result<CompiledCondition> =
-            CompiledCondition::compile;
-        let _: fn(&CompiledCondition) -> bool = CompiledCondition::passes_null;
-        let _: fn(
-            &CompiledCondition,
-            &ir::IrColumn,
-            Option<ir::BitSlice<'_>>,
-        ) -> Result<ir::BitBuf> = CompiledCondition::evaluate;
         let _: fn(&'static str) -> ColumnSelector = col;
         let _: fn() -> ColumnSelector = row_number;
         let _: fn() -> ColumnSelector = row_group_index;

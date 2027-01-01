@@ -147,9 +147,9 @@ pub use file::{
 };
 pub use filter::{
     BatchFilter, Collation, ColumnFilter, ColumnPredicate, ColumnSelector, ColumnStep,
-    CompiledCondition, DynamicPredicate, DynamicPredicateSource, FilterExpr, FilterOrder,
-    FloatComparison, PredicateSemantics, PredicateSnapshot, ScalarValue, ScanFilter,
-    ValuePredicate, col, row_group_index, row_number,
+    DynamicPredicate, DynamicPredicateSource, FilterExpr, FilterOrder, FloatComparison,
+    PredicateSemantics, PredicateSnapshot, ScalarValue, ScanFilter, ValuePredicate, col,
+    row_group_index, row_number,
 };
 pub use io::{
     AsyncReadAt, FetchId, IoBudget, IoFetch, IoFuture, IoHints, IoIntent, IoRequest, IoScheduler,
@@ -228,8 +228,6 @@ const _: () = {
     send_sync_static::<ScanFilter>();
     clone::<FilterExpr>();
     send_sync_static::<FilterExpr>();
-    clone::<CompiledCondition>();
-    send_sync_static::<CompiledCondition>();
     send_sync_static::<DynamicPredicate>();
     send_sync_static::<PredicateSnapshot>();
     clone::<PredicateSnapshot>();
