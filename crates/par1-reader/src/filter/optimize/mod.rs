@@ -6,6 +6,7 @@ pub(crate) mod intersect;
 pub(crate) mod simplify;
 #[cfg(test)]
 mod tests;
+pub(crate) mod union;
 
 use std::sync::Arc;
 
