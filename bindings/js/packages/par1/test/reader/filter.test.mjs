@@ -462,4 +462,130 @@ describe("@par1/par1 reader filters & pruning", () => {
       );
     }
   });
+
+  it("enforces the AST node budget during N-API parsing before column binding", async () => {
+    const buf = writeParquetToBufferSync(schema({ id: p.int32() }), [{ id: 1 }, { id: 2 }]);
+
+    // Shared-reference JS DAG of 2^16 - 1 = 65,535 nodes plus a trailing invalid column
+    // totals 65,537 nodes; N-API must fail on the node budget before binding `missing`.
+    let dag = col("id").isNull();
+    for (let i = 0; i < 15; i += 1) {
+      dag = or(dag, dag);
+    }
+    await assert.rejects(
+      () => readParquetRows(buf, { filter: or(dag, col("missing").eq(1)) }),
+      (err) =>
+        err instanceof ParquetError &&
+        err.code === "invalid-input" &&
+        /node count exceeds maximum of 65536/.test(err.message),
+    );
+
+    // Deeper shared DAG (2^21 - 1 nodes) and wide flat conjunction (65,537 nodes) both fail fast.
+    let deepDag = col("id").isNull();
+    for (let i = 0; i < 20; i += 1) {
+      deepDag = or(deepDag, deepDag);
+    }
+    await assert.rejects(
+      () => readParquetRows(buf, { filter: deepDag }),
+      (err) =>
+        err instanceof ParquetError &&
+        err.code === "invalid-input" &&
+        /node count exceeds maximum of 65536/.test(err.message),
+    );
+
+    const wide = and(...Array.from({ length: 65_536 }, () => col("id").isNull()));
+    await assert.rejects(
+      () => readParquetRows(buf, { filter: wide }),
+      (err) =>
+        err instanceof ParquetError &&
+        err.code === "invalid-input" &&
+        /node count exceeds maximum of 65536/.test(err.message),
+    );
+
+    // Nested wide arrays pre-reserve all siblings upfront: 1 + 32,768 + 32,768 = 65,537
+    // must reject before allocating the inner array or binding its first child (`missing`).
+    const leaf = col("id").isNull();
+    const inner = or(col("missing").eq(1), ...Array.from({ length: 32_767 }, () => leaf));
+    const nestedWide = or(inner, ...Array.from({ length: 32_767 }, () => leaf));
+    await assert.rejects(
+      () => readParquetRows(buf, { filter: nestedWide }),
+      (err) =>
+        err instanceof ParquetError &&
+        err.code === "invalid-input" &&
+        /node count exceeds maximum of 65536/.test(err.message),
+    );
+  });
+
+  it("enforces depth and node budgets during JS plain-object filter normalization", async () => {
+    const buf = writeParquetToBufferSync(schema({ id: p.int32() }), [{ id: 1 }, { id: 2 }]);
+
+    // Shared plain-object DAG (2^17 - 1 = 131,071 nodes) must stop before visiting all 65,536 leaves.
+    let dagLeafVisits = 0;
+    const countedLeaf = {
+      get id() {
+        dagLeafVisits += 1;
+        return null;
+      },
+    };
+    let objDag = countedLeaf;
+    for (let i = 0; i < 16; i += 1) {
+      objDag = { $or: [objDag, objDag] };
+    }
+    await assert.rejects(
+      () => readParquetRows(buf, { filter: objDag }),
+      (err) =>
+        err instanceof ParquetError &&
+        err.code === "invalid-input" &&
+        /node count exceeds maximum of 65536/.test(err.message),
+    );
+    assert.ok(dagLeafVisits < 32_768, `expected early cutoff, got ${dagLeafVisits} leaf visits`);
+
+    // Nested wide plain-object arrays (1 + 32,768 + 32,768 = 65,537) reject with zero leaf visits.
+    let nestedLeafVisits = 0;
+    const tracked = {
+      get id() {
+        nestedLeafVisits += 1;
+        return null;
+      },
+    };
+    const innerObj = { $or: [tracked, ...Array.from({ length: 32_767 }, () => tracked)] };
+    const outerObj = { $or: [innerObj, ...Array.from({ length: 32_767 }, () => tracked)] };
+    await assert.rejects(
+      () => readParquetRows(buf, { filter: outerObj }),
+      (err) =>
+        err instanceof ParquetError &&
+        err.code === "invalid-input" &&
+        /node count exceeds maximum of 65536/.test(err.message),
+    );
+    assert.equal(nestedLeafVisits, 0);
+
+    // Exact node budget boundary (65,536 allowed, 65,537 rejected).
+    const atLimit = { $or: Array.from({ length: 65_535 }, () => ({ id: 1 })) };
+    assert.deepEqual(await readParquetRows(buf, { filter: atLimit }), [{ id: 1 }]);
+
+    const overLimit = { $or: Array.from({ length: 65_536 }, () => ({ id: 1 })) };
+    await assert.rejects(
+      () => readParquetRows(buf, { filter: overLimit }),
+      (err) =>
+        err instanceof ParquetError &&
+        err.code === "invalid-input" &&
+        /node count exceeds maximum of 65536/.test(err.message),
+    );
+
+    // Exact depth boundary (255 nested $not allowed -> leaf at depth 255; 256 rejected).
+    let depth255 = { id: 1 };
+    for (let i = 0; i < 255; i += 1) {
+      depth255 = { $not: depth255 };
+    }
+    assert.deepEqual(await readParquetRows(buf, { filter: depth255 }), [{ id: 2 }]);
+
+    const depth256 = { $not: depth255 };
+    await assert.rejects(
+      () => readParquetRows(buf, { filter: depth256 }),
+      (err) =>
+        err instanceof ParquetError &&
+        err.code === "invalid-input" &&
+        /nesting depth exceeds maximum of 256/.test(err.message),
+    );
+  });
 });

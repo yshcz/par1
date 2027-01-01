@@ -4,7 +4,6 @@ use napi::bindgen_prelude::{
     Array, BigInt, BigUint64Array, Either, FromNapiValue, Object, Unknown,
 };
 use napi::{JsValue, ValueType};
-use par1_bridge::FilterSchema;
 use par1_bridge::io::IoHints;
 use par1_bridge::ir::schema::IrSchema;
 use par1_bridge::options::{
@@ -179,10 +178,8 @@ pub(crate) fn parse_scan_options(
     }
 
     if let Some(filter_obj) = obj.get::<Object<'_>>("filter").map_err(as_invalid_input)? {
-        let filter_schema = FilterSchema::new(file, &virtual_columns);
-        let expr = parse_filter_expr(&filter_obj, &filter_schema)?;
-        let lowered = filter_schema.lower(&expr).map_err(to_napi_error)?;
-        scan = scan.with_filters(lowered);
+        let expr = parse_filter_expr(filter_obj, file, &virtual_columns)?;
+        scan = scan.with_filter(expr);
     }
 
     if let Some(rows_obj) = obj.get::<Object<'_>>("rows").map_err(as_invalid_input)? {
