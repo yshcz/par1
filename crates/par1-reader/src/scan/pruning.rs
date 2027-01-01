@@ -27,7 +27,7 @@ use crate::file::{PageIndexKind, PageIndexProvider};
 use crate::filter::compile::ScanFilterPlan;
 use crate::metadata::{BloomFilterLoader, PageIndexLoader};
 use crate::pruning::StatisticsTrustPolicy;
-use crate::pruning::page_index::{PageIndexPruning, prune_pages_with_static_selection};
+use crate::pruning::page_index::{PagePruneDecision, prune_pages_with_static_selection};
 use crate::pruning::row_group::{
     BloomPruneOutcome, StatsPruneDecision, bloom_probe_targets_with_exprs, probe_bloom_with_exprs,
     prune_row_group_with_context,
@@ -943,6 +943,7 @@ impl ParquetScan {
                 if merged.is_empty() {
                     (Vec::new(), None)
                 } else {
+                    let rg_rows = self.row_count(row_group)?;
                     let pruned = prune_pages_with_static_selection(
                         &self.file,
                         &merged,
@@ -950,13 +951,15 @@ impl ParquetScan {
                         &mut self.rg_chunks,
                         &rt.plan.scan_plan,
                         &rt.plan.skip_filter,
+                        &rt.plan.residual_exprs,
                         Some(&selection),
                         static_selection,
+                        Some((rt.file_row_offset(), rg_rows)),
                         self.pad_chunks,
                     )?;
                     match pruned.outcome {
-                        PageIndexPruning::Unchanged => {}
-                        PageIndexPruning::AllExcluded { by_dynamic } => {
+                        PagePruneDecision::Unchanged => {}
+                        PagePruneDecision::AllExcluded { by_dynamic } => {
                             self.metrics.pages_skipped = self
                                 .metrics
                                 .pages_skipped
@@ -972,7 +975,7 @@ impl ParquetScan {
                             };
                             return Ok(PagePruneStep::Skip(reason));
                         }
-                        PageIndexPruning::Selection {
+                        PagePruneDecision::Selection {
                             selection: pruned_sel,
                             ..
                         } => {

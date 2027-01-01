@@ -398,6 +398,12 @@ impl RowGroupFilterPlan {
         }
     }
 
+    /// Optional per-row-group specialized [`ResidualExpr`] for filter `id`.
+    #[inline]
+    pub(crate) fn residual_expr(&self, id: usize) -> Option<&ResidualExpr> {
+        self.residual_exprs.get(id).and_then(Option::as_ref)
+    }
+
     /// Optional per-row-group compacted override for [`CompiledFilter::Expr`] `id`.
     #[inline]
     pub(super) fn residual_plan(&self, id: usize) -> Option<&ResidualPlan> {

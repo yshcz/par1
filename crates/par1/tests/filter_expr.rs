@@ -580,6 +580,223 @@ fn typed_parquet_row_cols_compose_into_filter_expr() {
     );
 }
 
+#[test]
+fn compound_expr_prunes_bloom_cross_column_page_index_virtual_and_respects_unfiltered() {
+    use par1::format::schema::ColumnPath;
+    use par1::writer::{BloomFilterOptions, ColumnOptions, StatisticsLevel, WriteOptions};
+    use par1::{PruningOptions, Rows, ScanPoll, SkipReason, row_group_index};
+
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("user_id", IrType::Int64, false),
+        IrField::new("order_id", IrType::Int64, false),
+        IrField::new("amount", IrType::Int64, true),
+    ]));
+
+    let make_batch = |rows: &[(i64, i64, i64, Option<i64>)]| -> IrBatch {
+        let ids = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(rows.iter().map(|r| r.0).collect()),
+            0,
+            rows.len(),
+            None,
+        )
+        .unwrap();
+        let users = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(rows.iter().map(|r| r.1).collect()),
+            0,
+            rows.len(),
+            None,
+        )
+        .unwrap();
+        let orders = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(rows.iter().map(|r| r.2).collect()),
+            0,
+            rows.len(),
+            None,
+        )
+        .unwrap();
+        let mut amt_vals = Vec::with_capacity(rows.len());
+        let mut amt_valid = BitBuilder::new(rows.len());
+        for r in rows {
+            amt_valid.append(r.3.is_some());
+            amt_vals.push(r.3.unwrap_or(0));
+        }
+        let amounts = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(amt_vals),
+            0,
+            rows.len(),
+            amt_valid.finish_validity(),
+        )
+        .unwrap();
+        IrBatch::try_new(
+            Arc::clone(&schema),
+            vec![ids, users, orders, amounts],
+            rows.len(),
+        )
+        .unwrap()
+    };
+
+    // 1. Cross-column OR Bloom pruning: `user_id == 42 OR order_id == 99` with
+    //    statistics disabled on `user_id` and `order_id` but Bloom filters enabled.
+    //    Also enable page-level statistics on `amount` with 4 rows per page so
+    //    implied predicates prune pages within a surviving row group!
+    let opts = WriteOptions::new()
+        .with_data_page_rows(4)
+        .with_statistics(StatisticsLevel::Page)
+        .with_column(
+            ColumnPath::from(vec!["user_id".to_owned()]),
+            ColumnOptions::new()
+                .with_statistics(StatisticsLevel::None)
+                .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.001).with_ndv(16))),
+        )
+        .with_column(
+            ColumnPath::from(vec!["order_id".to_owned()]),
+            ColumnOptions::new()
+                .with_statistics(StatisticsLevel::None)
+                .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.001).with_ndv(16))),
+        );
+    let mut writer = ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+    // RG 0: neither user_id=42 nor order_id=99 -> BloomPruned!
+    writer
+        .write(&make_batch(&[
+            (1, 10, 100, Some(500)),
+            (2, 11, 101, Some(500)),
+            (3, 12, 102, Some(500)),
+            (4, 13, 103, Some(500)),
+        ]))
+        .unwrap();
+    writer.flush_row_group().unwrap();
+    // RG 1: 3 pages of 4 rows on `amount`:
+    //   page 0: amount 10..40 (pruned by implied `amount >= 100`!)
+    //   page 1: amount 110..140 (kept; row id=6 has user_id=42)
+    //   page 2: amount 210..240 (kept; row id=11 has order_id=99)
+    writer
+        .write(&make_batch(&[
+            (5, 42, 1, Some(10)),
+            (6, 1, 99, Some(20)),
+            (7, 2, 2, Some(30)),
+            (8, 3, 3, Some(40)),
+            (9, 4, 4, Some(110)),
+            (10, 42, 5, Some(120)),
+            (11, 5, 99, Some(130)),
+            (12, 6, 6, Some(140)),
+            (13, 7, 7, Some(210)),
+            (14, 8, 8, Some(220)),
+            (15, 9, 99, Some(230)),
+            (16, 10, 10, Some(240)),
+        ]))
+        .unwrap();
+    writer.flush_row_group().unwrap();
+    let (_meta, raw) = writer.finish_into_inner().unwrap();
+    let bytes = Bytes::from(raw);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    // Cross-column OR Bloom pruning: RG 0 excluded by Bloom!
+    let cross_bloom_expr = col("user_id").eq(42_i64).or(col("order_id").eq(99_i64));
+    let mut scan = file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filter(cross_bloom_expr),
+        )
+        .unwrap();
+    let mut skipped = Vec::new();
+    let mut ids = Vec::new();
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+            }
+            ScanPoll::RowGroupSkipped { row_group, reason } => skipped.push((row_group, reason)),
+            ScanPoll::NeedIo => {
+                let mut reqs = Vec::new();
+                scan.drain_requests(&mut reqs);
+                for req in reqs {
+                    let slice = bytes.slice(req.range.start as usize..req.range.end as usize);
+                    scan.complete(req.id, slice).unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(skipped, vec![(0, SkipReason::BloomPruned)]);
+    assert_eq!(ids, vec![5, 6, 10, 11, 15]);
+
+    // Compound OR with implied `amount >= 100` prunes page 0 of RG 1 via ColumnIndex!
+    let page_expr = (col("user_id").eq(42_i64).and(col("amount").ge(100_i64)))
+        .or(col("order_id").eq(99_i64).and(col("amount").ge(200_i64)));
+    let mut pi_reader: ParquetReader<Bytes> = file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filter(page_expr.clone()),
+        )
+        .unwrap()
+        .into_reader(bytes.clone());
+    let mut pi_ids = Vec::new();
+    for b in &mut pi_reader {
+        let b = b.unwrap();
+        pi_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+    }
+    assert_eq!(pi_ids, vec![10, 15]);
+    assert!(
+        pi_reader.metrics().page_index_pages_pruned >= 1,
+        "expected implied `amount >= 100` to prune page 0, metrics={:?}",
+        pi_reader.metrics()
+    );
+
+    // Virtual + physical OR: `row_group_index() == 0 OR amount >= 1000`.
+    // RG 0 is AllMatched with 0 bytes read for `amount`; RG 1 is StatsPruned (max amount 240)!
+    let virt_phys = row_group_index().eq(0_i64).or(col("amount").ge(1000_i64));
+    let mut vp_reader: ParquetReader<Bytes> = file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_filter(virt_phys.clone()),
+        )
+        .unwrap()
+        .into_reader(bytes.clone());
+    let mut vp_rows = 0usize;
+    for b in &mut vp_reader {
+        vp_rows += b.unwrap().num_rows();
+    }
+    assert_eq!(vp_rows, 4);
+    assert_eq!(vp_reader.metrics().compressed_bytes_consumed, 0);
+    assert_eq!(vp_reader.metrics().row_groups_pruned, 1);
+
+    // `apply_filters = false` on RG 1 bypasses compound expression pruning on RG 1.
+    let rows_unfiltered = Rows::builder()
+        .row_group(0, ..)
+        .row_group_unfiltered(1, ..)
+        .build();
+    assert_eq!(
+        run_ids_with_opts(
+            &bytes,
+            &file,
+            ScanOptions::new()
+                .with_rows(rows_unfiltered)
+                .with_filter(virt_phys),
+        ),
+        (1..=16).collect::<Vec<_>>()
+    );
+
+    // `DECODE_ONLY` matches full pruning on compound expressions.
+    assert_eq!(
+        run_ids_with_opts(
+            &bytes,
+            &file,
+            ScanOptions::new()
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(page_expr),
+        ),
+        vec![10, 15]
+    );
+}
+
 fn run_ids_with_opts(bytes: &Bytes, file: &ParquetFile, opts: ScanOptions) -> Vec<i64> {
     let opts = opts.with_columns(Columns::roots([0]));
     let reader: ParquetReader<Bytes> = file.scan(opts).unwrap().into_reader(bytes.clone());
@@ -1944,4 +2161,188 @@ fn rg_specialization_native_offload_and_implied_prefilters_skip_pages() {
         .map(|i| i as i64)
         .collect();
     assert_eq!(ids_high, expected_high);
+}
+
+#[test]
+fn page_index_truth_set_prunes_misaligned_or_not_virtual_and_all_matched() {
+    use par1::reader::{FetchPolicy, PruningOptions, ScanMetrics, ScanPoll, row_number};
+    use par1::writer::{ColumnOptions, Compression, StatisticsLevel, WriteOptions};
+
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("a", IrType::Int64, false),
+        IrField::new("b", IrType::Utf8, false),
+        IrField::new("c", IrType::Float64, true),
+    ]));
+
+    // 2,000 rows in one RG with small page bytes so `a` (8 B/row) and `b`
+    // (32+ B/row) split across misaligned page boundaries.
+    let n = 2_000usize;
+    let ids: Vec<i64> = (0..n as i64).collect();
+    // Rows 0..100: a == 10 (all-matched page(s)); rows 100..2000: a == row_idx (strictly > 10).
+    let a_vals: Vec<i64> = (0..n)
+        .map(|i| if i < 100 { 10 } else { i as i64 })
+        .collect();
+    // `b` has long strings; only rows 1850..1860 contain "hit_marker".
+    let b_owned: Vec<String> = (0..n)
+        .map(|i| {
+            if (1_850..1_860).contains(&i) {
+                format!("hit_marker_{i:024}")
+            } else {
+                format!("zzz_miss_{i:026}")
+            }
+        })
+        .collect();
+    let b_refs: Vec<Option<&str>> = b_owned.iter().map(|s| Some(s.as_str())).collect();
+    // `c`: rows 0..500 -> 1.0, rows 500..600 -> NULL, rows 600..700 -> NaN, rows 700..2000 -> 10.0.
+    let mut c_vals = Vec::with_capacity(n);
+    let mut c_valid = BitBuilder::new(n);
+    for i in 0..n {
+        if (500..600).contains(&i) {
+            c_vals.push(0.0_f64);
+            c_valid.append(false);
+        } else if (600..700).contains(&i) {
+            c_vals.push(f64::NAN);
+            c_valid.append(true);
+        } else if i < 500 {
+            c_vals.push(1.0_f64);
+            c_valid.append(true);
+        } else {
+            c_vals.push(10.0_f64);
+            c_valid.append(true);
+        }
+    }
+
+    let batch = IrBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(ids), 0, n, None).unwrap(),
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(a_vals.clone()), 0, n, None)
+                .unwrap(),
+            make_utf8(&b_refs),
+            IrColumn::from_typed(
+                &IrType::Float64,
+                IrBuf::from_vec(c_vals.clone()),
+                0,
+                n,
+                c_valid.finish_validity(),
+            )
+            .unwrap(),
+        ],
+        n,
+    )
+    .unwrap();
+
+    let opts = WriteOptions::new()
+        .with_compression(Compression::SNAPPY)
+        .with_statistics(StatisticsLevel::Page)
+        .with_data_page_bytes(512)
+        .with_max_row_group_rows(Some(n))
+        .with_column("a", ColumnOptions::new().with_dictionary(false))
+        .with_column("b", ColumnOptions::new().with_dictionary(false))
+        .with_column("c", ColumnOptions::new().with_dictionary(false));
+    let mut raw = Vec::new();
+    let mut w = ParquetWriter::try_new_with(&mut raw, Arc::clone(&schema), opts).unwrap();
+    w.write(&batch).unwrap();
+    w.finish().unwrap();
+    let bytes = Bytes::from(raw);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    let run = |expr: FilterExpr, page_index: bool| -> (Vec<i64>, ScanMetrics) {
+        let mut pruning = PruningOptions::ALL;
+        pruning.page_index = page_index;
+        pruning.bloom_filters = false;
+        let mut scan = file
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["id"]))
+                    .with_fetch_policy(FetchPolicy::FilterFirst)
+                    .with_pruning(pruning)
+                    .with_filter(expr),
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    out.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::NeedIo => {
+                    let mut reqs = Vec::new();
+                    scan.drain_requests(&mut reqs);
+                    for req in reqs {
+                        scan.complete(
+                            req.id,
+                            bytes.slice(req.range.start as usize..req.range.end as usize),
+                        )
+                        .unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        (out, scan.metrics())
+    };
+
+    // 1. Misaligned cross-column OR: `a == 10 OR b.starts_with("hit_marker_")`.
+    let or_expr = col("a").eq(10_i64).or(col("b").starts_with("hit_marker_"));
+    let (ids_pi, m_pi) = run(or_expr.clone(), true);
+    let (ids_no, m_no) = run(or_expr, false);
+    let expected_or: Vec<i64> = (0..100).chain(1_850..1_860).collect();
+    assert_eq!(ids_pi, expected_or);
+    assert_eq!(ids_no, expected_or);
+    assert!(
+        m_pi.page_index_pages_pruned > 0,
+        "expected compound OR to prune pages, got {m_pi:?}"
+    );
+    assert!(
+        m_pi.compressed_bytes_consumed < m_no.compressed_bytes_consumed,
+        "expected page pruning to reduce bytes: with={:?} without={:?}",
+        m_pi.compressed_bytes_consumed,
+        m_no.compressed_bytes_consumed
+    );
+
+    // 2. Un-inverted IEEE float NOT: `!(c >= 5.0)` keeps 1.0 AND NaN, drops NULL and 10.0,
+    //    and prunes pages where min >= 5.0 with nan_count == 0.
+    let not_ieee = !col("c").ge(5.0_f64);
+    let (ids_not_pi, m_not_pi) = run(not_ieee.clone(), true);
+    let (ids_not_no, _) = run(not_ieee, false);
+    let expected_not: Vec<i64> = (0..500).chain(600..700).collect();
+    assert_eq!(ids_not_pi, expected_not);
+    assert_eq!(ids_not_no, expected_not);
+    assert!(
+        m_not_pi.page_index_pages_pruned > 0,
+        "expected IEEE NOT(c >= 5.0) to prune >= 5.0 pages, got {m_not_pi:?}"
+    );
+
+    // 3. Virtual + physical OR: `row_number() < 15 OR a == 1950`.
+    let virt_or = row_number().lt(15_i64).or(col("a").eq(1_950_i64));
+    let (ids_v_pi, m_v_pi) = run(virt_or.clone(), true);
+    let (ids_v_no, _) = run(virt_or, false);
+    let expected_v: Vec<i64> = (0..15).chain(std::iter::once(1_950)).collect();
+    assert_eq!(ids_v_pi, expected_v);
+    assert_eq!(ids_v_no, expected_v);
+    assert!(
+        m_v_pi.page_index_pages_pruned > 0,
+        "expected virtual+physical OR to prune middle pages, got {m_v_pi:?}"
+    );
+
+    // 4. AllMatched partial_selection bypass: `a == 10 OR b == "never_matches"`.
+    //    Rows 0..100 have `a == 10` (min=max=10, null_count=0 -> TRUE), while
+    //    pages beyond 100 fail both branches -> partial_selection is empty so
+    //    residual filter evaluation is skipped completely!
+    let all_matched_or = col("a").eq(10_i64).or(col("b").eq("never_matches"));
+    let (ids_am_pi, m_am_pi) = run(all_matched_or.clone(), true);
+    let (ids_am_no, m_am_no) = run(all_matched_or, false);
+    let expected_am: Vec<i64> = (0..100).collect();
+    assert_eq!(ids_am_pi, expected_am);
+    assert_eq!(ids_am_no, expected_am);
+    assert!(m_am_pi.page_index_pages_pruned > 0);
+    assert!(
+        m_am_pi.compressed_bytes_consumed < m_am_no.compressed_bytes_consumed / 2,
+        "expected AllMatched partial_selection bypass to skip filter columns: with={} without={}",
+        m_am_pi.compressed_bytes_consumed,
+        m_am_no.compressed_bytes_consumed
+    );
 }
