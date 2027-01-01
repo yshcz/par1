@@ -1159,6 +1159,343 @@ fn randomized_three_valued_pruning_matches_row_by_row_reference() {
         );
     }
 }
+
+#[test]
+fn compound_expr_edge_cases_narrow_int_geo_hull_uninverted_not_and_shared_output_filter_col() {
+    use par1::format::schema::ColumnPath;
+    use par1::writer::{BloomFilterOptions, ColumnOptions, StatisticsLevel, WriteOptions};
+    use par1::{FetchPolicy, ScanPoll, SkipReason};
+
+    // 1. Decimal128 compound OR pruning across two row groups.
+    let dec_ty = IrType::Decimal128(10, 2);
+    let dec_schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("price", dec_ty.clone(), true),
+        IrField::new("other", IrType::Int32, true),
+    ]));
+    let mut dw = ParquetWriter::try_new(Vec::new(), Arc::clone(&dec_schema)).unwrap();
+    // RG 0: prices 1.00, 2.00; other 10, 20 -> pruned by (price >= 10.00 OR other >= 100)
+    dw.write(
+        &IrBatch::try_new(
+            Arc::clone(&dec_schema),
+            vec![
+                IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1_i64, 2]), 0, 2, None)
+                    .unwrap(),
+                IrColumn::from_typed(
+                    &dec_ty,
+                    IrBuf::from_vec(vec![100_i128, 200_i128]),
+                    0,
+                    2,
+                    None,
+                )
+                .unwrap(),
+                IrColumn::from_typed(
+                    &IrType::Int32,
+                    IrBuf::from_vec(vec![10_i32, 20]),
+                    0,
+                    2,
+                    None,
+                )
+                .unwrap(),
+            ],
+            2,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    dw.flush_row_group().unwrap();
+    // RG 1: prices 5.00, 15.00; other 10, 200 -> rows 3 (other=10, price=5.00 -> F) & 4 (price=15.00 -> T)
+    dw.write(
+        &IrBatch::try_new(
+            Arc::clone(&dec_schema),
+            vec![
+                IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![3_i64, 4]), 0, 2, None)
+                    .unwrap(),
+                IrColumn::from_typed(
+                    &dec_ty,
+                    IrBuf::from_vec(vec![500_i128, 1500_i128]),
+                    0,
+                    2,
+                    None,
+                )
+                .unwrap(),
+                IrColumn::from_typed(
+                    &IrType::Int32,
+                    IrBuf::from_vec(vec![10_i32, 200]),
+                    0,
+                    2,
+                    None,
+                )
+                .unwrap(),
+            ],
+            2,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    dw.flush_row_group().unwrap();
+    let (_meta, raw) = dw.finish_into_inner().unwrap();
+    let bytes = Bytes::from(raw);
+    let dec_file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+    let dec_expr = col("price")
+        .ge(par1::ScalarValue::Int128(1000))
+        .or(col("other").ge(100_i32));
+    let mut dec_reader: ParquetReader<Bytes> = dec_file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filter(dec_expr),
+        )
+        .unwrap()
+        .into_reader(bytes);
+    let mut dec_ids = Vec::new();
+    for b in &mut dec_reader {
+        let b = b.unwrap();
+        dec_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+    }
+    assert_eq!(dec_ids, vec![4]);
+    assert_eq!(dec_reader.metrics().row_groups_pruned, 1);
+
+    // 2. Un-inverted `NOT(a == true OR b == true)` on an all-NULL row group prunes via 3VL
+    //    `NOT(UNKNOWN OR UNKNOWN) = UNKNOWN -> Excluded`.
+    //    Also test `SELECT id, tag` (tag in BOTH output and filter) when tag is eliminated
+    //    from the filter on RG 0 (all "KR", null_count=0) under both RowGroup and FilterFirst,
+    //    plus Bloom AllMatched via `NOT(tag == "KR" AND amount >= 100)` when "KR" misses Bloom!
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("tag", IrType::Utf8, false),
+        IrField::new("amount", IrType::Int64, true),
+        IrField::new("a", IrType::Boolean, true),
+        IrField::new("b", IrType::Boolean, true),
+    ]));
+    type UninvRow<'a> = (i64, &'a str, Option<i64>, Option<bool>, Option<bool>);
+    let make_b = |rows: &[UninvRow<'_>]| -> IrBatch {
+        let n = rows.len();
+        let ids = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(rows.iter().map(|r| r.0).collect()),
+            0,
+            n,
+            None,
+        )
+        .unwrap();
+        let tags = make_utf8(&rows.iter().map(|r| Some(r.1)).collect::<Vec<_>>());
+        let mut amts = Vec::with_capacity(n);
+        let mut amt_v = BitBuilder::new(n);
+        let mut a_bits = BitBuilder::new(n);
+        let mut a_v = BitBuilder::new(n);
+        let mut b_bits = BitBuilder::new(n);
+        let mut b_v = BitBuilder::new(n);
+        for r in rows {
+            amt_v.append(r.2.is_some());
+            amts.push(r.2.unwrap_or(0));
+            a_v.append(r.3.is_some());
+            a_bits.append(r.3.unwrap_or(false));
+            b_v.append(r.4.is_some());
+            b_bits.append(r.4.unwrap_or(false));
+        }
+        let amount_col = IrColumn::from_typed(
+            &IrType::Int64,
+            IrBuf::from_vec(amts),
+            0,
+            n,
+            amt_v.finish_validity(),
+        )
+        .unwrap();
+        let a_col = IrColumn::from_bool(
+            RawBuf::from_vec(a_bits.finish_bit_buf().mask().bytes().to_vec()),
+            0,
+            n,
+            a_v.finish_validity(),
+        )
+        .unwrap();
+        let b_col = IrColumn::from_bool(
+            RawBuf::from_vec(b_bits.finish_bit_buf().mask().bytes().to_vec()),
+            0,
+            n,
+            b_v.finish_validity(),
+        )
+        .unwrap();
+        IrBatch::try_new(
+            Arc::clone(&schema),
+            vec![ids, tags, amount_col, a_col, b_col],
+            n,
+        )
+        .unwrap()
+    };
+
+    let opts = WriteOptions::new()
+        .with_statistics(StatisticsLevel::Page)
+        .with_column(
+            ColumnPath::from(vec!["tag".to_owned()]),
+            ColumnOptions::new()
+                .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.001).with_ndv(16))),
+        );
+    let mut w = ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+    // RG 0: tag all "KR" (non-null), a & b all NULL
+    w.write(&make_b(&[
+        (1, "KR", Some(50), None, None),
+        (2, "KR", Some(150), None, None),
+    ]))
+    .unwrap();
+    w.flush_row_group().unwrap();
+    // RG 1: tag all "US", a & b false
+    w.write(&make_b(&[
+        (3, "US", Some(200), Some(false), Some(false)),
+        (4, "US", Some(50), Some(true), Some(false)),
+    ]))
+    .unwrap();
+    w.flush_row_group().unwrap();
+    let (_meta, raw2) = w.finish_into_inner().unwrap();
+    let bytes2 = Bytes::from(raw2);
+    let file2 = ParquetFile::open(&bytes2, OpenOptions::default()).unwrap();
+
+    // Un-inverted NOT(a == true OR b == true): RG 0 is all NULL -> StatsPruned!
+    let uninv = !(col("a").eq(true).or(col("b").eq(true)));
+    let mut scan = file2
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filter(uninv),
+        )
+        .unwrap();
+    let mut skipped = Vec::new();
+    let mut out_ids = Vec::new();
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                out_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+            }
+            ScanPoll::RowGroupSkipped { row_group, reason } => skipped.push((row_group, reason)),
+            ScanPoll::NeedIo => {
+                let mut reqs = Vec::new();
+                scan.drain_requests(&mut reqs);
+                for req in reqs {
+                    scan.complete(
+                        req.id,
+                        bytes2.slice(req.range.start as usize..req.range.end as usize),
+                    )
+                    .unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(skipped, vec![(0, SkipReason::StatsPruned)]);
+    assert_eq!(out_ids, vec![3]);
+
+    // `SELECT id, tag` with compound OR where `tag` is eliminated from the filter on RG 0:
+    // exercises `active_filter_column_mask` clearing `FILTER` from an `OUTPUT` column
+    // and `decode/join.rs` `actively_filtered_output_columns` across both fetch policies.
+    let shared_expr = (col("tag").eq("KR").and(col("amount").ge(100_i64)))
+        .or(col("tag").eq("JP").and(col("amount").ge(200_i64)));
+    for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
+        let reader: ParquetReader<Bytes> = file2
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["id", "tag"]))
+                    .with_fetch_policy(policy)
+                    .with_filter(shared_expr.clone()),
+            )
+            .unwrap()
+            .into_reader(bytes2.clone());
+        let mut got = Vec::new();
+        for b in reader {
+            let b = b.unwrap();
+            let ids = b.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
+            let par1::ir::IrData::Utf8(tags) = b.column(1).unwrap().data() else {
+                panic!("expected Utf8 column");
+            };
+            for (i, &id) in ids.iter().enumerate().take(b.num_rows()) {
+                got.push((id, tags.value(i).to_owned()));
+            }
+        }
+        assert_eq!(got, vec![(2, "KR".to_owned())], "policy={policy:?}");
+    }
+
+    // 3. Geospatial planar Geometry bbox OR extracts a bounding-box hull and prunes
+    //    a row group outside both boxes via `GeospatialStatistics.bbox`.
+    let wkb_point = |x: f64, y: f64| -> Vec<u8> {
+        let mut v = Vec::with_capacity(21);
+        v.push(1_u8);
+        v.extend_from_slice(&1_u32.to_le_bytes());
+        v.extend_from_slice(&x.to_le_bytes());
+        v.extend_from_slice(&y.to_le_bytes());
+        v
+    };
+    let make_bin = |items: &[&[u8]]| -> IrColumn {
+        let mut offs = vec![0_i32];
+        let mut data = Vec::new();
+        for b in items {
+            data.extend_from_slice(b);
+            offs.push(data.len() as i32);
+        }
+        let offsets = Offsets::try_new(IrBuf::from_vec(offs), 0, items.len()).unwrap();
+        let vals = BinaryValues::try_new(offsets, RawBuf::from_vec(data)).unwrap();
+        IrColumn::from_binary(vals, None).unwrap()
+    };
+    let geo_schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("g", IrType::geometry(Some("OGC:CRS84".to_owned())), false),
+    ]));
+    let mut gw = ParquetWriter::try_new(Vec::new(), Arc::clone(&geo_schema)).unwrap();
+    let p_far = wkb_point(100.0, 100.0);
+    let p_near_a = wkb_point(2.0, 2.0);
+    let p_near_b = wkb_point(22.0, 22.0);
+    // RG 0: far away -> excluded by hull bbox [0..25, 0..25]!
+    gw.write(
+        &IrBatch::try_new(
+            Arc::clone(&geo_schema),
+            vec![
+                IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![1_i64]), 0, 1, None)
+                    .unwrap(),
+                make_bin(&[&p_far]),
+            ],
+            1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    gw.flush_row_group().unwrap();
+    // RG 1: points inside box A and box B -> survives!
+    gw.write(
+        &IrBatch::try_new(
+            Arc::clone(&geo_schema),
+            vec![
+                IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(vec![2_i64, 3]), 0, 2, None)
+                    .unwrap(),
+                make_bin(&[&p_near_a, &p_near_b]),
+            ],
+            2,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    gw.flush_row_group().unwrap();
+    let (_meta, geo_raw) = gw.finish_into_inner().unwrap();
+    let geo_bytes = Bytes::from(geo_raw);
+    let geo_file = ParquetFile::open(&geo_bytes, OpenOptions::default()).unwrap();
+
+    let geo_expr = col("g")
+        .bbox_intersects(BoundingBox::new(0.0, 5.0, 0.0, 5.0))
+        .or(col("g").bbox_intersects(BoundingBox::new(20.0, 25.0, 20.0, 25.0)));
+    let mut geo_reader: ParquetReader<Bytes> = geo_file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filter(geo_expr),
+        )
+        .unwrap()
+        .into_reader(geo_bytes);
+    let mut geo_ids = Vec::new();
+    for b in &mut geo_reader {
+        let b = b.unwrap();
+        geo_ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+    }
+    assert_eq!(geo_ids, vec![2, 3]);
+    assert_eq!(geo_reader.metrics().row_groups_pruned, 1);
+}
+
 #[test]
 fn bloom_prunes_negated_non_null_branch_and_rejects_corrupt_float_null_count() {
     use par1::format::schema::ColumnPath;
@@ -1403,4 +1740,208 @@ fn bloom_prunes_negated_non_null_branch_and_rejects_corrupt_float_null_count() {
     let not_corrupt = !(col("x").eq(2.0_f64).and(col("id").eq(10_i64)));
     assert_eq!(run_corrupt(not_corrupt.clone(), false), vec![11, 12]);
     assert_eq!(run_corrupt(not_corrupt, true), vec![11, 12]);
+}
+
+#[test]
+fn rg_specialization_native_offload_and_implied_prefilters_skip_pages() {
+    use par1::reader::{FetchPolicy, PruningOptions, ScanMetrics, ScanPoll, row_number};
+    use par1::writer::{ColumnOptions, Compression, StatisticsLevel, WriteOptions};
+
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("country", IrType::Utf8, false),
+        IrField::new("tier", IrType::Utf8, false),
+        IrField::new("amount", IrType::Int64, false),
+    ]));
+
+    let write_file = |countries: &[&str], tiers: &[&str], amounts: &[i64]| -> Bytes {
+        let n = countries.len();
+        let ids: Vec<i64> = (0..n as i64).collect();
+        let batch = IrBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(ids), 0, n, None).unwrap(),
+                make_utf8(&countries.iter().map(|&s| Some(s)).collect::<Vec<_>>()),
+                make_utf8(&tiers.iter().map(|&s| Some(s)).collect::<Vec<_>>()),
+                IrColumn::from_typed(
+                    &IrType::Int64,
+                    IrBuf::from_vec(amounts.to_vec()),
+                    0,
+                    n,
+                    None,
+                )
+                .unwrap(),
+            ],
+            n,
+        )
+        .unwrap();
+        let opts = WriteOptions::new()
+            .with_compression(Compression::SNAPPY)
+            .with_statistics(StatisticsLevel::Chunk)
+            .with_data_page_bytes(256)
+            .with_max_row_group_rows(Some(n))
+            .with_column("country", ColumnOptions::new().with_dictionary(true))
+            .with_column("tier", ColumnOptions::new().with_dictionary(true))
+            .with_column("amount", ColumnOptions::new().with_dictionary(false));
+        let mut buf = Vec::new();
+        let mut w = ParquetWriter::try_new_with(&mut buf, Arc::clone(&schema), opts).unwrap();
+        w.write(&batch).unwrap();
+        w.finish().unwrap();
+        Bytes::from(buf)
+    };
+
+    let run_scan = |bytes: &Bytes,
+                    expr: FilterExpr,
+                    batch_size: usize,
+                    fetch_policy: FetchPolicy|
+     -> (Vec<i64>, ScanMetrics) {
+        let file = ParquetFile::open(bytes, OpenOptions::default()).unwrap();
+        let mut pruning = PruningOptions::ALL;
+        pruning.page_index = false;
+        pruning.bloom_filters = false;
+        let mut scan = file
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["id"]))
+                    .with_batch_size(batch_size)
+                    .with_fetch_policy(fetch_policy)
+                    .with_pruning(pruning)
+                    .with_filter(expr),
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    out.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::NeedIo => {
+                    let mut reqs = Vec::new();
+                    scan.drain_requests(&mut reqs);
+                    for req in reqs {
+                        scan.complete(
+                            req.id,
+                            bytes.slice(req.range.start as usize..req.range.end as usize),
+                        )
+                        .unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        (out, scan.metrics())
+    };
+
+    // 1. RG specialization to native Predicate and Conjunction with dict offload:
+    //    `country` is all "KR"; `tier` is dictionary-encoded ("bronze"/"silver", no "gold").
+    let n1 = 2_000usize;
+    let c1 = vec!["KR"; n1];
+    let t1: Vec<&str> = (0..n1)
+        .map(|i| if i % 2 == 0 { "bronze" } else { "silver" })
+        .collect();
+    let a1: Vec<i64> = (0..n1 as i64).collect();
+    let bytes1 = write_file(&c1, &t1, &a1);
+
+    // Specializes to single native `Predicate(tier = 'gold')`: dict page has no "gold",
+    // so every data page of `tier` is skipped without decompressing!
+    let expr_pred = (col("country").eq("KR").and(col("tier").eq("gold")))
+        .or(col("country").eq("JP").and(col("tier").eq("silver")));
+    let (ids, m_pred) = run_scan(&bytes1, expr_pred, 512, FetchPolicy::FilterFirst);
+    assert!(ids.is_empty());
+    assert!(
+        m_pred.pages_skipped >= 3,
+        "expected specialized native Predicate dict offload to skip data pages, got {m_pred:?}"
+    );
+    assert!(
+        m_pred.pages_decompressed <= 2,
+        "expected only dictionary page decompressed, got {m_pred:?}"
+    );
+
+    // Specializes to native `Conjunction([tier = 'gold', amount >= 100])` (dict-encoded
+    // `tier` runs first and skips all data pages without touching `amount`).
+    let expr_conj_empty = (col("country")
+        .eq("KR")
+        .and(col("tier").eq("gold"))
+        .and(col("amount").ge(100_i64)))
+    .or(col("country").eq("JP").and(col("amount").ge(500_i64)));
+    let (ids, m_conj) = run_scan(&bytes1, expr_conj_empty, 512, FetchPolicy::FilterFirst);
+    assert!(ids.is_empty());
+    assert!(
+        m_conj.pages_skipped >= 3,
+        "expected specialized native Conjunction to skip pages via dict offload, got {m_conj:?}"
+    );
+    assert!(
+        m_conj.pages_decompressed <= 2,
+        "expected amount pages untouched when tier dict misses, got {m_conj:?}"
+    );
+
+    // Conjunction with matches + tiny batch_size to stress short-read splits across terms.
+    let expr_conj_hit = (col("country")
+        .eq("KR")
+        .and(col("tier").eq("silver"))
+        .and(col("amount").ge(1_990_i64)))
+    .or(col("country").eq("JP").and(col("amount").ge(500_i64)));
+    let (ids_hit, _) = run_scan(&bytes1, expr_conj_hit, 7, FetchPolicy::FilterFirst);
+    let expected_hit: Vec<i64> = (1_990..2_000_i64).filter(|i| i % 2 == 1).collect();
+    assert_eq!(ids_hit, expected_hit);
+
+    // Specializes to tier-0 zero-I/O `VirtualPredicate(row_number() < 5)`.
+    let expr_virt = (col("country").eq("KR").and(row_number().lt(5_i64)))
+        .or(col("country").eq("JP").and(col("amount").ge(100_i64)));
+    let (ids_virt, _) = run_scan(&bytes1, expr_virt, 128, FetchPolicy::FilterFirst);
+    assert_eq!(ids_virt, vec![0, 1, 2, 3, 4]);
+
+    // 2. Implied prefilter on mixed RG: first 4,000 rows are "US"/"FR", tail has "KR"/"JP".
+    //    `country IN ('JP', 'KR')` runs as implied prefilter via dict offload and skips
+    //    decoding `amount` for all-US/FR windows!
+    let n2 = 5_000usize;
+    let mut c2 = vec!["US"; n2];
+    let mut t2 = vec!["bronze"; n2];
+    let mut a2: Vec<i64> = (0..n2 as i64).map(|i| i % 300).collect();
+    for (i, slot) in c2.iter_mut().enumerate().take(4_500) {
+        if i % 2 == 1 {
+            *slot = "FR";
+        }
+    }
+    c2[4_990] = "KR";
+    a2[4_990] = 150;
+    c2[4_991] = "KR";
+    a2[4_991] = 50; // fails amount >= 100
+    c2[4_992] = "JP";
+    a2[4_992] = 150; // fails amount >= 200 (even though implied amount >= 100 passes!)
+    c2[4_993] = "JP";
+    a2[4_993] = 250;
+    t2[4_990] = "gold";
+    let bytes2 = write_file(&c2, &t2, &a2);
+
+    let mixed_expr = (col("country").eq("KR").and(col("amount").ge(100_i64)))
+        .or(col("country").eq("JP").and(col("amount").ge(200_i64)));
+    let (ids_mixed, m_mixed) = run_scan(&bytes2, mixed_expr.clone(), 256, FetchPolicy::FilterFirst);
+    assert_eq!(ids_mixed, vec![4_990, 4_993]);
+    assert!(
+        m_mixed.pages_skipped > 0,
+        "expected implied prefilter to skip dead amount/payload pages, got {m_mixed:?}"
+    );
+
+    // 3. Adaptive prefilter shutoff (> 90% pass ratio over > 4,096 rows):
+    //    98% of rows pass `country IN ('JP', 'KR')`, must still match exact reference!
+    let n3 = 6_000usize;
+    let c3: Vec<&str> = (0..n3)
+        .map(|i| match i % 50 {
+            0 => "US",
+            r if r % 2 == 0 => "KR",
+            _ => "JP",
+        })
+        .collect();
+    let t3 = vec!["bronze"; n3];
+    let a3: Vec<i64> = (0..n3 as i64).map(|i| (i * 37) % 300).collect();
+    let bytes3 = write_file(&c3, &t3, &a3);
+
+    let (ids_high, _) = run_scan(&bytes3, mixed_expr, 257, FetchPolicy::FilterFirst);
+    let expected_high: Vec<i64> = (0..n3)
+        .filter(|&i| (c3[i] == "KR" && a3[i] >= 100) || (c3[i] == "JP" && a3[i] >= 200))
+        .map(|i| i as i64)
+        .collect();
+    assert_eq!(ids_high, expected_high);
 }

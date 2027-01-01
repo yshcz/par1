@@ -19,6 +19,7 @@ use super::plan::{
     RowGroupFilterPlan, build_residual_plan_for, build_residual_plans, build_window_plans,
     cold_filter_keys_with_residuals,
 };
+use super::prefilter::{ImpliedPrefilter, build_expr_prefilters, build_expr_prefilters_for_id};
 use super::recorder::{FilterRecorder, SampleMode, refresh_dynamic_generation};
 use super::single::{
     ColumnFilterSpec, run_compiled_pred_filter, run_compiled_pred_filter_with_mode,
@@ -44,6 +45,10 @@ use crate::transform::{compact_column, compact_shared_column, compact_validity};
 pub(crate) struct FilterRuntime {
     pub(crate) plan: RowGroupFilterPlan,
     pub(in super::super) stats: FilterRecorder,
+    /// Per-filter active implied prefilters for compound [`CompiledFilter::Expr`]
+    /// entries on this row group (indexed by `CompiledFilter::id`, empty when no
+    /// compound expression has prefilters).
+    expr_prefilters: Vec<Vec<ImpliedPrefilter>>,
     /// File-global 0-based starting row index of this row group (`0` when no
     /// row-number filter is active).
     file_row_offset: i64,
@@ -163,6 +168,17 @@ impl FilterRuntime {
             row_group,
             rg_chunks,
         )?;
+        let expr_prefilters = build_expr_prefilters(
+            &plan,
+            &skip_filter,
+            &bindings,
+            &residual_exprs,
+            &residual_plans,
+            bound_columns,
+            footer,
+            row_group,
+            rg_chunks,
+        )?;
         let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
             let cold_keys = cold_filter_keys_with_residuals(
                 &plan,
@@ -206,6 +222,7 @@ impl FilterRuntime {
                 input_rows: vec![0; n],
                 rg_adaptive: vec![FilterFeedback::default(); n],
             },
+            expr_prefilters,
             file_row_offset,
             dynamic_generations,
             windows_filtered: 0,
@@ -247,6 +264,9 @@ impl FilterRuntime {
             if let Some(slot) = self.plan.window_plans.get_mut(id) {
                 *slot = None;
             }
+            if let Some(slot) = self.expr_prefilters.get_mut(id) {
+                slot.clear();
+            }
         }
     }
 
@@ -254,6 +274,7 @@ impl FilterRuntime {
         &mut self,
         id: usize,
         state: ResidualExpr,
+        bound_columns: &[BoundColumn],
         footer: FooterView<'_>,
         row_group: usize,
         rg_chunks: &mut RowGroupChunkCache,
@@ -264,6 +285,9 @@ impl FilterRuntime {
         }
         if self.plan.residual_plans.len() < n {
             self.plan.residual_plans.resize(n, None);
+        }
+        if self.expr_prefilters.len() < n {
+            self.expr_prefilters.resize_with(n, Vec::new);
         }
         self.plan.residual_plans[id] = build_residual_plan_for(
             &self.plan.scan_plan,
@@ -278,6 +302,18 @@ impl FilterRuntime {
         if let Some(slot) = self.plan.window_plans.get_mut(id) {
             *slot = None;
         }
+        self.expr_prefilters[id] = build_expr_prefilters_for_id(
+            &self.plan.scan_plan,
+            &self.plan.skip_filter,
+            &self.plan.bindings,
+            &self.plan.residual_exprs,
+            &self.plan.residual_plans,
+            bound_columns,
+            id,
+            footer,
+            row_group,
+            rg_chunks,
+        )?;
         Ok(())
     }
 
@@ -306,7 +342,14 @@ impl FilterRuntime {
         let mut any_updated = false;
         for (id, residual) in updated_residuals {
             if id < n && !self.plan.skip_filter[id] {
-                self.promote_residual_expr(id, residual, footer, row_group, rg_chunks)?;
+                self.promote_residual_expr(
+                    id,
+                    residual,
+                    bound_columns,
+                    footer,
+                    row_group,
+                    rg_chunks,
+                )?;
                 any_updated = true;
             }
         }
@@ -846,6 +889,54 @@ impl FilterRuntime {
                                     &mut dynamic_gen_changed,
                                 )?;
                             } else {
+                                let prefilter_len =
+                                    self.expr_prefilters.get(id).map_or(0, Vec::len);
+                                let start_sub = win.filter_sub_step();
+                                if start_sub < prefilter_len {
+                                    for sub in start_sub..prefilter_len {
+                                        if win.sel.is_empty() {
+                                            win.mark_filters_done();
+                                            break;
+                                        }
+                                        if self.expr_prefilters[id][sub].disabled {
+                                            continue;
+                                        }
+                                        win.set_filter_sub_step(sub, win.filter_started());
+                                        let mode = SampleMode::SubStep {
+                                            is_first_sub: !win.filter_started(),
+                                        };
+                                        let (step_in, step_out) = {
+                                            let pf = &self.expr_prefilters[id][sub];
+                                            run_compiled_pred_filter_with_mode(
+                                                &mut self.stats,
+                                                &self.plan,
+                                                state,
+                                                win,
+                                                id,
+                                                pf.dict_sub_id,
+                                                0,
+                                                pf.col_idx,
+                                                &[],
+                                                &pf.pred,
+                                                false,
+                                                mode,
+                                                pool.as_deref_mut(),
+                                            )?
+                                        };
+                                        self.expr_prefilters[id][sub]
+                                            .record_sample(step_in, step_out);
+                                        if win.sel.is_empty() {
+                                            win.mark_filters_done();
+                                            break;
+                                        }
+                                        win.set_filter_sub_step(sub + 1, true);
+                                    }
+                                }
+                                if win.sel.is_empty() {
+                                    win.mark_filters_done();
+                                    break;
+                                }
+                                win.set_filter_sub_step(prefilter_len, win.filter_started());
                                 let window_plan = match specialized {
                                     Some(ResidualPlan::Compound(c)) => c.plan.as_ref(),
                                     None => self.plan.window_plan(id).ok_or_else(|| {
@@ -853,7 +944,6 @@ impl FilterRuntime {
                                     })?,
                                     Some(_) => unreachable!("non-compound handled above"),
                                 };
-                                let rows_in = win.sel.selected_count() as u64;
                                 let Some((mask, eval_nanos)) = eval_physical_window_expr(
                                     window_plan,
                                     &self.plan,
@@ -866,11 +956,15 @@ impl FilterRuntime {
                                     win.mark_filters_done();
                                     break;
                                 };
-                                let rows_in = win.sel.selected_count().min(rows_in as usize) as u64;
+                                let rows_in = win.sel.selected_count() as u64;
                                 state.apply_selected_mask(win, mask.mask())?;
                                 let rows_out = win.sel.selected_count() as u64;
-                                self.stats
-                                    .record_sample(id, rows_in, rows_out, rows_in, eval_nanos);
+                                let mode = SampleMode::SubStep {
+                                    is_first_sub: !win.filter_started(),
+                                };
+                                self.stats.record_sample_with_mode(
+                                    id, rows_in, rows_out, rows_in, eval_nanos, mode,
+                                );
                             }
                         }
                     }

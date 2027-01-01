@@ -8,6 +8,7 @@
 //! removed by earlier checks to decide which filters to try first.
 
 mod plan;
+mod prefilter;
 mod recorder;
 mod runtime;
 mod selection;

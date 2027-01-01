@@ -128,8 +128,14 @@ pub(crate) enum FilterBinding {
     /// `VirtualColumn`): references no physical [`BoundColumn`].
     Virtual,
     /// Declarative `CompiledFilter::Expr`: evaluates lazily over physical
-    /// `col_indices` and virtual columns.
-    Expr { col_indices: Vec<usize> },
+    /// `col_indices` and virtual columns (or dispatches via per-RG
+    /// specialization / implied prefilters using `leaf_bindings`).
+    Expr {
+        col_indices: Vec<usize>,
+        /// Sorted by Parquet leaf index: `(leaf, col_idx, struct_path)` for
+        /// every non-repeated primitive leaf inside `col_indices`.
+        leaf_bindings: Vec<(usize, usize, Vec<usize>)>,
+    },
     /// Multi-column opaque `ScanFilter::Batch`: assembles a native batch with
     /// physical `col_indices` followed by any virtual columns stored on
     /// `CompiledFilter::Batch`.
