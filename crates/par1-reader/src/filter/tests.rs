@@ -173,17 +173,16 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs = ScanFilterPlan::compile(
         &ctx,
         &[
-            ScanFilter::expr(crate::filter::ColumnPredicate::new(
+            ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Name("u".into()),
                 ValuePredicate::IsNull,
             )),
-            ScanFilter::from(
-                crate::filter::ColumnPredicate::new(
-                    ColumnSelector::Name("u".into()),
-                    ValuePredicate::Eq(ScalarValue::Int32(7)),
-                )
-                .or_null(),
-            ),
+            ColumnPredicate::new(
+                ColumnSelector::Name("u".into()),
+                ValuePredicate::Eq(ScalarValue::Int32(7)),
+            )
+            .or_null()
+            .into(),
         ],
         FilterOrder::Adaptive,
     )
@@ -197,11 +196,11 @@ fn uint8_out_of_domain_folding_and_null_conjunction() {
     let cfs_contra = ScanFilterPlan::compile(
         &ctx,
         &[
-            ScanFilter::expr(crate::filter::ColumnPredicate::new(
+            ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Name("u".into()),
                 ValuePredicate::IsNull,
             )),
-            ScanFilter::expr(crate::filter::ColumnPredicate::new(
+            ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Name("u".into()),
                 ValuePredicate::Eq(ScalarValue::Int32(7)),
             )),
@@ -1165,7 +1164,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
 
     // All three single-column filter variants reject repeated leaves via ScanFilterPlan::compile.
     for filter in [
-        ScanFilter::expr(crate::filter::ColumnPredicate::new(
+        ScanFilter::expr(ColumnPredicate::new(
             ColumnSelector::Leaf(0),
             ValuePredicate::IsNull,
         )),
@@ -1214,7 +1213,7 @@ fn repeated_leaf_and_invalid_targets_rejected() {
     ] {
         let err = ScanFilterPlan::compile(
             &i32_ctx,
-            &[ScanFilter::expr(crate::filter::ColumnPredicate::new(
+            &[ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Name("n".into()),
                 bad_pred,
             ))],
@@ -1402,7 +1401,7 @@ fn dictionary_evaluators_dynamic_and_fixed_order_preserved() {
                 columns: Columns::names(["x"]),
                 filter: Arc::new(batch_ok),
             },
-            ScanFilter::expr(crate::filter::ColumnPredicate::new(
+            ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Name("x".into()),
                 ValuePredicate::IsNotNull,
             )),
@@ -2409,7 +2408,7 @@ fn column_condition_converts_to_filter() {
     let filter: ScanFilter = cond.into();
     match filter {
         ScanFilter::Expr(expr) => {
-            let cond = expr.as_predicate().expect("single predicate expr");
+            let cond = expr.as_predicate().expect("single predicate");
             assert_eq!(cond.column, ColumnSelector::Name("age".into()));
             assert_eq!(
                 cond.predicate,
@@ -2426,7 +2425,7 @@ fn column_condition_converts_to_filter() {
     let nullable: ScanFilter = col("age").ge(18i32).or_null().into();
     match nullable {
         ScanFilter::Expr(expr) => {
-            let cond = expr.as_predicate().expect("single predicate expr");
+            let cond = expr.as_predicate().expect("single predicate");
             assert!(cond.null_allowed);
         }
         other => panic!("expected ScanFilter::Expr, got {other:?}"),
@@ -3213,7 +3212,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     assert_eq!(
         match &plan.filters()[0] {
             CompiledFilter::VirtualPredicate { pred, .. } => pred,
-            other => panic!("expected VirtualPred, got {other:?}"),
+            other => panic!("expected VirtualPredicate, got {other:?}"),
         },
         &VirtualPredicate {
             target: VirtualColumnKind::RowNumber { offset: 0 },
@@ -3226,7 +3225,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     assert_eq!(
         match &plan.filters()[2] {
             CompiledFilter::VirtualPredicate { pred, .. } => pred,
-            other => panic!("expected VirtualPred, got {other:?}"),
+            other => panic!("expected VirtualPredicate, got {other:?}"),
         },
         &VirtualPredicate {
             target: VirtualColumnKind::RowNumber { offset: 10_000 },
@@ -3239,7 +3238,7 @@ fn virtual_filter_compilation_targeting_ambiguity_and_batch_dedup() {
     assert_eq!(
         match &plan.filters()[3] {
             CompiledFilter::VirtualPredicate { pred, .. } => pred,
-            other => panic!("expected VirtualPred, got {other:?}"),
+            other => panic!("expected VirtualPredicate, got {other:?}"),
         },
         &VirtualPredicate {
             target: VirtualColumnKind::RowNumber { offset: -100 },
@@ -3611,28 +3610,32 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
         lower: Some((ScalarValue::Int64(20), true)),
         upper: None,
     };
-    let strict = CompiledCondition::compile(&IrType::Int64, &pred, false).unwrap();
+    let strict = PhysicalPredicateKind::compile_ir(&IrType::Int64, &pred, false).unwrap();
     assert!(!strict.passes_null());
     assert_eq!(
-        bools(&strict.evaluate(&col_i64, None).unwrap()),
+        bools(&strict.evaluate_ir(&col_i64, None).unwrap()),
         vec![false, false, true, true]
     );
 
-    let or_null = CompiledCondition::compile(&IrType::Int64, &pred, true).unwrap();
+    let or_null = PhysicalPredicateKind::compile_ir(&IrType::Int64, &pred, true).unwrap();
     assert!(or_null.passes_null());
     assert_eq!(
-        bools(&or_null.evaluate(&col_i64, None).unwrap()),
+        bools(&or_null.evaluate_ir(&col_i64, None).unwrap()),
         vec![false, true, true, true]
     );
 
     // Enclosing struct ancestor validity marks row 2 as logically NULL.
     let ancestor = bits([true, true, false, true]);
     assert_eq!(
-        bools(&strict.evaluate(&col_i64, Some(ancestor.mask())).unwrap()),
+        bools(&strict.evaluate_ir(&col_i64, Some(ancestor.mask())).unwrap()),
         vec![false, false, false, true]
     );
     assert_eq!(
-        bools(&or_null.evaluate(&col_i64, Some(ancestor.mask())).unwrap()),
+        bools(
+            &or_null
+                .evaluate_ir(&col_i64, Some(ancestor.mask()))
+                .unwrap()
+        ),
         vec![false, true, true, true]
     );
 
@@ -3647,14 +3650,14 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
         value: Box::new(IrType::Utf8),
         ordered: false,
     };
-    let dict_cond = CompiledCondition::compile(
+    let dict_cond = PhysicalPredicateKind::compile_ir(
         &dict_ty,
         &ValuePredicate::StartsWith(Bytes::from_static(b"Se")),
         false,
     )
     .unwrap();
     assert_eq!(
-        bools(&dict_cond.evaluate(&dict_col, None).unwrap()),
+        bools(&dict_cond.evaluate_ir(&dict_col, None).unwrap()),
         vec![true, false, false, true]
     );
 
@@ -3663,28 +3666,28 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
         &[Some(0i64), Some(1), Some(MS_PER_DAY_I64), None],
         IrType::Date64,
     );
-    let d64_cond = CompiledCondition::compile(
+    let d64_cond = PhysicalPredicateKind::compile_ir(
         &IrType::Date64,
         &ValuePredicate::Eq(ScalarValue::Int64(1)),
         false,
     )
     .unwrap();
     assert_eq!(
-        bools(&d64_cond.evaluate(&d64_col, None).unwrap()),
+        bools(&d64_cond.evaluate_ir(&d64_col, None).unwrap()),
         vec![false, true, false, false]
     );
 
     // Decimal128 equality.
     let dec_ty = IrType::Decimal128(10, 2);
     let dec_col = lanes(&[Some(100i128), None, Some(250i128)], dec_ty.clone());
-    let dec_cond = CompiledCondition::compile(
+    let dec_cond = PhysicalPredicateKind::compile_ir(
         &dec_ty,
         &ValuePredicate::Eq(ScalarValue::Int128(250)),
         false,
     )
     .unwrap();
     assert_eq!(
-        bools(&dec_cond.evaluate(&dec_col, None).unwrap()),
+        bools(&dec_cond.evaluate_ir(&dec_col, None).unwrap()),
         vec![false, false, true]
     );
 
@@ -3693,31 +3696,32 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     let child = lanes(&[Some(1i32), Some(2), Some(3)], IrType::Int32);
     let struct_validity = Validity::from_bit_buf(bits([true, false, true]));
     let struct_col = IrColumn::from_struct(vec![child], 0, 3, struct_validity).unwrap();
-    let is_null = CompiledCondition::compile(&struct_ty, &ValuePredicate::IsNull, false).unwrap();
+    let is_null =
+        PhysicalPredicateKind::compile_ir(&struct_ty, &ValuePredicate::IsNull, false).unwrap();
     assert!(is_null.passes_null());
     assert_eq!(
-        bools(&is_null.evaluate(&struct_col, None).unwrap()),
+        bools(&is_null.evaluate_ir(&struct_col, None).unwrap()),
         vec![false, true, false]
     );
     let is_null_allowed =
-        CompiledCondition::compile(&struct_ty, &ValuePredicate::IsNull, true).unwrap();
+        PhysicalPredicateKind::compile_ir(&struct_ty, &ValuePredicate::IsNull, true).unwrap();
     assert!(is_null_allowed.passes_null());
     assert_eq!(
-        bools(&is_null_allowed.evaluate(&struct_col, None).unwrap()),
+        bools(&is_null_allowed.evaluate_ir(&struct_col, None).unwrap()),
         vec![false, true, false]
     );
     let is_not_null =
-        CompiledCondition::compile(&struct_ty, &ValuePredicate::IsNotNull, false).unwrap();
+        PhysicalPredicateKind::compile_ir(&struct_ty, &ValuePredicate::IsNotNull, false).unwrap();
     assert!(!is_not_null.passes_null());
     assert_eq!(
-        bools(&is_not_null.evaluate(&struct_col, None).unwrap()),
+        bools(&is_not_null.evaluate_ir(&struct_col, None).unwrap()),
         vec![true, false, true]
     );
     let is_not_null_allowed =
-        CompiledCondition::compile(&struct_ty, &ValuePredicate::IsNotNull, true).unwrap();
+        PhysicalPredicateKind::compile_ir(&struct_ty, &ValuePredicate::IsNotNull, true).unwrap();
     assert!(is_not_null_allowed.passes_null());
     assert_eq!(
-        bools(&is_not_null_allowed.evaluate(&struct_col, None).unwrap()),
+        bools(&is_not_null_allowed.evaluate_ir(&struct_col, None).unwrap()),
         vec![true, true, true]
     );
 
@@ -3725,34 +3729,34 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     let null_col = IrColumn::from_null(3);
     assert_eq!(
         bools(
-            &CompiledCondition::compile(&IrType::Null, &ValuePredicate::IsNull, false)
+            &PhysicalPredicateKind::compile_ir(&IrType::Null, &ValuePredicate::IsNull, false)
                 .unwrap()
-                .evaluate(&null_col, None)
+                .evaluate_ir(&null_col, None)
                 .unwrap()
         ),
         vec![true, true, true]
     );
     assert_eq!(
         bools(
-            &CompiledCondition::compile(&IrType::Null, &ValuePredicate::IsNotNull, false)
+            &PhysicalPredicateKind::compile_ir(&IrType::Null, &ValuePredicate::IsNotNull, false)
                 .unwrap()
-                .evaluate(&null_col, None)
+                .evaluate_ir(&null_col, None)
                 .unwrap()
         ),
         vec![false, false, false]
     );
     assert_eq!(
         bools(
-            &CompiledCondition::compile(&IrType::Null, &ValuePredicate::IsNotNull, true)
+            &PhysicalPredicateKind::compile_ir(&IrType::Null, &ValuePredicate::IsNotNull, true)
                 .unwrap()
-                .evaluate(&null_col, None)
+                .evaluate_ir(&null_col, None)
                 .unwrap()
         ),
         vec![true, true, true]
     );
 
     let i8_col = lanes(&[Some(1i8), None, Some(2)], IrType::Int8);
-    let ood_or_null = CompiledCondition::compile(
+    let ood_or_null = PhysicalPredicateKind::compile_ir(
         &IrType::Int8,
         &ValuePredicate::Eq(ScalarValue::Int32(999)),
         true,
@@ -3763,7 +3767,7 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     assert_eq!(
         bools(
             &ood_or_null
-                .evaluate(&i8_col, Some(ancestor3.mask()))
+                .evaluate_ir(&i8_col, Some(ancestor3.mask()))
                 .unwrap()
         ),
         vec![false, true, true]
@@ -3772,12 +3776,12 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     // Sliced column (offset > 0), empty column (len == 0), and dict value+key+ancestor NULLs.
     let sliced = col_i64.slice(1, 3).unwrap();
     assert_eq!(
-        bools(&strict.evaluate(&sliced, None).unwrap()),
+        bools(&strict.evaluate_ir(&sliced, None).unwrap()),
         vec![false, true, true]
     );
     let empty = col_i64.slice(0, 0).unwrap();
     assert_eq!(
-        bools(&strict.evaluate(&empty, None).unwrap()),
+        bools(&strict.evaluate_ir(&empty, None).unwrap()),
         Vec::<bool>::new()
     );
 
@@ -3792,7 +3796,7 @@ fn compiled_condition_evaluates_scalars_nulls_ancestors_and_dicts() {
     assert_eq!(
         bools(
             &dict_cond
-                .evaluate(&dict_col_2, Some(dict_ancestor.mask()))
+                .evaluate_ir(&dict_col_2, Some(dict_ancestor.mask()))
                 .unwrap()
         ),
         vec![true, false, false, false]
@@ -3805,7 +3809,7 @@ fn compiled_condition_rejects_mismatched_types_and_lengths() {
     use par1_ir::schema::IntervalUnit;
 
     // Incompatible predicate scalar for column type.
-    let err = CompiledCondition::compile(
+    let err = PhysicalPredicateKind::compile_ir(
         &IrType::Int32,
         &ValuePredicate::StartsWith(Bytes::from_static(b"a")),
         false,
@@ -3815,7 +3819,7 @@ fn compiled_condition_rejects_mismatched_types_and_lengths() {
 
     // Non-nullability predicate on nested struct or DayTime interval type.
     let struct_ty = IrType::Struct(Box::new([IrField::new("x", IrType::Int32, true)]));
-    let err = CompiledCondition::compile(
+    let err = PhysicalPredicateKind::compile_ir(
         &struct_ty,
         &ValuePredicate::Eq(ScalarValue::Int32(1)),
         false,
@@ -3823,7 +3827,7 @@ fn compiled_condition_rejects_mismatched_types_and_lengths() {
     .unwrap_err();
     assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
 
-    let err = CompiledCondition::compile(
+    let err = PhysicalPredicateKind::compile_ir(
         &IrType::Interval(IntervalUnit::DayTime),
         &ValuePredicate::Eq(ScalarValue::Int32(1)),
         false,
@@ -3832,20 +3836,20 @@ fn compiled_condition_rejects_mismatched_types_and_lengths() {
     assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
 
     // Mismatched column layout at evaluation time.
-    let i64_cond = CompiledCondition::compile(
+    let i64_cond = PhysicalPredicateKind::compile_ir(
         &IrType::Int64,
         &ValuePredicate::Eq(ScalarValue::Int64(1)),
         false,
     )
     .unwrap();
     let utf8_col = strings(&[Some("a")]);
-    assert!(i64_cond.evaluate(&utf8_col, None).is_err());
+    assert!(i64_cond.evaluate_ir(&utf8_col, None).is_err());
 
     // Mismatched ancestor validity length returns InvalidInput.
     let i64_col = lanes(&[Some(1i64), Some(2)], IrType::Int64);
     let short_ancestor = bits([true]);
     let err = i64_cond
-        .evaluate(&i64_col, Some(short_ancestor.mask()))
+        .evaluate_ir(&i64_col, Some(short_ancestor.mask()))
         .unwrap_err();
     assert!(matches!(err.kind(), ParquetErrorKind::InvalidInput(_)));
 }

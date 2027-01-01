@@ -15,10 +15,8 @@
 //! for compound boolean filters under SQL three-valued logic. Use a
 //! [`ColumnFilter`] for a custom test on one column or a [`BatchFilter`] for a
 //! custom test on several columns. The reader can evaluate a column filter
-//! once per dictionary entry. A batch filter receives an [`IrBatch`] with
-//! the requested columns, including any lists or maps. Use
-//! [`CompiledCondition`] inside custom or batch filters to evaluate a
-//! [`ValuePredicate`] directly against a materialized [`IrColumn`].
+//! once per dictionary entry, and a batch filter receives an [`IrBatch`] with
+//! the requested columns, including any lists or maps.
 
 pub(crate) mod bind;
 pub(crate) mod compile;
@@ -41,7 +39,7 @@ pub use par1_ir::pred::{
     PredicateSemantics, ScalarValue, ValuePredicate, col, row_group_index, row_number,
 };
 use par1_ir::schema::IrType;
-use par1_ir::{BitBuf, BitSlice, IrBatch, IrColumn};
+use par1_ir::{BitBuf, IrBatch, IrColumn};
 
 use crate::settings::Columns;
 
@@ -547,116 +545,6 @@ impl fmt::Debug for ScanFilter {
                 .field("columns", columns)
                 .finish_non_exhaustive(),
         }
-    }
-}
-
-/// A precompiled single-column [`ValuePredicate`] bound to a materialized [`IrType`].
-///
-/// Compile once per target column type and call [`Self::evaluate`] on each
-/// decoded [`IrColumn`] without repeating scalar validation or pattern
-/// compilation. Supports every column type accepted by [`ScanFilter::Expr`]
-/// (including dictionary-encoded columns), plus [`ValuePredicate::IsNull`] and
-/// [`ValuePredicate::IsNotNull`] on any column type (including structs, lists, and
-/// maps).
-///
-/// # Example
-///
-/// ```
-/// use par1_ir::buffer::IrBuf;
-/// use par1_ir::schema::IrType;
-/// use par1_ir::IrColumn;
-/// use par1_reader::filter::{CompiledCondition, ValuePredicate, ScalarValue};
-///
-/// # fn main() -> par1_reader::Result<()> {
-/// let cond = CompiledCondition::compile(
-///     &IrType::Int64,
-///     &ValuePredicate::Eq(ScalarValue::Int64(42)),
-///     false,
-/// )?;
-/// let col = IrColumn::from_typed(
-///     &IrType::Int64,
-///     IrBuf::from_vec(vec![10i64, 42, 99]),
-///     0,
-///     3,
-///     None,
-/// )?;
-/// let pass = cond.evaluate(&col, None)?;
-/// assert!(!pass.mask().is_valid(0));
-/// assert!(pass.mask().is_valid(1));
-/// assert!(!pass.mask().is_valid(2));
-/// # Ok(())
-/// # }
-/// ```
-#[derive(Debug, Clone)]
-pub struct CompiledCondition {
-    kind: predicate::PhysicalPredicateKind,
-}
-
-impl CompiledCondition {
-    /// Compiles `pred` for columns with logical type `data_type`.
-    ///
-    /// When `null_allowed` is `true`, logically NULL rows match in addition to
-    /// non-NULL rows satisfying `pred`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// when `pred` or its scalar values are incompatible with `data_type`.
-    pub fn compile(data_type: &IrType, pred: &ValuePredicate, null_allowed: bool) -> Result<Self> {
-        Self::compile_with_semantics(data_type, pred, null_allowed, PredicateSemantics::new())
-    }
-
-    /// Compiles `pred` for columns with logical type `data_type` under
-    /// explicit [`PredicateSemantics`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// when `pred` or its scalar values are incompatible with `data_type`.
-    pub fn compile_with_semantics(
-        data_type: &IrType,
-        pred: &ValuePredicate,
-        null_allowed: bool,
-        semantics: PredicateSemantics,
-    ) -> Result<Self> {
-        let kind = predicate::PhysicalPredicateKind::compile_ir_with_semantics(
-            data_type,
-            pred,
-            null_allowed,
-            semantics,
-        )?;
-        Ok(Self { kind })
-    }
-
-    /// Whether logically NULL rows pass this compiled condition (for example,
-    /// `true` for [`ValuePredicate::IsNull`] even when compiled with
-    /// `null_allowed = false`, or when `null_allowed = true`).
-    #[inline]
-    #[must_use]
-    pub const fn passes_null(&self) -> bool {
-        self.kind.passes_null()
-    }
-
-    /// Evaluates this compiled condition against `column`, returning one pass
-    /// bit per row.
-    ///
-    /// Pass `ancestor` when `column` is a leaf inside one or more nullable
-    /// enclosing structs; cleared (`0`) bits mark rows made NULL by an ancestor
-    /// struct, matching [`BitSlice`] validity semantics.
-    ///
-    /// The caller must supply a `column` whose logical type matches the
-    /// [`IrType`] passed to [`Self::compile`]. Because [`IrColumn`] does not
-    /// store its logical type at runtime, mismatched columns that share the
-    /// same physical buffer layout (or constant-folded / nullability
-    /// conditions) are not rejected.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ParquetErrorKind::InvalidInput`](par1_format::errors::ParquetErrorKind::InvalidInput)
-    /// if `ancestor` has a different length than `column`, or an error if a
-    /// value predicate encounters an incompatible physical column layout.
-    pub fn evaluate(&self, column: &IrColumn, ancestor: Option<BitSlice<'_>>) -> Result<BitBuf> {
-        self.kind.evaluate_ir(column, ancestor)
     }
 }
 
