@@ -915,3 +915,220 @@ fn large_or_disjunctions_and_in_range_merge_without_quadratic_blowup() {
         )
     ));
 }
+#[test]
+fn simplify_and_merges_ranges_before_or_and_preserves_three_valued_not() {
+    use arrow_array::{Decimal128Array, Int8Array};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("price", DataType::Decimal128(7, 2), true),
+        Field::new("tiny", DataType::Int8, true),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("f", DataType::Float64, true),
+    ]));
+    // Rows:
+    // 0: id=1, price=Some(49.99),  tiny=Some(-128), tag=Some("abc"), f=Some(1.0)
+    // 1: id=2, price=Some(50.00),  tiny=Some(0),    tag=Some("ab"),  f=Some(f64::NAN)
+    // 2: id=3, price=Some(125.00), tiny=Some(127),  tag=Some("a"),   f=Some(5.0)
+    // 3: id=4, price=Some(200.00), tiny=None,       tag=Some("b"),   f=None
+    // 4: id=5, price=Some(200.01), tiny=Some(10),   tag=None,        f=Some(10.0)
+    // 5: id=6, price=None,         tiny=Some(11),   tag=Some("az"),  f=Some(15.0)
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4, 5, 6])),
+            Arc::new(
+                Decimal128Array::from(vec![
+                    Some(4_999),
+                    Some(5_000),
+                    Some(12_500),
+                    Some(20_000),
+                    Some(20_001),
+                    None,
+                ])
+                .with_precision_and_scale(7, 2)
+                .unwrap(),
+            ),
+            Arc::new(Int8Array::from(vec![
+                Some(-128),
+                Some(0),
+                Some(127),
+                None,
+                Some(10),
+                Some(11),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("abc"),
+                Some("ab"),
+                Some("a"),
+                Some("b"),
+                None,
+                Some("az"),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(1.0),
+                Some(f64::NAN),
+                Some(5.0),
+                None,
+                Some(10.0),
+                Some(15.0),
+            ])),
+        ],
+    )
+    .unwrap();
+    let (bytes, file) = write_arrow_fixture(&batch);
+
+    // 1. Overlapping/adjacent AND range branches under OR collapse to a single native Range Pred:
+    //    (price >= 100.00 AND price <= 150.00) OR (price >= 50.00 AND price <= 100.00)
+    //    OR (price >= 150.00 AND price <= 200.00) => price BETWEEN 50.00 AND 200.00.
+    let q13_like = (col("price")
+        .ge(10_000_i128)
+        .and(col("price").le(15_000_i128)))
+    .or(col("price")
+        .ge(5_000_i128)
+        .and(col("price").le(10_000_i128)))
+    .or(col("price")
+        .ge(15_000_i128)
+        .and(col("price").le(20_000_i128)));
+    let plan = compile_plan(&file, &[ScanFilter::Expr(q13_like.clone())]).unwrap();
+    assert_eq!(plan.filters().len(), 1);
+    assert!(
+        matches!(plan.filters()[0], CompiledFilter::Predicate { .. }),
+        "expected single native Pred, got {:?}",
+        plan.filters()[0]
+    );
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(q13_like)),
+        vec![2, 3, 4]
+    );
+
+    // 2. Virtual `row_number()` AND-under-OR collapses to a single `VirtualPredicate`.
+    let virt_or = (row_number().ge(2_i64).and(row_number().le(3_i64)))
+        .or(row_number().ge(0_i64).and(row_number().le(1_i64)));
+    let vplan = compile_plan(&file, &[ScanFilter::Expr(virt_or.clone())]).unwrap();
+    assert_eq!(vplan.filters().len(), 1);
+    assert!(matches!(
+        vplan.filters()[0],
+        CompiledFilter::VirtualPredicate { .. }
+    ));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(virt_or)),
+        vec![1, 2, 3, 4]
+    );
+
+    // 3. Exact 3VL under NOT for same-column empty intersection:
+    //    `NOT(tiny < 0 AND tiny > 1)`: non-null -> NOT(FALSE) = TRUE, NULL -> NOT(UNKNOWN) = UNKNOWN!
+    let not_contra = !(col("tiny").lt(0_i32).and(col("tiny").gt(1_i32)));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(not_contra)),
+        vec![1, 2, 3, 5, 6]
+    );
+
+    // 4. Exact 3VL under NOT for full discrete domain intersection:
+    //    `NOT(tiny >= -128 AND tiny <= 127)`: non-null -> NOT(TRUE) = FALSE, NULL -> NOT(UNKNOWN) = UNKNOWN!
+    let not_full = !(col("tiny").ge(-128_i32).and(col("tiny").le(127_i32)));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(not_full)),
+        Vec::<i64>::new()
+    );
+
+    // 5. `NOT(tiny IS NOT NULL AND tiny > 10)`:
+    //    tiny=NULL -> NOT(FALSE AND UNKNOWN) = NOT(FALSE) = TRUE (row 4 passes!);
+    //    tiny=127,11 -> NOT(TRUE AND TRUE) = FALSE; others -> NOT(TRUE AND FALSE) = TRUE.
+    let not_not_null_and = !(col("tiny").is_not_null().and(col("tiny").gt(10_i32)));
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new().with_filter(not_not_null_and)
+        ),
+        vec![1, 2, 4, 5]
+    );
+
+    // 6. `NOT(tiny IS NULL AND tiny > 10)`:
+    //    tiny=NULL -> NOT(TRUE AND UNKNOWN) = NOT(UNKNOWN) = UNKNOWN (row 4 rejected!);
+    //    non-null -> NOT(FALSE AND ...) = TRUE.
+    let not_null_and = !(col("tiny").is_null().and(col("tiny").gt(10_i32)));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(not_null_and)),
+        vec![1, 2, 3, 5, 6]
+    );
+
+    // 7. `NOT((tiny < 0 AND tiny > 1) AND id == 4)`:
+    //    row 4 has tiny=NULL, id=4 -> NOT(UNKNOWN AND TRUE) = UNKNOWN (rejected!);
+    //    all other rows -> FALSE on one side -> NOT(FALSE) = TRUE.
+    let not_mixed = !((col("tiny").lt(0_i32).and(col("tiny").gt(1_i32))).and(col("id").eq(4_i64)));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(not_mixed)),
+        vec![1, 2, 3, 5, 6]
+    );
+
+    // 8. De Morgan `NOT(id = 1 OR id = 3)` collapses to a single native `NotIn` Pred.
+    let not_or = !(col("id").eq(1_i64).or(col("id").eq(3_i64)));
+    let not_or_plan = compile_plan(&file, &[ScanFilter::Expr(not_or.clone())]).unwrap();
+    assert_eq!(not_or_plan.filters().len(), 1);
+    assert!(matches!(
+        not_or_plan.filters()[0],
+        CompiledFilter::Predicate { .. }
+    ));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(not_or)),
+        vec![2, 4, 5, 6]
+    );
+
+    // 9. Discrete endpoint trimming (`tiny >= 10 AND tiny != 10` -> `tiny >= 11`) and `StartsWith`.
+    let trimmed = col("tiny").ge(10_i32).and(col("tiny").ne(10_i32));
+    let trim_plan = compile_plan(&file, &[ScanFilter::Expr(trimmed.clone())]).unwrap();
+    assert_eq!(trim_plan.filters().len(), 1);
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(trimmed)),
+        vec![3, 6]
+    );
+
+    let prefix_and = col("tag")
+        .starts_with("a")
+        .and(col("tag").starts_with("ab"));
+    let prefix_plan = compile_plan(&file, &[ScanFilter::Expr(prefix_and.clone())]).unwrap();
+    assert_eq!(prefix_plan.filters().len(), 1);
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(prefix_and)),
+        vec![1, 2]
+    );
+
+    let prefix_disjoint = col("tag").starts_with("a").and(col("tag").starts_with("b"));
+    let disjoint_plan = compile_plan(&file, &[ScanFilter::Expr(prefix_disjoint.clone())]).unwrap();
+    assert!(disjoint_plan.is_statically_false());
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new().with_filter(prefix_disjoint)
+        ),
+        Vec::<i64>::new()
+    );
+
+    // 10. IEEE float range intersection preserves NaN rejection while TotalOrder orders NaN.
+    let f_range = (col("f").ge(5.0_f64).and(col("f").le(10.0_f64)))
+        .or(col("f").ge(1.0_f64).and(col("f").le(5.0_f64)));
+    let f_plan = compile_plan(&file, &[ScanFilter::Expr(f_range.clone())]).unwrap();
+    assert_eq!(f_plan.filters().len(), 1);
+    assert!(matches!(
+        f_plan.filters()[0],
+        CompiledFilter::Predicate { .. }
+    ));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(f_range)),
+        vec![1, 3, 5]
+    );
+
+    // 11. Wide same-column AND (2,000 ranges + NotEqs) merges in O(n log n) without blowup.
+    let wide_and = FilterExpr::all((0..1_000_i64).flat_map(|i| {
+        [
+            FilterExpr::from(col("id").ge(1_i64)),
+            FilterExpr::from(col("id").le(10_000_i64 - i)),
+            FilterExpr::from(col("id").ne(100_i64 + i)),
+        ]
+    }));
+    let wide_plan = compile_plan(&file, &[ScanFilter::Expr(wide_and)]).unwrap();
+    assert_eq!(wide_plan.filters().len(), 2);
+}
