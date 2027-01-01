@@ -29,7 +29,7 @@ use crate::metadata::{BloomFilterLoader, PageIndexLoader};
 use crate::pruning::StatisticsTrustPolicy;
 use crate::pruning::page_index::{PageIndexPruning, prune_pages_with_static_selection};
 use crate::pruning::row_group::{
-    BloomPruneDecision, StatsPruneDecision, bloom_probe_targets, probe_bloom,
+    BloomPruneOutcome, StatsPruneDecision, bloom_probe_targets_with_exprs, probe_bloom_with_exprs,
     prune_row_group_with_context,
 };
 use crate::pruning::virtual_cols::{VirtualPruneOutcome, prune_virtual_row_group};
@@ -104,6 +104,15 @@ pub(super) enum BloomStartOutcome {
         base_selection: RowSelection,
         filters: Option<FilterRuntime>,
     },
+}
+
+/// Outcome of [`ParquetScan::finish_bloom_probe`].
+pub(super) enum BloomFinish {
+    /// Bloom filters proved zero rows can match in this row group.
+    Skip(SkipReason),
+    /// Row group survives; `all_matched` is `true` if Bloom specialization
+    /// proved every remaining filter matches all rows.
+    Keep { all_matched: bool },
 }
 
 /// Outcome of [`ParquetScan::try_start_page_index_stage`].
@@ -618,14 +627,15 @@ impl ParquetScan {
             if pruned.outcome != StatsPruneDecision::Partial {
                 continue;
             }
-            let skip_filter: &[bool] = &pruned.matched_filters;
-            let Ok(leaves) = bloom_probe_targets(
+            let Ok(leaves) = bloom_probe_targets_with_exprs(
                 parquet,
                 rg,
                 &mut future_chunks,
                 plan,
-                skip_filter,
+                &pruned.matched_filters,
+                &pruned.residual_exprs,
                 StatisticsTrustPolicy::SpecCompliant,
+                self.exec.pruning.row_group_stats,
             ) else {
                 continue;
             };
@@ -673,13 +683,15 @@ impl ParquetScan {
             && let Some(rt) = &filters
         {
             let parquet = self.file.footer_view();
-            let bloom_leaves = bloom_probe_targets(
+            let bloom_leaves = bloom_probe_targets_with_exprs(
                 parquet,
                 row_group,
                 &mut self.rg_chunks,
                 &rt.plan.scan_plan,
                 &rt.plan.skip_filter,
+                &rt.plan.residual_exprs,
                 StatisticsTrustPolicy::SpecCompliant,
+                self.exec.pruning.row_group_stats,
             )?;
             if !bloom_leaves.is_empty() {
                 let mut targets: Vec<(usize, usize)> = bloom_leaves
@@ -693,15 +705,15 @@ impl ParquetScan {
                     .map(|leaf| (row_group, leaf))
                     .collect();
                 if targets.is_empty() {
-                    let filters = filters.take().expect("bloom targets come from filters");
+                    let mut filters = filters.take().expect("bloom targets come from filters");
                     let mut by_leaf = HashMap::new();
                     self.take_cached_blooms_for_rg(row_group, &mut by_leaf);
                     return Ok(
-                        match self.finish_bloom_probe(row_group, &filters, &by_leaf)? {
-                            Some(reason) => BloomStartOutcome::Skip(reason),
-                            None => BloomStartOutcome::Continue {
+                        match self.finish_bloom_probe(row_group, &mut filters, &by_leaf)? {
+                            BloomFinish::Skip(reason) => BloomStartOutcome::Skip(reason),
+                            BloomFinish::Keep { all_matched } => BloomStartOutcome::Continue {
                                 base_selection,
-                                filters: Some(filters),
+                                filters: (!all_matched).then_some(filters),
                             },
                         },
                     );
@@ -743,27 +755,50 @@ impl ParquetScan {
         })
     }
 
-    /// Evaluates loaded bloom filters for `row_group`, returning `Some(reason)`
-    /// when pruned or `None` when the row group survives.
+    /// Evaluates loaded bloom filters for `row_group`, updating per-RG
+    /// specialized expression plans when Bloom misses narrow or prove active
+    /// `FilterExpr` branches.
     pub(super) fn finish_bloom_probe(
         &mut self,
         row_group: usize,
-        filters: &FilterRuntime,
+        filters: &mut FilterRuntime,
         by_leaf: &HashMap<usize, par1_format::bloom_filter::Sbbf>,
-    ) -> Result<Option<SkipReason>> {
+    ) -> Result<BloomFinish> {
+        let rg_rows = self.row_count(row_group)?;
         let parquet = self.file.footer_view();
-        match probe_bloom(
+        match probe_bloom_with_exprs(
             parquet,
             row_group,
             &mut self.rg_chunks,
             &filters.plan.scan_plan,
             &filters.plan.skip_filter,
+            &filters.plan.residual_exprs,
             by_leaf,
             StatisticsTrustPolicy::SpecCompliant,
+            self.exec.pruning.row_group_stats,
+            Some((filters.file_row_offset(), rg_rows)),
         )? {
-            BloomPruneDecision::Excluded => Ok(Some(SkipReason::BloomPruned)),
-            BloomPruneDecision::DynamicExcluded => Ok(Some(SkipReason::DynamicFilterPruned)),
-            BloomPruneDecision::Keep => Ok(None),
+            BloomPruneOutcome::Excluded => Ok(BloomFinish::Skip(SkipReason::BloomPruned)),
+            BloomPruneOutcome::DynamicExcluded => {
+                Ok(BloomFinish::Skip(SkipReason::DynamicFilterPruned))
+            }
+            BloomPruneOutcome::Keep {
+                matched_ids,
+                updated_residuals,
+            } => {
+                let all_matched = if !matched_ids.is_empty() || !updated_residuals.is_empty() {
+                    filters.apply_bloom_updates(
+                        &matched_ids,
+                        updated_residuals,
+                        parquet,
+                        row_group,
+                        &mut self.rg_chunks,
+                    )?
+                } else {
+                    false
+                };
+                Ok(BloomFinish::Keep { all_matched })
+            }
         }
     }
 

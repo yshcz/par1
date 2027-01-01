@@ -252,6 +252,7 @@ pub(crate) fn probe_compiled_excluded(
     filters_by_leaf: &HashMap<usize, Sbbf>,
     pred: &PhysicalPredicate,
     policy: StatisticsTrustPolicy,
+    use_stats: bool,
 ) -> Result<bool> {
     let leaf = pred.target.leaf;
     let Some(sbbf) = filters_by_leaf.get(&leaf) else {
@@ -264,7 +265,15 @@ pub(crate) fn probe_compiled_excluded(
         return Ok(false);
     };
     let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
-    if !is_bloom_eligible(pred, footer.properties(), leaf, descr, &chunk, policy) {
+    if !is_bloom_eligible(
+        pred,
+        footer.properties(),
+        leaf,
+        descr,
+        &chunk,
+        policy,
+        use_stats,
+    ) {
         return Ok(false);
     }
     let PhysicalPredicateKind::Value { pred: typed, .. } = &pred.kind else {
@@ -273,33 +282,50 @@ pub(crate) fn probe_compiled_excluded(
     Ok(!probe_bloom_any_hit(sbbf, descr, typed))
 }
 
-/// Whether `pred` is eligible for bloom filter pruning given the chunk's
-/// metadata and trusted row-group statistics.
-pub(crate) fn is_bloom_eligible(
+/// Returns the validated `null_count` available to Bloom pruning for `chunk`:
+/// `Some(0)` for `REQUIRED` columns (`max_def_level == 0`), the validated
+/// [`resolve_row_group_stats`] count when `use_stats` is enabled, and `None`
+/// when row-group statistics are disabled or rejected as corrupt.
+pub(crate) fn validated_bloom_null_count(
+    file_meta: &FileProperties,
+    leaf: usize,
+    descr: &ColumnDescriptor,
+    chunk: &ColumnChunk<'_>,
+    policy: StatisticsTrustPolicy,
+    use_stats: bool,
+) -> Option<u64> {
+    if descr.max_def_level() == 0 {
+        Some(0)
+    } else if use_stats {
+        resolve_row_group_stats(file_meta, leaf, descr, chunk, policy).null_count
+    } else {
+        None
+    }
+}
+
+/// Whether `pred`'s non-null value predicate can be soundly probed against a
+/// Bloom filter for `chunk` (ignoring NULL passability, which callers handle
+/// separately when narrowing a three-valued
+/// [`TruthSet`](crate::filter::truth::TruthSet)).
+pub(crate) fn is_bloom_value_eligible(
     pred: &PhysicalPredicate,
     file_meta: &FileProperties,
     leaf: usize,
     descr: &ColumnDescriptor,
     chunk: &ColumnChunk<'_>,
     policy: StatisticsTrustPolicy,
+    use_stats: bool,
 ) -> bool {
     if !pred.caps.bloom {
-        return false;
-    }
-    // If NULL passes the predicate, a Bloom miss on non-NULL values cannot
-    // exclude the row group unless null_count is proven 0.
-    let null_count = if descr.max_def_level() == 0 {
-        Some(0)
-    } else {
-        chunk.statistics().and_then(|s| s.null_count())
-    };
-    if pred.passes_null() && null_count != Some(0) {
         return false;
     }
     // Narrow-integer targets backed by INT32 require trusted row-group stats
     // proving every stored physical value lies inside the target domain so no
     // wrapped preimage can hide in the row group.
     if let Some(guard) = pred.caps.domain_guard {
+        if !use_stats {
+            return false;
+        }
         let resolved = resolve_row_group_stats(file_meta, leaf, descr, chunk, policy);
         if !stats_in_domain(&resolved, guard) {
             return false;
@@ -314,9 +340,33 @@ pub(crate) fn is_bloom_eligible(
             .is_some_and(|n| (1..=MAX_BLOOM_IN_VALUES).contains(&n))
 }
 
+/// Whether `pred` is eligible for bloom filter pruning given the chunk's
+/// metadata and trusted row-group statistics.
+pub(crate) fn is_bloom_eligible(
+    pred: &PhysicalPredicate,
+    file_meta: &FileProperties,
+    leaf: usize,
+    descr: &ColumnDescriptor,
+    chunk: &ColumnChunk<'_>,
+    policy: StatisticsTrustPolicy,
+    use_stats: bool,
+) -> bool {
+    if !is_bloom_value_eligible(pred, file_meta, leaf, descr, chunk, policy, use_stats) {
+        return false;
+    }
+    // If NULL passes the predicate, a Bloom miss on non-NULL values cannot
+    // exclude the row group unless validated null_count is proven 0.
+    let null_count = validated_bloom_null_count(file_meta, leaf, descr, chunk, policy, use_stats);
+    !(pred.passes_null() && null_count != Some(0))
+}
+
 /// Returns `true` if ANY candidate value of `pred` hits `sbbf` (or cannot be
 /// canonically encoded), and `false` only when ALL candidates miss.
-fn probe_bloom_any_hit(sbbf: &Sbbf, descr: &ColumnDescriptor, pred: &TypedPredicate) -> bool {
+pub(crate) fn probe_bloom_any_hit(
+    sbbf: &Sbbf,
+    descr: &ColumnDescriptor,
+    pred: &TypedPredicate,
+) -> bool {
     /// Whether `hit` holds for any of `points`, the values of an `Eq` or
     /// `In`; `true` for a predicate of another kind, which has none.
     fn any<T>(points: Option<&[T]>, hit: impl Fn(&T) -> bool) -> bool {

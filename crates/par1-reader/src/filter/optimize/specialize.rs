@@ -2,6 +2,7 @@
 
 use par1_format::errors::Result;
 
+use crate::filter::predicate::PhysicalPredicate;
 use crate::filter::truth::TruthSet;
 
 use super::expr::{BoundExprLeaf, BoundExprNode, CompiledExpr};
@@ -21,14 +22,22 @@ pub(crate) enum ExprPruneOutcome {
     Keep(Option<ResidualExpr>),
 }
 
-/// Row-group-specialized expression state built when statistics eliminate one
-/// or more branches of a [`CompiledExpr`].
+/// Row-group-specialized expression state built when statistics or Bloom
+/// filters eliminate one or more branches of a [`CompiledExpr`].
 #[derive(Debug, Clone)]
 pub(crate) struct ResidualExpr {
     simplified: BoundExprNode,
+    implied_preds: Vec<PhysicalPredicate>,
 }
 
 impl ResidualExpr {
+    /// Necessary physical predicates implied by this row group's simplified
+    /// expression (sound for exclusion only).
+    #[inline]
+    pub(crate) fn implied_preds(&self) -> &[PhysicalPredicate] {
+        &self.implied_preds
+    }
+
     /// Simplified per-row-group expression tree.
     #[inline]
     pub(crate) fn simplified(&self) -> &BoundExprNode {
@@ -183,11 +192,15 @@ impl CompiledExpr {
             _ => {}
         }
 
-        if matches!(extract_implied(&simplified), Implied::Unsat) {
-            return Ok(ExprPruneOutcome::Excluded);
-        }
+        let implied_preds = match extract_implied(&simplified) {
+            Implied::Unsat => return Ok(ExprPruneOutcome::Excluded),
+            Implied::Constraints(preds) => preds,
+        };
 
-        Ok(ExprPruneOutcome::Keep(Some(ResidualExpr { simplified })))
+        Ok(ExprPruneOutcome::Keep(Some(ResidualExpr {
+            simplified,
+            implied_preds,
+        })))
     }
 }
 

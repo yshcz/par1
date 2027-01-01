@@ -110,6 +110,14 @@ impl TruthSet {
         }
     }
 
+    /// Removes `TRUE` from this set (e.g. after a Bloom miss proves no non-null
+    /// value matches), returning `None` only if the result would be empty.
+    #[inline]
+    pub(crate) const fn without_true(self) -> Option<Self> {
+        let bits = self.0 & !0b001;
+        if bits == 0 { None } else { Some(Self(bits)) }
+    }
+
     /// Kleene three-valued negation (`NOT`): swaps `T` and `F`, preserves `U`.
     #[inline]
     pub(crate) const fn not(self) -> Self {

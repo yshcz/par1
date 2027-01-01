@@ -13,7 +13,7 @@ use par1_ir::IrBatch;
 use super::fetch::FetchStartOutcome;
 use super::metrics::SkipReason;
 use super::pruning::{
-    BloomStartOutcome, PageIndexLoadOutcome, PagePruneStep, RowGroupPruneOutcome,
+    BloomFinish, BloomStartOutcome, PageIndexLoadOutcome, PagePruneStep, RowGroupPruneOutcome,
 };
 use super::requests::ReqKey;
 use super::row_group::{BloomStage, PageIndexStage, ScanPhase};
@@ -150,7 +150,7 @@ impl ParquetScan {
                     plan_idx,
                     row_group,
                     base_selection,
-                    filters,
+                    mut filters,
                     ..
                 } = stage;
                 let mut by_leaf = HashMap::new();
@@ -162,15 +162,18 @@ impl ParquetScan {
                     }
                 }
                 self.take_cached_blooms_for_rg(row_group, &mut by_leaf);
-                if let Some(reason) = self.finish_bloom_probe(row_group, &filters, &by_leaf)? {
-                    self.plan.pop_front();
-                    return Ok(self.skipped(row_group, reason));
-                }
+                let filters = match self.finish_bloom_probe(row_group, &mut filters, &by_leaf)? {
+                    BloomFinish::Skip(reason) => {
+                        self.plan.pop_front();
+                        return Ok(self.skipped(row_group, reason));
+                    }
+                    BloomFinish::Keep { all_matched } => (!all_matched).then_some(filters),
+                };
                 return self.enter_page_index_and_fetch(
                     plan_idx,
                     row_group,
                     base_selection,
-                    Some(filters),
+                    filters,
                 );
             }
             ScanPhase::PageIndex(mut stage) => {
