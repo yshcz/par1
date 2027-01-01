@@ -5,6 +5,7 @@ pub(crate) mod expr;
 pub(crate) mod implied;
 pub(crate) mod intersect;
 pub(crate) mod simplify;
+pub(crate) mod specialize;
 #[cfg(test)]
 mod tests;
 pub(crate) mod union;
@@ -20,6 +21,7 @@ use crate::settings::Columns;
 
 pub(crate) use expr::{BoundExprLeaf, BoundExprNode, CompiledExpr};
 use simplify::{bind_and_simplify_expr, bind_single_leaf, finalize_compound_expr};
+pub(crate) use specialize::{ExprPruneOutcome, ResidualExpr};
 
 /// Maximum nesting depth accepted for a [`FilterExpr`] tree.
 pub(crate) const MAX_FILTER_DEPTH: usize = 256;

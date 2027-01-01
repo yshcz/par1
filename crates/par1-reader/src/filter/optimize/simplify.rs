@@ -933,6 +933,7 @@ pub(crate) fn finalize_compound_expr(
     let mut virtual_order: Vec<VirtualKey> = Vec::new();
     let mut virtual_selectors: Vec<ColumnSelector> = Vec::new();
     let mut has_physical_leaves = false;
+    let mut has_virtual_leaves = false;
 
     // Pass 1: collect all required physical leaves and virtual slots.
     {
@@ -961,6 +962,7 @@ pub(crate) fn finalize_compound_expr(
                         virtual_slot,
                         ..
                     } => {
+                        has_virtual_leaves = true;
                         let pos = if let Some(p) = virtual_order.iter().position(|k| k == key) {
                             p
                         } else {
@@ -1039,7 +1041,12 @@ pub(crate) fn finalize_compound_expr(
         Columns::Selectors(selectors)
     };
 
-    let compiled = Arc::new(CompiledExpr::new(root, implied_preds, has_physical_leaves));
+    let compiled = Arc::new(CompiledExpr::new(
+        root,
+        implied_preds,
+        has_physical_leaves,
+        has_virtual_leaves,
+    ));
     Ok(LoweredTerm::Expr {
         columns,
         expr: compiled,

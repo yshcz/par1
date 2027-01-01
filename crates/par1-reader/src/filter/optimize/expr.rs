@@ -134,10 +134,9 @@ impl Drop for BoundExprNode {
 #[derive(Debug)]
 pub(crate) struct CompiledExpr {
     root: BoundExprNode,
-    /// Sound necessary physical predicates (`root == TRUE => pred == TRUE`)
-    /// extracted for fast-path statistics pruning.
     implied_preds: Vec<PhysicalPredicate>,
     has_physical_leaves: bool,
+    has_virtual_leaves: bool,
 }
 
 impl CompiledExpr {
@@ -145,11 +144,13 @@ impl CompiledExpr {
         root: BoundExprNode,
         implied_preds: Vec<PhysicalPredicate>,
         has_physical_leaves: bool,
+        has_virtual_leaves: bool,
     ) -> Self {
         Self {
             root,
             implied_preds,
             has_physical_leaves,
+            has_virtual_leaves,
         }
     }
 
@@ -159,7 +160,8 @@ impl CompiledExpr {
         &self.root
     }
 
-    /// Sound necessary single-column physical predicates implied by `root`.
+    /// Necessary physical predicates implied whenever this expression is `TRUE`
+    /// (sound for exclusion only).
     #[inline]
     pub(crate) fn implied_preds(&self) -> &[PhysicalPredicate] {
         &self.implied_preds
@@ -169,5 +171,11 @@ impl CompiledExpr {
     #[inline]
     pub(crate) const fn has_physical_leaves(&self) -> bool {
         self.has_physical_leaves
+    }
+
+    /// Whether this expression references any virtual column leaf.
+    #[inline]
+    pub(crate) const fn has_virtual_leaves(&self) -> bool {
+        self.has_virtual_leaves
     }
 }

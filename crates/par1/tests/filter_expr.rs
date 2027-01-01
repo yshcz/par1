@@ -579,3 +579,583 @@ fn typed_parquet_row_cols_compose_into_filter_expr() {
         vec![2, 3, 5]
     );
 }
+
+fn run_ids_with_opts(bytes: &Bytes, file: &ParquetFile, opts: ScanOptions) -> Vec<i64> {
+    let opts = opts.with_columns(Columns::roots([0]));
+    let reader: ParquetReader<Bytes> = file.scan(opts).unwrap().into_reader(bytes.clone());
+    let mut ids = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        ids.extend_from_slice(batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+    }
+    ids
+}
+
+#[test]
+fn randomized_three_valued_pruning_matches_row_by_row_reference() {
+    use par1::format::schema::ColumnPath;
+    use par1::writer::{BloomFilterOptions, ColumnOptions, StatisticsLevel, WriteOptions};
+    use par1::{PruningOptions, row_group_index, row_number};
+
+    // Deterministic xorshift64 PRNG so test is reproducible with zero extra dev-deps.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn usize(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+    }
+
+    #[derive(Clone)]
+    struct Row {
+        id: i64,
+        rg: i64,
+        rn: i64,
+        i32_col: Option<i32>,
+        tag: Option<&'static str>,
+        flt: Option<f64>,
+        flag: Option<bool>,
+        struct_present: bool,
+        struct_val: Option<i32>,
+    }
+
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("i32_col", IrType::Int32, true),
+        IrField::new("tag", IrType::Utf8, true),
+        IrField::new("flt", IrType::Float64, true),
+        IrField::new("flag", IrType::Boolean, true),
+        IrField::new(
+            "nested",
+            IrType::Struct(Box::new([IrField::new("v", IrType::Int32, true)])),
+            true,
+        ),
+    ]));
+
+    // 6 diverse row groups:
+    // - RG 0: constant tag="KR" (no nulls), finite floats including -0.0/+0.0, non-null struct
+    // - RG 1: all NULLs across nullable columns (tests all-null 3VL)
+    // - RG 2: all NaN floats, negative ints, NULL structs
+    // - RG 3: mixed values, NULLs, NaNs, ±inf, ±0.0
+    // - RG 4: tag all "JP", moderate i32_col, flag all false
+    // - RG 5: wide mix with duplicates and NULLs
+    type RgRowSpec = (
+        Option<i32>,
+        Option<&'static str>,
+        Option<f64>,
+        Option<bool>,
+        bool,
+        Option<i32>,
+    );
+    let rg_specs: Vec<Vec<RgRowSpec>> = vec![
+        vec![
+            (Some(10), Some("KR"), Some(-0.0), Some(false), true, Some(1)),
+            (Some(20), Some("KR"), Some(0.0), Some(false), true, Some(2)),
+            (Some(30), Some("KR"), Some(5.0), Some(false), true, Some(3)),
+            (Some(40), Some("KR"), Some(10.0), Some(false), true, Some(4)),
+        ],
+        vec![
+            (None, None, None, None, false, None),
+            (None, None, None, None, false, None),
+            (None, None, None, None, false, None),
+            (None, None, None, None, false, None),
+        ],
+        vec![
+            (
+                Some(-50),
+                Some("US"),
+                Some(f64::NAN),
+                Some(true),
+                false,
+                None,
+            ),
+            (
+                Some(-10),
+                Some("US"),
+                Some(f64::NAN),
+                Some(true),
+                true,
+                None,
+            ),
+            (
+                Some(-5),
+                Some("US"),
+                Some(-f64::NAN),
+                Some(true),
+                false,
+                None,
+            ),
+            (
+                Some(-1),
+                Some("US"),
+                Some(f64::NAN),
+                Some(true),
+                true,
+                Some(-1),
+            ),
+        ],
+        vec![
+            (
+                Some(0),
+                Some("KR"),
+                Some(f64::NEG_INFINITY),
+                Some(false),
+                true,
+                Some(0),
+            ),
+            (None, Some("JP"), Some(f64::NAN), None, true, None),
+            (
+                Some(100),
+                None,
+                Some(f64::INFINITY),
+                Some(true),
+                false,
+                None,
+            ),
+            (
+                Some(200),
+                Some("jp"),
+                Some(-0.0),
+                Some(false),
+                true,
+                Some(200),
+            ),
+        ],
+        vec![
+            (
+                Some(100),
+                Some("JP"),
+                Some(1.0),
+                Some(false),
+                true,
+                Some(10),
+            ),
+            (
+                Some(120),
+                Some("JP"),
+                Some(2.0),
+                Some(false),
+                true,
+                Some(20),
+            ),
+            (
+                Some(150),
+                Some("JP"),
+                Some(3.0),
+                Some(false),
+                true,
+                Some(30),
+            ),
+            (
+                Some(150),
+                Some("JP"),
+                Some(4.0),
+                Some(false),
+                true,
+                Some(40),
+            ),
+        ],
+        vec![
+            (Some(50), Some("KR"), Some(1.5), Some(false), true, Some(5)),
+            (
+                Some(250),
+                Some("JP"),
+                Some(f64::NAN),
+                Some(false),
+                true,
+                None,
+            ),
+            (None, Some("US"), Some(0.0), None, false, None),
+            (Some(10), Some("KR"), Some(-5.0), Some(true), true, Some(1)),
+        ],
+    ];
+
+    let mut all_rows = Vec::new();
+    let mut next_id = 1_i64;
+    let mut rn = 0_i64;
+    for (rg_idx, spec) in rg_specs.iter().enumerate() {
+        for &(iv, tv, fv, bv, sp, sv) in spec {
+            all_rows.push(Row {
+                id: next_id,
+                rg: rg_idx as i64,
+                rn,
+                i32_col: iv,
+                tag: tv,
+                flt: fv,
+                flag: bv,
+                struct_present: sp,
+                struct_val: if sp { sv } else { None },
+            });
+            next_id += 1;
+            rn += 1;
+        }
+    }
+
+    // Write two files: one with full stats + Bloom filters + 2-row pages, and one
+    // with `tag` stats stripped (so Bloom + mixed missing stats are both exercised).
+    let build_file = |strip_tag_stats: bool| -> (Bytes, ParquetFile) {
+        let mut opts = WriteOptions::new()
+            .with_data_page_rows(2)
+            .with_statistics(StatisticsLevel::Page)
+            .with_column(
+                ColumnPath::from(vec!["tag".to_owned()]),
+                ColumnOptions::new()
+                    .with_statistics(if strip_tag_stats {
+                        StatisticsLevel::None
+                    } else {
+                        StatisticsLevel::Page
+                    })
+                    .with_bloom_filter(Some(
+                        BloomFilterOptions::new().with_fpp(0.001).with_ndv(16),
+                    )),
+            )
+            .with_column(
+                ColumnPath::from(vec!["i32_col".to_owned()]),
+                ColumnOptions::new().with_bloom_filter(Some(
+                    BloomFilterOptions::new().with_fpp(0.001).with_ndv(16),
+                )),
+            );
+        opts = opts.with_max_row_group_rows(Some(1024));
+        let mut writer =
+            ParquetWriter::try_new_with(Vec::new(), Arc::clone(&schema), opts).unwrap();
+
+        let mut row_cursor = 0usize;
+        for spec in &rg_specs {
+            let n = spec.len();
+            let mut ids = Vec::with_capacity(n);
+            let mut i32s = Vec::with_capacity(n);
+            let mut i32_v = BitBuilder::new(n);
+            let mut tags = Vec::with_capacity(n);
+            let mut flts = Vec::with_capacity(n);
+            let mut flt_v = BitBuilder::new(n);
+            let mut flags = BitBuilder::new(n);
+            let mut flag_v = BitBuilder::new(n);
+            let mut s_v = BitBuilder::new(n);
+            let mut svs = Vec::with_capacity(n);
+            let mut sv_v = BitBuilder::new(n);
+
+            for &(iv, tv, fv, bv, sp, sv) in spec {
+                ids.push(all_rows[row_cursor].id);
+                row_cursor += 1;
+                i32_v.append(iv.is_some());
+                i32s.push(iv.unwrap_or(0));
+                tags.push(tv);
+                flt_v.append(fv.is_some());
+                flts.push(fv.unwrap_or(0.0));
+                flag_v.append(bv.is_some());
+                flags.append(bv.unwrap_or(false));
+                s_v.append(sp);
+                sv_v.append(sv.is_some());
+                svs.push(sv.unwrap_or(0));
+            }
+            let id_col =
+                IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(ids), 0, n, None).unwrap();
+            let i32_col = IrColumn::from_typed(
+                &IrType::Int32,
+                IrBuf::from_vec(i32s),
+                0,
+                n,
+                i32_v.finish_validity(),
+            )
+            .unwrap();
+            let tag_col = make_utf8(&tags);
+            let flt_col = IrColumn::from_typed(
+                &IrType::Float64,
+                IrBuf::from_vec(flts),
+                0,
+                n,
+                flt_v.finish_validity(),
+            )
+            .unwrap();
+            let flag_bits = RawBuf::from_vec(flags.finish_bit_buf().mask().bytes().to_vec());
+            let flag_col = IrColumn::from_bool(flag_bits, 0, n, flag_v.finish_validity()).unwrap();
+            let sv_col = IrColumn::from_typed(
+                &IrType::Int32,
+                IrBuf::from_vec(svs),
+                0,
+                n,
+                sv_v.finish_validity(),
+            )
+            .unwrap();
+            let struct_col =
+                IrColumn::from_struct(vec![sv_col], 0, n, s_v.finish_validity()).unwrap();
+            let batch = IrBatch::try_new(
+                Arc::clone(&schema),
+                vec![id_col, i32_col, tag_col, flt_col, flag_col, struct_col],
+                n,
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush_row_group().unwrap();
+        }
+        let (_meta, raw) = writer.finish_into_inner().unwrap();
+        let bytes = Bytes::from(raw);
+        let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+        (bytes, file)
+    };
+
+    let (bytes_full, file_full) = build_file(false);
+    let (bytes_stripped, file_stripped) = build_file(true);
+
+    #[derive(Clone)]
+    enum RefExpr {
+        Lit(Option<bool>),
+        Not(Box<RefExpr>),
+        And(Vec<RefExpr>),
+        Or(Vec<RefExpr>),
+        I32Eq(i32, bool),
+        I32Ge(i32, bool),
+        I32Le(i32, bool),
+        I32IsNull,
+        TagEq(&'static str, bool, bool), // (val, ascii_ci, or_null)
+        TagIsNull,
+        FltGe(f64, FloatComparison),
+        FltEq(f64, FloatComparison),
+        FlagEq(bool),
+        StructIsNull,
+        StructValEq(i32),
+        RgEq(i64),
+        RnGe(i64),
+    }
+
+    fn cmp_f64_mode(a: f64, b: f64, mode: FloatComparison) -> std::cmp::Ordering {
+        fn total_key(v: f64) -> i64 {
+            let mut b = v.to_bits();
+            if b == 0x8000_0000_0000_0000 {
+                b = 0;
+            }
+            let s = b as i64;
+            s ^ (((s >> 63) as u64) >> 1) as i64
+        }
+        fn ng_key(v: f64) -> i64 {
+            if v.is_nan() { i64::MAX } else { total_key(v) }
+        }
+        match mode {
+            FloatComparison::TotalOrder => total_key(a).cmp(&total_key(b)),
+            FloatComparison::NanGreatest => ng_key(a).cmp(&ng_key(b)),
+            _ => unreachable!(),
+        }
+    }
+
+    fn eval_ref(e: &RefExpr, r: &Row) -> Option<bool> {
+        match e {
+            RefExpr::Lit(v) => *v,
+            RefExpr::Not(inner) => eval_ref(inner, r).map(|b| !b),
+            RefExpr::And(cs) => {
+                let mut has_unk = false;
+                for c in cs {
+                    match eval_ref(c, r) {
+                        Some(false) => return Some(false),
+                        None => has_unk = true,
+                        Some(true) => {}
+                    }
+                }
+                if has_unk { None } else { Some(true) }
+            }
+            RefExpr::Or(cs) => {
+                let mut has_unk = false;
+                for c in cs {
+                    match eval_ref(c, r) {
+                        Some(true) => return Some(true),
+                        None => has_unk = true,
+                        Some(false) => {}
+                    }
+                }
+                if has_unk { None } else { Some(false) }
+            }
+            RefExpr::I32Eq(v, or_null) => match r.i32_col {
+                Some(x) => Some(x == *v),
+                None => (*or_null).then_some(true),
+            },
+            RefExpr::I32Ge(v, or_null) => match r.i32_col {
+                Some(x) => Some(x >= *v),
+                None => (*or_null).then_some(true),
+            },
+            RefExpr::I32Le(v, or_null) => match r.i32_col {
+                Some(x) => Some(x <= *v),
+                None => (*or_null).then_some(true),
+            },
+            RefExpr::I32IsNull => Some(r.i32_col.is_none()),
+            RefExpr::TagEq(v, ci, or_null) => match r.tag {
+                Some(x) => Some(if *ci {
+                    x.eq_ignore_ascii_case(v)
+                } else {
+                    x == *v
+                }),
+                None => (*or_null).then_some(true),
+            },
+            RefExpr::TagIsNull => Some(r.tag.is_none()),
+            RefExpr::FltGe(v, mode) => r.flt.map(|x| match mode {
+                FloatComparison::Ieee => x >= *v,
+                _ => cmp_f64_mode(x, *v, *mode).is_ge(),
+            }),
+            RefExpr::FltEq(v, mode) => r.flt.map(|x| match mode {
+                FloatComparison::Ieee => x == *v,
+                _ => cmp_f64_mode(x, *v, *mode).is_eq(),
+            }),
+            RefExpr::FlagEq(v) => r.flag.map(|x| x == *v),
+            RefExpr::StructIsNull => Some(!r.struct_present),
+            RefExpr::StructValEq(v) => r.struct_val.map(|x| x == *v),
+            RefExpr::RgEq(v) => Some(r.rg == *v),
+            RefExpr::RnGe(v) => Some(r.rn >= *v),
+        }
+    }
+
+    fn to_filter_expr(e: &RefExpr) -> FilterExpr {
+        match e {
+            RefExpr::Lit(Some(b)) => FilterExpr::from(*b),
+            RefExpr::Lit(None) => FilterExpr::unknown(),
+            RefExpr::Not(inner) => !to_filter_expr(inner),
+            RefExpr::And(cs) => FilterExpr::all(cs.iter().map(to_filter_expr)),
+            RefExpr::Or(cs) => FilterExpr::any(cs.iter().map(to_filter_expr)),
+            RefExpr::I32Eq(v, or_null) => {
+                let c = col("i32_col").eq(*v);
+                FilterExpr::from(if *or_null { c.or_null() } else { c })
+            }
+            RefExpr::I32Ge(v, or_null) => {
+                let c = col("i32_col").ge(*v);
+                FilterExpr::from(if *or_null { c.or_null() } else { c })
+            }
+            RefExpr::I32Le(v, or_null) => {
+                let c = col("i32_col").le(*v);
+                FilterExpr::from(if *or_null { c.or_null() } else { c })
+            }
+            RefExpr::I32IsNull => FilterExpr::from(col("i32_col").is_null()),
+            RefExpr::TagEq(v, ci, or_null) => {
+                let mut c = col("tag").eq(*v);
+                if *ci {
+                    c = c.with_collation(Collation::AsciiCaseInsensitive);
+                }
+                if *or_null {
+                    c = c.or_null();
+                }
+                FilterExpr::from(c)
+            }
+            RefExpr::TagIsNull => FilterExpr::from(col("tag").is_null()),
+            RefExpr::FltGe(v, mode) => {
+                FilterExpr::from(col("flt").ge(*v).with_float_comparison(*mode))
+            }
+            RefExpr::FltEq(v, mode) => {
+                FilterExpr::from(col("flt").eq(*v).with_float_comparison(*mode))
+            }
+            RefExpr::FlagEq(v) => FilterExpr::from(col("flag").eq(*v)),
+            RefExpr::StructIsNull => FilterExpr::from(col("nested").is_null()),
+            RefExpr::StructValEq(v) => {
+                FilterExpr::from(ColumnSelector::path(["nested", "v"]).eq(*v))
+            }
+            RefExpr::RgEq(v) => FilterExpr::from(row_group_index().eq(*v)),
+            RefExpr::RnGe(v) => FilterExpr::from(row_number().ge(*v)),
+        }
+    }
+
+    fn gen_leaf(rng: &mut Rng) -> RefExpr {
+        let i32_pool = [-50, -1, 0, 10, 50, 100, 150, 200, 250];
+        let tag_pool = ["KR", "JP", "US", "jp", "ZZ"];
+        let flt_pool = [f64::NEG_INFINITY, -5.0, -0.0, 0.0, 2.5, 10.0, f64::NAN];
+        let modes = [
+            FloatComparison::Ieee,
+            FloatComparison::NanGreatest,
+            FloatComparison::TotalOrder,
+        ];
+        match rng.usize(15) {
+            0 => RefExpr::Lit(match rng.usize(3) {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            }),
+            1 => RefExpr::I32Eq(i32_pool[rng.usize(i32_pool.len())], rng.usize(4) == 0),
+            2 => RefExpr::I32Ge(i32_pool[rng.usize(i32_pool.len())], rng.usize(4) == 0),
+            3 => RefExpr::I32Le(i32_pool[rng.usize(i32_pool.len())], rng.usize(4) == 0),
+            4 => RefExpr::I32IsNull,
+            5 => RefExpr::TagEq(
+                tag_pool[rng.usize(tag_pool.len())],
+                rng.usize(3) == 0,
+                rng.usize(4) == 0,
+            ),
+            6 => RefExpr::TagIsNull,
+            7 => RefExpr::FltGe(
+                flt_pool[rng.usize(flt_pool.len())],
+                modes[rng.usize(modes.len())],
+            ),
+            8 => RefExpr::FltEq(
+                flt_pool[rng.usize(flt_pool.len())],
+                modes[rng.usize(modes.len())],
+            ),
+            9 => RefExpr::FlagEq(rng.usize(2) == 0),
+            10 => RefExpr::StructIsNull,
+            11 => RefExpr::StructValEq(i32_pool[rng.usize(i32_pool.len())]),
+            12 => RefExpr::RgEq(rng.usize(7) as i64),
+            13 => RefExpr::RnGe(rng.usize(25) as i64),
+            _ => RefExpr::Not(Box::new(RefExpr::FlagEq(rng.usize(2) == 0))),
+        }
+    }
+
+    fn gen_expr(rng: &mut Rng, depth: usize) -> RefExpr {
+        if depth == 0 {
+            return gen_leaf(rng);
+        }
+        match rng.usize(5) {
+            0 => gen_leaf(rng),
+            1 => RefExpr::Not(Box::new(gen_expr(rng, depth - 1))),
+            2 | 3 => {
+                let n = 2 + rng.usize(3);
+                RefExpr::Or((0..n).map(|_| gen_expr(rng, depth - 1)).collect())
+            }
+            _ => {
+                let n = 2 + rng.usize(3);
+                RefExpr::And((0..n).map(|_| gen_expr(rng, depth - 1)).collect())
+            }
+        }
+    }
+
+    let mut rng = Rng(0x5EED_CAFE_BEEF_1234);
+    for case in 0..160 {
+        let ref_expr = gen_expr(&mut rng, 3);
+        let filter_expr = to_filter_expr(&ref_expr);
+        let expected: Vec<i64> = all_rows
+            .iter()
+            .filter(|r| eval_ref(&ref_expr, r) == Some(true))
+            .map(|r| r.id)
+            .collect();
+
+        let got_full = run_ids_with_opts(
+            &bytes_full,
+            &file_full,
+            ScanOptions::new()
+                .with_pruning(PruningOptions::ALL)
+                .with_filter(filter_expr.clone()),
+        );
+        assert_eq!(got_full, expected, "full-pruning mismatch on case {case}");
+
+        let got_stripped = run_ids_with_opts(
+            &bytes_stripped,
+            &file_stripped,
+            ScanOptions::new()
+                .with_pruning(PruningOptions::ALL)
+                .with_filter(filter_expr.clone()),
+        );
+        assert_eq!(
+            got_stripped, expected,
+            "stripped-stats+bloom mismatch on case {case}"
+        );
+
+        let got_decode_only = run_ids_with_opts(
+            &bytes_full,
+            &file_full,
+            ScanOptions::new()
+                .with_pruning(PruningOptions::DECODE_ONLY)
+                .with_filter(filter_expr),
+        );
+        assert_eq!(
+            got_decode_only, expected,
+            "decode-only mismatch on case {case}"
+        );
+    }
+}

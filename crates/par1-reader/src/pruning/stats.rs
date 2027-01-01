@@ -9,6 +9,7 @@ use crate::filter::predicate::{
     BytesPredicate, Comparison, FloatOrder, FloatPredicate, FloatValue, OrdPredicate,
     PhysicalPredicate, PhysicalPredicateKind, PruningCapabilities, TypedPredicate,
 };
+use crate::filter::truth::TruthSet;
 use par1_ir::column::Int256;
 
 /// 3-value metadata pruning decision for one predicate on a row group or page.
@@ -62,6 +63,45 @@ pub(crate) fn prune_stats_pred(
     } else {
         PruneDecision::MayMatch
     }
+}
+
+/// Computes the three-valued [`TruthSet`] upper bound (`{T, F, U}`) for one
+/// leaf predicate against validated row-group or page statistics.
+///
+/// Unlike [`prune_stats_pred`], this distinguishes `FALSE` from `UNKNOWN` so
+/// enclosing `NOT`, `AND`, and `OR` nodes propagate exact Kleene bounds.
+/// `is_two_valued` must be `true` iff logically NULL rows evaluate to a
+/// definite boolean (`IsNull`, `IsNotNull`, or `null_allowed == true`) rather
+/// than `UNKNOWN`.
+pub(crate) fn truth_set_stats_pred(
+    compiled: &PhysicalPredicate,
+    is_two_valued: bool,
+    stats: &ResolvedStats<'_>,
+) -> TruthSet {
+    let has_nulls = stats.null_count != Some(0);
+    let mut can_be_true = false;
+    let mut can_be_false = false;
+    let mut can_be_unknown = false;
+
+    if has_nulls {
+        if is_two_valued {
+            if compiled.passes_null() {
+                can_be_true = true;
+            } else {
+                can_be_false = true;
+            }
+        } else {
+            can_be_unknown = true;
+        }
+    }
+
+    if !stats.all_null {
+        let (non_null_can_pass, non_null_can_fail) = classify_non_null(compiled, stats);
+        can_be_true |= non_null_can_pass;
+        can_be_false |= non_null_can_fail;
+    }
+
+    TruthSet::from_flags(can_be_true, can_be_false, can_be_unknown)
 }
 
 /// Returns `true` iff `stats` proves BOTH `min` and `max` are present and lie
