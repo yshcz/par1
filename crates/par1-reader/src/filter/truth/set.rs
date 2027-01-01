@@ -46,7 +46,6 @@ impl TruthSet {
     #[cfg(test)]
     pub(crate) const TRUE_OR_UNKNOWN: Self = Self(0b101);
     /// Either `FALSE` or `UNKNOWN` (`{F, U}`), never `TRUE`.
-    #[cfg(test)]
     pub(crate) const FALSE_OR_UNKNOWN: Self = Self(0b110);
     /// Any three-valued outcome (`{T, F, U}`).
     pub(crate) const ALL: Self = Self(0b111);

@@ -19,6 +19,7 @@ use crate::file::footer::RowGroupChunkCache;
 use crate::file::validate::{ValidatedOffsetIndex, validate_offset_index};
 use crate::file::{PageIndexProvider, ParquetFile};
 use crate::filter::compile::CompiledFilter;
+use crate::filter::optimize::{ResidualExpr, collect_page_index_leaves};
 use crate::selection::RowSelection;
 use crate::value::ChunkDecodeInfo;
 
@@ -338,20 +339,29 @@ pub(super) fn compute_footer_batch_rows(
     Ok(rows_for_byte_budget(batch_bytes, est_row_bytes, batch_size))
 }
 
-/// Collects Parquet leaf indices targeted by active single-column filters (for
-/// lazy `ColumnIndex` loading).
+/// Collects Parquet leaf indices targeted by active single-column filters and
+/// compound `FilterExpr` implied constraints (for lazy `ColumnIndex` loading).
 pub(super) fn active_column_index_leaves(filters: &FilterRuntime) -> Vec<usize> {
-    let chain = &filters.plan;
+    let plan = &filters.plan;
     let mut leaves = Vec::new();
-    for prog in chain.scan_plan.filters() {
-        if chain.skip_filter.get(prog.id()).copied().unwrap_or(false) {
+    for prog in plan.scan_plan.filters() {
+        if plan.skip_filter.get(prog.id()).copied().unwrap_or(false) {
             continue;
         }
         match prog {
             CompiledFilter::Predicate { pred, .. } => leaves.push(pred.target.leaf),
             CompiledFilter::Dynamic { target, .. } => leaves.push(target.leaf),
+            CompiledFilter::Expr {
+                id,
+                expr: compiled_expr,
+                ..
+            } => {
+                let active_root = plan
+                    .residual_expr(*id)
+                    .map_or_else(|| compiled_expr.root(), ResidualExpr::simplified);
+                collect_page_index_leaves(active_root, &mut leaves);
+            }
             CompiledFilter::Column { .. }
-            | CompiledFilter::Expr { .. }
             | CompiledFilter::Batch { .. }
             | CompiledFilter::VirtualPredicate { .. }
             | CompiledFilter::VirtualDynamic { .. }

@@ -2,7 +2,7 @@
 
 use par1_format::errors::Result;
 
-use crate::filter::predicate::PhysicalPredicate;
+use crate::filter::predicate::{PhysicalPredicate, PhysicalPredicateKind};
 use crate::filter::truth::TruthSet;
 
 use super::expr::{BoundExprLeaf, BoundExprNode, CompiledExpr};
@@ -10,7 +10,7 @@ use super::implied::{Implied, extract_implied};
 use super::simplify::simplify_expr;
 
 /// Outcome of pruning a [`CompiledExpr`] against one row group's
-/// metadata (footer statistics or virtual row range).
+/// metadata (footer statistics, virtual row range, or Bloom filters).
 #[derive(Debug)]
 pub(crate) enum ExprPruneOutcome {
     /// No row in this row group can make the expression `TRUE`.
@@ -18,12 +18,12 @@ pub(crate) enum ExprPruneOutcome {
     /// Every row in this row group makes the expression `TRUE`.
     AllMatched,
     /// Expression stays active on this row group; `Some(state)` holds a
-    /// simplified per-RG expression dropping dead branches.
+    /// simplified per-RG expression dropping dead branches/columns.
     Keep(Option<ResidualExpr>),
 }
 
 /// Row-group-specialized expression state built when statistics or Bloom
-/// filters eliminate one or more branches of a [`CompiledExpr`].
+/// filters eliminate one or more branches/columns of a [`CompiledExpr`].
 #[derive(Debug, Clone)]
 pub(crate) struct ResidualExpr {
     simplified: BoundExprNode,
@@ -390,4 +390,40 @@ fn collect_active_slots(
         .filter_map(|(i, used)| used.then_some(i))
         .collect();
     (phys, virt)
+}
+
+/// Collects Parquet leaf indices eligible for page-level `ColumnIndex`
+/// evaluation across `root` (both physical primitive leaves and non-trivial
+/// struct `Group` anchor leaves).
+pub(crate) fn collect_page_index_leaves(root: &BoundExprNode, out: &mut Vec<usize>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            BoundExprNode::Literal(_) => {}
+            BoundExprNode::Not(inner) => stack.push(inner),
+            BoundExprNode::And(children) | BoundExprNode::Or(children) => {
+                stack.extend(children.iter())
+            }
+            BoundExprNode::Leaf(leaf) => match leaf.as_ref() {
+                BoundExprLeaf::Physical { pred, .. } => {
+                    if !matches!(
+                        pred.kind,
+                        PhysicalPredicateKind::AlwaysTrue | PhysicalPredicateKind::AlwaysFalse
+                    ) {
+                        out.push(pred.target.leaf);
+                    }
+                }
+                BoundExprLeaf::Group {
+                    anchor_leaf,
+                    is_struct: true,
+                    is_null_pred,
+                    null_allowed,
+                    ..
+                } if !*null_allowed || *is_null_pred => {
+                    out.push(*anchor_leaf);
+                }
+                BoundExprLeaf::Group { .. } | BoundExprLeaf::Virtual { .. } => {}
+            },
+        }
+    }
 }
