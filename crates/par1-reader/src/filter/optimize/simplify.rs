@@ -20,6 +20,9 @@ use crate::settings::{Collation, Columns, FloatComparison, PredicateSemantics, V
 
 use super::LoweredTerm;
 use super::expr::{BoundExprLeaf, BoundExprNode, CompiledExpr};
+use super::intersect::{
+    AndBatchMerge, AndPredItem, merge_and_physical_batch, merge_and_virtual_batch,
+};
 use super::union::{OrBatchMerge, OrPredItem, merge_or_physical_batch, merge_or_virtual_batch};
 
 /// Binds a [`FilterExpr`] into a validated, simplified [`BoundExprNode`] using a
@@ -491,13 +494,191 @@ fn simplify_and(raw: Vec<BoundExprNode>) -> BoundExprNode {
     if non_literals.is_empty() {
         return BoundExprNode::Literal(if has_unknown { None } else { Some(true) });
     }
-    if has_unknown {
-        non_literals.push(BoundExprNode::Literal(None));
+
+    enum AndSlot {
+        Node(BoundExprNode),
+        Physical(usize),
+        Virtual(usize),
+        Group(usize),
     }
-    if non_literals.len() == 1 {
-        non_literals.pop().expect("len == 1")
+
+    struct PhysicalBucket {
+        path: FieldPath,
+        semantics: PredicateSemantics,
+        batch_root: usize,
+        batch_struct_path: Vec<usize>,
+        items: Vec<AndPredItem>,
+    }
+
+    struct VirtualBucket {
+        key: VirtualKey,
+        selector: ColumnSelector,
+        virtual_slot: usize,
+        preds: Vec<VirtualPredicate>,
+    }
+
+    let mut slots: Vec<AndSlot> = Vec::with_capacity(non_literals.len());
+    let mut phys_index: HashMap<(usize, (u8, u8)), usize> = HashMap::new();
+    let mut phys_buckets: Vec<PhysicalBucket> = Vec::new();
+    let mut virt_index: HashMap<VirtualColumnKind, usize> = HashMap::new();
+    let mut virt_buckets: Vec<VirtualBucket> = Vec::new();
+    let mut group_index: HashMap<FieldPath, usize> = HashMap::new();
+    let mut group_buckets: Vec<Option<BoundExprNode>> = Vec::new();
+
+    for mut node in non_literals {
+        let is_group_first = match &mut node {
+            BoundExprNode::Leaf(leaf) => match leaf.as_mut() {
+                BoundExprLeaf::Physical {
+                    path,
+                    pred,
+                    is_two_valued,
+                    semantics,
+                    batch_root,
+                    batch_struct_path,
+                } => {
+                    let key = (pred.target.leaf, semantics_bucket_key(*semantics));
+                    let moved_pred = pred.take();
+                    let item = AndPredItem {
+                        pred: moved_pred,
+                        is_two_valued: *is_two_valued,
+                    };
+                    if let Some(&bidx) = phys_index.get(&key) {
+                        phys_buckets[bidx].items.push(item);
+                    } else {
+                        let bidx = phys_buckets.len();
+                        phys_index.insert(key, bidx);
+                        phys_buckets.push(PhysicalBucket {
+                            path: FieldPath {
+                                root: path.root,
+                                children: std::mem::take(&mut path.children),
+                            },
+                            semantics: *semantics,
+                            batch_root: *batch_root,
+                            batch_struct_path: std::mem::take(batch_struct_path),
+                            items: vec![item],
+                        });
+                        slots.push(AndSlot::Physical(bidx));
+                    }
+                    continue;
+                }
+                BoundExprLeaf::Virtual {
+                    key,
+                    selector,
+                    pred,
+                    virtual_slot,
+                } => {
+                    let target = pred.target;
+                    let moved_pred = pred.take();
+                    if let Some(&bidx) = virt_index.get(&target) {
+                        virt_buckets[bidx].preds.push(moved_pred);
+                    } else {
+                        let bidx = virt_buckets.len();
+                        virt_index.insert(target, bidx);
+                        virt_buckets.push(VirtualBucket {
+                            key: key.clone(),
+                            selector: selector.clone(),
+                            virtual_slot: *virtual_slot,
+                            preds: vec![moved_pred],
+                        });
+                        slots.push(AndSlot::Virtual(bidx));
+                    }
+                    continue;
+                }
+                BoundExprLeaf::Group {
+                    path,
+                    is_null_pred,
+                    null_allowed,
+                    ..
+                } => {
+                    if !*is_null_pred && *null_allowed {
+                        // `IsNotNull.or_null()` is always TRUE.
+                        continue;
+                    }
+                    if let Some(&bidx) = group_index.get(path) {
+                        if let Some(BoundExprNode::Leaf(existing)) = group_buckets[bidx].as_mut()
+                            && let BoundExprLeaf::Group {
+                                is_null_pred: dn, ..
+                            } = existing.as_mut()
+                            && *dn != *is_null_pred
+                        {
+                            // `IsNull AND IsNotNull` is always FALSE.
+                            return BoundExprNode::Literal(Some(false));
+                        }
+                        continue;
+                    }
+                    Some(path.clone())
+                }
+            },
+            _ => {
+                slots.push(AndSlot::Node(node));
+                continue;
+            }
+        };
+        if let Some(path) = is_group_first {
+            let bidx = group_buckets.len();
+            group_index.insert(path, bidx);
+            group_buckets.push(Some(node));
+            slots.push(AndSlot::Group(bidx));
+        }
+    }
+
+    let mut kept: Vec<BoundExprNode> = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            AndSlot::Node(node) => kept.push(node),
+            AndSlot::Physical(bidx) => {
+                let b = &mut phys_buckets[bidx];
+                let items = std::mem::take(&mut b.items);
+                match merge_and_physical_batch(items) {
+                    AndBatchMerge::AlwaysFalse => return BoundExprNode::Literal(Some(false)),
+                    AndBatchMerge::AlwaysTrue => {}
+                    AndBatchMerge::Items(merged) => {
+                        for item in merged {
+                            kept.push(BoundExprNode::Leaf(Box::new(BoundExprLeaf::Physical {
+                                path: b.path.clone(),
+                                pred: item.pred,
+                                is_two_valued: item.is_two_valued,
+                                semantics: b.semantics,
+                                batch_root: b.batch_root,
+                                batch_struct_path: b.batch_struct_path.clone(),
+                            })));
+                        }
+                    }
+                }
+            }
+            AndSlot::Virtual(bidx) => {
+                let b = &mut virt_buckets[bidx];
+                let preds = std::mem::take(&mut b.preds);
+                for pred in merge_and_virtual_batch(preds) {
+                    if matches!(pred.kind, VirtualPredicateKind::AlwaysFalse) {
+                        return BoundExprNode::Literal(Some(false));
+                    }
+                    kept.push(BoundExprNode::Leaf(Box::new(BoundExprLeaf::Virtual {
+                        key: b.key.clone(),
+                        selector: b.selector.clone(),
+                        pred,
+                        virtual_slot: b.virtual_slot,
+                    })));
+                }
+            }
+            AndSlot::Group(bidx) => {
+                if let Some(node) = group_buckets[bidx].take() {
+                    kept.push(node);
+                }
+            }
+        }
+    }
+
+    if kept.is_empty() {
+        return BoundExprNode::Literal(if has_unknown { None } else { Some(true) });
+    }
+    if has_unknown {
+        kept.push(BoundExprNode::Literal(None));
+    }
+    if kept.len() == 1 {
+        kept.pop().expect("len == 1")
     } else {
-        BoundExprNode::And(non_literals)
+        BoundExprNode::And(kept)
     }
 }
 
@@ -734,8 +915,8 @@ fn simplify_or(raw: Vec<BoundExprNode>) -> BoundExprNode {
     }
 }
 
-/// Projects a compound [`BoundExprNode`] (which did not collapse to a single
-/// native predicate or constant) into a [`LoweredTerm`].
+/// Projects a compound [`BoundExprNode`] (which did not collapse to a single native
+/// predicate or constant) into a [`LoweredTerm`].
 pub(crate) fn finalize_compound_expr(
     mut root: BoundExprNode,
     ctl: &CompileContext<'_>,

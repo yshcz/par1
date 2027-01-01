@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 
+use bytes::Bytes;
 use par1_ir::column::Int256;
 
 use crate::filter::bind::float::{FloatRangeFold, finalize_float_range};
@@ -16,11 +17,21 @@ use crate::filter::predicate::{
 };
 use crate::settings::VirtualColumnKind;
 
+use super::union::{
+    MAX_MERGED_IN_VALUES, MAX_UNMERGEABLE_DEDUP, intersect_sorted_in_place, is_full_discrete_set,
+    subtract_sorted_in_place,
+};
+
 impl PhysicalPredicate {
-    /// Conjunction (`self AND other`) of two predicates on the **same leaf**,
-    /// preserving NULL acceptability accurately (e.g. `IsNull AND Eq(7, true)`
-    /// folds to `IsNull`, not `AlwaysFalse`) and floating-point `NaN` semantics
-    /// (an unbounded float `Range` never folds to `IsNotNull` or `AlwaysTrue`).
+    /// Exact conjunction (`self AND other`) of two predicates on the **same
+    /// leaf**, preserving both non-null acceptance and NULL passability
+    /// (`passes_null() == self.passes_null() && other.passes_null()`), as well
+    /// as floating-point `NaN` semantics (an unbounded float `Range` never
+    /// folds to `IsNotNull` or `AlwaysTrue`).
+    ///
+    /// Note that `exact` means identical WHERE pass sets (and identical
+    /// non-null truth sets); under three-valued logic, callers inside `NOT`
+    /// must track whether NULL evaluates to `FALSE` vs `UNKNOWN` separately.
     ///
     /// Returns `Some(combined)` when the two predicates simplify into one
     /// equivalent predicate, or `None` when they should remain separate
@@ -193,6 +204,17 @@ impl PhysicalPredicate {
                             .map(|m| map_merge(m, |p| TypedPredicate::Bytes(BytesPredicate::Cmp(p)))),
                         )
                     }
+                    (
+                        TypedPredicate::Bytes(BytesPredicate::AsciiCaseInsensitive(a)),
+                        TypedPredicate::Bytes(BytesPredicate::AsciiCaseInsensitive(b)),
+                    ) => wrap_merge(
+                        intersect_cmp_pred(a, b, |x, y| x.as_ref().cmp(y.as_ref()), true, |_| true)
+                            .map(|m| {
+                                map_merge(m, |p| {
+                                    TypedPredicate::Bytes(BytesPredicate::AsciiCaseInsensitive(p))
+                                })
+                            }),
+                    ),
                     _ => None,
                 }
             };
@@ -203,7 +225,7 @@ impl PhysicalPredicate {
 }
 
 impl VirtualPredicate {
-    /// Conjunction (`self AND other`) when `self.target == other.target`.
+    /// Exact conjunction (`self AND other`) when `self.target == other.target`.
     pub(crate) fn intersect_exact(&self, other: &Self) -> Option<Self> {
         if self.target != other.target {
             return None;
@@ -527,5 +549,922 @@ fn intersect_cmp_pred<T: Clone>(
             Some(Comparison::of_set(vals, false).map_or(CmpMerge::Empty, CmpMerge::Pred))
         }
         _ => None,
+    }
+}
+
+/// One physical predicate and its three-valued NULL flag inside a same-leaf
+/// `AND` batch.
+pub(crate) struct AndPredItem {
+    pub(crate) pred: PhysicalPredicate,
+    pub(crate) is_two_valued: bool,
+}
+
+/// Outcome of batch-merging same-leaf physical predicates under `AND`.
+pub(crate) enum AndBatchMerge {
+    /// Every row (including NULL) evaluates to `TRUE`.
+    AlwaysTrue,
+    /// Every row (including NULL) evaluates to `FALSE` (exact in 3VL).
+    AlwaysFalse,
+    /// Reduced equivalent list of physical predicates for this bucket.
+    Items(Vec<AndPredItem>),
+}
+
+/// Batch-merges a non-empty list of physical predicates targeting the **same
+/// leaf and comparison semantics** under logical `AND` in `O(n log n)` time.
+///
+/// Preserves exact SQL three-valued semantics across all rows:
+/// - on NULL rows, the conjunction is `FALSE` iff any input is two-valued and
+///   rejects NULL, `TRUE` iff every input passes NULL, and `UNKNOWN` otherwise;
+/// - on non-NULL rows, the intersection of accepted values is identical to the
+///   input.
+#[inline(never)]
+pub(crate) fn merge_and_physical_batch(items: Vec<AndPredItem>) -> AndBatchMerge {
+    debug_assert!(!items.is_empty());
+    if items.len() == 1 {
+        let item = &items[0];
+        return match item.pred.kind {
+            PhysicalPredicateKind::AlwaysTrue => AndBatchMerge::AlwaysTrue,
+            PhysicalPredicateKind::AlwaysFalse if item.is_two_valued => AndBatchMerge::AlwaysFalse,
+            _ => AndBatchMerge::Items(items),
+        };
+    }
+
+    let target = items[0].pred.target.clone();
+    let mut null_truth = Some(true);
+    let mut non_null_empty = false;
+    let mut values: Vec<(TypedPredicate, PruningCapabilities)> = Vec::with_capacity(items.len());
+
+    for item in items {
+        let item_null = if item.pred.passes_null() {
+            Some(true)
+        } else if item.is_two_valued {
+            Some(false)
+        } else {
+            None
+        };
+        null_truth = match (null_truth, item_null) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        match item.pred.kind {
+            PhysicalPredicateKind::AlwaysTrue | PhysicalPredicateKind::IsNotNull => {}
+            PhysicalPredicateKind::AlwaysFalse | PhysicalPredicateKind::IsNull => {
+                non_null_empty = true
+            }
+            PhysicalPredicateKind::Value { pred, .. } => values.push((pred, item.pred.caps)),
+        }
+    }
+
+    let finish_empty = || -> AndBatchMerge {
+        match null_truth {
+            Some(false) => AndBatchMerge::AlwaysFalse,
+            Some(true) => AndBatchMerge::Items(vec![AndPredItem {
+                pred: PhysicalPredicate::terminal(target.clone(), PhysicalPredicateKind::IsNull),
+                is_two_valued: true,
+            }]),
+            None => AndBatchMerge::Items(vec![AndPredItem {
+                pred: PhysicalPredicate::terminal(
+                    target.clone(),
+                    PhysicalPredicateKind::AlwaysFalse,
+                ),
+                is_two_valued: false,
+            }]),
+        }
+    };
+
+    let finish_full = || -> AndBatchMerge {
+        match null_truth {
+            Some(true) => AndBatchMerge::AlwaysTrue,
+            Some(false) => AndBatchMerge::Items(vec![AndPredItem {
+                pred: PhysicalPredicate::terminal(target.clone(), PhysicalPredicateKind::IsNotNull),
+                is_two_valued: true,
+            }]),
+            None => AndBatchMerge::Items(vec![AndPredItem {
+                pred: PhysicalPredicate::terminal(target.clone(), PhysicalPredicateKind::IsNotNull),
+                is_two_valued: false,
+            }]),
+        }
+    };
+
+    if non_null_empty {
+        return finish_empty();
+    }
+    if values.is_empty() {
+        return finish_full();
+    }
+
+    let width = fixed_byte_width(target.value_type());
+    let merged = match merge_typed_and_batch(values, width) {
+        BatchAndResult::Empty => return finish_empty(),
+        BatchAndResult::Full => return finish_full(),
+        BatchAndResult::Preds(preds) => preds,
+    };
+
+    let null_allowed = null_truth == Some(true);
+    let is_two_valued = null_truth.is_some();
+    let mut out = Vec::with_capacity(merged.len());
+    for (pred, caps, any_bloom) in merged {
+        let bloom = any_bloom && pred.point_count().is_some() && !pred.has_nan_point();
+        out.push(AndPredItem {
+            pred: PhysicalPredicate {
+                target: target.clone(),
+                kind: PhysicalPredicateKind::Value { pred, null_allowed },
+                caps: PruningCapabilities { bloom, ..caps },
+            },
+            is_two_valued,
+        });
+    }
+    AndBatchMerge::Items(out)
+}
+
+/// Batch-merges a non-empty list of virtual predicates targeting the **same
+/// [`VirtualColumnKind`]** under `AND` in `O(n log n)` time.
+#[inline(never)]
+pub(crate) fn merge_and_virtual_batch(preds: Vec<VirtualPredicate>) -> Vec<VirtualPredicate> {
+    debug_assert!(!preds.is_empty());
+    if preds.len() == 1 {
+        return match preds[0].kind {
+            VirtualPredicateKind::AlwaysTrue => Vec::new(),
+            _ => preds,
+        };
+    }
+    let target = preds[0].target;
+    let mut ords: Vec<(OrdPredicate<Int256>, PruningCapabilities)> =
+        Vec::with_capacity(preds.len());
+    for p in preds {
+        match p.kind {
+            VirtualPredicateKind::AlwaysFalse => {
+                return vec![VirtualPredicate {
+                    target,
+                    kind: VirtualPredicateKind::AlwaysFalse,
+                }];
+            }
+            VirtualPredicateKind::AlwaysTrue => {}
+            VirtualPredicateKind::Ord(ord) => {
+                ords.push((
+                    ord.map(|v| Int256::from_i128(i128::from(v))),
+                    PruningCapabilities::NONE,
+                ));
+            }
+        }
+    }
+    if ords.is_empty() {
+        return Vec::new();
+    }
+    match merge_and_ord_batch_i256(
+        ords,
+        Int256::from_i128(i128::from(i64::MIN)),
+        Int256::from_i128(i128::from(i64::MAX)),
+        MAX_MERGED_IN_VALUES,
+    ) {
+        BatchAndResult::Empty => vec![VirtualPredicate {
+            target,
+            kind: VirtualPredicateKind::AlwaysFalse,
+        }],
+        BatchAndResult::Full => Vec::new(),
+        BatchAndResult::Preds(merged) => merged
+            .into_iter()
+            .map(|(p, _, _)| VirtualPredicate {
+                target,
+                kind: VirtualPredicateKind::Ord(p.map(|v| v.low as i64)),
+            })
+            .collect(),
+    }
+}
+
+enum BatchAndResult<T> {
+    Empty,
+    Full,
+    Preds(Vec<(T, PruningCapabilities, bool)>),
+}
+
+fn fold_and_caps(dst: &mut Option<(PruningCapabilities, bool)>, caps: PruningCapabilities) {
+    *dst = Some(match *dst {
+        Some((prev, any_bloom)) => (prev.intersect(caps), any_bloom || caps.bloom),
+        None => (caps, caps.bloom),
+    });
+}
+
+fn merge_typed_and_batch(
+    values: Vec<(TypedPredicate, PruningCapabilities)>,
+    fixed_width: Option<usize>,
+) -> BatchAndResult<TypedPredicate> {
+    macro_rules! dispatch_ord {
+        ($items:expr, $variant:ident, $dom_min:expr, $dom_max:expr, $to:expr, $from:expr) => {{
+            let mut lifted = Vec::with_capacity($items.len());
+            let mut rest = Vec::new();
+            for (pred, caps) in $items {
+                if let TypedPredicate::$variant(p) = pred {
+                    lifted.push((p.map($to), caps));
+                } else {
+                    rest.push((pred, caps, caps.bloom));
+                }
+            }
+            match merge_and_ord_batch_i256(lifted, $dom_min, $dom_max, MAX_MERGED_IN_VALUES) {
+                BatchAndResult::Empty => BatchAndResult::Empty,
+                BatchAndResult::Full => {
+                    if rest.is_empty() {
+                        BatchAndResult::Full
+                    } else {
+                        BatchAndResult::Preds(rest)
+                    }
+                }
+                BatchAndResult::Preds(merged) => {
+                    let mut out: Vec<(TypedPredicate, PruningCapabilities, bool)> = merged
+                        .into_iter()
+                        .map(|(p, c, b)| (TypedPredicate::$variant(p.map($from)), c, b))
+                        .collect();
+                    out.extend(rest);
+                    BatchAndResult::Preds(out)
+                }
+            }
+        }};
+    }
+
+    macro_rules! dispatch_float {
+        ($items:expr, $variant:ident, $mode:expr) => {{
+            let mode = $mode;
+            let mut lifted = Vec::with_capacity($items.len());
+            let mut rest = Vec::new();
+            for (pred, caps) in $items {
+                match pred {
+                    TypedPredicate::$variant(p, m) if m == mode => lifted.push((p, caps)),
+                    other => rest.push((other, caps, caps.bloom)),
+                }
+            }
+            match merge_and_float_batch(lifted, mode, MAX_MERGED_IN_VALUES) {
+                BatchAndResult::Empty => BatchAndResult::Empty,
+                BatchAndResult::Full => {
+                    if rest.is_empty() {
+                        BatchAndResult::Full
+                    } else {
+                        BatchAndResult::Preds(rest)
+                    }
+                }
+                BatchAndResult::Preds(merged) => {
+                    let mut out: Vec<(TypedPredicate, PruningCapabilities, bool)> = merged
+                        .into_iter()
+                        .map(|(p, c, b)| (TypedPredicate::$variant(p, mode), c, b))
+                        .collect();
+                    out.extend(rest);
+                    BatchAndResult::Preds(out)
+                }
+            }
+        }};
+    }
+
+    macro_rules! int_arms {
+        ($(($variant:ident, $ty:ty)),* $(,)?) => {
+            match &values[0].0 {
+                TypedPredicate::Bool(_) => dispatch_ord!(
+                    values,
+                    Bool,
+                    Int256::from_i128(0),
+                    Int256::from_i128(1),
+                    |v| Int256::from_i128(i128::from(v)),
+                    |v| v.low != 0
+                ),
+                $(
+                    TypedPredicate::$variant(_) => dispatch_ord!(
+                        values,
+                        $variant,
+                        Int256::from_i128(i128::from(<$ty>::MIN)),
+                        Int256::from_i128(i128::from(<$ty>::MAX)),
+                        |v| Int256::from_i128(i128::from(v)),
+                        |v| v.low as $ty
+                    ),
+                )*
+                TypedPredicate::Date64FromDays(_) => dispatch_ord!(
+                    values,
+                    Date64FromDays,
+                    Int256::from_i128(i128::from(i32::MIN)),
+                    Int256::from_i128(i128::from(i32::MAX)),
+                    |v| Int256::from_i128(i128::from(v)),
+                    |v| v.low as i32
+                ),
+                TypedPredicate::Decimal128(_) => dispatch_ord!(
+                    values,
+                    Decimal128,
+                    Int256::from_i128(i128::MIN),
+                    Int256::from_i128(i128::MAX),
+                    Int256::from_i128,
+                    |v| v.low.cast_signed()
+                ),
+                TypedPredicate::Decimal256(_) => {
+                    let mut lifted = Vec::with_capacity(values.len());
+                    let mut rest = Vec::new();
+                    for (pred, caps) in values {
+                        if let TypedPredicate::Decimal256(p) = pred {
+                            lifted.push((p, caps));
+                        } else {
+                            rest.push((pred, caps, caps.bloom));
+                        }
+                    }
+                    match merge_and_ord_batch_i256(
+                        lifted,
+                        Int256::MIN,
+                        Int256::MAX,
+                        MAX_MERGED_IN_VALUES,
+                    ) {
+                        BatchAndResult::Empty => BatchAndResult::Empty,
+                        BatchAndResult::Full => {
+                            if rest.is_empty() {
+                                BatchAndResult::Full
+                            } else {
+                                BatchAndResult::Preds(rest)
+                            }
+                        }
+                        BatchAndResult::Preds(merged) => {
+                            let mut out: Vec<(TypedPredicate, PruningCapabilities, bool)> = merged
+                                .into_iter()
+                                .map(|(p, c, b)| (TypedPredicate::Decimal256(p), c, b))
+                                .collect();
+                            out.extend(rest);
+                            BatchAndResult::Preds(out)
+                        }
+                    }
+                }
+                TypedPredicate::Float16(_, mode) => dispatch_float!(values, Float16, *mode),
+                TypedPredicate::Float32(_, mode) => dispatch_float!(values, Float32, *mode),
+                TypedPredicate::Float64(_, mode) => dispatch_float!(values, Float64, *mode),
+                TypedPredicate::Bytes(_) => merge_bytes_and_batch(values, fixed_width),
+            }
+        };
+    }
+
+    for_each_int_pred!(int_arms)
+}
+
+fn push_negated_chunks<T, B>(
+    excl: Vec<T>,
+    caps: PruningCapabilities,
+    max_not_in: usize,
+    out: &mut Vec<(Comparison<T, B>, PruningCapabilities, bool)>,
+) {
+    if excl.is_empty() {
+        return;
+    }
+    if excl.len() <= max_not_in {
+        if let Some(p) = Comparison::of_set(excl, true) {
+            out.push((p, caps, false));
+        }
+        return;
+    }
+    let mut iter = excl.into_iter();
+    loop {
+        let chunk: Vec<T> = iter.by_ref().take(max_not_in).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        if let Some(p) = Comparison::of_set(chunk, true) {
+            out.push((p, caps, false));
+        }
+    }
+}
+
+#[inline(never)]
+fn merge_and_ord_batch_i256(
+    items: Vec<(OrdPredicate<Int256>, PruningCapabilities)>,
+    dom_min: Int256,
+    dom_max: Int256,
+    max_not_in: usize,
+) -> BatchAndResult<OrdPredicate<Int256>> {
+    let mut lo = dom_min;
+    let mut hi = dom_max;
+    let mut range_caps: Option<(PruningCapabilities, bool)> = None;
+    let mut positive: Option<(Vec<Int256>, PruningCapabilities, bool)> = None;
+    let mut excl: Vec<Int256> = Vec::new();
+    let mut excl_caps: Option<(PruningCapabilities, bool)> = None;
+
+    for (pred, caps) in items {
+        match pred {
+            OrdPredicate::Eq(v) => match &mut positive {
+                None => positive = Some((vec![v], caps, caps.bloom)),
+                Some((pts, p_caps, p_bloom)) => {
+                    *p_caps = p_caps.intersect(caps);
+                    *p_bloom |= caps.bloom;
+                    if pts.binary_search(&v).is_ok() {
+                        pts.clear();
+                        pts.push(v);
+                    } else {
+                        return BatchAndResult::Empty;
+                    }
+                }
+            },
+            OrdPredicate::In(set) => match &mut positive {
+                None => {
+                    if set.is_empty() {
+                        return BatchAndResult::Empty;
+                    }
+                    positive = Some((set, caps, caps.bloom));
+                }
+                Some((pts, p_caps, p_bloom)) => {
+                    *p_caps = p_caps.intersect(caps);
+                    *p_bloom |= caps.bloom;
+                    intersect_sorted_in_place(pts, &set, &Int256::cmp);
+                    if pts.is_empty() {
+                        return BatchAndResult::Empty;
+                    }
+                }
+            },
+            OrdPredicate::Range { lower, upper } => {
+                fold_and_caps(&mut range_caps, caps);
+                if let Some(l) = lower
+                    && l > lo
+                {
+                    lo = l;
+                }
+                if let Some(u) = upper
+                    && u < hi
+                {
+                    hi = u;
+                }
+                if lo > hi {
+                    return BatchAndResult::Empty;
+                }
+            }
+            OrdPredicate::NotEq(v) => {
+                fold_and_caps(&mut excl_caps, caps);
+                excl.push(v);
+            }
+            OrdPredicate::NotIn(set) => {
+                fold_and_caps(&mut excl_caps, caps);
+                excl.extend(set);
+            }
+        }
+    }
+
+    if !excl.is_empty() {
+        excl.sort_unstable();
+        excl.dedup();
+    }
+
+    if let Some((mut pts, mut p_caps, mut p_bloom)) = positive {
+        if let Some((r_caps, r_bloom)) = range_caps {
+            p_caps = p_caps.intersect(r_caps);
+            p_bloom |= r_bloom;
+            pts.retain(|&v| v >= lo && v <= hi);
+            if pts.is_empty() {
+                return BatchAndResult::Empty;
+            }
+        }
+        if let Some((e_caps, _)) = excl_caps {
+            p_caps = p_caps.intersect(e_caps);
+            subtract_sorted_in_place(&mut pts, &excl, &Int256::cmp);
+            if pts.is_empty() {
+                return BatchAndResult::Empty;
+            }
+        }
+        let pred = OrdPredicate::of_set(pts, false).expect("non-empty positive set");
+        return BatchAndResult::Preds(vec![(pred, p_caps, p_bloom)]);
+    }
+
+    if let Some((mut r_caps, r_bloom)) = range_caps {
+        if let Some((e_caps, _)) = excl_caps {
+            // Drop excluded points already outside `[lo, hi]` and tighten
+            // endpoints when adjacent excluded points touch `lo` or `hi`.
+            let mut start = excl.partition_point(|&v| v < lo);
+            let mut end = excl.partition_point(|&v| v <= hi);
+            while start < end && excl[start] == lo {
+                r_caps = r_caps.intersect(e_caps);
+                start += 1;
+                let Some(next) = lo.checked_next() else {
+                    return BatchAndResult::Empty;
+                };
+                lo = next;
+                if lo > hi {
+                    return BatchAndResult::Empty;
+                }
+            }
+            while start < end && excl[end - 1] == hi {
+                r_caps = r_caps.intersect(e_caps);
+                end -= 1;
+                let Some(prev) = hi.checked_prev() else {
+                    return BatchAndResult::Empty;
+                };
+                hi = prev;
+                if lo > hi {
+                    return BatchAndResult::Empty;
+                }
+            }
+            excl = excl[start..end].to_vec();
+            if is_full_discrete_set(&excl, lo, hi) {
+                return BatchAndResult::Empty;
+            }
+        }
+
+        let mut out = Vec::with_capacity(2);
+        if lo == hi {
+            // Single point surviving `[lo, hi]` after excluding endpoint hits.
+            out.push((OrdPredicate::Eq(lo), r_caps, r_bloom));
+            return BatchAndResult::Preds(out);
+        }
+        let lower = (lo > dom_min).then_some(lo);
+        let upper = (hi < dom_max).then_some(hi);
+        if lower.is_some() || upper.is_some() {
+            out.push((OrdPredicate::Range { lower, upper }, r_caps, false));
+        }
+        if let Some((e_caps, _)) = excl_caps {
+            push_negated_chunks(excl, e_caps, max_not_in, &mut out);
+        }
+        return if out.is_empty() {
+            BatchAndResult::Full
+        } else {
+            BatchAndResult::Preds(out)
+        };
+    }
+
+    if let Some((e_caps, _)) = excl_caps {
+        if is_full_discrete_set(&excl, dom_min, dom_max) {
+            return BatchAndResult::Empty;
+        }
+        let mut out = Vec::new();
+        push_negated_chunks(excl, e_caps, max_not_in, &mut out);
+        return if out.is_empty() {
+            BatchAndResult::Full
+        } else {
+            BatchAndResult::Preds(out)
+        };
+    }
+
+    BatchAndResult::Full
+}
+
+type BoundCmpPred<T> = Comparison<T, (T, bool)>;
+
+#[inline(never)]
+fn merge_and_cmp_batch<T: Clone>(
+    items: Vec<(BoundCmpPred<T>, PruningCapabilities)>,
+    cmp: impl Fn(&T, &T) -> Ordering,
+    fold_unbounded_to_full: bool,
+    eq_allowed: impl Fn(&T) -> bool,
+    max_not_in: usize,
+) -> BatchAndResult<BoundCmpPred<T>> {
+    let mut lower: Option<(T, bool)> = None;
+    let mut upper: Option<(T, bool)> = None;
+    let mut range_caps: Option<(PruningCapabilities, bool)> = None;
+    let mut positive: Option<(Vec<T>, PruningCapabilities, bool)> = None;
+    let mut excl: Vec<T> = Vec::new();
+    let mut excl_caps: Option<(PruningCapabilities, bool)> = None;
+
+    for (pred, caps) in items {
+        match pred {
+            Comparison::Eq(v) => match &mut positive {
+                None => positive = Some((vec![v], caps, caps.bloom)),
+                Some((pts, p_caps, p_bloom)) => {
+                    *p_caps = p_caps.intersect(caps);
+                    *p_bloom |= caps.bloom;
+                    if pts.binary_search_by(|x| cmp(x, &v)).is_ok() {
+                        pts.clear();
+                        pts.push(v);
+                    } else {
+                        return BatchAndResult::Empty;
+                    }
+                }
+            },
+            Comparison::In(set) => match &mut positive {
+                None => {
+                    if set.is_empty() {
+                        return BatchAndResult::Empty;
+                    }
+                    positive = Some((set, caps, caps.bloom));
+                }
+                Some((pts, p_caps, p_bloom)) => {
+                    *p_caps = p_caps.intersect(caps);
+                    *p_bloom |= caps.bloom;
+                    intersect_sorted_in_place(pts, &set, &cmp);
+                    if pts.is_empty() {
+                        return BatchAndResult::Empty;
+                    }
+                }
+            },
+            Comparison::Range {
+                lower: rl,
+                upper: ru,
+            } => {
+                fold_and_caps(&mut range_caps, caps);
+                lower = tighter_bound(lower.as_ref(), rl.as_ref(), Ordering::Greater, &cmp);
+                upper = tighter_bound(upper.as_ref(), ru.as_ref(), Ordering::Less, &cmp);
+                if let (Some((l, l_inc)), Some((u, u_inc))) = (&lower, &upper) {
+                    match cmp(l, u) {
+                        Ordering::Greater => return BatchAndResult::Empty,
+                        Ordering::Equal if !l_inc || !u_inc => return BatchAndResult::Empty,
+                        _ => {}
+                    }
+                }
+            }
+            Comparison::NotEq(v) => {
+                fold_and_caps(&mut excl_caps, caps);
+                excl.push(v);
+            }
+            Comparison::NotIn(set) => {
+                fold_and_caps(&mut excl_caps, caps);
+                excl.extend(set);
+            }
+        }
+    }
+
+    // Collapse a closed single-point range `[x, x]` into `positive`.
+    if let (Some((l, true)), Some((u, true))) = (&lower, &upper)
+        && cmp(l, u).is_eq()
+    {
+        if !eq_allowed(l) {
+            return BatchAndResult::Empty;
+        }
+        let (r_caps, r_bloom) = range_caps.take().expect("bounds came from a range");
+        let point = l.clone();
+        lower = None;
+        upper = None;
+        match &mut positive {
+            None => positive = Some((vec![point], r_caps, r_bloom)),
+            Some((pts, p_caps, p_bloom)) => {
+                *p_caps = p_caps.intersect(r_caps);
+                *p_bloom |= r_bloom;
+                if pts.binary_search_by(|x| cmp(x, &point)).is_ok() {
+                    pts.clear();
+                    pts.push(point);
+                } else {
+                    return BatchAndResult::Empty;
+                }
+            }
+        }
+    }
+
+    if !excl.is_empty() {
+        excl.sort_by(&cmp);
+        excl.dedup_by(|a, b| cmp(a, b).is_eq());
+    }
+
+    if let Some((mut pts, mut p_caps, mut p_bloom)) = positive {
+        if let Some((r_caps, r_bloom)) = range_caps {
+            p_caps = p_caps.intersect(r_caps);
+            p_bloom |= r_bloom;
+            pts.retain(|v| Comparison::matches_range_by(lower.as_ref(), upper.as_ref(), v, &cmp));
+            if pts.is_empty() {
+                return BatchAndResult::Empty;
+            }
+        }
+        if let Some((e_caps, _)) = excl_caps {
+            p_caps = p_caps.intersect(e_caps);
+            subtract_sorted_in_place(&mut pts, &excl, &cmp);
+            if pts.is_empty() {
+                return BatchAndResult::Empty;
+            }
+        }
+        let pred = Comparison::of_set(pts, false).expect("non-empty positive set");
+        return BatchAndResult::Preds(vec![(pred, p_caps, p_bloom)]);
+    }
+
+    let mut out = Vec::with_capacity(2);
+    if let Some((r_caps, _)) = range_caps {
+        if !excl.is_empty() {
+            excl.retain(|v| Comparison::matches_range_by(lower.as_ref(), upper.as_ref(), v, &cmp));
+        }
+        if !(lower.is_none() && upper.is_none() && fold_unbounded_to_full) {
+            out.push((Comparison::Range { lower, upper }, r_caps, false));
+        }
+    }
+    if let Some((e_caps, _)) = excl_caps {
+        push_negated_chunks(excl, e_caps, max_not_in, &mut out);
+    }
+
+    if out.is_empty() {
+        BatchAndResult::Full
+    } else {
+        BatchAndResult::Preds(out)
+    }
+}
+
+#[inline(never)]
+fn merge_and_float_batch<F: FloatValue>(
+    items: Vec<(FloatPredicate<F>, PruningCapabilities)>,
+    mode: FloatOrder,
+    max_not_in: usize,
+) -> BatchAndResult<FloatPredicate<F>> {
+    let mut normalized = Vec::with_capacity(items.len());
+    for (pred, caps) in items {
+        if mode == FloatOrder::NanGreatest {
+            match pred {
+                FloatPredicate::NotEq(v) if v.is_nan() => {
+                    normalized.push((
+                        FloatPredicate::Range {
+                            lower: None,
+                            upper: Some((F::INFINITY, true)),
+                        },
+                        caps,
+                    ));
+                    continue;
+                }
+                FloatPredicate::NotIn(mut set) if set.iter().any(|v| v.is_nan()) => {
+                    set.retain(|v| !v.is_nan());
+                    normalized.push((
+                        FloatPredicate::Range {
+                            lower: None,
+                            upper: Some((F::INFINITY, true)),
+                        },
+                        caps,
+                    ));
+                    if let Some(rest) = FloatPredicate::of_set(set, true) {
+                        normalized.push((rest, caps));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        normalized.push((pred, caps));
+    }
+
+    let fold_unbounded_to_full = mode != FloatOrder::Ieee;
+    match merge_and_cmp_batch(
+        normalized,
+        |x, y| x.cmp_mode(*y, mode),
+        fold_unbounded_to_full,
+        |_| true,
+        max_not_in,
+    ) {
+        BatchAndResult::Empty => BatchAndResult::Empty,
+        BatchAndResult::Full => BatchAndResult::Full,
+        BatchAndResult::Preds(preds) => {
+            let mut out = Vec::with_capacity(preds.len());
+            for (pred, caps, bloom) in preds {
+                match pred {
+                    FloatPredicate::Range { lower, upper } => {
+                        match finalize_float_range(lower, upper, mode) {
+                            FloatRangeFold::Empty => return BatchAndResult::Empty,
+                            FloatRangeFold::Full => {}
+                            FloatRangeFold::Pred(p) => out.push((p, caps, bloom)),
+                        }
+                    }
+                    other => out.push((other, caps, bloom)),
+                }
+            }
+            if out.is_empty() {
+                BatchAndResult::Full
+            } else {
+                BatchAndResult::Preds(out)
+            }
+        }
+    }
+}
+
+fn canonicalize_bytes_and_pred(
+    pred: BoundCmpPred<Bytes>,
+    fixed_width: Option<usize>,
+) -> CmpMerge<BoundCmpPred<Bytes>> {
+    match pred {
+        Comparison::Range {
+            lower: Some((b, true)),
+            upper,
+        } if b.is_empty() => {
+            if upper.is_none() {
+                CmpMerge::Full
+            } else {
+                canonicalize_bytes_and_pred(Comparison::Range { lower: None, upper }, fixed_width)
+            }
+        }
+        Comparison::Range {
+            lower: None,
+            upper: Some((b, false)),
+        } if b.is_empty() => CmpMerge::Empty,
+        Comparison::Range {
+            lower: None,
+            upper: Some((b, true)),
+        } if b.is_empty() => {
+            if fixed_width.is_none_or(|w| w == 0) {
+                CmpMerge::Pred(Comparison::Eq(Bytes::new()))
+            } else {
+                CmpMerge::Empty
+            }
+        }
+        other => CmpMerge::Pred(other),
+    }
+}
+
+fn merge_bytes_cmp_and_batch(
+    items: Vec<(BoundCmpPred<Bytes>, PruningCapabilities)>,
+    fixed_width: Option<usize>,
+) -> BatchAndResult<BoundCmpPred<Bytes>> {
+    match merge_and_cmp_batch(
+        items,
+        |x, y| x.as_ref().cmp(y.as_ref()),
+        true,
+        |x| fixed_width.is_none_or(|w| x.len() == w),
+        MAX_MERGED_IN_VALUES,
+    ) {
+        BatchAndResult::Empty => BatchAndResult::Empty,
+        BatchAndResult::Full => BatchAndResult::Full,
+        BatchAndResult::Preds(preds) => {
+            let mut out = Vec::with_capacity(preds.len());
+            for (pred, caps, bloom) in preds {
+                match canonicalize_bytes_and_pred(pred, fixed_width) {
+                    CmpMerge::Empty => return BatchAndResult::Empty,
+                    CmpMerge::Full => {}
+                    CmpMerge::Pred(p) => out.push((p, caps, bloom)),
+                }
+            }
+            if out.is_empty() {
+                BatchAndResult::Full
+            } else {
+                BatchAndResult::Preds(out)
+            }
+        }
+    }
+}
+
+fn merge_bytes_and_batch(
+    values: Vec<(TypedPredicate, PruningCapabilities)>,
+    fixed_width: Option<usize>,
+) -> BatchAndResult<TypedPredicate> {
+    let mut cmp_items = Vec::new();
+    let mut ci_items = Vec::new();
+    let mut starts_with: Option<(Bytes, PruningCapabilities)> = None;
+    let mut others: Vec<(BytesPredicate, PruningCapabilities)> = Vec::new();
+
+    for (pred, caps) in values {
+        let TypedPredicate::Bytes(bp) = pred else {
+            continue;
+        };
+        match bp {
+            BytesPredicate::Cmp(c) => cmp_items.push((c, caps)),
+            BytesPredicate::AsciiCaseInsensitive(c) => ci_items.push((c, caps)),
+            BytesPredicate::StartsWith(p) => {
+                if p.is_empty() {
+                    continue;
+                }
+                match &mut starts_with {
+                    None => starts_with = Some((p, caps)),
+                    Some((cur, cur_caps)) => {
+                        if p.starts_with(cur) {
+                            *cur = p;
+                            *cur_caps = cur_caps.intersect(caps);
+                        } else if cur.starts_with(&p) {
+                            *cur_caps = cur_caps.intersect(caps);
+                        } else {
+                            return BatchAndResult::Empty;
+                        }
+                    }
+                }
+            }
+            other => {
+                if others.len() < MAX_UNMERGEABLE_DEDUP {
+                    if let Some(pos) = others.iter().position(|(prev, _)| prev == &other) {
+                        others[pos].1 = others[pos].1.intersect(caps);
+                    } else {
+                        others.push((other, caps));
+                    }
+                } else {
+                    others.push((other, caps));
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(TypedPredicate, PruningCapabilities, bool)> = Vec::new();
+    if !cmp_items.is_empty() {
+        match merge_bytes_cmp_and_batch(cmp_items, fixed_width) {
+            BatchAndResult::Empty => return BatchAndResult::Empty,
+            BatchAndResult::Full => {}
+            BatchAndResult::Preds(preds) => {
+                out.extend(
+                    preds
+                        .into_iter()
+                        .map(|(p, c, b)| (TypedPredicate::Bytes(BytesPredicate::Cmp(p)), c, b)),
+                );
+            }
+        }
+    }
+    if !ci_items.is_empty() {
+        match merge_bytes_cmp_and_batch(ci_items, None) {
+            BatchAndResult::Empty => return BatchAndResult::Empty,
+            BatchAndResult::Full => {}
+            BatchAndResult::Preds(preds) => {
+                out.extend(preds.into_iter().map(|(p, c, b)| {
+                    (
+                        TypedPredicate::Bytes(BytesPredicate::AsciiCaseInsensitive(p)),
+                        c,
+                        b,
+                    )
+                }));
+            }
+        }
+    }
+    if let Some((prefix, caps)) = starts_with {
+        out.push((
+            TypedPredicate::Bytes(BytesPredicate::StartsWith(prefix)),
+            caps,
+            false,
+        ));
+    }
+    out.extend(
+        others
+            .into_iter()
+            .map(|(p, c)| (TypedPredicate::Bytes(p), c, c.bloom)),
+    );
+    if out.is_empty() {
+        BatchAndResult::Full
+    } else {
+        BatchAndResult::Preds(out)
     }
 }
