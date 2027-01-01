@@ -2214,6 +2214,9 @@ mod tests {
     use crate::filter::bind::target::resolve_target;
     use crate::filter::col;
     use crate::filter::predicate::CompileContext;
+    use crate::filter::truth::TruthSet;
+    use crate::pruning::stats::truth_set_stats_pred;
+    use crate::pruning::trust::{ResolvedStats, StatValueRef};
 
     fn make_schema(
         fields: Vec<SchemaType>,
@@ -2496,6 +2499,150 @@ mod tests {
         assert_eq!(
             union_planar_bbox(&b1, &b2),
             Some(BoundingBox::new(0.0, 8.0, -1.0, 4.0))
+        );
+    }
+
+    #[test]
+    fn truth_set_stats_pred_distinguishes_false_from_unknown() {
+        let (descr, mapping) = make_schema(vec![
+            prim("flag", PhysicalType::BOOLEAN, None),
+            prim("x", PhysicalType::INT32, None),
+            prim("f", PhysicalType::DOUBLE, None),
+        ]);
+        let ctl = CompileContext {
+            parquet_schema: &descr,
+            mapping: &mapping,
+            virtual_columns: &[],
+            utf8_replace: false,
+            semantics: PredicateSemantics::new(),
+        };
+        let tflag = resolve_target(&ctl, &col("flag")).unwrap();
+        let tx = resolve_target(&ctl, &col("x")).unwrap();
+        let tf = resolve_target(&ctl, &col("f")).unwrap();
+        let sem = PredicateSemantics::new();
+
+        let flag_true = compile_pred_with_semantics(
+            &tflag,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Eq(ScalarValue::Bool(true)),
+            false,
+        )
+        .unwrap();
+
+        let all_null = ResolvedStats {
+            min: None,
+            max: None,
+            null_count: Some(10),
+            num_values: Some(10),
+            all_null: true,
+            nan_count: None,
+            all_non_null_are_nan: false,
+            geo_stats: None,
+            converter_min: None,
+            converter_max: None,
+            min_synthesized: false,
+            max_synthesized: false,
+        };
+        // All-NULL row group: `flag = true` is strictly {U}, so `NOT(flag = true)` is {U}.
+        assert_eq!(
+            truth_set_stats_pred(&flag_true, false, &all_null),
+            TruthSet::UNKNOWN
+        );
+        assert_eq!(
+            truth_set_stats_pred(&flag_true, false, &all_null).not(),
+            TruthSet::UNKNOWN
+        );
+
+        // All non-null `true` with some nulls: `flag = true` is {T, U} -> NOT is {F, U} (prunable!).
+        let true_and_null = ResolvedStats {
+            min: Some(StatValueRef::Bool(true)),
+            max: Some(StatValueRef::Bool(true)),
+            null_count: Some(3),
+            all_null: false,
+            ..all_null
+        };
+        assert_eq!(
+            truth_set_stats_pred(&flag_true, false, &true_and_null),
+            TruthSet::TRUE_OR_UNKNOWN
+        );
+        assert_eq!(
+            truth_set_stats_pred(&flag_true, false, &true_and_null).not(),
+            TruthSet::FALSE_OR_UNKNOWN
+        );
+
+        // No nulls and all `false`: `flag = true` is {F} -> NOT is {T} (filter skippable!).
+        let all_false_no_null = ResolvedStats {
+            min: Some(StatValueRef::Bool(false)),
+            max: Some(StatValueRef::Bool(false)),
+            null_count: Some(0),
+            all_null: false,
+            ..all_null
+        };
+        assert_eq!(
+            truth_set_stats_pred(&flag_true, false, &all_false_no_null),
+            TruthSet::FALSE
+        );
+        assert_eq!(
+            truth_set_stats_pred(&flag_true, false, &all_false_no_null).not(),
+            TruthSet::TRUE
+        );
+
+        // Two-valued IsNull vs three-valued AlwaysFalse on nullable column.
+        let is_null = compile_pred_with_semantics(
+            &tx,
+            descr.column(1),
+            false,
+            sem,
+            &ValuePredicate::IsNull,
+            false,
+        )
+        .unwrap();
+        let mixed_null = ResolvedStats {
+            min: Some(StatValueRef::Int32(1)),
+            max: Some(StatValueRef::Int32(5)),
+            null_count: Some(2),
+            all_null: false,
+            ..all_null
+        };
+        assert_eq!(
+            truth_set_stats_pred(&is_null, true, &mixed_null),
+            TruthSet::TRUE_OR_FALSE
+        );
+
+        // IEEE float `f >= 5.0` with min=10.0, max=20.0, no nulls, unknown NaNs -> {T, F} (not {T}!).
+        let f_ge5 = compile_pred_with_semantics(
+            &tf,
+            descr.column(2),
+            false,
+            sem,
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Float64(5.0), true)),
+                upper: None,
+            },
+            false,
+        )
+        .unwrap();
+        let f_stats_maybe_nan = ResolvedStats {
+            min: Some(StatValueRef::Float64(10.0)),
+            max: Some(StatValueRef::Float64(20.0)),
+            null_count: Some(0),
+            all_null: false,
+            nan_count: None,
+            ..all_null
+        };
+        assert_eq!(
+            truth_set_stats_pred(&f_ge5, false, &f_stats_maybe_nan),
+            TruthSet::TRUE_OR_FALSE
+        );
+        let f_stats_no_nan = ResolvedStats {
+            nan_count: Some(0),
+            ..f_stats_maybe_nan
+        };
+        assert_eq!(
+            truth_set_stats_pred(&f_ge5, false, &f_stats_no_nan),
+            TruthSet::TRUE
         );
     }
 

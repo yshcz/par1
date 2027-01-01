@@ -534,6 +534,15 @@ impl ScanFilterPlan {
         self.has_physical_stats_filters
     }
 
+    /// Whether any compiled filter is a [`CompiledFilter::Expr`] eligible for
+    /// per-row-group three-valued pruning and specialization.
+    #[inline]
+    pub(crate) fn has_compiled_exprs(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|f| matches!(f, CompiledFilter::Expr { .. }))
+    }
+
     /// Maximum starting offset across all `RowNumber` virtual filter targets.
     #[inline]
     pub(crate) fn max_virtual_row_number_offset(&self) -> Option<i64> {

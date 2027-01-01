@@ -35,7 +35,7 @@ pub(crate) enum VirtualPruneOutcome {
     },
 }
 
-enum VirtualPredEval {
+pub(crate) enum VirtualPredEval {
     AllMatched,
     AllExcluded,
     Exact(RowSelection),
@@ -81,7 +81,7 @@ pub(crate) fn prune_virtual_row_group(
         }
     }
 
-    // Every static `VirtualPred` has been folded exactly into
+    // Every static `VirtualPredicate` has been folded exactly into
     // `static_selection`, so row-level filter execution can skip them.
     for prog in plan.filters() {
         if let CompiledFilter::VirtualPredicate { id, .. } = prog
@@ -130,7 +130,7 @@ pub(crate) fn prune_virtual_row_group(
 }
 
 /// Evaluates one compiled virtual predicate against a single row group.
-fn eval_virtual_pred_on_rg(
+pub(crate) fn eval_virtual_pred_on_rg(
     pred: &VirtualPredicate,
     row_group: usize,
     file_row_offset: i64,

@@ -26,6 +26,7 @@ use crate::file::footer::RowGroupChunkCache;
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
 use crate::filter::eval::materialized::{run_batch_filter, run_column_filter, struct_leaf};
+use crate::filter::optimize::ResidualExpr;
 use crate::filter::plan::WindowExprPlan;
 use crate::page_filter::filter_dict_hook;
 use crate::transform::{compact_column, compact_shared_column, compact_validity};
@@ -56,6 +57,7 @@ pub(crate) struct FilterRuntime {
 }
 
 impl FilterRuntime {
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "internal constructor taking per-RG scan context and chunk cache"
@@ -63,6 +65,34 @@ impl FilterRuntime {
     pub(crate) fn new(
         plan: Arc<ScanFilterPlan>,
         skip_filter: Vec<bool>,
+        bindings: Arc<[FilterBinding]>,
+        footer: FooterView<'_>,
+        row_group: usize,
+        file_row_offset: i64,
+        rg_chunks: &mut RowGroupChunkCache,
+        adaptive: &AdaptiveFeedback,
+    ) -> Result<Self> {
+        Self::new_with_exprs(
+            plan,
+            skip_filter,
+            Vec::new(),
+            bindings,
+            footer,
+            row_group,
+            file_row_offset,
+            rg_chunks,
+            adaptive,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor taking per-RG scan context, specialized exprs, and chunk cache"
+    )]
+    pub(crate) fn new_with_exprs(
+        plan: Arc<ScanFilterPlan>,
+        skip_filter: Vec<bool>,
+        residual_exprs: Vec<Option<ResidualExpr>>,
         bindings: Arc<[FilterBinding]>,
         footer: FooterView<'_>,
         row_group: usize,
@@ -105,11 +135,15 @@ impl FilterRuntime {
                 && !skip_filter[*id]
                 && let FilterBinding::Expr { col_indices } = &bindings[*id]
             {
+                let root = residual_exprs
+                    .get(*id)
+                    .and_then(Option::as_ref)
+                    .map_or_else(|| expr.root(), ResidualExpr::simplified);
                 let mut leaf_tier = |leaf: usize| -> u8 {
                     leaf_cold_info(footer, row_group, rg_chunks, leaf).map_or(5, |(_, t)| t)
                 };
                 window_plans[*id] = Some(Arc::new(WindowExprPlan::compile(
-                    expr.root(),
+                    root,
                     col_indices,
                     &mut leaf_tier,
                 )));

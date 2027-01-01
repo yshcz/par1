@@ -14,7 +14,7 @@ use par1_ir::schema::IrType;
 
 use super::{MAX_FILTER_DEPTH, MAX_FILTER_NODES, check_expr_limits, flatten_and};
 use crate::file::ParquetFile;
-use crate::filter::bind::{ColumnUse, FilterBinder};
+use crate::filter::bind::{BoundTarget, ColumnUse, FilterBinder};
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
 use crate::filter::predicate::CompileContext;
 use crate::filter::truth::TruthMask;
@@ -1131,4 +1131,218 @@ fn simplify_and_merges_ranges_before_or_and_preserves_three_valued_not() {
     }));
     let wide_plan = compile_plan(&file, &[ScanFilter::Expr(wide_and)]).unwrap();
     assert_eq!(wide_plan.filters().len(), 2);
+}
+#[test]
+fn compound_expr_respects_narrow_int_domain_guard_on_out_of_range_physical_stats() {
+    use parquet::basic::{LogicalType as PqLogicalType, Repetition as PqRep, Type as PqType};
+    use parquet::column::writer::ColumnWriter;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::types::Type as PqSchemaType;
+
+    // Write a Parquet file whose logical Int8 column stores physical INT32 values
+    // [256, 257] (wrapping to Int8 [0, 1]) alongside `other = [10, 20]`.
+    let id_col = Arc::new(
+        PqSchemaType::primitive_type_builder("id", PqType::INT64)
+            .with_repetition(PqRep::REQUIRED)
+            .build()
+            .unwrap(),
+    );
+    let n_col = Arc::new(
+        PqSchemaType::primitive_type_builder("n", PqType::INT32)
+            .with_repetition(PqRep::REQUIRED)
+            .with_logical_type(Some(PqLogicalType::Integer(parquet::basic::IntType {
+                bit_width: 8,
+                is_signed: true,
+            })))
+            .build()
+            .unwrap(),
+    );
+    let other_col = Arc::new(
+        PqSchemaType::primitive_type_builder("other", PqType::INT32)
+            .with_repetition(PqRep::REQUIRED)
+            .build()
+            .unwrap(),
+    );
+    let schema = Arc::new(
+        PqSchemaType::group_type_builder("schema")
+            .with_fields(vec![id_col, n_col, other_col])
+            .build()
+            .unwrap(),
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build(),
+    );
+    let mut buf = Vec::new();
+    let mut writer = SerializedFileWriter::new(&mut buf, schema, props).unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    {
+        let mut cw = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::Int64ColumnWriter(w) = cw.untyped() else {
+            unreachable!()
+        };
+        w.write_batch(&[1_i64, 2], None, None).unwrap();
+        cw.close().unwrap();
+    }
+    {
+        let mut cw = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::Int32ColumnWriter(w) = cw.untyped() else {
+            unreachable!()
+        };
+        w.write_batch(&[256_i32, 257], None, None).unwrap();
+        cw.close().unwrap();
+    }
+    {
+        let mut cw = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::Int32ColumnWriter(w) = cw.untyped() else {
+            unreachable!()
+        };
+        w.write_batch(&[10_i32, 20], None, None).unwrap();
+        cw.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let bytes = Bytes::from(buf);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+    // Physical stats for `n` are [256, 257] (outside i8::MIN..=i8::MAX), so
+    // `domain_guard` MUST prevent pruning `(n == 0 OR other == 999)`!
+    let expr = col("n").eq(0_i32).or(col("other").eq(999_i32));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(expr)),
+        vec![1]
+    );
+}
+
+#[test]
+fn group_struct_null_pruning_ignores_repeated_child_null_count_and_prefers_non_repeated_anchor() {
+    use arrow_array::{ArrayRef, Int32Array, Int64Array, ListArray, StructArray};
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::{DataType, Field, Fields, Schema};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+    // Struct with ONLY a repeated child (`items: List<Int32>`): even if the
+    // repeated leaf reports null_count = 0 or low values, a NULL parent struct
+    // must NEVER be pruned away by `s IS NULL` or assumed non-null!
+    let list_field = Arc::new(Field::new(
+        "items",
+        DataType::List(Arc::new(Field::new("item", DataType::Int32, false))),
+        false,
+    ));
+    let s_only_list_fields = Fields::from(vec![Arc::clone(&list_field)]);
+    // Struct with a nested repeated struct FIRST and a non-repeated nested struct SECOND:
+    // `pick_group_anchor_leaf` must choose the non-repeated leaf in the second child.
+    let nested_list_struct = Arc::new(Field::new(
+        "nested_list",
+        DataType::Struct(Fields::from(vec![Arc::clone(&list_field)])),
+        true,
+    ));
+    let nested_prim_struct = Arc::new(Field::new(
+        "nested_prim",
+        DataType::Struct(Fields::from(vec![Arc::new(Field::new(
+            "v",
+            DataType::Int32,
+            false,
+        ))])),
+        true,
+    ));
+    let s_mixed_fields = Fields::from(vec![nested_list_struct, nested_prim_struct]);
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s_list", DataType::Struct(s_only_list_fields.clone()), true),
+        Field::new("s_mixed", DataType::Struct(s_mixed_fields.clone()), true),
+    ]));
+
+    let make_list = |vals: Vec<i32>, offsets: Vec<i32>| -> ArrayRef {
+        Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, false)),
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(Int32Array::from(vals)),
+            None,
+        ))
+    };
+
+    // 2 rows: row 0 has `s_list = NULL`, row 1 has `s_list = { items: [10, 20] }`.
+    let s_list = StructArray::new(
+        s_only_list_fields,
+        vec![make_list(vec![10, 20], vec![0, 0, 2])],
+        Some(arrow_buffer::NullBuffer::from(vec![false, true])),
+    );
+    let nested_list = StructArray::new(
+        Fields::from(vec![list_field]),
+        vec![make_list(vec![1, 2], vec![0, 1, 2])],
+        None,
+    );
+    let nested_prim = StructArray::new(
+        Fields::from(vec![Arc::new(Field::new("v", DataType::Int32, false))]),
+        vec![Arc::new(Int32Array::from(vec![7, 8])) as ArrayRef],
+        None,
+    );
+    let s_mixed = StructArray::new(
+        s_mixed_fields,
+        vec![
+            Arc::new(nested_list) as ArrayRef,
+            Arc::new(nested_prim) as ArrayRef,
+        ],
+        None,
+    );
+    let batch = arrow_array::RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(s_list),
+            Arc::new(s_mixed),
+        ],
+    )
+    .unwrap();
+
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .build();
+    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let bytes = Bytes::from(buf);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    // `s_list IS NULL` must find row 1 (even though `s_list.items.item` has no NULLs
+    // or non-zero max_rep_level).
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new().with_filter(col("s_list").is_null())
+        ),
+        vec![1]
+    );
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new().with_filter(col("s_list").is_not_null())
+        ),
+        vec![2]
+    );
+
+    // `s_mixed` has a non-repeated leaf inside its second child struct: verify the
+    // binder selects that non-repeated leaf (max_rep_level == 0) as anchor.
+    let ctl = CompileContext {
+        parquet_schema: file.parquet_schema(),
+        mapping: file.leaf_mapping().mapping(),
+        virtual_columns: &[],
+        utf8_replace: false,
+        semantics: PredicateSemantics::new(),
+    };
+    let binder = FilterBinder::from_ctl(&ctl);
+    let target = binder.bind(&col("s_mixed"), ColumnUse::NullCheck).unwrap();
+    let BoundTarget::Group { anchor_leaf, .. } = target else {
+        panic!("expected Group target");
+    };
+    assert_eq!(file.parquet_schema().column(anchor_leaf).max_rep_level(), 0);
 }
