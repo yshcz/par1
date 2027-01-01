@@ -165,10 +165,27 @@ pub(crate) fn prune_row_group_with_matched(
                     all_matched = false;
                 }
             }
+            CompiledFilter::Expr { expr, .. } => {
+                all_matched = false;
+                for pred in expr.implied_preds() {
+                    let leaf = pred.target.leaf;
+                    if leaf >= num_cols {
+                        continue;
+                    }
+                    let chunk = rg_chunks.get_or_decode(footer, row_group, leaf)?;
+                    let descr = schema.column(leaf);
+                    let resolved = resolve_row_group_stats(file_meta, leaf, descr, &chunk, policy);
+                    if prune_stats_pred(pred, &resolved) == PruneDecision::NoMatch {
+                        return Ok(StatsPruneOutcome {
+                            outcome: StatsPruneDecision::Excluded,
+                            matched_filters,
+                        });
+                    }
+                }
+            }
             CompiledFilter::VirtualDynamic { .. }
             | CompiledFilter::VirtualColumn { .. }
             | CompiledFilter::Column { .. }
-            | CompiledFilter::Expr { .. }
             | CompiledFilter::Batch { .. } => {
                 all_matched = false;
             }

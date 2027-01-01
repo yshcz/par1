@@ -134,13 +134,21 @@ impl Drop for BoundExprNode {
 #[derive(Debug)]
 pub(crate) struct CompiledExpr {
     root: BoundExprNode,
+    /// Sound necessary physical predicates (`root == TRUE => pred == TRUE`)
+    /// extracted for fast-path statistics pruning.
+    implied_preds: Vec<PhysicalPredicate>,
     has_physical_leaves: bool,
 }
 
 impl CompiledExpr {
-    pub(super) fn new(root: BoundExprNode, has_physical_leaves: bool) -> Self {
+    pub(super) fn new(
+        root: BoundExprNode,
+        implied_preds: Vec<PhysicalPredicate>,
+        has_physical_leaves: bool,
+    ) -> Self {
         Self {
             root,
+            implied_preds,
             has_physical_leaves,
         }
     }
@@ -149,6 +157,12 @@ impl CompiledExpr {
     #[inline]
     pub(crate) fn root(&self) -> &BoundExprNode {
         &self.root
+    }
+
+    /// Sound necessary single-column physical predicates implied by `root`.
+    #[inline]
+    pub(crate) fn implied_preds(&self) -> &[PhysicalPredicate] {
+        &self.implied_preds
     }
 
     /// Whether this expression references any physical Parquet leaf.

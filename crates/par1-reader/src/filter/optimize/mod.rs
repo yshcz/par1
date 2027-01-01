@@ -2,6 +2,7 @@
 //! necessary-condition extraction, and per-row-group expression specialization.
 
 pub(crate) mod expr;
+pub(crate) mod implied;
 pub(crate) mod intersect;
 pub(crate) mod simplify;
 #[cfg(test)]

@@ -20,6 +20,7 @@ use crate::settings::{Collation, Columns, FloatComparison, PredicateSemantics, V
 
 use super::LoweredTerm;
 use super::expr::{BoundExprLeaf, BoundExprNode, CompiledExpr};
+use super::implied::{Implied, extract_implied};
 use super::intersect::{
     AndBatchMerge, AndPredItem, merge_and_physical_batch, merge_and_virtual_batch,
 };
@@ -916,11 +917,17 @@ fn simplify_or(raw: Vec<BoundExprNode>) -> BoundExprNode {
 }
 
 /// Projects a compound [`BoundExprNode`] (which did not collapse to a single native
-/// predicate or constant) into a [`LoweredTerm`].
+/// predicate or constant) into a [`LoweredTerm`] (returning
+/// [`LoweredTerm::AlwaysFalse`] if implied constraints prove unsatisfiability).
 pub(crate) fn finalize_compound_expr(
     mut root: BoundExprNode,
     ctl: &CompileContext<'_>,
 ) -> Result<LoweredTerm> {
+    let implied_preds = match extract_implied(&root) {
+        Implied::Unsat => return Ok(LoweredTerm::AlwaysFalse),
+        Implied::Constraints(preds) => preds,
+    };
+
     let binder = FilterBinder::from_ctl(ctl);
     let mut selected_leaves = vec![false; binder.parquet_schema().num_columns()];
     let mut virtual_order: Vec<VirtualKey> = Vec::new();
@@ -1032,7 +1039,7 @@ pub(crate) fn finalize_compound_expr(
         Columns::Selectors(selectors)
     };
 
-    let compiled = Arc::new(CompiledExpr::new(root, has_physical_leaves));
+    let compiled = Arc::new(CompiledExpr::new(root, implied_preds, has_physical_leaves));
     Ok(LoweredTerm::Expr {
         columns,
         expr: compiled,
