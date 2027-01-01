@@ -1041,11 +1041,15 @@ pub(crate) fn finalize_compound_expr(
         Columns::Selectors(selectors)
     };
 
+    let num_virtual_slots = virtual_order.len();
+
     let compiled = Arc::new(CompiledExpr::new(
         root,
         implied_preds,
         has_physical_leaves,
         has_virtual_leaves,
+        num_physical_roots,
+        num_virtual_slots,
     ));
     Ok(LoweredTerm::Expr {
         columns,

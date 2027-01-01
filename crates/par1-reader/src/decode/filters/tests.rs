@@ -186,7 +186,7 @@ fn make_window(rg_start: usize, sel: WindowSelection, columns: Vec<WindowColumn>
         sel,
         pre_filter_sel: None,
         columns,
-        filter_progress: FilterProgress::At(0),
+        filter_progress: FilterProgress::START,
         peeked: false,
         filter_accounted: false,
         shared_view_columns: Vec::new(),

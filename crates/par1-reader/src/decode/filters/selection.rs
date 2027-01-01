@@ -48,8 +48,10 @@ impl DecodeState {
             }
             match &chain.bindings[later_prog.id()] {
                 FilterBinding::Single { col_idx: c, .. } if *c == col_idx => return false,
-                FilterBinding::Expr { col_indices } | FilterBinding::Batch { col_indices, .. }
-                    if col_indices.contains(&col_idx) =>
+                FilterBinding::Expr { .. } | FilterBinding::Batch { .. }
+                    if chain
+                        .active_multi_col_indices(later_prog.id())
+                        .is_some_and(|cols| cols.contains(&col_idx)) =>
                 {
                     return false;
                 }

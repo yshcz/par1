@@ -12,7 +12,7 @@ use super::super::state::{DecodeState, chunk_ended};
 use super::super::window::{RowWindow, WindowColumn};
 use super::is_view_ir_type;
 use super::plan::RowGroupFilterPlan;
-use super::recorder::FilterRecorder;
+use super::recorder::{FilterRecorder, SampleMode};
 use crate::adaptive::FilterFeedback;
 use crate::filter::eval::materialized::{filter_column, struct_leaf};
 use crate::filter::predicate::{PhysicalPredicate, PhysicalPredicateKind};
@@ -27,21 +27,29 @@ use crate::selection::WindowSelection;
 /// filter evaluation.
 pub(super) struct ColumnFilterSpec<'a> {
     pub(super) filter_id: usize,
-    /// Generation keying this filter's cached dictionary masks (`0` unless
-    /// the filter is dynamic).
+    /// Sub-predicate index keying cached dictionary masks (`0` for standalone
+    /// filters; distinct per conjunction term or prefilter within one
+    /// `CompiledFilter::Expr`).
+    pub(super) dict_sub_id: usize,
+    /// Generation keying cached dictionary masks (`0` unless dynamic).
     pub(super) dict_generation: u64,
     pub(super) col_idx: usize,
     pub(super) struct_path: &'a [usize],
     pub(super) try_offload: bool,
     pub(super) allow_dict: bool,
+    /// When `false`, forces `exclusive_filter_only = false` so non-materializing
+    /// `Consume` offloads never discard column values needed by a later sub-step
+    /// inside the same `CompiledFilter::Expr`.
+    pub(super) allow_exclusive: bool,
+    pub(super) sample_mode: SampleMode,
     pub(super) exclusive_skip_denom: usize,
     pub(super) select_denom: usize,
 }
 
 /// Commits a page-level [`PageFilterOutcome`] onto `win`, splitting any short-read
 /// tail, narrowing `win.sel`, updating `win.columns[spec.col_idx]` and
-/// view-sharing flags, and recording filter metrics. Returns `Ok(false)` on
-/// [`PageFilterOutcome::Fallback`].
+/// view-sharing flags, and recording filter metrics. Returns `Ok(None)` on
+/// [`PageFilterOutcome::Fallback`] or `Ok(Some((rows_in, rows_out)))` otherwise.
 fn apply_filter_step(
     stats: &mut FilterRecorder,
     state: &mut DecodeState,
@@ -50,11 +58,11 @@ fn apply_filter_step(
     step: PageFilterOutcome,
     rows_scanned_all: bool,
     start: Instant,
-) -> Result<bool> {
+) -> Result<Option<(u64, u64)>> {
     let col_idx = spec.col_idx;
     let want = win.sel.len();
     let (mask, values, peeked) = match step {
-        PageFilterOutcome::Fallback => return Ok(false),
+        PageFilterOutcome::Fallback => return Ok(None),
         PageFilterOutcome::Consumed(mask) => (mask, None, false),
         PageFilterOutcome::Peeked(mask) => (mask, None, true),
         PageFilterOutcome::Selected { mask, values } => (mask, Some(*values), false),
@@ -93,14 +101,22 @@ fn apply_filter_step(
     {
         win.shared_view_columns.push(col_idx);
     }
-    stats.record_window_sample(win, spec.filter_id, rows_in, rows_scanned, start);
-    Ok(true)
+    let rows_out = win.sel.selected_count() as u64;
+    stats.record_window_sample_with_mode(
+        win,
+        spec.filter_id,
+        rows_in,
+        rows_scanned,
+        start,
+        spec.sample_mode,
+    );
+    Ok(Some((rows_in, rows_out)))
 }
 
 /// Runs a single-column filter (compiled predicate or opaque hook) on
 /// `win`, attempting `offload` when the column is flat and undecoded and
 /// falling back to [`DecodeState::prepare_filter_columns`] plus
-/// `match_selected` / `match_dense`.
+/// `match_selected` / `match_dense`. Returns `(rows_in, rows_out)`.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper sharing offload and fallback dispatch for single-column filters"
@@ -121,11 +137,12 @@ pub(super) fn run_single_column_filter(
     ) -> Result<(PageFilterOutcome, bool)>,
     match_selected: impl FnOnce(&IrColumn) -> Result<BitBuf>,
     match_dense: impl FnOnce(&IrColumn, &WindowSelection) -> Result<(BitBuf, bool, u64)>,
-) -> Result<()> {
+) -> Result<(u64, u64)> {
     let cur_pos = win
         .next_filter_pos()
         .expect("running filter has active position");
-    let exclusive_filter_only = state.is_exclusive_filter_only(spec.col_idx, chain, cur_pos);
+    let exclusive_filter_only =
+        spec.allow_exclusive && state.is_exclusive_filter_only(spec.col_idx, chain, cur_pos);
     let flat_undecoded = spec.struct_path.is_empty()
         && win.columns[spec.col_idx].is_undecoded()
         && state.columns[spec.col_idx].nested.is_none();
@@ -135,6 +152,7 @@ pub(super) fn run_single_column_filter(
         let col_ty = &state.columns[spec.col_idx].ir_type;
         let dict_key = spec.allow_dict.then(|| DictCacheKey {
             filter_id: spec.filter_id,
+            sub_id: spec.dict_sub_id,
             target_type: col_ty.clone(),
             generation: spec.dict_generation,
         });
@@ -147,8 +165,10 @@ pub(super) fn run_single_column_filter(
         let decoder = state.stage.flat_decoder_mut(spec.col_idx)?;
         let (step, rows_scanned_all) =
             offload(decoder, col_ty, &win.sel, dict, exclusive_filter_only)?;
-        if apply_filter_step(stats, state, win, &spec, step, rows_scanned_all, start)? {
-            return Ok(());
+        if let Some(counts) =
+            apply_filter_step(stats, state, win, &spec, step, rows_scanned_all, start)?
+        {
+            return Ok(counts);
         }
     }
 
@@ -160,7 +180,7 @@ pub(super) fn run_single_column_filter(
         spec.select_denom,
         pool,
     )? {
-        return Ok(());
+        return Ok((0, 0));
     }
     let rows_in = win.sel.selected_count() as u64;
     let start = Instant::now();
@@ -189,8 +209,16 @@ pub(super) fn run_single_column_filter(
             unreachable!("filter column decoded")
         }
     };
-    stats.record_window_sample(win, spec.filter_id, rows_in, rows_scanned, start);
-    Ok(())
+    let rows_out = win.sel.selected_count() as u64;
+    stats.record_window_sample_with_mode(
+        win,
+        spec.filter_id,
+        rows_in,
+        rows_scanned,
+        start,
+        spec.sample_mode,
+    );
+    Ok((rows_in, rows_out))
 }
 
 /// Runs a compiled single-column predicate (static or dynamic snapshot) on
@@ -214,6 +242,43 @@ pub(super) fn run_compiled_pred_filter(
     compiled: &PhysicalPredicate,
     pool: Option<&mut BufPool>,
 ) -> Result<()> {
+    run_compiled_pred_filter_with_mode(
+        stats,
+        chain,
+        state,
+        win,
+        filter_id,
+        0,
+        dict_generation,
+        col_idx,
+        struct_path,
+        compiled,
+        true,
+        SampleMode::Standalone,
+        pool,
+    )?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper sharing Pred, Dynamic, Conjunction, and prefilter execution"
+)]
+pub(super) fn run_compiled_pred_filter_with_mode(
+    stats: &mut FilterRecorder,
+    chain: &RowGroupFilterPlan,
+    state: &mut DecodeState,
+    win: &mut RowWindow,
+    filter_id: usize,
+    dict_sub_id: usize,
+    dict_generation: u64,
+    col_idx: usize,
+    struct_path: &[usize],
+    compiled: &PhysicalPredicate,
+    allow_exclusive: bool,
+    sample_mode: SampleMode,
+    pool: Option<&mut BufPool>,
+) -> Result<(u64, u64)> {
     let keeps_all = matches!(compiled.kind, PhysicalPredicateKind::AlwaysTrue);
     if keeps_all || matches!(compiled.kind, PhysicalPredicateKind::AlwaysFalse) {
         let rows_in = win.sel.selected_count() as u64;
@@ -224,8 +289,8 @@ pub(super) fn run_compiled_pred_filter(
             state.clear_window_selection(win);
             0
         };
-        stats.record_sample(filter_id, rows_in, rows_out, rows_scanned, 0);
-        return Ok(());
+        stats.record_sample_with_mode(filter_id, rows_in, rows_out, rows_scanned, 0, sample_mode);
+        return Ok((rows_in, rows_out));
     }
 
     let is_null_only = matches!(
@@ -236,11 +301,14 @@ pub(super) fn run_compiled_pred_filter(
         || state.columns[col_idx].ir_type.binary_layout().is_some();
     let spec = ColumnFilterSpec {
         filter_id,
+        dict_sub_id,
         dict_generation,
         col_idx,
         struct_path,
         try_offload: true,
         allow_dict: state.dictionary_pruning && !is_null_only,
+        allow_exclusive,
+        sample_mode,
         exclusive_skip_denom: 0,
         select_denom: if is_var_bytes { 2 } else { 8 },
     };

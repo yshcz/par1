@@ -28,6 +28,12 @@ pub(crate) enum ExprPruneOutcome {
 pub(crate) struct ResidualExpr {
     simplified: BoundExprNode,
     implied_preds: Vec<PhysicalPredicate>,
+    /// Sorted unique physical root slots (`0..num_physical_roots`) still
+    /// referenced by `simplified`.
+    active_physical_roots: Vec<usize>,
+    /// Sorted unique virtual slots (`0..num_virtual`) still referenced by
+    /// `simplified`.
+    active_virtual_slots: Vec<usize>,
 }
 
 impl ResidualExpr {
@@ -42,6 +48,18 @@ impl ResidualExpr {
     #[inline]
     pub(crate) fn simplified(&self) -> &BoundExprNode {
         &self.simplified
+    }
+
+    /// Sorted unique physical root slots still referenced by `simplified`.
+    #[inline]
+    pub(crate) fn active_physical_roots(&self) -> &[usize] {
+        &self.active_physical_roots
+    }
+
+    /// Sorted unique virtual slots still referenced by `simplified`.
+    #[inline]
+    pub(crate) fn active_virtual_slots(&self) -> &[usize] {
+        &self.active_virtual_slots
     }
 }
 
@@ -196,10 +214,17 @@ impl CompiledExpr {
             Implied::Unsat => return Ok(ExprPruneOutcome::Excluded),
             Implied::Constraints(preds) => preds,
         };
+        let (active_physical_roots, active_virtual_slots) = collect_active_slots(
+            &simplified,
+            self.num_physical_roots(),
+            self.num_virtual_slots(),
+        );
 
         Ok(ExprPruneOutcome::Keep(Some(ResidualExpr {
             simplified,
             implied_preds,
+            active_physical_roots,
+            active_virtual_slots,
         })))
     }
 }
@@ -326,4 +351,43 @@ fn specialize_node(root: &BoundExprNode, leaf_truths: &[TruthSet]) -> BoundExprN
 
     debug_assert_eq!(leaf_cursor, leaf_truths.len());
     out.pop().expect("specialize_node produces root").0
+}
+
+fn collect_active_slots(
+    root: &BoundExprNode,
+    num_physical_roots: usize,
+    num_virtual_slots: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut phys_seen = vec![false; num_physical_roots];
+    let mut virt_seen = vec![false; num_virtual_slots];
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            BoundExprNode::Literal(_) => {}
+            BoundExprNode::Not(inner) => stack.push(inner),
+            BoundExprNode::And(children) | BoundExprNode::Or(children) => {
+                stack.extend(children.iter())
+            }
+            BoundExprNode::Leaf(leaf) => match leaf.as_ref() {
+                BoundExprLeaf::Physical { batch_root, .. }
+                | BoundExprLeaf::Group { batch_root, .. } => {
+                    phys_seen[*batch_root] = true;
+                }
+                BoundExprLeaf::Virtual { virtual_slot, .. } => {
+                    virt_seen[*virtual_slot] = true;
+                }
+            },
+        }
+    }
+    let phys = phys_seen
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, used)| used.then_some(i))
+        .collect();
+    let virt = virt_seen
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, used)| used.then_some(i))
+        .collect();
+    (phys, virt)
 }

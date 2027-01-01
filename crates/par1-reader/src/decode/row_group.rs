@@ -224,21 +224,45 @@ impl RowGroupDecoder {
         } else {
             output_columns
         };
+        let active_filter_mask = init
+            .filters
+            .as_ref()
+            .map(|rt| rt.plan.active_filter_column_mask(active_columns));
+        let active_column_mask = active_filter_mask.as_deref().and_then(|fm| {
+            super::filters::RowGroupFilterPlan::active_column_mask_from_filter_mask(
+                fm,
+                output_columns,
+            )
+        });
+        let active_filter_output_cols: Vec<usize> = match active_filter_mask.as_deref() {
+            Some(fm) => (0..output_columns).filter(|&c| fm[c]).collect(),
+            None => Vec::new(),
+        };
+        let is_active = |c: usize| active_column_mask.as_ref().is_none_or(|m| m[c]);
+        let is_output_only_for_rg =
+            |c: usize| c < output_columns && !active_filter_output_cols.contains(&c);
         let active_slice = &init.columns[..active_columns];
-        let has_nested_columns = active_slice.iter().any(|c| c.nested.is_some());
+        let has_nested_columns = active_slice
+            .iter()
+            .enumerate()
+            .any(|(c, col)| is_active(c) && col.nested.is_some());
         let shared_pages = if has_nested_columns && has_residual_filters {
             let mut shared_leaves = Vec::new();
-            for col in active_slice {
-                if col.usage.is_filter_only()
+            for (c, col) in active_slice.iter().enumerate() {
+                if is_active(c)
+                    && col.usage.is_filter_only()
                     && col.nested.is_none()
                     && let Some(leaf) = col.leaves.first()
                 {
                     let leaf_idx = leaf.leaf;
-                    let used_in_nested_output = init.columns[..output_columns].iter().any(|o| {
-                        o.usage.is_output_only()
-                            && o.nested.is_some()
-                            && o.leaves.iter().any(|l| l.leaf == leaf_idx)
-                    });
+                    let used_in_nested_output = init.columns[..output_columns]
+                        .iter()
+                        .enumerate()
+                        .any(|(o_idx, o)| {
+                            is_output_only_for_rg(o_idx)
+                                && o.nested.is_some()
+                                && o.leaves.iter().any(|l| l.leaf == leaf_idx)
+                        });
                     if used_in_nested_output && !shared_leaves.contains(&leaf_idx) {
                         shared_leaves.push(leaf_idx);
                     }
@@ -251,7 +275,9 @@ impl RowGroupDecoder {
         };
         let weight = active_slice
             .iter()
-            .filter_map(|c| c.nested.as_ref())
+            .enumerate()
+            .filter(|(c, _)| is_active(*c))
+            .filter_map(|(_, c)| c.nested.as_ref())
             .map(|f| f.weight())
             .fold(0, u64::saturating_add);
         let batch_budget =
@@ -302,6 +328,8 @@ impl RowGroupDecoder {
                 window_rows,
                 columns: init.columns,
                 active_columns,
+                active_column_mask,
+                active_filter_output_cols,
                 options: ChunkOptions {
                     max_batch_bytes: Some(init.batch_bytes.max(1)),
                     ..init.options

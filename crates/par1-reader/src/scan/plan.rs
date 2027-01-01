@@ -68,11 +68,18 @@ pub(super) struct LeafFetchPlan {
 /// needed by `active_cols` in `row_group`, reusing any entries in
 /// `prevalidated_offset_indexes` (sorted strictly ascending by leaf index) that
 /// were already checked during page-index pruning.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-RG leaf fetch planner reusing chunk cache and active column masks"
+)]
 pub(super) fn prepare_leaf_plans(
     file: &ParquetFile,
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
     active_cols: &[BoundColumn],
+    output_columns: usize,
+    active_mask: Option<&[bool]>,
+    active_filter_mask: Option<&[bool]>,
     pad_chunks: bool,
     page_index: Option<&dyn PageIndexProvider>,
     mut prevalidated_offset_indexes: Vec<(usize, ValidatedOffsetIndex)>,
@@ -94,12 +101,29 @@ pub(super) fn prepare_leaf_plans(
 
     // Combine per-leaf usage flags across all active columns referencing each leaf.
     let mut leaf_usages: HashMap<usize, ColumnUsage> = HashMap::new();
-    for col in active_cols {
+    for (c, col) in active_cols.iter().enumerate() {
+        if active_mask.is_some_and(|m| !m[c]) {
+            continue;
+        }
+        let col_usage = match active_filter_mask {
+            Some(fm) => {
+                let mut u = if c < output_columns {
+                    ColumnUsage::OUTPUT
+                } else {
+                    ColumnUsage::FILTER
+                };
+                if fm[c] {
+                    u = u.union(ColumnUsage::FILTER);
+                }
+                u
+            }
+            None => ColumnUsage::OUTPUT,
+        };
         for l in &col.leaves {
             leaf_usages
                 .entry(l.leaf)
-                .and_modify(|u| *u = u.union(col.usage))
-                .or_insert(col.usage);
+                .and_modify(|u| *u = u.union(col_usage))
+                .or_insert(col_usage);
         }
     }
 
@@ -107,7 +131,12 @@ pub(super) fn prepare_leaf_plans(
     let mut total: u64 = 0;
     let mut prepared = Vec::with_capacity(leaf_usages.len());
 
-    for column in active_cols.iter().flat_map(|c| &c.leaves) {
+    for column in active_cols
+        .iter()
+        .enumerate()
+        .filter(|(c, _)| active_mask.is_none_or(|m| m[*c]))
+        .flat_map(|(_, c)| &c.leaves)
+    {
         if !seen.insert(column.leaf) {
             continue;
         }
@@ -249,6 +278,8 @@ pub(super) fn compute_window_rows(
     row_group: usize,
     rg_chunks: &mut RowGroupChunkCache,
     active_cols: &[BoundColumn],
+    active_mask: Option<&[bool]>,
+    active_filter_mask: Option<&[bool]>,
     output_columns: usize,
     virtual_columns: Option<&VirtualColumnPlan>,
     filter_only_estimate: bool,
@@ -264,8 +295,17 @@ pub(super) fn compute_window_rows(
         virtual_columns.map_or(0, |v| v.row_bytes() as u64)
     };
     let est_row_bytes =
-        estimate_footer_row_bytes(footer, row_group, rg_chunks, active_cols, |_, col| {
-            !filter_only_estimate || !col.usage.is_output_only()
+        estimate_footer_row_bytes(footer, row_group, rg_chunks, active_cols, |idx, col| {
+            if active_mask.is_some_and(|m| !m[idx]) {
+                return false;
+            }
+            if !filter_only_estimate {
+                return true;
+            }
+            match active_filter_mask {
+                Some(fm) => fm[idx],
+                None => !col.usage.is_output_only(),
+            }
         })?
         .saturating_add(virtual_bytes);
     let upper = if output_columns == 0 && virtual_columns.is_none() {
@@ -324,21 +364,27 @@ pub(super) fn active_column_index_leaves(filters: &FilterRuntime) -> Vec<usize> 
 }
 
 /// Collects unique Parquet leaf indices needed by `columns` (`0..output_columns`
-/// for static RGs, all `columns` for filtered RGs).
+/// for static RGs, or output plus active filter columns for filtered RGs).
 pub(super) fn active_rg_leaves(
     columns: &[BoundColumn],
     output_columns: usize,
-    has_residual_filters: bool,
+    filters: Option<&FilterRuntime>,
 ) -> Vec<usize> {
-    let slice = if has_residual_filters {
-        columns
-    } else {
-        &columns[..output_columns]
+    let mut leaves: Vec<usize> = match filters {
+        Some(rt) => {
+            let active_mask = rt.plan.active_column_mask(columns.len(), output_columns);
+            columns
+                .iter()
+                .enumerate()
+                .filter(|(c, _)| active_mask.as_ref().is_none_or(|m| m[*c]))
+                .flat_map(|(_, col)| col.leaves.iter().map(|l| l.leaf))
+                .collect()
+        }
+        None => columns[..output_columns]
+            .iter()
+            .flat_map(|c| c.leaves.iter().map(|l| l.leaf))
+            .collect(),
     };
-    let mut leaves: Vec<usize> = slice
-        .iter()
-        .flat_map(|c| c.leaves.iter().map(|l| l.leaf))
-        .collect();
     par1_ir::sort::sort_usize(&mut leaves);
     leaves.dedup();
     leaves

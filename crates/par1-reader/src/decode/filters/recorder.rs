@@ -6,6 +6,20 @@ use std::time::Instant;
 use super::super::window::RowWindow;
 use crate::adaptive::{FilterFeedback, FilterMetrics};
 
+/// How one single-column or virtual step folds its timing and row counts into
+/// [`FilterRecorder`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SampleMode {
+    /// Standalone filter program (`Predicate`, `Dynamic`, `Column`,
+    /// `VirtualPredicate`, or single-predicate specialized `Expr`).
+    Standalone,
+    /// One sub-step of a multi-step `CompiledFilter::Expr` (`Conjunction` or
+    /// implied prefilters + residual). Only the first active sub-step adds
+    /// `rows_in`; subsequent steps fold incremental `rows_dropped` and elapsed
+    /// time into the same logical filter entry.
+    SubStep { is_first_sub: bool },
+}
+
 /// Mutable per-filter counters kept separate from
 /// [`RowGroupFilterPlan`](super::plan::RowGroupFilterPlan) so filter
 /// execution can borrow the plan immutably while recording samples.
@@ -67,6 +81,39 @@ impl FilterRecorder {
         }
     }
 
+    /// Folds incremental drops and runtime from a continuation sub-step of a
+    /// multi-step expression filter without inflating `rows_in`.
+    pub(super) fn record_continuation(&mut self, id: usize, rows_dropped: u64, run_nanos: u64) {
+        if let Some(m) = self.metrics.get_mut(id) {
+            m.rows_out = m.rows_out.saturating_sub(rows_dropped);
+            m.run_nanos = m.run_nanos.saturating_add(run_nanos);
+        }
+        if let Some(stat) = self.rg_adaptive.get_mut(id) {
+            stat.add_continuation(rows_dropped, run_nanos);
+        }
+    }
+
+    pub(super) fn record_sample_with_mode(
+        &mut self,
+        id: usize,
+        rows_in: u64,
+        rows_out: u64,
+        rows_scanned: u64,
+        run_nanos: u64,
+        mode: SampleMode,
+    ) {
+        match mode {
+            SampleMode::Standalone | SampleMode::SubStep { is_first_sub: true } => {
+                self.record_sample(id, rows_in, rows_out, rows_scanned, run_nanos);
+            }
+            SampleMode::SubStep {
+                is_first_sub: false,
+            } => {
+                self.record_continuation(id, rows_in.saturating_sub(rows_out), run_nanos);
+            }
+        }
+    }
+
     /// Records the sample of filter `filter_id` once its mask is applied to
     /// `win`: `rows_in` rows were selected before it, `rows_scanned` were
     /// examined, and execution started at `start`.
@@ -78,8 +125,27 @@ impl FilterRecorder {
         rows_scanned: u64,
         start: Instant,
     ) {
+        self.record_window_sample_with_mode(
+            win,
+            filter_id,
+            rows_in,
+            rows_scanned,
+            start,
+            SampleMode::Standalone,
+        );
+    }
+
+    pub(super) fn record_window_sample_with_mode(
+        &mut self,
+        win: &RowWindow,
+        filter_id: usize,
+        rows_in: u64,
+        rows_scanned: u64,
+        start: Instant,
+        mode: SampleMode,
+    ) {
         let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let rows_out = win.sel.selected_count() as u64;
-        self.record_sample(filter_id, rows_in, rows_out, rows_scanned, elapsed);
+        self.record_sample_with_mode(filter_id, rows_in, rows_out, rows_scanned, elapsed, mode);
     }
 }

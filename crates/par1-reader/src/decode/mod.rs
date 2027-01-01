@@ -23,9 +23,9 @@ mod window;
 
 pub(crate) use binding::{BoundColumn, BoundLeaf, ColumnUsage, FilterBinding, RowBudget};
 pub(crate) use demand::{DecodeStep, LeafDemand, ResidencySource, Resident};
-pub(crate) use filters::FilterRuntime;
 #[cfg(test)]
 pub(crate) use filters::cold_filter_keys;
+pub(crate) use filters::{FilterRuntime, RowGroupFilterPlan};
 pub use metrics::ScanMetrics;
 pub(crate) use output::OutputPlan;
 pub(crate) use residency::{ChunkBytes, ChunkInput};
