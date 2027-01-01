@@ -1,24 +1,487 @@
 //! Combines disjunctive (`OR`) predicates on the same column.
 //!
-//! [`merge_or_physical_batch`] and [`merge_or_virtual_batch`] merge same-column
-//! disjuncts in `O(n log n)` time when the resulting predicate preserves the
-//! exact non-null truth set and NULL passability (for example, `x = 1 OR x = 2`
-//! -> `x IN (1, 2)` and `x = 1 OR x IS NULL` -> `x = 1 (null_allowed = true)`).
+//! Provides two operations:
+//! - [`PhysicalPredicate::union_exact`] (and [`merge_or_virtual_batch`])
+//!   merges same-column disjuncts only when the resulting single predicate has
+//!   the exact same non-null truth set and NULL passability (for example,
+//!   `x = 1 OR x = 2` -> `x IN (1, 2)` and `x = 1 OR x IS NULL` ->
+//!   `x = 1 (null_allowed = true)`).
+//! - [`PhysicalPredicate::union_bound`] computes a sound over-approximating single
+//!   predicate (`a(x) || b(x) => bound(x)`) used to extract necessary
+//!   conditions across branches of a compound `OR` for row-group, Bloom, and
+//!   page-index pruning (for example, `(country = 'KR' AND amount >= 100) OR
+//!   (country = 'JP' AND amount >= 200)` yields `country IN ('JP', 'KR')` and
+//!   `amount >= 100`).
 
 use std::cmp::Ordering;
 
 use bytes::Bytes;
+use par1_format::geospatial::BoundingBox;
 use par1_ir::column::Int256;
+use par1_ir::geospatial::GeospatialKind;
 
 use crate::filter::bind::float::{FloatRangeFold, finalize_float_range};
 use crate::filter::predicate::{
-    BytesPredicate, Comparison, FloatOrder, FloatPredicate, FloatValue, OrdPredicate,
-    PhysicalPredicate, PhysicalPredicateKind, PruningCapabilities, TypedPredicate,
+    BytesPredicate, Comparison, FloatOrder, FloatPredicate, FloatValue, MAX_BLOOM_IN_VALUES,
+    OrdPredicate, PhysicalPredicate, PhysicalPredicateKind, PruningCapabilities, TypedPredicate,
     VirtualPredicate, VirtualPredicateKind, for_each_int_pred,
 };
 
 /// Maximum `IN (...)` list length produced by exact same-column OR merging.
 pub(crate) const MAX_MERGED_IN_VALUES: usize = 4_096;
+
+/// Maximum `IN (...)` list length retained by necessary-condition `union_bound`
+/// before widening to a bounding range hull.
+const MAX_BOUND_IN_VALUES: usize = MAX_BLOOM_IN_VALUES;
+
+impl PhysicalPredicate {
+    /// Exact disjunction (`self OR other`) of two predicates on the **same
+    /// leaf** and compatible comparison rules.
+    ///
+    /// Returns `Some(merged)` only when `merged` accepts the exact same set of
+    /// non-null values and has `passes_null() == self.passes_null() ||
+    /// other.passes_null()`. Callers evaluating under three-valued logic must
+    /// track whether the merged condition is two-valued (`merged.passes_null()
+    /// || (self_two_valued && other_two_valued)`).
+    #[inline(never)]
+    pub(crate) fn union_exact(&self, other: &Self) -> Option<Self> {
+        if self.target.leaf != other.target.leaf {
+            return None;
+        }
+        let null_ok = self.passes_null() || other.passes_null();
+        let (a, b) = match (&self.kind, &other.kind) {
+            (PhysicalPredicateKind::AlwaysTrue, _) | (_, PhysicalPredicateKind::AlwaysTrue) => {
+                return Some(Self::terminal(
+                    self.target.clone(),
+                    PhysicalPredicateKind::AlwaysTrue,
+                ));
+            }
+            (PhysicalPredicateKind::AlwaysFalse, _) => return Some(other.clone()),
+            (_, PhysicalPredicateKind::AlwaysFalse) => return Some(self.clone()),
+            (PhysicalPredicateKind::IsNull, PhysicalPredicateKind::IsNull) => {
+                return Some(self.clone());
+            }
+            (PhysicalPredicateKind::IsNull, PhysicalPredicateKind::IsNotNull)
+            | (PhysicalPredicateKind::IsNotNull, PhysicalPredicateKind::IsNull) => {
+                return Some(Self::terminal(
+                    self.target.clone(),
+                    PhysicalPredicateKind::AlwaysTrue,
+                ));
+            }
+            (PhysicalPredicateKind::IsNull, PhysicalPredicateKind::Value { pred, .. }) => {
+                return Some(Self {
+                    target: other.target.clone(),
+                    kind: PhysicalPredicateKind::Value {
+                        pred: pred.clone(),
+                        null_allowed: true,
+                    },
+                    caps: other.caps,
+                });
+            }
+            (PhysicalPredicateKind::Value { pred, .. }, PhysicalPredicateKind::IsNull) => {
+                return Some(Self {
+                    target: self.target.clone(),
+                    kind: PhysicalPredicateKind::Value {
+                        pred: pred.clone(),
+                        null_allowed: true,
+                    },
+                    caps: self.caps,
+                });
+            }
+            (
+                PhysicalPredicateKind::IsNotNull,
+                PhysicalPredicateKind::IsNotNull | PhysicalPredicateKind::Value { .. },
+            )
+            | (PhysicalPredicateKind::Value { .. }, PhysicalPredicateKind::IsNotNull) => {
+                return Some(Self::terminal(
+                    self.target.clone(),
+                    PhysicalPredicateKind::fold_non_null_tautology(null_ok),
+                ));
+            }
+            (
+                PhysicalPredicateKind::Value { pred: a, .. },
+                PhysicalPredicateKind::Value { pred: b, .. },
+            ) => (a, b),
+        };
+
+        let caps = self.caps.intersect(other.caps);
+        let wrap_merge = |merged: Option<UnionMerge<TypedPredicate>>| -> Option<Self> {
+            let pred = match merged? {
+                UnionMerge::Full => {
+                    return Some(Self::terminal(
+                        self.target.clone(),
+                        PhysicalPredicateKind::fold_non_null_tautology(null_ok),
+                    ));
+                }
+                UnionMerge::Pred(p) => p,
+            };
+            let is_range = matches_range_pred(&pred);
+            let bloom = caps.bloom && pred.point_count().is_some() && !pred.has_nan_point();
+            let stats_eq = caps.stats_eq && !is_range;
+            Some(Self {
+                target: self.target.clone(),
+                kind: PhysicalPredicateKind::Value {
+                    pred,
+                    null_allowed: null_ok,
+                },
+                caps: PruningCapabilities {
+                    stats_eq,
+                    bloom,
+                    ..caps
+                },
+            })
+        };
+
+        macro_rules! union_exact_arms {
+            ($(($variant:ident, $ty:ty)),* $(,)?) => {
+                match (a, b) {
+                    (TypedPredicate::Bool(a), TypedPredicate::Bool(b)) => wrap_merge(union_ord_exact_via_i256(
+                        a,
+                        b,
+                        Int256::from_i128(0),
+                        Int256::from_i128(1),
+                        |v| Int256::from_i128(i128::from(v)),
+                        |v| v.low != 0,
+                        TypedPredicate::Bool,
+                        MAX_MERGED_IN_VALUES,
+                    )),
+                    $(
+                        (TypedPredicate::$variant(a), TypedPredicate::$variant(b)) => {
+                            wrap_merge(union_ord_exact_via_i256(
+                                a,
+                                b,
+                                Int256::from_i128(i128::from(<$ty>::MIN)),
+                                Int256::from_i128(i128::from(<$ty>::MAX)),
+                                |v| Int256::from_i128(i128::from(v)),
+                                |v| v.low as $ty,
+                                TypedPredicate::$variant,
+                                MAX_MERGED_IN_VALUES,
+                            ))
+                        }
+                    )*
+                    (TypedPredicate::Date64FromDays(a), TypedPredicate::Date64FromDays(b)) => {
+                        wrap_merge(union_ord_exact_via_i256(
+                            a,
+                            b,
+                            Int256::from_i128(i128::from(i32::MIN)),
+                            Int256::from_i128(i128::from(i32::MAX)),
+                            |v| Int256::from_i128(i128::from(v)),
+                            |v| v.low as i32,
+                            TypedPredicate::Date64FromDays,
+                            MAX_MERGED_IN_VALUES,
+                        ))
+                    }
+                    (TypedPredicate::Decimal128(a), TypedPredicate::Decimal128(b)) => {
+                        wrap_merge(union_ord_exact_via_i256(
+                            a,
+                            b,
+                            Int256::from_i128(i128::MIN),
+                            Int256::from_i128(i128::MAX),
+                            Int256::from_i128,
+                            |v| v.low.cast_signed(),
+                            TypedPredicate::Decimal128,
+                            MAX_MERGED_IN_VALUES,
+                        ))
+                    }
+                    (TypedPredicate::Decimal256(a), TypedPredicate::Decimal256(b)) => wrap_merge(
+                        union_ord_exact_i256(
+                            a,
+                            b,
+                            Int256::MIN,
+                            Int256::MAX,
+                            MAX_MERGED_IN_VALUES,
+                        )
+                        .map(|m| map_union(m, TypedPredicate::Decimal256)),
+                    ),
+                    (TypedPredicate::Float16(a, ma), TypedPredicate::Float16(b, mb)) if ma == mb => {
+                        let mode = *ma;
+                        wrap_merge(
+                            union_float_exact(a, b, mode, MAX_MERGED_IN_VALUES)
+                                .map(|m| map_union(m, |p| TypedPredicate::Float16(p, mode))),
+                        )
+                    }
+                    (TypedPredicate::Float32(a, ma), TypedPredicate::Float32(b, mb)) if ma == mb => {
+                        let mode = *ma;
+                        wrap_merge(
+                            union_float_exact(a, b, mode, MAX_MERGED_IN_VALUES)
+                                .map(|m| map_union(m, |p| TypedPredicate::Float32(p, mode))),
+                        )
+                    }
+                    (TypedPredicate::Float64(a, ma), TypedPredicate::Float64(b, mb)) if ma == mb => {
+                        let mode = *ma;
+                        wrap_merge(
+                            union_float_exact(a, b, mode, MAX_MERGED_IN_VALUES)
+                                .map(|m| map_union(m, |p| TypedPredicate::Float64(p, mode))),
+                        )
+                    }
+                    (
+                        TypedPredicate::Bytes(BytesPredicate::Cmp(a)),
+                        TypedPredicate::Bytes(BytesPredicate::Cmp(b)),
+                    ) => wrap_merge(
+                        union_cmp_exact(
+                            a,
+                            b,
+                            |x, y| x.as_ref().cmp(y.as_ref()),
+                            true,
+                            MAX_MERGED_IN_VALUES,
+                        )
+                        .map(|m| {
+                            map_union(canonicalize_bytes_union(m), |p| {
+                                TypedPredicate::Bytes(BytesPredicate::Cmp(p))
+                            })
+                        }),
+                    ),
+                    (
+                        TypedPredicate::Bytes(BytesPredicate::AsciiCaseInsensitive(a)),
+                        TypedPredicate::Bytes(BytesPredicate::AsciiCaseInsensitive(b)),
+                    ) => wrap_merge(
+                        union_cmp_exact(
+                            a,
+                            b,
+                            |x, y| x.as_ref().cmp(y.as_ref()),
+                            true,
+                            MAX_MERGED_IN_VALUES,
+                        )
+                        .map(|m| {
+                            map_union(canonicalize_bytes_union(m), |p| {
+                                TypedPredicate::Bytes(BytesPredicate::AsciiCaseInsensitive(p))
+                            })
+                        }),
+                    ),
+                    (
+                        TypedPredicate::Bytes(BytesPredicate::StartsWith(pa)),
+                        TypedPredicate::Bytes(BytesPredicate::StartsWith(pb)),
+                    ) => {
+                        if pa.is_empty() || pb.is_empty() {
+                            wrap_merge(Some(UnionMerge::Full))
+                        } else if pa.starts_with(pb) {
+                            wrap_merge(Some(UnionMerge::Pred(TypedPredicate::Bytes(
+                                BytesPredicate::StartsWith(pb.clone()),
+                            ))))
+                        } else if pb.starts_with(pa) {
+                            wrap_merge(Some(UnionMerge::Pred(TypedPredicate::Bytes(
+                                BytesPredicate::StartsWith(pa.clone()),
+                            ))))
+                        } else {
+                            None
+                        }
+                    }
+                    (TypedPredicate::Bytes(ba), TypedPredicate::Bytes(bb)) if ba == bb => {
+                        wrap_merge(Some(UnionMerge::Pred(TypedPredicate::Bytes(ba.clone()))))
+                    }
+                    _ => None,
+                }
+            };
+        }
+
+        for_each_int_pred!(union_exact_arms)
+    }
+
+    /// Sound over-approximating disjunction (`self(x) || other(x) => bound(x)`)
+    /// on the **same leaf** for extracting pruning-only necessary conditions
+    /// across `OR` branches.
+    ///
+    /// Returns `None` when no useful pruning bound exists (for example,
+    /// `AlwaysTrue`, incompatible comparison rules, or unbounded hull with
+    /// `null_allowed = true`).
+    #[inline(never)]
+    pub(crate) fn union_bound(&self, other: &Self) -> Option<Self> {
+        if self.target.leaf != other.target.leaf {
+            return None;
+        }
+        // Prefer an exact merge whenever it fits the compact pruning budget.
+        if let Some(exact) = self.union_exact(other) {
+            return match &exact.kind {
+                PhysicalPredicateKind::AlwaysTrue => None,
+                PhysicalPredicateKind::Value { pred, .. }
+                    if pred.point_count().is_some_and(|n| n > MAX_BOUND_IN_VALUES) =>
+                {
+                    // Widen oversized IN list to its bounding range hull, falling
+                    // back to `IsNotNull` if the hull covers the full non-null domain.
+                    widen_points_to_hull(&exact).or_else(|| {
+                        (!exact.passes_null()).then(|| {
+                            Self::terminal(self.target.clone(), PhysicalPredicateKind::IsNotNull)
+                        })
+                    })
+                }
+                _ => Some(exact),
+            };
+        }
+
+        let null_ok = self.passes_null() || other.passes_null();
+        let (
+            PhysicalPredicateKind::Value { pred: a, .. },
+            PhysicalPredicateKind::Value { pred: b, .. },
+        ) = (&self.kind, &other.kind)
+        else {
+            return None;
+        };
+
+        let caps = self.caps.intersect(other.caps);
+        let fallback_not_null = || -> Option<Self> {
+            (!null_ok)
+                .then(|| Self::terminal(self.target.clone(), PhysicalPredicateKind::IsNotNull))
+        };
+
+        let finish_hull = |pred: Option<TypedPredicate>, geo_bbox: bool| -> Option<Self> {
+            let Some(pred) = pred else {
+                return fallback_not_null();
+            };
+            let is_range = matches_range_pred(&pred);
+            let bloom = caps.bloom && pred.point_count().is_some() && !pred.has_nan_point();
+            let stats_eq = caps.stats_eq && !is_range && !geo_bbox;
+            Some(Self {
+                target: self.target.clone(),
+                kind: PhysicalPredicateKind::Value {
+                    pred,
+                    null_allowed: null_ok,
+                },
+                caps: PruningCapabilities {
+                    stats_eq,
+                    bloom,
+                    geo_bbox,
+                    ..caps
+                },
+            })
+        };
+
+        macro_rules! union_bound_arms {
+            ($(($variant:ident, $ty:ty)),* $(,)?) => {
+                match (a, b) {
+                    (TypedPredicate::Bool(a), TypedPredicate::Bool(b)) => finish_hull(
+                        hull_ord_via_i256(
+                            a,
+                            b,
+                            Int256::from_i128(0),
+                            Int256::from_i128(1),
+                            |v| Int256::from_i128(i128::from(v)),
+                            |v| v.low != 0,
+                            TypedPredicate::Bool,
+                        ),
+                        false,
+                    ),
+                    $(
+                        (TypedPredicate::$variant(a), TypedPredicate::$variant(b)) => finish_hull(
+                            hull_ord_via_i256(
+                                a,
+                                b,
+                                Int256::from_i128(i128::from(<$ty>::MIN)),
+                                Int256::from_i128(i128::from(<$ty>::MAX)),
+                                |v| Int256::from_i128(i128::from(v)),
+                                |v| v.low as $ty,
+                                TypedPredicate::$variant,
+                            ),
+                            false,
+                        ),
+                    )*
+                    (TypedPredicate::Date64FromDays(a), TypedPredicate::Date64FromDays(b)) => finish_hull(
+                        hull_ord_via_i256(
+                            a,
+                            b,
+                            Int256::from_i128(i128::from(i32::MIN)),
+                            Int256::from_i128(i128::from(i32::MAX)),
+                            |v| Int256::from_i128(i128::from(v)),
+                            |v| v.low as i32,
+                            TypedPredicate::Date64FromDays,
+                        ),
+                        false,
+                    ),
+                    (TypedPredicate::Decimal128(a), TypedPredicate::Decimal128(b)) => finish_hull(
+                        hull_ord_via_i256(
+                            a,
+                            b,
+                            Int256::from_i128(i128::MIN),
+                            Int256::from_i128(i128::MAX),
+                            Int256::from_i128,
+                            |v| v.low.cast_signed(),
+                            TypedPredicate::Decimal128,
+                        ),
+                        false,
+                    ),
+                    (TypedPredicate::Decimal256(a), TypedPredicate::Decimal256(b)) => finish_hull(
+                        hull_ord_i256(a, b, Int256::MIN, Int256::MAX).map(TypedPredicate::Decimal256),
+                        false,
+                    ),
+                    (TypedPredicate::Float16(a, ma), TypedPredicate::Float16(b, mb)) if ma == mb => {
+                        let mode = *ma;
+                        finish_hull(
+                            hull_float(a, b, mode).map(|p| TypedPredicate::Float16(p, mode)),
+                            false,
+                        )
+                    }
+                    (TypedPredicate::Float32(a, ma), TypedPredicate::Float32(b, mb)) if ma == mb => {
+                        let mode = *ma;
+                        finish_hull(
+                            hull_float(a, b, mode).map(|p| TypedPredicate::Float32(p, mode)),
+                            false,
+                        )
+                    }
+                    (TypedPredicate::Float64(a, ma), TypedPredicate::Float64(b, mb)) if ma == mb => {
+                        let mode = *ma;
+                        finish_hull(
+                            hull_float(a, b, mode).map(|p| TypedPredicate::Float64(p, mode)),
+                            false,
+                        )
+                    }
+                    (
+                        TypedPredicate::Bytes(BytesPredicate::Cmp(a)),
+                        TypedPredicate::Bytes(BytesPredicate::Cmp(b)),
+                    ) => finish_hull(
+                        hull_cmp_pred(a, b, |x, y| x.as_ref().cmp(y.as_ref()), true)
+                            .and_then(canonicalize_bytes_hull)
+                            .map(|p| TypedPredicate::Bytes(BytesPredicate::Cmp(p))),
+                        false,
+                    ),
+                    (
+                        TypedPredicate::Bytes(BytesPredicate::StartsWith(pa)),
+                        TypedPredicate::Bytes(BytesPredicate::StartsWith(pb)),
+                    ) => {
+                        let common_len = pa
+                            .iter()
+                            .zip(pb.iter())
+                            .take_while(|(x, y)| x == y)
+                            .count();
+                        if common_len > 0 {
+                            finish_hull(
+                                Some(TypedPredicate::Bytes(BytesPredicate::StartsWith(
+                                    Bytes::copy_from_slice(&pa[..common_len]),
+                                ))),
+                                false,
+                            )
+                        } else {
+                            fallback_not_null()
+                        }
+                    }
+                    (
+                        TypedPredicate::Bytes(BytesPredicate::BboxIntersects {
+                            bbox: ba,
+                            kind: GeospatialKind::Geometry,
+                        }),
+                        TypedPredicate::Bytes(BytesPredicate::BboxIntersects {
+                            bbox: bb,
+                            kind: GeospatialKind::Geometry,
+                        }),
+                    ) => {
+                        if let Some(bbox) = union_planar_bbox(ba, bb) {
+                            finish_hull(
+                                Some(TypedPredicate::Bytes(BytesPredicate::BboxIntersects {
+                                    bbox,
+                                    kind: GeospatialKind::Geometry,
+                                })),
+                                caps.geo_bbox,
+                            )
+                        } else {
+                            fallback_not_null()
+                        }
+                    }
+                    _ => fallback_not_null(),
+                }
+            };
+        }
+
+        for_each_int_pred!(union_bound_arms)
+    }
+}
 
 fn matches_range_pred(pred: &TypedPredicate) -> bool {
     macro_rules! check_int {
@@ -43,9 +506,239 @@ fn matches_range_pred(pred: &TypedPredicate) -> bool {
     for_each_int_pred!(check_int)
 }
 
+fn widen_points_to_hull(compiled: &PhysicalPredicate) -> Option<PhysicalPredicate> {
+    let PhysicalPredicateKind::Value { pred, null_allowed } = &compiled.kind else {
+        return None;
+    };
+    fn widen_ord<T: Copy>(p: &OrdPredicate<T>) -> Option<OrdPredicate<T>> {
+        let pts = p.points()?;
+        let (&lo, &hi) = (pts.first()?, pts.last()?);
+        Some(OrdPredicate::Range {
+            lower: Some(lo),
+            upper: Some(hi),
+        })
+    }
+    fn widen_float<F: FloatValue>(
+        p: &FloatPredicate<F>,
+        mode: FloatOrder,
+    ) -> Option<FloatPredicate<F>> {
+        let pts = p.points()?;
+        let (&lo, &hi) = (pts.first()?, pts.last()?);
+        canonical_float_range(Some((lo, true)), Some((hi, true)), mode)
+    }
+    macro_rules! widen_int {
+        ($(($variant:ident, $_ty:ty)),* $(,)?) => {
+            match pred {
+                $(TypedPredicate::$variant(p) => widen_ord(p).map(TypedPredicate::$variant),)*
+                TypedPredicate::Bool(p) => widen_ord(p).map(TypedPredicate::Bool),
+                TypedPredicate::Date64FromDays(p) => widen_ord(p).map(TypedPredicate::Date64FromDays),
+                TypedPredicate::Decimal128(p) => widen_ord(p).map(TypedPredicate::Decimal128),
+                TypedPredicate::Decimal256(p) => widen_ord(p).map(TypedPredicate::Decimal256),
+                TypedPredicate::Float16(p, m) => widen_float(p, *m).map(|r| TypedPredicate::Float16(r, *m)),
+                TypedPredicate::Float32(p, m) => widen_float(p, *m).map(|r| TypedPredicate::Float32(r, *m)),
+                TypedPredicate::Float64(p, m) => widen_float(p, *m).map(|r| TypedPredicate::Float64(r, *m)),
+                TypedPredicate::Bytes(BytesPredicate::Cmp(p)) => p.points().and_then(|pts| {
+                    let (lo, hi) = (pts.first()?.clone(), pts.last()?.clone());
+                    Some(TypedPredicate::Bytes(BytesPredicate::Cmp(Comparison::Range {
+                        lower: Some((lo, true)),
+                        upper: Some((hi, true)),
+                    })))
+                }),
+                _ => None,
+            }
+        };
+    }
+    let widened = for_each_int_pred!(widen_int)?;
+    let is_range = matches_range_pred(&widened);
+    Some(PhysicalPredicate {
+        target: compiled.target.clone(),
+        kind: PhysicalPredicateKind::Value {
+            pred: widened,
+            null_allowed: *null_allowed,
+        },
+        caps: PruningCapabilities {
+            stats_eq: compiled.caps.stats_eq && !is_range,
+            bloom: false,
+            ..compiled.caps
+        },
+    })
+}
+
+fn union_planar_bbox(a: &BoundingBox, b: &BoundingBox) -> Option<BoundingBox> {
+    let finite_box = |bb: &BoundingBox| {
+        bb.xmin().is_finite()
+            && bb.xmax().is_finite()
+            && bb.ymin().is_finite()
+            && bb.ymax().is_finite()
+            && bb.xmin() <= bb.xmax()
+            && bb.ymin() <= bb.ymax()
+    };
+    if !finite_box(a) || !finite_box(b) {
+        return None;
+    }
+    let mut out = BoundingBox::new(
+        a.xmin().min(b.xmin()),
+        a.xmax().max(b.xmax()),
+        a.ymin().min(b.ymin()),
+        a.ymax().max(b.ymax()),
+    );
+    if let (Some((az0, az1)), Some((bz0, bz1))) = (a.z_range(), b.z_range())
+        && az0.is_finite()
+        && az1.is_finite()
+        && bz0.is_finite()
+        && bz1.is_finite()
+        && az0 <= az1
+        && bz0 <= bz1
+    {
+        out = out.with_z_range(az0.min(bz0), az1.max(bz1));
+    }
+    if let (Some((am0, am1)), Some((bm0, bm1))) = (a.m_range(), b.m_range())
+        && am0.is_finite()
+        && am1.is_finite()
+        && bm0.is_finite()
+        && bm1.is_finite()
+        && am0 <= am1
+        && bm0 <= bm1
+    {
+        out = out.with_m_range(am0.min(bm0), am1.max(bm1));
+    }
+    Some(out)
+}
+
 enum UnionMerge<T> {
     Full,
     Pred(T),
+}
+
+fn map_union<A, B>(m: UnionMerge<A>, f: impl FnOnce(A) -> B) -> UnionMerge<B> {
+    match m {
+        UnionMerge::Full => UnionMerge::Full,
+        UnionMerge::Pred(p) => UnionMerge::Pred(f(p)),
+    }
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal typed dispatch matching intersect_ord_via_i256"
+)]
+fn union_ord_exact_via_i256<T: Copy>(
+    a: &OrdPredicate<T>,
+    b: &OrdPredicate<T>,
+    dom_min: Int256,
+    dom_max: Int256,
+    to: fn(T) -> Int256,
+    from: fn(Int256) -> T,
+    wrap: fn(OrdPredicate<T>) -> TypedPredicate,
+    max_in: usize,
+) -> Option<UnionMerge<TypedPredicate>> {
+    let wa = a.map(to);
+    let wb = b.map(to);
+    union_ord_exact_i256(&wa, &wb, dom_min, dom_max, max_in)
+        .map(|m| map_union(m, |p| wrap(p.map(from))))
+}
+
+#[inline(never)]
+fn union_ord_exact_i256(
+    a: &OrdPredicate<Int256>,
+    b: &OrdPredicate<Int256>,
+    dom_min: Int256,
+    dom_max: Int256,
+    max_in: usize,
+) -> Option<UnionMerge<OrdPredicate<Int256>>> {
+    // Handle discrete range adjacency (`x <= 10 OR x >= 11`, `x == 10 OR x >= 11`)
+    // before delegating general set/negation cases to `union_cmp_exact`.
+    let normalize_range = |lo: Int256, hi: Int256| -> UnionMerge<OrdPredicate<Int256>> {
+        if lo <= dom_min && hi >= dom_max {
+            UnionMerge::Full
+        } else if lo == hi {
+            UnionMerge::Pred(OrdPredicate::Eq(lo))
+        } else {
+            UnionMerge::Pred(OrdPredicate::Range {
+                lower: (lo > dom_min).then_some(lo),
+                upper: (hi < dom_max).then_some(hi),
+            })
+        }
+    };
+
+    let merge_discrete_ranges = |la: Option<Int256>,
+                                 ua: Option<Int256>,
+                                 lb: Option<Int256>,
+                                 ub: Option<Int256>|
+     -> Option<UnionMerge<OrdPredicate<Int256>>> {
+        let a_lo = la.unwrap_or(dom_min);
+        let a_hi = ua.unwrap_or(dom_max);
+        let b_lo = lb.unwrap_or(dom_min);
+        let b_hi = ub.unwrap_or(dom_max);
+        let a_meets_b = a_hi >= b_lo || a_hi.checked_next() == Some(b_lo);
+        let b_meets_a = b_hi >= a_lo || b_hi.checked_next() == Some(a_lo);
+        if a_meets_b && b_meets_a {
+            Some(normalize_range(a_lo.min(b_lo), a_hi.max(b_hi)))
+        } else {
+            None
+        }
+    };
+
+    match (a, b) {
+        (
+            OrdPredicate::Range {
+                lower: la,
+                upper: ua,
+            },
+            OrdPredicate::Range {
+                lower: lb,
+                upper: ub,
+            },
+        ) => return merge_discrete_ranges(*la, *ua, *lb, *ub),
+        (OrdPredicate::Eq(x), OrdPredicate::Range { lower, upper })
+        | (OrdPredicate::Range { lower, upper }, OrdPredicate::Eq(x)) => {
+            return merge_discrete_ranges(Some(*x), Some(*x), *lower, *upper);
+        }
+        (OrdPredicate::In(set), OrdPredicate::Range { lower, upper })
+        | (OrdPredicate::Range { lower, upper }, OrdPredicate::In(set)) => {
+            let mut lo = lower.unwrap_or(dom_min);
+            let mut hi = upper.unwrap_or(dom_max);
+            // `set` is strictly ascending: extend `lo` downward in one reverse
+            // pass and `hi` upward in one forward pass; any gap prevents exact merge.
+            let before_lo = set.partition_point(|&v| v < lo);
+            for &v in set[..before_lo].iter().rev() {
+                if v.checked_next() == Some(lo) {
+                    lo = v;
+                } else {
+                    return None;
+                }
+            }
+            let after_hi = set.partition_point(|&v| v <= hi);
+            for &v in &set[after_hi..] {
+                if hi.checked_next() == Some(v) {
+                    hi = v;
+                } else {
+                    return None;
+                }
+            }
+            return Some(normalize_range(lo, hi));
+        }
+        _ => {}
+    }
+
+    let lift = |p: &OrdPredicate<Int256>| match p {
+        Comparison::Range { lower, upper } => Comparison::Range {
+            lower: lower.filter(|&v| v > dom_min).map(|v| (v, true)),
+            upper: upper.filter(|&v| v < dom_max).map(|v| (v, true)),
+        },
+        other => other.map_with(|&v| v, |&v| (v, true)),
+    };
+    let wa = lift(a);
+    let wb = lift(b);
+    union_cmp_exact(&wa, &wb, Int256::cmp, true, max_in).map(|m| match m {
+        UnionMerge::Full => UnionMerge::Full,
+        UnionMerge::Pred(Comparison::In(ref set))
+            if is_full_discrete_set(set, dom_min, dom_max) =>
+        {
+            UnionMerge::Full
+        }
+        UnionMerge::Pred(p) => UnionMerge::Pred(p.map_with(|&v| v, |&(v, _)| v)),
+    })
 }
 
 pub(super) fn is_full_discrete_set(set: &[Int256], dom_min: Int256, dom_max: Int256) -> bool {
@@ -71,6 +764,49 @@ fn canonicalize_bytes_union(
         }
         other => other,
     }
+}
+
+fn canonicalize_bytes_hull(
+    p: Comparison<Bytes, (Bytes, bool)>,
+) -> Option<Comparison<Bytes, (Bytes, bool)>> {
+    match p {
+        Comparison::Range {
+            lower: Some((b, true)),
+            upper,
+        } if b.is_empty() => upper.map(|u| Comparison::Range {
+            lower: None,
+            upper: Some(u),
+        }),
+        other => Some(other),
+    }
+}
+
+#[inline(never)]
+fn union_float_exact<F: FloatValue>(
+    a: &FloatPredicate<F>,
+    b: &FloatPredicate<F>,
+    mode: FloatOrder,
+    max_in: usize,
+) -> Option<UnionMerge<FloatPredicate<F>>> {
+    let fold_unbounded_to_full = mode != FloatOrder::Ieee;
+    let merged = union_cmp_exact(
+        a,
+        b,
+        |x, y| x.cmp_mode(*y, mode),
+        fold_unbounded_to_full,
+        max_in,
+    )?;
+    Some(match merged {
+        UnionMerge::Pred(FloatPredicate::Range { lower, upper }) => {
+            let (lower, upper) = strip_extreme_float_bounds(lower, upper, mode);
+            match finalize_float_range(lower, upper, mode) {
+                FloatRangeFold::Empty => unreachable!("union of non-empty ranges is non-empty"),
+                FloatRangeFold::Full => UnionMerge::Full,
+                FloatRangeFold::Pred(p) => UnionMerge::Pred(p),
+            }
+        }
+        other => other,
+    })
 }
 
 fn looser_bound<T: Clone>(
@@ -120,7 +856,304 @@ fn ranges_touch_or_overlap<T>(
     a_reaches_b && b_reaches_a
 }
 
+fn merge_sorted_sets<T: Clone>(
+    sa: &[T],
+    sb: &[T],
+    cmp: &impl Fn(&T, &T) -> Ordering,
+    max_in: usize,
+) -> Option<Vec<T>> {
+    let mut out = Vec::with_capacity((sa.len() + sb.len()).min(max_in));
+    let (mut i, mut j) = (0, 0);
+    while i < sa.len() && j < sb.len() {
+        let next = match cmp(&sa[i], &sb[j]) {
+            Ordering::Less => {
+                let v = &sa[i];
+                i += 1;
+                v
+            }
+            Ordering::Greater => {
+                let v = &sb[j];
+                j += 1;
+                v
+            }
+            Ordering::Equal => {
+                let v = &sa[i];
+                i += 1;
+                j += 1;
+                v
+            }
+        };
+        if out.len() >= max_in {
+            return None;
+        }
+        out.push(next.clone());
+    }
+    for v in &sa[i..] {
+        if out.len() >= max_in {
+            return None;
+        }
+        out.push(v.clone());
+    }
+    for v in &sb[j..] {
+        if out.len() >= max_in {
+            return None;
+        }
+        out.push(v.clone());
+    }
+    Some(out)
+}
+
+fn union_cmp_exact<T: Clone>(
+    a: &Comparison<T, (T, bool)>,
+    b: &Comparison<T, (T, bool)>,
+    cmp: impl Fn(&T, &T) -> Ordering,
+    fold_unbounded_to_full: bool,
+    max_in: usize,
+) -> Option<UnionMerge<Comparison<T, (T, bool)>>> {
+    match (a, b) {
+        (Comparison::Eq(x), Comparison::Eq(y)) => {
+            let merged = merge_sorted_sets(
+                std::slice::from_ref(x),
+                std::slice::from_ref(y),
+                &cmp,
+                max_in,
+            )?;
+            Some(UnionMerge::Pred(
+                Comparison::of_set(merged, false).expect("non-empty set"),
+            ))
+        }
+        (Comparison::Eq(x), Comparison::In(set)) | (Comparison::In(set), Comparison::Eq(x)) => {
+            let merged = merge_sorted_sets(std::slice::from_ref(x), set, &cmp, max_in)?;
+            Some(UnionMerge::Pred(
+                Comparison::of_set(merged, false).expect("non-empty set"),
+            ))
+        }
+        (Comparison::In(sa), Comparison::In(sb)) => {
+            let merged = merge_sorted_sets(sa, sb, &cmp, max_in)?;
+            Some(UnionMerge::Pred(
+                Comparison::of_set(merged, false).expect("non-empty set"),
+            ))
+        }
+        (
+            Comparison::Range {
+                lower: la,
+                upper: ua,
+            },
+            Comparison::Range {
+                lower: lb,
+                upper: ub,
+            },
+        ) => {
+            if !ranges_touch_or_overlap(la.as_ref(), ua.as_ref(), lb.as_ref(), ub.as_ref(), &cmp) {
+                return None;
+            }
+            let lower = looser_bound(la.as_ref(), lb.as_ref(), Ordering::Less, &cmp);
+            let upper = looser_bound(ua.as_ref(), ub.as_ref(), Ordering::Greater, &cmp);
+            if lower.is_none() && upper.is_none() && fold_unbounded_to_full {
+                Some(UnionMerge::Full)
+            } else {
+                Some(UnionMerge::Pred(Comparison::Range { lower, upper }))
+            }
+        }
+        (Comparison::Eq(x), Comparison::Range { lower, upper })
+        | (Comparison::Range { lower, upper }, Comparison::Eq(x)) => {
+            if Comparison::matches_range_by(lower.as_ref(), upper.as_ref(), x, &cmp) {
+                return Some(UnionMerge::Pred(Comparison::Range {
+                    lower: lower.clone(),
+                    upper: upper.clone(),
+                }));
+            }
+            if let Some((l, false)) = lower
+                && cmp(x, l).is_eq()
+            {
+                return Some(UnionMerge::Pred(Comparison::Range {
+                    lower: Some((l.clone(), true)),
+                    upper: upper.clone(),
+                }));
+            }
+            if let Some((u, false)) = upper
+                && cmp(x, u).is_eq()
+            {
+                return Some(UnionMerge::Pred(Comparison::Range {
+                    lower: lower.clone(),
+                    upper: Some((u.clone(), true)),
+                }));
+            }
+            None
+        }
+        (Comparison::In(set), Comparison::Range { lower, upper })
+        | (Comparison::Range { lower, upper }, Comparison::In(set)) => {
+            let mut lo = lower.clone();
+            let mut hi = upper.clone();
+            for x in set {
+                if Comparison::matches_range_by(lo.as_ref(), hi.as_ref(), x, &cmp) {
+                    continue;
+                }
+                if let Some((l, false)) = &lo
+                    && cmp(x, l).is_eq()
+                {
+                    lo = Some((l.clone(), true));
+                    continue;
+                }
+                if let Some((u, false)) = &hi
+                    && cmp(x, u).is_eq()
+                {
+                    hi = Some((u.clone(), true));
+                    continue;
+                }
+                return None;
+            }
+            Some(UnionMerge::Pred(Comparison::Range {
+                lower: lo,
+                upper: hi,
+            }))
+        }
+        (Comparison::NotEq(x), Comparison::NotEq(y)) => Some(if cmp(x, y).is_eq() {
+            UnionMerge::Pred(Comparison::NotEq(x.clone()))
+        } else {
+            UnionMerge::Full
+        }),
+        (Comparison::NotEq(x), Comparison::Eq(y)) | (Comparison::Eq(y), Comparison::NotEq(x)) => {
+            Some(if cmp(x, y).is_eq() {
+                UnionMerge::Full
+            } else {
+                UnionMerge::Pred(Comparison::NotEq(x.clone()))
+            })
+        }
+        (Comparison::NotEq(x), Comparison::In(set))
+        | (Comparison::In(set), Comparison::NotEq(x)) => {
+            Some(if set.binary_search_by(|y| cmp(y, x)).is_ok() {
+                UnionMerge::Full
+            } else {
+                UnionMerge::Pred(Comparison::NotEq(x.clone()))
+            })
+        }
+        (Comparison::NotEq(x), Comparison::Range { lower, upper })
+        | (Comparison::Range { lower, upper }, Comparison::NotEq(x)) => Some(
+            if Comparison::matches_range_by(lower.as_ref(), upper.as_ref(), x, &cmp) {
+                UnionMerge::Full
+            } else {
+                UnionMerge::Pred(Comparison::NotEq(x.clone()))
+            },
+        ),
+        (Comparison::NotIn(sa), Comparison::NotIn(sb)) => {
+            let kept: Vec<T> = sa
+                .iter()
+                .filter(|x| sb.binary_search_by(|y| cmp(y, x)).is_ok())
+                .cloned()
+                .collect();
+            Some(Comparison::of_set(kept, true).map_or(UnionMerge::Full, UnionMerge::Pred))
+        }
+        (Comparison::NotIn(set), Comparison::Eq(x))
+        | (Comparison::Eq(x), Comparison::NotIn(set)) => {
+            let kept: Vec<T> = set.iter().filter(|y| !cmp(y, x).is_eq()).cloned().collect();
+            Some(Comparison::of_set(kept, true).map_or(UnionMerge::Full, UnionMerge::Pred))
+        }
+        (Comparison::NotIn(sa), Comparison::In(sb))
+        | (Comparison::In(sb), Comparison::NotIn(sa)) => {
+            let kept: Vec<T> = sa
+                .iter()
+                .filter(|x| sb.binary_search_by(|y| cmp(y, x)).is_err())
+                .cloned()
+                .collect();
+            Some(Comparison::of_set(kept, true).map_or(UnionMerge::Full, UnionMerge::Pred))
+        }
+        (Comparison::NotIn(set), Comparison::Range { lower, upper })
+        | (Comparison::Range { lower, upper }, Comparison::NotIn(set)) => {
+            let kept: Vec<T> = set
+                .iter()
+                .filter(|&x| !Comparison::matches_range_by(lower.as_ref(), upper.as_ref(), x, &cmp))
+                .cloned()
+                .collect();
+            Some(Comparison::of_set(kept, true).map_or(UnionMerge::Full, UnionMerge::Pred))
+        }
+        (Comparison::NotIn(set), Comparison::NotEq(x))
+        | (Comparison::NotEq(x), Comparison::NotIn(set)) => {
+            Some(if set.binary_search_by(|y| cmp(y, x)).is_ok() {
+                UnionMerge::Pred(Comparison::NotEq(x.clone()))
+            } else {
+                UnionMerge::Full
+            })
+        }
+    }
+}
+
 type BoundPair<T> = (Option<(T, bool)>, Option<(T, bool)>);
+
+fn pred_bounds<T: Clone>(p: &Comparison<T, (T, bool)>) -> Option<BoundPair<T>> {
+    match p {
+        Comparison::Eq(v) => Some((Some((v.clone(), true)), Some((v.clone(), true)))),
+        Comparison::In(set) => {
+            let lo = set.first()?.clone();
+            let hi = set.last()?.clone();
+            Some((Some((lo, true)), Some((hi, true))))
+        }
+        Comparison::Range { lower, upper } => Some((lower.clone(), upper.clone())),
+        Comparison::NotEq(_) | Comparison::NotIn(_) => None,
+    }
+}
+
+fn hull_cmp_pred<T: Clone>(
+    a: &Comparison<T, (T, bool)>,
+    b: &Comparison<T, (T, bool)>,
+    cmp: impl Fn(&T, &T) -> Ordering,
+    drop_unbounded: bool,
+) -> Option<Comparison<T, (T, bool)>> {
+    let (la, ua) = pred_bounds(a)?;
+    let (lb, ub) = pred_bounds(b)?;
+    let lower = looser_bound(la.as_ref(), lb.as_ref(), Ordering::Less, &cmp);
+    let upper = looser_bound(ua.as_ref(), ub.as_ref(), Ordering::Greater, &cmp);
+    if lower.is_none() && upper.is_none() && drop_unbounded {
+        return None;
+    }
+    Some(Comparison::Range { lower, upper })
+}
+
+#[inline(never)]
+fn hull_ord_via_i256<T: Copy>(
+    a: &OrdPredicate<T>,
+    b: &OrdPredicate<T>,
+    dom_min: Int256,
+    dom_max: Int256,
+    to: fn(T) -> Int256,
+    from: fn(Int256) -> T,
+    wrap: fn(OrdPredicate<T>) -> TypedPredicate,
+) -> Option<TypedPredicate> {
+    let wa = a.map(to);
+    let wb = b.map(to);
+    hull_ord_i256(&wa, &wb, dom_min, dom_max).map(|p| wrap(p.map(from)))
+}
+
+#[inline(never)]
+fn hull_ord_i256(
+    a: &OrdPredicate<Int256>,
+    b: &OrdPredicate<Int256>,
+    dom_min: Int256,
+    dom_max: Int256,
+) -> Option<OrdPredicate<Int256>> {
+    let lift = |p: &OrdPredicate<Int256>| match p {
+        Comparison::Range { lower, upper } => Comparison::Range {
+            lower: lower.filter(|&v| v > dom_min).map(|v| (v, true)),
+            upper: upper.filter(|&v| v < dom_max).map(|v| (v, true)),
+        },
+        other => other.map_with(|&v| v, |&v| (v, true)),
+    };
+    let wa = lift(a);
+    let wb = lift(b);
+    let hull = hull_cmp_pred(&wa, &wb, Int256::cmp, true)?.map_with(|&v| v, |&(v, _)| v);
+    match hull {
+        OrdPredicate::Range { lower, upper } => {
+            let lower = lower.filter(|&v| v > dom_min);
+            let upper = upper.filter(|&v| v < dom_max);
+            if lower.is_none() && upper.is_none() {
+                None
+            } else {
+                Some(OrdPredicate::Range { lower, upper })
+            }
+        }
+        other => Some(other),
+    }
+}
 
 fn strip_extreme_float_bounds<F: FloatValue>(
     lower: Option<(F, bool)>,
@@ -161,6 +1194,32 @@ fn strip_extreme_float_bounds<F: FloatValue>(
         other => other,
     };
     (lower, upper)
+}
+
+fn canonical_float_range<F: FloatValue>(
+    lower: Option<(F, bool)>,
+    upper: Option<(F, bool)>,
+    mode: FloatOrder,
+) -> Option<FloatPredicate<F>> {
+    let (lower, upper) = strip_extreme_float_bounds(lower, upper, mode);
+    match finalize_float_range(lower, upper, mode) {
+        FloatRangeFold::Empty | FloatRangeFold::Full => None,
+        FloatRangeFold::Pred(p) => Some(p),
+    }
+}
+
+#[inline(never)]
+fn hull_float<F: FloatValue>(
+    a: &FloatPredicate<F>,
+    b: &FloatPredicate<F>,
+    mode: FloatOrder,
+) -> Option<FloatPredicate<F>> {
+    let drop_unbounded = mode != FloatOrder::Ieee;
+    let hull = hull_cmp_pred(a, b, |x, y| x.cmp_mode(*y, mode), drop_unbounded)?;
+    match hull {
+        FloatPredicate::Range { lower, upper } => canonical_float_range(lower, upper, mode),
+        other => Some(other),
+    }
 }
 
 /// One physical leaf disjunct entering batch same-leaf `OR` merging.
@@ -1134,5 +2193,565 @@ fn merge_bytes_cmp_batch(
             }
             BatchCmpResult::Preds(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use par1_format::geospatial::BoundingBox;
+    use par1_format::schema::{SchemaDescriptor, SchemaType};
+    use par1_format::types::{LogicalType, PhysicalType, Repetition};
+    use par1_ir::pred::{
+        Collation, FloatComparison, PredicateSemantics, ScalarValue, ValuePredicate,
+    };
+    use par1_ir::schema::read::{ReadSchemaOptions, parquet_to_schema};
+
+    use super::*;
+    use crate::filter::bind::target::compile_pred_with_semantics;
+    use crate::filter::bind::target::resolve_target;
+    use crate::filter::col;
+    use crate::filter::predicate::CompileContext;
+
+    fn make_schema(
+        fields: Vec<SchemaType>,
+    ) -> (SchemaDescriptor, par1_ir::schema::read::SchemaMapping) {
+        let root = SchemaType::group_builder("schema")
+            .with_fields(fields)
+            .build()
+            .unwrap();
+        let descr = SchemaDescriptor::new(root);
+        let mapping = parquet_to_schema(&descr, None, &ReadSchemaOptions::default(), None).unwrap();
+        (descr, mapping)
+    }
+
+    fn prim(name: &str, phys: PhysicalType, logical: Option<LogicalType>) -> SchemaType {
+        let mut b = SchemaType::primitive_builder(name, phys).with_repetition(Repetition::OPTIONAL);
+        if let Some(l) = logical {
+            b = b.with_logical_type(l);
+        }
+        SchemaType::Primitive(Arc::new(b.build().unwrap()))
+    }
+
+    #[test]
+    fn union_exact_merges_points_nulls_ranges_and_respects_semantics() {
+        let (descr, mapping) = make_schema(vec![
+            prim("x", PhysicalType::INT32, None),
+            prim("s", PhysicalType::BYTE_ARRAY, Some(LogicalType::String)),
+            prim("f", PhysicalType::DOUBLE, None),
+        ]);
+        let ctl = CompileContext {
+            parquet_schema: &descr,
+            mapping: &mapping,
+            virtual_columns: &[],
+            utf8_replace: false,
+            semantics: PredicateSemantics::new(),
+        };
+        let tx = resolve_target(&ctl, &col("x")).unwrap();
+        let ts = resolve_target(&ctl, &col("s")).unwrap();
+        let tf = resolve_target(&ctl, &col("f")).unwrap();
+        let sem = PredicateSemantics::new();
+
+        // Eq OR Eq -> In, preserving Bloom caps.
+        let eq1 = compile_pred_with_semantics(
+            &tx,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Eq(ScalarValue::Int32(1)),
+            false,
+        )
+        .unwrap();
+        let eq2 = compile_pred_with_semantics(
+            &tx,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Eq(ScalarValue::Int32(2)),
+            false,
+        )
+        .unwrap();
+        let u12 = eq1.union_exact(&eq2).unwrap();
+        assert_eq!(
+            u12.kind,
+            PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Int32(OrdPredicate::In(vec![1, 2])),
+                null_allowed: false,
+            }
+        );
+        assert!(u12.caps.bloom);
+        assert!(u12.caps.stats_eq);
+
+        // IsNull OR Eq -> Eq with null_allowed = true, preserving caps.
+        let is_null = compile_pred_with_semantics(
+            &tx,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::IsNull,
+            false,
+        )
+        .unwrap();
+        let u_null = is_null.union_exact(&eq1).unwrap();
+        assert_eq!(
+            u_null.kind,
+            PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Int32(OrdPredicate::Eq(1)),
+                null_allowed: true,
+            }
+        );
+        assert!(u_null.caps.stats_eq);
+
+        // Discrete adjacent ranges: x <= 10 OR x >= 11 -> IsNotNull (full non-null domain).
+        let le10 = compile_pred_with_semantics(
+            &tx,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Range {
+                lower: None,
+                upper: Some((ScalarValue::Int32(10), true)),
+            },
+            false,
+        )
+        .unwrap();
+        let ge11 = compile_pred_with_semantics(
+            &tx,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Int32(11), true)),
+                upper: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            le10.union_exact(&ge11).unwrap().kind,
+            PhysicalPredicateKind::IsNotNull
+        );
+
+        // Disjoint ranges do not merge exactly, but union_bound forms a hull.
+        let r1 = compile_pred_with_semantics(
+            &tx,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Int32(10), true)),
+                upper: Some((ScalarValue::Int32(20), true)),
+            },
+            false,
+        )
+        .unwrap();
+        let r2 = compile_pred_with_semantics(
+            &tx,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Int32(30), true)),
+                upper: Some((ScalarValue::Int32(40), true)),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(r1.union_exact(&r2).is_none());
+        assert_eq!(
+            r1.union_bound(&r2).unwrap().kind,
+            PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Int32(OrdPredicate::Range {
+                    lower: Some(10),
+                    upper: Some(40),
+                }),
+                null_allowed: false,
+            }
+        );
+
+        // Different string comparison modes must never merge.
+        let s_bin = compile_pred_with_semantics(
+            &ts,
+            descr.column(1),
+            false,
+            sem.with_collation(Collation::Binary),
+            &ValuePredicate::Eq(ScalarValue::from("kr")),
+            false,
+        )
+        .unwrap();
+        let s_ci = compile_pred_with_semantics(
+            &ts,
+            descr.column(1),
+            false,
+            sem.with_collation(Collation::AsciiCaseInsensitive),
+            &ValuePredicate::Eq(ScalarValue::from("JP")),
+            false,
+        )
+        .unwrap();
+        assert!(s_bin.union_exact(&s_ci).is_none());
+
+        // IEEE float: x < 1.0 OR x >= 1.0 remains unbounded Range (never Full) because NaN fails.
+        let f_lt = compile_pred_with_semantics(
+            &tf,
+            descr.column(2),
+            false,
+            sem.with_float_comparison(FloatComparison::Ieee),
+            &ValuePredicate::Range {
+                lower: None,
+                upper: Some((ScalarValue::Float64(1.0), false)),
+            },
+            false,
+        )
+        .unwrap();
+        let f_ge = compile_pred_with_semantics(
+            &tf,
+            descr.column(2),
+            false,
+            sem.with_float_comparison(FloatComparison::Ieee),
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Float64(1.0), true)),
+                upper: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            f_lt.union_exact(&f_ge).unwrap().kind,
+            PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Float64(
+                    FloatPredicate::Range {
+                        lower: None,
+                        upper: None,
+                    },
+                    FloatOrder::Ieee,
+                ),
+                null_allowed: false,
+            }
+        );
+
+        // NanGreatest float: x < 1.0 OR x >= 1.0 covers NaN too -> folds to IsNotNull.
+        let f_lt_ng = compile_pred_with_semantics(
+            &tf,
+            descr.column(2),
+            false,
+            sem.with_float_comparison(FloatComparison::NanGreatest),
+            &ValuePredicate::Range {
+                lower: None,
+                upper: Some((ScalarValue::Float64(1.0), false)),
+            },
+            false,
+        )
+        .unwrap();
+        let f_ge_ng = compile_pred_with_semantics(
+            &tf,
+            descr.column(2),
+            false,
+            sem.with_float_comparison(FloatComparison::NanGreatest),
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Float64(1.0), true)),
+                upper: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            f_lt_ng.union_exact(&f_ge_ng).unwrap().kind,
+            PhysicalPredicateKind::IsNotNull
+        );
+
+        // StartsWith longest common prefix in union_bound.
+        let sw1 = compile_pred_with_semantics(
+            &ts,
+            descr.column(1),
+            false,
+            sem,
+            &ValuePredicate::StartsWith(Bytes::from_static(b"order_kr")),
+            false,
+        )
+        .unwrap();
+        let sw2 = compile_pred_with_semantics(
+            &ts,
+            descr.column(1),
+            false,
+            sem,
+            &ValuePredicate::StartsWith(Bytes::from_static(b"order_jp")),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            sw1.union_bound(&sw2).unwrap().kind,
+            PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Bytes(BytesPredicate::StartsWith(Bytes::from_static(
+                    b"order_"
+                ))),
+                null_allowed: false,
+            }
+        );
+
+        // Planar bbox union helper.
+        let b1 = BoundingBox::new(0.0, 5.0, 1.0, 2.0).with_z_range(0.0, 10.0);
+        let b2 = BoundingBox::new(3.0, 8.0, -1.0, 4.0);
+        assert_eq!(
+            union_planar_bbox(&b1, &b2),
+            Some(BoundingBox::new(0.0, 8.0, -1.0, 4.0))
+        );
+    }
+
+    #[test]
+    fn union_canonicalization_and_linear_in_range_merge() {
+        let (descr, mapping) = make_schema(vec![
+            prim("flag", PhysicalType::BOOLEAN, None),
+            prim(
+                "tiny",
+                PhysicalType::INT32,
+                Some(LogicalType::Integer(par1_format::types::IntType {
+                    bit_width: 8,
+                    is_signed: true,
+                })),
+            ),
+            prim("x", PhysicalType::INT32, None),
+            prim("f", PhysicalType::DOUBLE, None),
+            prim("s", PhysicalType::BYTE_ARRAY, Some(LogicalType::String)),
+        ]);
+        let ctl = CompileContext {
+            parquet_schema: &descr,
+            mapping: &mapping,
+            virtual_columns: &[],
+            utf8_replace: false,
+            semantics: PredicateSemantics::new(),
+        };
+        let tflag = resolve_target(&ctl, &col("flag")).unwrap();
+        let ttiny = resolve_target(&ctl, &col("tiny")).unwrap();
+        let tx = resolve_target(&ctl, &col("x")).unwrap();
+        let tf = resolve_target(&ctl, &col("f")).unwrap();
+        let ts = resolve_target(&ctl, &col("s")).unwrap();
+        let sem = PredicateSemantics::new();
+
+        // Bool: `flag = false OR flag = true` folds to `IsNotNull` (and with `.or_null()` -> `AlwaysTrue`).
+        let b_false = compile_pred_with_semantics(
+            &tflag,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Eq(ScalarValue::Bool(false)),
+            false,
+        )
+        .unwrap();
+        let b_true = compile_pred_with_semantics(
+            &tflag,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Eq(ScalarValue::Bool(true)),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            b_false.union_exact(&b_true).unwrap().kind,
+            PhysicalPredicateKind::IsNotNull
+        );
+        let b_true_null = compile_pred_with_semantics(
+            &tflag,
+            descr.column(0),
+            false,
+            sem,
+            &ValuePredicate::Eq(ScalarValue::Bool(true)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            b_false.union_exact(&b_true_null).unwrap().kind,
+            PhysicalPredicateKind::AlwaysTrue
+        );
+
+        // `hull_ord_i256`: `tiny = -128 OR tiny BETWEEN 100 AND 127` has hull `[-128, 127]`,
+        // which covers the full i8 domain and strips to `IsNotNull`.
+        let t_min = compile_pred_with_semantics(
+            &ttiny,
+            descr.column(1),
+            false,
+            sem,
+            &ValuePredicate::Eq(ScalarValue::Int32(i32::from(i8::MIN))),
+            false,
+        )
+        .unwrap();
+        let t_hi = compile_pred_with_semantics(
+            &ttiny,
+            descr.column(1),
+            false,
+            sem,
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Int32(100), true)),
+                upper: Some((ScalarValue::Int32(i32::from(i8::MAX)), true)),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            t_min.union_bound(&t_hi).unwrap().kind,
+            PhysicalPredicateKind::IsNotNull
+        );
+
+        // Linear `In(0..4096) OR Range(>= 4096)` merges into `Range { lower: Some(0), upper: None }`.
+        let set: Arc<[ScalarValue]> = (0_i32..4096).map(ScalarValue::Int32).collect();
+        let in_4096 = compile_pred_with_semantics(
+            &tx,
+            descr.column(2),
+            false,
+            sem,
+            &ValuePredicate::In(set),
+            false,
+        )
+        .unwrap();
+        let ge_4096 = compile_pred_with_semantics(
+            &tx,
+            descr.column(2),
+            false,
+            sem,
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Int32(4096), true)),
+                upper: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            in_4096.union_exact(&ge_4096).unwrap().kind,
+            PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Int32(OrdPredicate::Range {
+                    lower: Some(0),
+                    upper: None,
+                }),
+                null_allowed: false,
+            }
+        );
+
+        // Float extreme bounds: `f = -inf OR f > -inf` drops redundant `-inf` lower bound.
+        let eq_neg_inf = compile_pred_with_semantics(
+            &tf,
+            descr.column(3),
+            false,
+            sem,
+            &ValuePredicate::Eq(ScalarValue::Float64(f64::NEG_INFINITY)),
+            false,
+        )
+        .unwrap();
+        let gt_neg_inf = compile_pred_with_semantics(
+            &tf,
+            descr.column(3),
+            false,
+            sem,
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Float64(f64::NEG_INFINITY), false)),
+                upper: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            eq_neg_inf.union_exact(&gt_neg_inf).unwrap().kind,
+            PhysicalPredicateKind::Value {
+                pred: TypedPredicate::Float64(
+                    FloatPredicate::Range {
+                        lower: None,
+                        upper: None,
+                    },
+                    FloatOrder::Ieee,
+                ),
+                null_allowed: false,
+            }
+        );
+        let ng_sem = sem.with_float_comparison(FloatComparison::NanGreatest);
+        let eq_neg_inf_ng = compile_pred_with_semantics(
+            &tf,
+            descr.column(3),
+            false,
+            ng_sem,
+            &ValuePredicate::Eq(ScalarValue::Float64(f64::NEG_INFINITY)),
+            false,
+        )
+        .unwrap();
+        let gt_neg_inf_ng = compile_pred_with_semantics(
+            &tf,
+            descr.column(3),
+            false,
+            ng_sem,
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::Float64(f64::NEG_INFINITY), false)),
+                upper: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            eq_neg_inf_ng.union_exact(&gt_neg_inf_ng).unwrap().kind,
+            PhysicalPredicateKind::IsNotNull
+        );
+
+        // `widen_points_to_hull`: NanGreatest >100 points spanning [-inf, +inf] widens to
+        // `NotEq(CANONICAL_NAN)` and preserves `caps.stats_eq`.
+        let mut pts: Vec<ScalarValue> = (0..101).map(|i| ScalarValue::Float64(i as f64)).collect();
+        pts[0] = ScalarValue::Float64(f64::NEG_INFINITY);
+        pts[100] = ScalarValue::Float64(f64::INFINITY);
+        let p_lo = compile_pred_with_semantics(
+            &tf,
+            descr.column(3),
+            false,
+            ng_sem,
+            &ValuePredicate::In(Arc::from(&pts[..51])),
+            false,
+        )
+        .unwrap();
+        let p_hi = compile_pred_with_semantics(
+            &tf,
+            descr.column(3),
+            false,
+            ng_sem,
+            &ValuePredicate::In(Arc::from(&pts[51..])),
+            false,
+        )
+        .unwrap();
+        let bound = p_lo.union_bound(&p_hi).unwrap();
+        assert!(
+            matches!(
+                bound.kind,
+                PhysicalPredicateKind::Value {
+                    pred: TypedPredicate::Float64(FloatPredicate::NotEq(v), FloatOrder::NanGreatest),
+                    ..
+                } if v.is_nan()
+            ),
+            "expected NotEq(NaN), got {:?}",
+            bound.kind
+        );
+        assert!(bound.caps.stats_eq);
+
+        // Bytes: `s = "" OR s > ""` drops lower bound `("", true)` -> `IsNotNull`.
+        let eq_empty = compile_pred_with_semantics(
+            &ts,
+            descr.column(4),
+            false,
+            sem,
+            &ValuePredicate::Eq(ScalarValue::from("")),
+            false,
+        )
+        .unwrap();
+        let gt_empty = compile_pred_with_semantics(
+            &ts,
+            descr.column(4),
+            false,
+            sem,
+            &ValuePredicate::Range {
+                lower: Some((ScalarValue::from(""), false)),
+                upper: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            eq_empty.union_exact(&gt_empty).unwrap().kind,
+            PhysicalPredicateKind::IsNotNull
+        );
     }
 }
