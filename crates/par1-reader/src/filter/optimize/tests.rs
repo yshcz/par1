@@ -736,3 +736,182 @@ fn constant_folding_is_independent_of_operand_order_and_reads_zero_bytes() {
         );
     }
 }
+#[test]
+fn same_column_or_and_invertible_not_push_down_to_native_predicates() {
+    let (bytes, file) = make_sample_fixture();
+
+    // Same-column equality OR merges into a single native `In` predicate.
+    let eq_or = col("score").eq(50_i32).or(col("score").eq(95_i32));
+    let plan = compile_plan(&file, &[eq_or.clone().into()]).unwrap();
+    assert_eq!(plan.filters().len(), 1);
+    assert!(matches!(
+        plan.filters()[0],
+        CompiledFilter::Predicate { .. }
+    ));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(eq_or)),
+        vec![1, 3]
+    );
+
+    // Same-column `x == 50 OR x IS NULL` merges into a single `Eq(..., null_allowed = true)`.
+    let eq_or_null = col("score").eq(50_i32).or(col("score").is_null());
+    let plan_null = compile_plan(&file, &[eq_or_null.clone().into()]).unwrap();
+    assert_eq!(plan_null.filters().len(), 1);
+    assert!(matches!(
+        plan_null.filters()[0],
+        CompiledFilter::Predicate { .. }
+    ));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(eq_or_null)),
+        vec![2, 3, 5]
+    );
+
+    // Discrete adjacent ranges merge to `IsNotNull`, preserving 3VL UNKNOWN under NOT.
+    let adjacent = col("score").le(10_i32).or(col("score").ge(11_i32));
+    let plan_adj = compile_plan(&file, &[adjacent.clone().into()]).unwrap();
+    assert_eq!(plan_adj.filters().len(), 1);
+    assert!(matches!(
+        plan_adj.filters()[0],
+        CompiledFilter::Predicate { .. }
+    ));
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new().with_filter(adjacent.clone())
+        ),
+        vec![1, 3, 4]
+    );
+    // `NOT(score <= 10 OR score >= 11)`: non-null rows are FALSE, NULL rows remain UNKNOWN.
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(!adjacent)),
+        Vec::<i64>::new()
+    );
+    // `NOT(score == 50 OR score IS NULL)`: NULL rows are TRUE -> NOT(TRUE) = FALSE; 80 and 95 pass.
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new().with_filter(!(col("score").eq(50_i32).or(col("score").is_null()))),
+        ),
+        vec![1, 4]
+    );
+
+    // Invertible integer NOT pushes down directly to a native `Pred`.
+    let not_int = !col("score").ge(80_i32);
+    let plan_not_int = compile_plan(&file, &[not_int.clone().into()]).unwrap();
+    assert_eq!(plan_not_int.filters().len(), 1);
+    assert!(matches!(
+        plan_not_int.filters()[0],
+        CompiledFilter::Predicate { .. }
+    ));
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(not_int)),
+        vec![3]
+    );
+
+    // IEEE float NOT(Range) must NOT invert into `<` because NaN fails `>= 5.0`
+    // (making NOT(NaN >= 5.0) = TRUE) whereas NaN also fails `< 5.0`.
+    let not_ieee = !col("metric").ge(5.0_f64);
+    let plan_ieee = compile_plan(&file, &[not_ieee.clone().into()]).unwrap();
+    assert_eq!(plan_ieee.filters().len(), 1);
+    assert!(matches!(
+        plan_ieee.filters()[0],
+        CompiledFilter::Expr { .. }
+    ));
+    // Rows: 0 (1.0), 1 (NaN -> TRUE!), 2 (5.0 -> FALSE), 3 (NULL -> UNKNOWN), 4 (10.0 -> FALSE).
+    assert_eq!(
+        read_ids(&bytes, &file, ScanOptions::new().with_filter(not_ieee)),
+        vec![1, 2]
+    );
+
+    // Under NanGreatest (total order), NOT(Range) pushes down cleanly to native `Pred`,
+    // and NaN >= 5.0 is TRUE so NOT(NaN >= 5.0) is FALSE (only 1.0 survives).
+    let not_nan_greatest = !col("metric")
+        .ge(5.0_f64)
+        .with_float_comparison(FloatComparison::NanGreatest);
+    let plan_ng = compile_plan(&file, &[not_nan_greatest.clone().into()]).unwrap();
+    assert_eq!(plan_ng.filters().len(), 1);
+    assert!(matches!(
+        plan_ng.filters()[0],
+        CompiledFilter::Predicate { .. }
+    ));
+    assert_eq!(
+        read_ids(
+            &bytes,
+            &file,
+            ScanOptions::new().with_filter(not_nan_greatest),
+        ),
+        vec![1]
+    );
+
+    // Same-target virtual OR pushes down to a single native `VirtualPredicate`.
+    let virt_or = crate::filter::row_group_index()
+        .eq(0_i64)
+        .or(crate::filter::row_group_index().eq(2_i64));
+    let plan_virt = compile_plan(&file, &[virt_or.into()]).unwrap();
+    assert_eq!(plan_virt.filters().len(), 1);
+    assert!(matches!(
+        plan_virt.filters()[0],
+        CompiledFilter::VirtualPredicate { .. }
+    ));
+}
+
+#[test]
+fn large_or_disjunctions_and_in_range_merge_without_quadratic_blowup() {
+    let (_bytes, file) = make_sample_fixture();
+    let ctl = CompileContext {
+        parquet_schema: file.parquet_schema(),
+        mapping: file.leaf_mapping().mapping(),
+        virtual_columns: &[],
+        utf8_replace: false,
+        semantics: PredicateSemantics::new(),
+    };
+
+    // 4,096 Eq OR disjuncts collapse into a single CompiledFilter::Predicate(In(..)).
+    let eq_or = FilterExpr::any((0_i64..4_096).map(|v| col("id").eq(v)));
+    let plan_eq = ScanFilterPlan::compile(&ctl, &[eq_or.into()], FilterOrder::Adaptive).unwrap();
+    assert_eq!(plan_eq.filters().len(), 1);
+    assert!(matches!(
+        plan_eq.filters()[0],
+        CompiledFilter::Predicate { .. }
+    ));
+
+    // 4,096 disjoint Range OR disjuncts compile quickly without merging.
+    let disjoint_ranges =
+        FilterExpr::any((0_i64..4_096).map(|v| col("id").between(v * 3, v * 3 + 1)));
+    let plan_ranges =
+        ScanFilterPlan::compile(&ctl, &[disjoint_ranges.into()], FilterOrder::Adaptive).unwrap();
+    assert_eq!(plan_ranges.filters().len(), 1);
+
+    // Adjacent ranges bridged by a single point (`id <= 5 OR id = 6 OR id >= 7`) fold to IsNotNull.
+    let bridged = col("id")
+        .le(5_i64)
+        .or(col("id").eq(6_i64))
+        .or(col("id").ge(7_i64));
+    let plan_bridged =
+        ScanFilterPlan::compile(&ctl, &[bridged.into()], FilterOrder::Adaptive).unwrap();
+    assert_eq!(plan_bridged.filters().len(), 1);
+    assert!(matches!(
+        &plan_bridged.filters()[0],
+        CompiledFilter::Predicate { pred, .. } if matches!(pred.kind, crate::filter::predicate::PhysicalPredicateKind::IsNotNull)
+    ));
+
+    // `id IN (0..4096) OR id >= 4096` collapses into a single half-open Range `id >= 0`.
+    let in_range_expr = col("id").is_in(0_i64..4_096).or(col("id").ge(4_096_i64));
+    let plan_in_range =
+        ScanFilterPlan::compile(&ctl, &[in_range_expr.into()], FilterOrder::Adaptive).unwrap();
+    assert_eq!(plan_in_range.filters().len(), 1);
+    assert!(matches!(
+        &plan_in_range.filters()[0],
+        CompiledFilter::Predicate { pred, .. } if matches!(
+            pred.kind,
+            crate::filter::predicate::PhysicalPredicateKind::Value {
+                pred: crate::filter::predicate::TypedPredicate::Int64(
+                    crate::filter::predicate::OrdPredicate::Range { lower: Some(0), upper: None }
+                ),
+                ..
+            }
+        )
+    ));
+}
