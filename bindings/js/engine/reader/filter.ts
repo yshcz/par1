@@ -52,6 +52,22 @@ export type PredAst =
   | { readonly kind: "bboxIntersects"; readonly bbox: BoundingBox };
 
 const FILTER_EXPR_BRAND: unique symbol = Symbol.for("par1.filterExpr") as never;
+const MAX_FILTER_DEPTH = 256;
+const MAX_FILTER_NODES = 65_536;
+
+interface FilterBudget {
+  reserved: number;
+}
+
+function reserveFilterNodes(budget: FilterBudget, count: number): void {
+  if (count > MAX_FILTER_NODES - budget.reserved) {
+    throw new ParquetError(
+      "invalid-input",
+      `Filter expression node count exceeds maximum of ${MAX_FILTER_NODES}`,
+    );
+  }
+  budget.reserved += count;
+}
 
 /** Internal normalized filter AST passed directly to Rust `parse_filter_expr`. */
 export type FilterAst =
@@ -366,7 +382,7 @@ export function rowGroupIndex(): ColumnRef {
 
 /** Requires all conditions to pass. An empty conjunction is true. */
 export function and(...expressions: readonly FilterInput[]): FilterExpr {
-  const children = expressions.map(compileFilterInput);
+  const children = expressions.map((expr) => compileFilterInput(expr));
   const node: FilterAst = { [FILTER_EXPR_BRAND]: true, op: "and", children };
   return node as unknown as FilterExpr;
 }
@@ -376,7 +392,7 @@ export function and(...expressions: readonly FilterInput[]): FilterExpr {
  * disjunction is false.
  */
 export function or(...expressions: readonly FilterInput[]): FilterExpr {
-  const children = expressions.map(compileFilterInput);
+  const children = expressions.map((expr) => compileFilterInput(expr));
   const node: FilterAst = { [FILTER_EXPR_BRAND]: true, op: "or", children };
   return node as unknown as FilterExpr;
 }
@@ -429,15 +445,49 @@ function isPlainOperatorObject(value: unknown): value is FilterOperatorObject {
   return keys.length > 0 && keys.every((k) => k.startsWith("$"));
 }
 
-function compileFieldOperators(column: ColumnSelAst, ops: FilterOperatorObject): FilterAst[] {
+function compileFieldOperators(
+  column: ColumnSelAst,
+  ops: FilterOperatorObject,
+  depth: number,
+  budget: FilterBudget,
+  inImplicitAnd: boolean,
+): FilterAst[] {
   if (Object.hasOwn(ops, "$orNull") && typeof ops.$orNull !== "boolean") {
     throw new ParquetError("invalid-input", "$orNull operator requires a boolean");
   }
 
   const nullAllowed = ops.$orNull === true;
+  const entries = Object.entries(ops);
+  let opCount = 0;
+  for (const [key] of entries) {
+    if (key !== "$orNull") {
+      opCount += 1;
+    }
+  }
+  if (opCount === 0) {
+    throw new ParquetError(
+      "invalid-input",
+      "Filter operator object must contain at least one predicate operator",
+    );
+  }
+
+  if (inImplicitAnd) {
+    if (opCount > 1) {
+      reserveFilterNodes(budget, opCount - 1);
+    }
+  } else if (opCount > 1) {
+    if (depth + 1 >= MAX_FILTER_DEPTH) {
+      throw new ParquetError(
+        "invalid-input",
+        `Filter expression nesting depth exceeds maximum of ${MAX_FILTER_DEPTH}`,
+      );
+    }
+    reserveFilterNodes(budget, opCount);
+  }
+
   const out: FilterAst[] = [];
 
-  for (const [key, val] of Object.entries(ops)) {
+  for (const [key, val] of entries) {
     if (key === "$orNull") {
       continue;
     }
@@ -605,21 +655,47 @@ function compileFieldOperators(column: ColumnSelAst, ops: FilterOperatorObject):
     }
   }
 
-  if (out.length === 0) {
-    throw new ParquetError(
-      "invalid-input",
-      "Filter operator object must contain at least one predicate operator",
-    );
-  }
-
   return out;
 }
 
-/**
- * Normalizes builder expressions and object shorthand into the tree consumed by the
- * native reader. Literal conversion waits for the file schema.
- */
-export function compileFilterInput(input: FilterInput): FilterAst {
+function compileLogicalArray(
+  op: "and" | "or",
+  value: unknown,
+  depth: number,
+  budget: FilterBudget,
+): FilterAst {
+  if (!Array.isArray(value)) {
+    throw new ParquetError("invalid-input", `$${op} requires an array of filters`);
+  }
+  reserveFilterNodes(budget, value.length);
+  const childDepth = depth + 1;
+  const children: FilterAst[] = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    children[i] = compileFilterInputNode(value[i] as FilterInput, childDepth, budget);
+  }
+  return { [FILTER_EXPR_BRAND]: true, op, children };
+}
+
+function compileNotNode(value: unknown, depth: number, budget: FilterBudget): FilterAst {
+  reserveFilterNodes(budget, 1);
+  return {
+    [FILTER_EXPR_BRAND]: true,
+    op: "not",
+    child: compileFilterInputNode(value as FilterInput, depth + 1, budget),
+  };
+}
+
+function compileFilterInputNode(
+  input: FilterInput,
+  depth: number,
+  budget: FilterBudget,
+): FilterAst {
+  if (depth >= MAX_FILTER_DEPTH) {
+    throw new ParquetError(
+      "invalid-input",
+      `Filter expression nesting depth exceeds maximum of ${MAX_FILTER_DEPTH}`,
+    );
+  }
   if (isFilterAst(input)) {
     return input;
   }
@@ -627,10 +703,60 @@ export function compileFilterInput(input: FilterInput): FilterAst {
     throw new ParquetError("invalid-input", "Filter must be a FilterExpr or plain object");
   }
 
-  const obj = input as FilterObject;
+  const entries = Object.entries(input as FilterObject);
+  if (entries.length === 0) {
+    return { [FILTER_EXPR_BRAND]: true, op: "and", children: [] };
+  }
+
+  if (entries.length === 1 && entries[0] !== undefined) {
+    const [key, value] = entries[0];
+    if (value === undefined) {
+      throw new ParquetError(
+        "invalid-input",
+        `Filter condition for ${JSON.stringify(key)} cannot be undefined; pass null or { $isNull: true } to match nulls`,
+      );
+    }
+    if (key === "$and") {
+      return compileLogicalArray("and", value, depth, budget);
+    }
+    if (key === "$or") {
+      return compileLogicalArray("or", value, depth, budget);
+    }
+    if (key === "$not") {
+      return compileNotNode(value, depth, budget);
+    }
+    if (key.startsWith("$")) {
+      throw new ParquetError(
+        "invalid-input",
+        `Unknown top-level filter operator ${JSON.stringify(key)}`,
+      );
+    }
+
+    const column: ColumnSelAst = { kind: "col", name: key };
+    if (value === null) {
+      return makeCondAst(column, { kind: "isNull" });
+    }
+    if (isPlainOperatorObject(value)) {
+      const ops = compileFieldOperators(column, value, depth, budget, false);
+      if (ops.length === 1 && ops[0] !== undefined) {
+        return ops[0];
+      }
+      return { [FILTER_EXPR_BRAND]: true, op: "and", children: ops };
+    }
+    return makeCondAst(column, { kind: "eq", value: normalizeScalar(value) });
+  }
+
+  const childDepth = depth + 1;
+  if (childDepth >= MAX_FILTER_DEPTH) {
+    throw new ParquetError(
+      "invalid-input",
+      `Filter expression nesting depth exceeds maximum of ${MAX_FILTER_DEPTH}`,
+    );
+  }
+  reserveFilterNodes(budget, entries.length);
   const children: FilterAst[] = [];
 
-  for (const [key, value] of Object.entries(obj)) {
+  for (const [key, value] of entries) {
     if (value === undefined) {
       throw new ParquetError(
         "invalid-input",
@@ -639,35 +765,17 @@ export function compileFilterInput(input: FilterInput): FilterAst {
     }
 
     if (key === "$and") {
-      if (!Array.isArray(value)) {
-        throw new ParquetError("invalid-input", "$and requires an array of filters");
-      }
-      children.push({
-        [FILTER_EXPR_BRAND]: true,
-        op: "and",
-        children: value.map((item) => compileFilterInput(item as FilterInput)),
-      });
+      children.push(compileLogicalArray("and", value, childDepth, budget));
       continue;
     }
 
     if (key === "$or") {
-      if (!Array.isArray(value)) {
-        throw new ParquetError("invalid-input", "$or requires an array of filters");
-      }
-      children.push({
-        [FILTER_EXPR_BRAND]: true,
-        op: "or",
-        children: value.map((item) => compileFilterInput(item as FilterInput)),
-      });
+      children.push(compileLogicalArray("or", value, childDepth, budget));
       continue;
     }
 
     if (key === "$not") {
-      children.push({
-        [FILTER_EXPR_BRAND]: true,
-        op: "not",
-        child: compileFilterInput(value as FilterInput),
-      });
+      children.push(compileNotNode(value, childDepth, budget));
       continue;
     }
 
@@ -682,14 +790,22 @@ export function compileFilterInput(input: FilterInput): FilterAst {
     if (value === null) {
       children.push(makeCondAst(column, { kind: "isNull" }));
     } else if (isPlainOperatorObject(value)) {
-      children.push(...compileFieldOperators(column, value));
+      children.push(...compileFieldOperators(column, value, childDepth, budget, true));
     } else {
       children.push(makeCondAst(column, { kind: "eq", value: normalizeScalar(value) }));
     }
   }
 
-  if (children.length === 1 && children[0] !== undefined) {
-    return children[0];
-  }
   return { [FILTER_EXPR_BRAND]: true, op: "and", children };
+}
+
+/**
+ * Normalizes builder expressions and object shorthand into the tree consumed by the
+ * native reader. Literal conversion waits for the file schema.
+ */
+export function compileFilterInput(input: FilterInput): FilterAst {
+  if (isFilterAst(input)) {
+    return input;
+  }
+  return compileFilterInputNode(input, 0, { reserved: 1 });
 }

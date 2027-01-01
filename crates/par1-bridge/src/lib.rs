@@ -29,9 +29,9 @@
 //!
 //! The file's schema determines how to interpret filter literals. For
 //! example, the JavaScript number `1` can represent an integer or a
-//! floating-point value. The binding calls `FilterSchema::bind` to determine
-//! the column's value type before converting the literal. `FilterSchema::lower`
-//! then turns the expression into filters for the scan.
+//! floating-point value. The binding calls `ParquetFile::filter_value_type`
+//! to determine the column's value type before converting the literal, then
+//! passes the resulting `FilterExpr` directly to `ScanOptions::with_filter`.
 //!
 //! Given the file and scan options, `ScanDriver` uses the same range
 //! request loop to produce one batch at a time. The `driver` module shows
@@ -94,8 +94,6 @@ pub mod column;
 #[cfg(feature = "reader")]
 pub mod driver;
 pub mod error;
-#[cfg(feature = "reader")]
-pub mod filter;
 pub mod options;
 pub mod schema;
 #[cfg(feature = "writer")]
@@ -108,11 +106,9 @@ pub use column::{
 #[cfg(feature = "reader")]
 pub use driver::{FetchId, FetchRequest, MetadataDriver, MetadataStep, ScanDriver, ScanStep};
 pub use error::{BridgeError, ErrorCode};
-#[cfg(feature = "reader")]
-pub use filter::{
-    BoundColumn, ColumnUse, FilterExpr, FilterSchema, MAX_FILTER_DEPTH, lower_filter_expr,
-};
 pub use par1_format::errors::{ParquetError, ParquetErrorKind, Result};
+#[cfg(feature = "reader")]
+pub use par1_reader::FilterExpr;
 #[cfg(feature = "writer")]
 pub use write_sink::{ChunkedWriteSink, DEFAULT_CHUNK_SIZE};
 
@@ -167,9 +163,9 @@ pub mod ir {
 #[cfg(feature = "reader")]
 pub mod reader {
     pub use par1_reader::{
-        ColumnPredicate, ColumnSelector, Columns, FooterOptions, GroupRows, IoBudget, OpenOptions,
-        ParquetFile, ParquetReader, PruningOptions, Rows, ScalarValue, ScanMetrics, ScanOptions,
-        SchemaOptions, ValuePredicate, VirtualColumn, col,
+        ColumnPredicate, ColumnSelector, Columns, FilterExpr, FooterOptions, GroupRows, IoBudget,
+        OpenOptions, ParquetFile, ParquetReader, PruningOptions, Rows, ScalarValue, ScanMetrics,
+        ScanOptions, SchemaOptions, ValuePredicate, VirtualColumn, col,
     };
 }
 
@@ -197,10 +193,7 @@ const _: () = {
     send_sync_static::<FlatOffsets>();
     #[cfg(feature = "reader")]
     {
-        copy_eq::<ColumnUse>();
         copy_eq::<FetchRequest>();
-        send_sync_static::<BoundColumn>();
-        send_sync_static::<ColumnUse>();
         send_sync_static::<FetchRequest>();
         send_sync_static::<FilterExpr>();
         send::<MetadataDriver<par1_reader::ParquetFile>>();

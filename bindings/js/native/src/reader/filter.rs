@@ -4,12 +4,15 @@ use napi::{JsValue, ValueType};
 use par1_bridge::format::geospatial::BoundingBox;
 use par1_bridge::ir::schema::IrType;
 use par1_bridge::reader::{
-    ColumnPredicate, ColumnSelector, ParquetFile, ScalarValue, ValuePredicate, VirtualColumn,
+    ColumnPredicate, ColumnSelector, FilterExpr, ParquetFile, ScalarValue, ValuePredicate,
+    VirtualColumn,
 };
-use par1_bridge::{ColumnUse, FilterExpr, FilterSchema};
 
 use crate::error::{as_invalid_input, invalid_input, to_napi_error};
 use crate::schema::{MAX_SAFE_INTEGER, parse_i32_number, parse_usize_number};
+
+const MAX_FILTER_DEPTH: usize = 256;
+const MAX_FILTER_NODES: usize = 65_536;
 
 const MILLIS_PER_DAY: i64 = 86_400_000;
 /// Out-of-domain day count for `Date32` (`i32`) so exact equality against a
@@ -36,96 +39,148 @@ pub(crate) fn resolve_column_name_or_path(
     }
 }
 
-/// Parses a normalized JS filter AST object into a [`FilterExpr`], binding
-/// scalar predicates through [`FilterSchema`] to disambiguate JS `number`,
-/// `BigInt`, and `Date` literals against each target column's effective
-/// [`IrType`].
+/// Parses a normalized JS filter AST object into a [`FilterExpr`], resolving
+/// scalar predicates through [`ParquetFile::filter_value_type`] to disambiguate
+/// JS `number`, `BigInt`, and `Date` literals against each target column's
+/// effective [`IrType`].
 pub(crate) fn parse_filter_expr(
-    obj: &Object<'_>,
-    schema: &FilterSchema<'_>,
+    obj: Object<'_>,
+    file: &ParquetFile,
+    virtual_columns: &[VirtualColumn],
 ) -> napi::Result<FilterExpr> {
-    parse_node(obj, schema, 0)
+    enum Frame<'env> {
+        Enter { obj: Object<'env>, depth: usize },
+        BuildNot,
+        BuildAnd(usize),
+        BuildOr(usize),
+    }
+
+    let mut reserved_nodes = 1usize;
+    let mut work = vec![Frame::Enter { obj, depth: 0 }];
+    let mut out: Vec<FilterExpr> = Vec::new();
+
+    while let Some(frame) = work.pop() {
+        match frame {
+            Frame::Enter { obj, depth } => {
+                if depth >= MAX_FILTER_DEPTH {
+                    return Err(invalid_input(format!(
+                        "Filter expression nesting depth exceeds maximum of {MAX_FILTER_DEPTH}"
+                    )));
+                }
+
+                let op: String = obj
+                    .get("op")
+                    .map_err(as_invalid_input)?
+                    .ok_or_else(|| invalid_input("Filter node is missing string property 'op'"))?;
+
+                match op.as_str() {
+                    "and" | "or" => {
+                        let children_arr: Array<'_> = obj
+                            .get("children")
+                            .map_err(as_invalid_input)?
+                            .ok_or_else(|| {
+                                invalid_input(format!(
+                                    "'{op}' filter node requires 'children' array"
+                                ))
+                            })?;
+
+                        let child_count = children_arr.len() as usize;
+                        reserve_nodes(&mut reserved_nodes, child_count)?;
+
+                        work.push(if op == "and" {
+                            Frame::BuildAnd(child_count)
+                        } else {
+                            Frame::BuildOr(child_count)
+                        });
+                        let base = work.len();
+                        work.reserve(child_count);
+                        for i in 0..children_arr.len() {
+                            let child: Object<'_> = children_arr
+                                .get(i)
+                                .map_err(as_invalid_input)?
+                                .ok_or_else(|| {
+                                    invalid_input(format!("Filter '{op}' child must be an object"))
+                                })?;
+                            work.push(Frame::Enter {
+                                obj: child,
+                                depth: depth + 1,
+                            });
+                        }
+                        work[base..].reverse();
+                    }
+
+                    "not" => {
+                        let inner: Object<'_> =
+                            obj.get("child").map_err(as_invalid_input)?.ok_or_else(|| {
+                                invalid_input("'not' filter node requires 'child' object")
+                            })?;
+                        reserve_nodes(&mut reserved_nodes, 1)?;
+                        work.push(Frame::BuildNot);
+                        work.push(Frame::Enter {
+                            obj: inner,
+                            depth: depth + 1,
+                        });
+                    }
+
+                    "cond" => {
+                        let col_obj: Object<'_> = obj
+                            .get("column")
+                            .map_err(as_invalid_input)?
+                            .ok_or_else(|| {
+                                invalid_input("'cond' filter node requires 'column' object")
+                            })?;
+                        let pred_obj: Object<'_> =
+                            obj.get("pred").map_err(as_invalid_input)?.ok_or_else(|| {
+                                invalid_input("'cond' filter node requires 'pred' object")
+                            })?;
+                        let null_allowed = obj
+                            .get::<bool>("nullAllowed")
+                            .map_err(as_invalid_input)?
+                            .unwrap_or(false);
+
+                        let selector = parse_column_selector(&col_obj, file, virtual_columns)?;
+                        let pred = parse_predicate(&pred_obj, &selector, file, virtual_columns)?;
+                        let mut cond = ColumnPredicate::new(selector, pred);
+                        if null_allowed {
+                            cond = cond.or_null();
+                        }
+                        out.push(FilterExpr::predicate(cond));
+                    }
+
+                    other => return Err(invalid_input(format!("Unknown filter op {other:?}"))),
+                }
+            }
+            Frame::BuildNot => {
+                let inner = out
+                    .pop()
+                    .ok_or_else(|| invalid_input("Malformed 'not' filter node"))?;
+                out.push(FilterExpr::negate(inner));
+            }
+            Frame::BuildAnd(n) => {
+                let start = out.len() - n;
+                let children = out.split_off(start);
+                out.push(FilterExpr::all(children));
+            }
+            Frame::BuildOr(n) => {
+                let start = out.len() - n;
+                let children = out.split_off(start);
+                out.push(FilterExpr::any(children));
+            }
+        }
+    }
+
+    out.pop()
+        .ok_or_else(|| invalid_input("Filter expression produced no root node"))
 }
 
-fn parse_node(
-    obj: &Object<'_>,
-    schema: &FilterSchema<'_>,
-    depth: usize,
-) -> napi::Result<FilterExpr> {
-    if depth >= par1_bridge::filter::MAX_FILTER_DEPTH {
+fn reserve_nodes(reserved_nodes: &mut usize, count: usize) -> napi::Result<()> {
+    if count > MAX_FILTER_NODES.saturating_sub(*reserved_nodes) {
         return Err(invalid_input(format!(
-            "Filter expression nesting depth exceeds maximum of {}",
-            par1_bridge::filter::MAX_FILTER_DEPTH
+            "Filter expression node count exceeds maximum of {MAX_FILTER_NODES}"
         )));
     }
-
-    let op: String = obj
-        .get("op")
-        .map_err(as_invalid_input)?
-        .ok_or_else(|| invalid_input("Filter node is missing string property 'op'"))?;
-
-    match op.as_str() {
-        "and" | "or" => {
-            let children_arr: Array<'_> = obj
-                .get("children")
-                .map_err(as_invalid_input)?
-                .ok_or_else(|| {
-                    invalid_input(format!("'{op}' filter node requires 'children' array"))
-                })?;
-
-            let mut children = Vec::with_capacity(children_arr.len() as usize);
-            for i in 0..children_arr.len() {
-                let child: Object<'_> =
-                    children_arr
-                        .get(i)
-                        .map_err(as_invalid_input)?
-                        .ok_or_else(|| {
-                            invalid_input(format!("Filter '{op}' child must be an object"))
-                        })?;
-                children.push(parse_node(&child, schema, depth + 1)?);
-            }
-
-            Ok(if op == "and" {
-                FilterExpr::And(children)
-            } else {
-                FilterExpr::Or(children)
-            })
-        }
-
-        "not" => {
-            let inner: Object<'_> = obj
-                .get("child")
-                .map_err(as_invalid_input)?
-                .ok_or_else(|| invalid_input("'not' filter node requires 'child' object"))?;
-            Ok(FilterExpr::negate(parse_node(&inner, schema, depth + 1)?))
-        }
-
-        "cond" => {
-            let col_obj: Object<'_> = obj
-                .get("column")
-                .map_err(as_invalid_input)?
-                .ok_or_else(|| invalid_input("'cond' filter node requires 'column' object"))?;
-            let pred_obj: Object<'_> = obj
-                .get("pred")
-                .map_err(as_invalid_input)?
-                .ok_or_else(|| invalid_input("'cond' filter node requires 'pred' object"))?;
-            let null_allowed = obj
-                .get::<bool>("nullAllowed")
-                .map_err(as_invalid_input)?
-                .unwrap_or(false);
-
-            let selector =
-                parse_column_selector(&col_obj, schema.file(), schema.virtual_columns())?;
-            let pred = parse_predicate(&pred_obj, &selector, schema)?;
-            let mut cond = ColumnPredicate::new(selector, pred);
-            if null_allowed {
-                cond = cond.or_null();
-            }
-            Ok(FilterExpr::Condition(cond))
-        }
-
-        other => Err(invalid_input(format!("Unknown filter op {other:?}"))),
-    }
+    *reserved_nodes += count;
+    Ok(())
 }
 
 pub(crate) fn parse_column_selector(
@@ -464,22 +519,23 @@ fn parse_decimal_text_for_filter(raw: &str, scale: i8) -> napi::Result<ParsedSca
 fn parse_predicate(
     obj: &Object<'_>,
     selector: &ColumnSelector,
-    schema: &FilterSchema<'_>,
+    file: &ParquetFile,
+    virtual_columns: &[VirtualColumn],
 ) -> napi::Result<ValuePredicate> {
     let kind: String = obj
         .get("kind")
         .map_err(as_invalid_input)?
-        .ok_or_else(|| invalid_input("ValuePredicate object is missing 'kind'"))?;
+        .ok_or_else(|| invalid_input("Predicate object is missing 'kind'"))?;
 
     match kind.as_str() {
         "isNull" => Ok(ValuePredicate::IsNull),
         "isNotNull" => Ok(ValuePredicate::IsNotNull),
 
         "eq" | "ne" | "range" | "in" | "notIn" => {
-            let bound = schema
-                .bind(selector, ColumnUse::Value)
+            let target_ty = file
+                .filter_value_type(selector, virtual_columns)
                 .map_err(to_napi_error)?;
-            let target_ty = bound.value_type();
+            let target_ty = &target_ty;
 
             match kind.as_str() {
                 "eq" | "ne" => {
@@ -511,7 +567,7 @@ fn parse_predicate(
                         obj.get("values")
                             .map_err(as_invalid_input)?
                             .ok_or_else(|| {
-                                invalid_input("ValuePredicate 'in'/'notIn' requires 'values' array")
+                                invalid_input("Predicate 'in'/'notIn' requires 'values' array")
                             })?;
 
                     let mut vals = Vec::with_capacity(arr.len() as usize);
@@ -567,7 +623,7 @@ fn parse_predicate(
         "bboxIntersects" => {
             let bbox_obj: Object<'_> =
                 obj.get("bbox").map_err(as_invalid_input)?.ok_or_else(|| {
-                    invalid_input("ValuePredicate 'bboxIntersects' requires 'bbox' object")
+                    invalid_input("Predicate 'bboxIntersects' requires 'bbox' object")
                 })?;
             Ok(ValuePredicate::BboxIntersects(parse_bounding_box(
                 &bbox_obj,
@@ -654,11 +710,7 @@ fn parse_range_bound(
 fn required_unknown<'env>(obj: &Object<'env>, key: &str) -> napi::Result<Unknown<'env>> {
     obj.get::<Unknown<'env>>(key)
         .map_err(as_invalid_input)?
-        .ok_or_else(|| {
-            invalid_input(format!(
-                "ValuePredicate is missing required property {key:?}"
-            ))
-        })
+        .ok_or_else(|| invalid_input(format!("Predicate is missing required property {key:?}")))
 }
 
 fn parse_bytes_arg(obj: &Object<'_>, key: &str) -> napi::Result<Bytes> {
