@@ -364,7 +364,7 @@ pub(super) fn run_zero_io_virtual_prog(
                     }
                 }
             }
-            let FilterBinding::Expr { col_indices } = &bindings[*id] else {
+            let FilterBinding::Expr { col_indices, .. } = &bindings[*id] else {
                 return Err(ParquetError::general("Expr filter binding mismatch"));
             };
             if !col_indices.is_empty() {

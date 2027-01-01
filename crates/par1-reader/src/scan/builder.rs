@@ -357,11 +357,13 @@ impl ScanBuilder {
                 utf8_replace: self.file.schema_options().utf8_mode() == Utf8Mode::Replace,
                 semantics: self.settings.semantics,
             };
-            Some(Arc::new(ScanFilterPlan::compile(
-                &ctl,
-                &self.settings.filters,
-                self.settings.filter_order,
-            )?))
+            let plan =
+                ScanFilterPlan::compile(&ctl, &self.settings.filters, self.settings.filter_order)?;
+            if plan.filters().is_empty() && !plan.is_statically_false() {
+                None
+            } else {
+                Some(Arc::new(plan))
+            }
         };
 
         let (columns, output_columns, filter_bindings) =
@@ -473,7 +475,17 @@ impl ScanBuilder {
                         col_indices.push(col_idx);
                     }
                     bindings.push(if matches!(prog, CompiledFilter::Expr { .. }) {
-                        FilterBinding::Expr { col_indices }
+                        let mut leaf_bindings = Vec::new();
+                        let mut path = Vec::new();
+                        for (bf, &col_idx) in batch_proj.fields().iter().zip(&col_indices) {
+                            collect_non_repeated_leaves(bf, col_idx, &mut path, &mut leaf_bindings);
+                        }
+                        leaf_bindings.sort_unstable_by_key(|&(leaf, _, _)| leaf);
+                        leaf_bindings.dedup_by_key(|entry| entry.0);
+                        FilterBinding::Expr {
+                            col_indices,
+                            leaf_bindings,
+                        }
                     } else {
                         FilterBinding::Batch {
                             schema,
@@ -1232,6 +1244,31 @@ fn bind_group_rows(row_group: usize, rg_rows: usize, repr: GroupRowsRepr) -> Res
     }
 }
 
+/// Collects `(leaf, col_idx, struct_path)` for every non-repeated primitive
+/// leaf reachable through `Struct` children of `field`.
+fn collect_non_repeated_leaves(
+    field: &ParquetField,
+    col_idx: usize,
+    path: &mut Vec<usize>,
+    out: &mut Vec<(usize, usize, Vec<usize>)>,
+) {
+    match field.kind() {
+        ParquetFieldKind::Primitive { leaf } => {
+            if field.rep_level() == 0 {
+                out.push((*leaf, col_idx, path.clone()));
+            }
+        }
+        ParquetFieldKind::Struct { children } => {
+            for (index, child) in children.iter().enumerate() {
+                path.push(index);
+                collect_non_repeated_leaves(child, col_idx, path, out);
+                path.pop();
+            }
+        }
+        ParquetFieldKind::List { .. } | ParquetFieldKind::Map { .. } => {}
+    }
+}
+
 /// Finds the primitive leaf `ParquetField` for `target` under `field` through
 /// `Struct` ancestors, recording the child indices in `path`.
 fn find_struct_leaf_field<'a>(
@@ -1265,7 +1302,7 @@ fn field_leaves(field: &ParquetField) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::file::ParquetFile;
-    use crate::filter::{ColumnSelector, ScalarValue, ScanFilter, ValuePredicate};
+    use crate::filter::{ColumnPredicate, ColumnSelector, ScalarValue, ScanFilter, ValuePredicate};
     use crate::settings::OpenOptions;
     use arrow_array::{Float32Array, Int32Array, RecordBatch, StructArray};
     use arrow_schema::{DataType as ArrowType, Field as ArrowField, Fields as ArrowFields, Schema};
@@ -1304,21 +1341,21 @@ mod tests {
         let meta = ParquetFile::open(&file, OpenOptions::default()).unwrap();
 
         let options = ScanOptions::new()
-            .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
+            .with_filter(ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Float32(-10.0), true)),
                     upper: None,
                 },
             )))
-            .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
+            .with_filter(ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Path(vec!["bbox".into(), "xmin".into()]),
                 ValuePredicate::Range {
                     lower: None,
                     upper: Some((ScalarValue::Float32(30.0), true)),
                 },
             )))
-            .with_filter(ScanFilter::expr(crate::filter::ColumnPredicate::new(
+            .with_filter(ScanFilter::expr(ColumnPredicate::new(
                 ColumnSelector::Path(vec!["bbox".into(), "ymin".into()]),
                 ValuePredicate::Range {
                     lower: Some((ScalarValue::Float32(0.0), true)),
