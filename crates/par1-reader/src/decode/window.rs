@@ -101,10 +101,24 @@ impl WindowColumn {
 /// Filter execution cursor for one [`RowWindow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FilterProgress {
-    /// Next position to run inside `RowGroupFilterPlan::run_order`.
-    At(usize),
+    /// Next position to run inside `RowGroupFilterPlan::run_order`, together with the
+    /// sub-step index inside multi-step `CompiledFilter::Expr` execution and
+    /// whether any sub-step has already recorded `rows_in` for this position.
+    At {
+        pos: usize,
+        sub: usize,
+        started: bool,
+    },
     /// All active filters have completed (or no active filters apply).
     Done,
+}
+
+impl FilterProgress {
+    pub(super) const START: Self = Self::At {
+        pos: 0,
+        sub: 0,
+        started: false,
+    };
 }
 
 /// One row window being evaluated or queued after a short read, payload-gap
@@ -152,13 +166,20 @@ impl RowWindow {
         matches!(self.filter_progress, FilterProgress::Done)
     }
 
+    /// Whether this window is positioned at the very start of filter
+    /// evaluation (filter 0, sub-step 0, not yet started).
+    #[inline]
+    pub(super) fn is_at_filter_start(&self) -> bool {
+        matches!(self.filter_progress, FilterProgress::START)
+    }
+
     /// Whether this window sits before the first filter or after all filters,
     /// so adaptive reordering cannot skip or duplicate a filter on it.
     #[inline]
     pub(super) fn is_filter_boundary(&self) -> bool {
         matches!(
             self.filter_progress,
-            FilterProgress::At(0) | FilterProgress::Done
+            FilterProgress::START | FilterProgress::Done
         )
     }
 
@@ -167,18 +188,53 @@ impl RowWindow {
     #[inline]
     pub(super) fn next_filter_pos(&self) -> Option<usize> {
         match self.filter_progress {
-            FilterProgress::At(pos) => Some(pos),
+            FilterProgress::At { pos, .. } => Some(pos),
             FilterProgress::Done => None,
+        }
+    }
+
+    /// Current sub-step index within a multi-step `CompiledFilter::Expr`.
+    #[inline]
+    pub(super) fn filter_sub_step(&self) -> usize {
+        match self.filter_progress {
+            FilterProgress::At { sub, .. } => sub,
+            FilterProgress::Done => 0,
+        }
+    }
+
+    /// Whether a sub-step has already executed and recorded `rows_in` for the
+    /// current filter position.
+    #[inline]
+    pub(super) fn filter_started(&self) -> bool {
+        match self.filter_progress {
+            FilterProgress::At { started, .. } => started,
+            FilterProgress::Done => true,
+        }
+    }
+
+    /// Advances the sub-step cursor within the current filter position.
+    #[inline]
+    pub(super) fn set_filter_sub_step(&mut self, next_sub: usize, started: bool) {
+        if let FilterProgress::At { pos, .. } = self.filter_progress {
+            self.filter_progress = FilterProgress::At {
+                pos,
+                sub: next_sub,
+                started,
+            };
         }
     }
 
     /// Advances filter progress by one position within `num_filters`.
     #[inline]
     pub(super) fn advance_filter(&mut self, num_filters: usize) {
-        if let FilterProgress::At(pos) = self.filter_progress {
+        if let FilterProgress::At { pos, .. } = self.filter_progress {
             let next = pos + 1;
             self.filter_progress = if next < num_filters {
-                FilterProgress::At(next)
+                FilterProgress::At {
+                    pos: next,
+                    sub: 0,
+                    started: false,
+                }
             } else {
                 FilterProgress::Done
             };

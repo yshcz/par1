@@ -15,29 +15,36 @@ use super::super::virtual_columns::{
     checked_row_group_index, checked_window_row_base, materialize_virtual_column,
 };
 use super::super::window::RowWindow;
-use super::recorder::{FilterRecorder, refresh_dynamic_generation};
+use super::recorder::{FilterRecorder, SampleMode, refresh_dynamic_generation};
 use crate::adaptive::FilterFeedback;
 use crate::filter::compile::CompiledFilter;
 use crate::filter::eval::eval_virtual_window_expr;
 use crate::filter::eval::materialized::{run_batch_filter, run_column_filter};
-use crate::filter::plan::WindowExprPlan;
+use crate::filter::plan::{PredicateTerm, ResidualPlan, WindowExprPlan};
 use crate::filter::predicate::{OrdPredicate, VirtualPredicate, VirtualPredicateKind};
 use crate::settings::VirtualColumnKind;
 
 /// Returns whether `prog` evaluates solely over synthesized virtual columns
 /// without reading any physical Parquet leaf.
 #[inline]
-pub(super) fn is_zero_io_virtual_prog(prog: &CompiledFilter, binding: &FilterBinding) -> bool {
+pub(super) fn is_zero_io_virtual_prog(
+    prog: &CompiledFilter,
+    binding: &FilterBinding,
+    residual_plan: Option<&ResidualPlan>,
+) -> bool {
     match prog {
         CompiledFilter::VirtualPredicate { .. }
         | CompiledFilter::VirtualDynamic { .. }
         | CompiledFilter::VirtualColumn { .. } => true,
         CompiledFilter::Expr { columns, .. } => {
+            if let Some(ov) = residual_plan {
+                return ov.is_virtual_only();
+            }
             columns.leaves().is_empty()
                 && !columns.virtual_cols.is_empty()
                 && matches!(
                     binding,
-                    FilterBinding::Expr { col_indices } if col_indices.is_empty()
+                    FilterBinding::Expr { col_indices, .. } if col_indices.is_empty()
                 )
         }
         CompiledFilter::Batch { columns, .. } => {
@@ -65,15 +72,35 @@ pub(super) fn run_virtual_pred_filter(
     file_row_offset: i64,
     pred: &VirtualPredicate,
 ) -> Result<()> {
+    run_virtual_pred_filter_with_mode(
+        stats,
+        state,
+        win,
+        filter_id,
+        file_row_offset,
+        pred,
+        SampleMode::Standalone,
+    )
+}
+
+pub(super) fn run_virtual_pred_filter_with_mode(
+    stats: &mut FilterRecorder,
+    state: &DecodeState,
+    win: &mut RowWindow,
+    filter_id: usize,
+    file_row_offset: i64,
+    pred: &VirtualPredicate,
+    mode: SampleMode,
+) -> Result<()> {
     let rows_in = win.sel.selected_count() as u64;
     match &pred.kind {
         VirtualPredicateKind::AlwaysTrue => {
-            stats.record_sample(filter_id, rows_in, rows_in, rows_in, 0);
+            stats.record_sample_with_mode(filter_id, rows_in, rows_in, rows_in, 0, mode);
             return Ok(());
         }
         VirtualPredicateKind::AlwaysFalse => {
             state.clear_window_selection(win);
-            stats.record_sample(filter_id, rows_in, 0, rows_in, 0);
+            stats.record_sample_with_mode(filter_id, rows_in, 0, rows_in, 0, mode);
             return Ok(());
         }
         VirtualPredicateKind::Ord(_) => {}
@@ -94,7 +121,7 @@ pub(super) fn run_virtual_pred_filter(
             eval_row_number_ord_on_window(state, win, file_row_offset, offset, ord)?;
         }
     }
-    stats.record_window_sample(win, filter_id, rows_in, rows_in, start);
+    stats.record_window_sample_with_mode(win, filter_id, rows_in, rows_in, start, mode);
     Ok(())
 }
 
@@ -223,6 +250,7 @@ pub(super) fn run_zero_io_virtual_prog(
     dynamic_generations: &mut [Option<u64>],
     prior_feedback: &mut [FilterFeedback],
     bindings: &[FilterBinding],
+    residual_plans: &[Option<ResidualPlan>],
     window_plans: &[Option<Arc<WindowExprPlan>>],
     file_row_offset: i64,
     state: &DecodeState,
@@ -269,6 +297,73 @@ pub(super) fn run_zero_io_virtual_prog(
             stats.record_window_sample(win, *id, rows_in, rows_in, start);
         }
         CompiledFilter::Expr { id, .. } => {
+            if let Some(ov) = residual_plans.get(*id).and_then(Option::as_ref) {
+                match ov {
+                    ResidualPlan::VirtualPredicate(pred) => {
+                        return run_virtual_pred_filter(
+                            stats,
+                            state,
+                            win,
+                            *id,
+                            file_row_offset,
+                            pred,
+                        );
+                    }
+                    ResidualPlan::Conjunction { terms, col_indices } => {
+                        if !col_indices.is_empty() {
+                            return Err(ParquetError::general(
+                                "Zero-I/O virtual expression filter unexpectedly bound physical columns",
+                            ));
+                        }
+                        for (idx, term) in terms.iter().enumerate() {
+                            if win.sel.is_empty() {
+                                break;
+                            }
+                            let PredicateTerm::Virtual(pred) = term else {
+                                return Err(ParquetError::general(
+                                    "Zero-I/O virtual conjunction contained a physical predicate",
+                                ));
+                            };
+                            run_virtual_pred_filter_with_mode(
+                                stats,
+                                state,
+                                win,
+                                *id,
+                                file_row_offset,
+                                pred,
+                                SampleMode::SubStep {
+                                    is_first_sub: idx == 0,
+                                },
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    ResidualPlan::Predicate { .. } => {
+                        return Err(ParquetError::general(
+                            "Zero-I/O virtual expression filter unexpectedly bound physical columns",
+                        ));
+                    }
+                    ResidualPlan::Compound(c) => {
+                        if !c.col_indices.is_empty() {
+                            return Err(ParquetError::general(
+                                "Zero-I/O virtual expression filter unexpectedly bound physical columns",
+                            ));
+                        }
+                        let rows_in = win.sel.selected_count() as u64;
+                        let start = Instant::now();
+                        let mask = eval_virtual_window_expr(
+                            &c.plan,
+                            state.row_group,
+                            file_row_offset,
+                            win.rg_start,
+                            &win.sel,
+                        )?;
+                        state.apply_selected_mask(win, mask.mask())?;
+                        stats.record_window_sample(win, *id, rows_in, rows_in, start);
+                        return Ok(());
+                    }
+                }
+            }
             let FilterBinding::Expr { col_indices } = &bindings[*id] else {
                 return Err(ParquetError::general("Expr filter binding mismatch"));
             };

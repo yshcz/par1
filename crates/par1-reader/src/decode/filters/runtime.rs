@@ -10,24 +10,31 @@ use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrType;
 use par1_ir::{IrBatch, Validity};
 
-use super::super::binding::FilterBinding;
+use super::super::binding::{BoundColumn, FilterBinding};
 use super::super::expr_eval::eval_physical_window_expr;
 use super::super::state::DecodeState;
 use super::super::virtual_columns::materialize_virtual_column;
 use super::super::window::{RowWindow, WindowColumn};
 use super::plan::{
-    RowGroupFilterPlan, cold_filter_keys as compute_cold_filter_keys, leaf_cold_info,
+    RowGroupFilterPlan, build_residual_plan_for, build_residual_plans, build_window_plans,
+    cold_filter_keys_with_residuals,
 };
-use super::recorder::{FilterRecorder, refresh_dynamic_generation};
-use super::single::{ColumnFilterSpec, run_compiled_pred_filter, run_single_column_filter};
-use super::virtual_pass::{is_zero_io_virtual_prog, run_zero_io_virtual_prog};
+use super::recorder::{FilterRecorder, SampleMode, refresh_dynamic_generation};
+use super::single::{
+    ColumnFilterSpec, run_compiled_pred_filter, run_compiled_pred_filter_with_mode,
+    run_single_column_filter,
+};
+use super::virtual_pass::{
+    is_zero_io_virtual_prog, run_virtual_pred_filter, run_virtual_pred_filter_with_mode,
+    run_zero_io_virtual_prog,
+};
 use crate::adaptive::{AdaptiveFeedback, FilterFeedback, FilterMetrics, rank_adaptive_filters};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::FilterOrder;
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
 use crate::filter::eval::materialized::{run_batch_filter, run_column_filter, struct_leaf};
 use crate::filter::optimize::ResidualExpr;
-use crate::filter::plan::WindowExprPlan;
+use crate::filter::plan::{PredicateTerm, ResidualPlan};
 use crate::page_filter::filter_dict_hook;
 use crate::transform::{compact_column, compact_shared_column, compact_validity};
 
@@ -56,6 +63,37 @@ pub(crate) struct FilterRuntime {
     pending_rerank: bool,
 }
 
+fn compute_has_active_zero_io_virtual(
+    plan: &ScanFilterPlan,
+    skip_filter: &[bool],
+    bindings: &[FilterBinding],
+    residual_plans: &[Option<ResidualPlan>],
+    run_order: &[usize],
+) -> bool {
+    if plan.order() == FilterOrder::Adaptive {
+        plan.filters().iter().any(|prog| {
+            !skip_filter[prog.id()]
+                && is_zero_io_virtual_prog(
+                    prog,
+                    &bindings[prog.id()],
+                    residual_plans.get(prog.id()).and_then(Option::as_ref),
+                )
+        })
+    } else {
+        run_order
+            .iter()
+            .map(|&idx| &plan.filters()[idx])
+            .find(|prog| !skip_filter[prog.id()])
+            .is_some_and(|prog| {
+                is_zero_io_virtual_prog(
+                    prog,
+                    &bindings[prog.id()],
+                    residual_plans.get(prog.id()).and_then(Option::as_ref),
+                )
+            })
+    }
+}
+
 impl FilterRuntime {
     #[cfg(test)]
     #[expect(
@@ -77,6 +115,7 @@ impl FilterRuntime {
             skip_filter,
             Vec::new(),
             bindings,
+            &[],
             footer,
             row_group,
             file_row_offset,
@@ -94,6 +133,7 @@ impl FilterRuntime {
         skip_filter: Vec<bool>,
         residual_exprs: Vec<Option<ResidualExpr>>,
         bindings: Arc<[FilterBinding]>,
+        bound_columns: &[BoundColumn],
         footer: FooterView<'_>,
         row_group: usize,
         file_row_offset: i64,
@@ -106,8 +146,32 @@ impl FilterRuntime {
             .iter()
             .map(CompiledFilter::dynamic_generation)
             .collect();
+        let residual_plans = build_residual_plans(
+            &plan,
+            &bindings,
+            &residual_exprs,
+            footer,
+            row_group,
+            rg_chunks,
+        )?;
+        let window_plans = build_window_plans(
+            &plan,
+            &skip_filter,
+            &bindings,
+            &residual_plans,
+            footer,
+            row_group,
+            rg_chunks,
+        )?;
         let (cold_keys, prior_feedback, run_order) = if plan.order() == FilterOrder::Adaptive {
-            let cold_keys = compute_cold_filter_keys(&plan, footer, row_group, rg_chunks)?;
+            let cold_keys = cold_filter_keys_with_residuals(
+                &plan,
+                &skip_filter,
+                footer,
+                row_group,
+                rg_chunks,
+                (!residual_plans.is_empty()).then_some((bound_columns, residual_plans.as_slice())),
+            )?;
             let run_order = adaptive.rank_filters(&cold_keys);
             let prior = if adaptive.filters().len() == n {
                 adaptive.filters().to_vec()
@@ -118,43 +182,20 @@ impl FilterRuntime {
         } else {
             (Vec::new(), Vec::new(), (0..n).collect())
         };
-        let has_active_zero_io_virtual = if plan.order() == FilterOrder::Adaptive {
-            plan.filters().iter().any(|prog| {
-                !skip_filter[prog.id()] && is_zero_io_virtual_prog(prog, &bindings[prog.id()])
-            })
-        } else {
-            run_order
-                .iter()
-                .map(|&idx| &plan.filters()[idx])
-                .find(|prog| !skip_filter[prog.id()])
-                .is_some_and(|prog| is_zero_io_virtual_prog(prog, &bindings[prog.id()]))
-        };
-        let mut window_plans = vec![None; n];
-        for prog in plan.filters() {
-            if let CompiledFilter::Expr { id, expr, .. } = prog
-                && !skip_filter[*id]
-                && let FilterBinding::Expr { col_indices } = &bindings[*id]
-            {
-                let root = residual_exprs
-                    .get(*id)
-                    .and_then(Option::as_ref)
-                    .map_or_else(|| expr.root(), ResidualExpr::simplified);
-                let mut leaf_tier = |leaf: usize| -> u8 {
-                    leaf_cold_info(footer, row_group, rg_chunks, leaf).map_or(5, |(_, t)| t)
-                };
-                window_plans[*id] = Some(Arc::new(WindowExprPlan::compile(
-                    root,
-                    col_indices,
-                    &mut leaf_tier,
-                )));
-            }
-        }
+        let has_active_zero_io_virtual = compute_has_active_zero_io_virtual(
+            &plan,
+            &skip_filter,
+            &bindings,
+            &residual_plans,
+            &run_order,
+        );
         Ok(Self {
             plan: RowGroupFilterPlan {
                 scan_plan: plan,
                 skip_filter,
                 bindings,
                 residual_exprs,
+                residual_plans,
                 window_plans,
                 cold_keys,
                 prior_feedback,
@@ -200,66 +241,99 @@ impl FilterRuntime {
             if let Some(slot) = self.plan.residual_exprs.get_mut(id) {
                 *slot = None;
             }
+            if let Some(slot) = self.plan.residual_plans.get_mut(id) {
+                *slot = None;
+            }
             if let Some(slot) = self.plan.window_plans.get_mut(id) {
                 *slot = None;
             }
         }
     }
 
-    /// Applies Bloom-pruning updates to this row group's filter plan: marks
-    /// newly `AllMatched` expressions skipped and rebuilds window plans for
-    /// expressions narrowed by Bloom misses. Returns `Ok(true)` when every
-    /// filter in the chain is now skipped.
+    fn promote_residual_expr(
+        &mut self,
+        id: usize,
+        state: ResidualExpr,
+        footer: FooterView<'_>,
+        row_group: usize,
+        rg_chunks: &mut RowGroupChunkCache,
+    ) -> Result<()> {
+        let n = self.plan.scan_plan.filters().len();
+        if self.plan.residual_exprs.len() < n {
+            self.plan.residual_exprs.resize(n, None);
+        }
+        if self.plan.residual_plans.len() < n {
+            self.plan.residual_plans.resize(n, None);
+        }
+        self.plan.residual_plans[id] = build_residual_plan_for(
+            &self.plan.scan_plan,
+            &self.plan.bindings,
+            id,
+            &state,
+            footer,
+            row_group,
+            rg_chunks,
+        )?;
+        self.plan.residual_exprs[id] = Some(state);
+        if let Some(slot) = self.plan.window_plans.get_mut(id) {
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    /// Applies Bloom-pruning updates (newly `AllMatched` filter IDs and
+    /// specialized per-RG expression states), recomputing adaptive cold keys
+    /// and execution order when specialization changes active columns or tiers.
+    /// Returns `Ok(true)` when every filter in the chain is now skipped.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal per-RG Bloom update reusing chunk cache and adaptive feedback"
+    )]
     pub(crate) fn apply_bloom_updates(
         &mut self,
         matched_ids: &[usize],
         updated_residuals: Vec<(usize, ResidualExpr)>,
+        bound_columns: &[BoundColumn],
         footer: FooterView<'_>,
         row_group: usize,
         rg_chunks: &mut RowGroupChunkCache,
+        adaptive: &AdaptiveFeedback,
     ) -> Result<bool> {
         let n = self.plan.scan_plan.filters().len();
         for &id in matched_ids {
             self.mark_filter_skipped(id);
         }
+        let mut any_updated = false;
         for (id, residual) in updated_residuals {
             if id < n && !self.plan.skip_filter[id] {
-                if self.plan.residual_exprs.len() < n {
-                    self.plan.residual_exprs.resize(n, None);
-                }
-                if let FilterBinding::Expr { col_indices } = &self.plan.bindings[id] {
-                    let mut leaf_tier = |leaf: usize| -> u8 {
-                        leaf_cold_info(footer, row_group, rg_chunks, leaf).map_or(5, |(_, t)| t)
-                    };
-                    self.plan.window_plans[id] = Some(Arc::new(WindowExprPlan::compile(
-                        residual.simplified(),
-                        col_indices,
-                        &mut leaf_tier,
-                    )));
-                }
-                self.plan.residual_exprs[id] = Some(residual);
+                self.promote_residual_expr(id, residual, footer, row_group, rg_chunks)?;
+                any_updated = true;
             }
         }
-        let all_matched = self.plan.skip_filter.iter().all(|&s| s);
-        if !all_matched {
-            self.has_active_zero_io_virtual =
-                if self.plan.scan_plan.order() == FilterOrder::Adaptive {
-                    self.plan.scan_plan.filters().iter().any(|prog| {
-                        !self.plan.skip_filter[prog.id()]
-                            && is_zero_io_virtual_prog(prog, &self.plan.bindings[prog.id()])
-                    })
-                } else {
-                    self.plan
-                        .run_order
-                        .iter()
-                        .map(|&idx| &self.plan.scan_plan.filters()[idx])
-                        .find(|prog| !self.plan.skip_filter[prog.id()])
-                        .is_some_and(|prog| {
-                            is_zero_io_virtual_prog(prog, &self.plan.bindings[prog.id()])
-                        })
-                };
+        if self.plan.skip_filter.iter().all(|&skipped| skipped) {
+            self.has_active_zero_io_virtual = false;
+            return Ok(true);
         }
-        Ok(all_matched)
+        if any_updated && self.plan.scan_plan.order() == FilterOrder::Adaptive {
+            self.plan.cold_keys = cold_filter_keys_with_residuals(
+                &self.plan.scan_plan,
+                &self.plan.skip_filter,
+                footer,
+                row_group,
+                rg_chunks,
+                (!self.plan.residual_plans.is_empty())
+                    .then_some((bound_columns, self.plan.residual_plans.as_slice())),
+            )?;
+            self.plan.run_order = adaptive.rank_filters(&self.plan.cold_keys);
+        }
+        self.has_active_zero_io_virtual = compute_has_active_zero_io_virtual(
+            &self.plan.scan_plan,
+            &self.plan.skip_filter,
+            &self.plan.bindings,
+            &self.plan.residual_plans,
+            &self.plan.run_order,
+        );
+        Ok(false)
     }
 }
 
@@ -344,6 +418,7 @@ impl FilterRuntime {
     fn partition_zero_io_virtual_first(&mut self) {
         let filters = self.plan.scan_plan.filters();
         let bindings = &self.plan.bindings;
+        let overrides = &self.plan.residual_plans;
         let skip = &self.plan.skip_filter;
         let mut seen_physical = false;
         let mut needs_partition = false;
@@ -352,7 +427,11 @@ impl FilterRuntime {
             if skip[prog.id()] {
                 continue;
             }
-            if is_zero_io_virtual_prog(prog, &bindings[prog.id()]) {
+            if is_zero_io_virtual_prog(
+                prog,
+                &bindings[prog.id()],
+                overrides.get(prog.id()).and_then(Option::as_ref),
+            ) {
                 if seen_physical {
                     needs_partition = true;
                     break;
@@ -368,7 +447,13 @@ impl FilterRuntime {
         let mut phys = Vec::with_capacity(self.plan.run_order.len());
         for &idx in &self.plan.run_order {
             let prog = &filters[idx];
-            if !skip[prog.id()] && is_zero_io_virtual_prog(prog, &bindings[prog.id()]) {
+            if !skip[prog.id()]
+                && is_zero_io_virtual_prog(
+                    prog,
+                    &bindings[prog.id()],
+                    overrides.get(prog.id()).and_then(Option::as_ref),
+                )
+            {
                 virt.push(idx);
             } else {
                 phys.push(idx);
@@ -424,7 +509,7 @@ impl FilterRuntime {
         let num_filters = self.plan.run_order.len();
         let mut dynamic_gen_changed = false;
 
-        if win.next_filter_pos() == Some(0) {
+        if win.is_at_filter_start() {
             dynamic_gen_changed = self.refresh_all_dynamic_generations();
             if dynamic_gen_changed {
                 self.rerank_filters(state);
@@ -445,7 +530,11 @@ impl FilterRuntime {
                 win.advance_filter(num_filters);
                 continue;
             }
-            if !is_zero_io_virtual_prog(prog, &self.plan.bindings[prog.id()]) {
+            if !is_zero_io_virtual_prog(
+                prog,
+                &self.plan.bindings[prog.id()],
+                self.plan.residual_plan(prog.id()),
+            ) {
                 break;
             }
             run_zero_io_virtual_prog(
@@ -453,6 +542,7 @@ impl FilterRuntime {
                 &mut self.dynamic_generations,
                 &mut self.plan.prior_feedback,
                 &self.plan.bindings,
+                &self.plan.residual_plans,
                 &self.plan.window_plans,
                 self.file_row_offset,
                 state,
@@ -490,7 +580,7 @@ impl FilterRuntime {
         // DynamicPredicateSource generation advanced since setup or the prior window
         // (e.g. during chunk I/O or after hand-off) so stale prior stats are
         // invalidated before selecting window 0's execution order.
-        if win.next_filter_pos() == Some(0) {
+        if win.is_at_filter_start() {
             dynamic_gen_changed = self.refresh_all_dynamic_generations();
             if dynamic_gen_changed {
                 self.rerank_filters(state);
@@ -568,11 +658,14 @@ impl FilterRuntime {
                         && !matches!(state.columns[col_idx].ir_type, IrType::Dict { .. });
                     let spec = ColumnFilterSpec {
                         filter_id: *id,
+                        dict_sub_id: 0,
                         dict_generation: 0,
                         col_idx,
                         struct_path,
                         try_offload: allow_dict,
                         allow_dict,
+                        allow_exclusive: true,
+                        sample_mode: SampleMode::Standalone,
                         exclusive_skip_denom: 8,
                         select_denom: 2,
                     };
@@ -638,6 +731,7 @@ impl FilterRuntime {
                         &mut self.dynamic_generations,
                         &mut self.plan.prior_feedback,
                         &self.plan.bindings,
+                        &self.plan.residual_plans,
                         &self.plan.window_plans,
                         self.file_row_offset,
                         state,
@@ -647,46 +741,138 @@ impl FilterRuntime {
                     )?;
                 }
                 CompiledFilter::Expr { id, .. } => {
-                    if is_zero_io_virtual_prog(prog, &self.plan.bindings[*id]) {
-                        run_zero_io_virtual_prog(
-                            &mut self.stats,
-                            &mut self.dynamic_generations,
-                            &mut self.plan.prior_feedback,
-                            &self.plan.bindings,
-                            &self.plan.window_plans,
-                            self.file_row_offset,
-                            state,
-                            win,
-                            prog,
-                            &mut dynamic_gen_changed,
-                        )?;
-                    } else {
-                        let window_plan = self
-                            .plan
-                            .window_plans
-                            .get(*id)
-                            .and_then(Option::as_deref)
-                            .ok_or_else(|| {
-                                ParquetError::general("Missing physical window expression plan")
-                            })?;
-                        let rows_in = win.sel.selected_count() as u64;
-                        let Some((mask, eval_nanos)) = eval_physical_window_expr(
-                            window_plan,
-                            &self.plan,
-                            state,
-                            win,
-                            self.file_row_offset,
-                            pool.as_deref_mut(),
-                        )?
-                        else {
-                            win.mark_filters_done();
-                            break;
-                        };
-                        let rows_in = win.sel.selected_count().min(rows_in as usize) as u64;
-                        state.apply_selected_mask(win, mask.mask())?;
-                        let rows_out = win.sel.selected_count() as u64;
-                        self.stats
-                            .record_sample(*id, rows_in, rows_out, rows_in, eval_nanos);
+                    let id = *id;
+                    let specialized = self.plan.residual_plan(id);
+                    match specialized {
+                        Some(ResidualPlan::Predicate {
+                            pred,
+                            col_idx,
+                            struct_path,
+                        }) => {
+                            run_compiled_pred_filter(
+                                &mut self.stats,
+                                &self.plan,
+                                state,
+                                win,
+                                id,
+                                0,
+                                *col_idx,
+                                struct_path,
+                                pred,
+                                pool.as_deref_mut(),
+                            )?;
+                        }
+                        Some(ResidualPlan::VirtualPredicate(pred)) => {
+                            run_virtual_pred_filter(
+                                &mut self.stats,
+                                state,
+                                win,
+                                id,
+                                self.file_row_offset,
+                                pred,
+                            )?;
+                        }
+                        Some(ResidualPlan::Conjunction { terms, .. }) => {
+                            let start_sub = win.filter_sub_step();
+                            for sub in start_sub..terms.len() {
+                                if win.sel.is_empty() {
+                                    win.mark_filters_done();
+                                    break;
+                                }
+                                let mode = SampleMode::SubStep {
+                                    is_first_sub: !win.filter_started(),
+                                };
+                                match &terms[sub] {
+                                    PredicateTerm::Virtual(pred) => {
+                                        run_virtual_pred_filter_with_mode(
+                                            &mut self.stats,
+                                            state,
+                                            win,
+                                            id,
+                                            self.file_row_offset,
+                                            pred,
+                                            mode,
+                                        )?;
+                                    }
+                                    PredicateTerm::Physical {
+                                        pred,
+                                        col_idx,
+                                        struct_path,
+                                    } => {
+                                        let used_later = terms[sub + 1..].iter().any(|t| {
+                                            matches!(
+                                                t,
+                                                PredicateTerm::Physical { col_idx: c, .. }
+                                                    if *c == *col_idx
+                                            )
+                                        });
+                                        run_compiled_pred_filter_with_mode(
+                                            &mut self.stats,
+                                            &self.plan,
+                                            state,
+                                            win,
+                                            id,
+                                            sub + 1,
+                                            0,
+                                            *col_idx,
+                                            struct_path,
+                                            pred,
+                                            !used_later,
+                                            mode,
+                                            pool.as_deref_mut(),
+                                        )?;
+                                    }
+                                }
+                                if win.sel.is_empty() {
+                                    win.mark_filters_done();
+                                    break;
+                                }
+                                win.set_filter_sub_step(sub + 1, true);
+                            }
+                        }
+                        None | Some(ResidualPlan::Compound(_)) => {
+                            if is_zero_io_virtual_prog(prog, &self.plan.bindings[id], specialized) {
+                                run_zero_io_virtual_prog(
+                                    &mut self.stats,
+                                    &mut self.dynamic_generations,
+                                    &mut self.plan.prior_feedback,
+                                    &self.plan.bindings,
+                                    &self.plan.residual_plans,
+                                    &self.plan.window_plans,
+                                    self.file_row_offset,
+                                    state,
+                                    win,
+                                    prog,
+                                    &mut dynamic_gen_changed,
+                                )?;
+                            } else {
+                                let window_plan = match specialized {
+                                    Some(ResidualPlan::Compound(c)) => c.plan.as_ref(),
+                                    None => self.plan.window_plan(id).ok_or_else(|| {
+                                        ParquetError::general("Missing window expression plan")
+                                    })?,
+                                    Some(_) => unreachable!("non-compound handled above"),
+                                };
+                                let rows_in = win.sel.selected_count() as u64;
+                                let Some((mask, eval_nanos)) = eval_physical_window_expr(
+                                    window_plan,
+                                    &self.plan,
+                                    state,
+                                    win,
+                                    self.file_row_offset,
+                                    pool.as_deref_mut(),
+                                )?
+                                else {
+                                    win.mark_filters_done();
+                                    break;
+                                };
+                                let rows_in = win.sel.selected_count().min(rows_in as usize) as u64;
+                                state.apply_selected_mask(win, mask.mask())?;
+                                let rows_out = win.sel.selected_count() as u64;
+                                self.stats
+                                    .record_sample(id, rows_in, rows_out, rows_in, eval_nanos);
+                            }
+                        }
                     }
                 }
                 CompiledFilter::Batch {

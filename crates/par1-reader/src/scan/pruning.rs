@@ -505,6 +505,7 @@ impl ParquetScan {
                     pruned.matched_filters,
                     pruned.residual_exprs,
                     Arc::clone(&self.filter_bindings),
+                    &self.columns,
                     parquet,
                     rg,
                     file_row_offset,
@@ -790,9 +791,11 @@ impl ParquetScan {
                     filters.apply_bloom_updates(
                         &matched_ids,
                         updated_residuals,
+                        &self.columns,
                         parquet,
                         row_group,
                         &mut self.rg_chunks,
+                        &self.adaptive,
                     )?
                 } else {
                     false
@@ -817,7 +820,7 @@ impl ParquetScan {
         let run_ci_pruning = self.exec.pruning.page_index && filters.is_some();
         let has_residual_filters = filters.is_some();
         let output_columns = self.output_plan.physical_columns();
-        let all_leaves = active_rg_leaves(&self.columns, output_columns, has_residual_filters);
+        let all_leaves = active_rg_leaves(&self.columns, output_columns, filters.as_ref());
         let ci_leaves = if run_ci_pruning {
             filters
                 .as_ref()

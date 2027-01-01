@@ -105,6 +105,14 @@ impl FilterFeedback {
         self.bound_accum();
     }
 
+    /// Folds incremental drops and elapsed time from a continuation sub-step
+    /// of a multi-step expression filter without inflating `rows_in`.
+    pub(crate) fn add_continuation(&mut self, rows_dropped: u64, run_nanos: u64) {
+        self.rows_dropped = (self.rows_dropped + rows_dropped as f64).min(self.rows_in);
+        self.run_nanos += run_nanos as f64;
+        self.bound_accum();
+    }
+
     /// Folds `other` into `self` with exponential decay ([`DECAY`]), ignoring
     /// empty or invalid inputs and keeping all accumulators bounded.
     pub(crate) fn merge_decayed(&mut self, other: Self) {

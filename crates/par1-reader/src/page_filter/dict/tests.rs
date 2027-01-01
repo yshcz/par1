@@ -155,11 +155,13 @@ fn dict_eval_state_bounds_cached_filters_and_releases_dictionary_body() {
 
     let key0 = DictCacheKey {
         filter_id: 0,
+        sub_id: 0,
         target_type: IrType::Int32,
         generation: 0,
     };
     let key1 = DictCacheKey {
         filter_id: 1,
+        sub_id: 0,
         target_type: IrType::Int32,
         generation: 0,
     };
@@ -709,6 +711,7 @@ fn eval_dict_filter_skips_zero_selected_pages_without_decompressing() {
     );
     let key = DictCacheKey {
         filter_id: 0,
+        sub_id: 0,
         target_type: IrType::Int32,
         generation: 0,
     };
@@ -1064,16 +1067,19 @@ fn eval_dict_filter_raw_bytes_skips_array_bypasses_large_dict_guard_and_lazily_m
     let pred2 = BytesPredicate::StartsWith(Bytes::from_static(b"place_1234"));
     let key1 = DictCacheKey {
         filter_id: 1,
+        sub_id: 0,
         target_type: IrType::Utf8View,
         generation: 0,
     };
     let key2 = DictCacheKey {
         filter_id: 2,
+        sub_id: 0,
         target_type: IrType::Utf8View,
         generation: 0,
     };
     let key3 = DictCacheKey {
         filter_id: 3,
+        sub_id: 0,
         target_type: IrType::Utf8View,
         generation: 0,
     };
@@ -1235,6 +1241,7 @@ fn eval_dict_filter_raw_bytes_utf8_replace_falls_back_to_lossy_match() {
     let pred = BytesPredicate::Cmp(Comparison::Eq(Bytes::copy_from_slice(target.as_bytes())));
     let key = DictCacheKey {
         filter_id: 9,
+        sub_id: 0,
         target_type: IrType::Utf8View,
         generation: 0,
     };
@@ -1367,6 +1374,7 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
 
     let key = DictCacheKey {
         filter_id: 0,
+        sub_id: 0,
         target_type: IrType::Int32,
         generation: 0,
     };
@@ -1545,6 +1553,7 @@ fn v2_zero_match_dict_filter_reads_true_def_levels_without_decompressing_values(
 fn dict_filter_state_keeps_one_generation_per_filter() {
     let key = |filter_id, target_type, generation| DictCacheKey {
         filter_id,
+        sub_id: 0,
         target_type,
         generation,
     };
@@ -1683,6 +1692,7 @@ fn dict_dynamic_generation_evicts_prior_mask_within_tight_budget() {
 
     let key = |filter_id, generation| DictCacheKey {
         filter_id,
+        sub_id: 0,
         target_type: IrType::Int32,
         generation,
     };

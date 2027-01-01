@@ -111,8 +111,20 @@ impl ParquetScan {
         } else {
             &self.columns[..output_columns]
         };
+        let active_filter_mask = filters
+            .as_ref()
+            .map(|rt| rt.plan.active_filter_column_mask(self.columns.len()));
+        let active_mask = active_filter_mask.as_deref().and_then(|fm| {
+            crate::decode::RowGroupFilterPlan::active_column_mask_from_filter_mask(
+                fm,
+                output_columns,
+            )
+        });
         let no_leaves = if has_residual_filters {
-            !active_cols.iter().any(|c| !c.leaves.is_empty())
+            !active_cols
+                .iter()
+                .enumerate()
+                .any(|(c, col)| active_mask.as_ref().is_none_or(|m| m[c]) && !col.leaves.is_empty())
         } else {
             output_columns == 0
         };
@@ -172,6 +184,9 @@ impl ParquetScan {
                 row_group,
                 &mut self.rg_chunks,
                 active_cols,
+                output_columns,
+                active_mask.as_deref(),
+                active_filter_mask.as_deref(),
                 self.pad_chunks,
                 (!merged.is_empty()).then_some(&merged as &dyn PageIndexProvider),
                 prevalidated_offset_indexes,
@@ -191,6 +206,8 @@ impl ParquetScan {
             row_group,
             &mut self.rg_chunks,
             active_cols,
+            active_mask.as_deref(),
+            active_filter_mask.as_deref(),
             output_columns,
             self.output_plan.virtual_columns(),
             strategy == FetchStrategy::FilterFirst,

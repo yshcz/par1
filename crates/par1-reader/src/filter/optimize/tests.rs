@@ -1346,3 +1346,412 @@ fn group_struct_null_pruning_ignores_repeated_child_null_count_and_prefers_non_r
     };
     assert_eq!(file.parquet_schema().column(anchor_leaf).max_rep_level(), 0);
 }
+#[test]
+fn three_valued_pruning_skips_row_groups_and_eliminates_dead_columns() {
+    use crate::{FetchPolicy, ScanPoll, SkipReason};
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::Compression;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use parquet::schema::types::ColumnPath;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int64, false),
+        Field::new("country", DataType::Utf8, true),
+        Field::new("amount", DataType::Int64, true),
+        Field::new("cancelled", DataType::Boolean, true),
+    ]));
+
+    type OrderRow<'a> = (i64, Option<&'a str>, Option<i64>, Option<bool>);
+    let make_batch = |rows: &[OrderRow<'_>]| -> RecordBatch {
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0)));
+        let countries: ArrayRef = Arc::new(StringArray::from_iter(rows.iter().map(|r| r.1)));
+        let amounts: ArrayRef = Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.2)));
+        let cancelled: ArrayRef = Arc::new(arrow_array::BooleanArray::from_iter(
+            rows.iter().map(|r| r.3),
+        ));
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![ids, countries, amounts, cancelled],
+        )
+        .unwrap()
+    };
+
+    // Build 6 row groups exercising every case of:
+    //   ((country == "KR" AND amount >= 100) OR (country == "JP" AND amount >= 200))
+    //   AND NOT(cancelled == true)
+    //
+    // RG 0: all "US" -> excluded via country IN ("JP", "KR")
+    // RG 1: KR & JP with max(amount) == 99 -> excluded via amount >= 100
+    // RG 2: all "KR" (null_count = 0), amount 50..150, cancelled all false ->
+    //       JP branch dropped AND `country` read eliminated AND `cancelled` matched!
+    //       Only `order_id` and `amount` are read; surviving order_id = [202, 203].
+    // RG 3: all "JP", max(amount) == 150 -> excluded via 3VL truth evaluation
+    //       (KR branch FALSE, JP amount >= 200 FALSE) even though country IN ("JP","KR")
+    //       and amount >= 100 both pass individually!
+    // RG 4: all cancelled NULL -> excluded via NOT(UNKNOWN) = UNKNOWN
+    // RG 5: mixed KR/JP/US with NULLs -> surviving order_id = [501, 504].
+    let props = WriterProperties::builder()
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_dictionary_enabled(false)
+        .build();
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).unwrap();
+    let rg_data: Vec<Vec<OrderRow<'_>>> = vec![
+        // RG 0: all US
+        vec![
+            (1, Some("US"), Some(500), Some(false)),
+            (2, Some("US"), Some(900), Some(false)),
+        ],
+        // RG 1: max(amount) = 99
+        vec![
+            (101, Some("KR"), Some(50), Some(false)),
+            (102, Some("JP"), Some(99), Some(false)),
+        ],
+        // RG 2: all KR (non-null), large strings to make `country` chunk clearly measurable
+        vec![
+            (201, Some("KR"), Some(50), Some(false)),
+            (202, Some("KR"), Some(100), Some(false)),
+            (203, Some("KR"), Some(150), Some(false)),
+        ],
+        // RG 3: all JP with max(amount) = 150 (individually passes implied preds,
+        // excluded only by joint 3VL evaluation!)
+        vec![
+            (301, Some("JP"), Some(120), Some(false)),
+            (302, Some("JP"), Some(150), Some(false)),
+        ],
+        // RG 4: cancelled all NULL -> NOT(cancelled == true) is UNKNOWN for all rows
+        vec![
+            (401, Some("KR"), Some(500), None),
+            (402, Some("JP"), Some(500), None),
+        ],
+        // RG 5: mixed countries, amounts, NULLs
+        vec![
+            (501, Some("KR"), Some(120), Some(false)),
+            (502, Some("KR"), Some(120), None),
+            (503, Some("JP"), Some(150), Some(false)),
+            (504, Some("JP"), Some(250), Some(false)),
+            (505, Some("KR"), Some(300), Some(true)),
+            (506, None, Some(300), Some(false)),
+        ],
+    ];
+    for rg in &rg_data {
+        writer.write(&make_batch(rg)).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let bytes = Bytes::from(buf);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    let expr = (col("country").eq("KR").and(col("amount").ge(100_i64)))
+        .or(col("country").eq("JP").and(col("amount").ge(200_i64)))
+        .and(!col("cancelled").eq(true));
+
+    // Verify `planned_row_range()` excludes RG 0 (rows 0..2) and RG 1 (rows 2..4),
+    // starting at RG 2 (row 4) and spanning through RG 5 (row 17).
+    let scan_check = file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["order_id"]))
+                .with_filter(expr.clone()),
+        )
+        .unwrap();
+    assert_eq!(scan_check.planned_row_range().unwrap(), Some(4..17));
+
+    // Drive `ParquetScan` directly to inspect every `RowGroupSkipped` reason and
+    // verify exact byte ranges read (RG 2 must NEVER read `country` or `cancelled`).
+    let footer = file.footer_view();
+    let rg2_country_range = {
+        let c = footer.row_group(2).try_column(1).unwrap();
+        let start = c
+            .dictionary_page_offset()
+            .unwrap_or_else(|| c.data_page_offset()) as u64;
+        start..start + c.total_compressed_size() as u64
+    };
+    let rg2_cancelled_range = {
+        let c = footer.row_group(2).try_column(3).unwrap();
+        let start = c
+            .dictionary_page_offset()
+            .unwrap_or_else(|| c.data_page_offset()) as u64;
+        start..start + c.total_compressed_size() as u64
+    };
+
+    for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
+        let mut scan = file
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["order_id"]))
+                    .with_fetch_policy(policy)
+                    .with_filter(expr.clone()),
+            )
+            .unwrap();
+        let mut skipped = Vec::new();
+        let mut ids = Vec::new();
+        let mut fetched_ranges = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(batch) => {
+                    ids.extend_from_slice(
+                        batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap(),
+                    );
+                }
+                ScanPoll::RowGroupSkipped { row_group, reason } => {
+                    skipped.push((row_group, reason));
+                }
+                ScanPoll::NeedIo => {
+                    let mut reqs = Vec::new();
+                    scan.drain_requests(&mut reqs);
+                    for req in reqs {
+                        fetched_ranges.push(req.range.clone());
+                        let slice = bytes.slice(req.range.start as usize..req.range.end as usize);
+                        scan.complete(req.id, slice).unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        assert_eq!(ids, vec![202, 203, 501, 504], "policy={policy:?}");
+        assert_eq!(
+            skipped,
+            vec![
+                (0, SkipReason::StatsPruned),
+                (1, SkipReason::StatsPruned),
+                (3, SkipReason::StatsPruned),
+                (4, SkipReason::StatsPruned),
+            ],
+            "policy={policy:?}"
+        );
+        // RG 2's `country` and `cancelled` byte ranges must never be fetched!
+        for r in &fetched_ranges {
+            let overlaps = |a: &std::ops::Range<u64>, b: &std::ops::Range<u64>| {
+                a.start < b.end && b.start < a.end
+            };
+            assert!(
+                !overlaps(r, &rg2_country_range),
+                "RG 2 dead `country` column was fetched ({r:?} overlaps {rg2_country_range:?}) under {policy:?}"
+            );
+            assert!(
+                !overlaps(r, &rg2_cancelled_range),
+                "RG 2 AllMatched `cancelled` column was fetched ({r:?} overlaps {rg2_cancelled_range:?}) under {policy:?}"
+            );
+        }
+    }
+
+    // Separate file: country stats disabled + Bloom filter enabled on `country` +
+    // amount stats enabled with max(amount) == 150 on an all-JP row group:
+    // 1. Stats drop the JP branch (`amount >= 200` is FALSE), specializing the RG
+    //    expression to `country == "KR" AND amount >= 100`.
+    // 2. Bloom then probes only `"KR"` against `country`'s Bloom filter -> misses ->
+    //    excludes the entire row group with `SkipReason::BloomPruned`!
+    let bloom_props = WriterProperties::builder()
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_column_statistics_enabled(ColumnPath::from("country"), EnabledStatistics::None)
+        .set_column_bloom_filter_enabled(ColumnPath::from("country"), true)
+        .set_column_bloom_filter_fpp(ColumnPath::from("country"), 0.001)
+        .set_column_bloom_filter_max_ndv(ColumnPath::from("country"), 16)
+        .build();
+    let mut bloom_buf = Vec::new();
+    let mut bw =
+        ArrowWriter::try_new(&mut bloom_buf, Arc::clone(&schema), Some(bloom_props)).unwrap();
+    // RG 0: all JP, max(amount) = 150 -> stats drops JP branch -> Bloom misses "KR" -> BloomPruned!
+    bw.write(&make_batch(&[
+        (1, Some("JP"), Some(120), Some(false)),
+        (2, Some("JP"), Some(150), Some(false)),
+    ]))
+    .unwrap();
+    bw.flush().unwrap();
+    // RG 1: all US, amount = 500 -> implied country IN ("JP", "KR") misses Bloom -> BloomPruned!
+    bw.write(&make_batch(&[
+        (3, Some("US"), Some(500), Some(false)),
+        (4, Some("US"), Some(600), Some(false)),
+    ]))
+    .unwrap();
+    bw.flush().unwrap();
+    // RG 2: KR, amount = 150 -> survives!
+    bw.write(&make_batch(&[(5, Some("KR"), Some(150), Some(false))]))
+        .unwrap();
+    bw.flush().unwrap();
+    bw.close().unwrap();
+    let bloom_bytes = Bytes::from(bloom_buf);
+    let bloom_file = ParquetFile::open(&bloom_bytes, OpenOptions::default()).unwrap();
+
+    let mut bloom_scan = bloom_file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["order_id"]))
+                .with_filter(expr),
+        )
+        .unwrap();
+    let mut bloom_skipped = Vec::new();
+    let mut bloom_ids = Vec::new();
+    loop {
+        match bloom_scan.poll_batch().unwrap() {
+            ScanPoll::Ready(batch) => {
+                bloom_ids
+                    .extend_from_slice(batch.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+            }
+            ScanPoll::RowGroupSkipped { row_group, reason } => {
+                bloom_skipped.push((row_group, reason));
+            }
+            ScanPoll::NeedIo => {
+                let mut reqs = Vec::new();
+                bloom_scan.drain_requests(&mut reqs);
+                for req in reqs {
+                    let slice = bloom_bytes.slice(req.range.start as usize..req.range.end as usize);
+                    bloom_scan.complete(req.id, slice).unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(bloom_ids, vec![5]);
+    assert_eq!(
+        bloom_skipped,
+        vec![(0, SkipReason::BloomPruned), (1, SkipReason::BloomPruned),]
+    );
+}
+
+#[test]
+fn bloom_respects_row_group_stats_disabled_and_reranks_adaptive_specialization() {
+    use crate::{FetchPolicy, ScanPoll, SkipReason};
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use parquet::basic::Compression;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use parquet::schema::types::ColumnPath;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("big", DataType::Utf8, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_column_bloom_filter_enabled(ColumnPath::from("tag"), true)
+        .set_column_bloom_filter_fpp(ColumnPath::from("tag"), 0.001)
+        .set_column_bloom_filter_max_ndv(ColumnPath::from("tag"), 32)
+        .build();
+    let mut buf = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&schema), Some(props)).unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            // All non-null values (chunk stats say null_count = 0), but nullable column.
+            Arc::new(StringArray::from(vec![
+                Some("a"),
+                Some("b"),
+                Some("c"),
+                Some("d"),
+            ])),
+            Arc::new(StringArray::from(vec![
+                "x".repeat(256),
+                "y".repeat(256),
+                "z".repeat(256),
+                "w".repeat(256),
+            ])),
+        ],
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let bytes = Bytes::from(buf);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    // 1. With `row_group_stats: false, bloom_filters: true`, a nullable column's
+    //    `or_null()` predicate must NOT read `null_count = 0` from chunk stats to
+    //    exclude the RG via Bloom!
+    let pruning = crate::PruningOptions {
+        row_group_stats: false,
+        bloom_filters: true,
+        page_index: false,
+        dictionary_pages: false,
+    };
+    let mut scan = file
+        .scan(
+            ScanOptions::new()
+                .with_pruning(pruning)
+                .with_filter(col("tag").eq("missing").or_null()),
+        )
+        .unwrap();
+    let mut skipped = Vec::new();
+    let mut ids = Vec::new();
+    loop {
+        match scan.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                ids.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+            }
+            ScanPoll::RowGroupSkipped { row_group, reason } => skipped.push((row_group, reason)),
+            ScanPoll::NeedIo => {
+                let mut reqs = Vec::new();
+                scan.drain_requests(&mut reqs);
+                for req in reqs {
+                    scan.complete(
+                        req.id,
+                        bytes.slice(req.range.start as usize..req.range.end as usize),
+                    )
+                    .unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+    assert!(ids.is_empty());
+    // Must be FilteredOut (decoded), NOT BloomPruned (since row_group_stats = false).
+    assert_eq!(skipped, vec![(0, SkipReason::FilteredOut)]);
+
+    // 2. Bloom specialization shrinking `(tag == "missing" AND big == "x") OR row_number() < 2`
+    //    to pure-virtual `row_number() < 2` under `FilterOrder::Adaptive` + `FetchPolicy::Eager`:
+    //    `big` must never be read when only `id` is projected.
+    let expr = (col("tag").eq("missing").and(col("big").eq("nope")))
+        .or(crate::filter::row_number().lt(2_i64));
+    let big_range = {
+        let c = file.footer_view().row_group(0).try_column(2).unwrap();
+        let start = c
+            .dictionary_page_offset()
+            .unwrap_or_else(|| c.data_page_offset()) as u64;
+        start..start + c.total_compressed_size() as u64
+    };
+    let mut scan2 = file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_fetch_policy(FetchPolicy::Eager)
+                .with_filter(expr),
+        )
+        .unwrap();
+    let mut ids2 = Vec::new();
+    let mut fetched = Vec::new();
+    loop {
+        match scan2.poll_batch().unwrap() {
+            ScanPoll::Ready(b) => {
+                ids2.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+            }
+            ScanPoll::RowGroupSkipped { .. } => {}
+            ScanPoll::NeedIo => {
+                let mut reqs = Vec::new();
+                scan2.drain_requests(&mut reqs);
+                for req in reqs {
+                    fetched.push(req.range.clone());
+                    scan2
+                        .complete(
+                            req.id,
+                            bytes.slice(req.range.start as usize..req.range.end as usize),
+                        )
+                        .unwrap();
+                }
+            }
+            ScanPoll::Finished => break,
+        }
+    }
+    assert_eq!(ids2, vec![1, 2]);
+    assert!(
+        fetched
+            .iter()
+            .all(|r| !(r.start < big_range.end && big_range.start < r.end)),
+        "dead `big` column was fetched after Bloom specialization: {fetched:?} vs {big_range:?}"
+    );
+}

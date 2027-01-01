@@ -137,6 +137,8 @@ pub(crate) struct CompiledExpr {
     implied_preds: Vec<PhysicalPredicate>,
     has_physical_leaves: bool,
     has_virtual_leaves: bool,
+    num_physical_roots: usize,
+    num_virtual_slots: usize,
 }
 
 impl CompiledExpr {
@@ -145,12 +147,16 @@ impl CompiledExpr {
         implied_preds: Vec<PhysicalPredicate>,
         has_physical_leaves: bool,
         has_virtual_leaves: bool,
+        num_physical_roots: usize,
+        num_virtual_slots: usize,
     ) -> Self {
         Self {
             root,
             implied_preds,
             has_physical_leaves,
             has_virtual_leaves,
+            num_physical_roots,
+            num_virtual_slots,
         }
     }
 
@@ -160,11 +166,16 @@ impl CompiledExpr {
         &self.root
     }
 
-    /// Necessary physical predicates implied whenever this expression is `TRUE`
-    /// (sound for exclusion only).
+    /// Number of physical root slots bound by this expression.
     #[inline]
-    pub(crate) fn implied_preds(&self) -> &[PhysicalPredicate] {
-        &self.implied_preds
+    pub(crate) const fn num_physical_roots(&self) -> usize {
+        self.num_physical_roots
+    }
+
+    /// Number of virtual column slots bound by this expression.
+    #[inline]
+    pub(crate) const fn num_virtual_slots(&self) -> usize {
+        self.num_virtual_slots
     }
 
     /// Whether this expression references any physical Parquet leaf.
@@ -177,5 +188,12 @@ impl CompiledExpr {
     #[inline]
     pub(crate) const fn has_virtual_leaves(&self) -> bool {
         self.has_virtual_leaves
+    }
+
+    /// Necessary physical predicates implied whenever this expression is `TRUE`
+    /// (sound for exclusion only).
+    #[inline]
+    pub(crate) fn implied_preds(&self) -> &[PhysicalPredicate] {
+        &self.implied_preds
     }
 }

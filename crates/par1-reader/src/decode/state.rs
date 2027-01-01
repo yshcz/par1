@@ -116,6 +116,13 @@ pub(crate) struct DecodeState {
     /// Number of columns actually opened for this RG (`columns.len()` when
     /// residual filters are attached, else `output_plan.physical_columns()`).
     pub(super) active_columns: usize,
+    /// Optional per-column active mask (`len == active_columns`) when one or
+    /// more filter-only columns are dropped for this row group by per-RG
+    /// pruning/specialization (`None` when all `0..active_columns` are active).
+    pub(super) active_column_mask: Option<Vec<bool>>,
+    /// Sorted indices of projected output columns (`0..output_columns`) that
+    /// are referenced by at least one active (unskipped) filter on this RG.
+    pub(super) active_filter_output_cols: Vec<usize>,
     pub(super) options: ChunkOptions,
     pub(super) stage: DecodePhase,
     /// Buffered ready batches (or coalesced `Columns::None` count) waiting
@@ -164,6 +171,13 @@ impl DecodeState {
     #[inline]
     pub(super) fn schema(&self) -> &Arc<IrSchema> {
         self.output_plan.schema()
+    }
+
+    /// Whether projected output column `col_idx` (`0..output_columns()`) is
+    /// not referenced by any active filter on this row group.
+    #[inline]
+    pub(super) fn is_output_only_for_rg(&self, col_idx: usize) -> bool {
+        col_idx < self.output_columns() && !self.active_filter_output_cols.contains(&col_idx)
     }
 
     #[inline]

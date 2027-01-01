@@ -1493,6 +1493,7 @@ fn flat_leaf_supports_arbitrary_max_def_levels_across_page_formats_and_eval_path
 
         let filter_key = DictCacheKey {
             filter_id: 0,
+            sub_id: 0,
             target_type: IrType::Int32,
             generation: 0,
         };

@@ -164,6 +164,7 @@ impl DecodeState {
             return;
         }
         let active_cols = &self.columns[..self.active_columns];
+        let active_mask = self.active_column_mask.as_deref();
         let col_cursors = &open.columns;
         let orig_rg_cursor = self.orig_rg_cursor;
         let chunk_bytes = &mut self.chunk_bytes;
@@ -171,7 +172,9 @@ impl DecodeState {
             let Some(min_row) = active_cols
                 .iter()
                 .enumerate()
-                .filter(|(_, col)| col.leaves.iter().any(|l| l.leaf == leaf))
+                .filter(|(c, col)| {
+                    active_mask.is_none_or(|m| m[*c]) && col.leaves.iter().any(|l| l.leaf == leaf)
+                })
                 .map(|(c, _)| orig_rg_cursor.saturating_sub(col_cursors[c].pending_skips))
                 .min()
             else {
@@ -248,8 +251,9 @@ impl DecodeState {
 
         let mut any_unopened = false;
         let mut open_targets = Vec::new();
+        let active_mask = self.active_column_mask.as_deref();
         for (c, col) in self.columns.iter().take(self.active_columns).enumerate() {
-            if col.leaves.iter().any(|l| l.leaf == leaf) {
+            if active_mask.is_none_or(|m| m[c]) && col.leaves.iter().any(|l| l.leaf == leaf) {
                 if open.columns[c].decoder.is_some() {
                     open_targets.push(c);
                 } else {
@@ -330,6 +334,7 @@ impl DecodeState {
                 ));
             }
         };
+        let active_mask = self.active_column_mask.as_deref();
         if let Some(open) = self.stage.as_open_mut() {
             open.columns[c].decoder = Some(decoder);
             for leaf in &self.columns[c].leaves {
@@ -339,7 +344,8 @@ impl DecodeState {
                     .take(self.active_columns)
                     .enumerate()
                     .any(|(other, col)| {
-                        open.columns[other].decoder.is_none()
+                        active_mask.is_none_or(|m| m[other])
+                            && open.columns[other].decoder.is_none()
                             && col.leaves.iter().any(|l| l.leaf == leaf.leaf)
                     });
                 if !still_needed {
@@ -813,7 +819,7 @@ impl DecodeState {
         debug_assert_ne!(sel.len(), 0);
         let pre_filter_sel = (!self.payload_page_trackers.is_empty()).then(|| sel.clone());
         let filter_progress = if has_filters {
-            FilterProgress::At(0)
+            FilterProgress::START
         } else {
             FilterProgress::Done
         };

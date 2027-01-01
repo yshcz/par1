@@ -29,11 +29,16 @@ pub(crate) const DICT_KEY_CHUNK: usize = 256;
 /// A static predicate or column hook always uses generation `0`. A dynamic
 /// filter uses the generation of the snapshot whose predicate built the
 /// mask, so a mask is never reused once that filter moves to another
-/// generation.
+/// generation. Distinct predicates within one compound filter (prefilters,
+/// conjunction terms, or expression leaves) use distinct `sub_id`s so they
+/// never collide or evict each other.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DictCacheKey {
     /// Registration index of the filter.
     pub(crate) filter_id: usize,
+    /// Sub-predicate index within a compound filter (`0` for standalone
+    /// filters; distinct per conjunction term, prefilter, or expression leaf).
+    pub(crate) sub_id: usize,
     /// Target type of the decoded column.
     pub(crate) target_type: IrType,
     /// [`PredicateSnapshot::generation`](crate::filter::PredicateSnapshot::generation)
@@ -42,10 +47,11 @@ pub(crate) struct DictCacheKey {
 }
 
 impl DictCacheKey {
-    /// Whether `other` names the same filter and target type as `self` at a
-    /// different generation.
+    /// Whether `other` names the same filter, sub-predicate, and target type
+    /// as `self` at a different generation.
     fn is_superseded_by(&self, other: &Self) -> bool {
         self.filter_id == other.filter_id
+            && self.sub_id == other.sub_id
             && self.target_type == other.target_type
             && self.generation != other.generation
     }
