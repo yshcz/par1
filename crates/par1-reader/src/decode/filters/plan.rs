@@ -10,6 +10,7 @@ use super::super::binding::FilterBinding;
 use crate::adaptive::{ColdStartKey, FilterFeedback};
 use crate::file::footer::RowGroupChunkCache;
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
+use crate::filter::optimize::ResidualExpr;
 use crate::filter::plan::WindowExprPlan;
 
 /// Returns whether a column chunk's data pages are dictionary-encoded.
@@ -177,6 +178,10 @@ pub(crate) struct RowGroupFilterPlan {
     pub(crate) skip_filter: Vec<bool>,
     /// Indexed by [`CompiledFilter::id`]: `BoundColumn` binding for each filter.
     pub(crate) bindings: Arc<[FilterBinding]>,
+    /// Indexed by [`CompiledFilter::id`]: per-row-group specialized expression
+    /// state for [`CompiledFilter::Expr`] filters (empty when no expression
+    /// specialized on this row group).
+    pub(crate) residual_exprs: Vec<Option<ResidualExpr>>,
     /// Indexed by [`CompiledFilter::id`]: cost-ordered window evaluation plans for
     /// active [`CompiledFilter::Expr`] filters on this row group.
     pub(super) window_plans: Vec<Option<Arc<WindowExprPlan>>>,

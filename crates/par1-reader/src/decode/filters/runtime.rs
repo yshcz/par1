@@ -154,6 +154,7 @@ impl FilterRuntime {
                 scan_plan: plan,
                 skip_filter,
                 bindings,
+                residual_exprs,
                 window_plans,
                 cold_keys,
                 prior_feedback,
@@ -183,6 +184,82 @@ impl FilterRuntime {
     #[inline]
     pub(in super::super) fn has_active_zero_io_virtual_filters(&self) -> bool {
         self.has_active_zero_io_virtual
+    }
+
+    /// File-global 0-based starting row index of this row group.
+    #[inline]
+    pub(crate) fn file_row_offset(&self) -> i64 {
+        self.file_row_offset
+    }
+
+    /// Marks filter `id` skipped on this row group and clears any per-RG
+    /// specialized expression state for it.
+    fn mark_filter_skipped(&mut self, id: usize) {
+        if id < self.plan.skip_filter.len() {
+            self.plan.skip_filter[id] = true;
+            if let Some(slot) = self.plan.residual_exprs.get_mut(id) {
+                *slot = None;
+            }
+            if let Some(slot) = self.plan.window_plans.get_mut(id) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Applies Bloom-pruning updates to this row group's filter plan: marks
+    /// newly `AllMatched` expressions skipped and rebuilds window plans for
+    /// expressions narrowed by Bloom misses. Returns `Ok(true)` when every
+    /// filter in the chain is now skipped.
+    pub(crate) fn apply_bloom_updates(
+        &mut self,
+        matched_ids: &[usize],
+        updated_residuals: Vec<(usize, ResidualExpr)>,
+        footer: FooterView<'_>,
+        row_group: usize,
+        rg_chunks: &mut RowGroupChunkCache,
+    ) -> Result<bool> {
+        let n = self.plan.scan_plan.filters().len();
+        for &id in matched_ids {
+            self.mark_filter_skipped(id);
+        }
+        for (id, residual) in updated_residuals {
+            if id < n && !self.plan.skip_filter[id] {
+                if self.plan.residual_exprs.len() < n {
+                    self.plan.residual_exprs.resize(n, None);
+                }
+                if let FilterBinding::Expr { col_indices } = &self.plan.bindings[id] {
+                    let mut leaf_tier = |leaf: usize| -> u8 {
+                        leaf_cold_info(footer, row_group, rg_chunks, leaf).map_or(5, |(_, t)| t)
+                    };
+                    self.plan.window_plans[id] = Some(Arc::new(WindowExprPlan::compile(
+                        residual.simplified(),
+                        col_indices,
+                        &mut leaf_tier,
+                    )));
+                }
+                self.plan.residual_exprs[id] = Some(residual);
+            }
+        }
+        let all_matched = self.plan.skip_filter.iter().all(|&s| s);
+        if !all_matched {
+            self.has_active_zero_io_virtual =
+                if self.plan.scan_plan.order() == FilterOrder::Adaptive {
+                    self.plan.scan_plan.filters().iter().any(|prog| {
+                        !self.plan.skip_filter[prog.id()]
+                            && is_zero_io_virtual_prog(prog, &self.plan.bindings[prog.id()])
+                    })
+                } else {
+                    self.plan
+                        .run_order
+                        .iter()
+                        .map(|&idx| &self.plan.scan_plan.filters()[idx])
+                        .find(|prog| !self.plan.skip_filter[prog.id()])
+                        .is_some_and(|prog| {
+                            is_zero_io_virtual_prog(prog, &self.plan.bindings[prog.id()])
+                        })
+                };
+        }
+        Ok(all_matched)
     }
 }
 

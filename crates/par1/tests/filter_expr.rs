@@ -1159,3 +1159,248 @@ fn randomized_three_valued_pruning_matches_row_by_row_reference() {
         );
     }
 }
+#[test]
+fn bloom_prunes_negated_non_null_branch_and_rejects_corrupt_float_null_count() {
+    use par1::format::schema::ColumnPath;
+    use par1::writer::{BloomFilterOptions, ColumnOptions, StatisticsLevel, WriteOptions};
+    use par1::{PruningOptions, ScanPoll};
+
+    // 1. Negated Bloom pruning: `NOT(x = 101 AND y >= 500)` on non-null `x`
+    //    containing only even integers with a Bloom filter proves `AllMatched`
+    //    and reads 0 data bytes with `Columns::None`.
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("x", IrType::Int64, false),
+        IrField::new("y", IrType::Int64, false),
+        IrField::new("x_opt", IrType::Int64, true),
+    ]));
+    let n = 1024usize;
+    let ids = IrColumn::from_typed(
+        &IrType::Int64,
+        IrBuf::from_vec((0..n as i64).collect()),
+        0,
+        n,
+        None,
+    )
+    .unwrap();
+    let xs = IrColumn::from_typed(
+        &IrType::Int64,
+        IrBuf::from_vec((0..n as i64).map(|i| i * 2).collect()),
+        0,
+        n,
+        None,
+    )
+    .unwrap();
+    let ys = IrColumn::from_typed(
+        &IrType::Int64,
+        IrBuf::from_vec((0..n as i64).collect()),
+        0,
+        n,
+        None,
+    )
+    .unwrap();
+    let mut xopt_vals = Vec::with_capacity(n);
+    let mut xopt_valid = BitBuilder::new(n);
+    for i in 0..n as i64 {
+        let valid = i % 2 == 0;
+        xopt_valid.append(valid);
+        xopt_vals.push(if valid { i * 2 } else { 0 });
+    }
+    let xopt = IrColumn::from_typed(
+        &IrType::Int64,
+        IrBuf::from_vec(xopt_vals),
+        0,
+        n,
+        xopt_valid.finish_validity(),
+    )
+    .unwrap();
+    let batch = IrBatch::try_new(Arc::clone(&schema), vec![ids, xs, ys, xopt], n).unwrap();
+
+    let wopts = WriteOptions::new()
+        .with_column(
+            ColumnPath::from("x"),
+            ColumnOptions::new()
+                .with_statistics(StatisticsLevel::None)
+                .with_bloom_filter(Some(
+                    BloomFilterOptions::new().with_fpp(0.001).with_ndv(1024),
+                )),
+        )
+        .with_column(
+            ColumnPath::from("x_opt"),
+            ColumnOptions::new()
+                .with_statistics(StatisticsLevel::Chunk)
+                .with_bloom_filter(Some(
+                    BloomFilterOptions::new().with_fpp(0.001).with_ndv(1024),
+                )),
+        );
+    let mut w = ParquetWriter::try_new_with(Vec::new(), schema, wopts).unwrap();
+    w.write(&batch).unwrap();
+    let (_meta, raw) = w.finish_into_inner().unwrap();
+    let bytes = Bytes::from(raw);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    let not_expr = !(col("x").eq(101_i64).and(col("y").ge(500_i64)));
+    let mut reader: ParquetReader<Bytes> = file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::None)
+                .with_filter(not_expr),
+        )
+        .unwrap()
+        .into_reader(bytes.clone());
+    let mut count = 0usize;
+    for b in &mut reader {
+        count += b.unwrap().num_rows();
+    }
+    assert_eq!(count, n);
+    assert_eq!(
+        reader.metrics().compressed_bytes_consumed,
+        0,
+        "NOT(x = 101 AND y >= 500) must prove AllMatched via Bloom and decode 0 data bytes"
+    );
+
+    // Nullable `x_opt` has NULLs on odd rows (`y >= 500` on rows 500..1024):
+    // when `x_opt` is NULL and `y >= 500`, `x_opt = 101 AND y >= 500` is UNKNOWN,
+    // so `NOT(UNKNOWN) = UNKNOWN` must EXCLUDE those odd rows!
+    let not_opt_expr = !(col("x_opt").eq(101_i64).and(col("y").ge(500_i64)));
+    let mut reader_opt: ParquetReader<Bytes> = file
+        .scan(
+            ScanOptions::new()
+                .with_columns(Columns::names(["id"]))
+                .with_filter(not_opt_expr),
+        )
+        .unwrap()
+        .into_reader(bytes);
+    let mut opt_ids = Vec::new();
+    for b in &mut reader_opt {
+        opt_ids.extend_from_slice(
+            b.unwrap()
+                .column(0)
+                .unwrap()
+                .as_scalar_slice::<i64>()
+                .unwrap(),
+        );
+    }
+    let expected_opt_ids: Vec<i64> = (0..n as i64)
+        .filter(|&i| !(i % 2 == 1 && i >= 500))
+        .collect();
+    assert_eq!(opt_ids, expected_opt_ids);
+
+    // 2. Corrupt float statistics (`null_count = 0`, `nan_count > num_values`)
+    //    must be rejected by Bloom pruning just like `resolve_row_group_stats`:
+    //    neither dropping NULLs on `.or_null()` nor emitting NULLs on `NOT(...)`.
+    let fschema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("x", IrType::Float64, true),
+    ]));
+    let fids = IrColumn::from_typed(
+        &IrType::Int64,
+        IrBuf::from_vec(vec![10_i64, 11, 12]),
+        0,
+        3,
+        None,
+    )
+    .unwrap();
+    let mut fvalid = BitBuilder::new(3);
+    fvalid.append(false);
+    fvalid.append(true);
+    fvalid.append(true);
+    let fxs = IrColumn::from_typed(
+        &IrType::Float64,
+        IrBuf::from_vec(vec![0.0_f64, 1.0, 3.0]),
+        0,
+        3,
+        fvalid.finish_validity(),
+    )
+    .unwrap();
+    let fbatch = IrBatch::try_new(Arc::clone(&fschema), vec![fids, fxs], 3).unwrap();
+    let fwopts = WriteOptions::new().with_column(
+        ColumnPath::from("x"),
+        ColumnOptions::new()
+            .with_statistics(StatisticsLevel::Chunk)
+            .with_bloom_filter(Some(BloomFilterOptions::new().with_fpp(0.001).with_ndv(8))),
+    );
+    let mut fw = ParquetWriter::try_new_with(Vec::new(), fschema, fwopts).unwrap();
+    fw.write(&fbatch).unwrap();
+    let (_meta, raw_f) = fw.finish_into_inner().unwrap();
+
+    // Rewrite footer metadata so `x`'s column chunk claims contradictory stats:
+    // `null_count = 0` and `nan_count = 4` (> num_values = 3).
+    let foot_len =
+        u32::from_le_bytes(raw_f[raw_f.len() - 8..raw_f.len() - 4].try_into().unwrap()) as usize;
+    let foot_start = raw_f.len() - 8 - foot_len;
+    let decoded = par1::format::metadata::decode_footer(
+        &raw_f,
+        &par1::format::metadata::MetadataOptions::default(),
+    )
+    .unwrap();
+    let mut rgs = decoded.row_groups().to_vec();
+    let bad_stats = rgs[0]
+        .column(1)
+        .statistics()
+        .unwrap()
+        .clone()
+        .with_null_count(Some(0))
+        .with_nan_count(Some(4));
+    rgs[0].column_mut(1).set_statistics(Some(bad_stats));
+    let mut corrupt = raw_f[..foot_start].to_vec();
+    par1::format::metadata::encode_footer(
+        &mut corrupt,
+        decoded.properties(),
+        decoded.schema(),
+        &rgs,
+        false,
+    )
+    .unwrap();
+    let corrupt_bytes = Bytes::from(corrupt);
+    let corrupt_file = ParquetFile::open(&corrupt_bytes, OpenOptions::default()).unwrap();
+
+    let run_corrupt = |expr: FilterExpr, bloom_on: bool| -> Vec<i64> {
+        let mut pruning = PruningOptions::ALL;
+        pruning.bloom_filters = bloom_on;
+        let mut scan = corrupt_file
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["id"]))
+                    .with_pruning(pruning)
+                    .with_filter(expr),
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    out.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::NeedIo => {
+                    let mut reqs = Vec::new();
+                    scan.drain_requests(&mut reqs);
+                    for req in reqs {
+                        scan.complete(
+                            req.id,
+                            corrupt_bytes.slice(req.range.start as usize..req.range.end as usize),
+                        )
+                        .unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        out
+    };
+
+    // Single-column `.or_null()` predicate: must keep NULL row 10!
+    assert_eq!(
+        run_corrupt(FilterExpr::from(col("x").eq(2.0_f64).or_null()), true),
+        vec![10]
+    );
+    // Compound `.or_null() OR id == 12`: must return [10, 12] both with Bloom OFF and ON!
+    let or_expr = col("x").eq(2.0_f64).or_null().or(col("id").eq(12_i64));
+    assert_eq!(run_corrupt(or_expr.clone(), false), vec![10, 12]);
+    assert_eq!(run_corrupt(or_expr, true), vec![10, 12]);
+    // Negated compound `NOT(x == 2.0 AND id == 10)`: NULL row 10 gives UNKNOWN -> must NOT emit 10!
+    let not_corrupt = !(col("x").eq(2.0_f64).and(col("id").eq(10_i64)));
+    assert_eq!(run_corrupt(not_corrupt.clone(), false), vec![11, 12]);
+    assert_eq!(run_corrupt(not_corrupt, true), vec![11, 12]);
+}
