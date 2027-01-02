@@ -2346,3 +2346,826 @@ fn page_index_truth_set_prunes_misaligned_or_not_virtual_and_all_matched() {
         m_am_no.compressed_bytes_consumed
     );
 }
+
+#[test]
+fn interval_residual_misaligned_dead_leaf_skip_remote_io_and_shared_output() {
+    use std::ops::Range;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use par1::reader::{FetchPolicy, FilterOrder, IoHints, PruningOptions, ReadAt, ScanMetrics};
+    use par1::writer::{ColumnOptions, Compression, StatisticsLevel, WriteOptions};
+
+    struct CountingRemote {
+        data: Bytes,
+        bytes_read: AtomicU64,
+    }
+
+    impl ReadAt for CountingRemote {
+        fn size(&self) -> std::io::Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        fn read_at(&self, range: Range<u64>) -> std::io::Result<Bytes> {
+            self.bytes_read
+                .fetch_add(range.end - range.start, Ordering::Relaxed);
+            Ok(self.data.slice(range.start as usize..range.end as usize))
+        }
+
+        fn read_ranges(&self, ranges: &[Range<u64>]) -> std::io::Result<Vec<Bytes>> {
+            let chunks = self.data.read_ranges(ranges)?;
+            let total: u64 = chunks.iter().map(|b| b.len() as u64).sum();
+            self.bytes_read.fetch_add(total, Ordering::Relaxed);
+            Ok(chunks)
+        }
+
+        fn hints(&self) -> IoHints {
+            IoHints::REMOTE
+        }
+    }
+
+    // 16,384 rows in 1 RG with deliberately misaligned page boundaries:
+    // `a` (~1 KiB pages -> ~128 rows/page) vs `b` (~2.5 KiB pages -> ~320 rows/page).
+    // Regions:
+    // - 0..3000:      a in [0, 50] (AllMatched for a <= 250), b in [10000, 20000] (dead)
+    // - 3000..5000:   a in [0, 500] (partial), b in [10000, 20000] (dead)
+    // - 5000..9000:   a in [10000, 20000] (dead), b in [10000, 20000] (dead -> excluded)
+    // - 9000..10500:  a in [0, 500] (partial), b in [0, 500] (partial -> overlap Full)
+    // - 10500..13500: a in [10000, 20000] (dead), b in [0, 500] (partial)
+    // - 13500..16384: a in [10000, 20000] (dead), b in [0, 50] (AllMatched for b <= 250)
+    let n = 16_384usize;
+    let ids: Vec<i64> = (0..n as i64).collect();
+    let mut a_vals = Vec::with_capacity(n);
+    let mut b_vals = Vec::with_capacity(n);
+    let mut payload_owned = Vec::with_capacity(n);
+    for i in 0..n {
+        let (va, vb) = match i {
+            0..3_000 => ((i % 50) as i64, 15_000 + (i % 1_000) as i64),
+            3_000..5_000 => (((i * 37) % 500) as i64, 15_000 + (i % 1_000) as i64),
+            5_000..9_000 => (15_000 + (i % 1_000) as i64, 15_000 + (i % 1_000) as i64),
+            9_000..10_500 => (((i * 37) % 500) as i64, ((i * 53) % 500) as i64),
+            10_500..13_500 => (15_000 + (i % 1_000) as i64, ((i * 53) % 500) as i64),
+            _ => (15_000 + (i % 1_000) as i64, (i % 50) as i64),
+        };
+        a_vals.push(va);
+        b_vals.push(vb);
+        payload_owned.push(format!("row_{i:06}_payload_padding_text_xyz"));
+    }
+    let payload_refs: Vec<Option<&str>> = payload_owned.iter().map(|s| Some(s.as_str())).collect();
+
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("a", IrType::Int64, false),
+        IrField::new("b", IrType::Int64, false),
+        IrField::new("payload", IrType::Utf8, false),
+    ]));
+    let batch = IrBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(ids), 0, n, None).unwrap(),
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(a_vals.clone()), 0, n, None)
+                .unwrap(),
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(b_vals.clone()), 0, n, None)
+                .unwrap(),
+            make_utf8(&payload_refs),
+        ],
+        n,
+    )
+    .unwrap();
+
+    let opts = WriteOptions::new()
+        .with_compression(Compression::SNAPPY)
+        .with_statistics(StatisticsLevel::Page)
+        .with_max_row_group_rows(Some(n))
+        .with_dictionary(false)
+        .with_column("id", ColumnOptions::new().with_data_page_rows(512))
+        .with_column("a", ColumnOptions::new().with_data_page_rows(256))
+        .with_column("b", ColumnOptions::new().with_data_page_rows(384))
+        .with_column("payload", ColumnOptions::new().with_data_page_rows(512));
+    let mut raw = Vec::new();
+    let mut w = ParquetWriter::try_new_with(&mut raw, Arc::clone(&schema), opts).unwrap();
+    w.write(&batch).unwrap();
+    w.finish().unwrap();
+    let bytes = Bytes::from(raw);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    let expr = col("a")
+        .between(0_i64, 250_i64)
+        .or(col("b").between(0_i64, 250_i64));
+    let expected_rows: Vec<usize> = (0..n)
+        .filter(|&i| (0..=250).contains(&a_vals[i]) || (0..=250).contains(&b_vals[i]))
+        .collect();
+
+    type OutputRow = (i64, Option<i64>, Option<i64>, String);
+    let run_remote = |cols: Columns,
+                      policy: FetchPolicy,
+                      order: FilterOrder,
+                      batch_size: usize,
+                      page_index: bool|
+     -> (Vec<OutputRow>, ScanMetrics, u64) {
+        let mut pruning = PruningOptions::ALL;
+        pruning.page_index = page_index;
+        pruning.bloom_filters = false;
+        let src = Arc::new(CountingRemote {
+            data: bytes.clone(),
+            bytes_read: AtomicU64::new(0),
+        });
+        let scan_opts = ScanOptions::new()
+            .with_columns(cols)
+            .with_fetch_policy(policy)
+            .with_filter_order(order)
+            .with_batch_size(batch_size)
+            .with_pruning(pruning)
+            .with_filter(expr.clone());
+        let mut reader = file.scan(scan_opts).unwrap().into_reader(Arc::clone(&src));
+        let mut out = Vec::new();
+        for b in &mut reader {
+            let b = b.unwrap();
+            let id_col = b.column(0).unwrap().as_scalar_slice::<i64>().unwrap();
+            let ncols = b.num_columns();
+            for r in 0..b.num_rows() {
+                let (va, vb, vp) = match ncols {
+                    2 => {
+                        let par1::ir::IrData::Utf8(v) = b.column(1).unwrap().data() else {
+                            panic!("expected utf8 payload");
+                        };
+                        (None, None, v.value(r).to_owned())
+                    }
+                    3 => {
+                        let a_s = b.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
+                        let par1::ir::IrData::Utf8(v) = b.column(2).unwrap().data() else {
+                            panic!("expected utf8 payload");
+                        };
+                        (Some(a_s[r]), None, v.value(r).to_owned())
+                    }
+                    4 => {
+                        let a_s = b.column(1).unwrap().as_scalar_slice::<i64>().unwrap();
+                        let b_s = b.column(2).unwrap().as_scalar_slice::<i64>().unwrap();
+                        let par1::ir::IrData::Utf8(v) = b.column(3).unwrap().data() else {
+                            panic!("expected utf8 payload");
+                        };
+                        (Some(a_s[r]), Some(b_s[r]), v.value(r).to_owned())
+                    }
+                    _ => unreachable!(),
+                };
+                out.push((id_col[r], va, vb, vp));
+            }
+        }
+        (
+            out,
+            reader.metrics(),
+            src.bytes_read.load(Ordering::Relaxed),
+        )
+    };
+
+    // 1. Filter-only `a` and `b`: verify exact match across all fetch policies,
+    //    filter orders, and batch sizes, AND verify substantial remote I/O and
+    //    decompression savings on misaligned pages.
+    let (_, m_no_pi, bytes_no_pi) = run_remote(
+        Columns::names(["id", "payload"]),
+        FetchPolicy::Eager,
+        FilterOrder::Adaptive,
+        512,
+        false,
+    );
+    let expected_id_payload: Vec<_> = expected_rows
+        .iter()
+        .map(|&i| (i as i64, None, None, payload_owned[i].clone()))
+        .collect();
+    for policy in [
+        FetchPolicy::Eager,
+        FetchPolicy::FilterFirst,
+        FetchPolicy::Adaptive,
+    ] {
+        for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
+            for batch_size in [17usize, 256, 4_096] {
+                let (got, m, io_bytes) = run_remote(
+                    Columns::names(["id", "payload"]),
+                    policy,
+                    order,
+                    batch_size,
+                    true,
+                );
+                assert_eq!(
+                    got, expected_id_payload,
+                    "filter-only mismatch policy={policy:?} order={order:?} batch={batch_size}"
+                );
+                // `id` (32 pages) and `payload` (32 pages) are output columns
+                // covering ~75% of the RG (~52 pages), while `a` (64 pages) and
+                // `b` (43 pages) skip excluded, AllMatched, and dead-branch pages.
+                assert!(
+                    m.pages_decompressed < m_no_pi.pages_decompressed * 3 / 5,
+                    "expected >40% total page decompression reduction for {policy:?}/{order:?}/{batch_size}: with={m:?} without={m_no_pi:?}"
+                );
+                assert!(
+                    m.pages_skipped >= 85,
+                    "expected >=85 skipped pages for {policy:?}/{order:?}/{batch_size}: with={m:?}"
+                );
+                assert!(
+                    io_bytes < bytes_no_pi * 2 / 3,
+                    "expected remote I/O byte savings for {policy:?}/{order:?}/{batch_size}: with={io_bytes} without={bytes_no_pi}"
+                );
+            }
+        }
+    }
+
+    // 2. Shared filter+output columns (`SELECT id, a, payload` and `SELECT id, a, b, payload`):
+    //    `a` is dead for filtering on [10500..16384) and AllMatched on [0..3000),
+    //    yet MUST still be output accurately on every surviving row!
+    let expected_with_a: Vec<_> = expected_rows
+        .iter()
+        .map(|&i| (i as i64, Some(a_vals[i]), None, payload_owned[i].clone()))
+        .collect();
+    let expected_with_ab: Vec<_> = expected_rows
+        .iter()
+        .map(|&i| {
+            (
+                i as i64,
+                Some(a_vals[i]),
+                Some(b_vals[i]),
+                payload_owned[i].clone(),
+            )
+        })
+        .collect();
+    for policy in [
+        FetchPolicy::Eager,
+        FetchPolicy::FilterFirst,
+        FetchPolicy::Adaptive,
+    ] {
+        for batch_size in [19usize, 512, 4_096] {
+            let (got_a, m_a, _) = run_remote(
+                Columns::names(["id", "a", "payload"]),
+                policy,
+                FilterOrder::Adaptive,
+                batch_size,
+                true,
+            );
+            assert_eq!(
+                got_a, expected_with_a,
+                "shared output `a` mismatch policy={policy:?} batch={batch_size}"
+            );
+            // `b` is still filter-only so it still skips dead pages in [0..9000) and [13500..16384).
+            assert!(
+                m_a.pages_skipped >= 30,
+                "expected filter-only `b` to keep skipping dead pages: {m_a:?}"
+            );
+
+            let (got_ab, _, _) = run_remote(
+                Columns::names(["id", "a", "b", "payload"]),
+                policy,
+                FilterOrder::Adaptive,
+                batch_size,
+                true,
+            );
+            assert_eq!(
+                got_ab, expected_with_ab,
+                "shared output `a, b` mismatch policy={policy:?} batch={batch_size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn interval_residual_three_valued_not_dict_isolation_offset_limit_and_multi_filter() {
+    use par1::reader::{FetchPolicy, FilterOrder, PruningOptions, ScanFilter};
+    use par1::writer::{ColumnOptions, Compression, StatisticsLevel, WriteOptions};
+
+    // 4,096 rows across 32 pages (128 rows/page):
+    // - `a` (nullable Int64):
+    //     pages 0..4:   non-null [100..200] ({F} for a==5)
+    //     pages 4..8:   nullable [100..200] + NULLs ({F,U} for a==5 — MUST NOT fold under NOT!)
+    //     pages 8..12:  all-NULL ({U} for a==5)
+    //     pages 12..16: non-null constant 5 ({T} for a==5)
+    //     pages 16..32: mixed 5, 20, NULL ({T,F,U})
+    // - `b` (nullable Int64): mixed 10, 30, NULL across all pages
+    // - `c` (non-null Int64): 1 only on pages 4..12 and 24..28, else 0
+    // - `tag` (dictionary Utf8): "alpha", "beta", "gamma" across all pages
+    // - `bucket` (non-null Int64): 1 on pages 0..16, 2 on pages 16..32
+    let n = 4_096usize;
+    let ids: Vec<i64> = (0..n as i64).collect();
+    let mut a_vals = Vec::with_capacity(n);
+    let mut a_valid = BitBuilder::new(n);
+    let mut b_vals = Vec::with_capacity(n);
+    let mut b_valid = BitBuilder::new(n);
+    let mut c_vals = Vec::with_capacity(n);
+    let mut tags = Vec::with_capacity(n);
+    let mut buckets = Vec::with_capacity(n);
+    let mut a_opt = Vec::with_capacity(n);
+    let mut b_opt = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let page = i / 128;
+        let av = match page {
+            0..4 => Some(100_i64 + (i % 100) as i64),
+            4..8 => {
+                if i % 5 == 0 {
+                    None
+                } else {
+                    Some(100_i64 + (i % 100) as i64)
+                }
+            }
+            8..12 => None,
+            12..16 => Some(5_i64),
+            _ => match i % 7 {
+                0 => None,
+                1 => Some(5_i64),
+                _ => Some(20_i64),
+            },
+        };
+        let bv = match i % 6 {
+            0 => None,
+            1 | 2 => Some(10_i64),
+            _ => Some(30_i64),
+        };
+        a_opt.push(av);
+        b_opt.push(bv);
+        a_vals.push(av.unwrap_or(0_i64));
+        a_valid.append(av.is_some());
+        b_vals.push(bv.unwrap_or(0_i64));
+        b_valid.append(bv.is_some());
+        c_vals.push(i64::from(
+            (4..12).contains(&page) || (24..28).contains(&page),
+        ));
+        tags.push(Some(match i % 3 {
+            0 => "alpha",
+            1 => "beta",
+            _ => "gamma",
+        }));
+        buckets.push(if page < 16 { 1_i64 } else { 2_i64 });
+    }
+
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("a", IrType::Int64, true),
+        IrField::new("b", IrType::Int64, true),
+        IrField::new("c", IrType::Int64, false),
+        IrField::new("tag", IrType::Utf8, false),
+        IrField::new("bucket", IrType::Int64, false),
+    ]));
+    let batch = IrBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(ids), 0, n, None).unwrap(),
+            IrColumn::from_typed(
+                &IrType::Int64,
+                IrBuf::from_vec(a_vals),
+                0,
+                n,
+                a_valid.finish_validity(),
+            )
+            .unwrap(),
+            IrColumn::from_typed(
+                &IrType::Int64,
+                IrBuf::from_vec(b_vals),
+                0,
+                n,
+                b_valid.finish_validity(),
+            )
+            .unwrap(),
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(c_vals.clone()), 0, n, None)
+                .unwrap(),
+            make_utf8(&tags),
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(buckets.clone()), 0, n, None)
+                .unwrap(),
+        ],
+        n,
+    )
+    .unwrap();
+
+    let opts = WriteOptions::new()
+        .with_compression(Compression::SNAPPY)
+        .with_statistics(StatisticsLevel::Page)
+        .with_max_row_group_rows(Some(n))
+        .with_data_page_rows(128)
+        .with_dictionary(false)
+        .with_column("tag", ColumnOptions::new().with_dictionary(true));
+    let mut raw = Vec::new();
+    let mut w = ParquetWriter::try_new_with(&mut raw, Arc::clone(&schema), opts).unwrap();
+    w.write(&batch).unwrap();
+    w.finish().unwrap();
+    let bytes = Bytes::from(raw);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    let run = |filters: Vec<ScanFilter>,
+               policy: FetchPolicy,
+               order: FilterOrder,
+               batch_size: usize,
+               offset: usize,
+               limit: Option<usize>,
+               page_index: bool|
+     -> (Vec<i64>, par1::reader::ScanMetrics) {
+        let mut pruning = PruningOptions::ALL;
+        pruning.page_index = page_index;
+        pruning.bloom_filters = false;
+        let mut scan_opts = ScanOptions::new()
+            .with_columns(Columns::names(["id"]))
+            .with_fetch_policy(policy)
+            .with_filter_order(order)
+            .with_batch_size(batch_size)
+            .with_pruning(pruning)
+            .with_offset(offset)
+            .with_filters(filters);
+        if let Some(lim) = limit {
+            scan_opts = scan_opts.with_limit(lim);
+        }
+        let mut reader = file.scan(scan_opts).unwrap().into_reader(bytes.clone());
+        let mut out = Vec::new();
+        for b in &mut reader {
+            let b = b.unwrap();
+            out.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+        }
+        (out, reader.metrics())
+    };
+
+    // 1. 3VL `NOT(a == 5 AND b == 10)` across all 5 page truth regimes.
+    let not_and = !(col("a").eq(5_i64).and(col("b").eq(10_i64)));
+    let expected_not_and: Vec<i64> = (0..n)
+        .filter(|&i| {
+            let ea = a_opt[i].map(|v| v == 5);
+            let eb = b_opt[i].map(|v| v == 10);
+            let and = match (ea, eb) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            and.is_some_and(|v| !v)
+        })
+        .map(|i| i as i64)
+        .collect();
+    for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
+        for batch_size in [23usize, 512] {
+            let (got, m_on) = run(
+                vec![ScanFilter::Expr(not_and.clone())],
+                policy,
+                FilterOrder::Adaptive,
+                batch_size,
+                0,
+                None,
+                true,
+            );
+            let (got_off, m_off) = run(
+                vec![ScanFilter::Expr(not_and.clone())],
+                policy,
+                FilterOrder::Adaptive,
+                batch_size,
+                0,
+                None,
+                false,
+            );
+            assert_eq!(
+                got, expected_not_and,
+                "3VL NOT mismatch {policy:?}/{batch_size}"
+            );
+            assert_eq!(got_off, expected_not_and);
+            // Zero-null {F}, zero-null {T}, and all-null {U} pages of `a` skip decompressing `a`.
+            assert!(
+                m_on.pages_decompressed < m_off.pages_decompressed,
+                "expected 3VL NOT interval specialization to skip dead `a` pages: on={m_on:?} off={m_off:?}"
+            );
+        }
+    }
+
+    // 2. Dictionary cache key isolation across distinct residual variants on the
+    //    same column `tag` and same filter id:
+    //    `(tag == "alpha" AND bucket == 1) OR (tag == "beta" AND bucket == 2)`.
+    let dict_iso = (col("tag").eq("alpha").and(col("bucket").eq(1_i64)))
+        .or(col("tag").eq("beta").and(col("bucket").eq(2_i64)));
+    let expected_dict: Vec<i64> = (0..n)
+        .filter(|&i| {
+            (tags[i] == Some("alpha") && buckets[i] == 1)
+                || (tags[i] == Some("beta") && buckets[i] == 2)
+        })
+        .map(|i| i as i64)
+        .collect();
+    for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
+        let (got, m_on) = run(
+            vec![ScanFilter::Expr(dict_iso.clone())],
+            policy,
+            FilterOrder::Fixed,
+            256,
+            0,
+            None,
+            true,
+        );
+        let (got_off, m_off) = run(
+            vec![ScanFilter::Expr(dict_iso.clone())],
+            policy,
+            FilterOrder::Fixed,
+            256,
+            0,
+            None,
+            false,
+        );
+        assert_eq!(got, expected_dict, "dict isolation mismatch {policy:?}");
+        assert_eq!(got_off, expected_dict);
+        // `bucket` is dead on both halves (pages 0..16 -> tag=="alpha",
+        // pages 16..32 -> tag=="beta"), so all 32 pages of `bucket` are
+        // dropped completely from fetch & decode!
+        assert!(
+            m_on.pages_decompressed + 32 <= m_off.pages_decompressed,
+            "expected all 32 dead `bucket` pages eliminated: on={m_on:?} off={m_off:?}"
+        );
+        assert!(
+            m_on.compressed_bytes_consumed < m_off.compressed_bytes_consumed,
+            "expected dead `bucket` bytes omitted: on={m_on:?} off={m_off:?}"
+        );
+    }
+
+    // 3. OFFSET / LIMIT cutting across interval transitions (`dict_iso` transitions at row 2048).
+    for (offset, limit) in [
+        (0, Some(10)),
+        (670, Some(30)),
+        (682, Some(100)),
+        (1360, Some(50)),
+    ] {
+        let want: Vec<i64> = expected_dict
+            .iter()
+            .copied()
+            .skip(offset)
+            .take(limit.unwrap())
+            .collect();
+        for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
+            let (got, _) = run(
+                vec![ScanFilter::Expr(dict_iso.clone())],
+                policy,
+                FilterOrder::Adaptive,
+                64,
+                offset,
+                limit,
+                true,
+            );
+            assert_eq!(
+                got, want,
+                "offset={offset} limit={limit:?} policy={policy:?}"
+            );
+        }
+    }
+
+    // 4. Multi-filter interaction: sibling `Pred(bucket >= 1)` sharing `bucket`
+    //    with `dict_iso` AND two compound `Expr`s with distinct interval plans.
+    let multi_filters = vec![
+        ScanFilter::from(col("bucket").ge(1_i64)),
+        ScanFilter::Expr(dict_iso.clone()),
+        ScanFilter::Expr(not_and.or(col("c").eq(1_i64))),
+    ];
+    for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
+        for order in [FilterOrder::Fixed, FilterOrder::Adaptive] {
+            let (got_on, _) = run(multi_filters.clone(), policy, order, 111, 0, None, true);
+            let (got_off, _) = run(multi_filters.clone(), policy, order, 111, 0, None, false);
+            assert_eq!(
+                got_on, got_off,
+                "multi-filter mismatch policy={policy:?} order={order:?}"
+            );
+        }
+    }
+
+    // 5. Mid-scan `tighten_limit` across interval transitions under both
+    //    `RowGroup` and `FilterFirst`.
+    for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
+        let mut scan = file
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["id"]))
+                    .with_fetch_policy(policy)
+                    .with_batch_size(64)
+                    .with_filter(dict_iso.clone()),
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        let mut tightened = false;
+        loop {
+            match scan.poll_batch().unwrap() {
+                par1::reader::ScanPoll::Ready(b) => {
+                    out.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                    if !tightened && out.len() >= 100 {
+                        // Tighten across the row-2048 variant boundary.
+                        scan.tighten_limit(620);
+                        tightened = true;
+                    }
+                }
+                par1::reader::ScanPoll::RowGroupSkipped { .. } => {}
+                par1::reader::ScanPoll::NeedIo => {
+                    let mut reqs = Vec::new();
+                    scan.drain_requests(&mut reqs);
+                    for req in reqs {
+                        scan.complete(
+                            req.id,
+                            bytes.slice(req.range.start as usize..req.range.end as usize),
+                        )
+                        .unwrap();
+                    }
+                }
+                par1::reader::ScanPoll::Finished => break,
+            }
+        }
+        let target_len = out.len();
+        assert!(target_len > 100 && target_len < expected_dict.len());
+        assert_eq!(
+            out,
+            expected_dict[..target_len],
+            "tighten_limit mismatch policy={policy:?}"
+        );
+    }
+
+    // 6. Dictionary-encoded dead-branch leaf with deferred `dict_prefix`:
+    //    `tag_a` (dict) hot on first half, `tag_b` (dict) hot on second half.
+    //    Under `FilterFirst`, a `LIMIT` satisfied in the first half must never
+    //    fetch `tag_b`'s dictionary prefix or pages, while a full scan must
+    //    fetch `tag_b`'s dictionary prefix once it reaches the second half.
+    {
+        let m = 2_048usize;
+        let ids2: Vec<i64> = (0..m as i64).collect();
+        let ta: Vec<Option<&str>> = (0..m)
+            .map(|i| {
+                Some(if i < 1_024 {
+                    if i % 4 == 0 { "hit_a" } else { "miss_a" }
+                } else {
+                    "zzz_a"
+                })
+            })
+            .collect();
+        let tb: Vec<Option<&str>> = (0..m)
+            .map(|i| {
+                Some(if i >= 1_024 {
+                    if i % 4 == 0 { "hit_b" } else { "miss_b" }
+                } else {
+                    "zzz_b"
+                })
+            })
+            .collect();
+        let s2 = Arc::new(IrSchema::new(vec![
+            IrField::new("id", IrType::Int64, false),
+            IrField::new("tag_a", IrType::Utf8, false),
+            IrField::new("tag_b", IrType::Utf8, false),
+        ]));
+        let b2 = IrBatch::try_new(
+            Arc::clone(&s2),
+            vec![
+                IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(ids2), 0, m, None).unwrap(),
+                make_utf8(&ta),
+                make_utf8(&tb),
+            ],
+            m,
+        )
+        .unwrap();
+        let o2 = WriteOptions::new()
+            .with_compression(Compression::SNAPPY)
+            .with_statistics(StatisticsLevel::Page)
+            .with_max_row_group_rows(Some(m))
+            .with_data_page_rows(128)
+            .with_dictionary(true);
+        let mut raw2 = Vec::new();
+        let mut w2 = ParquetWriter::try_new_with(&mut raw2, Arc::clone(&s2), o2).unwrap();
+        w2.write(&b2).unwrap();
+        w2.finish().unwrap();
+        let bytes2 = Bytes::from(raw2);
+        let file2 = ParquetFile::open(&bytes2, OpenOptions::default()).unwrap();
+        let expr2 = col("tag_a").eq("hit_a").or(col("tag_b").eq("hit_b"));
+        let expected2: Vec<i64> = (0..m as i64).filter(|i| i % 4 == 0).collect();
+
+        for policy in [FetchPolicy::Eager, FetchPolicy::FilterFirst] {
+            let mut reader = file2
+                .scan(
+                    ScanOptions::new()
+                        .with_columns(Columns::names(["id"]))
+                        .with_fetch_policy(policy)
+                        .with_batch_size(128)
+                        .with_filter(expr2.clone()),
+                )
+                .unwrap()
+                .into_reader(bytes2.clone());
+            let mut got = Vec::new();
+            for b in &mut reader {
+                let b = b.unwrap();
+                got.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+            }
+            assert_eq!(got, expected2, "dict deferred prefix full scan {policy:?}");
+        }
+
+        // Under FilterFirst with LIMIT 10, zero requests may touch leaf 2 (`tag_b`).
+        let mut scan_lim = file2
+            .scan(
+                ScanOptions::new()
+                    .with_columns(Columns::names(["id"]))
+                    .with_fetch_policy(FetchPolicy::FilterFirst)
+                    .with_batch_size(128)
+                    .with_limit(10)
+                    .with_filter(expr2),
+            )
+            .unwrap();
+        let mut got_lim = Vec::new();
+        let mut tag_b_data_kinds = Vec::new();
+        loop {
+            match scan_lim.poll_batch().unwrap() {
+                par1::reader::ScanPoll::Ready(b) => {
+                    got_lim
+                        .extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                }
+                par1::reader::ScanPoll::RowGroupSkipped { .. } => {}
+                par1::reader::ScanPoll::NeedIo => {
+                    let mut reqs = Vec::new();
+                    scan_lim.drain_requests(&mut reqs);
+                    for req in reqs {
+                        if req.column == Some(2)
+                            && matches!(
+                                req.kind,
+                                par1::reader::RangeKind::DictionaryPage
+                                    | par1::reader::RangeKind::DataPage
+                                    | par1::reader::RangeKind::ColumnChunk
+                            )
+                        {
+                            tag_b_data_kinds.push(req.kind);
+                        }
+                        scan_lim
+                            .complete(
+                                req.id,
+                                bytes2.slice(req.range.start as usize..req.range.end as usize),
+                            )
+                            .unwrap();
+                    }
+                }
+                par1::reader::ScanPoll::Finished => break,
+            }
+        }
+        assert_eq!(got_lim, expected2[..10]);
+        assert!(
+            tag_b_data_kinds.is_empty(),
+            "FilterFirst LIMIT satisfied in first half must not request dead leaf tag_b data/dict pages, saw: {tag_b_data_kinds:?}"
+        );
+    }
+
+    // 7. End-to-end fragmented variant-cap fallback (>16 distinct residual
+    //    signatures across 5 columns) still produces exact results.
+    {
+        let m = 1_024usize; // 32 pages x 32 rows
+        let ids3: Vec<i64> = (0..m as i64).collect();
+        let mut cols_data: Vec<Vec<i64>> = (0..5).map(|_| Vec::with_capacity(m)).collect();
+        for i in 0..m {
+            let mask = (i / 32) as u32;
+            for (bit, col_vec) in cols_data.iter_mut().enumerate() {
+                let hot = ((mask >> bit) & 1) != 0;
+                col_vec.push(if hot { (i % 10) as i64 } else { 100 });
+            }
+        }
+        let s3 = Arc::new(IrSchema::new(vec![
+            IrField::new("id", IrType::Int64, false),
+            IrField::new("c0", IrType::Int64, false),
+            IrField::new("c1", IrType::Int64, false),
+            IrField::new("c2", IrType::Int64, false),
+            IrField::new("c3", IrType::Int64, false),
+            IrField::new("c4", IrType::Int64, false),
+        ]));
+        let mut cols3 =
+            vec![IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(ids3), 0, m, None).unwrap()];
+        for v in &cols_data {
+            cols3.push(
+                IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(v.clone()), 0, m, None)
+                    .unwrap(),
+            );
+        }
+        let b3 = IrBatch::try_new(Arc::clone(&s3), cols3, m).unwrap();
+        let o3 = WriteOptions::new()
+            .with_compression(Compression::SNAPPY)
+            .with_statistics(StatisticsLevel::Page)
+            .with_max_row_group_rows(Some(m))
+            .with_data_page_rows(32)
+            .with_dictionary(false);
+        let mut raw3 = Vec::new();
+        let mut w3 = ParquetWriter::try_new_with(&mut raw3, Arc::clone(&s3), o3).unwrap();
+        w3.write(&b3).unwrap();
+        w3.finish().unwrap();
+        let bytes3 = Bytes::from(raw3);
+        let file3 = ParquetFile::open(&bytes3, OpenOptions::default()).unwrap();
+        let expr3 = col("c0")
+            .eq(5_i64)
+            .or(col("c1").eq(5_i64))
+            .or(col("c2").eq(5_i64))
+            .or(col("c3").eq(5_i64))
+            .or(col("c4").eq(5_i64));
+        let expected3: Vec<i64> = (0..m)
+            .filter(|&i| cols_data.iter().any(|c| c[i] == 5))
+            .map(|i| i as i64)
+            .collect();
+        for page_index in [true, false] {
+            let mut pruning = PruningOptions::ALL;
+            pruning.page_index = page_index;
+            let mut reader = file3
+                .scan(
+                    ScanOptions::new()
+                        .with_columns(Columns::names(["id"]))
+                        .with_pruning(pruning)
+                        .with_filter(expr3.clone()),
+                )
+                .unwrap()
+                .into_reader(bytes3.clone());
+            let mut got = Vec::new();
+            for b in &mut reader {
+                let b = b.unwrap();
+                got.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+            }
+            assert_eq!(
+                got, expected3,
+                "fragmented fallback page_index={page_index}"
+            );
+        }
+    }
+}

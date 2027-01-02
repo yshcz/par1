@@ -55,6 +55,9 @@ pub(crate) struct RowGroupDecoderConfig {
     /// Validated `OffsetIndex`es of payload (output-only, or output) leaves
     /// used to measure payload page survival ratio for adaptive scheduling.
     pub(crate) payload_page_indexes: Vec<(usize, ValidatedOffsetIndex)>,
+    /// Sorted unique row-group-local transition boundaries across per-interval
+    /// residual expression plans so no [`RowWindow`] mixes two interval variants.
+    pub(crate) interval_boundaries: Vec<usize>,
     /// Whether dictionary-page filter pre-evaluation and whole-page skipping
     /// are enabled (`PruningOptions::dictionary_pages`).
     pub(crate) dictionary_pruning: bool,
@@ -349,6 +352,7 @@ impl RowGroupDecoder {
                 min_page_rows,
                 payload_page_trackers,
                 leaf_offset_indexes,
+                interval_boundaries: init.interval_boundaries,
                 dictionary_pruning: init.dictionary_pruning,
                 dict_filter_budget: init.dict_filter_budget,
                 scratch_to_decode: Vec::with_capacity(active_columns),
@@ -384,6 +388,7 @@ impl RowGroupDecoder {
             filters: None,
             leaf_page_indexes: Vec::new(),
             payload_page_indexes: Vec::new(),
+            interval_boundaries: Vec::new(),
             dictionary_pruning: true,
             dict_filter_budget: 16 * 1024 * 1024,
         });

@@ -16,6 +16,7 @@ use crate::filter::plan::{PredicateTerm, ResidualPlan, WindowExprPlan, build_res
 use crate::filter::predicate::{
     BytesPredicate, Comparison, FloatPredicate, OrdPredicate, PhysicalPredicateKind, TypedPredicate,
 };
+use crate::pruning::page_index::{IntervalAction, IntervalSpan};
 
 /// Returns whether a column chunk's data pages are dictionary-encoded.
 fn is_chunk_dictionary_encoded(chunk: &ColumnChunk<'_>) -> bool {
@@ -350,6 +351,35 @@ pub(super) fn cold_filter_keys_with_residuals(
     Ok(keys)
 }
 
+/// Compiled per-interval residual execution plans for one [`CompiledFilter::Expr`].
+#[derive(Debug, Clone)]
+pub(crate) struct IntervalPlan {
+    /// Deduplicated residual overrides indexed by [`IntervalAction::EvaluateResidual`].
+    pub(super) variants: Vec<ResidualPlan>,
+    /// Strictly ascending non-overlapping spans covering every surviving row.
+    pub(super) spans: Vec<IntervalSpan>,
+    /// Sorted unique physical `BoundColumn` indices referenced by at least one
+    /// surviving span.
+    pub(super) active_col_indices: Vec<usize>,
+}
+
+impl IntervalPlan {
+    #[inline]
+    pub(super) fn variant_at(&self, rg_row: usize) -> IntervalAction {
+        let idx = self.spans.partition_point(|s| s.range.end <= rg_row);
+        match self.spans.get(idx) {
+            Some(span) if span.range.start <= rg_row => span.variant,
+            _ => {
+                debug_assert!(
+                    false,
+                    "selected row {rg_row} fell outside compiled expr interval spans"
+                );
+                IntervalAction::EvaluateFull
+            }
+        }
+    }
+}
+
 /// Ordered chain of filters active on one
 /// [`RowGroupDecoder`](super::super::RowGroupDecoder).
 #[derive(Debug, Clone)]
@@ -370,6 +400,10 @@ pub(crate) struct RowGroupFilterPlan {
     /// Indexed by [`CompiledFilter::id`]: cost-ordered window evaluation plans for
     /// active unspecialized [`CompiledFilter::Expr`] filters on this row group.
     pub(super) window_plans: Vec<Option<Arc<WindowExprPlan>>>,
+    /// Indexed by [`CompiledFilter::id`]: per-interval simplified residual plans
+    /// built from page-index pruning (empty when no expression uses per-interval
+    /// residual dispatch on this row group).
+    pub(super) interval_plans: Vec<Option<IntervalPlan>>,
     /// Cold-start static ordering keys indexed by registration order (`0..n`);
     /// populated only under [`FilterOrder::Adaptive`](crate::FilterOrder::Adaptive).
     pub(super) cold_keys: Vec<ColdStartKey>,
@@ -416,10 +450,27 @@ impl RowGroupFilterPlan {
         self.window_plans.get(id).and_then(Option::as_deref)
     }
 
+    /// Optional compiled per-interval residual plan for [`CompiledFilter::Expr`] `id`.
+    #[inline]
+    pub(super) fn interval_plan(&self, id: usize) -> Option<&IntervalPlan> {
+        self.interval_plans.get(id).and_then(Option::as_ref)
+    }
+
     /// Active physical `BoundColumn` indices read by multi-column filter `id`
-    /// (`Expr` or `Batch`) on this row group (honoring any per-RG override).
+    /// (`Expr` or `Batch`) on this row group (honoring any per-RG or
+    /// per-interval override).
     #[inline]
     pub(super) fn active_multi_col_indices(&self, id: usize) -> Option<&[usize]> {
+        if let Some(iv) = self.interval_plan(id) {
+            return Some(&iv.active_col_indices);
+        }
+        self.rg_multi_col_indices(id)
+    }
+
+    /// Row-group-level physical `BoundColumn` indices read by multi-column
+    /// filter `id` before per-interval narrowing.
+    #[inline]
+    pub(super) fn rg_multi_col_indices(&self, id: usize) -> Option<&[usize]> {
         if let Some(ov) = self.residual_plan(id) {
             return Some(ov.column_indices());
         }

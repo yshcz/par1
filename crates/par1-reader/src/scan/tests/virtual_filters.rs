@@ -1933,6 +1933,7 @@ fn virtual_filter_window_negative_offset_near_i64_max_and_i64_min() {
             filters: Some(rt),
             leaf_page_indexes: Vec::new(),
             payload_page_indexes: Vec::new(),
+            interval_boundaries: Vec::new(),
             dictionary_pruning: false,
             dict_filter_budget: 0,
         });

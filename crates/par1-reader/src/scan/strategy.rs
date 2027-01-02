@@ -198,6 +198,7 @@ mod tests {
                     rg_num_rows: 1000,
                 }),
                 dict_prefix_range: (dict_size > 0).then_some(100..data_start),
+                filter_selection: None,
             }
         };
         // Payload is > 2 MiB (above REMOTE 1 MiB coalesce_gap), with a 1.5 MiB

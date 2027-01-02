@@ -807,6 +807,16 @@ impl DecodeState {
         rg_start: usize,
         max_len: usize,
     ) -> RowWindow {
+        let max_len = if self.interval_boundaries.is_empty() {
+            max_len
+        } else {
+            let idx = self.interval_boundaries.partition_point(|&b| b <= rg_start);
+            if let Some(&next_b) = self.interval_boundaries.get(idx) {
+                max_len.min(next_b - rg_start)
+            } else {
+                max_len
+            }
+        };
         let sel = if self.leaf_page_indexes.is_empty() {
             self.cursor.take_window(max_len)
         } else {

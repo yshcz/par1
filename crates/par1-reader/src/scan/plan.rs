@@ -63,6 +63,10 @@ pub(super) struct LeafFetchPlan {
     pub(super) padded_range: Range<u64>,
     pub(super) validated_oi: Option<ValidatedOffsetIndex>,
     pub(super) dict_prefix_range: Option<Range<u64>>,
+    /// Narrowed per-leaf row selection for filter-only leaves that are dead on
+    /// one or more surviving intervals of this row group (`None` uses the row
+    /// group's surviving selection).
+    pub(super) filter_selection: Option<RowSelection>,
 }
 
 /// Validates chunk ranges and optional `OffsetIndex` for every unique leaf
@@ -84,6 +88,7 @@ pub(super) fn prepare_leaf_plans(
     pad_chunks: bool,
     page_index: Option<&dyn PageIndexProvider>,
     mut prevalidated_offset_indexes: Vec<(usize, ValidatedOffsetIndex)>,
+    leaf_filter_selections: &[(usize, RowSelection)],
 ) -> Result<Vec<LeafFetchPlan>> {
     debug_assert!(
         prevalidated_offset_indexes
@@ -201,6 +206,14 @@ pub(super) fn prepare_leaf_plans(
             .get(&column.leaf)
             .copied()
             .unwrap_or(ColumnUsage::OUTPUT);
+        let filter_selection = if usage.is_filter_only() && !leaf_filter_selections.is_empty() {
+            leaf_filter_selections
+                .binary_search_by_key(&column.leaf, |(leaf, _)| *leaf)
+                .ok()
+                .map(|idx| leaf_filter_selections[idx].1.clone())
+        } else {
+            None
+        };
         prepared.push(LeafFetchPlan {
             leaf: column.leaf,
             usage,
@@ -210,6 +223,7 @@ pub(super) fn prepare_leaf_plans(
             padded_range,
             validated_oi,
             dict_prefix_range,
+            filter_selection,
         });
     }
 

@@ -15,9 +15,11 @@ use super::super::virtual_columns::{
     checked_row_group_index, checked_window_row_base, materialize_virtual_column,
 };
 use super::super::window::RowWindow;
+use super::plan::IntervalPlan;
 use super::recorder::{FilterRecorder, SampleMode, refresh_dynamic_generation};
 use crate::adaptive::FilterFeedback;
-use crate::filter::compile::CompiledFilter;
+use crate::filter::FilterOrder;
+use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
 use crate::filter::eval::eval_virtual_window_expr;
 use crate::filter::eval::materialized::{run_batch_filter, run_column_filter};
 use crate::filter::plan::{PredicateTerm, ResidualPlan, WindowExprPlan};
@@ -31,12 +33,16 @@ pub(super) fn is_zero_io_virtual_prog(
     prog: &CompiledFilter,
     binding: &FilterBinding,
     residual_plan: Option<&ResidualPlan>,
+    has_interval_plan: bool,
 ) -> bool {
     match prog {
         CompiledFilter::VirtualPredicate { .. }
         | CompiledFilter::VirtualDynamic { .. }
         | CompiledFilter::VirtualColumn { .. } => true,
         CompiledFilter::Expr { columns, .. } => {
+            if has_interval_plan {
+                return false;
+            }
             if let Some(ov) = residual_plan {
                 return ov.is_virtual_only();
             }
@@ -58,6 +64,40 @@ pub(super) fn is_zero_io_virtual_prog(
         CompiledFilter::Predicate { .. }
         | CompiledFilter::Dynamic { .. }
         | CompiledFilter::Column { .. } => false,
+    }
+}
+
+/// Computes whether at least one active zero-I/O virtual filter can run before
+/// physical filter I/O under on-demand (`FilterFirst`) reads.
+pub(super) fn compute_has_active_zero_io_virtual(
+    plan: &ScanFilterPlan,
+    skip_filter: &[bool],
+    bindings: &[FilterBinding],
+    residual_plans: &[Option<ResidualPlan>],
+    interval_plans: &[Option<IntervalPlan>],
+    run_order: &[usize],
+) -> bool {
+    let is_zero_io = |prog: &CompiledFilter| {
+        is_zero_io_virtual_prog(
+            prog,
+            &bindings[prog.id()],
+            residual_plans.get(prog.id()).and_then(Option::as_ref),
+            interval_plans
+                .get(prog.id())
+                .and_then(Option::as_ref)
+                .is_some(),
+        )
+    };
+    if plan.order() == FilterOrder::Adaptive {
+        plan.filters()
+            .iter()
+            .any(|prog| !skip_filter[prog.id()] && is_zero_io(prog))
+    } else {
+        run_order
+            .iter()
+            .map(|&idx| &plan.filters()[idx])
+            .find(|prog| !skip_filter[prog.id()])
+            .is_some_and(is_zero_io)
     }
 }
 

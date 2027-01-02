@@ -106,6 +106,14 @@ enum SparseOrdinals<'a> {
 }
 
 impl SparseOrdinals<'_> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Range(r) => r.is_empty(),
+            Self::Slice(s) => s.is_empty(),
+        }
+    }
+
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         let (range, slice) = match self {
             Self::Range(r) => (r.clone(), &[][..]),
@@ -209,7 +217,8 @@ impl FetchingLeaf {
 
     fn for_row_group(plan: LeafFetchPlan, selection: &RowSelection) -> Self {
         if let Some(oi) = &plan.validated_oi {
-            let ords = pages_for_selection(oi, selection);
+            let leaf_sel = plan.filter_selection.as_ref().unwrap_or(selection);
+            let ords = pages_for_selection(oi, leaf_sel);
             if ords.len() < oi.pages.len() {
                 return Self::sparse(plan, Some(ords));
             }
@@ -218,8 +227,12 @@ impl FetchingLeaf {
     }
 
     fn for_filter_first(plan: LeafFetchPlan) -> Self {
-        if plan.validated_oi.is_some() {
-            Self::sparse(plan, None)
+        if let Some(oi) = &plan.validated_oi {
+            let allowed = plan.filter_selection.as_ref().and_then(|leaf_sel| {
+                let ords = pages_for_selection(oi, leaf_sel);
+                (ords.len() < oi.pages.len()).then_some(ords)
+            });
+            Self::sparse(plan, allowed)
         } else {
             Self::contiguous(plan)
         }
@@ -283,6 +296,10 @@ impl FetchingLeaf {
                     .validated_oi
                     .as_ref()
                     .expect("sparse leaf carries validated OffsetIndex");
+                let ords = sparse_ordinals(oi, allowed_pages.as_deref(), row_range);
+                if ords.is_empty() {
+                    return true;
+                }
                 if dict_needed(
                     self.plan.dict_prefix_range.as_ref(),
                     allowed_pages.as_deref(),
@@ -290,7 +307,7 @@ impl FetchingLeaf {
                 {
                     return false;
                 }
-                for ord in sparse_ordinals(oi, allowed_pages.as_deref(), row_range).iter() {
+                for ord in ords.iter() {
                     if highest_delivered_ordinal.is_some_and(|delivered| ord <= delivered) {
                         continue;
                     }
@@ -322,6 +339,10 @@ impl FetchingLeaf {
                     .validated_oi
                     .as_ref()
                     .expect("sparse leaf carries validated OffsetIndex");
+                let ords = sparse_ordinals(oi, allowed_pages.as_deref(), row_range);
+                if ords.is_empty() {
+                    return 0;
+                }
                 let dict_prefix = if dict_needed(
                     self.plan.dict_prefix_range.as_ref(),
                     allowed_pages.as_deref(),
@@ -334,7 +355,7 @@ impl FetchingLeaf {
                     None
                 };
                 let mut to_deliver = Vec::new();
-                for ord in sparse_ordinals(oi, allowed_pages.as_deref(), row_range).iter() {
+                for ord in ords.iter() {
                     if highest_delivered_ordinal.is_some_and(|last| ord <= last) {
                         continue;
                     }
@@ -468,6 +489,10 @@ impl RowGroupInput {
                         .validated_oi
                         .as_ref()
                         .expect("sparse leaf carries validated OffsetIndex");
+                    let ords = sparse_ordinals(oi, allowed_pages.as_deref(), row_range.clone());
+                    if ords.is_empty() {
+                        continue;
+                    }
                     if dict_needed(
                         leaf.plan.dict_prefix_range.as_ref(),
                         allowed_pages.as_deref(),
@@ -490,9 +515,7 @@ impl RowGroupInput {
                     {
                         *dict = next;
                     }
-                    for ordinal in
-                        sparse_ordinals(oi, allowed_pages.as_deref(), row_range.clone()).iter()
-                    {
+                    for ordinal in ords.iter() {
                         if highest_delivered_ordinal.is_some_and(|delivered| ordinal <= delivered) {
                             continue;
                         }
@@ -725,6 +748,7 @@ mod tests {
                 rg_num_rows: 20,
             }),
             dict_prefix_range: Some(100..110),
+            filter_selection: None,
         };
 
         let mut input = RowGroupInput::for_strategy(

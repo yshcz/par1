@@ -21,7 +21,10 @@ use crate::settings::Columns;
 
 pub(crate) use expr::{BoundExprLeaf, BoundExprNode, CompiledExpr};
 use simplify::{bind_and_simplify_expr, bind_single_leaf, finalize_compound_expr};
-pub(crate) use specialize::{ExprPruneOutcome, ResidualExpr, collect_page_index_leaves};
+pub(crate) use specialize::{
+    ExprPruneOutcome, IntervalLeafSpecialize, ResidualExpr, collect_expr_physical_leaves,
+    collect_page_index_leaves, specialize_expr_for_interval,
+};
 
 /// Maximum nesting depth accepted for a [`FilterExpr`] tree.
 pub(crate) const MAX_FILTER_DEPTH: usize = 256;
