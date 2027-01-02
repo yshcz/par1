@@ -28,6 +28,23 @@ use crate::filter::truth::TruthMask;
 use crate::selection::WindowSelection;
 use crate::transform::{compact_shared_column, compact_validity};
 
+/// Reusable per-row-group scratch stacks for [`eval_physical_window_expr`],
+/// avoiding fresh `Vec` allocations on every row window.
+#[derive(Default)]
+pub(super) struct ExprEvalScratch {
+    vals: Vec<TruthMask>,
+    active_stack: Vec<(BitBuf, usize)>,
+}
+
+impl std::fmt::Debug for ExprEvalScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExprEvalScratch")
+            .field("vals_cap", &self.vals.capacity())
+            .field("active_cap", &self.active_stack.capacity())
+            .finish()
+    }
+}
+
 #[expect(
     clippy::large_enum_variant,
     reason = "transient stack return value never stored in collections"
@@ -54,6 +71,7 @@ pub(super) fn eval_physical_window_expr(
     win: &mut RowWindow,
     file_row_offset: i64,
     mut pool: Option<&mut BufPool>,
+    scratch: &mut ExprEvalScratch,
 ) -> Result<Option<(BitBuf, u64)>> {
     let measure_eval =
         chain.scan_plan.order() == FilterOrder::Adaptive && chain.run_order.len() > 1;
@@ -71,6 +89,7 @@ pub(super) fn eval_physical_window_expr(
             win,
             file_row_offset,
             pool.as_deref_mut(),
+            scratch,
             measure_eval,
             &mut decode_nanos,
         )? {
@@ -89,7 +108,7 @@ pub(super) fn eval_physical_window_expr(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal iterative evaluator threading decode state, pool, and timing"
+    reason = "internal iterative evaluator threading decode state, pool, and scratch"
 )]
 fn eval_window_pass(
     plan: &WindowExprPlan,
@@ -98,6 +117,7 @@ fn eval_window_pass(
     win: &mut RowWindow,
     file_row_offset: i64,
     mut pool: Option<&mut BufPool>,
+    scratch: &mut ExprEvalScratch,
     measure_eval: bool,
     decode_nanos: &mut u64,
 ) -> Result<LeafEval> {
@@ -106,7 +126,9 @@ fn eval_window_pass(
             node: &'a WindowExprNode,
             top_level_where: bool,
         },
-        ApplyNot,
+        ApplyNot {
+            top_level_where: bool,
+        },
         StepAnd {
             children: &'a [WindowExprNode],
             next_idx: usize,
@@ -127,8 +149,8 @@ fn eval_window_pass(
         node: plan.root(),
         top_level_where: true,
     });
-    let mut vals: Vec<TruthMask> = Vec::new();
-    let mut active_stack: Vec<BitBuf> = Vec::new();
+    scratch.vals.clear();
+    scratch.active_stack.clear();
 
     while let Some(frame) = work.pop() {
         match frame {
@@ -136,24 +158,44 @@ fn eval_window_pass(
                 node,
                 top_level_where,
             } => match node {
-                WindowExprNode::Literal(Some(v)) => vals.push(TruthMask::constant(n, *v)),
-                WindowExprNode::Literal(None) => vals.push(TruthMask::unknown(n)),
-                WindowExprNode::Leaf(leaf) => match eval_leaf(
-                    leaf,
-                    chain,
-                    state,
-                    win,
-                    file_row_offset,
-                    pool.as_deref_mut(),
-                    measure_eval,
-                    decode_nanos,
-                )? {
-                    LeafEval::Mask(m) => vals.push(m),
-                    LeafEval::SplitRestart => return Ok(LeafEval::SplitRestart),
-                    LeafEval::EmptyHead => return Ok(LeafEval::EmptyHead),
-                },
+                WindowExprNode::Literal(Some(v)) => scratch.vals.push(TruthMask::constant(n, *v)),
+                WindowExprNode::Literal(None) => scratch.vals.push(if top_level_where {
+                    TruthMask::constant(n, false)
+                } else {
+                    TruthMask::unknown(n)
+                }),
+                WindowExprNode::Leaf(leaf) => {
+                    let active = scratch
+                        .active_stack
+                        .last()
+                        .map(|(buf, count)| (buf.mask(), *count));
+                    match eval_leaf(
+                        leaf,
+                        chain,
+                        state,
+                        win,
+                        file_row_offset,
+                        active,
+                        top_level_where,
+                        pool.as_deref_mut(),
+                        measure_eval,
+                        decode_nanos,
+                    )? {
+                        LeafEval::Mask(m) => scratch.vals.push(m),
+                        LeafEval::SplitRestart => {
+                            scratch.vals.clear();
+                            scratch.active_stack.clear();
+                            return Ok(LeafEval::SplitRestart);
+                        }
+                        LeafEval::EmptyHead => {
+                            scratch.vals.clear();
+                            scratch.active_stack.clear();
+                            return Ok(LeafEval::EmptyHead);
+                        }
+                    }
+                }
                 WindowExprNode::Not(inner) => {
-                    work.push(Frame::ApplyNot);
+                    work.push(Frame::ApplyNot { top_level_where });
                     work.push(Frame::Enter {
                         node: inner,
                         top_level_where: false,
@@ -161,7 +203,7 @@ fn eval_window_pass(
                 }
                 WindowExprNode::And(children) => {
                     if children.is_empty() {
-                        vals.push(TruthMask::constant(n, true));
+                        scratch.vals.push(TruthMask::constant(n, true));
                     } else if children.len() == 1 {
                         work.push(Frame::Enter {
                             node: &children[0],
@@ -182,7 +224,7 @@ fn eval_window_pass(
                 }
                 WindowExprNode::Or(children) => {
                     if children.is_empty() {
-                        vals.push(TruthMask::constant(n, false));
+                        scratch.vals.push(TruthMask::constant(n, false));
                     } else if children.len() == 1 {
                         work.push(Frame::Enter {
                             node: &children[0],
@@ -202,9 +244,13 @@ fn eval_window_pass(
                     }
                 }
             },
-            Frame::ApplyNot => {
-                let mask = vals.pop().expect("ApplyNot expects child").not();
-                vals.push(mask);
+            Frame::ApplyNot { top_level_where } => {
+                let mask = scratch.vals.pop().expect("ApplyNot expects child").not();
+                scratch.vals.push(if top_level_where {
+                    mask.drop_known()
+                } else {
+                    mask
+                });
             }
             Frame::StepAnd {
                 children,
@@ -212,36 +258,40 @@ fn eval_window_pass(
                 top_level_where,
                 has_pushed_active,
             } => {
-                let child_mask = vals.pop().expect("StepAnd expects child");
+                let child_mask = scratch.vals.pop().expect("StepAnd expects child");
                 let acc = if next_idx == 1 {
                     child_mask
                 } else {
-                    vals.pop()
+                    scratch
+                        .vals
+                        .pop()
                         .expect("StepAnd expects accumulator")
                         .and(&child_mask)
                 };
                 if next_idx >= children.len() {
                     if has_pushed_active {
-                        active_stack.pop();
+                        scratch.active_stack.pop();
                     }
-                    vals.push(acc);
+                    scratch.vals.push(acc);
                     continue;
                 }
-                let prev_act = active_stack.last().map(BitBuf::mask);
-                let Some((next_active, _)) = acc.narrow_and_active_opt(prev_act, top_level_where)
+                let prev_act = scratch.active_stack.last().map(|(b, _)| b.mask());
+                let Some((next_active, remaining)) =
+                    acc.narrow_and_active_opt(prev_act, top_level_where)
                 else {
                     if has_pushed_active {
-                        active_stack.pop();
+                        scratch.active_stack.pop();
                     }
-                    vals.push(acc);
+                    scratch.vals.push(acc);
                     continue;
                 };
                 if has_pushed_active {
-                    *active_stack.last_mut().expect("pushed active") = next_active;
+                    *scratch.active_stack.last_mut().expect("pushed active") =
+                        (next_active, remaining);
                 } else {
-                    active_stack.push(next_active);
+                    scratch.active_stack.push((next_active, remaining));
                 }
-                vals.push(acc);
+                scratch.vals.push(acc);
                 work.push(Frame::StepAnd {
                     children,
                     next_idx: next_idx + 1,
@@ -259,35 +309,38 @@ fn eval_window_pass(
                 top_level_where,
                 has_pushed_active,
             } => {
-                let child_mask = vals.pop().expect("StepOr expects child");
+                let child_mask = scratch.vals.pop().expect("StepOr expects child");
                 let acc = if next_idx == 1 {
                     child_mask
                 } else {
-                    vals.pop()
+                    scratch
+                        .vals
+                        .pop()
                         .expect("StepOr expects accumulator")
                         .or(&child_mask)
                 };
                 if next_idx >= children.len() {
                     if has_pushed_active {
-                        active_stack.pop();
+                        scratch.active_stack.pop();
                     }
-                    vals.push(acc);
+                    scratch.vals.push(acc);
                     continue;
                 }
-                let prev_act = active_stack.last().map(BitBuf::mask);
-                let Some((next_active, _)) = acc.narrow_or_active_opt(prev_act) else {
+                let prev_act = scratch.active_stack.last().map(|(b, _)| b.mask());
+                let Some((next_active, remaining)) = acc.narrow_or_active_opt(prev_act) else {
                     if has_pushed_active {
-                        active_stack.pop();
+                        scratch.active_stack.pop();
                     }
-                    vals.push(acc);
+                    scratch.vals.push(acc);
                     continue;
                 };
                 if has_pushed_active {
-                    *active_stack.last_mut().expect("pushed active") = next_active;
+                    *scratch.active_stack.last_mut().expect("pushed active") =
+                        (next_active, remaining);
                 } else {
-                    active_stack.push(next_active);
+                    scratch.active_stack.push((next_active, remaining));
                 }
-                vals.push(acc);
+                scratch.vals.push(acc);
                 work.push(Frame::StepOr {
                     children,
                     next_idx: next_idx + 1,
@@ -303,13 +356,13 @@ fn eval_window_pass(
     }
 
     Ok(LeafEval::Mask(
-        vals.pop().expect("window eval produces root mask"),
+        scratch.vals.pop().expect("window eval produces root mask"),
     ))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal leaf evaluator threading decode state, pool, and timing"
+    reason = "internal leaf evaluator threading window, decode state, and pool"
 )]
 fn eval_leaf(
     leaf: &WindowExprLeaf,
@@ -317,6 +370,8 @@ fn eval_leaf(
     state: &mut DecodeState,
     win: &mut RowWindow,
     file_row_offset: i64,
+    active: Option<(BitSlice<'_>, usize)>,
+    top_level_where: bool,
     pool: Option<&mut BufPool>,
     measure_eval: bool,
     decode_nanos: &mut u64,
@@ -381,10 +436,18 @@ fn eval_leaf(
             struct_path,
             kind,
             is_two_valued,
+            is_expensive,
         } => {
             let col_idx = *col_idx;
             let n = win.sel.selected_count();
             let want = win.sel.len();
+            let (active_mask, active_count) = match active {
+                Some((m, c)) => (Some(m), c),
+                None => (None, n),
+            };
+            if active_count == 0 {
+                return Ok(LeafEval::Mask(TruthMask::constant(n, false)));
+            }
             let is_non_nullable_flat = struct_path.is_empty()
                 && state.columns[col_idx].nested.is_none()
                 && !matches!(state.columns[col_idx].ir_type, IrType::Null)
@@ -392,7 +455,7 @@ fn eval_leaf(
                     .leaves
                     .first()
                     .is_some_and(|l| l.descriptor.max_def_level() == 0);
-            let two_valued_ok = *is_two_valued || is_non_nullable_flat;
+            let two_valued_ok = *is_two_valued || top_level_where || is_non_nullable_flat;
             if two_valued_ok {
                 match kind {
                     PhysicalPredicateKind::AlwaysTrue => {
@@ -404,10 +467,20 @@ fn eval_leaf(
                     _ => {}
                 }
             }
+            let is_var_bytes = state.columns[col_idx].ir_type.is_utf8()
+                || state.columns[col_idx].ir_type.binary_layout().is_some();
+            let select_denom = if is_var_bytes { 2 } else { 8 };
 
             let dec_start = measure_eval.then(Instant::now);
             if win.columns[col_idx].is_undecoded() {
-                let ok = state.prepare_filter_columns(chain, win, &[col_idx], true, 2, pool)?;
+                let ok = state.prepare_filter_columns(
+                    chain,
+                    win,
+                    &[col_idx],
+                    true,
+                    select_denom,
+                    pool,
+                )?;
                 if let Some(t0) = dec_start {
                     *decode_nanos = decode_nanos.saturating_add(elapsed_nanos(t0));
                 }
@@ -425,14 +498,32 @@ fn eval_leaf(
             }
 
             let root_ty = &state.columns[col_idx].ir_type;
+            let compact_sparse = active_mask.is_some()
+                && active_count < n
+                && (*is_expensive || (is_var_bytes && active_count.saturating_mul(4) <= n));
             let mask = match &win.columns[col_idx] {
                 WindowColumn::Selected { col, rel_pos } => {
                     debug_assert!(rel_pos.is_none());
-                    eval_selected_physical(col, struct_path, kind, two_valued_ok)?
+                    debug_assert_eq!(col.len(), n);
+                    eval_selected_physical(
+                        col,
+                        root_ty,
+                        struct_path,
+                        kind,
+                        two_valued_ok,
+                        compact_sparse.then_some(active_mask).flatten(),
+                    )?
                 }
-                WindowColumn::Dense(col) => {
-                    eval_dense_physical(col, root_ty, struct_path, kind, two_valued_ok, &win.sel)?
-                }
+                WindowColumn::Dense(col) => eval_dense_physical(
+                    col,
+                    root_ty,
+                    struct_path,
+                    kind,
+                    two_valued_ok,
+                    &win.sel,
+                    active_mask,
+                    compact_sparse,
+                )?,
                 WindowColumn::Undecoded | WindowColumn::Consumed => {
                     unreachable!("physical filter column decoded before evaluation")
                 }
@@ -458,17 +549,41 @@ fn eval_group_column(
 
 fn eval_selected_physical(
     col: &IrColumn,
+    root_ty: &IrType,
     struct_path: &[usize],
     kind: &PhysicalPredicateKind,
     two_valued_ok: bool,
+    sparse_active: Option<BitSlice<'_>>,
 ) -> Result<TruthMask> {
     if struct_path.is_empty() {
+        if let Some(act) = sparse_active {
+            let act_sel = WindowSelection::from_mask(act);
+            let compacted = compact_shared_column(col, root_ty, &act_sel)?;
+            return Ok(eval_pred_truth(&compacted, None, kind, two_valued_ok)?.scatter(act));
+        }
         return eval_pred_truth(col, None, kind, two_valued_ok);
     }
     let leaf = struct_leaf(col, struct_path)?;
+    if let Some(act) = sparse_active {
+        let leaf_ty = struct_field_type(root_ty, struct_path)?;
+        let act_sel = WindowSelection::from_mask(act);
+        let compacted = compact_shared_column(leaf.column(), leaf_ty, &act_sel)?;
+        let compact_ancestor = compact_opt_ancestor(leaf.ancestor_mask(), &act_sel)?;
+        return Ok(eval_pred_truth(
+            &compacted,
+            compact_ancestor.as_ref().map(Validity::mask),
+            kind,
+            two_valued_ok,
+        )?
+        .scatter(act));
+    }
     eval_pred_truth(leaf.column(), leaf.ancestor_mask(), kind, two_valued_ok)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dense-column physical leaf evaluator"
+)]
 fn eval_dense_physical(
     col: &IrColumn,
     root_ty: &IrType,
@@ -476,10 +591,40 @@ fn eval_dense_physical(
     kind: &PhysicalPredicateKind,
     two_valued_ok: bool,
     sel: &WindowSelection,
+    active: Option<BitSlice<'_>>,
+    compact_sparse: bool,
 ) -> Result<TruthMask> {
     if sel.is_all() {
-        return eval_selected_physical(col, struct_path, kind, two_valued_ok);
+        return eval_selected_physical(
+            col,
+            root_ty,
+            struct_path,
+            kind,
+            two_valued_ok,
+            compact_sparse.then_some(active).flatten(),
+        );
     }
+
+    if compact_sparse && let Some(act) = active {
+        let mut eff_sel = sel.clone();
+        eff_sel.and_relative(act);
+        if struct_path.is_empty() {
+            let compacted = compact_shared_column(col, root_ty, &eff_sel)?;
+            return Ok(eval_pred_truth(&compacted, None, kind, two_valued_ok)?.scatter(act));
+        }
+        let leaf = struct_leaf(col, struct_path)?;
+        let leaf_ty = struct_field_type(root_ty, struct_path)?;
+        let compacted = compact_shared_column(leaf.column(), leaf_ty, &eff_sel)?;
+        let compact_ancestor = compact_opt_ancestor(leaf.ancestor_mask(), &eff_sel)?;
+        return Ok(eval_pred_truth(
+            &compacted,
+            compact_ancestor.as_ref().map(Validity::mask),
+            kind,
+            two_valued_ok,
+        )?
+        .scatter(act));
+    }
+
     if struct_path.is_empty() {
         let compacted = compact_shared_column(col, root_ty, sel)?;
         eval_pred_truth(&compacted, None, kind, two_valued_ok)
