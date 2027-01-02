@@ -15,8 +15,8 @@ use par1_kernel::bitops::pack_flags64;
 use par1_kernel::compare::{MatchPrimitive, PrimPred};
 
 use crate::filter::predicate::{
-    BytesPredicate, FloatOrder, FloatPredicate, FloatValue, MS_PER_DAY_I64, OrdPredicate,
-    PhysicalPredicate, PhysicalPredicateKind, TypedPredicate, for_each_int_pred,
+    BytesPredicate, Comparison, FloatOrder, FloatPredicate, FloatValue, MS_PER_DAY_I64,
+    OrdPredicate, PhysicalPredicate, PhysicalPredicateKind, TypedPredicate, for_each_int_pred,
 };
 use crate::filter::{BatchFilter, ColumnFilter};
 use par1_format::F16;
@@ -659,6 +659,222 @@ fn match_offsets<O: Copy + PartialEq + TryInto<usize>>(
     })
 }
 
+/// Encodes a `<= 12`-byte slice into its canonical little-endian inline
+/// `ByteView` representation (`len` in low 32 bits, zero-padded payload in
+/// bytes `4..16`), matching [`par1_ir`]'s validated inline view invariant.
+#[cfg(target_endian = "little")]
+#[inline]
+fn encode_inline_view(bytes: &[u8]) -> Option<u128> {
+    if bytes.len() > 12 {
+        return None;
+    }
+    let mut raw = [0u8; 16];
+    raw[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    raw[4..4 + bytes.len()].copy_from_slice(bytes);
+    Some(u128::from_le_bytes(raw))
+}
+
+/// Encodes a `> 12`-byte slice's `(len, prefix[..4])` low 64-bit `ByteView`
+/// header for O(1) register rejection before touching variadic buffers.
+#[cfg(target_endian = "little")]
+#[inline]
+fn encode_long_view_header(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() <= 12 {
+        return None;
+    }
+    let mut raw = [0u8; 8];
+    raw[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    raw[4..8].copy_from_slice(&bytes[..4]);
+    Some(u64::from_le_bytes(raw))
+}
+
+/// Resolves the bytes after the 4-byte prefix (`start + 4..start + len`) for
+/// a validated out-of-line (`len > 12`) little-endian `ByteView`.
+#[cfg(target_endian = "little")]
+#[inline]
+fn view_long_tail(view: u128, buffers: &[RawBuf]) -> Result<&[u8]> {
+    let len = view as u32 as usize;
+    let buffer = ((view >> 64) as u32) as usize;
+    let start = ((view >> 96) as u32) as usize;
+    let tail_start = start.checked_add(4).ok_or_else(layout_error)?;
+    let end = start.checked_add(len).ok_or_else(layout_error)?;
+    buffers
+        .get(buffer)
+        .and_then(|b| b.as_bytes().get(tail_start..end))
+        .ok_or_else(layout_error)
+}
+
+#[cfg(target_endian = "little")]
+fn match_views_inline_set(
+    views: &[u128],
+    valid: Validity<'_>,
+    invert: bool,
+    targets: &[u128],
+) -> BitBuf {
+    match targets {
+        [] => valid.apply_const(views.len(), if invert { u64::MAX } else { 0 }),
+        [a] => compare_words_inv(views, valid, invert, |v| v == *a),
+        [a, b] => compare_words_inv(views, valid, invert, |v| v == *a || v == *b),
+        [a, b, c] => compare_words_inv(views, valid, invert, |v| v == *a || v == *b || v == *c),
+        [a, b, c, d] => compare_words_inv(views, valid, invert, |v| {
+            v == *a || v == *b || v == *c || v == *d
+        }),
+        many => compare_words_inv(views, valid, invert, |v| many.contains(&v)),
+    }
+}
+
+#[cfg(target_endian = "little")]
+fn match_views_long_eq(
+    views: &[u128],
+    buffers: &[RawBuf],
+    valid: Validity<'_>,
+    invert: bool,
+    hdr: u64,
+    tail_want: &[u8],
+) -> Result<BitBuf> {
+    let len = views.len();
+    let mut builder = BitBuilder::new(len);
+    let xor = if invert { u64::MAX } else { 0 };
+    let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
+    for (base, valid_w) in (0..len).step_by(64).zip(valid.words()) {
+        let count = (len - base).min(64);
+        let bits = u64::MAX >> (64 - count);
+        let active = valid_w & bits;
+        let word = if active == 0 {
+            0
+        } else {
+            let chunk = &views[base..base + count];
+            let mut cand = comparison_word(chunk, &|v: u128| (v as u64) == hdr) & active;
+            let mut matched = 0u64;
+            while cand != 0 {
+                let i = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                if view_long_tail(chunk[i], buffers)? == tail_want {
+                    matched |= 1u64 << i;
+                }
+            }
+            (matched ^ xor) & active
+        };
+        builder.append_word(word | (!active & null_fill), count);
+    }
+    Ok(builder.finish_bit_buf())
+}
+
+#[cfg(target_endian = "little")]
+fn match_views_mixed_set(
+    views: &[u128],
+    buffers: &[RawBuf],
+    valid: Validity<'_>,
+    invert: bool,
+    inline: &[u128],
+    long: &[(u64, &[u8])],
+) -> Result<BitBuf> {
+    let len = views.len();
+    let mut builder = BitBuilder::new(len);
+    let xor = if invert { u64::MAX } else { 0 };
+    let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
+    for (base, valid_w) in (0..len).step_by(64).zip(valid.words()) {
+        let count = (len - base).min(64);
+        let bits = u64::MAX >> (64 - count);
+        let active = valid_w & bits;
+        let word = if active == 0 {
+            0
+        } else {
+            let chunk = &views[base..base + count];
+            let mut matched = if inline.is_empty() {
+                0
+            } else {
+                comparison_word(chunk, &|v: u128| inline.contains(&v)) & active
+            };
+            let mut cand = comparison_word(chunk, &|v: u128| {
+                let h = v as u64;
+                long.iter().any(|&(lh, _)| lh == h)
+            }) & active
+                & !matched;
+            while cand != 0 {
+                let i = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let v = chunk[i];
+                let h = v as u64;
+                let tail = view_long_tail(v, buffers)?;
+                if long.iter().any(|&(lh, want)| lh == h && tail == want) {
+                    matched |= 1u64 << i;
+                }
+            }
+            (matched ^ xor) & active
+        };
+        builder.append_word(word | (!active & null_fill), count);
+    }
+    Ok(builder.finish_bit_buf())
+}
+
+#[cfg(target_endian = "little")]
+fn match_views_starts_with(
+    views: &[u128],
+    buffers: &[RawBuf],
+    valid: Validity<'_>,
+    prefix: &[u8],
+) -> Result<BitBuf> {
+    let plen = prefix.len();
+    if plen == 0 {
+        return Ok(valid.apply_const(views.len(), u64::MAX));
+    }
+    let min_len = u32::try_from(plen).unwrap_or(u32::MAX);
+    if plen <= 4 {
+        let mut raw = [0u8; 4];
+        raw[..plen].copy_from_slice(prefix);
+        let want_p4 = u32::from_le_bytes(raw);
+        let mask_p4 = u32::MAX >> ((4 - plen) * 8);
+        return Ok(compare_words_inv(views, valid, false, |v| {
+            (v as u32) >= min_len && (((v >> 32) as u32) & mask_p4) == want_p4
+        }));
+    }
+    let p4 = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]);
+    let inline_check = if plen <= 12 {
+        let mut raw = [0u8; 16];
+        raw[4..4 + plen].copy_from_slice(prefix);
+        let want = u128::from_le_bytes(raw) >> 32;
+        let mask = u128::MAX >> (128 - plen * 8);
+        Some((want, mask))
+    } else {
+        None
+    };
+    let tail_want = &prefix[4..];
+    let len = views.len();
+    let mut builder = BitBuilder::new(len);
+    let null_fill = if valid.null_allowed { u64::MAX } else { 0 };
+    for (base, valid_w) in (0..len).step_by(64).zip(valid.words()) {
+        let count = (len - base).min(64);
+        let bits = u64::MAX >> (64 - count);
+        let active = valid_w & bits;
+        let word = if active == 0 {
+            0
+        } else {
+            let chunk = &views[base..base + count];
+            let mut cand = comparison_word(chunk, &|v: u128| {
+                (v as u32) >= min_len && ((v >> 32) as u32) == p4
+            }) & active;
+            let mut matched = 0u64;
+            while cand != 0 {
+                let i = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let v = chunk[i];
+                let hit = if (v as u32) <= 12 {
+                    inline_check.is_some_and(|(want, mask)| ((v >> 32) & mask) == want)
+                } else {
+                    view_long_tail(v, buffers)?.starts_with(tail_want)
+                };
+                if hit {
+                    matched |= 1u64 << i;
+                }
+            }
+            matched
+        };
+        builder.append_word(word | (!active & null_fill), count);
+    }
+    Ok(builder.finish_bit_buf())
+}
+
 fn match_views(
     views: &[u128],
     buffers: &[RawBuf],
@@ -672,6 +888,57 @@ fn match_views(
     }
     #[cfg(target_endian = "little")]
     {
+        const MAX_FAST_VIEW_SET: usize = 12;
+        match pred {
+            BytesPredicate::Cmp(Comparison::Eq(target) | Comparison::NotEq(target)) => {
+                let invert = matches!(pred, BytesPredicate::Cmp(Comparison::NotEq(_)));
+                if let Some(want) = encode_inline_view(target) {
+                    return Ok(compare_words_inv(views, valid, invert, |v| v == want));
+                }
+                if let Some(hdr) = encode_long_view_header(target) {
+                    return match_views_long_eq(views, buffers, valid, invert, hdr, &target[4..]);
+                }
+            }
+            BytesPredicate::Cmp(Comparison::In(set) | Comparison::NotIn(set))
+                if set.len() <= MAX_FAST_VIEW_SET =>
+            {
+                let invert = matches!(pred, BytesPredicate::Cmp(Comparison::NotIn(_)));
+                let mut inline = [0u128; MAX_FAST_VIEW_SET];
+                let mut n_inline = 0usize;
+                let mut long: [(u64, &[u8]); MAX_FAST_VIEW_SET] = [(0, &[]); MAX_FAST_VIEW_SET];
+                let mut n_long = 0usize;
+                for item in set {
+                    if let Some(v) = encode_inline_view(item) {
+                        inline[n_inline] = v;
+                        n_inline += 1;
+                    } else if let Some(hdr) = encode_long_view_header(item) {
+                        long[n_long] = (hdr, &item[4..]);
+                        n_long += 1;
+                    }
+                }
+                if n_long == 0 {
+                    return Ok(match_views_inline_set(
+                        views,
+                        valid,
+                        invert,
+                        &inline[..n_inline],
+                    ));
+                }
+                return match_views_mixed_set(
+                    views,
+                    buffers,
+                    valid,
+                    invert,
+                    &inline[..n_inline],
+                    &long[..n_long],
+                );
+            }
+            BytesPredicate::StartsWith(prefix) => {
+                return match_views_starts_with(views, buffers, valid, prefix);
+            }
+            _ => {}
+        }
+
         match_bytes_borrowed(views.len(), valid, pred, |base, mut active, slices| {
             while active != 0 {
                 let i = active.trailing_zeros() as usize;
@@ -1595,6 +1862,161 @@ mod tests {
             flags[bit] = 1;
             let expected = 1u64 << bit;
             assert_eq!(pack_flags64(&flags), expected, "bit={bit}");
+        }
+    }
+
+    #[test]
+    fn match_views_fast_paths_match_reference_across_inline_long_nulls_and_lengths() {
+        use bytes::Bytes;
+        use par1_ir::buffer::{IrBuf, RawBuf};
+        use par1_ir::values::Utf8Views;
+
+        let corpus: &[Option<&str>] = &[
+            None,
+            Some(""),
+            Some("M"),
+            Some("D"),
+            Some("U"),
+            Some("foo_"),
+            Some("Primary"),
+            Some("Secondary"),
+            Some("2 yr Degree"),
+            Some("4 yr Degree"),
+            Some("123456789012"),
+            Some("1234567890123"),
+            Some("Advanced Degree"),
+            Some("Advanced Diploma"),
+            Some("Advanced"),
+            Some("Adv"),
+            Some("foo_bar_baz_qux_12345"),
+        ];
+
+        let mut pool_bytes = Vec::new();
+        let mut make_col = |n: usize| -> (IrColumn, Vec<Option<&'static str>>) {
+            pool_bytes.clear();
+            let mut views = Vec::with_capacity(n);
+            let mut val_bits = BitBuilder::new(n);
+            let mut logical = Vec::with_capacity(n);
+            for i in 0..n {
+                let item = corpus[i % corpus.len()];
+                logical.push(item);
+                match item {
+                    None => {
+                        views.push(0u128);
+                        val_bits.append(false);
+                    }
+                    Some(s) => {
+                        val_bits.append(true);
+                        let b = s.as_bytes();
+                        let mut raw = [0u8; 16];
+                        raw[..4].copy_from_slice(&(b.len() as u32).to_le_bytes());
+                        if b.len() <= 12 {
+                            raw[4..4 + b.len()].copy_from_slice(b);
+                        } else {
+                            let off = pool_bytes.len() as u32;
+                            pool_bytes.extend_from_slice(b);
+                            raw[4..8].copy_from_slice(&b[..4]);
+                            raw[8..12].copy_from_slice(&0u32.to_le_bytes());
+                            raw[12..16].copy_from_slice(&off.to_le_bytes());
+                        }
+                        views.push(u128::from_le_bytes(raw));
+                    }
+                }
+            }
+            let buf = RawBuf::from_vec(pool_bytes.clone());
+            let uv = Utf8Views::try_new(IrBuf::from_vec(views), Box::new([buf]), 0, n).unwrap();
+            let vbuf = val_bits.finish_bit_buf();
+            let validity = par1_ir::Validity::from_mask(vbuf.mask()).unwrap();
+            let col = IrColumn::from_utf8_view(uv, validity).unwrap();
+            (col, logical)
+        };
+
+        let preds: Vec<BytesPredicate> = vec![
+            BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b""))),
+            BytesPredicate::Cmp(Comparison::NotEq(Bytes::from_static(b""))),
+            BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"M"))),
+            BytesPredicate::Cmp(Comparison::NotEq(Bytes::from_static(b"M"))),
+            BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"4 yr Degree"))),
+            BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"123456789012"))),
+            BytesPredicate::Cmp(Comparison::Eq(Bytes::from_static(b"Advanced Degree"))),
+            BytesPredicate::Cmp(Comparison::NotEq(Bytes::from_static(b"Advanced Degree"))),
+            BytesPredicate::Cmp(Comparison::In(vec![])),
+            BytesPredicate::Cmp(Comparison::NotIn(vec![])),
+            BytesPredicate::Cmp(Comparison::In(vec![
+                Bytes::from_static(b"D"),
+                Bytes::from_static(b"M"),
+                Bytes::from_static(b"U"),
+            ])),
+            BytesPredicate::Cmp(Comparison::NotIn(vec![
+                Bytes::from_static(b"D"),
+                Bytes::from_static(b"M"),
+                Bytes::from_static(b"U"),
+            ])),
+            BytesPredicate::Cmp(Comparison::In(vec![
+                Bytes::from_static(b"4 yr Degree"),
+                Bytes::from_static(b"Advanced Degree"),
+                Bytes::from_static(b"Primary"),
+            ])),
+            BytesPredicate::Cmp(Comparison::NotIn(vec![
+                Bytes::from_static(b"4 yr Degree"),
+                Bytes::from_static(b"Advanced Degree"),
+                Bytes::from_static(b"Primary"),
+            ])),
+            BytesPredicate::Cmp(Comparison::In(vec![
+                Bytes::from_static(b"Advanced Degree"),
+                Bytes::from_static(b"foo_bar_baz_qux_12345"),
+            ])),
+            BytesPredicate::Cmp(Comparison::In(vec![
+                Bytes::from_static(b"1"),
+                Bytes::from_static(b"2"),
+                Bytes::from_static(b"D"),
+                Bytes::from_static(b"M"),
+                Bytes::from_static(b"Primary"),
+                Bytes::from_static(b"Secondary"),
+                Bytes::from_static(b"U"),
+                Bytes::from_static(b"foo_"),
+                Bytes::from_static(b"zzz"),
+            ])),
+            BytesPredicate::StartsWith(Bytes::from_static(b"A")),
+            BytesPredicate::StartsWith(Bytes::from_static(b"Adv")),
+            BytesPredicate::StartsWith(Bytes::from_static(b"foo_")),
+            BytesPredicate::StartsWith(Bytes::from_static(b"Advanced")),
+            BytesPredicate::StartsWith(Bytes::from_static(b"Advanced Deg")),
+            BytesPredicate::StartsWith(Bytes::from_static(b"Advanced Degree")),
+        ];
+
+        for n in [0usize, 1, 17, 63, 64, 65, 130] {
+            let (col, logical) = make_col(n);
+            let mut ancestor_b = BitBuilder::new(n);
+            for i in 0..n {
+                ancestor_b.append(!i.is_multiple_of(7));
+            }
+            let ancestor = ancestor_b.finish_bit_buf();
+
+            for pred in &preds {
+                for null_allowed in [false, true] {
+                    for use_ancestor in [false, true] {
+                        let kind = val_kind(TypedPredicate::Bytes(pred.clone()), null_allowed);
+                        let got = actual(
+                            &match_predicate(&col, use_ancestor.then(|| ancestor.mask()), &kind)
+                                .unwrap(),
+                        );
+                        let expected: Vec<bool> = (0..n)
+                            .map(|i| {
+                                let ancestor_ok = !use_ancestor || !i.is_multiple_of(7);
+                                match (ancestor_ok, logical[i]) {
+                                    (true, Some(s)) => pred.matches_slice(s.as_bytes()),
+                                    _ => null_allowed,
+                                }
+                            })
+                            .collect();
+                        assert_eq!(
+                            got, expected,
+                            "mismatch n={n} null_allowed={null_allowed} use_ancestor={use_ancestor} pred={pred:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
