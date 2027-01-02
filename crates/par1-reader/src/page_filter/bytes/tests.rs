@@ -1709,7 +1709,7 @@ fn compressed_plain_preserves_strict_utf8_across_v1_v2_and_codecs() {
                     "{codec:?} v2={v2} {name} Offsets::read must reject invalid UTF-8"
                 );
 
-                // ValuePredicate eval (Contains & NotEq)
+                // Predicate eval (Contains & NotEq)
                 for pred in [&contains_pred, &not_empty] {
                     let pages = Pages::new(
                         bad_chunk.clone(),

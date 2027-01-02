@@ -9,7 +9,7 @@ use par1_kernel::dict::{
     DictKeyPred, match_bitpacked_keys, match_bitpacked_keys_selected, match_dict_runs_all,
     match_dict_runs_selected,
 };
-use par1_kernel::levels::BoundLevel;
+use par1_kernel::levels::{BoundLevel, Checkpoint};
 use par1_kernel::rle::{BoundHybrid, Run};
 
 use crate::selection::{
@@ -398,6 +398,71 @@ fn match_nullable_dict_keys<M: RowMask>(
 ) -> Result<usize> {
     let total = sel.len();
     let null_matches = cache.passes_null();
+    // When `sel` is dense (> 12.5% selected, i.e., > 8 bits per 64-row word on
+    // average, well above `match_bitpacked_keys_selected`'s sparse threshold of
+    // 4), nearly every word runs bulk `match_bitpacked_keys` anyway. Decode all
+    // remaining validity levels and match the dense key stream in one bulk pass
+    // (rewinding via `checkpoint` if an unselected key triggers OOB), avoiding
+    // per-256-row `compact_row_mask` and unaligned head/tail loops.
+    if !M::ALL
+        && let Some(ms) = sel.mask_slice()
+        && total - start_row > DICT_KEY_CHUNK
+        && ms.selected().saturating_mul(8) > ms.len()
+    {
+        let rem = total - start_row;
+        let bulk = levels.checkpoint(|lvl| {
+            scratch_validity.truncate(0);
+            let nulls = lvl.decode_validity(rem, scratch_validity)?;
+            let valid = rem - nulls;
+            if valid == 0 {
+                if null_matches {
+                    sel.append_range(start_row, rem, out);
+                } else {
+                    out.append_n(rem, false);
+                }
+                return Ok(Checkpoint::Keep(Some(0usize)));
+            }
+            let ok = indices.checkpoint(|idx| {
+                scratch_dense.truncate(0);
+                match match_dense_keys(idx, AllRows(valid), 0, valid, cache, scratch_dense) {
+                    Ok(()) => Ok(Checkpoint::Keep(true)),
+                    Err(_) => Ok(Checkpoint::Rewind {
+                        value: false,
+                        advance: 0,
+                    }),
+                }
+            })?;
+            if !ok {
+                return Ok(Checkpoint::Rewind {
+                    value: None,
+                    advance: 0,
+                });
+            }
+            if nulls == 0 {
+                let mut sub = 0usize;
+                for (dw, width) in BitChunks::new(scratch_dense.as_slice(), 0, rem).iter_sized() {
+                    let (sw, _) = sel.word_at(start_row + sub, width);
+                    out.append_word(dw & sw, width);
+                    sub += width;
+                }
+            } else {
+                scatter_row_mask(
+                    scratch_validity.as_slice(),
+                    rem,
+                    valid,
+                    scratch_dense.as_slice(),
+                    sel,
+                    start_row,
+                    null_matches,
+                    out,
+                )?;
+            }
+            Ok(Checkpoint::Keep(Some(valid)))
+        })?;
+        if let Some(consumed) = bulk {
+            return Ok(consumed);
+        }
+    }
     let mut consumed_dense = 0usize;
     let mut row = start_row;
     while row < total {

@@ -1,4 +1,4 @@
-//! ValuePredicate inspection, anchor extraction, bit-packing helpers, and zero-copy
+//! Predicate inspection, anchor extraction, bit-packing helpers, and zero-copy
 //! retention heuristics for PLAIN byte-array evaluation.
 
 use par1_format::errors::ParquetError;
