@@ -13,6 +13,10 @@ pub(crate) enum WindowExprLeaf {
         /// `true` iff logically NULL rows produce a definite boolean (`IsNull`,
         /// `IsNotNull`, or `null_allowed == true`) rather than `UNKNOWN`.
         is_two_valued: bool,
+        /// `true` when per-row evaluation is expensive enough (`LIKE`,
+        /// `Contains`, `BboxIntersects`, ASCII case-insensitive, or large `IN`)
+        /// to justify compacting even moderately dense active subsets.
+        is_expensive: bool,
     },
     /// Non-repeated group (`Struct`/`List`/`Map`) `IsNull` / `IsNotNull` check.
     Group {

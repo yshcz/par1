@@ -77,6 +77,7 @@ impl WindowExprPlan {
                                     struct_path: batch_struct_path.clone(),
                                     kind: pred.kind.clone(),
                                     is_two_valued: *is_two_valued,
+                                    is_expensive,
                                 })),
                                 rank,
                                 1,

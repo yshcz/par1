@@ -11,7 +11,7 @@ use par1_ir::schema::IrType;
 use par1_ir::{IrBatch, Validity};
 
 use super::super::binding::{BoundColumn, FilterBinding};
-use super::super::expr_eval::eval_physical_window_expr;
+use super::super::expr_eval::{ExprEvalScratch, eval_physical_window_expr};
 use super::super::state::DecodeState;
 use super::super::virtual_columns::materialize_virtual_column;
 use super::super::window::{RowWindow, WindowColumn};
@@ -64,6 +64,8 @@ pub(crate) struct FilterRuntime {
     /// Whether at least one active zero-I/O virtual filter can run before
     /// fetching physical filter leaves under on-demand (`FilterFirst`) reads.
     has_active_zero_io_virtual: bool,
+    /// Reusable evaluator stacks for compound [`CompiledFilter::Expr`] execution.
+    expr_scratch: ExprEvalScratch,
     /// Whether a dynamic filter generation advanced during a pre-I/O virtual
     /// pass on a window that continues through physical filters, so adaptive
     /// reranking runs once the window completes.
@@ -200,6 +202,7 @@ impl FilterRuntime {
             dynamic_generations,
             windows_filtered: 0,
             has_active_zero_io_virtual,
+            expr_scratch: ExprEvalScratch::default(),
             pending_rerank: false,
         })
     }
@@ -1212,6 +1215,7 @@ impl FilterRuntime {
                                     win,
                                     self.file_row_offset,
                                     pool.as_deref_mut(),
+                                    &mut self.expr_scratch,
                                 )?
                                 else {
                                     win.mark_filters_done();

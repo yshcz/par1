@@ -2348,6 +2348,180 @@ fn page_index_truth_set_prunes_misaligned_or_not_virtual_and_all_matched() {
 }
 
 #[test]
+fn window_short_circuit_skips_expensive_columns_and_preserves_three_valued_not() {
+    use par1::reader::{FetchPolicy, PruningOptions, ScanMetrics, ScanPoll};
+    use par1::writer::{ColumnOptions, Compression, StatisticsLevel, WriteOptions};
+
+    let schema = Arc::new(IrSchema::new(vec![
+        IrField::new("id", IrType::Int64, false),
+        IrField::new("country", IrType::Utf8, true),
+        IrField::new("description", IrType::Utf8, true),
+    ]));
+
+    // 4,096 rows:
+    // - Rows 0..3_200: country = "KR" (100% short-circuit OR windows -> `description` undecoded!)
+    // - Rows 3_200..4_096: 95% "KR", 4% "US" (some with "needle" in description), 1% NULL
+    let n = 4_096usize;
+    let ids: Vec<i64> = (0..n as i64).collect();
+    let countries: Vec<Option<&str>> = (0..n)
+        .map(|i| {
+            if i < 3_200 {
+                Some("KR")
+            } else if i % 100 == 0 {
+                None
+            } else if i % 20 == 0 {
+                Some("US")
+            } else {
+                Some("KR")
+            }
+        })
+        .collect();
+    let desc_owned: Vec<Option<String>> = (0..n)
+        .map(|i| {
+            if i >= 3_200 && i % 40 == 0 {
+                Some(format!("row-{i:04}-contains-needle-{}", "x".repeat(48)))
+            } else if i >= 3_200 && i % 97 == 0 {
+                None
+            } else {
+                Some(format!("row-{i:04}-plain-payload-{}", "y".repeat(48)))
+            }
+        })
+        .collect();
+    let desc_refs: Vec<Option<&str>> = desc_owned.iter().map(|s| s.as_deref()).collect();
+
+    let batch = IrBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            IrColumn::from_typed(&IrType::Int64, IrBuf::from_vec(ids), 0, n, None).unwrap(),
+            make_utf8(&countries),
+            make_utf8(&desc_refs),
+        ],
+        n,
+    )
+    .unwrap();
+
+    let opts = WriteOptions::new()
+        .with_compression(Compression::SNAPPY)
+        .with_statistics(StatisticsLevel::Chunk)
+        .with_data_page_bytes(512)
+        .with_max_row_group_rows(Some(n))
+        .with_column("country", ColumnOptions::new().with_dictionary(true))
+        .with_column("description", ColumnOptions::new().with_dictionary(false));
+    let mut raw = Vec::new();
+    let mut w = ParquetWriter::try_new_with(&mut raw, Arc::clone(&schema), opts).unwrap();
+    w.write(&batch).unwrap();
+    w.finish().unwrap();
+    let bytes = Bytes::from(raw);
+    let file = ParquetFile::open(&bytes, OpenOptions::default()).unwrap();
+
+    let run = |expr: FilterExpr, cols: Columns, batch_size: usize| -> (Vec<i64>, ScanMetrics) {
+        let mut pruning = PruningOptions::ALL;
+        pruning.page_index = false;
+        pruning.bloom_filters = false;
+        let mut scan = file
+            .scan(
+                ScanOptions::new()
+                    .with_columns(cols)
+                    .with_batch_size(batch_size)
+                    .with_fetch_policy(FetchPolicy::FilterFirst)
+                    .with_pruning(pruning)
+                    .with_filter(expr),
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        loop {
+            match scan.poll_batch().unwrap() {
+                ScanPoll::Ready(b) => {
+                    out.extend_from_slice(b.column(0).unwrap().as_scalar_slice::<i64>().unwrap());
+                }
+                ScanPoll::RowGroupSkipped { .. } => {}
+                ScanPoll::NeedIo => {
+                    let mut reqs = Vec::new();
+                    scan.drain_requests(&mut reqs);
+                    for req in reqs {
+                        scan.complete(
+                            req.id,
+                            bytes.slice(req.range.start as usize..req.range.end as usize),
+                        )
+                        .unwrap();
+                    }
+                }
+                ScanPoll::Finished => break,
+            }
+        }
+        (out, scan.metrics())
+    };
+
+    let expected_or: Vec<i64> = (0..n)
+        .filter(|&i| {
+            countries[i] == Some("KR") || desc_refs[i].is_some_and(|s| s.contains("needle"))
+        })
+        .map(|i| i as i64)
+        .collect();
+
+    // Test both operand orders: cost-based reordering puts dict `country == "KR"`
+    // before `description LIKE "%needle%"` regardless of user order!
+    let expr_fwd = col("country")
+        .eq("KR")
+        .or(col("description").like("%needle%"));
+    let expr_rev = col("description")
+        .like("%needle%")
+        .or(col("country").eq("KR"));
+
+    for (label, expr) in [("fwd", expr_fwd), ("rev", expr_rev)] {
+        for batch_size in [64usize, 73, 512] {
+            // Filter-only `description`: whole-window short-circuit skips pages in 0..3200
+            // and sparse sub-mask decode reads only the ~5% non-KR rows in 3200..4096.
+            let (got, m) = run(expr.clone(), Columns::names(["id"]), batch_size);
+            assert_eq!(
+                got, expected_or,
+                "{label} filter-only batch_size={batch_size}"
+            );
+            assert!(
+                m.pages_skipped > 10,
+                "{label} batch_size={batch_size}: expected short-circuit to skip description pages, got {m:?}"
+            );
+
+            // Output-shared `description`: still matches exact reference with sparse compaction.
+            let (got_shared, _) = run(
+                expr.clone(),
+                Columns::names(["id", "description"]),
+                batch_size,
+            );
+            assert_eq!(
+                got_shared, expected_or,
+                "{label} output-shared batch_size={batch_size}"
+            );
+        }
+    }
+
+    // Three-valued NOT(country == "US" AND description LIKE "%needle%"):
+    // When `country` is NULL (UNKNOWN) and `description` does NOT contain "needle" (FALSE),
+    // `UNKNOWN AND FALSE = FALSE`, so `NOT(FALSE) = TRUE`!
+    // Short-circuiting inside `!top_level_where` MUST NOT drop UNKNOWN rows from `AND`!
+    let not_and = !(col("country")
+        .eq("US")
+        .and(col("description").like("%needle%")));
+    let expected_not_and: Vec<i64> = (0..n)
+        .filter(|&i| {
+            let c = countries[i].map(|s| s == "US");
+            let d = desc_refs[i].map(|s| s.contains("needle"));
+            let and_val = match (c, d) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            and_val.is_some_and(|v| !v)
+        })
+        .map(|i| i as i64)
+        .collect();
+    for batch_size in [64usize, 73, 512] {
+        let (got, _) = run(not_and.clone(), Columns::names(["id"]), batch_size);
+        assert_eq!(got, expected_not_and, "not_and batch_size={batch_size}");
+    }
+}
+
+#[test]
 fn interval_residual_misaligned_dead_leaf_skip_remote_io_and_shared_output() {
     use std::ops::Range;
     use std::sync::atomic::{AtomicU64, Ordering};
