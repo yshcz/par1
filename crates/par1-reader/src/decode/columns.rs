@@ -844,6 +844,7 @@ impl DecodeState {
             peeked: false,
             filter_accounted: false,
             shared_view_columns: Vec::new(),
+            expr_leaf_masks: Vec::new(),
         }
     }
 }

@@ -127,7 +127,6 @@ impl TruthMask {
 
     /// Splits this truth mask at `mid` (`mid <= self.val.len()`) without
     /// copying backing bit buffers.
-    #[cfg(test)]
     pub(crate) fn split_at(&self, mid: usize) -> (Self, Self) {
         let len = self.val.len();
         debug_assert!(mid <= len);

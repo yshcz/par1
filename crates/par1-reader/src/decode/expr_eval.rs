@@ -6,18 +6,31 @@
 //! - Short-circuits `AND` and `OR` once every active row in the window is
 //!   decided, leaving unvisited columns `WindowColumn::Undecoded` so their
 //!   pages skip in O(1) via `pending_skips`.
-//! - Restarts cleanly on the head slice if a lazy column decode triggers
-//!   `split_open_window`, reusing already-decoded columns without re-decoding.
+//! - Skips three-valued `known` (`IsNotNull`) tracking outside any enclosing
+//!   `NOT`, where Kleene `AND`/`OR` cannot distinguish `FALSE` from `UNKNOWN`
+//!   for top-level `WHERE` survival.
+//! - Offloads exclusive filter-only flat leaves directly to
+//!   [`crate::page_filter::filter_pred`] in `Consume` mode over the narrowed
+//!   active selection, storing splittable per-leaf [`TruthMask`]s on
+//!   [`RowWindow`] so later short-read splits never re-read a consumed column.
+//! - Compacts sparse active subsets before invoking expensive predicates
+//!   (`LIKE`, `Contains`, `BboxIntersects`, etc.) on already-decoded or shared
+//!   columns.
+//! - Restarts cleanly on the head slice if a lazy column decode or page offload
+//!   triggers `split_open_window`, reusing already-decoded columns and cached
+//!   leaf masks without re-decoding.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use par1_format::errors::{ParquetError, Result};
+use par1_ir::bit::BitChunks;
 use par1_ir::buffer::BufPool;
 use par1_ir::schema::IrType;
 use par1_ir::{BitBuf, BitSlice, IrColumn, IrData, Validity};
 
-use super::filters::RowGroupFilterPlan;
-use super::state::DecodeState;
+use super::filters::{RowGroupFilterPlan, is_view_ir_type};
+use super::state::{DecodeState, chunk_ended};
 use super::window::{RowWindow, WindowColumn};
 use crate::filter::FilterOrder;
 use crate::filter::eval::eval_virtual_leaf_mask;
@@ -25,6 +38,10 @@ use crate::filter::eval::materialized::struct_leaf;
 use crate::filter::plan::{WindowExprLeaf, WindowExprNode, WindowExprPlan};
 use crate::filter::predicate::PhysicalPredicateKind;
 use crate::filter::truth::TruthMask;
+use crate::page_filter::{
+    DictCacheKey, DictFilterMode, DictFilterOptions, PageFilterOutcome, PageFilterRequest,
+    filter_pred,
+};
 use crate::selection::WindowSelection;
 use crate::transform::{compact_shared_column, compact_validity};
 
@@ -64,7 +81,14 @@ enum LeafEval {
 /// win.sel.selected_count()` and `eval_nanos` measures predicate evaluation
 /// and truth-mask combining excluding column decoding overhead (zero when
 /// top-level adaptive filter ranking is inactive or single-filter).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal evaluator threading filter cache keys, decode state, pool, and scratch"
+)]
 pub(super) fn eval_physical_window_expr(
+    filter_id: usize,
+    dict_sub_id_base: usize,
+    dict_generation: u64,
     plan: &WindowExprPlan,
     chain: &RowGroupFilterPlan,
     state: &mut DecodeState,
@@ -80,9 +104,13 @@ pub(super) fn eval_physical_window_expr(
 
     loop {
         if win.sel.is_empty() {
+            win.expr_leaf_masks.clear();
             return Ok(None);
         }
         match eval_window_pass(
+            filter_id,
+            dict_sub_id_base,
+            dict_generation,
             plan,
             chain,
             state,
@@ -94,12 +122,14 @@ pub(super) fn eval_physical_window_expr(
             &mut decode_nanos,
         )? {
             LeafEval::Mask(mask) => {
+                win.expr_leaf_masks.clear();
                 let eval_nanos =
                     total_start.map_or(0, |t0| elapsed_nanos(t0).saturating_sub(decode_nanos));
                 return Ok(Some((mask.into_selection(), eval_nanos)));
             }
             LeafEval::SplitRestart => {}
             LeafEval::EmptyHead => {
+                win.expr_leaf_masks.clear();
                 return Ok(None);
             }
         }
@@ -108,9 +138,12 @@ pub(super) fn eval_physical_window_expr(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal iterative evaluator threading decode state, pool, and scratch"
+    reason = "internal iterative evaluator threading filter keys, decode state, pool, and scratch"
 )]
 fn eval_window_pass(
+    filter_id: usize,
+    dict_sub_id_base: usize,
+    dict_generation: u64,
     plan: &WindowExprPlan,
     chain: &RowGroupFilterPlan,
     state: &mut DecodeState,
@@ -170,7 +203,11 @@ fn eval_window_pass(
                         .last()
                         .map(|(buf, count)| (buf.mask(), *count));
                     match eval_leaf(
+                        filter_id,
+                        dict_sub_id_base,
+                        dict_generation,
                         leaf,
+                        plan,
                         chain,
                         state,
                         win,
@@ -360,12 +397,83 @@ fn eval_window_pass(
     ))
 }
 
+fn commit_offload_mask(
+    leaf_id: usize,
+    col_idx: usize,
+    plan: &WindowExprPlan,
+    state: &mut DecodeState,
+    win: &mut RowWindow,
+    mask: BitBuf,
+    peeked: bool,
+) -> Result<LeafEval> {
+    if mask.is_empty() {
+        return Err(chunk_ended(&state.columns[col_idx], state.row_group));
+    }
+    let want = win.sel.len();
+    let consumed = mask.len();
+    if consumed < want {
+        state.split_open_window(win, consumed);
+        if peeked {
+            win.peeked = true;
+        } else {
+            win.columns[col_idx] = WindowColumn::Consumed;
+        }
+        if peeked
+            && col_idx < state.output_columns()
+            && is_view_ir_type(&state.columns[col_idx].ir_type)
+            && !win.shared_view_columns.contains(&col_idx)
+        {
+            win.shared_view_columns.push(col_idx);
+        }
+        if win.sel.is_empty() {
+            return Ok(LeafEval::EmptyHead);
+        }
+        let rel_mask = if win.sel.is_all() {
+            mask
+        } else {
+            win.sel.compact_mask(mask.mask())
+        };
+        let head_mask = TruthMask::new(rel_mask, None);
+        win.expr_leaf_masks.push((leaf_id, head_mask));
+        return Ok(LeafEval::SplitRestart);
+    }
+    if peeked {
+        win.peeked = true;
+        if col_idx < state.output_columns()
+            && is_view_ir_type(&state.columns[col_idx].ir_type)
+            && !win.shared_view_columns.contains(&col_idx)
+        {
+            win.shared_view_columns.push(col_idx);
+        }
+    } else {
+        win.columns[col_idx] = WindowColumn::Consumed;
+    }
+    let rel_mask = if win.sel.is_all() {
+        mask
+    } else {
+        win.sel.compact_mask(mask.mask())
+    };
+    let truth = TruthMask::new(rel_mask, None);
+    if plan
+        .col_indices()
+        .iter()
+        .any(|&c| win.columns[c].is_undecoded())
+    {
+        win.expr_leaf_masks.push((leaf_id, truth.clone()));
+    }
+    Ok(LeafEval::Mask(truth))
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal leaf evaluator threading window, decode state, and pool"
+    reason = "internal leaf evaluator threading filter keys, window, decode state, and pool"
 )]
 fn eval_leaf(
+    filter_id: usize,
+    dict_sub_id_base: usize,
+    dict_generation: u64,
     leaf: &WindowExprLeaf,
+    plan: &WindowExprPlan,
     chain: &RowGroupFilterPlan,
     state: &mut DecodeState,
     win: &mut RowWindow,
@@ -432,12 +540,18 @@ fn eval_leaf(
             Ok(LeafEval::Mask(mask))
         }
         WindowExprLeaf::Physical {
+            leaf_id,
             col_idx,
             struct_path,
             kind,
             is_two_valued,
             is_expensive,
+            unique_col_ref,
         } => {
+            if let Some((_, cached)) = win.expr_leaf_masks.iter().find(|(id, _)| id == leaf_id) {
+                return Ok(LeafEval::Mask(cached.clone()));
+            }
+
             let col_idx = *col_idx;
             let n = win.sel.selected_count();
             let want = win.sel.len();
@@ -448,6 +562,10 @@ fn eval_leaf(
             if active_count == 0 {
                 return Ok(LeafEval::Mask(TruthMask::constant(n, false)));
             }
+
+            let flat_undecoded = struct_path.is_empty()
+                && win.columns[col_idx].is_undecoded()
+                && state.columns[col_idx].nested.is_none();
             let is_non_nullable_flat = struct_path.is_empty()
                 && state.columns[col_idx].nested.is_none()
                 && !matches!(state.columns[col_idx].ir_type, IrType::Null)
@@ -470,7 +588,144 @@ fn eval_leaf(
             let is_var_bytes = state.columns[col_idx].ir_type.is_utf8()
                 || state.columns[col_idx].ir_type.binary_layout().is_some();
             let select_denom = if is_var_bytes { 2 } else { 8 };
+            let is_exclusive_single_ref = *unique_col_ref
+                && win
+                    .next_filter_pos()
+                    .is_some_and(|cur_pos| state.is_exclusive_filter_only(col_idx, chain, cur_pos));
 
+            // Direct `page_filter` offload for flat undecoded leaves when
+            // two-valued evaluation is sound (`!under_not`, `is_two_valued`, or
+            // non-nullable physical column):
+            // - Exclusive single-ref leaves run in `Consume` mode over the
+            //   narrowed active selection (`sub_sel`).
+            // - Shared / output / multi-ref leaves run dictionary-only
+            //   `PeekPreserve` so the column cursor stays unadvanced and
+            //   original values remain intact for sibling branches and output.
+            if flat_undecoded && two_valued_ok {
+                // Outside `NOT` (or on two-valued/non-nullable columns),
+                // inactive rows are already absorbed by enclosing `AND`/`OR`
+                // combinators. Keep `win.sel` directly for dense cheap
+                // fixed-width predicates (`> 1/8` active) and dense expensive
+                // or var-bytes predicates (`> 1/2` active) so `All` windows
+                // stay on bulk `Full`/`AllRows` SIMD and dictionary paths
+                // without cloning or projecting a dense `sub_sel` mask.
+                let narrow_page_filter = if is_var_bytes || *is_expensive {
+                    active_count.saturating_mul(2) <= n
+                } else {
+                    active_count.saturating_mul(8) <= n
+                };
+                let sub_sel: Cow<'_, WindowSelection> = match active_mask {
+                    Some(act) if active_count < n && narrow_page_filter => {
+                        let mut s = win.sel.clone();
+                        s.and_relative(act);
+                        Cow::Owned(s)
+                    }
+                    _ => Cow::Borrowed(&win.sel),
+                };
+                if sub_sel.is_empty() {
+                    return Ok(LeafEval::Mask(TruthMask::constant(n, false)));
+                }
+                let is_null_only = matches!(
+                    kind,
+                    PhysicalPredicateKind::IsNull | PhysicalPredicateKind::IsNotNull
+                );
+                let dict_key = (state.dictionary_pruning && !is_null_only).then(|| DictCacheKey {
+                    filter_id,
+                    sub_id: dict_sub_id_base + *leaf_id,
+                    target_type: state.columns[col_idx].ir_type.clone(),
+                    generation: dict_generation,
+                });
+
+                if is_exclusive_single_ref {
+                    let open_start = measure_eval.then(Instant::now);
+                    state.open_and_flush_column(col_idx)?;
+                    if let Some(t0) = open_start {
+                        *decode_nanos = decode_nanos.saturating_add(elapsed_nanos(t0));
+                    }
+                    let dict = dict_key.as_ref().map(|key| DictFilterOptions {
+                        mode: DictFilterMode::Consume,
+                        key,
+                        budget_bytes: state.dict_filter_budget,
+                    });
+                    let decoder = state.stage.flat_decoder_mut(col_idx)?;
+                    let ctl = PageFilterRequest {
+                        sel: &sub_sel,
+                        pred: kind,
+                        exclusive_filter_only: true,
+                        dict,
+                    };
+                    let step = filter_pred(decoder, &ctl, &mut |dict_col| {
+                        kind.evaluate_ir(dict_col, None)
+                    })?;
+                    if let PageFilterOutcome::Consumed(mask) = step {
+                        return commit_offload_mask(
+                            *leaf_id, col_idx, plan, state, win, mask, false,
+                        );
+                    }
+                }
+            }
+
+            // Fallback sparse selective sub-mask decode for an exclusive
+            // filter-only flat column referenced once (e.g. DELTA/BSS or
+            // nullable column under `NOT`). Variable-length bytes and expensive
+            // predicates pay off up to 50% density; cheap fixed-width columns
+            // only pay off when ultra-sparse (`<= 1/128`) or when `act` has at
+            // least one 1024-row zero span that can skip decompressing a page
+            // (`<= 1/8`). Cached on `win.expr_leaf_masks` so any later
+            // short-read split preserves evaluated truth masks.
+            let worth_sub_select =
+                worth_sparse_sub_select(is_var_bytes, *is_expensive, active_mask, active_count, n);
+            if let Some(act) = active_mask
+                && worth_sub_select
+                && flat_undecoded
+                && is_exclusive_single_ref
+            {
+                let dec_start = measure_eval.then(Instant::now);
+                let mut sub_sel = win.sel.clone();
+                sub_sel.and_relative(act);
+                state.open_and_flush_column(col_idx)?;
+                let (sub_col, consumed) = state
+                    .stage
+                    .flat_decoder_mut(col_idx)?
+                    .read_selected_ir(&sub_sel, false)?;
+                if let Some(t0) = dec_start {
+                    *decode_nanos = decode_nanos.saturating_add(elapsed_nanos(t0));
+                }
+                if consumed == 0 {
+                    return Err(chunk_ended(&state.columns[col_idx], state.row_group));
+                }
+                if consumed < want {
+                    state.split_open_window(win, consumed);
+                    win.columns[col_idx] = WindowColumn::Consumed;
+                    if win.sel.is_empty() {
+                        return Ok(LeafEval::EmptyHead);
+                    }
+                    let head_n = win.sel.selected_count();
+                    let head_act = act
+                        .window(0, head_n)
+                        .map_err(|_| ParquetError::general("Active mask slice out of bounds"))?;
+                    let head_mask = if head_act.valid_count() == 0 {
+                        TruthMask::constant(head_n, false)
+                    } else {
+                        eval_pred_truth(&sub_col, None, kind, two_valued_ok)?.scatter(head_act)
+                    };
+                    win.expr_leaf_masks.push((*leaf_id, head_mask));
+                    return Ok(LeafEval::SplitRestart);
+                }
+                win.columns[col_idx] = WindowColumn::Consumed;
+                let full_mask = eval_pred_truth(&sub_col, None, kind, two_valued_ok)?.scatter(act);
+                if plan
+                    .col_indices()
+                    .iter()
+                    .any(|&c| win.columns[c].is_undecoded())
+                {
+                    win.expr_leaf_masks.push((*leaf_id, full_mask.clone()));
+                }
+                return Ok(LeafEval::Mask(full_mask));
+            }
+
+            // Standard lazy decode path: keeps `win.columns[col_idx]` intact
+            // across potential short-read splits and subsequent leaf references.
             let dec_start = measure_eval.then(Instant::now);
             if win.columns[col_idx].is_undecoded() {
                 let ok = state.prepare_filter_columns(
@@ -498,6 +753,10 @@ fn eval_leaf(
             }
 
             let root_ty = &state.columns[col_idx].ir_type;
+            // Compacting an already-decoded fixed-width column plus scattering
+            // its result back is slower than running SIMD comparison directly
+            // over the contiguous values; only compact for expensive predicates
+            // or sparse variable-length byte comparisons.
             let compact_sparse = active_mask.is_some()
                 && active_count < n
                 && (*is_expensive || (is_var_bytes && active_count.saturating_mul(4) <= n));
@@ -687,6 +946,42 @@ fn struct_field_type<'a>(mut ty: &'a IrType, path: &[usize]) -> Result<&'a IrTyp
             .data_type();
     }
     Ok(ty)
+}
+
+#[inline]
+fn worth_sparse_sub_select(
+    is_var_bytes: bool,
+    is_expensive: bool,
+    active_mask: Option<BitSlice<'_>>,
+    active_count: usize,
+    n: usize,
+) -> bool {
+    if is_var_bytes || is_expensive {
+        active_count.saturating_mul(2) <= n
+    } else {
+        active_count.saturating_mul(128) <= n
+            || (active_count.saturating_mul(8) <= n && active_mask.is_some_and(has_zero_page_span))
+    }
+}
+
+#[inline]
+fn has_zero_page_span(bits: BitSlice<'_>) -> bool {
+    const MIN_ZERO_WORDS: usize = 16; // 1024 consecutive zero rows
+    if bits.len() < MIN_ZERO_WORDS * 64 {
+        return false;
+    }
+    let mut run = 0usize;
+    for word in BitChunks::new(bits.bytes(), bits.offset(), bits.len()) {
+        if word == 0 {
+            run += 1;
+            if run >= MIN_ZERO_WORDS {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
 }
 
 #[inline]

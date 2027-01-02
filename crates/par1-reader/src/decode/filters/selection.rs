@@ -32,7 +32,7 @@ impl DecodeState {
     /// Whether `col_idx` is a filter-only column not referenced by any later
     /// active filter in `chain.run_order[cur_pos + 1..]`, making
     /// non-materializing page offloads sound.
-    pub(super) fn is_exclusive_filter_only(
+    pub(crate) fn is_exclusive_filter_only(
         &self,
         col_idx: usize,
         chain: &RowGroupFilterPlan,
