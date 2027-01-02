@@ -14,6 +14,7 @@
 //!   via [`ActiveDemand`], and defer trailing skips.
 
 use par1_format::errors::{ParquetError, Result};
+use par1_format::types::PhysicalType;
 use par1_ir::Validity;
 use par1_ir::bitmap::BitBuilder;
 use par1_ir::column::{IrBuf, IrColumn, Scalar};
@@ -28,9 +29,9 @@ use par1_kernel::plain::decode::{
 
 use super::{FilterMode, PageFilterOutcome, filter_plain_rows};
 use crate::filter::eval::materialized::{float_pred_to_prim, ord_pred_to_prim};
-use crate::filter::predicate::TypedPredicate;
 #[cfg(test)]
 use crate::filter::predicate::{FloatOrder, f64_nan_greatest_key, f64_total_order_key};
+use crate::filter::predicate::{OrdPredicate, TypedPredicate};
 use crate::leaf::LeafCore;
 use crate::leaf::slot::{ActiveDemand, ActiveMask, DataPage, LevelScratch, PageStage};
 use crate::selection::{
@@ -147,6 +148,170 @@ impl_narrow_plain!(PlainI32ToU16, u16, narrow_i32_bytes_to_u16, UInt16);
 impl_narrow_plain!(PlainI32ToI8, i8, narrow_i32_bytes_to_i8, Int8);
 impl_narrow_plain!(PlainI32ToU8, u8, narrow_i32_bytes_to_u8, UInt8);
 
+macro_rules! impl_widen_plain {
+    ($name:ident, $phys:ty, $width:literal, $wide:ty, $ir_ty:expr) => {
+        struct $name;
+        impl PlainFixedType for $name {
+            type Out = $phys;
+            const PHYS_WIDTH: usize = $width;
+            const NATIVE_LE: bool = true;
+
+            #[inline(always)]
+            fn read_one(bytes: &[u8]) -> $phys {
+                let b: [u8; $width] = bytes[..$width].try_into().expect("checked byte width");
+                <$phys>::from_le_bytes(b)
+            }
+
+            #[inline(always)]
+            fn decode_chunk(raw: &[u8], out: &mut [$phys]) {
+                debug_assert_eq!(raw.len(), out.len() * $width);
+                let (chunks, _) = raw.as_chunks::<$width>();
+                for (d, c) in out.iter_mut().zip(chunks) {
+                    *d = <$phys>::from_le_bytes(*c);
+                }
+            }
+
+            #[inline(always)]
+            fn match_scalar(v: $phys, pred: PrimPred<'_, $phys>) -> bool {
+                match_int_scalar(v, pred)
+            }
+
+            fn wrap_column(values: Vec<$phys>, nulls: Option<Validity>) -> Result<IrColumn> {
+                let widened: Vec<$wide> = values.into_iter().map(<$wide>::from).collect();
+                let len = widened.len();
+                Ok(IrColumn::from_typed(
+                    &$ir_ty,
+                    IrBuf::from_vec(widened),
+                    0,
+                    len,
+                    nulls,
+                )?)
+            }
+        }
+    };
+}
+
+impl_widen_plain!(PlainI32ToI64, i32, 4, i64, IrType::Int64);
+impl_widen_plain!(
+    PlainI32ToDecimal128,
+    i32,
+    4,
+    i128,
+    IrType::Decimal128(38, 0)
+);
+impl_widen_plain!(
+    PlainI64ToDecimal128,
+    i64,
+    8,
+    i128,
+    IrType::Decimal128(38, 0)
+);
+
+/// Raw-buffer fixed `PLAIN` filter dispatch covering both [`PlainFixedKind`]
+/// and exact widening conversions (`INT32 -> Int64/Decimal64/Timestamp`,
+/// `INT32/INT64 -> Decimal128`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlainFilterKind {
+    Fixed(PlainFixedKind),
+    I32ToI64,
+    I32ToDecimal128,
+    I64ToDecimal128,
+}
+
+impl PlainFilterKind {
+    pub(crate) fn from_column(physical: PhysicalType, target: &IrType) -> Option<Self> {
+        if let Some(fixed) = PlainFixedKind::from_column(physical, target) {
+            return Some(Self::Fixed(fixed));
+        }
+        use IrType as D;
+        use PhysicalType as P;
+        match (physical, target) {
+            (P::INT32, D::Int64 | D::Timestamp(..) | D::Decimal64(..)) => Some(Self::I32ToI64),
+            (P::INT32, D::Decimal128(..)) => Some(Self::I32ToDecimal128),
+            (P::INT64, D::Decimal128(..)) => Some(Self::I64ToDecimal128),
+            _ => None,
+        }
+    }
+}
+
+/// Non-null predicate narrowed from a wider logical domain (`i64` / `i128`) to
+/// a narrower exact physical domain (`i32` / `i64`).
+enum NarrowedOrd<T> {
+    AlwaysTrue,
+    AlwaysFalse,
+    Pred(OrdPredicate<T>),
+}
+
+fn narrow_ord_pred<W, N>(pred: &OrdPredicate<W>, min_w: W, max_w: W) -> NarrowedOrd<N>
+where
+    W: Copy + Ord,
+    N: Copy + Ord + TryFrom<W>,
+{
+    match pred {
+        OrdPredicate::Eq(v) => match N::try_from(*v) {
+            Ok(nv) => NarrowedOrd::Pred(OrdPredicate::Eq(nv)),
+            Err(_) => NarrowedOrd::AlwaysFalse,
+        },
+        OrdPredicate::NotEq(v) => match N::try_from(*v) {
+            Ok(nv) => NarrowedOrd::Pred(OrdPredicate::NotEq(nv)),
+            Err(_) => NarrowedOrd::AlwaysTrue,
+        },
+        OrdPredicate::Range { lower, upper } => {
+            let lo = match lower {
+                None => None,
+                Some(l) if *l > max_w => return NarrowedOrd::AlwaysFalse,
+                Some(l) if *l <= min_w => None,
+                Some(l) => Some(N::try_from(*l).ok().expect("within [min_w, max_w]")),
+            };
+            let hi = match upper {
+                None => None,
+                Some(h) if *h < min_w => return NarrowedOrd::AlwaysFalse,
+                Some(h) if *h >= max_w => None,
+                Some(h) => Some(N::try_from(*h).ok().expect("within [min_w, max_w]")),
+            };
+            match (lo, hi) {
+                (Some(l), Some(h)) if l > h => NarrowedOrd::AlwaysFalse,
+                (None, None) => NarrowedOrd::AlwaysTrue,
+                _ => NarrowedOrd::Pred(OrdPredicate::Range {
+                    lower: lo,
+                    upper: hi,
+                }),
+            }
+        }
+        OrdPredicate::In(set) => {
+            let in_range: Vec<N> = set.iter().filter_map(|&v| N::try_from(v).ok()).collect();
+            match OrdPredicate::of_set(in_range, false) {
+                Some(p) => NarrowedOrd::Pred(p),
+                None => NarrowedOrd::AlwaysFalse,
+            }
+        }
+        OrdPredicate::NotIn(set) => {
+            let in_range: Vec<N> = set.iter().filter_map(|&v| N::try_from(v).ok()).collect();
+            match OrdPredicate::of_set(in_range, true) {
+                Some(p) => NarrowedOrd::Pred(p),
+                None => NarrowedOrd::AlwaysTrue,
+            }
+        }
+    }
+}
+
+/// Non-null matching behavior for [`TypedFixedFilter`].
+#[derive(Clone, Copy)]
+enum FixedMatch<'p, T> {
+    Pred(PrimPred<'p, T>),
+    AlwaysTrue,
+    AlwaysFalse,
+}
+
+impl<'p, T> FixedMatch<'p, T> {
+    fn from_opt(pred: Option<PrimPred<'p, T>>) -> Self {
+        match pred {
+            Some(p) => Self::Pred(p),
+            None => Self::AlwaysTrue,
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn eof_fixed(pos: usize, count: usize, width: usize, total: usize) -> ParquetError {
@@ -204,16 +369,17 @@ impl<T: CompactPrimitive + Default> FixedSink<T> {
         &mut self,
         dense_slice: &[T],
         dense_pos: usize,
-        w_len: usize,
         ones: usize,
         v_w: u64,
+        dense_hit_w: u64,
         hit_w: u64,
     ) {
         let hits = hit_w.count_ones() as usize;
-        if ones == w_len {
+        if (hit_w & !v_w) == 0 {
+            debug_assert_eq!(dense_hit_w.count_ones() as usize, hits);
             compact_by_mask(
-                &dense_slice[dense_pos..dense_pos + w_len],
-                &[hit_w],
+                &dense_slice[dense_pos..dense_pos + ones],
+                &[dense_hit_w],
                 &mut self.values,
             );
             self.batch.valid(hits);
@@ -284,9 +450,9 @@ trait FixedFilter {
         valid_count: usize,
         used_zero_copy: bool,
         dense_pos: usize,
-        w_len: usize,
         ones: usize,
         v_w: u64,
+        dense_hit_w: u64,
         hit_w: u64,
     );
 
@@ -296,13 +462,13 @@ trait FixedFilter {
 }
 
 struct TypedFixedFilter<'p, S: PlainFixedType> {
-    pred: Option<PrimPred<'p, S::Out>>,
+    pred: FixedMatch<'p, S::Out>,
     sink: Option<FixedSink<S::Out>>,
     tmp: [S::Out; CHUNK_ROWS],
 }
 
 impl<'p, S: PlainFixedType> TypedFixedFilter<'p, S> {
-    fn new(pred: Option<PrimPred<'p, S::Out>>, select: bool) -> Self {
+    fn new(pred: FixedMatch<'p, S::Out>, select: bool) -> Self {
         Self {
             pred,
             sink: select.then(FixedSink::<S::Out>::new),
@@ -326,35 +492,42 @@ impl<S: PlainFixedType> FixedFilter for TypedFixedFilter<'_, S> {
             .then(|| as_aligned_le_slice::<S::Out>(raw, count))
             .flatten();
 
-        if let Some(p) = self.pred {
-            if let Some(slice) = aligned {
-                if n_words == 1 {
-                    words[0] = S::Out::match_word(slice, p);
-                } else {
-                    S::Out::match_words_into(slice, p, &mut words[..n_words]);
+        match self.pred {
+            FixedMatch::Pred(p) => {
+                if let Some(slice) = aligned {
+                    if n_words == 1 {
+                        words[0] = S::Out::match_word(slice, p);
+                    } else {
+                        S::Out::match_words_into(slice, p, &mut words[..n_words]);
+                    }
+                    return true;
                 }
-                return true;
-            }
-            S::decode_chunk(raw, &mut self.tmp[..count]);
-            if n_words == 1 {
-                words[0] = S::Out::match_word(&self.tmp[..count], p);
-            } else {
-                S::Out::match_words_into(&self.tmp[..count], p, &mut words[..n_words]);
-            }
-            false
-        } else {
-            for (i, w) in words[..n_words].iter_mut().enumerate() {
-                let rem = count - i * 64;
-                *w = if rem >= 64 {
-                    u64::MAX
-                } else {
-                    low_bits(rem as u32)
-                };
-            }
-            if aligned.is_none() && self.sink.is_some() {
                 S::decode_chunk(raw, &mut self.tmp[..count]);
+                if n_words == 1 {
+                    words[0] = S::Out::match_word(&self.tmp[..count], p);
+                } else {
+                    S::Out::match_words_into(&self.tmp[..count], p, &mut words[..n_words]);
+                }
+                false
             }
-            aligned.is_some()
+            FixedMatch::AlwaysTrue => {
+                for (i, w) in words[..n_words].iter_mut().enumerate() {
+                    let rem = count - i * 64;
+                    *w = if rem >= 64 {
+                        u64::MAX
+                    } else {
+                        low_bits(rem as u32)
+                    };
+                }
+                if aligned.is_none() && self.sink.is_some() {
+                    S::decode_chunk(raw, &mut self.tmp[..count]);
+                }
+                aligned.is_some()
+            }
+            FixedMatch::AlwaysFalse => {
+                words[..n_words].fill(0);
+                aligned.is_some()
+            }
         }
     }
 
@@ -378,6 +551,9 @@ impl<S: PlainFixedType> FixedFilter for TypedFixedFilter<'_, S> {
     }
 
     fn probe_sparse_word(&mut self, raw: &[u8], sel_w: u64) -> (u64, usize) {
+        if matches!(self.pred, FixedMatch::AlwaysFalse) {
+            return (0, 0);
+        }
         let mut m = sel_w;
         let mut hit_w = 0u64;
         let mut hits = 0usize;
@@ -388,8 +564,9 @@ impl<S: PlainFixedType> FixedFilter for TypedFixedFilter<'_, S> {
             let off = b * S::PHYS_WIDTH;
             let v = S::read_one(&raw[off..off + S::PHYS_WIDTH]);
             let ok = match pred {
-                Some(p) => S::match_scalar(v, p),
-                None => true,
+                FixedMatch::Pred(p) => S::match_scalar(v, p),
+                FixedMatch::AlwaysTrue => true,
+                FixedMatch::AlwaysFalse => false,
             };
             if ok {
                 hit_w |= 1u64 << b;
@@ -413,9 +590,9 @@ impl<S: PlainFixedType> FixedFilter for TypedFixedFilter<'_, S> {
         valid_count: usize,
         used_zero_copy: bool,
         dense_pos: usize,
-        w_len: usize,
         ones: usize,
         v_w: u64,
+        dense_hit_w: u64,
         hit_w: u64,
     ) {
         let Some(s) = self.sink.as_mut() else {
@@ -427,7 +604,7 @@ impl<S: PlainFixedType> FixedFilter for TypedFixedFilter<'_, S> {
         } else {
             &self.tmp[..valid_count]
         };
-        s.emit_mixed(dense_slice, dense_pos, w_len, ones, v_w, hit_w);
+        s.emit_mixed(dense_slice, dense_pos, ones, v_w, dense_hit_w, hit_w);
     }
 
     fn push_nulls(&mut self, count: usize) {
@@ -562,9 +739,9 @@ impl<S: PlainFixedType, K: MatchPrimitive + Ord + Copy + Default> FixedFilter
         valid_count: usize,
         used_zero_copy: bool,
         dense_pos: usize,
-        w_len: usize,
         ones: usize,
         v_w: u64,
+        dense_hit_w: u64,
         hit_w: u64,
     ) {
         let Some(s) = self.sink.as_mut() else {
@@ -576,7 +753,7 @@ impl<S: PlainFixedType, K: MatchPrimitive + Ord + Copy + Default> FixedFilter
         } else {
             &self.tmp[..valid_count]
         };
-        s.emit_mixed(dense_slice, dense_pos, w_len, ones, v_w, hit_w);
+        s.emit_mixed(dense_slice, dense_pos, ones, v_w, dense_hit_w, hit_w);
     }
 
     fn push_nulls(&mut self, count: usize) {
@@ -716,6 +893,34 @@ impl FixedPageFilter<'_, '_> {
         let used_zero_copy = self
             .filter
             .filter_dense_chunk(raw, valid_count, dense_words);
+
+        // When `!null_allowed && active.is_none()`, every surviving row is valid
+        // and its dense match mask is already in `dense_words`. Compact the
+        // whole 256-row chunk in one SIMD `compact_by_mask` call rather than
+        // per-word dynamic dispatch inside the nullable scatter loop.
+        let mut selecting = self.filter.is_selecting();
+        if selecting && !null_allowed && active.is_none() {
+            let n_words = valid_count.div_ceil(64);
+            let rem = valid_count % 64;
+            if rem != 0 {
+                dense_words[n_words - 1] &= low_bits(rem as u32);
+            }
+            let total_hits: usize = dense_words[..n_words]
+                .iter()
+                .map(|w| w.count_ones() as usize)
+                .sum();
+            if total_hits > 0 {
+                self.filter.emit_dense_chunk(
+                    raw,
+                    valid_count,
+                    used_zero_copy,
+                    &dense_words[..n_words],
+                    total_hits,
+                );
+            }
+            selecting = false;
+        }
+
         struct FixedNullableFilterOp<'a, 'f> {
             filter: &'a mut (dyn FixedFilter + 'f),
             out: &'a mut BitBuilder,
@@ -734,7 +939,7 @@ impl FixedPageFilter<'_, '_> {
             }
 
             #[inline(always)]
-            fn emit_row(&mut self, w: NullableWord, _dense_match: u64, hit_w: u64) -> Result<()> {
+            fn emit_row(&mut self, w: NullableWord, dense_match: u64, hit_w: u64) -> Result<()> {
                 self.out.append_word(hit_w, w.width);
                 if self.selecting && hit_w != 0 {
                     self.filter.emit_mixed_word(
@@ -742,9 +947,9 @@ impl FixedPageFilter<'_, '_> {
                         self.valid_count,
                         self.used_zero_copy,
                         w.dense_pos,
-                        w.width,
                         w.valid_count,
                         w.valid_word,
+                        dense_match & w.dense_sel_word,
                         hit_w,
                     );
                 }
@@ -753,7 +958,6 @@ impl FixedPageFilter<'_, '_> {
             }
         }
 
-        let selecting = self.filter.is_selecting();
         let mut op = FixedNullableFilterOp {
             filter: &mut *self.filter,
             out: &mut *self.out,
@@ -923,6 +1127,7 @@ fn filter_loaded_fixed_page(
 /// Matches a primitive predicate directly over `PLAIN` pages of `kind`
 /// without materializing rejected values, optionally compacting passing
 /// values straight into an [`IrColumn`] under [`FilterMode::Select`].
+#[cfg(test)]
 pub(crate) fn filter_fixed_rows(
     core: &mut LeafCore,
     sel: &WindowSelection,
@@ -931,23 +1136,69 @@ pub(crate) fn filter_fixed_rows(
     null_allowed: bool,
     mode: FilterMode,
 ) -> Result<PageFilterOutcome> {
+    filter_fixed_pred_rows(
+        core,
+        sel,
+        PlainFilterKind::Fixed(kind),
+        pred,
+        null_allowed,
+        mode,
+    )
+}
+
+/// Matches a primitive or exact-widening (`INT32 -> Int64`,
+/// `INT32/INT64 -> Decimal128`) predicate directly over `PLAIN` pages of
+/// `kind` without materializing rejected values.
+pub(crate) fn filter_fixed_pred_rows(
+    core: &mut LeafCore,
+    sel: &WindowSelection,
+    kind: PlainFilterKind,
+    pred: &TypedPredicate,
+    null_allowed: bool,
+    mode: FilterMode,
+) -> Result<PageFilterOutcome> {
     let select = mode == FilterMode::Select;
     macro_rules! dispatch {
         ($spec:ty, $prim:expr) => {{
-            let mut ev = TypedFixedFilter::<$spec>::new($prim, select);
+            let mut ev = TypedFixedFilter::<$spec>::new(FixedMatch::from_opt($prim), select);
             filter_fixed_erased(core, sel, null_allowed, &mut ev)
         }};
     }
+    macro_rules! dispatch_narrowed {
+        ($spec:ty, $narrowed:expr) => {{
+            match $narrowed {
+                NarrowedOrd::AlwaysTrue => {
+                    let mut ev = TypedFixedFilter::<$spec>::new(FixedMatch::AlwaysTrue, select);
+                    filter_fixed_erased(core, sel, null_allowed, &mut ev)
+                }
+                NarrowedOrd::AlwaysFalse => {
+                    let mut ev = TypedFixedFilter::<$spec>::new(FixedMatch::AlwaysFalse, select);
+                    filter_fixed_erased(core, sel, null_allowed, &mut ev)
+                }
+                NarrowedOrd::Pred(ref p) => {
+                    let mut ev = TypedFixedFilter::<$spec>::new(
+                        FixedMatch::from_opt(ord_pred_to_prim(p)),
+                        select,
+                    );
+                    filter_fixed_erased(core, sel, null_allowed, &mut ev)
+                }
+            }
+        }};
+    }
     match (kind, pred) {
-        (PlainFixedKind::I32, TypedPredicate::Int32(p)) => dispatch!(PlainI32, ord_pred_to_prim(p)),
-        (PlainFixedKind::U32, TypedPredicate::UInt32(p)) => {
+        (PlainFilterKind::Fixed(PlainFixedKind::I32), TypedPredicate::Int32(p)) => {
+            dispatch!(PlainI32, ord_pred_to_prim(p))
+        }
+        (PlainFilterKind::Fixed(PlainFixedKind::U32), TypedPredicate::UInt32(p)) => {
             dispatch!(PlainU32, ord_pred_to_prim(p))
         }
-        (PlainFixedKind::I64, TypedPredicate::Int64(p)) => dispatch!(PlainI64, ord_pred_to_prim(p)),
-        (PlainFixedKind::U64, TypedPredicate::UInt64(p)) => {
+        (PlainFilterKind::Fixed(PlainFixedKind::I64), TypedPredicate::Int64(p)) => {
+            dispatch!(PlainI64, ord_pred_to_prim(p))
+        }
+        (PlainFilterKind::Fixed(PlainFixedKind::U64), TypedPredicate::UInt64(p)) => {
             dispatch!(PlainU64, ord_pred_to_prim(p))
         }
-        (PlainFixedKind::F32, TypedPredicate::Float32(p, fmode)) => {
+        (PlainFilterKind::Fixed(PlainFixedKind::F32), TypedPredicate::Float32(p, fmode)) => {
             if p.is_ieee_equivalent(*fmode) {
                 dispatch!(PlainF32, Some(float_pred_to_prim(p)))
             } else {
@@ -961,7 +1212,7 @@ pub(crate) fn filter_fixed_rows(
                 filter_fixed_erased(core, sel, null_allowed, &mut ev)
             }
         }
-        (PlainFixedKind::F64, TypedPredicate::Float64(p, fmode)) => {
+        (PlainFilterKind::Fixed(PlainFixedKind::F64), TypedPredicate::Float64(p, fmode)) => {
             if p.is_ieee_equivalent(*fmode) {
                 dispatch!(PlainF64, Some(float_pred_to_prim(p)))
             } else {
@@ -975,17 +1226,35 @@ pub(crate) fn filter_fixed_rows(
                 filter_fixed_erased(core, sel, null_allowed, &mut ev)
             }
         }
-        (PlainFixedKind::I32ToI16, TypedPredicate::Int16(p)) => {
+        (PlainFilterKind::Fixed(PlainFixedKind::I32ToI16), TypedPredicate::Int16(p)) => {
             dispatch!(PlainI32ToI16, ord_pred_to_prim(p))
         }
-        (PlainFixedKind::I32ToU16, TypedPredicate::UInt16(p)) => {
+        (PlainFilterKind::Fixed(PlainFixedKind::I32ToU16), TypedPredicate::UInt16(p)) => {
             dispatch!(PlainI32ToU16, ord_pred_to_prim(p))
         }
-        (PlainFixedKind::I32ToI8, TypedPredicate::Int8(p)) => {
+        (PlainFilterKind::Fixed(PlainFixedKind::I32ToI8), TypedPredicate::Int8(p)) => {
             dispatch!(PlainI32ToI8, ord_pred_to_prim(p))
         }
-        (PlainFixedKind::I32ToU8, TypedPredicate::UInt8(p)) => {
+        (PlainFilterKind::Fixed(PlainFixedKind::I32ToU8), TypedPredicate::UInt8(p)) => {
             dispatch!(PlainI32ToU8, ord_pred_to_prim(p))
+        }
+        (PlainFilterKind::I32ToI64, TypedPredicate::Int64(p)) => {
+            dispatch_narrowed!(
+                PlainI32ToI64,
+                narrow_ord_pred::<i64, i32>(p, i64::from(i32::MIN), i64::from(i32::MAX))
+            )
+        }
+        (PlainFilterKind::I32ToDecimal128, TypedPredicate::Decimal128(p)) => {
+            dispatch_narrowed!(
+                PlainI32ToDecimal128,
+                narrow_ord_pred::<i128, i32>(p, i128::from(i32::MIN), i128::from(i32::MAX))
+            )
+        }
+        (PlainFilterKind::I64ToDecimal128, TypedPredicate::Decimal128(p)) => {
+            dispatch_narrowed!(
+                PlainI64ToDecimal128,
+                narrow_ord_pred::<i128, i64>(p, i128::from(i64::MIN), i128::from(i64::MAX))
+            )
         }
         _ => Ok(PageFilterOutcome::Fallback),
     }
@@ -1594,6 +1863,151 @@ mod tests {
                                 got_vals, exp_vals,
                                 "selected raw float bits mismatch for {pred:?}"
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_fixed_widening_decimal128_consume_and_select_boundary_cases() {
+        use crate::value::fixed::Cast;
+
+        let rows = 300usize;
+        let valid: Vec<bool> = (0..rows)
+            .map(|i| i % 9 != 0 && !(128..160).contains(&i))
+            .collect();
+        let vals_i32: Vec<i32> = (0..rows)
+            .map(|i| match i % 7 {
+                0 => i32::MIN,
+                1 => i32::MAX,
+                2 => -500,
+                3 => 0,
+                4 => 4_200,
+                5 => 10_000,
+                _ => (i as i32) * 100,
+            })
+            .collect();
+        let mut raw_valid = Vec::new();
+        for (i, &v) in vals_i32.iter().enumerate() {
+            if valid[i] {
+                raw_valid.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let chunk = build_v2_page(&raw_valid, Some(&valid), rows, Some(Compression::SNAPPY));
+        let sel_sparse = WindowSelection::from_boolean_buffer(
+            &(0..rows).map(|i| i % 17 == 1).collect::<BooleanBuffer>(),
+        );
+        let sel_dense = WindowSelection::from_boolean_buffer(
+            &(0..rows)
+                .map(|i| (10..270).contains(&i) && i % 3 != 0)
+                .collect::<BooleanBuffer>(),
+        );
+
+        let min32 = i128::from(i32::MIN);
+        let max32 = i128::from(i32::MAX);
+        type DecCase = (OrdPredicate<i128>, fn(i128) -> bool);
+        let cases: &[DecCase] = &[
+            (
+                OrdPredicate::Range {
+                    lower: Some(4_200),
+                    upper: Some(15_000),
+                },
+                |v| (4_200..=15_000).contains(&v),
+            ),
+            (
+                OrdPredicate::Range {
+                    lower: Some(min32 - 1),
+                    upper: Some(max32 + 1),
+                },
+                |_| true,
+            ),
+            (
+                OrdPredicate::Range {
+                    lower: Some(max32 + 1),
+                    upper: None,
+                },
+                |_| false,
+            ),
+            (OrdPredicate::Eq(max32 + 10), |_| false),
+            (OrdPredicate::NotEq(min32 - 10), |_| true),
+            (
+                OrdPredicate::In(vec![min32 - 5, -500, 4_200, max32 + 5]),
+                |v| v == -500 || v == 4_200,
+            ),
+            (OrdPredicate::NotIn(vec![min32 - 5, 0, max32 + 5]), |v| {
+                v != 0
+            }),
+        ];
+
+        for (ord, ref_fn) in cases {
+            let pred = TypedPredicate::Decimal128(ord.clone());
+            for sel in [&WindowSelection::All(rows), &sel_sparse, &sel_dense] {
+                for null_allowed in [false, true] {
+                    for mode in [FilterMode::Consume, FilterMode::Select] {
+                        let pages = Pages::new(
+                            chunk.clone(),
+                            0,
+                            rows as u64,
+                            Decompressor::try_new(CompressionCodec::SNAPPY).unwrap(),
+                            4 << 20,
+                            false,
+                        );
+                        let mut leaf = FlatLeaf::new(
+                            pages,
+                            rows as u64,
+                            1,
+                            Fixed::new(
+                                Cast::new(|v: i32| i128::from(v)),
+                                IrType::Decimal128(9, 2),
+                                IrBuf::into_raw,
+                            ),
+                        );
+                        let (mask, col) = unwrap_fixed_step(
+                            filter_fixed_pred_rows(
+                                leaf.core_mut(),
+                                sel,
+                                PlainFilterKind::I32ToDecimal128,
+                                &pred,
+                                null_allowed,
+                                mode,
+                            )
+                            .unwrap(),
+                        );
+                        let mut exp_bits = Vec::with_capacity(rows);
+                        let mut exp_vals: Vec<Option<i128>> = Vec::new();
+                        for i in 0..rows {
+                            let is_sel = match sel {
+                                WindowSelection::All(_) => true,
+                                WindowSelection::None(_) => false,
+                                WindowSelection::Mask { words, .. } => {
+                                    (words[i / 64] >> (i % 64)) & 1 != 0
+                                }
+                            };
+                            let ok = is_sel
+                                && if !valid[i] {
+                                    null_allowed
+                                } else {
+                                    ref_fn(i128::from(vals_i32[i]))
+                                };
+                            exp_bits.push(ok);
+                            if ok {
+                                exp_vals.push(valid[i].then_some(i128::from(vals_i32[i])));
+                            }
+                        }
+                        let got_bits: Vec<bool> =
+                            (0..rows).map(|i| mask.mask().is_valid(i)).collect();
+                        assert_eq!(got_bits, exp_bits, "mask mismatch for {ord:?}");
+                        if mode == FilterMode::Select {
+                            let col = col.unwrap();
+                            let slice = col.as_scalar_slice::<i128>().expect("Decimal128 i128");
+                            let got_vals: Vec<Option<i128>> = (0..col.len())
+                                .map(|i| {
+                                    col.mask().is_none_or(|m| m.is_valid(i)).then_some(slice[i])
+                                })
+                                .collect();
+                            assert_eq!(got_vals, exp_vals, "values mismatch for {ord:?}");
                         }
                     }
                 }

@@ -19,6 +19,8 @@ mod null;
 
 pub(crate) use bytes::filter_bytes_rows;
 pub(crate) use dict::filter_dict_rows;
+pub(crate) use fixed::{PlainFilterKind, filter_fixed_pred_rows};
+#[cfg(test)]
 pub(crate) use fixed::{PlainFixedKind, filter_fixed_rows};
 pub(crate) use null::filter_nulls_rows;
 
@@ -119,7 +121,7 @@ pub(crate) fn filter_pred(
     let utf8 = decoder.utf8_mode();
     let plain_bytes = plain_bytes_mode(physical, decoder.data_type(), utf8);
     let raw_dict_bytes = raw_dict_bytes_policy(physical, decoder.data_type(), utf8);
-    let plain_fixed = PlainFixedKind::from_column(physical, decoder.data_type());
+    let plain_fixed = PlainFilterKind::from_column(physical, decoder.data_type());
 
     decoder.run_guarded(|leaf| {
         let core = leaf.core_mut();
@@ -168,7 +170,7 @@ pub(crate) fn filter_pred(
                 return filter_bytes_rows(core, ctl.sel, bytes_pred, null_allowed, utf8, mode);
             }
         } else if let Some(kind) = plain_fixed {
-            return filter_fixed_rows(core, ctl.sel, kind, pred, null_allowed, mode);
+            return filter_fixed_pred_rows(core, ctl.sel, kind, pred, null_allowed, mode);
         }
 
         Ok(PageFilterOutcome::Fallback)
