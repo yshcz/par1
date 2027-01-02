@@ -269,6 +269,7 @@ mod tests {
                 rg_num_rows: 300,
             }),
             dict_prefix_range: None,
+            filter_selection: None,
         };
 
         let mut input = RowGroupInput::for_strategy(

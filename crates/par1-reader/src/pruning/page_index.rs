@@ -20,7 +20,8 @@ use crate::file::validate::{
 use crate::file::{PageIndexProvider, ParquetFile};
 use crate::filter::compile::{CompiledFilter, ScanFilterPlan};
 use crate::filter::optimize::{
-    BoundExprLeaf, BoundExprNode, ResidualExpr, collect_page_index_leaves,
+    BoundExprLeaf, BoundExprNode, IntervalLeafSpecialize, ResidualExpr,
+    collect_expr_physical_leaves, collect_page_index_leaves, specialize_expr_for_interval,
 };
 use crate::filter::predicate::{
     OrdPredicate, PhysicalPredicate, PhysicalPredicateKind, VirtualPredicate, VirtualPredicateKind,
@@ -36,6 +37,49 @@ use crate::settings::VirtualColumnKind;
 /// during page-index pruning before falling back to implied single-column
 /// predicates.
 const MAX_EXPR_PAGE_INTERVALS: usize = 4_096;
+
+/// Maximum distinct simplified residual expression variants compiled per
+/// `CompiledFilter::Expr` within one row group before falling back to the single
+/// row-group plan.
+const MAX_EXPR_INTERVAL_VARIANTS: usize = 16;
+
+/// Maximum coalesced interval spans retained per `CompiledFilter::Expr` within one
+/// row group before falling back to the single row-group plan.
+const MAX_EXPR_INTERVAL_SPANS: usize = 256;
+
+/// Action selected for one row span of a compound [`CompiledFilter::Expr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntervalAction {
+    /// Every row in this span is statically proven `TRUE` for this expression.
+    AcceptAll,
+    /// Evaluate using the row group's full (or RG-specialized) plan.
+    EvaluateFull,
+    /// Evaluate using the deduplicated residual variant at this index.
+    EvaluateResidual(u16),
+}
+
+/// One contiguous row-group-local span `[start, end)` sharing an interval
+/// variant for a compound [`CompiledFilter::Expr`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntervalSpan {
+    pub(crate) range: Range<usize>,
+    pub(crate) variant: IntervalAction,
+}
+
+/// Deduplicated per-interval simplified residual states for one active
+/// [`CompiledFilter::Expr`], retained only when dead branches skip at least one
+/// page without excessive fragmentation.
+#[derive(Debug, Clone)]
+pub(crate) struct IntervalResiduals {
+    /// Registration ID of the owning [`CompiledFilter::Expr`].
+    pub(crate) filter_id: usize,
+    /// Deduplicated residual expression states indexed by
+    /// [`IntervalAction::EvaluateResidual`].
+    pub(crate) variants: Vec<ResidualExpr>,
+    /// Strictly ascending, non-overlapping spans covering every surviving row
+    /// of the row group's pruned selection.
+    pub(crate) spans: Vec<IntervalSpan>,
+}
 
 /// Outcome of evaluating active filters against a row group's page indexes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +103,8 @@ pub(crate) enum PagePruneDecision {
 /// with every `OffsetIndex` validated across candidate filter leaves (sorted
 /// strictly ascending by leaf index) so fetch planning reuses them without
 /// validating a second time, plus an optional `partial_selection` restricting
-/// which surviving rows still require residual filter evaluation.
+/// which surviving rows still require residual filter evaluation and any
+/// per-interval simplified residual plans for compound expressions.
 #[derive(Debug, Clone)]
 pub(crate) struct PagePruneOutcome {
     pub(crate) outcome: PagePruneDecision,
@@ -70,6 +115,12 @@ pub(crate) struct PagePruneOutcome {
     /// missing/invalid column indexes). `None` conservatively treats all
     /// surviving rows as partial.
     pub(crate) partial_selection: Option<RowSelection>,
+    /// Per-`CompiledFilter::Expr` deduplicated interval residual plans (empty when
+    /// no compound expression skips dead pages via interval specialization).
+    pub(crate) interval_residuals: Vec<IntervalResiduals>,
+    /// `CompiledFilter::Expr` IDs statically proven `AllMatched` on every surviving
+    /// row of the final pruned selection (even when sibling filters stay partial).
+    pub(crate) matched_expr_ids: Vec<usize>,
     /// Total pages across filter columns whose `ColumnIndex` and `OffsetIndex`
     /// were evaluated during page-index pruning.
     pub(crate) pages_evaluated: u64,
@@ -83,6 +134,8 @@ impl PagePruneOutcome {
             outcome: PagePruneDecision::Unchanged,
             validated_offset_indexes: Vec::new(),
             partial_selection: None,
+            interval_residuals: Vec::new(),
+            matched_expr_ids: Vec::new(),
             pages_evaluated: 0,
             pages_pruned: 0,
         }
@@ -229,7 +282,8 @@ pub(crate) fn prune_pages_with_static_selection(
         compiled_filters.dynamic_snapshots(skip_filter).collect();
     par1_ir::sort::sort_by(&mut all_dynamic, leaf_lt);
 
-    let mut active_exprs: Vec<(&BoundExprNode, &[PhysicalPredicate])> = Vec::new();
+    let mut active_exprs: Vec<(usize, &BoundExprNode, &[PhysicalPredicate], usize, usize)> =
+        Vec::new();
     let mut candidate_leaves: Vec<usize> = all_static
         .iter()
         .chain(all_dynamic.iter())
@@ -252,7 +306,13 @@ pub(crate) fn prune_pages_with_static_selection(
                 ResidualExpr::implied_preds,
             );
             collect_page_index_leaves(root, &mut candidate_leaves);
-            active_exprs.push((root, implied));
+            active_exprs.push((
+                *id,
+                root,
+                implied,
+                compiled_expr.num_physical_roots(),
+                compiled_expr.num_virtual_slots(),
+            ));
         }
     }
     par1_ir::sort::sort_usize(&mut candidate_leaves);
@@ -396,9 +456,13 @@ pub(crate) fn prune_pages_with_static_selection(
 
     // Evaluate active compound `CompiledFilter::Expr` trees with three-valued
     // `TruthSet` intervals across aligned page boundaries.
-    for (root, implied_preds) in active_exprs {
+    let mut raw_expr_intervals: Vec<(usize, &BoundExprNode, Vec<ResidualExpr>, Vec<IntervalSpan>)> =
+        Vec::new();
+    for (filter_id, root, implied_preds, num_physical_roots, num_virtual_slots) in active_exprs {
         match eval_expr_page_intervals(
             root,
+            num_physical_roots,
+            num_virtual_slots,
             parquet.properties(),
             schema,
             row_group,
@@ -407,7 +471,11 @@ pub(crate) fn prune_pages_with_static_selection(
             &validated_offset_indexes,
             &mut validated_leaves,
         ) {
-            ExprPageEval::Evaluated { keep, partial } => {
+            ExprPageEval::Evaluated {
+                keep,
+                partial,
+                intervals,
+            } => {
                 combined_sel = Some(match combined_sel {
                     None => keep.clone(),
                     Some(prev) => prev.intersect(&keep),
@@ -423,6 +491,9 @@ pub(crate) fn prune_pages_with_static_selection(
                         None => partial,
                         Some(prev) => prev.union(&partial),
                     });
+                }
+                if let Some((variants, spans)) = intervals {
+                    raw_expr_intervals.push((filter_id, root, variants, spans));
                 }
             }
             ExprPageEval::NoMetadata => {
@@ -490,6 +561,8 @@ pub(crate) fn prune_pages_with_static_selection(
     }
 
     let mut partial_selection = None;
+    let mut interval_residuals = Vec::new();
+    let mut matched_expr_ids = Vec::new();
     let outcome = match combined_sel {
         None => PagePruneDecision::Unchanged,
         Some(mut sel) => {
@@ -519,6 +592,20 @@ pub(crate) fn prune_pages_with_static_selection(
                             .intersect(&sel),
                     );
                 }
+                if !raw_expr_intervals.is_empty()
+                    && !partial_selection
+                        .as_ref()
+                        .is_some_and(RowSelection::selects_none)
+                {
+                    finalize_expr_intervals(
+                        raw_expr_intervals,
+                        &sel,
+                        rg_rows,
+                        &validated_offset_indexes,
+                        &mut interval_residuals,
+                        &mut matched_expr_ids,
+                    );
+                }
                 PagePruneDecision::Selection {
                     selection: sel,
                     pages_skipped,
@@ -536,6 +623,8 @@ pub(crate) fn prune_pages_with_static_selection(
         outcome,
         validated_offset_indexes,
         partial_selection,
+        interval_residuals,
+        matched_expr_ids,
         pages_evaluated,
         pages_pruned,
     })
@@ -551,17 +640,38 @@ enum ExprPageEval {
     Evaluated {
         keep: RowSelection,
         partial: RowSelection,
+        intervals: Option<(Vec<ResidualExpr>, Vec<IntervalSpan>)>,
     },
 }
 
+/// Normalizes a leaf `TruthSet` for interval signature deduplication:
+/// - under positive polarity (`top_level_where`), any non-`TRUE`-reachable
+///   value (`{F}`, `{U}`, `{F, U}`) folds identically to `FALSE`;
+/// - `{T, F}` and `{T, F, U}` behave identically for constant/non-`TRUE`
+///   folding on single-occurrence AST leaves, so merging them coalesces
+///   adjacent nullable and non-nullable pages into one interval.
+#[inline]
+fn normalize_interval_truth(t: TruthSet, top_level_where: bool) -> TruthSet {
+    if top_level_where && !t.may_be_true() {
+        TruthSet::FALSE
+    } else if t == TruthSet::TRUE_OR_FALSE {
+        TruthSet::ALL
+    } else {
+        t
+    }
+}
+
 /// Evaluates `root` over aligned page and virtual-row intervals using
-/// three-valued [`TruthSet`] algebra.
+/// three-valued [`TruthSet`] algebra, optionally emitting deduplicated
+/// per-interval residual states when branches fold on surviving intervals.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal interval evaluator sharing validated page indexes across leaves"
 )]
 fn eval_expr_page_intervals(
     root: &BoundExprNode,
+    num_physical_roots: usize,
+    num_virtual_slots: usize,
     file_meta: &FileProperties,
     schema: &par1_format::schema::SchemaDescriptor,
     row_group: usize,
@@ -572,10 +682,10 @@ fn eval_expr_page_intervals(
 ) -> ExprPageEval {
     enum EvalOp {
         Literal(TruthSet),
-        Leaf(usize),
-        Not,
-        And(usize),
-        Or(usize),
+        Leaf { idx: usize, top_level_where: bool },
+        Not { top_level_where: bool },
+        And { n: usize, top_level_where: bool },
+        Or { n: usize, top_level_where: bool },
     }
 
     enum CompiledPageLeaf<'a> {
@@ -595,39 +705,74 @@ fn eval_expr_page_intervals(
     let mut ops: Vec<EvalOp> = Vec::new();
     {
         enum Frame<'a> {
-            Enter(&'a BoundExprNode),
-            EmitNot,
-            EmitAnd(usize),
-            EmitOr(usize),
+            Enter {
+                node: &'a BoundExprNode,
+                top_level_where: bool,
+            },
+            EmitNot {
+                top_level_where: bool,
+            },
+            EmitAnd {
+                n: usize,
+                top_level_where: bool,
+            },
+            EmitOr {
+                n: usize,
+                top_level_where: bool,
+            },
         }
-        let mut work = vec![Frame::Enter(root)];
+        let mut work = vec![Frame::Enter {
+            node: root,
+            top_level_where: true,
+        }];
         while let Some(frame) = work.pop() {
             match frame {
-                Frame::Enter(node) => match node {
+                Frame::Enter {
+                    node,
+                    top_level_where,
+                } => match node {
                     BoundExprNode::Literal(v) => {
                         ops.push(EvalOp::Literal(TruthSet::from_literal(*v)))
                     }
                     BoundExprNode::Not(inner) => {
-                        work.push(Frame::EmitNot);
-                        work.push(Frame::Enter(inner));
+                        work.push(Frame::EmitNot { top_level_where });
+                        work.push(Frame::Enter {
+                            node: inner,
+                            top_level_where: false,
+                        });
                     }
                     BoundExprNode::And(children) => {
-                        work.push(Frame::EmitAnd(children.len()));
+                        work.push(Frame::EmitAnd {
+                            n: children.len(),
+                            top_level_where,
+                        });
                         for child in children.iter().rev() {
-                            work.push(Frame::Enter(child));
+                            work.push(Frame::Enter {
+                                node: child,
+                                top_level_where,
+                            });
                         }
                     }
                     BoundExprNode::Or(children) => {
-                        work.push(Frame::EmitOr(children.len()));
+                        work.push(Frame::EmitOr {
+                            n: children.len(),
+                            top_level_where,
+                        });
                         for child in children.iter().rev() {
-                            work.push(Frame::Enter(child));
+                            work.push(Frame::Enter {
+                                node: child,
+                                top_level_where,
+                            });
                         }
                     }
                     BoundExprNode::Leaf(leaf) => {
                         let leaf_ref = leaf.as_ref();
                         let idx = raw_leaves.len();
                         raw_leaves.push(leaf_ref);
-                        ops.push(EvalOp::Leaf(idx));
+                        ops.push(EvalOp::Leaf {
+                            idx,
+                            top_level_where,
+                        });
                         match leaf_ref {
                             BoundExprLeaf::Physical { pred, .. } => {
                                 if !matches!(
@@ -661,9 +806,13 @@ fn eval_expr_page_intervals(
                         }
                     }
                 },
-                Frame::EmitNot => ops.push(EvalOp::Not),
-                Frame::EmitAnd(n) => ops.push(EvalOp::And(n)),
-                Frame::EmitOr(n) => ops.push(EvalOp::Or(n)),
+                Frame::EmitNot { top_level_where } => ops.push(EvalOp::Not { top_level_where }),
+                Frame::EmitAnd { n, top_level_where } => {
+                    ops.push(EvalOp::And { n, top_level_where });
+                }
+                Frame::EmitOr { n, top_level_where } => {
+                    ops.push(EvalOp::Or { n, top_level_where });
+                }
             }
         }
     }
@@ -834,10 +983,19 @@ fn eval_expr_page_intervals(
     // 5. Monotonic cursor sweep over aligned intervals reusing a single scratch stack.
     let mut cursors = vec![0usize; distinct_vleaf_positions.len()];
     let mut vals: Vec<TruthSet> = Vec::with_capacity(16);
+    let mut cur_sig: Vec<TruthSet> = Vec::with_capacity(compiled_leaves.len());
     let mut keep_ranges: Vec<Range<usize>> = Vec::new();
     let mut partial_ranges: Vec<Range<usize>> = Vec::new();
     let mut any_excluded = false;
     let mut any_definite_true = false;
+
+    // Interval residual tracking stays zero-allocation until at least one
+    // surviving interval simplifies or proves `AllMatched`.
+    let mut track_intervals = true;
+    let mut any_non_full = false;
+    let mut sig_table: Vec<Vec<TruthSet>> = Vec::new();
+    let mut raw_spans: Vec<IntervalSpan> = Vec::new();
+    let last_op = ops.len().saturating_sub(1);
 
     for pair in boundaries.windows(2) {
         let start = pair[0];
@@ -859,10 +1017,15 @@ fn eval_expr_page_intervals(
         }
 
         vals.clear();
-        for op in &ops {
+        cur_sig.clear();
+        let mut any_simplifiable = false;
+        for (op_idx, op) in ops.iter().enumerate() {
             match *op {
                 EvalOp::Literal(t) => vals.push(t),
-                EvalOp::Leaf(idx) => {
+                EvalOp::Leaf {
+                    idx,
+                    top_level_where,
+                } => {
                     let t = match &compiled_leaves[idx] {
                         CompiledPageLeaf::Constant(c) => *c,
                         CompiledPageLeaf::Indexed {
@@ -895,25 +1058,51 @@ fn eval_expr_page_intervals(
                             )
                         }
                     };
+                    if track_intervals {
+                        debug_assert_eq!(cur_sig.len(), idx);
+                        let norm = normalize_interval_truth(t, top_level_where);
+                        if norm.as_constant().is_some() {
+                            any_simplifiable = true;
+                        }
+                        cur_sig.push(norm);
+                    }
                     vals.push(t);
                 }
-                EvalOp::Not => {
+                EvalOp::Not { top_level_where } => {
                     let t = vals.pop().expect("Not expects operand").not();
+                    if track_intervals
+                        && op_idx < last_op
+                        && (t.as_constant().is_some() || (top_level_where && !t.may_be_true()))
+                    {
+                        any_simplifiable = true;
+                    }
                     vals.push(t);
                 }
-                EvalOp::And(n) => {
+                EvalOp::And { n, top_level_where } => {
                     let split = vals.len() - n;
                     let mut acc = TruthSet::TRUE;
                     for t in vals.drain(split..) {
                         acc = acc.and(t);
                     }
+                    if track_intervals
+                        && op_idx < last_op
+                        && (acc.as_constant().is_some() || (top_level_where && !acc.may_be_true()))
+                    {
+                        any_simplifiable = true;
+                    }
                     vals.push(acc);
                 }
-                EvalOp::Or(n) => {
+                EvalOp::Or { n, top_level_where } => {
                     let split = vals.len() - n;
                     let mut acc = TruthSet::FALSE;
                     for t in vals.drain(split..) {
                         acc = acc.or(t);
+                    }
+                    if track_intervals
+                        && op_idx < last_op
+                        && (acc.as_constant().is_some() || (top_level_where && !acc.may_be_true()))
+                    {
+                        any_simplifiable = true;
                     }
                     vals.push(acc);
                 }
@@ -926,6 +1115,50 @@ fn eval_expr_page_intervals(
             continue;
         }
         let definite_true = root_truth.is_definitely_true();
+        if track_intervals {
+            let variant = if definite_true {
+                Some(IntervalAction::AcceptAll)
+            } else if !any_simplifiable {
+                Some(IntervalAction::EvaluateFull)
+            } else if let Some(pos) = sig_table.iter().position(|s| s.as_slice() == cur_sig) {
+                Some(IntervalAction::EvaluateResidual(pos as u16))
+            } else if sig_table.len() < MAX_EXPR_INTERVAL_VARIANTS {
+                let pos = sig_table.len();
+                sig_table.push(cur_sig.clone());
+                Some(IntervalAction::EvaluateResidual(pos as u16))
+            } else {
+                track_intervals = false;
+                sig_table.clear();
+                raw_spans.clear();
+                None
+            };
+            if let Some(variant) = variant {
+                if !any_non_full && variant != IntervalAction::EvaluateFull {
+                    any_non_full = true;
+                    raw_spans.reserve(keep_ranges.len() + 1);
+                    for prev in &keep_ranges {
+                        raw_spans.push(IntervalSpan {
+                            range: prev.clone(),
+                            variant: IntervalAction::EvaluateFull,
+                        });
+                    }
+                }
+                if any_non_full {
+                    if let Some(last) = raw_spans.last_mut()
+                        && last.variant == variant
+                        && last.range.end == start
+                    {
+                        last.range.end = end;
+                    } else {
+                        raw_spans.push(IntervalSpan {
+                            range: start..end,
+                            variant,
+                        });
+                    }
+                }
+            }
+        }
+
         push_coalesced_range(&mut keep_ranges, start..end);
         if definite_true {
             any_definite_true = true;
@@ -945,9 +1178,218 @@ fn eval_expr_page_intervals(
         validated_leaves[pos].used_by_expr = true;
     }
 
+    let intervals = if track_intervals && any_non_full {
+        let mut variants: Vec<ResidualExpr> = Vec::with_capacity(sig_table.len());
+        let mut remap: Vec<Option<IntervalAction>> = Vec::with_capacity(sig_table.len());
+        let mut any_remapped = false;
+        for sig in &sig_table {
+            match specialize_expr_for_interval(root, sig, num_physical_roots, num_virtual_slots) {
+                IntervalLeafSpecialize::AllMatched => {
+                    remap.push(Some(IntervalAction::AcceptAll));
+                    any_remapped = true;
+                }
+                IntervalLeafSpecialize::Excluded => {
+                    remap.push(None);
+                    any_remapped = true;
+                }
+                IntervalLeafSpecialize::Residual(state) => {
+                    let next_idx = variants.len() as u16;
+                    variants.push(state);
+                    remap.push(Some(IntervalAction::EvaluateResidual(next_idx)));
+                }
+            }
+        }
+        if any_remapped {
+            let mut remapped_spans: Vec<IntervalSpan> = Vec::with_capacity(raw_spans.len());
+            keep_ranges.clear();
+            partial_ranges.clear();
+            for span in raw_spans {
+                let mapped = match span.variant {
+                    IntervalAction::EvaluateResidual(v) => remap[v as usize],
+                    other => Some(other),
+                };
+                let Some(variant) = mapped else {
+                    continue;
+                };
+                push_coalesced_range(&mut keep_ranges, span.range.clone());
+                if variant != IntervalAction::AcceptAll {
+                    push_coalesced_range(&mut partial_ranges, span.range.clone());
+                }
+                if let Some(last) = remapped_spans.last_mut()
+                    && last.variant == variant
+                    && last.range.end == span.range.start
+                {
+                    last.range.end = span.range.end;
+                } else {
+                    remapped_spans.push(IntervalSpan {
+                        range: span.range,
+                        variant,
+                    });
+                }
+            }
+            (!remapped_spans.is_empty()).then_some((variants, remapped_spans))
+        } else {
+            Some((variants, raw_spans))
+        }
+    } else {
+        None
+    };
+
     ExprPageEval::Evaluated {
         keep: RowSelection::from_normalized_ranges(rg_rows, keep_ranges),
         partial: RowSelection::from_normalized_ranges(rg_rows, partial_ranges),
+        intervals,
+    }
+}
+
+/// Filters candidate per-interval expression plans against the final surviving
+/// row selection, enforces fragmentation and dead-page-savings thresholds, and
+/// separates expressions proven `AllMatched` on every surviving row.
+fn finalize_expr_intervals(
+    raw_expr_intervals: Vec<(usize, &BoundExprNode, Vec<ResidualExpr>, Vec<IntervalSpan>)>,
+    selection: &RowSelection,
+    rg_rows: usize,
+    validated_offset_indexes: &[(usize, ValidatedOffsetIndex)],
+    out_intervals: &mut Vec<IntervalResiduals>,
+    out_matched_ids: &mut Vec<usize>,
+) {
+    let mut root_leaves = Vec::new();
+    for (filter_id, root, variants, raw_spans) in raw_expr_intervals {
+        // Keep only spans overlapping the final surviving selection and
+        // coalesce consecutive spans sharing the same variant across excluded
+        // row gaps.
+        let mut spans: Vec<IntervalSpan> = Vec::with_capacity(raw_spans.len());
+        for span in raw_spans {
+            if !selection.any_selected_in(span.range.clone()) {
+                continue;
+            }
+            if let Some(last) = spans.last_mut()
+                && last.variant == span.variant
+            {
+                last.range.end = span.range.end;
+            } else {
+                spans.push(span);
+            }
+        }
+        if spans.is_empty() {
+            continue;
+        }
+        if spans.len() == 1 {
+            match spans[0].variant {
+                IntervalAction::EvaluateFull => continue,
+                IntervalAction::AcceptAll => {
+                    out_matched_ids.push(filter_id);
+                    continue;
+                }
+                IntervalAction::EvaluateResidual(v) => {
+                    let chosen = variants[v as usize].clone();
+                    spans[0].variant = IntervalAction::EvaluateResidual(0);
+                    out_intervals.push(IntervalResiduals {
+                        filter_id,
+                        variants: vec![chosen],
+                        spans,
+                    });
+                    continue;
+                }
+            }
+        }
+        if spans.len() > MAX_EXPR_INTERVAL_SPANS {
+            continue;
+        }
+
+        // Compute how many indexed pages across this expression's physical
+        // leaves become dead under interval specialization.
+        root_leaves.clear();
+        collect_expr_physical_leaves(root, &mut root_leaves);
+        let variant_leaves: Vec<Vec<usize>> = variants
+            .iter()
+            .map(|st| {
+                let mut leaves = Vec::new();
+                collect_expr_physical_leaves(st.simplified(), &mut leaves);
+                leaves
+            })
+            .collect();
+
+        let mut dead_pages_saved = 0usize;
+        for &leaf in &root_leaves {
+            let Ok(oi_pos) = validated_offset_indexes.binary_search_by_key(&leaf, |(l, _)| *l)
+            else {
+                continue;
+            };
+            let oi = &validated_offset_indexes[oi_pos].1;
+            let mut baseline_pages = 0usize;
+            let mut needed_pages = 0usize;
+            let mut s_idx = 0usize;
+            for page in &oi.pages {
+                let p_start = page.first_row_index;
+                let p_end = p_start.saturating_add(page.row_count).min(rg_rows);
+                if p_start >= p_end || !selection.any_selected_in(p_start..p_end) {
+                    continue;
+                }
+                baseline_pages += 1;
+                while s_idx < spans.len() && spans[s_idx].range.end <= p_start {
+                    s_idx += 1;
+                }
+                let mut j = s_idx;
+                let mut page_needed = false;
+                while let Some(span) = spans.get(j) {
+                    if span.range.start >= p_end {
+                        break;
+                    }
+                    let uses_leaf = match span.variant {
+                        IntervalAction::AcceptAll => false,
+                        IntervalAction::EvaluateFull => true,
+                        IntervalAction::EvaluateResidual(v) => {
+                            variant_leaves[v as usize].binary_search(&leaf).is_ok()
+                        }
+                    };
+                    if uses_leaf {
+                        let ov_start = p_start.max(span.range.start);
+                        let ov_end = p_end.min(span.range.end);
+                        if ov_start < ov_end && selection.any_selected_in(ov_start..ov_end) {
+                            page_needed = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if page_needed {
+                    needed_pages += 1;
+                }
+            }
+            dead_pages_saved =
+                dead_pages_saved.saturating_add(baseline_pages.saturating_sub(needed_pages));
+        }
+
+        if dead_pages_saved == 0
+            || spans.len() > dead_pages_saved.saturating_mul(4).saturating_add(4)
+        {
+            continue;
+        }
+
+        // Compact `variants` to only those referenced by surviving spans.
+        let mut remap = vec![None; variants.len()];
+        let mut compact_variants = Vec::new();
+        for span in &mut spans {
+            if let IntervalAction::EvaluateResidual(old) = span.variant {
+                let idx = old as usize;
+                let new_idx = match remap[idx] {
+                    Some(mapped) => mapped,
+                    None => {
+                        let mapped = compact_variants.len() as u16;
+                        remap[idx] = Some(mapped);
+                        compact_variants.push(variants[idx].clone());
+                        mapped
+                    }
+                };
+                span.variant = IntervalAction::EvaluateResidual(new_idx);
+            }
+        }
+        out_intervals.push(IntervalResiduals {
+            filter_id,
+            variants: compact_variants,
+            spans,
+        });
     }
 }
 

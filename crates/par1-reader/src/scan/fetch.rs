@@ -55,6 +55,7 @@ impl ParquetScan {
         window_rows: usize,
         leaf_page_indexes: Vec<ValidatedOffsetIndex>,
         payload_page_indexes: Vec<(usize, ValidatedOffsetIndex)>,
+        interval_boundaries: Vec<usize>,
     ) -> RowGroupDecoderConfig {
         let batch_size = if self.output_plan.is_zero_column() {
             usize::MAX
@@ -76,6 +77,7 @@ impl ParquetScan {
             filters,
             leaf_page_indexes,
             payload_page_indexes,
+            interval_boundaries,
             dictionary_pruning: self.exec.pruning.dictionary_pages,
             dict_filter_budget,
         }
@@ -143,6 +145,9 @@ impl ParquetScan {
                 let win_rows = rows_for_byte_budget(self.exec.window_bytes, row_bytes, eff_batch);
                 (eff_batch, win_rows)
             };
+            let interval_boundaries = filters
+                .as_ref()
+                .map_or_else(Vec::new, |rt| rt.interval_boundaries(rg_rows));
             self.plan.pop_front();
             let decoder = RowGroupDecoder::new(self.build_row_group_init(
                 row_group,
@@ -152,6 +157,7 @@ impl ParquetScan {
                 win_rows,
                 Vec::new(),
                 Vec::new(),
+                interval_boundaries,
             ));
             self.active = ScanPhase::Reading(Box::new(RowGroupExecution::from_resident(
                 plan_idx,
@@ -172,6 +178,12 @@ impl ParquetScan {
             self.exec.batch_size,
             self.exec.batch_bytes,
         )?;
+        let leaf_filter_selections = filters.as_ref().map_or_else(Vec::new, |rt| {
+            rt.leaf_filter_selections(&self.columns, output_columns, &selection)
+        });
+        let interval_boundaries = filters
+            .as_ref()
+            .map_or_else(Vec::new, |rt| rt.interval_boundaries(rg_rows));
         let leaves = {
             let merged = MergedPageIndex::new(
                 self.file.page_index().map(Arc::as_ref),
@@ -190,6 +202,7 @@ impl ParquetScan {
                 self.pad_chunks,
                 (!merged.is_empty()).then_some(&merged as &dyn PageIndexProvider),
                 prevalidated_offset_indexes,
+                &leaf_filter_selections,
             )?
         };
         let strategy = resolve_fetch_strategy(
@@ -240,6 +253,7 @@ impl ParquetScan {
             win_rows,
             leaf_page_indexes,
             payload_page_indexes,
+            interval_boundaries,
         ));
         let missing = if matches!(
             phase,

@@ -994,6 +994,20 @@ impl ParquetScan {
                                 .is_some_and(RowSelection::selects_none)
                             {
                                 filters = None;
+                            } else if (!pruned.matched_expr_ids.is_empty()
+                                || !pruned.interval_residuals.is_empty())
+                                && let Some(rt) = filters.as_mut()
+                                && rt.apply_page_index_updates(
+                                    &pruned.matched_expr_ids,
+                                    pruned.interval_residuals,
+                                    &self.columns,
+                                    self.file.footer_view(),
+                                    row_group,
+                                    &mut self.rg_chunks,
+                                    &self.adaptive,
+                                )?
+                            {
+                                filters = None;
                             }
                         }
                     }

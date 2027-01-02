@@ -142,6 +142,9 @@ pub(crate) struct DecodeState {
     /// Validated `OffsetIndex` per payload leaf so contiguous chunks can skip
     /// whole unselected V1 data pages without decoding levels or bodies.
     pub(super) leaf_offset_indexes: HashMap<usize, ValidatedOffsetIndex>,
+    /// Sorted unique row-group-local transition boundaries across per-interval
+    /// residual expression plans so no [`RowWindow`] mixes two interval variants.
+    pub(super) interval_boundaries: Vec<usize>,
     /// Whether dictionary-page filter pre-evaluation and whole-page skipping
     /// are enabled.
     pub(super) dictionary_pruning: bool,

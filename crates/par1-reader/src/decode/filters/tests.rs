@@ -138,6 +138,7 @@ fn test_decode_state(row_group: usize, rg_rows: usize, with_selected_col: bool) 
         filters: None,
         leaf_page_indexes: Vec::new(),
         payload_page_indexes: Vec::new(),
+        interval_boundaries: Vec::new(),
         dictionary_pruning: true,
         dict_filter_budget: 0,
     })

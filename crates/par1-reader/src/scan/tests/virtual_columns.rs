@@ -420,6 +420,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
                 filters: None,
                 leaf_page_indexes: Vec::new(),
                 payload_page_indexes: Vec::new(),
+                interval_boundaries: Vec::new(),
                 dictionary_pruning: false,
                 dict_filter_budget: 0,
             });
@@ -461,6 +462,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
         filters: None,
         leaf_page_indexes: Vec::new(),
         payload_page_indexes: Vec::new(),
+        interval_boundaries: Vec::new(),
         dictionary_pruning: false,
         dict_filter_budget: 0,
     });
@@ -496,6 +498,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
         filters: None,
         leaf_page_indexes: Vec::new(),
         payload_page_indexes: Vec::new(),
+        interval_boundaries: Vec::new(),
         dictionary_pruning: false,
         dict_filter_budget: 0,
     });
@@ -556,6 +559,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
             filters: None,
             leaf_page_indexes: Vec::new(),
             payload_page_indexes: Vec::new(),
+            interval_boundaries: Vec::new(),
             dictionary_pruning: false,
             dict_filter_budget: 0,
         });
@@ -589,6 +593,7 @@ fn virtual_columns_native_validation_and_coordinate_bounds() {
             filters: None,
             leaf_page_indexes: Vec::new(),
             payload_page_indexes: Vec::new(),
+            interval_boundaries: Vec::new(),
             dictionary_pruning: false,
             dict_filter_budget: 0,
         });
@@ -882,6 +887,7 @@ fn virtual_columns_mask_word_patterns_zero_all_ones_and_sparse() {
             filters: None,
             leaf_page_indexes: Vec::new(),
             payload_page_indexes: Vec::new(),
+            interval_boundaries: Vec::new(),
             dictionary_pruning: false,
             dict_filter_budget: 0,
         });

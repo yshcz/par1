@@ -7699,3 +7699,449 @@ fn dynamic_filter_null_allowed_pruning_soundness() {
         );
     }
 }
+
+#[derive(Clone)]
+struct IntervalTestPage {
+    null_page: bool,
+    min: i32,
+    max: i32,
+    null_count: Option<i64>,
+    rows: i64,
+}
+
+fn build_multi_col_i32_page_index_meta(
+    names: &[&str],
+    col_pages: &[&[IntervalTestPage]],
+) -> ParquetFile {
+    assert_eq!(names.len(), col_pages.len());
+    let total_rows: i64 = col_pages[0].iter().map(|p| p.rows).sum();
+    let fields: Vec<SchemaType> = names
+        .iter()
+        .map(|name| prim_field(name, PhysicalType::INT32, None, None, None, None))
+        .collect();
+    let schema = schema_with_fields(fields);
+    let orders = vec![ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED); names.len()];
+
+    let mut chunks = Vec::with_capacity(names.len());
+    let mut pi = TestPageIndex::default();
+    let mut next_offset: i64 = 100;
+    for (leaf, pages) in col_pages.iter().enumerate() {
+        assert_eq!(pages.iter().map(|p| p.rows).sum::<i64>(), total_rows);
+        let chunk_start = next_offset;
+        let mut cib = ColumnIndexBuilder::new(PhysicalType::INT32);
+        let mut oib = OffsetIndexBuilder::new();
+        for p in *pages {
+            if p.null_page {
+                cib.append(true, &[], &[], p.null_count, None);
+            } else {
+                cib.append(
+                    false,
+                    &p.min.to_le_bytes(),
+                    &p.max.to_le_bytes(),
+                    p.null_count,
+                    None,
+                );
+            }
+            oib.append(next_offset, 64, p.rows, None);
+            next_offset += 64;
+        }
+        let chunk_len = next_offset - chunk_start;
+        let mut chunk = ColumnChunkMetadata::default();
+        chunk.set_num_values(total_rows);
+        chunk.set_data_page_offset(chunk_start);
+        chunk.set_total_compressed_size(chunk_len);
+        chunks.push(chunk);
+        pi.col.insert((0, leaf), Arc::new(cib.build().unwrap()));
+        pi.off.insert((0, leaf), Arc::new(oib.build()));
+    }
+    let mut rg = RowGroupMetadata::from_columns(chunks);
+    rg.set_num_rows(total_rows);
+
+    let props = FileProperties::new(2, total_rows, Some("par1".to_owned()), None, Some(orders));
+    let parquet = Arc::new(DecodedFooter::new(props, schema, vec![rg].into()));
+    let file_size = (next_offset as u64).saturating_add(256);
+    ParquetFile::from_metadata(
+        FileMetadata::from(parquet),
+        file_size,
+        SchemaOptions::default(),
+    )
+    .unwrap()
+    .with_page_index(Arc::new(pi))
+}
+
+#[test]
+fn page_index_interval_residuals_deduplicate_misaligned_and_coalesce_nullability() {
+    use super::page_index::{IntervalAction, IntervalSpan, PagePruneDecision};
+    use crate::file::footer::RowGroupChunkCache;
+    use crate::filter::{FilterExpr, col};
+    use crate::selection::RowSelection;
+
+    // Misaligned pages across 40 rows:
+    // `a`: [0..10) {T,F}, [10..20) {T,F,U}, [20..30) {F}, [30..40) {F}
+    // `b`: [0..15) {F,U}, [15..25) {T,F}, [25..40) {T}
+    let a_pages = [
+        IntervalTestPage {
+            null_page: false,
+            min: 0,
+            max: 10,
+            null_count: Some(0),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 0,
+            max: 10,
+            null_count: Some(2),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 20,
+            max: 30,
+            null_count: Some(0),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 20,
+            max: 30,
+            null_count: Some(0),
+            rows: 10,
+        },
+    ];
+    let b_pages = [
+        IntervalTestPage {
+            null_page: false,
+            min: 20,
+            max: 30,
+            null_count: Some(3),
+            rows: 15,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 0,
+            max: 20,
+            null_count: Some(0),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 10,
+            max: 10,
+            null_count: Some(0),
+            rows: 15,
+        },
+    ];
+    let meta = build_multi_col_i32_page_index_meta(&["a", "b"], &[&a_pages, &b_pages]);
+    let expr: FilterExpr = col("a").eq(5_i32).or(col("b").eq(10_i32));
+    let plan = compile_for_meta(&meta, &[ScanFilter::Expr(expr)], false);
+    let mut chunks = RowGroupChunkCache::new();
+    let res = super::page_index::prune_pages(
+        &meta,
+        meta.page_index().unwrap().as_ref(),
+        0,
+        &mut chunks,
+        &plan,
+        &[false],
+        None,
+        false,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        res.outcome,
+        PagePruneDecision::Selection {
+            ref selection,
+            ..
+        } if *selection == RowSelection::all(40)
+    ));
+    assert_eq!(res.matched_expr_ids, Vec::<usize>::new());
+    assert_eq!(res.interval_residuals.len(), 1);
+    let iv = &res.interval_residuals[0];
+    assert_eq!(iv.filter_id, 0);
+    // Only 2 deduplicated residual states (`OnlyA`, `OnlyB`) despite 4 spans
+    // and mixed nullable/non-nullable pages in [0..10) vs [10..15).
+    assert_eq!(iv.variants.len(), 2);
+    assert_eq!(
+        iv.spans,
+        vec![
+            IntervalSpan {
+                range: 0..15,
+                variant: IntervalAction::EvaluateResidual(0),
+            },
+            IntervalSpan {
+                range: 15..20,
+                variant: IntervalAction::EvaluateFull,
+            },
+            IntervalSpan {
+                range: 20..25,
+                variant: IntervalAction::EvaluateResidual(1),
+            },
+            IntervalSpan {
+                range: 25..40,
+                variant: IntervalAction::AcceptAll,
+            },
+        ]
+    );
+
+    // Narrowing initial_selection to [25..40) marks the whole expression AllMatched.
+    let init_matched = RowSelection::from_range(40, 25..40);
+    let res_matched = super::page_index::prune_pages(
+        &meta,
+        meta.page_index().unwrap().as_ref(),
+        0,
+        &mut chunks,
+        &plan,
+        &[false],
+        Some(&init_matched),
+        false,
+    )
+    .unwrap();
+    assert_eq!(res_matched.partial_selection, Some(RowSelection::none(40)));
+
+    // Narrowing initial_selection to [0..15) yields a single-span Residual plan
+    // (promoted to RG-level override with zero window splits).
+    let init_only_a = RowSelection::from_range(40, 0..15);
+    let res_only_a = super::page_index::prune_pages(
+        &meta,
+        meta.page_index().unwrap().as_ref(),
+        0,
+        &mut chunks,
+        &plan,
+        &[false],
+        Some(&init_only_a),
+        false,
+    )
+    .unwrap();
+    assert_eq!(res_only_a.interval_residuals.len(), 1);
+    assert_eq!(res_only_a.interval_residuals[0].variants.len(), 1);
+    assert_eq!(
+        res_only_a.interval_residuals[0].spans,
+        vec![IntervalSpan {
+            range: 0..15,
+            variant: IntervalAction::EvaluateResidual(0),
+        }]
+    );
+}
+
+#[test]
+fn page_index_interval_residuals_preserve_three_valued_not_with_nulls() {
+    use super::page_index::{IntervalAction, IntervalSpan};
+    use crate::file::footer::RowGroupChunkCache;
+    use crate::filter::optimize::collect_expr_physical_leaves;
+    use crate::filter::{FilterExpr, col};
+
+    // 5 aligned 10-row pages testing `NOT(a = 5 AND b = 10)`:
+    // Page 0: a={F} (non-null), b={T,F,U} -> AllMatched!
+    // Page 1: a={F,U} (nullable!), b={T,F,U} -> MUST stay Full under NOT!
+    // Page 2: a={T} (non-null [5,5]), b={T,F,U} -> Residual dropping `a`!
+    // Page 3: a={U} (all-null page), b={T,F} -> Residual dropping `a`!
+    // Page 4: a={T,F,U}, b={T,F,U} -> Full!
+    let a_pages = [
+        IntervalTestPage {
+            null_page: false,
+            min: 20,
+            max: 30,
+            null_count: Some(0),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 20,
+            max: 30,
+            null_count: Some(2),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 5,
+            max: 5,
+            null_count: Some(0),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: true,
+            min: 0,
+            max: 0,
+            null_count: Some(10),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 0,
+            max: 10,
+            null_count: Some(1),
+            rows: 10,
+        },
+    ];
+    let b_pages = [
+        IntervalTestPage {
+            null_page: false,
+            min: 0,
+            max: 20,
+            null_count: Some(1),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 0,
+            max: 20,
+            null_count: Some(1),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 0,
+            max: 20,
+            null_count: Some(1),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 0,
+            max: 20,
+            null_count: Some(0),
+            rows: 10,
+        },
+        IntervalTestPage {
+            null_page: false,
+            min: 0,
+            max: 20,
+            null_count: Some(1),
+            rows: 10,
+        },
+    ];
+    let meta = build_multi_col_i32_page_index_meta(&["a", "b"], &[&a_pages, &b_pages]);
+    let expr: FilterExpr = !(col("a").eq(5_i32).and(col("b").eq(10_i32)));
+    let plan = compile_for_meta(&meta, &[ScanFilter::Expr(expr)], false);
+    let mut chunks = RowGroupChunkCache::new();
+    let res = super::page_index::prune_pages(
+        &meta,
+        meta.page_index().unwrap().as_ref(),
+        0,
+        &mut chunks,
+        &plan,
+        &[false],
+        None,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(res.interval_residuals.len(), 1);
+    let iv = &res.interval_residuals[0];
+    assert_eq!(iv.variants.len(), 2);
+    assert_eq!(
+        iv.spans,
+        vec![
+            IntervalSpan {
+                range: 0..10,
+                variant: IntervalAction::AcceptAll,
+            },
+            IntervalSpan {
+                range: 10..20,
+                variant: IntervalAction::EvaluateFull,
+            },
+            IntervalSpan {
+                range: 20..30,
+                variant: IntervalAction::EvaluateResidual(0),
+            },
+            IntervalSpan {
+                range: 30..40,
+                variant: IntervalAction::EvaluateResidual(1),
+            },
+            IntervalSpan {
+                range: 40..50,
+                variant: IntervalAction::EvaluateFull,
+            },
+        ]
+    );
+    // Both residual variants (`a={T}` and `a={U}`) drop leaf 0 (`a`) and keep only leaf 1 (`b`).
+    for v in &iv.variants {
+        let mut leaves = Vec::new();
+        collect_expr_physical_leaves(v.simplified(), &mut leaves);
+        assert_eq!(leaves, vec![1]);
+    }
+}
+
+#[test]
+fn page_index_interval_residuals_fallback_on_zero_dead_pages_and_fragmentation() {
+    use super::page_index::PagePruneDecision;
+    use crate::file::footer::RowGroupChunkCache;
+    use crate::filter::{FilterExpr, col, row_number};
+    use crate::selection::RowSelection;
+
+    // 1. Single-page `a` with `row_number() < 5 OR a == 5`:
+    //    [0..5) is AllMatched and [5..20) is OnlyA, but `a`'s only page still
+    //    overlaps [5..20) so zero dead pages would be skipped -> falls back cleanly.
+    let single_page = [IntervalTestPage {
+        null_page: false,
+        min: 0,
+        max: 10,
+        null_count: Some(0),
+        rows: 20,
+    }];
+    let meta_zero = build_multi_col_i32_page_index_meta(&["a"], &[&single_page]);
+    let expr_zero: FilterExpr = row_number().lt(5_i64).or(col("a").eq(5_i32));
+    let plan_zero = compile_for_meta(&meta_zero, &[ScanFilter::Expr(expr_zero)], false);
+    let mut chunks = RowGroupChunkCache::new();
+    let res_zero = super::page_index::prune_pages_with_static_selection(
+        &meta_zero,
+        meta_zero.page_index().unwrap().as_ref(),
+        0,
+        &mut chunks,
+        &plan_zero,
+        &[false],
+        &[],
+        None,
+        None,
+        Some((0, 20)),
+        false,
+    )
+    .unwrap();
+    assert!(res_zero.interval_residuals.is_empty());
+
+    // 2. Exceeding MAX_EXPR_INTERVAL_VARIANTS (16): 5 columns with 32 pages
+    //    covering all 32 subsets of {T,F} vs {F} (30 non-full simplified
+    //    subsets > 16) -> falls back cleanly while still pruning page 0.
+    let mut cols: Vec<Vec<IntervalTestPage>> = vec![Vec::new(); 5];
+    for mask in 0u32..32 {
+        for (bit, col_vec) in cols.iter_mut().enumerate() {
+            let hot = ((mask >> bit) & 1) != 0;
+            col_vec.push(IntervalTestPage {
+                null_page: false,
+                min: if hot { 0 } else { 100 },
+                max: if hot { 10 } else { 200 },
+                null_count: Some(0),
+                rows: 4,
+            });
+        }
+    }
+    let slices: Vec<&[IntervalTestPage]> = cols.iter().map(Vec::as_slice).collect();
+    let meta_frag = build_multi_col_i32_page_index_meta(&["c0", "c1", "c2", "c3", "c4"], &slices);
+    let expr_frag: FilterExpr = col("c0")
+        .eq(5_i32)
+        .or(col("c1").eq(5_i32))
+        .or(col("c2").eq(5_i32))
+        .or(col("c3").eq(5_i32))
+        .or(col("c4").eq(5_i32));
+    let plan_frag = compile_for_meta(&meta_frag, &[ScanFilter::Expr(expr_frag)], false);
+    let res_frag = super::page_index::prune_pages(
+        &meta_frag,
+        meta_frag.page_index().unwrap().as_ref(),
+        0,
+        &mut chunks,
+        &plan_frag,
+        &[false],
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(res_frag.interval_residuals.is_empty());
+    assert!(matches!(
+        res_frag.outcome,
+        PagePruneDecision::Selection {
+            ref selection,
+            ..
+        } if *selection == RowSelection::from_range(128, 4..128)
+    ));
+}

@@ -16,8 +16,8 @@ use super::super::state::DecodeState;
 use super::super::virtual_columns::materialize_virtual_column;
 use super::super::window::{RowWindow, WindowColumn};
 use super::plan::{
-    RowGroupFilterPlan, build_residual_plan_for, build_residual_plans, build_window_plans,
-    cold_filter_keys_with_residuals,
+    IntervalPlan, RowGroupFilterPlan, build_residual_plan_for, build_residual_plans,
+    build_window_plans, cold_filter_keys_with_residuals,
 };
 use super::prefilter::{ImpliedPrefilter, build_expr_prefilters, build_expr_prefilters_for_id};
 use super::recorder::{FilterRecorder, SampleMode, refresh_dynamic_generation};
@@ -26,8 +26,8 @@ use super::single::{
     run_single_column_filter,
 };
 use super::virtual_pass::{
-    is_zero_io_virtual_prog, run_virtual_pred_filter, run_virtual_pred_filter_with_mode,
-    run_zero_io_virtual_prog,
+    compute_has_active_zero_io_virtual, is_zero_io_virtual_prog, run_virtual_pred_filter,
+    run_virtual_pred_filter_with_mode, run_zero_io_virtual_prog,
 };
 use crate::adaptive::{AdaptiveFeedback, FilterFeedback, FilterMetrics, rank_adaptive_filters};
 use crate::file::footer::RowGroupChunkCache;
@@ -37,6 +37,8 @@ use crate::filter::eval::materialized::{run_batch_filter, run_column_filter, str
 use crate::filter::optimize::ResidualExpr;
 use crate::filter::plan::{PredicateTerm, ResidualPlan};
 use crate::page_filter::filter_dict_hook;
+use crate::pruning::page_index::{IntervalAction, IntervalResiduals};
+use crate::selection::RowSelection;
 use crate::transform::{compact_column, compact_shared_column, compact_validity};
 
 /// Active filter chain together with its per-row-group counters, adaptive
@@ -66,37 +68,6 @@ pub(crate) struct FilterRuntime {
     /// pass on a window that continues through physical filters, so adaptive
     /// reranking runs once the window completes.
     pending_rerank: bool,
-}
-
-fn compute_has_active_zero_io_virtual(
-    plan: &ScanFilterPlan,
-    skip_filter: &[bool],
-    bindings: &[FilterBinding],
-    residual_plans: &[Option<ResidualPlan>],
-    run_order: &[usize],
-) -> bool {
-    if plan.order() == FilterOrder::Adaptive {
-        plan.filters().iter().any(|prog| {
-            !skip_filter[prog.id()]
-                && is_zero_io_virtual_prog(
-                    prog,
-                    &bindings[prog.id()],
-                    residual_plans.get(prog.id()).and_then(Option::as_ref),
-                )
-        })
-    } else {
-        run_order
-            .iter()
-            .map(|&idx| &plan.filters()[idx])
-            .find(|prog| !skip_filter[prog.id()])
-            .is_some_and(|prog| {
-                is_zero_io_virtual_prog(
-                    prog,
-                    &bindings[prog.id()],
-                    residual_plans.get(prog.id()).and_then(Option::as_ref),
-                )
-            })
-    }
 }
 
 impl FilterRuntime {
@@ -203,6 +174,7 @@ impl FilterRuntime {
             &skip_filter,
             &bindings,
             &residual_plans,
+            &[],
             &run_order,
         );
         Ok(Self {
@@ -213,6 +185,7 @@ impl FilterRuntime {
                 residual_exprs,
                 residual_plans,
                 window_plans,
+                interval_plans: Vec::new(),
                 cold_keys,
                 prior_feedback,
                 run_order,
@@ -262,6 +235,9 @@ impl FilterRuntime {
                 *slot = None;
             }
             if let Some(slot) = self.plan.window_plans.get_mut(id) {
+                *slot = None;
+            }
+            if let Some(slot) = self.plan.interval_plans.get_mut(id) {
                 *slot = None;
             }
             if let Some(slot) = self.expr_prefilters.get_mut(id) {
@@ -353,11 +329,130 @@ impl FilterRuntime {
                 any_updated = true;
             }
         }
+        self.refresh_after_updates(
+            any_updated,
+            bound_columns,
+            footer,
+            row_group,
+            rg_chunks,
+            adaptive,
+        )
+    }
+
+    /// Applies page-index per-interval residual plans and newly `AllMatched`
+    /// expression IDs for this row group.
+    ///
+    /// Single-variant residual plans are promoted directly to row-group-level
+    /// overrides (eliminating dead columns with zero window splitting), while
+    /// multi-variant plans compile each deduplicated residual variant once into
+    /// [`IntervalPlan`]. Returns `Ok(true)` when every filter in the
+    /// chain is now skipped.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal per-RG page-index update reusing chunk cache and adaptive feedback"
+    )]
+    pub(crate) fn apply_page_index_updates(
+        &mut self,
+        matched_expr_ids: &[usize],
+        interval_residuals: Vec<IntervalResiduals>,
+        bound_columns: &[BoundColumn],
+        footer: FooterView<'_>,
+        row_group: usize,
+        rg_chunks: &mut RowGroupChunkCache,
+        adaptive: &AdaptiveFeedback,
+    ) -> Result<bool> {
+        let n = self.plan.scan_plan.filters().len();
+        let mut any_rg_override_updated = false;
+        for &id in matched_expr_ids {
+            self.mark_filter_skipped(id);
+        }
+
+        for page_iv in interval_residuals {
+            let id = page_iv.filter_id;
+            if id >= n || self.plan.skip_filter[id] {
+                continue;
+            }
+            if page_iv.spans.len() == 1
+                && let IntervalAction::EvaluateResidual(v) = page_iv.spans[0].variant
+            {
+                let state = page_iv.variants[v as usize].clone();
+                self.promote_residual_expr(id, state, bound_columns, footer, row_group, rg_chunks)?;
+                any_rg_override_updated = true;
+                continue;
+            }
+
+            let mut compiled_variants = Vec::with_capacity(page_iv.variants.len());
+            let mut ok = true;
+            for state in &page_iv.variants {
+                match build_residual_plan_for(
+                    &self.plan.scan_plan,
+                    &self.plan.bindings,
+                    id,
+                    state,
+                    footer,
+                    row_group,
+                    rg_chunks,
+                )? {
+                    Some(ov) => compiled_variants.push(ov),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+
+            let rg_cols = self.plan.rg_multi_col_indices(id).unwrap_or(&[]);
+            let mut active_col_indices = Vec::new();
+            for span in &page_iv.spans {
+                let cols: &[usize] = match span.variant {
+                    IntervalAction::AcceptAll => &[],
+                    IntervalAction::EvaluateFull => rg_cols,
+                    IntervalAction::EvaluateResidual(v) => {
+                        compiled_variants[v as usize].column_indices()
+                    }
+                };
+                active_col_indices.extend_from_slice(cols);
+            }
+            par1_ir::sort::sort_usize(&mut active_col_indices);
+            active_col_indices.dedup();
+
+            if self.plan.interval_plans.len() < n {
+                self.plan.interval_plans.resize(n, None);
+            }
+            self.plan.interval_plans[id] = Some(IntervalPlan {
+                variants: compiled_variants,
+                spans: page_iv.spans,
+                active_col_indices,
+            });
+        }
+
+        self.refresh_after_updates(
+            any_rg_override_updated,
+            bound_columns,
+            footer,
+            row_group,
+            rg_chunks,
+            adaptive,
+        )
+    }
+
+    fn refresh_after_updates(
+        &mut self,
+        any_rg_override_updated: bool,
+        bound_columns: &[BoundColumn],
+        footer: FooterView<'_>,
+        row_group: usize,
+        rg_chunks: &mut RowGroupChunkCache,
+        adaptive: &AdaptiveFeedback,
+    ) -> Result<bool> {
         if self.plan.skip_filter.iter().all(|&skipped| skipped) {
             self.has_active_zero_io_virtual = false;
             return Ok(true);
         }
-        if any_updated && self.plan.scan_plan.order() == FilterOrder::Adaptive {
+        if any_rg_override_updated && self.plan.scan_plan.order() == FilterOrder::Adaptive {
             self.plan.cold_keys = cold_filter_keys_with_residuals(
                 &self.plan.scan_plan,
                 &self.plan.skip_filter,
@@ -374,9 +469,141 @@ impl FilterRuntime {
             &self.plan.skip_filter,
             &self.plan.bindings,
             &self.plan.residual_plans,
+            &self.plan.interval_plans,
             &self.plan.run_order,
         );
         Ok(false)
+    }
+
+    /// Returns sorted, unique row-group-local interval transition boundaries
+    /// strictly inside `1..rg_rows` across all active per-interval expression
+    /// plans (empty when no expression uses per-interval dispatch).
+    pub(crate) fn interval_boundaries(&self, rg_rows: usize) -> Vec<usize> {
+        if self.plan.interval_plans.is_empty() {
+            return Vec::new();
+        }
+        let mut boundaries = Vec::new();
+        for (id, slot) in self.plan.interval_plans.iter().enumerate() {
+            if self.plan.skip_filter.get(id).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(iv) = slot {
+                for span in &iv.spans {
+                    if span.range.start > 0 && span.range.start < rg_rows {
+                        boundaries.push(span.range.start);
+                    }
+                    if span.range.end > 0 && span.range.end < rg_rows {
+                        boundaries.push(span.range.end);
+                    }
+                }
+            }
+        }
+        par1_ir::sort::sort_usize(&mut boundaries);
+        boundaries.dedup();
+        boundaries
+    }
+
+    /// Computes narrowed per-leaf [`RowSelection`]s (sorted ascending by leaf
+    /// index) for filter-only leaves that are dead on one or more surviving
+    /// intervals of this row group.
+    ///
+    /// Leaves referenced by any projected output column or by any non-interval
+    /// active filter always retain the full surviving `selection` and are
+    /// omitted from the returned list.
+    pub(crate) fn leaf_filter_selections(
+        &self,
+        columns: &[BoundColumn],
+        output_columns: usize,
+        selection: &RowSelection,
+    ) -> Vec<(usize, RowSelection)> {
+        if self.plan.interval_plans.is_empty() {
+            return Vec::new();
+        }
+        let num_cols = columns.len();
+        let mut col_needs_all = vec![false; num_cols];
+        let mut col_ranges: Vec<Vec<std::ops::Range<usize>>> = vec![Vec::new(); num_cols];
+
+        for c in col_needs_all.iter_mut().take(output_columns.min(num_cols)) {
+            *c = true;
+        }
+
+        for prog in self.plan.scan_plan.filters() {
+            let id = prog.id();
+            if self.plan.skip_filter.get(id).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(iv) = self.plan.interval_plan(id) {
+                let rg_cols = self.plan.rg_multi_col_indices(id).unwrap_or(&[]);
+                for span in &iv.spans {
+                    let cols: &[usize] = match span.variant {
+                        IntervalAction::AcceptAll => &[],
+                        IntervalAction::EvaluateFull => rg_cols,
+                        IntervalAction::EvaluateResidual(v) => {
+                            iv.variants[v as usize].column_indices()
+                        }
+                    };
+                    for &c in cols {
+                        if c < num_cols && !col_needs_all[c] {
+                            col_ranges[c].push(span.range.clone());
+                        }
+                    }
+                }
+            } else {
+                match &self.plan.bindings[id] {
+                    FilterBinding::Single { col_idx, .. } => {
+                        if *col_idx < num_cols {
+                            col_needs_all[*col_idx] = true;
+                        }
+                    }
+                    FilterBinding::Expr { .. } | FilterBinding::Batch { .. } => {
+                        for &c in self.plan.active_multi_col_indices(id).unwrap_or(&[]) {
+                            if c < num_cols {
+                                col_needs_all[c] = true;
+                            }
+                        }
+                    }
+                    FilterBinding::Virtual => {}
+                }
+            }
+        }
+
+        let active_filter_mask = self.plan.active_filter_column_mask(num_cols);
+        let mut leaf_needs_all: std::collections::HashMap<usize, bool> =
+            std::collections::HashMap::new();
+        let mut leaf_ranges: std::collections::HashMap<usize, Vec<std::ops::Range<usize>>> =
+            std::collections::HashMap::new();
+
+        for (c, col) in columns.iter().enumerate() {
+            if c >= output_columns && !active_filter_mask[c] {
+                continue;
+            }
+            for l in &col.leaves {
+                if col_needs_all[c] {
+                    leaf_needs_all.insert(l.leaf, true);
+                } else {
+                    leaf_needs_all.entry(l.leaf).or_insert(false);
+                    leaf_ranges
+                        .entry(l.leaf)
+                        .or_default()
+                        .extend(col_ranges[c].iter().cloned());
+                }
+            }
+        }
+
+        let rg_rows = selection.total_rows();
+        let full_selected = selection.selected_rows();
+        let mut out = Vec::new();
+        for (leaf, ranges) in leaf_ranges {
+            if leaf_needs_all.get(&leaf).copied().unwrap_or(false) {
+                continue;
+            }
+            let leaf_sel = RowSelection::from_ranges(rg_rows, ranges).intersect(selection);
+            if leaf_sel.selected_rows() < full_selected {
+                out.push((leaf, leaf_sel));
+            }
+        }
+        out.sort_unstable_by_key(|(leaf, _)| *leaf);
+        out
     }
 }
 
@@ -462,6 +689,7 @@ impl FilterRuntime {
         let filters = self.plan.scan_plan.filters();
         let bindings = &self.plan.bindings;
         let overrides = &self.plan.residual_plans;
+        let intervals = &self.plan.interval_plans;
         let skip = &self.plan.skip_filter;
         let mut seen_physical = false;
         let mut needs_partition = false;
@@ -474,6 +702,7 @@ impl FilterRuntime {
                 prog,
                 &bindings[prog.id()],
                 overrides.get(prog.id()).and_then(Option::as_ref),
+                intervals.get(prog.id()).and_then(Option::as_ref).is_some(),
             ) {
                 if seen_physical {
                     needs_partition = true;
@@ -495,6 +724,7 @@ impl FilterRuntime {
                     prog,
                     &bindings[prog.id()],
                     overrides.get(prog.id()).and_then(Option::as_ref),
+                    intervals.get(prog.id()).and_then(Option::as_ref).is_some(),
                 )
             {
                 virt.push(idx);
@@ -577,6 +807,7 @@ impl FilterRuntime {
                 prog,
                 &self.plan.bindings[prog.id()],
                 self.plan.residual_plan(prog.id()),
+                self.plan.interval_plan(prog.id()).is_some(),
             ) {
                 break;
             }
@@ -785,7 +1016,29 @@ impl FilterRuntime {
                 }
                 CompiledFilter::Expr { id, .. } => {
                     let id = *id;
-                    let specialized = self.plan.residual_plan(id);
+                    let interval_choice = self
+                        .plan
+                        .interval_plan(id)
+                        .map(|iv| iv.variant_at(win.rg_start));
+                    let (specialized, dict_gen_base, use_rg_prefilters) = match interval_choice {
+                        Some(IntervalAction::AcceptAll) => {
+                            let rows_in = win.sel.selected_count() as u64;
+                            self.stats.record_sample(id, rows_in, rows_in, rows_in, 0);
+                            win.advance_filter(num_filters);
+                            continue;
+                        }
+                        Some(IntervalAction::EvaluateResidual(v)) => {
+                            let iv = self.plan.interval_plan(id).expect("checked interval plan");
+                            (
+                                Some(&iv.variants[v as usize]),
+                                ((v as u64) + 1) << 32,
+                                false,
+                            )
+                        }
+                        None | Some(IntervalAction::EvaluateFull) => {
+                            (self.plan.residual_plan(id), 0, true)
+                        }
+                    };
                     match specialized {
                         Some(ResidualPlan::Predicate {
                             pred,
@@ -798,7 +1051,7 @@ impl FilterRuntime {
                                 state,
                                 win,
                                 id,
-                                0,
+                                dict_gen_base,
                                 *col_idx,
                                 struct_path,
                                 pred,
@@ -855,8 +1108,8 @@ impl FilterRuntime {
                                             state,
                                             win,
                                             id,
-                                            sub + 1,
-                                            0,
+                                            sub,
+                                            dict_gen_base,
                                             *col_idx,
                                             struct_path,
                                             pred,
@@ -874,7 +1127,12 @@ impl FilterRuntime {
                             }
                         }
                         None | Some(ResidualPlan::Compound(_)) => {
-                            if is_zero_io_virtual_prog(prog, &self.plan.bindings[id], specialized) {
+                            if is_zero_io_virtual_prog(
+                                prog,
+                                &self.plan.bindings[id],
+                                specialized,
+                                self.plan.interval_plan(id).is_some(),
+                            ) {
                                 run_zero_io_virtual_prog(
                                     &mut self.stats,
                                     &mut self.dynamic_generations,
@@ -889,8 +1147,11 @@ impl FilterRuntime {
                                     &mut dynamic_gen_changed,
                                 )?;
                             } else {
-                                let prefilter_len =
-                                    self.expr_prefilters.get(id).map_or(0, Vec::len);
+                                let prefilter_len = if use_rg_prefilters {
+                                    self.expr_prefilters.get(id).map_or(0, Vec::len)
+                                } else {
+                                    0
+                                };
                                 let start_sub = win.filter_sub_step();
                                 if start_sub < prefilter_len {
                                     for sub in start_sub..prefilter_len {

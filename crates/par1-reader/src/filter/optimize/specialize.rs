@@ -392,6 +392,70 @@ fn collect_active_slots(
     (phys, virt)
 }
 
+/// Outcome of specializing a [`BoundExprNode`] against precomputed leaf truth
+/// sets for a row-group interval.
+#[derive(Debug)]
+pub(crate) enum IntervalLeafSpecialize {
+    /// Expression proved `TRUE` for every row in the interval.
+    AllMatched,
+    /// Expression proved non-`TRUE` (`FALSE` or `UNKNOWN`) at top-level WHERE.
+    Excluded,
+    /// Simplified residual expression state for the interval.
+    Residual(ResidualExpr),
+}
+
+/// Specializes `root` against `leaf_truths` (one [`TruthSet`] per
+/// [`BoundExprNode::Leaf`] in pre-order traversal of `root`), folding proven
+/// constants and top-level non-`TRUE` subtrees and simplifying the residual.
+pub(crate) fn specialize_expr_for_interval(
+    root: &BoundExprNode,
+    leaf_truths: &[TruthSet],
+    num_physical_roots: usize,
+    num_virtual_slots: usize,
+) -> IntervalLeafSpecialize {
+    let specialized = specialize_node(root, leaf_truths);
+    let simplified = simplify_expr(specialized);
+    match &simplified {
+        BoundExprNode::Literal(Some(true)) => return IntervalLeafSpecialize::AllMatched,
+        BoundExprNode::Literal(Some(false) | None) => return IntervalLeafSpecialize::Excluded,
+        _ => {}
+    }
+    let implied_preds = match extract_implied(&simplified) {
+        Implied::Unsat => return IntervalLeafSpecialize::Excluded,
+        Implied::Constraints(preds) => preds,
+    };
+    let (active_physical_roots, active_virtual_slots) =
+        collect_active_slots(&simplified, num_physical_roots, num_virtual_slots);
+    IntervalLeafSpecialize::Residual(ResidualExpr {
+        simplified,
+        implied_preds,
+        active_physical_roots,
+        active_virtual_slots,
+    })
+}
+
+/// Collects sorted, unique Parquet leaf indices referenced by physical
+/// primitive and group leaves in `root`.
+pub(crate) fn collect_expr_physical_leaves(root: &BoundExprNode, out: &mut Vec<usize>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            BoundExprNode::Literal(_) => {}
+            BoundExprNode::Not(inner) => stack.push(inner),
+            BoundExprNode::And(children) | BoundExprNode::Or(children) => {
+                stack.extend(children.iter())
+            }
+            BoundExprNode::Leaf(leaf) => match leaf.as_ref() {
+                BoundExprLeaf::Physical { pred, .. } => out.push(pred.target.leaf),
+                BoundExprLeaf::Group { anchor_leaf, .. } => out.push(*anchor_leaf),
+                BoundExprLeaf::Virtual { .. } => {}
+            },
+        }
+    }
+    par1_ir::sort::sort_usize(out);
+    out.dedup();
+}
+
 /// Collects Parquet leaf indices eligible for page-level `ColumnIndex`
 /// evaluation across `root` (both physical primitive leaves and non-trivial
 /// struct `Group` anchor leaves).
