@@ -7,6 +7,10 @@ use crate::filter::predicate::{PhysicalPredicateKind, VirtualPredicate};
 pub(crate) enum WindowExprLeaf {
     /// Non-repeated physical primitive predicate bound to `BoundColumn[col_idx]`.
     Physical {
+        /// Unique sequential ID within the owning
+        /// [`WindowExprPlan`](super::WindowExprPlan) (`0..`), used to cache a
+        /// pre-evaluated mask across a sparse short-read split.
+        leaf_id: usize,
         col_idx: usize,
         struct_path: Vec<usize>,
         kind: PhysicalPredicateKind,
@@ -17,6 +21,11 @@ pub(crate) enum WindowExprLeaf {
         /// `Contains`, `BboxIntersects`, ASCII case-insensitive, or large `IN`)
         /// to justify compacting even moderately dense active subsets.
         is_expensive: bool,
+        /// `true` iff no other leaf in the same
+        /// [`WindowExprPlan`](super::WindowExprPlan) reads `col_idx`, making
+        /// non-materializing sub-mask decoding sound when `col_idx` is
+        /// exclusive filter-only.
+        unique_col_ref: bool,
     },
     /// Non-repeated group (`Struct`/`List`/`Map`) `IsNull` / `IsNotNull` check.
     Group {

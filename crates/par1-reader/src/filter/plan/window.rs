@@ -9,6 +9,8 @@ use crate::filter::optimize::expr::{BoundExprLeaf, BoundExprNode};
 #[derive(Debug, Clone)]
 pub(crate) struct WindowExprPlan {
     root: WindowExprNode,
+    /// Sorted unique physical `BoundColumn` indices referenced by `root`.
+    col_indices: Vec<usize>,
 }
 
 impl WindowExprPlan {
@@ -21,7 +23,37 @@ impl WindowExprPlan {
         base_col_indices: &[usize],
         leaf_tier: &mut impl FnMut(usize) -> u8,
     ) -> Self {
-        // Build `WindowExprNode` iteratively and sort `And`/`Or` children
+        // Pass 1: count references per physical `col_idx` so leaves know
+        // whether they are the sole consumer of their column in this expr.
+        let max_col = base_col_indices.iter().copied().max().map_or(0, |m| m + 1);
+        let mut col_ref_counts = vec![0u32; max_col];
+        let mut col_indices = Vec::new();
+        {
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                match node {
+                    BoundExprNode::Literal(_) => {}
+                    BoundExprNode::Not(inner) => stack.push(inner),
+                    BoundExprNode::And(children) | BoundExprNode::Or(children) => {
+                        stack.extend(children.iter());
+                    }
+                    BoundExprNode::Leaf(leaf) => match leaf.as_ref() {
+                        BoundExprLeaf::Physical { batch_root, .. }
+                        | BoundExprLeaf::Group { batch_root, .. } => {
+                            let col_idx = base_col_indices[*batch_root];
+                            if col_ref_counts[col_idx] == 0 {
+                                col_indices.push(col_idx);
+                            }
+                            col_ref_counts[col_idx] = col_ref_counts[col_idx].saturating_add(1);
+                        }
+                        BoundExprLeaf::Virtual { .. } => {}
+                    },
+                }
+            }
+        }
+        par1_ir::sort::sort_usize(&mut col_indices);
+
+        // Pass 2: build `WindowExprNode` iteratively and sort `And`/`Or` children
         // cheapest-first `(cost_rank, leaf_count)` to maximize short-circuiting.
         enum Frame<'a> {
             Enter(&'a BoundExprNode),
@@ -33,6 +65,7 @@ impl WindowExprPlan {
         let mut work = vec![Frame::Enter(root)];
         // Each item: `(node, cost_rank, leaf_count)`.
         let mut out: Vec<(WindowExprNode, u8, u32)> = Vec::new();
+        let mut next_leaf_id = 0usize;
 
         while let Some(frame) = work.pop() {
             match frame {
@@ -71,13 +104,17 @@ impl WindowExprPlan {
                                 !batch_struct_path.is_empty(),
                                 is_expensive,
                             );
+                            let leaf_id = next_leaf_id;
+                            next_leaf_id += 1;
                             out.push((
                                 WindowExprNode::Leaf(Box::new(WindowExprLeaf::Physical {
+                                    leaf_id,
                                     col_idx,
                                     struct_path: batch_struct_path.clone(),
                                     kind: pred.kind.clone(),
                                     is_two_valued: *is_two_valued,
                                     is_expensive,
+                                    unique_col_ref: col_ref_counts[col_idx] == 1,
                                 })),
                                 rank,
                                 1,
@@ -141,11 +178,16 @@ impl WindowExprPlan {
         }
 
         let (root, _, _) = out.pop().expect("compile produces root WindowExprNode");
-        Self { root }
+        Self { root, col_indices }
     }
 
     #[inline]
     pub(crate) fn root(&self) -> &WindowExprNode {
         &self.root
+    }
+
+    #[inline]
+    pub(crate) fn col_indices(&self) -> &[usize] {
+        &self.col_indices
     }
 }

@@ -1209,6 +1209,9 @@ impl FilterRuntime {
                                     Some(_) => unreachable!("non-compound handled above"),
                                 };
                                 let Some((mask, eval_nanos)) = eval_physical_window_expr(
+                                    id,
+                                    prefilter_len + 1,
+                                    dict_gen_base,
                                     window_plan,
                                     &self.plan,
                                     state,

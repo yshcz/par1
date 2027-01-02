@@ -191,6 +191,7 @@ fn make_window(rg_start: usize, sel: WindowSelection, columns: Vec<WindowColumn>
         peeked: false,
         filter_accounted: false,
         shared_view_columns: Vec::new(),
+        expr_leaf_masks: Vec::new(),
     }
 }
 

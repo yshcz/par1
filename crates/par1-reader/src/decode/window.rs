@@ -8,6 +8,7 @@ use par1_format::errors::Result;
 use par1_ir::IrColumn;
 use par1_ir::schema::IrType;
 
+use crate::filter::truth::TruthMask;
 use crate::selection::WindowSelection;
 
 /// Maximum source window length when a filter chain is active so deferred
@@ -136,9 +137,10 @@ pub(crate) struct RowWindow {
     /// Row-group-local starting row coordinate of `sel[0]`.
     pub(crate) rg_start: usize,
     pub(crate) sel: WindowSelection,
-    /// Pre-filter selection snapshot for `PayloadPageTracker` accounting
-    /// (populated only when `payload_page_trackers` is non-empty and consumed
-    /// once when filters finish on this window slice).
+    /// Pre-filter selection snapshot for logical filter-candidate accounting
+    /// (`FilterRowCounts`, `rows_filtered_out`) and `PayloadPageTracker`
+    /// tracking; populated on every filtered window (zero-allocation when the
+    /// window starts all-selected) and consumed once when filters finish.
     pub(super) pre_filter_sel: Option<WindowSelection>,
     pub(super) columns: Vec<WindowColumn>,
     pub(super) filter_progress: FilterProgress,
@@ -151,6 +153,11 @@ pub(crate) struct RowWindow {
     /// decoding every row of the window. Their selective read keeps view
     /// buffers shared, as the dense read it replaces would have.
     pub(super) shared_view_columns: Vec<usize>,
+    /// Per-leaf [`TruthMask`]s (length `sel.selected_count()`) cached across
+    /// short-read splits while evaluating a compound `CompiledFilter::Expr`.
+    /// Sliced alongside `columns` in [`split_window`] and cleared once the
+    /// expression finishes on this window.
+    pub(super) expr_leaf_masks: Vec<(usize, TruthMask)>,
 }
 
 impl RowWindow {
@@ -167,20 +174,23 @@ impl RowWindow {
     }
 
     /// Whether this window is positioned at the very start of filter
-    /// evaluation (filter 0, sub-step 0, not yet started).
+    /// evaluation (filter 0, sub-step 0, not yet started, with no cached
+    /// mid-expression leaf masks).
     #[inline]
     pub(super) fn is_at_filter_start(&self) -> bool {
-        matches!(self.filter_progress, FilterProgress::START)
+        self.expr_leaf_masks.is_empty() && matches!(self.filter_progress, FilterProgress::START)
     }
 
-    /// Whether this window sits before the first filter or after all filters,
-    /// so adaptive reordering cannot skip or duplicate a filter on it.
+    /// Whether this window sits before the first filter or after all filters
+    /// with no in-progress compound expression masks, so adaptive reordering
+    /// cannot skip or duplicate a filter on it.
     #[inline]
     pub(super) fn is_filter_boundary(&self) -> bool {
-        matches!(
-            self.filter_progress,
-            FilterProgress::START | FilterProgress::Done
-        )
+        self.expr_leaf_masks.is_empty()
+            && matches!(
+                self.filter_progress,
+                FilterProgress::START | FilterProgress::Done
+            )
     }
 
     /// Position in `RowGroupFilterPlan::run_order` to resume from, or `None` once all
@@ -330,15 +340,37 @@ pub(super) fn split_window(
             }
         }
     }
+    let tail_empty = tail_sel.is_empty();
+    let tail_expr_leaf_masks: Vec<(usize, TruthMask)> = if tail_empty {
+        Vec::new()
+    } else {
+        let mut tail_leaf_masks = Vec::with_capacity(win.expr_leaf_masks.len());
+        for (_, mask) in &mut win.expr_leaf_masks {
+            let (head, tail) = mask.split_at(head_selected);
+            *mask = head;
+            tail_leaf_masks.push(tail);
+        }
+        win.expr_leaf_masks
+            .iter()
+            .map(|(id, _)| *id)
+            .zip(tail_leaf_masks)
+            .collect()
+    };
+    let tail_filter_progress = if tail_empty {
+        FilterProgress::Done
+    } else {
+        win.filter_progress
+    };
     pending_windows.push_front(RowWindow {
         rg_start: win.rg_start + keep,
         sel: tail_sel,
         pre_filter_sel: tail_pre_filter_sel,
         columns: tail_cols,
-        filter_progress: win.filter_progress,
+        filter_progress: tail_filter_progress,
         peeked: win.peeked,
         filter_accounted: win.filter_accounted,
         shared_view_columns: win.shared_view_columns.clone(),
+        expr_leaf_masks: tail_expr_leaf_masks,
     });
 }
 
